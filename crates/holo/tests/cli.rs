@@ -19,7 +19,7 @@ use tempfile::TempDir;
 /// the data directory.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
-env | grep '^HOLO_' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
+env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
@@ -72,6 +72,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
             ("docker", FAKE_DOCKER),
             ("holo-hello", "#!/bin/sh\necho \"hello $*\"\nexit 3\n"),
             ("holo-killed", "#!/bin/sh\nkill -TERM $$\n"),
+            ("holo-token", "#!/bin/sh\necho \"token=$TUNNEL_TOKEN\"\n"),
             (
                 "holo-vars",
                 "#!/bin/sh\necho \"$HOLO_LOG $HOLO_HOSTNAME $HOLO_DATA_DIR\"\n",
@@ -1318,5 +1319,38 @@ fn a_broken_env_file_stops_every_command_without_showing_it() {
         .failure()
         .stderr(predicate::str::contains("env.toml"))
         .stderr(predicate::str::contains("invalid TOML at line 2"))
+        .stderr(predicate::str::contains("s3cr3t").not());
+}
+
+#[test]
+fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
+    let fx = Fixture::new();
+    fx.store("TUNNEL_TOKEN", "s3cr3t-token");
+    fx.holo()
+        .args(["-vv", "docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("with TUNNEL_TOKEN=s********n"))
+        .stderr(predicate::str::contains("with HOLO_DATA_DIR=/opt"))
+        .stderr(predicate::str::contains("s3cr3t").not());
+    assert!(
+        fx.read("docker.env")
+            .contains("TUNNEL_TOKEN=s3cr3t-token\n")
+    );
+
+    // A non-empty variable in holo's environment wins.
+    fx.holo()
+        .args(["docker", "config"])
+        .env("TUNNEL_TOKEN", "from-env")
+        .assert()
+        .success();
+    assert!(fx.read("docker.env").contains("TUNNEL_TOKEN=from-env\n"));
+
+    fx.holo()
+        .args(["-vv", "token"])
+        .assert()
+        .success()
+        .stdout("token=s3cr3t-token\n")
+        .stderr(predicate::str::contains("with TUNNEL_TOKEN=s********n"))
         .stderr(predicate::str::contains("s3cr3t").not());
 }

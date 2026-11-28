@@ -43,7 +43,7 @@
 
 ## 3. Using stored variables
 
-- [ ] 3.1 Mask trace output: call `holo_config::shown` in the trace lines of `crates/holo-docker/src/exec.rs` and `crates/holo/src/plugin.rs`. Add end-to-end tests:
+- [x] 3.1 Mask trace output: call `holo_config::shown` in the trace lines of `crates/holo-docker/src/exec.rs` and `crates/holo/src/plugin.rs`. Add end-to-end tests:
   - with `-vv`, `holo docker config` logs `with TUNNEL_TOKEN=a********z`, and a sentinel value appears nowhere in holo's own log lines;
   - `with HOLO_DATA_DIR=/opt` still shows;
   - a plugin sees the stored variable;

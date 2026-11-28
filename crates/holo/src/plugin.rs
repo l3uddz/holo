@@ -31,7 +31,7 @@ pub(crate) fn run(
     env.push((LOG_VAR.to_owned(), level.to_string()));
     debug!("running plugin `{program}`");
     for (name, value) in &env {
-        trace!("  with {name}={value}");
+        trace!("  with {name}={}", holo_config::shown(name, value));
     }
     let status = Command::new(&program).args(plugin_args).envs(env).status();
     match status {

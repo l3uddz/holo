@@ -91,7 +91,7 @@ impl Cmd {
     fn spawn(&self, command: &mut Command) -> Result<Child> {
         debug!("running `{self}`");
         for (name, value) in &self.envs {
-            trace!("  with {name}={value}");
+            trace!("  with {name}={}", holo_config::shown(name, value));
         }
         command.spawn().map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
