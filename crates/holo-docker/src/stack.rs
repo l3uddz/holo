@@ -161,6 +161,17 @@ impl Stack {
     }
 }
 
+/// A lowercase DNS label: 1 to 63 lowercase letters, digits and `-`,
+/// starting and ending with a letter or digit, so `<name>.internal` and
+/// `<name>.<domain>` are valid hostnames.
+pub(crate) fn is_dns_label(name: &str) -> bool {
+    let alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    (1..=63).contains(&name.len())
+        && name.starts_with(alphanumeric)
+        && name.ends_with(alphanumeric)
+        && name.chars().all(|c| alphanumeric(c) || c == '-')
+}
+
 /// The current directory as the shell sees it: `$PWD` when it points at the
 /// real current directory (keeping symlinks, as Compose does), otherwise the
 /// resolved path.
@@ -499,6 +510,16 @@ mod tests {
 
         assert!(stack.find("web").unwrap().local_path().is_some());
         assert_eq!(stack.find("dangling").unwrap().local_path(), None);
+    }
+
+    #[test]
+    fn dns_labels() {
+        for name in ["web", "a", "web-1", "0x", &"a".repeat(63)] {
+            assert!(is_dns_label(name), "{name}");
+        }
+        for name in ["", "web_ui", "-web", "web-", "Web", "a.b", &"a".repeat(64)] {
+            assert!(!is_dns_label(name), "{name}");
+        }
     }
 
     #[test]

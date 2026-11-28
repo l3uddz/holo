@@ -13,6 +13,7 @@ mod deploy;
 mod exec;
 mod files;
 mod ghcr;
+mod ingress;
 mod labels;
 mod mounts;
 mod scaffold;

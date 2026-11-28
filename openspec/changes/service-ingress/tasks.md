@@ -6,7 +6,7 @@
 
 ## 2. Routing rules
 
-- [ ] 2.1 Add `crates/holo-docker/src/ingress.rs`. It plans routes from the resolved configuration JSON and the settings (`public_domain`, `lan_ip`, `tunnel_network`, both groups), renders `compose.auto.ingress.yml` with every name and value quoted and `$` escaped, and writes or removes the file atomically. Keep each function's cognitive complexity below 10. Unit-test each rule in the `service-ingress` spec:
+- [x] 2.1 Add `crates/holo-docker/src/ingress.rs`. It plans routes from the resolved configuration JSON and the settings (`public_domain`, `lan_ip`, `tunnel_network`, both groups), renders `compose.auto.ingress.yml` with every name and value quoted and `$` escaped, and writes or removes the file atomically. Keep each function's cognitive complexity below 10. Unit-test each rule in the `service-ingress` spec:
   - public and private routes, targeting the resolved `hostname` when the service sets one and the service name otherwise;
   - `none`;
   - unknown values;
