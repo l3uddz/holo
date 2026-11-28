@@ -21,7 +21,7 @@
   - no value or line of a broken file appearing in an error;
   - `Debug` output without values. Verify with `cargo test -p holo-config`. Commit: `feat(config): store host-wide variables in env.toml`
 
-- [ ] 1.2 Load the store in `Config::load_from`, using the environment lookup it already takes. Make `exports()` return the `HOLO_*` pairs and then each stored variable that has no non-empty value in the environment. Add `holo_config::shown(name, value)`. Unit-test the export order, an environment override, and `shown` for a `HOLO_*` name and another name. Verify with `cargo test -p holo-config`. Commit: `feat(config): export stored variables to child processes`
+- [x] 1.2 Load the store in `Config::load_from`, using the environment lookup it already takes. Make `exports()` return the `HOLO_*` pairs and then each stored variable that has no non-empty value in the environment. Add `holo_config::shown(name, value)`. Unit-test the export order, an environment override, and `shown` for a `HOLO_*` name and another name. Verify with `cargo test -p holo-config`. Commit: `feat(config): export stored variables to child processes`
 
 ## 2. The command
 
