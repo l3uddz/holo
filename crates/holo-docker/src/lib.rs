@@ -19,7 +19,7 @@ mod stack;
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use clap::{Args, Subcommand};
 use holo_config::Config;
 use tracing::{debug, info};
@@ -68,8 +68,9 @@ enum DockerCommand {
 /// Returns an error when the stack cannot be found or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
-    let cwd = std::env::current_dir().context("failed to read the current directory")?;
-    let stack = Stack::locate(args.dir.as_deref(), &cwd)?;
+    let cwd = stack::logical_cwd()?;
+    let dir = args.dir.as_ref().map(|dir| cwd.join(dir));
+    let stack = Stack::locate(dir.as_deref(), &cwd)?;
     debug!("stack root: {}", stack.root().display());
 
     match &args.command {

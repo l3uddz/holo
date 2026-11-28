@@ -97,17 +97,8 @@ impl<'a> Deployment<'a> {
     fn label_services(&self) -> Result<()> {
         labels::remove(self.stack)?;
 
-        // `--profile *` lists services behind every profile, so they are
-        // labelled too when a later command enables their profile.
-        let listed = compose::command(self.stack, ["--profile", "*", "config", "--services"])
-            .envs(&self.env)
-            .output(self.stack.root());
-        let names: Vec<String> = match listed {
-            Ok(out) => out
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(str::to_owned)
-                .collect(),
+        let names = match self.service_names() {
+            Ok(names) => names,
             Err(err) => {
                 warn!("not labelling containers: {err:#}");
                 return Ok(());
@@ -117,6 +108,27 @@ impl<'a> Deployment<'a> {
         labels::write(self.stack, &names)?;
         debug!("labelled {} service(s)", names.len());
         Ok(())
+    }
+
+    /// Services Compose resolves. `--profile *` includes services behind every
+    /// profile, so they are labelled when a later command enables them; it
+    /// fails when a profile holds an incomplete template service, so fall
+    /// back to the services active by default.
+    fn service_names(&self) -> Result<Vec<String>> {
+        let list = |args: &[&str]| {
+            compose::command(self.stack, args.iter().copied())
+                .envs(&self.env)
+                .output(self.stack.root())
+        };
+        let out = list(&["--profile", "*", "config", "--services"]).or_else(|err| {
+            debug!("listing services of every profile failed ({err:#}); listing active ones");
+            list(&["config", "--services"])
+        })?;
+        Ok(out
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect())
     }
 
     /// Creates the network unless one with exactly this name exists. Listing

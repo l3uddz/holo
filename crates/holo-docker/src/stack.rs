@@ -61,15 +61,23 @@ impl Stack {
     /// The stack root's directory name, as used for the Compose project.
     /// Names that are not UTF-8 are an error, so distinct stacks never share
     /// a name.
+    ///
+    /// The root keeps the path the user gave (see [`logical_cwd`]), so a
+    /// symlinked stack is named after the link, as Compose names it. A root
+    /// ending in `..` has no name of its own and is resolved first.
     pub(crate) fn name(&self) -> Result<String> {
-        let root = self
+        let resolved = self
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
-        let name = root.file_name().unwrap_or(root.as_os_str());
+        let name = self
+            .root
+            .file_name()
+            .or_else(|| resolved.file_name())
+            .unwrap_or(resolved.as_os_str());
         name.to_str()
             .map(str::to_owned)
-            .with_context(|| format!("stack directory name is not UTF-8: {}", root.display()))
+            .with_context(|| format!("stack directory name is not UTF-8: {}", self.root.display()))
     }
 
     /// Whether the stack has a hand-written base `compose.yml`.
@@ -128,6 +136,21 @@ impl Stack {
         }
         Ok(services)
     }
+}
+
+/// The current directory as the shell sees it: `$PWD` when it points at the
+/// real current directory (keeping symlinks, as Compose does), otherwise the
+/// resolved path.
+pub(crate) fn logical_cwd() -> Result<PathBuf> {
+    let real = std::env::current_dir().context("failed to read the current directory")?;
+    let logical = std::env::var_os("PWD")
+        .map(PathBuf::from)
+        .filter(|pwd| pwd.is_absolute() && same_dir(pwd, &real));
+    Ok(logical.unwrap_or(real))
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
 fn has_services(dir: &Path) -> bool {
@@ -299,6 +322,30 @@ mod tests {
         let file = tmp.path().join("file");
         fs::write(&file, "").unwrap();
         assert!(Stack::locate(Some(&file), tmp.path()).is_err());
+    }
+
+    #[test]
+    fn name_comes_from_the_root_as_given() {
+        let tmp = stack(&["app/svc"]);
+        let named = |root: PathBuf| Stack { root }.name().unwrap();
+        let dir_name = tmp.path().file_name().unwrap().to_str().unwrap().to_owned();
+
+        assert_eq!(named(tmp.path().join(".")), dir_name);
+        assert_eq!(
+            named(PathBuf::from(format!("{}/", tmp.path().display()))),
+            dir_name
+        );
+        assert_eq!(named(tmp.path().join("app/..")), dir_name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn name_keeps_a_symlinked_stack_name() {
+        let tmp = stack(&["app/svc"]);
+        let link = tmp.path().join("prod");
+        std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
+        let stack = Stack::locate(Some(&link), tmp.path()).unwrap();
+        assert_eq!(stack.name().unwrap(), "prod");
     }
 
     #[test]

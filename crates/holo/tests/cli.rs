@@ -634,4 +634,20 @@ fn docker_skips_labels_when_services_cannot_be_listed() {
         .success()
         .stderr(predicate::str::contains("not labelling containers"));
     assert!(!fx.path("stack/compose.auto.labels.yml").exists());
+    assert!(
+        fx.read("docker.log")
+            .ends_with("compose -f compose.auto.yml down --remove-orphans\n")
+    );
+}
+
+#[test]
+fn network_names_are_not_treated_as_patterns() {
+    let fx = Fixture::new();
+    fx.write("networks", "neta1\n");
+    fx.holo()
+        .env("HOLO_DOCKER_NETWORK", "net.1")
+        .args(["docker", "up"])
+        .assert()
+        .success();
+    assert_eq!(fx.read("networks"), "neta1\nnet.1\n");
 }

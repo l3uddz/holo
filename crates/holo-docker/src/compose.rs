@@ -195,5 +195,11 @@ mod tests {
             command(&stack, ["up", "-d"]).to_string(),
             "docker compose -f compose.yml -f compose.auto.yml up -d"
         );
+
+        fs::write(tmp.path().join(labels::FILE), "").unwrap();
+        assert_eq!(
+            command(&stack, ["up", "-d"]).to_string(),
+            "docker compose -f compose.yml -f compose.auto.yml -f compose.auto.labels.yml up -d"
+        );
     }
 }
