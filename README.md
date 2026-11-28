@@ -141,12 +141,16 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 `holo docker new app whoami --image traefik/whoami:v1.10` creates
 `app/whoami/compose.yml` from holo's opinionated template: the container runs
 as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
-`${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Compose stops with a
+`${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Its hostname is
+`whoami.internal`, the name other containers on the stack's network use to
+reach it. Compose stops with a
 hint such as `run holo config set uid <uid>` until those preferences are set.
 The file is yours to edit afterwards; holo still adds its labels and network
 when it deploys. For changes on one host only, use a `compose.local.yml` next
-to it (see local overrides above). Names use lowercase letters, digits, `_` and `-`, and an
-existing service is never overwritten.
+to it (see local overrides above). Names must be lowercase DNS labels (letters, digits and `-`,
+at most 63 characters, starting and ending with a letter or digit), so
+`<name>.internal` is a valid hostname, and an existing service is never
+overwritten.
 
 ### Several stacks: `holo stack`
 

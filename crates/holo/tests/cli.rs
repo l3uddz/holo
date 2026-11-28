@@ -837,6 +837,12 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("already exists"));
+    fx.holo()
+        .args(["docker", "new", "app", "web_ui", "--image", "nginx"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a lowercase DNS label"));
+    assert!(!fx.path("stack/app/web_ui").exists());
 }
 
 #[test]

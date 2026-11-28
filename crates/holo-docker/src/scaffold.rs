@@ -11,14 +11,14 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::compose::yaml_string;
 use crate::files;
-use crate::stack::{Group, SERVICE_FILE, Stack};
+use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
 
 /// Creates `<group>/<name>/compose.yml` in `stack` and returns its path.
 pub(crate) fn create(stack: &Stack, group: Group, name: &str, image: &str) -> Result<PathBuf> {
     ensure!(
-        is_service_name(name),
-        "service name `{name}` must start with a lowercase letter or digit and contain only \
-         lowercase letters, digits, '_' and '-'"
+        is_dns_label(name),
+        "service name `{name}` must be a lowercase DNS label: 1 to 63 lowercase letters, \
+         digits and '-', starting and ending with a letter or digit"
     );
     ensure!(
         is_image_reference(image),
@@ -38,15 +38,6 @@ pub(crate) fn create(stack: &Stack, group: Group, name: &str, image: &str) -> Re
     let path = dir.join(SERVICE_FILE);
     files::write_atomic(&path, &render(group, name, image))?;
     Ok(path)
-}
-
-/// Compose service names, kept lowercase so they also work as hostnames.
-fn is_service_name(name: &str) -> bool {
-    let mut chars = name.chars();
-    chars
-        .next()
-        .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-'))
 }
 
 /// A basic check of `[registry[:port]/]path[:tag][@algorithm:digest]`: it
@@ -92,6 +83,7 @@ fn is_digest(digest: &str) -> bool {
 fn render(group: Group, name: &str, image: &str) -> String {
     let group = group.as_str();
     let service = yaml_string(name);
+    let hostname = yaml_string(&format!("{name}.internal"));
     let image = yaml_string(image);
     format!(
         r#"# {group}/{name}: created by `holo docker new`. Edit freely.
@@ -105,7 +97,8 @@ services:
   {service}:
     image: {image}
     container_name: {service}
-    hostname: {service}
+    # Other containers on the stack's network reach it by this name.
+    hostname: {hostname}
     restart: unless-stopped
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${{HOLO_UID:?run holo config set uid <uid>}}:${{HOLO_GID:?run holo config set gid <gid>}}"
@@ -141,9 +134,15 @@ mod tests {
         assert_eq!(path, tmp.path().join("app/whoami/compose.yml"));
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.starts_with("# app/whoami: created by `holo docker new`."));
-        assert!(text.contains("\n  \"whoami\":\n    image: \"traefik/whoami:v1.10\"\n"));
-        assert!(text.contains("        source: ${HOLO_DATA_DIR}/whoami\n"));
-        assert!(text.contains("put the changes in compose.local.yml next to this"));
+        for expected in [
+            "\n  \"whoami\":\n    image: \"traefik/whoami:v1.10\"\n",
+            "        source: ${HOLO_DATA_DIR}/whoami\n",
+            "    container_name: \"whoami\"\n",
+            "    hostname: \"whoami.internal\"\n",
+            "put the changes in compose.local.yml next to this",
+        ] {
+            assert!(text.contains(expected), "{expected}");
+        }
         assert!(!tmp.path().join("app/whoami/compose.local.yml").exists());
         assert_eq!(stack.find("whoami").unwrap().id(), "app/whoami");
     }
@@ -183,7 +182,10 @@ mod tests {
     #[test]
     fn rejects_invalid_names_and_images() {
         let (_tmp, stack) = empty_stack();
-        for name in ["", "Web", "-web", "we b", "a/b", "a.b"] {
+        let long = "a".repeat(64);
+        for name in [
+            "", "Web", "-web", "web-", "web_ui", "we b", "a/b", "a.b", &long,
+        ] {
             assert!(create(&stack, Group::App, name, "nginx").is_err(), "{name}");
         }
         assert!(create(&stack, Group::App, "web", "").is_err());

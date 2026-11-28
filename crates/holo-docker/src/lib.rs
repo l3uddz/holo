@@ -69,7 +69,7 @@ enum DockerCommand {
     New {
         /// Group to create it in
         group: Group,
-        /// Service name (lowercase letters, digits, '_' and '-')
+        /// Service name: a lowercase DNS label (letters, digits and '-')
         name: String,
         /// Container image, such as nginx:1.27
         #[arg(long)]
