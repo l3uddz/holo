@@ -73,7 +73,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
             ("holo-hello", "#!/bin/sh\necho \"hello $*\"\nexit 3\n"),
             ("holo-killed", "#!/bin/sh\nkill -TERM $$\n"),
             (
-                "holo-env",
+                "holo-vars",
                 "#!/bin/sh\necho \"$HOLO_LOG $HOLO_HOSTNAME $HOLO_DATA_DIR\"\n",
             ),
         ],
@@ -157,6 +157,15 @@ impl Fixture {
             .env("HOLO_TEST_DIR", self.tmp.path())
             .env("HOLO_CONFIG", self.path("config.toml"));
         cmd
+    }
+
+    /// Stores `value` as `name` with `holo env set`, the value on stdin.
+    fn store(&self, name: &str, value: &str) {
+        self.holo()
+            .args(["env", "set", name])
+            .write_stdin(value)
+            .assert()
+            .success();
     }
 
     fn set(&self, key: &str, value: &str) {
@@ -566,12 +575,12 @@ fn plugins_receive_preferences_and_log_level() {
     let fx = Fixture::new();
     fx.set("hostname", "box");
     fx.holo()
-        .arg("env")
+        .arg("vars")
         .assert()
         .success()
         .stdout("info box /opt\n");
     fx.holo()
-        .args(["-vv", "env"])
+        .args(["-vv", "vars"])
         .assert()
         .success()
         .stdout("trace box /opt\n");
@@ -1186,4 +1195,128 @@ fn duplicate_service_names_get_no_tunnel_route() {
         .success()
         .stderr(predicate::str::contains("tunnel route").not());
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
+}
+
+#[test]
+fn env_set_get_list_unset_and_path() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["-vv", "env", "set", "TUNNEL_TOKEN"])
+        .write_stdin("abc123xyz\n")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stored TUNNEL_TOKEN in"))
+        .stderr(predicate::str::contains("abc123xyz").not());
+    fx.store("PIN", "1234");
+    fx.holo()
+        .args(["env", "get", "TUNNEL_TOKEN"])
+        .assert()
+        .success()
+        .stdout("abc123xyz\n");
+    fx.holo()
+        .arg("env")
+        .assert()
+        .success()
+        .stdout("PIN           ********\nTUNNEL_TOKEN  a********z\n");
+    let mode = fs::metadata(fx.path("env.toml"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    fx.holo()
+        .args(["env", "path"])
+        .assert()
+        .success()
+        .stdout(format!("{}\n", fx.path("env.toml").display()));
+
+    fx.holo()
+        .args(["env", "unset", "PIN"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("removed PIN from"));
+    fx.holo()
+        .args(["env", "unset", "PIN"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("PIN was not stored in"));
+    fx.holo()
+        .args(["env", "get", "PIN"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("`PIN` is not stored"));
+}
+
+#[test]
+fn env_list_marks_a_variable_the_environment_overrides() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["env", "set", "TUNNEL_TOKEN", "abc123xyz"])
+        .env("TUNNEL_TOKEN", "override-value")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "TUNNEL_TOKEN is set in the environment and overrides the stored value",
+        ));
+    fx.holo()
+        .arg("env")
+        .env("TUNNEL_TOKEN", "override-value")
+        .assert()
+        .success()
+        .stdout("TUNNEL_TOKEN  o********e (from the environment)\n");
+    fx.holo()
+        .args(["env", "get", "TUNNEL_TOKEN"])
+        .env("TUNNEL_TOKEN", "override-value")
+        .assert()
+        .success()
+        .stdout("override-value\n");
+}
+
+#[test]
+fn env_rejects_invalid_names_and_values_without_echoing_them() {
+    let fx = Fixture::new();
+    let cases: [(&[&str], &str); 4] = [
+        (&["env", "set", "tunnel_token", "x"], "uppercase letter"),
+        (
+            &["env", "set", "HOLO_DATA_DIR", "/srv"],
+            "use `holo config`",
+        ),
+        (
+            &["env", "set", "TUNNEL_TOKEN", ""],
+            "holo env unset TUNNEL_TOKEN",
+        ),
+        // Swapped arguments: the value lands in the name.
+        (
+            &["env", "set", "s3cr3t-value", "TUNNEL_TOKEN"],
+            "uppercase letter",
+        ),
+    ];
+    for (args, expected) in cases {
+        fx.holo()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(expected))
+            .stderr(predicate::str::contains("s3cr3t").not());
+    }
+    fx.holo()
+        .args(["env", "set", "TUNNEL_TOKEN"])
+        .write_stdin("s3cr3t\0value")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("NUL"))
+        .stderr(predicate::str::contains("s3cr3t").not());
+    assert!(!fx.path("env.toml").exists());
+}
+
+#[test]
+fn a_broken_env_file_stops_every_command_without_showing_it() {
+    let fx = Fixture::new();
+    fx.write("env.toml", "A = \"ok\"\nB = s3cr3t\n");
+    fx.holo()
+        .arg("config")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("env.toml"))
+        .stderr(predicate::str::contains("invalid TOML at line 2"))
+        .stderr(predicate::str::contains("s3cr3t").not());
 }

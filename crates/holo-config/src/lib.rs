@@ -12,6 +12,7 @@
 
 mod cli;
 mod env;
+mod env_cli;
 mod file;
 mod key;
 
@@ -23,6 +24,7 @@ use tracing::debug;
 
 pub use crate::cli::{ConfigArgs, run};
 pub use crate::env::{mask, shown};
+pub use crate::env_cli::{EnvArgs, run_env};
 pub use crate::file::default_path;
 pub use crate::key::Key;
 

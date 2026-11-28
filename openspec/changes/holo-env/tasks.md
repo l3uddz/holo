@@ -25,7 +25,7 @@
 
 ## 2. The command
 
-- [ ] 2.1 Add `crates/holo-config/src/env_cli.rs` with `holo env` (`list`, the default), `get`, `set`, `unset` and `path`, and wire `Command::Env` into `crates/holo/src/main.rs`.
+- [x] 2.1 Add `crates/holo-config/src/env_cli.rs` with `holo env` (`list`, the default), `get`, `set`, `unset` and `path`, and wire `Command::Env` into `crates/holo/src/main.rs`.
   - `set` without a value prompts without echoing when stdin is a terminal, through `rpassword`, and fails with a hint to use stdin when the prompt cannot open the terminal. Otherwise it reads stdin and drops one trailing line break. Check `rpassword`'s MSRV and licence first, and add it to the workspace dependencies.
   - `set` and `unset` log only the name and the path, and warn when the environment overrides the name.
 
