@@ -1,0 +1,116 @@
+# compose-generation Specification
+
+## Purpose
+
+Define the Compose files that holo generates for a stack and how it calls `docker compose` with them, so that the same stack always gives the same Compose project, network, includes, and labels.
+
+## Requirements
+
+### Requirement: Generated Compose file
+
+Before `up`, `down`, and `config`, holo SHALL write `compose.auto.yml` in the stack root, starting with a header comment that says holo generated it. The file SHALL make the stack's default network the external network named by `docker_network`, with the name quoted. It SHALL include each enabled service as `./<group>/<name>/compose.yml`, `core` first, then `app`, each sorted by the byte order of that path.
+
+#### Scenario: Two core services
+
+- **GIVEN** the enabled services `core/redis` and `core/proxy`, and the default `docker_network`
+- **WHEN** the user runs `holo docker config`
+- **THEN** `compose.auto.yml` holds, after the header:
+
+  ```yaml
+  networks:
+    default:
+      name: "holo"
+      external: true
+  include:
+    - ./core/proxy/compose.yml
+    - ./core/redis/compose.yml
+  ```
+
+#### Scenario: No enabled service
+
+- **GIVEN** every service is disabled
+- **WHEN** holo generates the file
+- **THEN** `compose.auto.yml` holds only the header and the network
+
+#### Scenario: Configured network
+
+- **GIVEN** `holo config set docker_network edge`
+- **WHEN** holo generates the file
+- **THEN** the default network is `name: "edge"`
+
+### Requirement: Disabled services
+
+A service SHALL be disabled when its directory holds a regular file named `.disabled`. holo SHALL leave a disabled service out of `compose.auto.yml`. A `.disabled` directory or other non-regular entry SHALL NOT disable the service.
+
+#### Scenario: Disabled service
+
+- **GIVEN** `app/plex/.disabled` is a regular file
+- **WHEN** holo generates the file
+- **THEN** `compose.auto.yml` has no include for `app/plex`
+
+### Requirement: Compose invocation
+
+holo SHALL run every Compose command from the stack root as `docker compose [-f compose.yml] -f compose.auto.yml [-f compose.auto.labels.yml] <args>`. It SHALL add `-f compose.yml` only when the stack root has a base `compose.yml`, and `-f compose.auto.labels.yml` only when that file exists. The Compose project name therefore stays the name of the stack directory.
+
+#### Scenario: Stack with a base file
+
+- **GIVEN** the stack root has a `compose.yml`
+- **WHEN** holo runs a Compose command
+- **THEN** the command starts with `docker compose -f compose.yml -f compose.auto.yml`
+
+### Requirement: Base file and the default network
+
+A base `compose.yml` SHALL be optional. When it sets `networks.default` settings other than `name` and `external`, such as `driver` or `ipam`, `holo docker config` and `holo docker up` SHALL fail with an error that names those settings, but not their values, and says to remove them. Empty values that Compose fills in, such as `ipam: {}`, SHALL NOT count as settings.
+
+#### Scenario: Base file sets a driver
+
+- **GIVEN** the base `compose.yml` sets `networks.default.driver: bridge`
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo fails with an error that names `driver` and says that holo manages the default network
+
+### Requirement: Labels
+
+Each time it generates `compose.auto.yml`, holo SHALL also write `compose.auto.labels.yml`. That file SHALL give every service that Compose lists the labels `holo.managed: "true"` and `holo.stack: <stack directory name>`, merged with the service's own labels. holo SHALL quote service names and the stack name, and write `$` as `$$`, so Compose never substitutes a variable in them.
+
+#### Scenario: Labels on every service
+
+- **GIVEN** a stack directory named `media` with the service `app/plex`, whose Compose name is `plex`
+- **WHEN** holo generates the files
+- **THEN** `compose.auto.labels.yml` gives `plex` the labels `holo.managed: "true"` and `holo.stack: "media"`
+- **AND** `docker ps --filter label=holo.stack=media` finds its container after `up`
+
+#### Scenario: Variable syntax in the stack name
+
+- **GIVEN** a stack directory named `stack${SECRET}`
+- **WHEN** holo generates the labels
+- **THEN** `holo.stack` holds the directory name exactly, and Compose substitutes nothing
+
+### Requirement: Service listing for labels
+
+holo SHALL remove the old labels file before it lists the services, so a stale file never names removed services. It SHALL list the services of every profile (`--profile '*'`), and SHALL fall back to the services active by default when that fails. When there is no service, holo SHALL write no labels file. When Compose cannot list the services, holo SHALL warn, write no labels file, and continue.
+
+#### Scenario: Service behind a profile
+
+- **GIVEN** a service that runs only with the profile `tools`
+- **WHEN** holo generates the labels
+- **THEN** the labels file labels that service too
+
+#### Scenario: Services cannot be listed
+
+- **WHEN** both service listings fail
+- **THEN** holo warns that it is not labelling containers, removes any old labels file, and runs the command without labels
+
+#### Scenario: Symlinked stack
+
+- **GIVEN** the user is in `prod`, a symlink to a stack directory named `release`
+- **WHEN** holo generates the labels
+- **THEN** `holo.stack` is `prod`, the same name that Compose gives the project
+
+### Requirement: Safe writes
+
+holo SHALL write `compose.auto.yml` and `compose.auto.labels.yml` atomically, through a temporary file and a rename, so Compose never reads a half-written file. A stack directory name that is not UTF-8 SHALL be an error, so two stacks never share a `holo.stack` label.
+
+#### Scenario: Repeated generation
+
+- **WHEN** holo generates the files twice
+- **THEN** each file is complete after each run and no temporary file remains

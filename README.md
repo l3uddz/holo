@@ -187,6 +187,10 @@ letters, digits, `-` and `_`.
 - `holo restore`: restore from such a backup.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
+- Optional ingress for each service: public routes through a reverse proxy
+  driven by container labels (such as caddy-docker-proxy), and private routes
+  through a Cloudflare tunnel with an access gateway (such as cloudflared with
+  Dockflare). A stack can use either, both, or neither.
 
 ## Development
 

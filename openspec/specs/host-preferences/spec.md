@@ -1,0 +1,130 @@
+# host-preferences Specification
+
+## Purpose
+
+Define the host preferences that `holo config` stores and that holo exports as `HOLO_*` variables, so that Compose files, stack `.env` files, and plugins can use host-specific values without hard-coding them.
+
+## Requirements
+
+### Requirement: Config file location
+
+holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml`, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
+
+#### Scenario: Override with HOLO_CONFIG
+
+- **GIVEN** `HOLO_CONFIG=/tmp/holo.toml`
+- **WHEN** the user runs `holo config path`
+- **THEN** stdout is `/tmp/holo.toml`
+
+#### Scenario: Relative HOLO_CONFIG
+
+- **GIVEN** `HOLO_CONFIG=holo.toml`
+- **WHEN** the user runs `holo config set hostname server-1`
+- **THEN** holo saves the file as `holo.toml` in the current directory
+
+### Requirement: Supported keys
+
+holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, and `gid`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default.
+
+#### Scenario: Defaults
+
+- **GIVEN** an empty config file
+- **WHEN** the user runs `holo config get data_dir`
+- **THEN** stdout is `/opt`
+
+#### Scenario: Unknown key
+
+- **WHEN** the user runs `holo config set nope x`, or the file holds the key `nope`
+- **THEN** holo fails and names the unknown key
+
+### Requirement: Value validation
+
+Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid` and `gid` SHALL be unsigned 32-bit numbers.
+
+#### Scenario: Invalid value
+
+- **WHEN** the user runs `holo config set public_ip nope`
+- **THEN** holo fails with `public_ip must be an IP address` and leaves the file unchanged
+
+#### Scenario: Invalid value in the file
+
+- **GIVEN** the file holds `data_dir = "relative"`
+- **WHEN** holo loads the file
+- **THEN** it fails with an error that `data_dir` must be an absolute path
+
+### Requirement: Integer values
+
+The file SHALL accept a TOML string or a TOML integer for a preference, and holo SHALL check an integer as its decimal text. Any other TOML type SHALL be an error.
+
+#### Scenario: Integer in the file
+
+- **GIVEN** the file holds `uid = 1000` as a TOML integer
+- **WHEN** holo loads the file
+- **THEN** it reads `uid` as `1000`
+
+### Requirement: List preferences
+
+`holo config` and `holo config list` SHALL print one line for each key on stdout, with the key, its variable, and its effective value. A default value SHALL be marked `(default)`, a value from the environment `(from HOLO_<KEY>)`, and a key without a value `(unset)`.
+
+#### Scenario: Override shown in the list
+
+- **GIVEN** `HOLO_HOSTNAME=server-2` in the environment
+- **WHEN** the user runs `holo config`
+- **THEN** the `hostname` line shows `server-2 (from HOLO_HOSTNAME)`
+
+### Requirement: Read and change preferences
+
+`holo config get <key>` SHALL print the effective value, and SHALL fail when the key has no value. `holo config set <key> <value>` SHALL check and save the value. `holo config unset <key>` SHALL remove the key from the file, so its default applies again. `holo config path` SHALL print the file path. `set` and `unset` SHALL keep the registered stacks in the file.
+
+#### Scenario: Set, get, and unset
+
+- **WHEN** the user runs `holo config set lan_ip 192.0.2.10`, then `holo config get lan_ip`
+- **THEN** stdout is `192.0.2.10`
+- **AND** after `holo config unset lan_ip`, `holo config get lan_ip` fails with an error that `lan_ip` is not set
+
+### Requirement: Environment overrides
+
+A `HOLO_<KEY>` variable that is set and not empty SHALL override the file and the default for that key everywhere, also where holo itself uses `data_dir` and `docker_network`. An empty variable SHALL NOT override anything. An invalid override SHALL be an error. holo SHALL never save an override to the file.
+
+#### Scenario: One-off override
+
+- **GIVEN** the file sets `public_domain` to `example.com`
+- **WHEN** the user runs `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
+- **THEN** `docker` receives `HOLO_PUBLIC_DOMAIN=test.example`
+- **AND** the file still holds `example.com`
+
+#### Scenario: Override of the data directory
+
+- **GIVEN** `HOLO_DATA_DIR=/srv/data`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo creates missing bind-mount paths under `/srv/data`, not under the file's value
+
+### Requirement: Warn about an active override
+
+When `holo config set` or `holo config unset` changes a key that a `HOLO_*` variable overrides, holo SHALL save the change and warn that the variable overrides the file.
+
+#### Scenario: Set an overridden key
+
+- **GIVEN** `HOLO_HOSTNAME=server-2` in the environment
+- **WHEN** the user runs `holo config set hostname server-1`
+- **THEN** holo saves `server-1` and warns that `HOLO_HOSTNAME` overrides the file
+
+### Requirement: Safe saves
+
+holo SHALL save the config file atomically, through a temporary file next to it and a rename, and SHALL create the file's directory when it is missing. No temporary file SHALL remain after a save.
+
+#### Scenario: First save
+
+- **GIVEN** no config file and no config directory
+- **WHEN** the user runs `holo config set hostname server-1`
+- **THEN** holo creates the directory and the file, and the file holds `hostname = "server-1"`
+
+### Requirement: Exported variables
+
+holo SHALL pass every key that has an effective value, as its `HOLO_*` variable, to every `docker` command and every plugin that it runs. It SHALL add only `HOLO_*` variables and never set other variable names.
+
+#### Scenario: Defaults reach docker
+
+- **GIVEN** an empty config file
+- **WHEN** holo runs `docker`
+- **THEN** `docker` receives `HOLO_DATA_DIR=/opt` and `HOLO_DOCKER_NETWORK=holo`, and no variable for an unset key

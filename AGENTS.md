@@ -15,7 +15,17 @@ Cargo workspace; run commands from the repository root.
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` labels override, `deploy.rs` runs the `up`/`down`/`config` steps, and `exec.rs` runs `docker`.
+  `holo.*` labels override, `deploy.rs` runs the `up`/`down`/`config` steps,
+  `files.rs` writes generated files atomically, and `exec.rs` runs `docker`.
+- `openspec/`: OpenSpec root with the `spec-driven` schema (see
+  [Specs](#specs)). `specs/<capability>/spec.md` describes the current
+  behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
+  `compose-generation`, `stack-deployment` and `service-management`.
+  `changes/<name>/` holds a planned change, and `changes/archive/` finished
+  ones. `config.yaml` holds the project context and the rules for each
+  artifact.
+- `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
+  calls them.
 
 Each built-in command is its own crate exposing a clap `Args` type and a
 `run` function, and the binary wires them together. Shared concerns live in
@@ -50,6 +60,21 @@ migration note in the README:
 Behavior that differs between stacks belongs in a `holo config` preference,
 not in hard-coded values.
 
+## Specs
+
+`openspec/specs/` describes what holo does today, as observable behaviour:
+command output, logs, exit codes, generated files and the `docker` commands
+holo runs. The specs follow the code, not the archived designs.
+
+- Plan a new command, option, preference or behaviour change as an OpenSpec
+  change (the `openspec-propose` skill, or `openspec new change <name>`),
+  then implement it from its tasks.
+- If you change behaviour that a spec describes without a planned change,
+  update that spec in the same branch.
+- Before archiving a change, sync its delta specs into `openspec/specs/`.
+- `openspec validate --all --strict` must pass whenever you change
+  `openspec/`.
+
 ## Logging and output
 
 Use `tracing`: `info!` for each user-visible step, `debug!` for commands and
@@ -80,16 +105,48 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
 
 Add or update tests with every behavior change. Keep `Cargo.lock` committed.
 
-## Git workflow
+## Delivery
 
-- `main` is protected: every change lands through a pull request with passing
-  CI, using a merge commit (squash and rebase merges are disabled). Head
-  branches are deleted on merge.
-- Branch from `main` with a prefix such as `feat/`, `fix/`, `docs/`, `chore/`.
-- Commit messages and PR titles use Conventional Commits:
-  `<type>(<scope>)[!]: <summary>`, with a lowercase type from `feat`, `fix`,
-  `docs`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `style` or
-  `revert`, and a scope such as `docker`, `config`, `cli` or `ci`.
+- `main` is the default branch and the only integration branch. Never commit
+  to it directly: every change lands through a pull request into `main` with
+  passing CI.
+- The repository allows only merge commits (squash and rebase merges are
+  disabled) and deletes head branches on merge. GitHub does not enforce
+  branch protection on `main` yet; a ruleset follows when the repository is
+  public. Follow these rules as if it did.
+- Track work in GitHub issues of this repository. Start each change on a
+  short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
+  `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the
+  PR that there is no issue. Never invent an issue number.
+- Commit the scoped change, push the branch and open the PR into `main`. A
+  human approves and merges it. Never approve, merge or enable auto-merge for
+  a PR into `main`.
+
+## Commits and pull requests
+
+Merge commits keep every branch commit in the history of `main`, so write each
+commit subject for a reader of the release notes.
+
+- Commit subjects and PR titles use Conventional Commits:
+  `<type>(<scope>)[!]: <summary>`.
+  - The type is lowercase: `feat`, `fix`, `docs`, `refactor`, `perf`,
+    `test`, `build`, `ci`, `chore`, `style` or `revert`. Choose it from the
+    change, not from the branch name.
+  - The scope is required and lowercase, such as `cli`, `config`, `docker`,
+    `stack`, `openspec`, `agents` or `ci`.
+  - The summary is a short imperative phrase without a trailing period. Keep
+    the whole subject to 72 characters at most.
+  - Mark a breaking change with `!` before the colon, and explain its impact
+    and migration in a `BREAKING CHANGE:` footer and in the README.
+- Put the reason in the commit body. Reference only real issues, and keep
+  closing keywords such as `Closes #<id>` out of commit messages.
+- Keep the default merge commit title (`Merge pull request #<id> from
+  <branch>`). Never write a custom one.
+- Check each new commit subject and the PR title before you push. Do not
+  rewrite or force-push pushed commits without the maintainer's agreement.
 - Follow [.github/pull_request_template.md](.github/pull_request_template.md).
-  Record the checks that actually ran.
-- A human merges pull requests. Never merge or enable auto-merge yourself.
+  Write the description for a reader who did not see your work, name the
+  source and target branches and the issues, and use `Closes #<id>` only for
+  issues the PR delivers. Record only checks that actually ran, and keep
+  local checks, checks against a real Docker and open acceptance apart.
+- If the scope of a PR changes, rewrite its title and description.
