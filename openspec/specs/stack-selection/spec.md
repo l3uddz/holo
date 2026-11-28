@@ -109,7 +109,7 @@ With `--all`, `up`, `down`, `config`, and `ls` SHALL run for each registered sta
 
 ### Requirement: Registration rules
 
-A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, and free of `.` and `..`. holo SHALL refuse a name or a path that is already registered. It SHALL also refuse a stack whose directory name equals that of a registered stack, because both would be the same Compose project.
+A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, and free of `..`. holo SHALL refuse a name or a path that is already registered. It SHALL also refuse a stack whose directory name equals that of a registered stack, because both would be the same Compose project.
 
 #### Scenario: Same Compose project name
 
