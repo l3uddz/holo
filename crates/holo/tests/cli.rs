@@ -22,7 +22,7 @@ echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep '^HOLO_' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
-  "network inspect"*) [ -f "$HOLO_TEST_DIR/network" ] || exit 1 ;;
+  "network ls"*) if [ -f "$HOLO_TEST_DIR/network" ]; then echo f00dcafe; fi ;;
   "network create"*) touch "$HOLO_TEST_DIR/network" ;;
   *"config --format json"*)
     printf '{"services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
@@ -194,13 +194,14 @@ fn docker_config_generates_includes_and_validates() {
     assert_eq!(
         fx.read("stack/compose.auto.yml"),
         format!(
-            "{AUTO_HEADER}networks:\n  default:\n    name: holo\n    external: true\n\
+            "{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
              include:\n  - ./core/cloudflared/compose.yml\n  - ./core/redis/compose.yml\n"
         )
     );
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --quiet\n"
+        "compose -f compose.auto.yml config --quiet\n\
+         compose -f compose.auto.yml config --format json\n"
     );
 }
 
@@ -212,11 +213,11 @@ fn docker_uses_the_configured_network_and_an_existing_base_file() {
     fx.holo().args(["docker", "config"]).assert().success();
     assert!(
         fx.read("stack/compose.auto.yml")
-            .contains("    name: cloudflared\n")
+            .contains("    name: \"cloudflared\"\n")
     );
-    assert_eq!(
-        fx.read("docker.log"),
-        "compose -f compose.yml -f compose.auto.yml config --quiet\n"
+    assert!(
+        fx.read("docker.log")
+            .starts_with("compose -f compose.yml -f compose.auto.yml config --quiet\n")
     );
 }
 
@@ -230,9 +231,9 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::contains("skipping GHCR login"));
     assert_eq!(
         fx.read("docker.log"),
-        "network inspect holo\n\
+        "compose -f compose.auto.yml config --format json\n\
+         network ls --quiet --filter name=^holo$\n\
          network create holo\n\
-         compose -f compose.auto.yml config --format json\n\
          compose -f compose.auto.yml pull\n\
          compose -f compose.auto.yml up -d --remove-orphans\n\
          image prune -a -f\n"
@@ -301,7 +302,7 @@ fn docker_works_in_a_stack_without_services() {
         .success();
     assert_eq!(
         fx.read("bare/compose.auto.yml"),
-        format!("{AUTO_HEADER}networks:\n  default:\n    name: holo\n    external: true\n")
+        format!("{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n")
     );
 }
 
@@ -312,7 +313,7 @@ fn docker_up_stops_when_a_command_fails() {
         .args(["docker", "up"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("skipping bind-mount check"))
+        .stderr(predicate::str::contains("skipping host checks"))
         .stderr(predicate::str::contains("pull` failed"));
     assert!(!fx.read("docker.log").contains(" up -d"));
 }

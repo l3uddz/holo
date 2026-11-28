@@ -78,20 +78,22 @@ stack/
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 
 holo finds the stack by searching upwards from the current directory for a
-directory with `core/` or `app/`, falling back to the current directory if it
-has a `compose.yml`. Use `--dir <path>` to point at one.
+directory whose `core/` or `app/` holds at least one service, falling back to
+the current directory if it has a `compose.yml`. Use `--dir <path>` to point at one.
 
 - **Generated file.** holo writes `compose.auto.yml` (keep it out of version
   control). It sets the stack's default network to `docker_network` and
   includes every enabled service: `core` first, then `app`, each sorted by
   path in byte order. A regular `.disabled` file in a service directory
   excludes it, and hidden directories are skipped.
-- **Network.** Every service joins the external network `docker_network`
-  (default `holo`). `holo docker up` creates it if it is missing; `down` leaves
-  it in place so other stacks and containers can share it.
+- **Network.** The stack's default network is the external network
+  `docker_network` (default `holo`), so every service that does not declare
+  its own `networks` joins it. `holo docker up` creates it if it is missing;
+  `down` leaves it in place so other stacks and containers can share it.
 - **Base file.** A `compose.yml` in the stack root is optional. When present it
   is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
-  settings while the generated network still applies.
+  settings while the generated network still applies. It must not configure
+  `networks.default` beyond its name; holo reports such settings as an error.
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
   as a file mount, so only its parent directory is created.

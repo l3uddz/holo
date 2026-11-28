@@ -4,6 +4,7 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use holo_config::Config;
+use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::compose;
@@ -34,8 +35,8 @@ impl<'a> Deployment<'a> {
     /// prunes.
     pub(crate) fn up(&self) -> Result<()> {
         self.generate()?;
+        self.prepare_host()?;
         self.ensure_network()?;
-        self.ensure_bind_mounts()?;
         self.login()?;
 
         info!("pulling images");
@@ -69,6 +70,7 @@ impl<'a> Deployment<'a> {
 
         info!("validating configuration");
         self.compose(["config", "--quiet"])?;
+        compose::check_default_network(&self.inspect()?)?;
 
         info!("configuration is valid");
         Ok(())
@@ -88,10 +90,16 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
+    /// Creates the network unless it exists. Listing (rather than inspecting)
+    /// tells "missing" apart from Docker being unreachable, which is an error.
     fn ensure_network(&self) -> Result<()> {
         let network = self.network.as_str();
-        let inspect = Cmd::new("docker", ["network", "inspect", network]).envs(&self.env);
-        if inspect.output(self.stack.root()).is_ok() {
+        let filter = format!("name=^{network}$");
+        let ids = Cmd::new("docker", ["network", "ls", "--quiet", "--filter", &filter])
+            .envs(&self.env)
+            .output(self.stack.root())?;
+
+        if !ids.trim().is_empty() {
             debug!("docker network {network} exists");
             return Ok(());
         }
@@ -100,27 +108,35 @@ impl<'a> Deployment<'a> {
         self.run(Cmd::new("docker", ["network", "create", network]))
     }
 
-    /// Creates missing bind-mount sources inside the data directory. If the
-    /// configuration cannot be inspected, this only warns, so a stack without
-    /// bind mounts still deploys; failing to create a path is an error.
-    fn ensure_bind_mounts(&self) -> Result<()> {
+    /// Checks the resolved configuration and creates missing bind-mount
+    /// sources inside the data directory. If the configuration cannot be
+    /// inspected this only warns, so a stack without bind mounts still
+    /// deploys; a conflicting network or a path that cannot be created is an
+    /// error.
+    fn prepare_host(&self) -> Result<()> {
+        let config = match self.inspect() {
+            Ok(config) => config,
+            Err(err) => {
+                warn!("skipping host checks: {err:#}; run `holo docker config` for details");
+                return Ok(());
+            }
+        };
+        compose::check_default_network(&config)?;
+
         info!(
             "ensuring bind-mount paths under {} exist",
             self.data_dir.display()
         );
+        mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))
+    }
 
-        let sources = compose::command(self.stack, ["config", "--format", "json"])
+    /// The resolved configuration. It may contain secrets, so it is never
+    /// logged or printed.
+    fn inspect(&self) -> Result<Value> {
+        let json = compose::command(self.stack, ["config", "--format", "json"])
             .envs(&self.env)
-            .output(self.stack.root())
-            .and_then(|json| mounts::bind_sources(&json, &self.data_dir));
-
-        match sources {
-            Ok(paths) => mounts::ensure(&paths),
-            Err(err) => {
-                warn!("skipping bind-mount check: {err:#}; run `holo docker config` for details");
-                Ok(())
-            }
-        }
+            .output(self.stack.root())?;
+        compose::parse_config(&json)
     }
 
     fn login(&self) -> Result<()> {

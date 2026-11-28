@@ -29,8 +29,10 @@ pub(crate) struct Stack {
 
 impl Stack {
     /// Uses `dir` when given. Otherwise searches upwards from `cwd` for a
-    /// directory with `core/` or `app/`, falling back to `cwd` itself when it
-    /// has a base `compose.yml` (a stack with no services yet).
+    /// directory whose `core/` or `app/` holds at least one service, falling
+    /// back to `cwd` itself when it has a base `compose.yml` (a stack with no
+    /// services yet). Requiring a service keeps unrelated `core/` or `app/`
+    /// directories, such as source folders, from being taken for a stack.
     pub(crate) fn locate(dir: Option<&Path>, cwd: &Path) -> Result<Self> {
         if let Some(dir) = dir {
             if !dir.is_dir() {
@@ -40,13 +42,13 @@ impl Stack {
         }
 
         cwd.ancestors()
-            .find(|candidate| has_groups(candidate))
+            .find(|candidate| has_services(candidate))
             .or_else(|| cwd.join(BASE_FILE).is_file().then_some(cwd))
             .map(|root| Self { root: root.into() })
             .with_context(|| {
                 format!(
-                    "no stack found in {} or its parents (expected a core/ or app/ directory); \
-                     use --dir",
+                    "no stack found in {} or its parents (expected core/<service>/compose.yml \
+                     or app/<service>/compose.yml); use --dir",
                     cwd.display()
                 )
             })
@@ -114,8 +116,11 @@ impl Stack {
     }
 }
 
-fn has_groups(dir: &Path) -> bool {
-    GROUPS.iter().any(|group| dir.join(group).is_dir())
+fn has_services(dir: &Path) -> bool {
+    let candidate = Stack { root: dir.into() };
+    candidate
+        .services()
+        .is_ok_and(|services| !services.is_empty())
 }
 
 /// A service directory with a `compose.yml`.
@@ -253,6 +258,15 @@ mod tests {
         assert!(stack.has_base_file());
         assert_eq!(stack.root(), tmp.path());
         assert!(stack.services().unwrap().is_empty());
+    }
+
+    #[test]
+    fn locate_ignores_group_dirs_without_services() {
+        let tmp = stack(&["core/worker"]);
+        let src = tmp.path().join("core/worker/src");
+        fs::create_dir_all(src.join("app/handlers")).unwrap();
+        let stack = Stack::locate(None, &src).unwrap();
+        assert_eq!(stack.root(), tmp.path());
     }
 
     #[test]
