@@ -8,7 +8,7 @@
 
 **Goals:**
 
-- Keep the generated file byte-identical for every service that has no local override, so the existing tests in `compose.rs` and `crates/holo/tests/cli.rs` stay valid without edits.
+- Keep the generated file byte-identical for every service that has no local override, so the existing rendered-output assertions in `compose.rs` and `crates/holo/tests/cli.rs` stay valid without edits.
 - Keep detection the same kind of check as `.disabled`: a regular file in the service directory.
 
 **Non-Goals:**

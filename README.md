@@ -179,8 +179,8 @@ directory, existing `.env` variables keep working because holo only adds
 under `/opt` are prepared as before. Run `holo docker config` to check the
 result before `holo docker up`.
 
-holo needs Docker Compose v2.20.0 or later for `include`; `!override` in a
-local override needs v2.24.4 or later.
+holo needs Docker Compose v2.20.0 or later for `include`. Every such version
+supports `!reset` in a local override; `!override` needs v2.24.4 or later.
 
 **Upgrading to local overrides.** holo now loads any `compose.local.yml` in a
 service directory. Before upgrading, rename or remove such files that are not
