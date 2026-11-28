@@ -32,7 +32,8 @@ pub(crate) fn bind_sources(config_json: &str, data_dir: &Path) -> Result<BTreeSe
 /// is treated as a file mount, so only its parent is created.
 pub(crate) fn ensure(paths: &BTreeSet<PathBuf>) -> Result<()> {
     for path in paths {
-        if path.is_dir() || path.is_file() {
+        // Anything already there (file, dir, socket, symlink) is left alone.
+        if fs::symlink_metadata(path).is_ok() {
             debug!("exists: {}", path.display());
             continue;
         }
@@ -84,6 +85,21 @@ mod tests {
     fn tolerates_configs_without_services() {
         assert!(bind_sources("{}", Path::new("/opt")).unwrap().is_empty());
         assert!(bind_sources("not json", Path::new("/opt")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn leaves_existing_special_files_alone() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("dangling");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+        ensure(&BTreeSet::from([link.clone()])).unwrap();
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
     }
 
     #[test]

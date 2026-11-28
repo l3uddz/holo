@@ -161,8 +161,12 @@ impl Docker<'_> {
 
     fn login(&self) -> Result<()> {
         let env_file = self.stack.root().join(".env");
-        let Some(credentials) = Credentials::resolve(&env_file, |key| std::env::var(key).ok())?
-        else {
+        let env = |key: &str| std::env::var(key).ok();
+        let current_user = || {
+            let user = Cmd::new("id", ["-un"]).output(self.stack.root()).ok()?;
+            Some(user.trim().to_owned())
+        };
+        let Some(credentials) = Credentials::resolve(&env_file, env, current_user)? else {
             info!("GHCR_TOKEN not set; skipping GHCR login");
             return Ok(());
         };

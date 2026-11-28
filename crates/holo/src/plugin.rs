@@ -6,8 +6,8 @@ use std::process::{Command, ExitCode, ExitStatus};
 
 use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
-use tracing::debug;
 use tracing::level_filters::LevelFilter;
+use tracing::{debug, trace};
 
 /// Variable telling plugins the log level holo runs at, such as `info`.
 const LOG_VAR: &str = "HOLO_LOG";
@@ -27,12 +27,13 @@ pub(crate) fn run(
         .with_context(|| format!("invalid command name {name:?}"))?;
     let program = format!("holo-{name}");
 
+    let mut env = config.exports();
+    env.push((LOG_VAR.to_owned(), level.to_string()));
     debug!("running plugin `{program}`");
-    let status = Command::new(&program)
-        .args(plugin_args)
-        .envs(config.exports())
-        .env(LOG_VAR, level.to_string())
-        .status();
+    for (name, value) in &env {
+        trace!("  with {name}={value}");
+    }
+    let status = Command::new(&program).args(plugin_args).envs(env).status();
     match status {
         Ok(status) => {
             debug!("`{program}` exited with {status}");

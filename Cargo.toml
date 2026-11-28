@@ -9,6 +9,21 @@ rust-version = "1.85"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/l3uddz/holo"
 
+[workspace.dependencies]
+holo-config = { path = "crates/holo-config", version = "0.1.0" }
+holo-docker = { path = "crates/holo-docker", version = "0.1.0" }
+anyhow = "1.0.105"
+assert_cmd = "2.2.2"
+clap = { version = "4.6.10", features = ["derive"] }
+clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
+dotenvy = "0.15.7"
+predicates = "3.1.4"
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+toml = "1.2.3"
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["ansi", "fmt", "std"] }
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "warn"

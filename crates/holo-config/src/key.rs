@@ -2,7 +2,7 @@
 //! `HOLO_*` variable each one is exported as.
 
 use std::net::IpAddr;
-use std::path::Path;
+use std::path::{Component, Path};
 
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
@@ -116,6 +116,11 @@ impl Key {
                     path.parent().is_some(),
                     "{name} cannot be the filesystem root"
                 );
+                ensure!(
+                    path.components()
+                        .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+                    "{name} cannot contain `..`"
+                );
             }
             Self::PublicIp | Self::LanIp => {
                 ensure!(
@@ -186,6 +191,7 @@ mod tests {
         let invalid = [
             (Key::DataDir, "relative"),
             (Key::DataDir, "/"),
+            (Key::DataDir, "/opt/.."),
             (Key::PublicIp, "nope"),
             (Key::PublicDomain, "bad_domain.com"),
             (Key::PublicDomain, "a..b"),

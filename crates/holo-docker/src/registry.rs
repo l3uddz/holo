@@ -17,27 +17,23 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    /// Reads `.env` at `path` (missing is fine). Each key is taken from `.env`
-    /// first, then from `fallback` (the process environment in production).
-    /// Returns `None` when no token is set.
+    /// Reads `.env` at `path` (missing is fine). `GHCR_TOKEN` and `GHCR_USER`
+    /// come from `.env` when non-empty there, else from `env` (the process
+    /// environment in production). Without `GHCR_USER`, the login user is
+    /// `current_user()`, like `whoami`. Returns `None` when no token is set.
     pub(crate) fn resolve(
         path: &Path,
-        fallback: impl Fn(&str) -> Option<String>,
+        env: impl Fn(&str) -> Option<String>,
+        current_user: impl FnOnce() -> Option<String>,
     ) -> Result<Option<Self>> {
         let dotenv = read_dotenv(path)?;
-        let get = |key: &str| {
-            dotenv
-                .get(key)
-                .cloned()
-                .or_else(|| fallback(key))
-                .filter(|value| !value.is_empty())
-        };
+        let non_empty = |value: Option<String>| value.filter(|value| !value.is_empty());
+        let get = |key: &str| non_empty(dotenv.get(key).cloned()).or_else(|| non_empty(env(key)));
         let Some(token) = get("GHCR_TOKEN") else {
             return Ok(None);
         };
         let user = get("GHCR_USER")
-            .or_else(|| get("USER"))
-            .or_else(|| get("LOGNAME"))
+            .or_else(|| non_empty(current_user()))
             .context("GHCR_TOKEN is set but GHCR_USER is not, and the current user is unknown")?;
         Ok(Some(Self { user, token }))
     }
@@ -114,10 +110,16 @@ mod tests {
         None
     }
 
+    fn no_user() -> Option<String> {
+        None
+    }
+
     #[test]
     fn reads_credentials_from_dotenv() {
         let (_tmp, path) = env_file("# c\nGHCR_USER=alice\nGHCR_TOKEN=\"secret\"\n");
-        let creds = Credentials::resolve(&path, no_env).unwrap().unwrap();
+        let creds = Credentials::resolve(&path, no_env, no_user)
+            .unwrap()
+            .unwrap();
         assert_eq!(creds.user(), "alice");
         assert_eq!(creds.token, "secret");
         assert!(!format!("{creds:?}").contains("secret"));
@@ -127,37 +129,49 @@ mod tests {
     #[test]
     fn missing_or_empty_token_skips_login() {
         let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=\n");
-        assert!(Credentials::resolve(&path, no_env).unwrap().is_none());
+        assert!(
+            Credentials::resolve(&path, no_env, no_user)
+                .unwrap()
+                .is_none()
+        );
         let missing = path.with_file_name("absent.env");
-        assert!(Credentials::resolve(&missing, no_env).unwrap().is_none());
+        assert!(
+            Credentials::resolve(&missing, no_env, no_user)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
-    fn falls_back_to_environment_and_current_user() {
-        let (_tmp, path) = env_file("GHCR_TOKEN=secret\n");
-        let env = |key: &str| (key == "USER").then(|| "bob".to_owned());
-        let creds = Credentials::resolve(&path, env).unwrap().unwrap();
-        assert_eq!(creds.user(), "bob");
+    fn falls_back_to_environment_then_current_user() {
+        let (_tmp, path) = env_file("GHCR_TOKEN=\nUSER=postgres\n");
+        let env = |key: &str| (key == "GHCR_TOKEN").then(|| "secret".to_owned());
+        let user = || Some("bob".to_owned());
+        let creds = Credentials::resolve(&path, env, user).unwrap().unwrap();
+        // An empty .env value falls through, and a stack's USER is ignored.
+        assert_eq!((creds.user(), creds.token.as_str()), ("bob", "secret"));
     }
 
     #[test]
     fn dotenv_wins_over_environment() {
         let (_tmp, path) = env_file("GHCR_TOKEN=file\nGHCR_USER=alice\n");
         let env = |_: &str| Some("env".to_owned());
-        let creds = Credentials::resolve(&path, env).unwrap().unwrap();
+        let creds = Credentials::resolve(&path, env, no_user).unwrap().unwrap();
         assert_eq!((creds.user(), creds.token.as_str()), ("alice", "file"));
     }
 
     #[test]
     fn unparsable_lines_are_skipped_without_exposing_them() {
         let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=secret\nBROKEN='secret\n");
-        let creds = Credentials::resolve(&path, no_env).unwrap().unwrap();
+        let creds = Credentials::resolve(&path, no_env, no_user)
+            .unwrap()
+            .unwrap();
         assert_eq!(creds.user(), "alice");
     }
 
     #[test]
     fn token_without_any_user_is_an_error() {
         let (_tmp, path) = env_file("GHCR_TOKEN=secret\n");
-        assert!(Credentials::resolve(&path, no_env).is_err());
+        assert!(Credentials::resolve(&path, no_env, no_user).is_err());
     }
 }

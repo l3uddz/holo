@@ -41,7 +41,9 @@ run = "actionlint"
 description = "Check the build on the minimum supported Rust version"
 run = '''
 msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
-rustup toolchain install "$msrv" --profile minimal --no-self-update
+case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
+rustup run "$msrv" rustc --version >/dev/null 2>&1 ||
+  rustup toolchain install "$msrv" --profile minimal --no-self-update
 cargo "+$msrv" check --workspace --all-targets --locked
 '''
 

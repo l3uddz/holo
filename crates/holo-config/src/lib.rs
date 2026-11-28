@@ -140,7 +140,7 @@ impl Config {
     ///
     /// Returns an error when the file or its directory cannot be written.
     pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
+        if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
         }

@@ -14,14 +14,17 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
-/// `login` stdin, and answers `compose config --format json` with one bind
-/// mount inside and one outside the data directory.
+/// `login` stdin, and answers `compose config --format json` with a resolved
+/// secret, a diagnostic quoting it, and one bind mount inside and one outside
+/// the data directory.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep '^HOLO_' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
-  *"config --format json"*) printf '{"services":{"a":{"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR" ;;
+  *"config --format json"*)
+    printf '{"services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
+    echo "diagnostic json-s3cret" >&2 ;;
 esac
 "#;
 
@@ -39,6 +42,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
         &[
             ("docker", FAKE_DOCKER),
             ("holo-hello", "#!/bin/sh\necho \"hello $*\"\nexit 3\n"),
+            ("holo-killed", "#!/bin/sh\nkill -TERM $$\n"),
             (
                 "holo-env",
                 "#!/bin/sh\necho \"$HOLO_LOG $HOLO_HOSTNAME $HOLO_DATA_DIR\"\n",
@@ -481,4 +485,41 @@ fn plugins_receive_preferences_and_log_level() {
         .assert()
         .success()
         .stdout("trace box /opt\n");
+}
+
+#[test]
+fn resolved_compose_config_never_reaches_the_output() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["-vv", "docker", "up"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("json-s3cret").not())
+        .stderr(predicate::str::contains("json-s3cret").not());
+}
+
+#[test]
+fn flags_after_the_plugin_name_go_to_the_plugin() {
+    Fixture::new()
+        .holo()
+        .args(["hello", "-v", "--help"])
+        .assert()
+        .code(3)
+        .stdout("hello -v --help\n");
+}
+
+#[test]
+fn plugin_killed_by_a_signal_exits_with_128_plus_signal() {
+    Fixture::new().holo().arg("killed").assert().code(128 + 15);
+}
+
+#[test]
+fn relative_config_path_is_saved_in_the_current_directory() {
+    let fx = Fixture::new();
+    fx.holo()
+        .env("HOLO_CONFIG", "holo.toml")
+        .args(["config", "set", "hostname", "box"])
+        .assert()
+        .success();
+    assert_eq!(fx.read("stack/holo.toml"), "hostname = \"box\"\n");
 }
