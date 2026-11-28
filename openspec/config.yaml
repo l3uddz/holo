@@ -1,0 +1,46 @@
+schema: spec-driven
+
+# Project context. Every OpenSpec agent reads it. AGENTS.md holds the full
+# repository rules; this lists the constraints that shape plans and specs.
+context: |
+  holo is an extensible server management CLI written in Rust. Built-in commands (`holo config`, `holo docker`, `holo stack`) are compiled in, and any other `holo <name>` runs a `holo-<name>` plugin from PATH.
+  Read AGENTS.md before planning. It maps the crates and gives the repository rules, which win over these lines.
+  The repository will become public. Never put hostnames, IP addresses, domains, usernames, tokens, or other details of a real deployment in an artifact. Use documentation values such as example.com and 192.0.2.0/24.
+  Existing stacks that use the core/* and app/* layout must keep deploying the same way once their preferences match. Behaviour that differs between hosts or stacks belongs in a `holo config` preference, not in hard-coded values. holo only adds HOLO_* variables and never sets a stack's own variable names.
+  Ingress is optional and chosen per stack and per service. A public service can sit behind a reverse proxy that reads container labels, such as caddy-docker-proxy. A private service can sit behind a Cloudflare tunnel with an access gateway in front, such as cloudflared with Dockflare. A stack may use either, both, or neither, so a plan never assumes one of them or makes it required.
+  holo drives the `docker` CLI and `docker compose` as subprocesses. It does not talk to the Docker API.
+  Tests need no Docker daemon and no network. The end-to-end tests put fake `docker` and plugin scripts on PATH and use a temporary HOLO_CONFIG.
+  Build what a current command needs. Future commands, such as `holo update`, `holo server up`, `holo backup`, and `holo restore`, stay on the README roadmap until a change plans them.
+  openspec/specs describes the current behaviour and follows the code. The designs in changes/archive are history and can be out of date.
+  Track work in GitHub issues of l3uddz/holo. Reference only real issues, and never invent an issue number.
+  Write every artifact in plain, simple English: short sentences, active voice, and one term for one thing.
+
+# Per-artifact rules.
+rules:
+  proposal:
+    - Name the GitHub issue that the change delivers, or say that there is none.
+    - State the non-goals.
+    - Say which commands, options, preferences (`holo config` keys and their HOLO_* variables), and generated files the change adds, changes, or removes.
+    - Say whether existing stacks deploy the same way after the change. If they do not, describe the migration note for the README.
+  specs:
+    - Describe observable behaviour only, such as command output on stdout, log lines on stderr, exit codes, the files holo writes, and the `docker` commands it runs. Do not name Rust functions, types, or modules.
+    - Give preferences with their defaults and HOLO_* variables, as the key list in holo-config sets them.
+  design:
+    - Name the crate and module that own each new responsibility. Add a crate only when a command or a shared concern needs one.
+    - Keep each production function at a cognitive complexity below 10. Return anyhow errors with context from libraries, and never panic in non-test code.
+    - Say how secrets stay out of logs, errors, and command output, for example by passing them on stdin.
+  tasks:
+    - 'Plan one commit for each task, with a subject in the Conventional Commits format of AGENTS.md: `<type>(<scope>)[!]: <summary>`, for example `fix(docker): keep the network on down`. Mark a breaking change with `!` and explain it in a `BREAKING CHANGE:` footer.'
+    - Add or update unit tests and the end-to-end tests in crates/holo/tests/cli.rs for every behaviour change.
+    - Include the updates of README.md for user-facing changes, and of AGENTS.md for new crates, modules, or rules.
+    - End with `mise run ci`.
+
+# Per-operation guidance.
+operations:
+  apply:
+    guidance:
+      - Check new behaviour with the tests and their fake `docker`. A real `docker compose config` check in a temporary stack is fine. Run no `docker` command that changes containers, images, or networks unless the maintainer asks for it.
+      - When the behaviour of the code differs from a spec, update the spec in the same branch.
+  archive:
+    guidance:
+      - Before archiving, sync the delta specs into openspec/specs, and check that openspec validate --all --strict passes.
