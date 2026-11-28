@@ -28,10 +28,7 @@ fn render<'a>(network: &str, enabled: impl IntoIterator<Item = &'a Service>) -> 
     let mut out =
         format!("{HEADER}networks:\n  default:\n    name: \"{network}\"\n    external: true\n");
 
-    let includes: Vec<String> = enabled
-        .into_iter()
-        .map(|service| format!("  - ./{}\n", service.compose_path()))
-        .collect();
+    let includes: Vec<String> = enabled.into_iter().map(include_entry).collect();
     if !includes.is_empty() {
         out.push_str("include:\n");
         out.push_str(&includes.concat());
@@ -40,18 +37,28 @@ fn render<'a>(network: &str, enabled: impl IntoIterator<Item = &'a Service>) -> 
     out
 }
 
+/// One include entry: the service's `compose.yml`, or a `path` list with its
+/// local override after it, so Compose merges the two into one service.
+fn include_entry(service: &Service) -> String {
+    let compose = service.compose_path();
+    match service.local_path() {
+        Some(local) => format!("  - path:\n      - ./{compose}\n      - ./{local}\n"),
+        None => format!("  - ./{compose}\n"),
+    }
+}
+
 /// Writes the generated file for `network` and the enabled services, and
-/// returns the ids of the included services.
-pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<String>> {
-    let services = stack.services()?;
-    let enabled: Vec<&Service> = services.iter().filter(|s| s.is_enabled()).collect();
+/// returns the included services.
+pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<Service>> {
+    let enabled: Vec<Service> = stack
+        .services()?
+        .into_iter()
+        .filter(Service::is_enabled)
+        .collect();
 
-    files::write_atomic(
-        &stack.root().join(AUTO_FILE),
-        &render(network, enabled.iter().copied()),
-    )?;
+    files::write_atomic(&stack.root().join(AUTO_FILE), &render(network, &enabled))?;
 
-    Ok(enabled.iter().map(|service| service.id()).collect())
+    Ok(enabled)
 }
 
 /// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
@@ -117,7 +124,7 @@ pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stack::SERVICE_FILE;
+    use crate::stack::{LOCAL_FILE, SERVICE_FILE};
     use std::fs;
     use tempfile::TempDir;
 
@@ -142,7 +149,11 @@ mod tests {
             &["app/plex"],
         );
 
-        let ids = generate(&stack, "holo").unwrap();
+        let ids: Vec<String> = generate(&stack, "holo")
+            .unwrap()
+            .iter()
+            .map(Service::id)
+            .collect();
 
         assert_eq!(ids, ["core/cloudflared", "core/redis", "app/dozzle"]);
         assert_eq!(
@@ -158,10 +169,28 @@ mod tests {
     fn renders_only_the_network_when_nothing_is_enabled() {
         let (tmp, stack) = stack_with(&["app/plex"], &["app/plex"]);
 
-        assert_eq!(generate(&stack, "edge").unwrap(), Vec::<String>::new());
+        assert!(generate(&stack, "edge").unwrap().is_empty());
         assert_eq!(
             fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
             format!("{HEADER}networks:\n  default:\n    name: \"edge\"\n    external: true\n")
+        );
+    }
+
+    #[test]
+    fn includes_a_local_override_after_the_service_file() {
+        let (tmp, stack) = stack_with(&["core/redis", "app/web", "app/off"], &["app/off"]);
+        fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
+        fs::write(tmp.path().join("app/off").join(LOCAL_FILE), "").unwrap();
+
+        generate(&stack, "holo").unwrap();
+
+        assert_eq!(
+            fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
+            format!(
+                "{HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
+                 include:\n  - ./core/redis/compose.yml\n  \
+                 - path:\n      - ./app/web/compose.yml\n      - ./app/web/compose.local.yml\n"
+            )
         );
     }
 
