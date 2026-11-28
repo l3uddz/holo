@@ -219,6 +219,28 @@ fn docker_config_generates_includes_and_validates() {
 }
 
 #[test]
+fn docker_config_includes_a_local_override_after_the_service_file() {
+    let fx = Fixture::new();
+    fx.write("stack/core/redis/compose.local.yml", "services: {}\n");
+    fx.holo()
+        .args(["-v", "docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "include core/redis (+ compose.local.yml)",
+        ))
+        .stderr(predicate::str::contains("include core/cloudflared\n"));
+    assert_eq!(
+        fx.read("stack/compose.auto.yml"),
+        format!(
+            "{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
+             include:\n  - ./core/cloudflared/compose.yml\n  \
+             - path:\n      - ./core/redis/compose.yml\n      - ./core/redis/compose.local.yml\n"
+        )
+    );
+}
+
+#[test]
 fn docker_uses_the_configured_network_and_an_existing_base_file() {
     let fx = Fixture::new();
     fx.set("docker_network", "cloudflared");
