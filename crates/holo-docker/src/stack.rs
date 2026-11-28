@@ -215,6 +215,9 @@ pub(crate) struct Service {
     group: Group,
     name: String,
     dir: PathBuf,
+    /// Whether a regular `compose.local.yml` was found when the service was
+    /// discovered, so everything that uses it sees the same answer.
+    local: bool,
 }
 
 impl Service {
@@ -234,10 +237,12 @@ impl Service {
             return Ok(None);
         }
 
+        let local = dir.join(LOCAL_FILE).is_file();
         Ok(Some(Self {
             group,
             name: name.to_owned(),
             dir,
+            local,
         }))
     }
 
@@ -252,12 +257,9 @@ impl Service {
     }
 
     /// Path of the service's local override relative to the stack root, when
-    /// it is a regular file.
+    /// it is a regular file or a symlink to one.
     pub(crate) fn local_path(&self) -> Option<String> {
-        self.dir
-            .join(LOCAL_FILE)
-            .is_file()
-            .then(|| format!("{}/{LOCAL_FILE}", self.id()))
+        self.local.then(|| format!("{}/{LOCAL_FILE}", self.id()))
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -480,6 +482,23 @@ mod tests {
         assert_eq!(local("web").as_deref(), Some("app/web/compose.local.yml"));
         assert_eq!(local("plain"), None);
         assert_eq!(local("odd"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_local_file_overrides_like_its_target() {
+        let tmp = stack(&["app/web", "app/dangling"]);
+        fs::write(tmp.path().join("web.local.yml"), "").unwrap();
+        let link = |service: &str, target: &str| {
+            let path = tmp.path().join(service).join(LOCAL_FILE);
+            std::os::unix::fs::symlink(tmp.path().join(target), path).unwrap();
+        };
+        link("app/web", "web.local.yml");
+        link("app/dangling", "missing.yml");
+        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+
+        assert!(stack.find("web").unwrap().local_path().is_some());
+        assert_eq!(stack.find("dangling").unwrap().local_path(), None);
     }
 
     #[test]
