@@ -87,7 +87,7 @@
   - `service-management`.
 
   Add `service-ingress` to the capability list in AGENTS.md. Verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the service ingress specs`
-- [ ] 6.2 Run `mise run ci` and verify that it passes. No commit.
+- [x] 6.2 Run `mise run ci` and verify that it passes. No commit.
 
 ## Workflow follow-up
 
