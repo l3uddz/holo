@@ -1,0 +1,249 @@
+//! The config file: location, parsing and rendering.
+//!
+//! The file holds one `key = "value"` line per preference and an optional
+//! `[stacks]` table of registered Docker stacks (`name = "/path"`).
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Component, Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail, ensure};
+
+use crate::key::{Key, is_simple_name};
+
+/// Table of registered stacks.
+const STACKS: &str = "stacks";
+
+/// Everything the file stores.
+#[derive(Debug, Default)]
+pub(crate) struct Contents {
+    pub(crate) values: BTreeMap<Key, String>,
+    pub(crate) stacks: BTreeMap<String, PathBuf>,
+}
+
+/// Reads `path`; a missing file is empty.
+pub(crate) fn read(path: &Path) -> Result<Contents> {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
+    };
+    parse(&text).with_context(|| format!("invalid config {}", path.display()))
+}
+
+/// Writes `contents` to `path` atomically, via a temporary file and rename.
+pub(crate) fn write(path: &Path, contents: &Contents) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    let text = render(contents)?;
+    let mut tmp = path.to_path_buf().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
+    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
+}
+
+fn parse(text: &str) -> Result<Contents> {
+    let table: toml::Table = toml::from_str(text)?;
+    let mut contents = Contents::default();
+    for (name, value) in table {
+        if name == STACKS {
+            contents.stacks = parse_stacks(value)?;
+            continue;
+        }
+        let key = Key::from_name(&name).with_context(|| format!("unknown key `{name}`"))?;
+        let value = scalar(&name, value)?;
+        key.validate(&value)?;
+        contents.values.insert(key, value);
+    }
+    Ok(contents)
+}
+
+fn scalar(name: &str, value: toml::Value) -> Result<String> {
+    match value {
+        toml::Value::String(value) => Ok(value),
+        toml::Value::Integer(value) => Ok(value.to_string()),
+        other => bail!("`{name}` must be a string, not {}", other.type_str()),
+    }
+}
+
+fn parse_stacks(value: toml::Value) -> Result<BTreeMap<String, PathBuf>> {
+    let toml::Value::Table(table) = value else {
+        bail!("`{STACKS}` must be a table of name = \"/path\"");
+    };
+    let mut stacks = BTreeMap::new();
+    for (name, path) in table {
+        let toml::Value::String(path) = path else {
+            bail!(
+                "`{STACKS}.{name}` must be a string, not {}",
+                path.type_str()
+            );
+        };
+        let path = PathBuf::from(path);
+        validate_stack(&name, &path)?;
+        check_unique(&stacks, &name, &path)?;
+        stacks.insert(name, path);
+    }
+    Ok(stacks)
+}
+
+/// Fails when `path`, or its directory name, is already used by another
+/// stack. Compose names a project after its directory, so two stacks with
+/// the same directory name would remove each other's containers.
+pub(crate) fn check_unique(
+    stacks: &BTreeMap<String, PathBuf>,
+    name: &str,
+    path: &Path,
+) -> Result<()> {
+    for (other, other_path) in stacks {
+        ensure!(
+            other_path != path,
+            "{} is already registered as `{other}`",
+            path.display()
+        );
+        ensure!(
+            other_path.file_name() != path.file_name(),
+            "stack `{name}` ({}) and stack `{other}` ({}) would both be Compose project `{}`; \
+             rename one directory",
+            path.display(),
+            other_path.display(),
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    Ok(())
+}
+
+/// Checks a stack registration: a simple name and an absolute UTF-8 path.
+pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
+    ensure!(
+        is_simple_name(name),
+        "stack name `{name}` must start with a letter or digit and contain only letters, \
+         digits, '_', '.' and '-'"
+    );
+    ensure!(path.is_absolute(), "stack `{name}` path must be absolute");
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+        "stack `{name}` path must not contain `.` or `..`"
+    );
+    ensure!(path.to_str().is_some(), "stack `{name}` path must be UTF-8");
+    Ok(())
+}
+
+fn render(contents: &Contents) -> Result<String> {
+    let mut table = toml::Table::new();
+    for (key, value) in &contents.values {
+        table.insert(key.name().to_owned(), value.clone().into());
+    }
+    if !contents.stacks.is_empty() {
+        let stacks: toml::Table = contents
+            .stacks
+            .iter()
+            .map(|(name, path)| (name.clone(), path.display().to_string().into()))
+            .collect();
+        table.insert(STACKS.to_owned(), stacks.into());
+    }
+    toml::to_string(&table).context("failed to serialize config")
+}
+
+/// `$HOLO_CONFIG`, else `$XDG_CONFIG_HOME/holo/config.toml`, else
+/// `$HOME/.config/holo/config.toml`.
+///
+/// # Errors
+///
+/// Returns an error when none of those variables is set.
+pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+    let non_empty = |name: &str| {
+        var(name)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+    };
+    if let Some(path) = non_empty("HOLO_CONFIG") {
+        return Ok(path);
+    }
+    let base = non_empty("XDG_CONFIG_HOME")
+        .or_else(|| non_empty("HOME").map(|home| home.join(".config")))
+        .context("cannot locate the config file: set HOLO_CONFIG or HOME")?;
+    Ok(base.join("holo").join("config.toml"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_path_precedence() {
+        let vars = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        assert_eq!(
+            default_path(vars(&[("HOLO_CONFIG", "/x.toml"), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/x.toml")
+        );
+        assert_eq!(
+            default_path(vars(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/xdg/holo/config.toml")
+        );
+        assert_eq!(
+            default_path(vars(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/h/.config/holo/config.toml")
+        );
+        assert!(default_path(vars(&[])).is_err());
+    }
+
+    #[test]
+    fn round_trips_values_and_stacks() {
+        let text = "data_dir = \"/srv\"\n\n[stacks]\nedge = \"/srv/stacks/edge\"\n";
+        let contents = parse(text).unwrap();
+        assert_eq!(
+            contents.values.get(&Key::DataDir).map(String::as_str),
+            Some("/srv")
+        );
+        assert_eq!(contents.stacks["edge"], PathBuf::from("/srv/stacks/edge"));
+        assert_eq!(render(&contents).unwrap(), text);
+    }
+
+    #[test]
+    fn round_trips_dotted_names_and_unusual_paths() {
+        let mut contents = Contents::default();
+        contents.values.insert(Key::Uid, "1000".to_owned());
+        contents.stacks.insert(
+            "prod.eu".to_owned(),
+            PathBuf::from("/srv/my \"stacks\"/prod.eu"),
+        );
+        let reparsed = parse(&render(&contents).unwrap()).unwrap();
+        assert_eq!(reparsed.stacks, contents.stacks);
+        assert_eq!(reparsed.values, contents.values);
+    }
+
+    #[test]
+    fn stack_paths_must_be_strings() {
+        let err = parse("[stacks]\nedge = 1\n").unwrap_err().to_string();
+        assert!(
+            err.contains("`stacks.edge` must be a string, not integer"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_stacks() {
+        for text in [
+            "stacks = \"x\"\n",
+            "[stacks]\nedge = \"relative\"\n",
+            "[stacks]\n\"-bad\" = \"/srv\"\n",
+            "[stacks]\nedge = 1\n",
+            "[stacks]\nedge = \"/srv/x/../edge\"\n",
+            "[stacks]\na = \"/srv/edge\"\nb = \"/srv/edge\"\n",
+            "[stacks]\na = \"/srv/a/prod\"\nb = \"/srv/b/prod\"\n",
+        ] {
+            assert!(parse(text).is_err(), "{text}");
+        }
+    }
+}

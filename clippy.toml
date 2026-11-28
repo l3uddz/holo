@@ -1,0 +1,6 @@
+# Keep every function below a cognitive complexity of 10.
+cognitive-complexity-threshold = 9
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

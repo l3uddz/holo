@@ -1,0 +1,84 @@
+//! `holo`: an extensible server management CLI.
+//!
+//! Built-in subcommands are compiled in. Any other subcommand `holo <name>`
+//! runs an external plugin, `holo-<name>`, found on `PATH`.
+
+mod plugin;
+
+use std::ffi::OsString;
+use std::io::{self, IsTerminal as _};
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use clap_verbosity_flag::{InfoLevel, Verbosity};
+use holo_config::Config;
+use tracing::error;
+use tracing::level_filters::LevelFilter;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "holo",
+    version,
+    about = "Extensible server management CLI",
+    after_help = "Other commands run the `holo-<name>` plugin from PATH, e.g. `holo foo` runs `holo-foo`."
+)]
+struct Cli {
+    #[command(flatten)]
+    verbosity: Verbosity<InfoLevel>,
+
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+enum Command {
+    /// Show or change host preferences exported as HOLO_* variables
+    Config(holo_config::ConfigArgs),
+
+    /// Manage a Docker Compose stack of core/* and app/* services
+    Docker(holo_docker::DockerArgs),
+
+    /// Register Docker stacks so commands can target them by name
+    Stack(holo_docker::StackArgs),
+
+    #[command(external_subcommand)]
+    Plugin(Vec<OsString>),
+}
+
+fn main() -> ExitCode {
+    let cli = Cli::parse();
+    let level = cli.verbosity.tracing_level_filter();
+    init_logging(level);
+    run(cli.command, level).unwrap_or_else(|err| {
+        error!("{err:#}");
+        ExitCode::FAILURE
+    })
+}
+
+fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
+    let config = Config::load()?;
+    match command {
+        Command::Config(args) => holo_config::run(&args, config)?,
+        Command::Docker(args) => holo_docker::run(&args, &config)?,
+        Command::Stack(args) => holo_docker::run_stack(&args, config)?,
+        Command::Plugin(command_line) => return plugin::run(&command_line, &config, level),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Logs go to stderr so stdout stays clean for command output. Timestamps
+/// and targets are shown only at debug and trace.
+fn init_logging(level: LevelFilter) {
+    let detailed = level >= LevelFilter::DEBUG;
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(io::stderr)
+        .with_ansi(io::stderr().is_terminal())
+        .with_target(detailed);
+    if detailed {
+        builder.init();
+    } else {
+        builder.without_time().init();
+    }
+}

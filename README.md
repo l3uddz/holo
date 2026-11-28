@@ -1,0 +1,208 @@
+# holo
+
+An extensible server management CLI, written in Rust.
+
+```sh
+holo config set public_domain example.com   # host preferences
+holo docker new app whoami --image traefik/whoami:v1.10   # add a service
+holo docker up                              # deploy the stack you are in
+holo stack add ~/stacks/media               # register a stack by name
+holo docker up --all                        # deploy every registered stack
+holo <name> ...                             # runs the holo-<name> plugin from PATH
+```
+
+## Install
+
+```sh
+cargo install --git https://github.com/l3uddz/holo --locked holo
+```
+
+From a checkout: `mise run install` (or `cargo install --path crates/holo --locked`).
+
+## Logging
+
+Logs go to stderr at `info` by default, with a line for each step. `-v` adds
+debug output (every command holo runs), `-vv` adds trace output (exported
+variables), and `-q` shows warnings and errors only. Command output such as
+`holo docker ls` goes to stdout.
+
+## Host preferences: `holo config`
+
+Preferences are stored in `~/.config/holo/config.toml` (`$XDG_CONFIG_HOME` is
+honoured, and `$HOLO_CONFIG` overrides the path).
+
+```sh
+holo config                       # list keys, variables and values
+holo config set lan_ip 192.0.2.10
+holo config get data_dir
+holo config unset lan_ip
+holo config path
+```
+
+| Key | Variable | Default | Meaning |
+| --- | --- | --- | --- |
+| `data_dir` | `HOLO_DATA_DIR` | `/opt` | Host directory for persistent app data |
+| `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
+| `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
+| `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |
+| `lan_ip` | `HOLO_LAN_IP` | | LAN or private-network IP address |
+| `hostname` | `HOLO_HOSTNAME` | | Short name of this host |
+| `timezone` | `HOLO_TIMEZONE` | | IANA time zone, such as `Europe/London` |
+| `user` | `HOLO_USER` | | User that owns app data |
+| `uid` | `HOLO_UID` | | UID that containers run as |
+| `gid` | `HOLO_GID` | | GID that containers run as |
+
+Values are validated when set. Every command that holo runs (`docker` and
+plugins) receives them as the variables above. A non-empty variable that is
+already set in the environment overrides the file everywhere, including holo's
+own use of `data_dir`, so `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
+works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
+
+## Docker stacks: `holo docker`
+
+A stack is a directory with service directories under `core/` and `app/`:
+
+```text
+stack/
+├── compose.yml              # optional: extra shared settings
+├── .env                     # optional: stack variables
+├── core/<service>/compose.yml
+└── app/<service>/compose.yml
+```
+
+| Command | What it does |
+| --- | --- |
+| `holo docker up` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, prune unused images |
+| `holo docker down` | Generate the Compose file and `down --remove-orphans` (the network is kept) |
+| `holo docker config` | Generate the Compose file and validate with `docker compose config --quiet` |
+| `holo docker ls` | List services and whether they are enabled |
+| `holo docker enable <service>` | Remove the service's `.disabled` marker |
+| `holo docker disable <service>` | Create the service's `.disabled` marker |
+| `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
+
+holo finds the stack by searching upwards from the current directory for a
+directory whose `core/` or `app/` holds at least one service, falling back to
+the current directory if it has a `compose.yml`. Use `--dir <path>` to point at one,
+or `--stack <name>` / `--all` for registered stacks (see below).
+
+- **Generated files.** holo writes `compose.auto.yml` and
+  `compose.auto.labels.yml`; keep `compose.auto*.yml` out of version control.
+  `compose.auto.yml` sets the stack's default network to `docker_network` and
+  includes every enabled service: `core` first, then `app`, each sorted by
+  path in byte order. A regular `.disabled` file in a service directory
+  excludes it, and hidden directories are skipped.
+- **Network.** The stack's default network is the external network
+  `docker_network` (default `holo`), so every service that does not declare
+  its own `networks` joins it. `holo docker up` creates it if it is missing;
+  `down` leaves it in place so other stacks and containers can share it.
+- **Labels.** Every service gets `holo.managed=true` and
+  `holo.stack=<stack directory name>`, merged with its own labels, and the
+  network holo creates gets `holo.managed=true`. Find them with, for example,
+  `docker ps --filter label=holo.stack=mystack`. The labels cover every
+  service Compose resolves, including those behind any profile; if they
+  cannot be listed, holo warns and continues without labels. Stack directory
+  names must be UTF-8.
+- **Base file.** A `compose.yml` in the stack root is optional. When present it
+  is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
+  settings while the generated network still applies. It must not configure
+  `networks.default` beyond its name; holo reports such settings as an error.
+- **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
+  are created. A missing path whose last component contains a dot is treated
+  as a file mount, so only its parent directory is created.
+- **GHCR login.** When `GHCR_TOKEN` is set in the stack's `.env` (or the
+  environment), holo runs `docker login ghcr.io` as `GHCR_USER` (default: the
+  current user), passing the token on stdin.
+- **Secrets.** holo never prints `docker compose config` output, discards its
+  diagnostics during bind-mount inspection, and never shows unparsable `.env`
+  lines. `holo docker config` passes Compose's own error messages through so
+  you can fix them; like `docker compose` itself, those can quote values.
+- **Variables.** Compose files and `.env` files can use the `HOLO_*`
+  preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
+  `${HOLO_DATA_DIR}/redis:/data` in a volume.
+
+### Adding a service: `holo docker new`
+
+`holo docker new app whoami --image traefik/whoami:v1.10` creates
+`app/whoami/compose.yml` from holo's opinionated template: the container runs
+as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
+`${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Compose stops with a
+hint such as `run holo config set uid <uid>` until those preferences are set.
+The file is yours to edit afterwards; holo still adds its labels and network
+when it deploys. Names use lowercase letters, digits, `_` and `-`, and an
+existing service is never overwritten.
+
+### Several stacks: `holo stack`
+
+Each stack is its own directory and Compose project. Register stacks to use
+them by name from anywhere:
+
+```sh
+holo stack add                      # the stack in the current directory
+holo stack add ~/stacks/media --name media
+holo stack ls
+holo stack rm media                 # unregisters; files are left alone
+```
+
+| Option | Applies to |
+| --- | --- |
+| `--stack <name>`, `-s <name>` | every `holo docker` command |
+| `--all` | `up`, `down`, `config` and `ls`, one stack after another, stopping at the first failure |
+
+holo never searches downwards for stacks, so `holo docker up` in a directory
+that is not inside a stack fails and lists the registered names instead of
+deploying anything unexpected. Registered stacks are stored in the
+`[stacks]` table of the config file. Stacks share `docker_network` and
+`data_dir`, so give services distinct names across stacks.
+
+### Adopting an existing stack
+
+A stack that already uses this layout needs no changes beyond matching
+preferences. For example, if its containers share a pre-created network named
+`edge`, run `holo config set docker_network edge`; holo then generates that
+network instead of `holo`. The Compose project name still comes from the stack
+directory, existing `.env` variables keep working because holo only adds
+`HOLO_*` variables, and with the default `data_dir` of `/opt`, bind mounts
+under `/opt` are prepared as before. Run `holo docker config` to check the
+result before `holo docker up`.
+
+## Plugins
+
+`holo <name> [args...]` runs `holo-<name> [args...]` from `PATH` when `<name>`
+is not a built-in command, like `git` and `cargo` subcommands. Plugins can be
+written in any language. They inherit the environment plus:
+
+- the `HOLO_*` preferences listed above, and
+- `HOLO_LOG`: holo's log level (`off`, `error`, `warn`, `info`, `debug` or `trace`).
+
+holo exits with the plugin's exit code. Plugin names may contain only ASCII
+letters, digits, `-` and `_`.
+
+## Roadmap
+
+- `holo update`: self-update to the latest release (needs a release pipeline
+  that publishes checksummed binaries).
+- `holo server up`: host maintenance such as package updates.
+- `holo backup`: btrfs snapshot of `data_dir`, archive to tar, upload to
+  Google Drive and remove the snapshot, with no container downtime.
+- `holo restore`: restore from such a backup.
+- Community templates for `holo docker new`, for services that need more
+  than the built-in template.
+
+## Development
+
+Tasks are defined in [mise.toml](mise.toml) and CI runs the same ones:
+
+```sh
+mise run check   # fmt, clippy, docs, typos, actionlint
+mise run test
+mise run deny    # advisories, licenses, bans, sources
+mise run msrv    # build on the minimum supported Rust version
+mise run ci      # all of the above
+```
+
+See [AGENTS.md](AGENTS.md) for the architecture and contribution rules.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
+[MIT license](LICENSE-MIT), at your option.

@@ -1,0 +1,228 @@
+//! The set of supported preferences: names, defaults, validation and the
+//! `HOLO_*` variable each one is exported as.
+
+use std::net::IpAddr;
+use std::path::{Component, Path};
+
+use anyhow::{Result, ensure};
+use clap::ValueEnum;
+use clap::builder::PossibleValue;
+
+/// A host preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Key {
+    /// Host directory for persistent app data.
+    DataDir,
+    /// Docker network that stack containers join.
+    DockerNetwork,
+    /// Public DNS domain for service hostnames.
+    PublicDomain,
+    /// Public IP address of this host.
+    PublicIp,
+    /// LAN or private-network IP address of this host.
+    LanIp,
+    /// Short name of this host.
+    Hostname,
+    /// IANA time zone, such as `Europe/London`.
+    Timezone,
+    /// User that owns app data.
+    User,
+    /// UID that containers run as.
+    Uid,
+    /// GID that containers run as.
+    Gid,
+}
+
+impl Key {
+    /// Every key, in display order.
+    pub const ALL: [Self; 10] = [
+        Self::DataDir,
+        Self::DockerNetwork,
+        Self::PublicDomain,
+        Self::PublicIp,
+        Self::LanIp,
+        Self::Hostname,
+        Self::Timezone,
+        Self::User,
+        Self::Uid,
+        Self::Gid,
+    ];
+
+    /// Name in the config file and on the command line.
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::DataDir => "data_dir",
+            Self::DockerNetwork => "docker_network",
+            Self::PublicDomain => "public_domain",
+            Self::PublicIp => "public_ip",
+            Self::LanIp => "lan_ip",
+            Self::Hostname => "hostname",
+            Self::Timezone => "timezone",
+            Self::User => "user",
+            Self::Uid => "uid",
+            Self::Gid => "gid",
+        }
+    }
+
+    fn description(self) -> &'static str {
+        match self {
+            Self::DataDir => "Host directory for persistent app data",
+            Self::DockerNetwork => "Docker network that stack containers join",
+            Self::PublicDomain => "Public DNS domain for service hostnames",
+            Self::PublicIp => "Public IP address of this host",
+            Self::LanIp => "LAN or private-network IP address of this host",
+            Self::Hostname => "Short name of this host",
+            Self::Timezone => "IANA time zone, such as Europe/London",
+            Self::User => "User that owns app data",
+            Self::Uid => "UID that containers run as",
+            Self::Gid => "GID that containers run as",
+        }
+    }
+
+    /// Variable the value is exported as, such as `HOLO_DATA_DIR`.
+    #[must_use]
+    pub fn env_var(self) -> String {
+        format!("HOLO_{}", self.name().to_ascii_uppercase())
+    }
+
+    /// Value used when the key is not set.
+    #[must_use]
+    pub fn default_value(self) -> Option<&'static str> {
+        match self {
+            Self::DataDir => Some("/opt"),
+            Self::DockerNetwork => Some("holo"),
+            _ => None,
+        }
+    }
+
+    /// Finds a key by [`Key::name`].
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|key| key.name() == name)
+    }
+
+    /// Checks that `value` is acceptable for this key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error describing why the value is invalid.
+    pub fn validate(self, value: &str) -> Result<()> {
+        let name = self.name();
+        ensure!(!value.is_empty(), "{name} cannot be empty");
+        ensure!(
+            !value.chars().any(char::is_whitespace),
+            "{name} cannot contain whitespace"
+        );
+        match self {
+            Self::DataDir => {
+                let path = Path::new(value);
+                ensure!(path.is_absolute(), "{name} must be an absolute path");
+                ensure!(
+                    path.parent().is_some(),
+                    "{name} cannot be the filesystem root"
+                );
+                ensure!(
+                    path.components()
+                        .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+                    "{name} cannot contain `..`"
+                );
+            }
+            Self::DockerNetwork => ensure!(
+                is_simple_name(value),
+                "{name} must start with a letter or digit and contain only letters, digits, \
+                 '_', '.' and '-'"
+            ),
+            Self::PublicIp | Self::LanIp => {
+                ensure!(
+                    value.parse::<IpAddr>().is_ok(),
+                    "{name} must be an IP address"
+                );
+            }
+            Self::PublicDomain | Self::Hostname => ensure!(
+                is_dns_name(value),
+                "{name} must contain only letters, digits, '-' and '.'"
+            ),
+            Self::Uid | Self::Gid => {
+                ensure!(value.parse::<u32>().is_ok(), "{name} must be a number");
+            }
+            Self::Timezone | Self::User => {}
+        }
+        Ok(())
+    }
+}
+
+/// Docker network and stack names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub(crate) fn is_simple_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn is_dns_name(value: &str) -> bool {
+    value.split('.').all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    })
+}
+
+impl ValueEnum for Key {
+    fn value_variants<'a>() -> &'a [Self] {
+        &Self::ALL
+    }
+
+    fn to_possible_value(&self) -> Option<PossibleValue> {
+        Some(PossibleValue::new(self.name()).help(self.description()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_round_trip_and_map_to_env_vars() {
+        for key in Key::ALL {
+            assert_eq!(Key::from_name(key.name()), Some(key));
+        }
+        assert_eq!(Key::DataDir.env_var(), "HOLO_DATA_DIR");
+        assert_eq!(Key::PublicDomain.env_var(), "HOLO_PUBLIC_DOMAIN");
+        assert_eq!(Key::from_name("nope"), None);
+    }
+
+    #[test]
+    fn validates_values() {
+        let valid = [
+            (Key::DataDir, "/srv/data"),
+            (Key::DockerNetwork, "cloud_flared.net-1"),
+            (Key::PublicIp, "203.0.113.7"),
+            (Key::LanIp, "fd00::1"),
+            (Key::PublicDomain, "example.com"),
+            (Key::Hostname, "server-1"),
+            (Key::Timezone, "Europe/London"),
+            (Key::Uid, "1000"),
+        ];
+        for (key, value) in valid {
+            assert!(key.validate(value).is_ok(), "{key:?}={value}");
+        }
+        let invalid = [
+            (Key::DataDir, "relative"),
+            (Key::DataDir, "/"),
+            (Key::DockerNetwork, "-net"),
+            (Key::DockerNetwork, "net:x"),
+            (Key::DataDir, "/opt/.."),
+            (Key::PublicIp, "nope"),
+            (Key::PublicDomain, "bad_domain.com"),
+            (Key::PublicDomain, "a..b"),
+            (Key::Hostname, "-x"),
+            (Key::Uid, "-1"),
+            (Key::User, "a b"),
+            (Key::Timezone, ""),
+        ];
+        for (key, value) in invalid {
+            assert!(key.validate(value).is_err(), "{key:?}={value}");
+        }
+    }
+}

@@ -1,0 +1,65 @@
+# Developer tasks. CI runs the same tasks: `mise run ci` mirrors the pipeline.
+[tools]
+actionlint = "1.7.12"
+cargo-deny = "0.22.1"
+taplo = "0.10.0"
+typos = "1.52.2"
+
+[tasks.fmt]
+description = "Format Rust (rustfmt) and TOML (taplo) files"
+run = ["cargo fmt --all", "taplo fmt"]
+
+[tasks."fmt:check"]
+description = "Check Rust and TOML formatting"
+run = ["cargo fmt --all --check", "taplo fmt --check"]
+
+[tasks.lint]
+description = "Run clippy with warnings as errors"
+run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
+
+[tasks.test]
+description = "Run all tests"
+run = "cargo test --workspace --locked"
+
+[tasks.doc]
+description = "Build docs with warnings as errors"
+env = { RUSTDOCFLAGS = "-D warnings" }
+run = "cargo doc --workspace --no-deps --locked"
+
+[tasks.deny]
+description = "Check advisories, licenses, bans and sources"
+run = "cargo deny check"
+
+[tasks.typos]
+description = "Check spelling"
+run = "typos"
+
+[tasks.actionlint]
+description = "Lint GitHub Actions workflows"
+run = "actionlint"
+
+[tasks.msrv]
+description = "Check the build on the minimum supported Rust version"
+run = '''
+msrv=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)
+case "$msrv" in *.*.*) ;; *) msrv="$msrv.0" ;; esac
+rustup run "$msrv" rustc --version >/dev/null 2>&1 ||
+  rustup toolchain install "$msrv" --profile minimal --no-self-update
+cargo "+$msrv" check --workspace --all-targets --locked
+'''
+
+[tasks.check]
+description = "Static checks: format, lint, docs, spelling, workflows"
+depends = ["fmt:check", "lint", "doc", "typos", "actionlint"]
+
+[tasks.ci]
+description = "Everything CI runs"
+depends = ["check", "test", "deny", "msrv"]
+
+[tasks.build]
+description = "Build an optimized binary"
+run = "cargo build --release --locked"
+
+[tasks.install]
+description = "Install holo into ~/.cargo/bin"
+run = "cargo install --path crates/holo --locked"
