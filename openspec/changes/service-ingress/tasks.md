@@ -61,7 +61,7 @@
 
 ## 5. Documentation
 
-- [ ] 5.1 Update README.md:
+- [x] 5.1 Update README.md:
   - a "Tunnel ingress" section covering the labels, the route rules, the tunnel network, host mode, own Dockflare labels, the skip cases, and turning a route off with `compose.local.yml`;
   - `compose.auto.ingress.yml` under generated files;
   - the `holo docker new` options;

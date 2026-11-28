@@ -90,7 +90,9 @@ the current directory if it has a `compose.yml`. Use `--dir <path>` to point at 
 or `--stack <name>` / `--all` for registered stacks (see below).
 
 - **Generated files.** holo writes `compose.auto.yml` and
-  `compose.auto.labels.yml`; keep `compose.auto*.yml` out of version control.
+  `compose.auto.labels.yml`, and `compose.auto.ingress.yml` when a service
+  gets a tunnel route (see below); keep `compose.auto*.yml` out of version
+  control.
   `compose.auto.yml` sets the stack's default network to `docker_network` and
   includes every enabled service: `core` first, then `app`, each sorted by
   path in byte order. A regular `.disabled` file in a service directory
@@ -143,14 +145,64 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
 `${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Its hostname is
 `whoami.internal`, the name other containers on the stack's network use to
-reach it. Compose stops with a
-hint such as `run holo config set uid <uid>` until those preferences are set.
-The file is yours to edit afterwards; holo still adds its labels and network
-when it deploys. For changes on one host only, use a `compose.local.yml` next
-to it (see local overrides above). Names must be lowercase DNS labels (letters, digits and `-`,
-at most 63 characters, starting and ending with a letter or digit), so
-`<name>.internal` is a valid hostname, and an existing service is never
-overwritten.
+reach it. Compose stops with a hint such as `run holo config set uid <uid>`
+until those preferences are set. The file is yours to edit afterwards; holo
+still adds its labels and network when it deploys. For changes on one host
+only, use a `compose.local.yml` next to it (see local overrides above).
+
+Names must be lowercase DNS labels (letters, digits and `-`, at most 63
+characters, starting and ending with a letter or digit), so `<name>.internal`
+is a valid hostname. An existing service is never overwritten.
+
+Add `--public` or `--private` with `--port <port>` to give the new service a
+tunnel route: `holo docker new app whoami --image traefik/whoami:v1.10
+--public --port 80` writes the `holo.ingress` and `holo.port` labels described
+below.
+
+### Tunnel ingress
+
+A service can be reachable through a Cloudflare tunnel run by
+[Dockflare](https://github.com/ChrispyBacon-dev/DockFlare). Ingress is
+optional: a stack can route any, all or none of its services, and a host
+without a tunnel simply deploys them without routes. A service asks for a
+route with two labels in its own Compose file:
+
+```yaml
+services:
+  whoami:
+    labels:
+      holo.ingress: public   # public, private or none
+      holo.port: "80"        # the container port
+```
+
+On `holo docker up` and `holo docker config`, holo reads the resolved
+configuration and writes `compose.auto.ingress.yml` for each such service:
+
+- `dockflare.hostname` is `<service>.<public_domain>`, such as
+  `whoami.example.com`;
+- `dockflare.service` is `http://<hostname>:<port>`, using the service's own
+  `hostname` (such as `whoami.internal`) or else its service name;
+- `dockflare.access.groups` is `dockflare_public_group` for `public` and
+  `dockflare_private_group` for `private`. The defaults are Dockflare's
+  built-in `public-default-bypass` and `authenticated-default` policies; a
+  custom group must exist in Dockflare;
+- the service joins `tunnel_network` (default `holo_tunnel`), which `up`
+  creates if it is missing, and keeps its default network. If
+  `tunnel_network` is the same as `docker_network`, holo uses the stack's
+  default network instead;
+- `holo.ingress.hostname` records the route on the container, so
+  `docker ps --filter label=holo.ingress.hostname` lists routed containers.
+
+A service on `network_mode: host` is routed to `http://<lan_ip>:<port>` and
+gets no network. A service that sets its own `dockflare.*` labels, for
+example for path rules, keeps them: holo only adds the tunnel network.
+
+holo never fails a command over a route. It logs and skips the route when
+`public_domain` is unset, when `holo.ingress` or `holo.port` is invalid, when
+the service name is not a valid hostname or is used by another registered
+stack, when the service uses another `network_mode`, and when a host-mode
+service has no `lan_ip`. To turn a route off on one host, set
+`holo.ingress: none` in that service's `compose.local.yml`.
 
 ### Several stacks: `holo stack`
 
@@ -220,10 +272,10 @@ letters, digits, `-` and `_`.
 - `holo restore`: restore from such a backup.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
-- Optional ingress for each service: public routes through a reverse proxy
-  driven by container labels (such as caddy-docker-proxy), and private routes
-  through a Cloudflare tunnel with an access gateway (such as cloudflared with
-  Dockflare). A stack can use either, both, or neither.
+- More ingress: a `holo docker new` template that sets up Dockflare and
+  cloudflared, and `direct` routes through Caddy with DNS-only Cloudflare
+  records for traffic that must not pass through the tunnel, such as media
+  streaming. Every kind stays optional.
 
 ## Development
 
