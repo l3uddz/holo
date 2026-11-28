@@ -153,10 +153,12 @@ impl Config {
     ///
     /// # Errors
     ///
-    /// Returns an error when the name is invalid or taken, or the path is not
-    /// absolute UTF-8.
+    /// Returns an error when the name is invalid or taken, the path is not
+    /// clean, absolute UTF-8, or the path or its directory name is already
+    /// registered.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
         file::validate_stack(name, path)?;
+        file::check_unique(&self.stacks, name, path)?;
         ensure!(
             !self.stacks.contains_key(name),
             "a stack named `{name}` is already registered"
@@ -296,6 +298,8 @@ mod tests {
         config.add_stack("edge", Path::new("/srv/edge")).unwrap();
         assert!(config.add_stack("edge", Path::new("/srv/other")).is_err());
         assert!(config.add_stack("rel", Path::new("relative")).is_err());
+        assert!(config.add_stack("same", Path::new("/srv/edge")).is_err());
+        assert!(config.add_stack("clash", Path::new("/other/edge")).is_err());
         config.save().unwrap();
 
         let mut reloaded = Config::load_from(path, no_env).unwrap();

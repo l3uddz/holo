@@ -797,3 +797,52 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
         .failure()
         .stderr(predicate::str::contains("already exists"));
 }
+
+#[test]
+fn stack_options_conflict_even_at_different_levels() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["docker", "--all", "config", "--dir", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "only one of --dir, --stack and --all",
+        ));
+    assert!(!fx.path("stack/compose.auto.yml").exists());
+}
+
+#[test]
+fn up_all_stops_at_a_moved_stack_after_earlier_stacks() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fs::rename(fx.path("stack"), fx.path("moved")).unwrap();
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["docker", "config", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("registered stack `stack`"));
+    // `second` (at other/) comes first and was processed.
+    assert!(fx.path("other/compose.auto.yml").is_file());
+}
+
+#[test]
+fn stacks_with_the_same_directory_name_cannot_both_register() {
+    let fx = Fixture::new();
+    fx.write("a/prod/core/web/compose.yml", "services: {}\n");
+    fx.write("b/prod/core/web/compose.yml", "services: {}\n");
+    let add = |dir: &str, name: &str| {
+        let mut cmd = fx.holo();
+        cmd.current_dir(fx.tmp.path())
+            .args(["stack", "add", dir, "--name", name]);
+        cmd
+    };
+    add("a/prod", "alpha").assert().success();
+    add("b/prod", "beta")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "would both be Compose project `prod`",
+        ));
+}

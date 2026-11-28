@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
@@ -73,14 +73,40 @@ fn parse_stacks(value: toml::Value) -> Result<BTreeMap<String, PathBuf>> {
     let toml::Value::Table(table) = value else {
         bail!("`{STACKS}` must be a table of name = \"/path\"");
     };
-    table
-        .into_iter()
-        .map(|(name, path)| {
-            let path = PathBuf::from(scalar(&format!("{STACKS}.{name}"), path)?);
-            validate_stack(&name, &path)?;
-            Ok((name, path))
-        })
-        .collect()
+    let mut stacks = BTreeMap::new();
+    for (name, path) in table {
+        let path = PathBuf::from(scalar(&format!("{STACKS}.{name}"), path)?);
+        validate_stack(&name, &path)?;
+        check_unique(&stacks, &name, &path)?;
+        stacks.insert(name, path);
+    }
+    Ok(stacks)
+}
+
+/// Fails when `path`, or its directory name, is already used by another
+/// stack. Compose names a project after its directory, so two stacks with
+/// the same directory name would remove each other's containers.
+pub(crate) fn check_unique(
+    stacks: &BTreeMap<String, PathBuf>,
+    name: &str,
+    path: &Path,
+) -> Result<()> {
+    for (other, other_path) in stacks {
+        ensure!(
+            other_path != path,
+            "{} is already registered as `{other}`",
+            path.display()
+        );
+        ensure!(
+            other_path.file_name() != path.file_name(),
+            "stack `{name}` ({}) and stack `{other}` ({}) would both be Compose project `{}`; \
+             rename one directory",
+            path.display(),
+            other_path.display(),
+            path.file_name().unwrap_or_default().to_string_lossy()
+        );
+    }
+    Ok(())
 }
 
 /// Checks a stack registration: a simple name and an absolute UTF-8 path.
@@ -91,6 +117,11 @@ pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
          digits, '_', '.' and '-'"
     );
     ensure!(path.is_absolute(), "stack `{name}` path must be absolute");
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+        "stack `{name}` path must not contain `.` or `..`"
+    );
     ensure!(path.to_str().is_some(), "stack `{name}` path must be UTF-8");
     Ok(())
 }
@@ -180,6 +211,9 @@ mod tests {
             "[stacks]\nedge = \"relative\"\n",
             "[stacks]\n\"-bad\" = \"/srv\"\n",
             "[stacks]\nedge = 1\n",
+            "[stacks]\nedge = \"/srv/x/../edge\"\n",
+            "[stacks]\na = \"/srv/edge\"\nb = \"/srv/edge\"\n",
+            "[stacks]\na = \"/srv/a/prod\"\nb = \"/srv/b/prod\"\n",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }

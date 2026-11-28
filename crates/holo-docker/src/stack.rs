@@ -172,9 +172,20 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Resolves `.` and `..` by path text, as a shell's `cd` does, so symlinked
-/// directories keep the name the user gave them.
-pub(crate) fn normalize(path: &Path) -> PathBuf {
+/// `path` without `.` and `..`, keeping symlinked names where that is safe:
+/// the textual form is used only when it is the same directory as `path`
+/// (as a shell's `cd` would resolve it); otherwise the fully resolved path.
+pub(crate) fn clean(path: &Path) -> PathBuf {
+    let lexical = normalize(path);
+    if same_dir(&lexical, path) {
+        lexical
+    } else {
+        path.canonicalize().unwrap_or(lexical)
+    }
+}
+
+/// Resolves `.` and `..` by path text.
+fn normalize(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
         match component {
@@ -390,6 +401,28 @@ mod tests {
             PathBuf::from("/srv/stacks/b")
         );
         assert_eq!(normalize(Path::new("/../srv")), PathBuf::from("/srv"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clean_follows_the_filesystem_when_dot_dot_crosses_a_symlink() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("physical/child")).unwrap();
+        fs::create_dir_all(tmp.path().join("physical/target")).unwrap();
+        fs::create_dir_all(tmp.path().join("target")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("physical/child"), tmp.path().join("alias"))
+            .unwrap();
+        let real = tmp.path().canonicalize().unwrap();
+
+        // alias/.. is physical/, not the directory holding `alias`.
+        assert_eq!(
+            clean(&tmp.path().join("alias/../target")),
+            real.join("physical/target")
+        );
+        assert_eq!(
+            clean(&tmp.path().join("./target/")),
+            tmp.path().join("target")
+        );
     }
 
     #[test]

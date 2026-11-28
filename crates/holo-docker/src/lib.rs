@@ -31,7 +31,7 @@ pub use crate::stacks::{StackArgs, run_stack};
 
 use crate::deploy::Deployment;
 use crate::stack::{Group, Stack};
-use crate::target::Target;
+use crate::target::{Selected, Target};
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
@@ -84,20 +84,17 @@ enum DockerCommand {
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let cwd = stack::logical_cwd()?;
-    let stacks = args.target.resolve(config, &cwd)?;
-    for stack in &stacks {
-        debug!("stack root: {}", stack.root().display());
-    }
+    let selected = args.target.resolve(config, &cwd)?;
 
     match &args.command {
-        DockerCommand::Up => each(&stacks, |stack| Deployment::new(stack, config).up()),
-        DockerCommand::Down => each(&stacks, |stack| Deployment::new(stack, config).down()),
-        DockerCommand::Config => each(&stacks, |stack| Deployment::new(stack, config).config()),
-        DockerCommand::Ls => list(&stacks),
-        DockerCommand::Enable { service } => set_enabled(single(args, &stacks)?, service, true),
-        DockerCommand::Disable { service } => set_enabled(single(args, &stacks)?, service, false),
+        DockerCommand::Up => each(selected, |stack| Deployment::new(stack, config).up()),
+        DockerCommand::Down => each(selected, |stack| Deployment::new(stack, config).down()),
+        DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
+        DockerCommand::Ls => list(selected),
+        DockerCommand::Enable { service } => set_enabled(&single(args, selected)?, service, true),
+        DockerCommand::Disable { service } => set_enabled(&single(args, selected)?, service, false),
         DockerCommand::New { group, name, image } => {
-            new_service(single(args, &stacks)?, *group, name, image)
+            new_service(&single(args, selected)?, *group, name, image)
         }
     }
 }
@@ -112,30 +109,37 @@ fn new_service(stack: &Stack, group: Group, name: &str, image: &str) -> Result<(
 }
 
 /// The one stack a command that changes files works on.
-fn single<'a>(args: &DockerArgs, stacks: &'a [Stack]) -> Result<&'a Stack> {
-    match stacks {
-        [stack] if !args.target.is_all() => Ok(stack),
+fn single(args: &DockerArgs, selected: Vec<Selected>) -> Result<Stack> {
+    let mut selected = selected.into_iter();
+    match (selected.next(), selected.next()) {
+        (Some(stack), None) if !args.target.is_all() => stack.open(),
         _ => bail!("this command changes one stack; choose it with --stack <name> or --dir"),
     }
 }
 
-/// Runs `step` for each stack in turn, stopping at the first failure.
-fn each(stacks: &[Stack], step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
-    for stack in stacks {
+/// Runs `step` for each stack in turn, opening each when its turn comes and
+/// stopping at the first failure.
+fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
+    let several = selected.len() > 1;
+    for stack in selected {
+        let stack = stack.open()?;
         let name = stack.name()?;
-        if stacks.len() > 1 {
+        debug!("stack root: {}", stack.root().display());
+        if several {
             info!("stack {name}");
         }
-        step(stack).with_context(|| format!("stack {name}"))?;
+        step(&stack).with_context(|| format!("stack {name}"))?;
     }
     Ok(())
 }
 
 /// Lists services; with several stacks each id is prefixed by its stack.
-fn list(stacks: &[Stack]) -> Result<()> {
+fn list(selected: Vec<Selected>) -> Result<()> {
+    let several = selected.len() > 1;
     let mut out = io::stdout().lock();
-    for stack in stacks {
-        let prefix = if stacks.len() > 1 {
+    for stack in selected {
+        let stack = stack.open()?;
+        let prefix = if several {
             format!("{}:", stack.name()?)
         } else {
             String::new()

@@ -3,12 +3,12 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Result, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
 use tracing::info;
 
-use crate::stack::{Stack, logical_cwd, normalize};
+use crate::stack::{Stack, clean, logical_cwd};
 
 /// Arguments for `holo stack`.
 #[derive(Debug, Args)]
@@ -52,7 +52,7 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
 }
 
 fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
-    let stack = Stack::locate(Some(&normalize(&logical_cwd()?.join(dir))), dir)?;
+    let stack = Stack::locate(Some(&clean(&logical_cwd()?.join(dir))), dir)?;
     ensure!(
         stack.has_base_file() || !stack.services()?.is_empty(),
         "{} is not a stack: it has no core/<service>/compose.yml, app/<service>/compose.yml \
@@ -61,10 +61,6 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
     );
 
     let path = stack.root().to_path_buf();
-    if let Some((existing, _)) = config.stacks().iter().find(|(_, other)| **other == path) {
-        bail!("{} is already registered as `{existing}`", path.display());
-    }
-
     let name = match name {
         Some(name) => name.to_owned(),
         None => stack.name()?,
