@@ -97,7 +97,9 @@ impl<'a> Deployment<'a> {
     fn label_services(&self) -> Result<()> {
         labels::remove(self.stack)?;
 
-        let listed = compose::command(self.stack, ["config", "--services"])
+        // `--profile *` lists services behind every profile, so they are
+        // labelled too when a later command enables their profile.
+        let listed = compose::command(self.stack, ["--profile", "*", "config", "--services"])
             .envs(&self.env)
             .output(self.stack.root());
         let names: Vec<String> = match listed {
@@ -113,11 +115,7 @@ impl<'a> Deployment<'a> {
         };
 
         labels::write(self.stack, &names)?;
-        debug!(
-            "labelled {} service(s) for stack {}",
-            names.len(),
-            self.stack.name()
-        );
+        debug!("labelled {} service(s)", names.len());
         Ok(())
     }
 

@@ -94,9 +94,10 @@ the current directory if it has a `compose.yml`. Use `--dir <path>` to point at 
 - **Labels.** Every service gets `holo.managed=true` and
   `holo.stack=<stack directory name>`, merged with its own labels, and the
   network holo creates gets `holo.managed=true`. Find them with, for example,
-  `docker ps --filter label=holo.stack=mystack`. The labels come from the
-  service names that `docker compose config --services` resolves; if that
-  fails, holo warns and continues without labels.
+  `docker ps --filter label=holo.stack=mystack`. The labels cover every
+  service Compose resolves, including those behind any profile; if they
+  cannot be listed, holo warns and continues without labels. Stack directory
+  names must be UTF-8.
 - **Base file.** A `compose.yml` in the stack root is optional. When present it
   is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
   settings while the generated network still applies. It must not configure

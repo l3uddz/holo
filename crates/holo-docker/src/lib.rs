@@ -10,6 +10,7 @@
 mod compose;
 mod deploy;
 mod exec;
+mod files;
 mod labels;
 mod mounts;
 mod registry;

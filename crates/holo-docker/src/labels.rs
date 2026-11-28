@@ -12,6 +12,7 @@ use std::io::ErrorKind;
 use anyhow::{Context as _, Result};
 
 use crate::compose::HEADER;
+use crate::files;
 use crate::stack::Stack;
 
 /// Generated override file; keep it out of version control.
@@ -29,9 +30,7 @@ pub(crate) fn write(stack: &Stack, services: &[String]) -> Result<()> {
     if services.is_empty() {
         return Ok(());
     }
-    let path = stack.root().join(FILE);
-    fs::write(&path, render(&stack.name(), services))
-        .with_context(|| format!("failed to write {}", path.display()))
+    files::write_atomic(&stack.root().join(FILE), &render(&stack.name()?, services))
 }
 
 /// Removes the override file, so a stale one never names removed services.
@@ -59,9 +58,10 @@ fn render(stack_name: &str, services: &[String]) -> String {
     out
 }
 
-/// A JSON string is a valid YAML double-quoted scalar.
+/// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
+/// as `$$` so it is never interpolated, and a JSON string is valid YAML.
 fn quote(value: &str) -> String {
-    serde_json::Value::from(value).to_string()
+    serde_json::Value::from(value.replace('$', "$$")).to_string()
 }
 
 #[cfg(test)]
@@ -79,6 +79,11 @@ mod tests {
                  \"web\":\n    labels:\n      holo.managed: \"true\"\n      holo.stack: \"my \\\"stack\\\"\"\n"
             )
         );
+    }
+
+    #[test]
+    fn dollar_signs_are_not_interpolated() {
+        assert_eq!(quote("a${SECRET}b"), "\"a$${SECRET}b\"");
     }
 
     #[test]

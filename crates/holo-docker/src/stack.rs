@@ -59,15 +59,17 @@ impl Stack {
     }
 
     /// The stack root's directory name, as used for the Compose project.
-    pub(crate) fn name(&self) -> String {
+    /// Names that are not UTF-8 are an error, so distinct stacks never share
+    /// a name.
+    pub(crate) fn name(&self) -> Result<String> {
         let root = self
             .root
             .canonicalize()
             .unwrap_or_else(|_| self.root.clone());
-        root.file_name().map_or_else(
-            || root.display().to_string(),
-            |name| name.to_string_lossy().into_owned(),
-        )
+        let name = root.file_name().unwrap_or(root.as_os_str());
+        name.to_str()
+            .map(str::to_owned)
+            .with_context(|| format!("stack directory name is not UTF-8: {}", root.display()))
     }
 
     /// Whether the stack has a hand-written base `compose.yml`.

@@ -212,7 +212,7 @@ fn docker_config_generates_includes_and_validates() {
     );
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --services\n\
+        "compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n"
     );
@@ -229,8 +229,9 @@ fn docker_uses_the_configured_network_and_an_existing_base_file() {
             .contains("    name: \"cloudflared\"\n")
     );
     assert!(
-        fx.read("docker.log")
-            .starts_with("compose -f compose.yml -f compose.auto.yml config --services\n")
+        fx.read("docker.log").starts_with(
+            "compose -f compose.yml -f compose.auto.yml --profile * config --services\n"
+        )
     );
 }
 
@@ -244,7 +245,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::contains("skipping GHCR login"));
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --services\n\
+        "compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo\n\
@@ -338,7 +339,7 @@ fn docker_down_removes_orphans() {
     fx.holo().args(["docker", "down"]).assert().success();
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --services\n\
+        "compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml down --remove-orphans\n"
     );
 }

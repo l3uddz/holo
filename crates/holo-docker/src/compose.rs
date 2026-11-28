@@ -6,12 +6,11 @@
 //! on the network, and the generated labels file (see [`crate::labels`]) is
 //! loaded last.
 
-use std::fs;
-
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
 
 use crate::exec::Cmd;
+use crate::files;
 use crate::labels;
 use crate::stack::{BASE_FILE, Service, Stack};
 
@@ -47,9 +46,10 @@ pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<String>> {
     let services = stack.services()?;
     let enabled: Vec<&Service> = services.iter().filter(|s| s.is_enabled()).collect();
 
-    let path = stack.root().join(AUTO_FILE);
-    fs::write(&path, render(network, enabled.iter().copied()))
-        .with_context(|| format!("failed to write {}", path.display()))?;
+    files::write_atomic(
+        &stack.root().join(AUTO_FILE),
+        &render(network, enabled.iter().copied()),
+    )?;
 
     Ok(enabled.iter().map(|service| service.id()).collect())
 }
@@ -112,6 +112,7 @@ pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>
 mod tests {
     use super::*;
     use crate::stack::SERVICE_FILE;
+    use std::fs;
     use tempfile::TempDir;
 
     fn stack_with(services: &[&str], disabled: &[&str]) -> (TempDir, Stack) {
