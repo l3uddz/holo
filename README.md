@@ -81,8 +81,9 @@ holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
 the current directory if it has a `compose.yml`. Use `--dir <path>` to point at one.
 
-- **Generated file.** holo writes `compose.auto.yml` (keep it out of version
-  control). It sets the stack's default network to `docker_network` and
+- **Generated files.** holo writes `compose.auto.yml` and
+  `compose.auto.labels.yml`; keep `compose.auto*.yml` out of version control.
+  `compose.auto.yml` sets the stack's default network to `docker_network` and
   includes every enabled service: `core` first, then `app`, each sorted by
   path in byte order. A regular `.disabled` file in a service directory
   excludes it, and hidden directories are skipped.
@@ -90,6 +91,12 @@ the current directory if it has a `compose.yml`. Use `--dir <path>` to point at 
   `docker_network` (default `holo`), so every service that does not declare
   its own `networks` joins it. `holo docker up` creates it if it is missing;
   `down` leaves it in place so other stacks and containers can share it.
+- **Labels.** Every service gets `holo.managed=true` and
+  `holo.stack=<stack directory name>`, merged with its own labels, and the
+  network holo creates gets `holo.managed=true`. Find them with, for example,
+  `docker ps --filter label=holo.stack=mystack`. The labels come from the
+  service names that `docker compose config --services` resolves; if that
+  fails, holo warns and continues without labels.
 - **Base file.** A `compose.yml` in the stack root is optional. When present it
   is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
   settings while the generated network still applies. It must not configure

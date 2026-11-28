@@ -58,6 +58,18 @@ impl Stack {
         &self.root
     }
 
+    /// The stack root's directory name, as used for the Compose project.
+    pub(crate) fn name(&self) -> String {
+        let root = self
+            .root
+            .canonicalize()
+            .unwrap_or_else(|_| self.root.clone());
+        root.file_name().map_or_else(
+            || root.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        )
+    }
+
     /// Whether the stack has a hand-written base `compose.yml`.
     pub(crate) fn has_base_file(&self) -> bool {
         self.root.join(BASE_FILE).is_file()

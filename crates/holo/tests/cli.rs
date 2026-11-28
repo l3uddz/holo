@@ -23,18 +23,22 @@ env | grep '^HOLO_' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.
 case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
-  "network create"*) echo "$3" >> "$HOLO_TEST_DIR/networks" ;;
+  "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *"config --format json"*)
     printf '{"services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
 esac
 "#;
 
-/// Fake `docker` whose `pull` fails; it prints no config, so the bind-mount
-/// check is skipped.
+/// Fake `docker` whose `pull` and service listing fail; it prints no config,
+/// so labels and host checks are skipped.
 const FAILING_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
-case "$*" in *pull*) exit 7 ;; esac
+case "$*" in
+  *pull*) exit 7 ;;
+  *"config --services"*) exit 1 ;;
+esac
 "#;
 
 /// First line of every generated `compose.auto.yml`.
@@ -208,8 +212,9 @@ fn docker_config_generates_includes_and_validates() {
     );
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --quiet\n\
-         compose -f compose.auto.yml config --format json\n"
+        "compose -f compose.auto.yml config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n"
     );
 }
 
@@ -225,7 +230,7 @@ fn docker_uses_the_configured_network_and_an_existing_base_file() {
     );
     assert!(
         fx.read("docker.log")
-            .starts_with("compose -f compose.yml -f compose.auto.yml config --quiet\n")
+            .starts_with("compose -f compose.yml -f compose.auto.yml config --services\n")
     );
 }
 
@@ -239,11 +244,12 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::contains("skipping GHCR login"));
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml config --format json\n\
+        "compose -f compose.auto.yml config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
          network ls --format {{.Name}}\n\
-         network create holo\n\
-         compose -f compose.auto.yml pull\n\
-         compose -f compose.auto.yml up -d --remove-orphans\n\
+         network create --label holo.managed=true holo\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml pull\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans\n\
          image prune -a -f\n"
     );
 
@@ -332,7 +338,8 @@ fn docker_down_removes_orphans() {
     fx.holo().args(["docker", "down"]).assert().success();
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml down --remove-orphans\n"
+        "compose -f compose.auto.yml config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml down --remove-orphans\n"
     );
 }
 
@@ -591,4 +598,39 @@ fn docker_up_fails_without_creating_a_network_when_docker_is_unreachable() {
         .failure()
         .stderr(predicate::str::contains("network ls"));
     assert!(!fx.read("docker.log").contains("network create"));
+}
+
+#[test]
+fn docker_labels_every_service_with_the_stack_name() {
+    let fx = Fixture::new();
+    fx.holo().args(["docker", "config"]).assert().success();
+    let labels = fx.read("stack/compose.auto.labels.yml");
+    for service in ["cloudflared", "redis"] {
+        assert!(
+            labels.contains(&format!("  \"{service}\":\n    labels:\n")),
+            "{labels}"
+        );
+    }
+    assert_eq!(
+        labels.matches("holo.managed: \"true\"").count(),
+        2,
+        "{labels}"
+    );
+    assert_eq!(
+        labels.matches("holo.stack: \"stack\"").count(),
+        2,
+        "{labels}"
+    );
+}
+
+#[test]
+fn docker_skips_labels_when_services_cannot_be_listed() {
+    let fx = Fixture::new().with_bin("failing-pull");
+    fx.write("stack/compose.auto.labels.yml", "stale");
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not labelling containers"));
+    assert!(!fx.path("stack/compose.auto.labels.yml").exists());
 }

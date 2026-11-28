@@ -3,12 +3,14 @@
 //!
 //! holo generates `compose.auto.yml` with the configured Docker network and an
 //! include per enabled service, layered over an optional hand-written
-//! `compose.yml`. `docker` runs with the host preferences from `holo config`
+//! `compose.yml`, and labels every service and the network it creates with
+//! `holo.*` labels. `docker` runs with the host preferences from `holo config`
 //! exported as `HOLO_*` variables.
 
 mod compose;
 mod deploy;
 mod exec;
+mod labels;
 mod mounts;
 mod registry;
 mod stack;

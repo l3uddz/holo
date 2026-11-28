@@ -12,8 +12,8 @@ Cargo workspace; run commands from the repository root.
   list of keys, defaults and validation; add new preferences there.
 - `crates/holo-docker`: `holo docker`. `stack.rs` finds the stack and its
   services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `registry.rs` handles GHCR login, `deploy.rs` runs the
-  `up`/`down`/`config` steps, and `exec.rs` runs `docker`.
+  bind-mount paths, `registry.rs` handles GHCR login, `labels.rs` writes the
+  `holo.*` labels override, `deploy.rs` runs the `up`/`down`/`config` steps, and `exec.rs` runs `docker`.
 
 Each built-in command is its own crate exposing a clap `Args` type and a
 `run` function, and the binary wires them together. Shared concerns live in

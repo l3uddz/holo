@@ -9,6 +9,7 @@ use tracing::{debug, info, warn};
 
 use crate::compose;
 use crate::exec::Cmd;
+use crate::labels;
 use crate::mounts;
 use crate::registry::Credentials;
 use crate::stack::Stack;
@@ -87,6 +88,36 @@ impl<'a> Deployment<'a> {
         for id in ids {
             debug!("  include {id}");
         }
+        self.label_services()
+    }
+
+    /// Regenerates the labels file from the service names Compose resolves.
+    /// If they cannot be listed this only warns: commands still run, and
+    /// `config` then shows Compose's own error.
+    fn label_services(&self) -> Result<()> {
+        labels::remove(self.stack)?;
+
+        let listed = compose::command(self.stack, ["config", "--services"])
+            .envs(&self.env)
+            .output(self.stack.root());
+        let names: Vec<String> = match listed {
+            Ok(out) => out
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Err(err) => {
+                warn!("not labelling containers: {err:#}");
+                return Ok(());
+            }
+        };
+
+        labels::write(self.stack, &names)?;
+        debug!(
+            "labelled {} service(s) for stack {}",
+            names.len(),
+            self.stack.name()
+        );
         Ok(())
     }
 
@@ -105,7 +136,11 @@ impl<'a> Deployment<'a> {
         }
 
         info!("creating docker network {network}");
-        self.run(Cmd::new("docker", ["network", "create", network]))
+        let label = format!("{}=true", labels::MANAGED);
+        self.run(Cmd::new(
+            "docker",
+            ["network", "create", "--label", &label, network],
+        ))
     }
 
     /// Checks the resolved configuration and creates missing bind-mount
