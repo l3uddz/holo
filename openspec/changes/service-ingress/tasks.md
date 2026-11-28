@@ -25,7 +25,7 @@
 
 ## 3. Wire routes into the commands
 
-- [ ] 3.1 In `deploy.rs`:
+- [x] 3.1 In `deploy.rs`:
   - Remove the old ingress file in `generate()`.
   - Write the file from the resolved configuration in `prepare_host` (`up`) and `config`.
   - Run `config --quiet` again in `config` when a route was wired.

@@ -1,15 +1,17 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
+use std::collections::BTreeSet;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use holo_config::Config;
+use holo_config::{Config, Key};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::compose;
 use crate::exec::Cmd;
 use crate::ghcr::Credentials;
+use crate::ingress::{self, Plan, Settings};
 use crate::labels;
 use crate::mounts;
 use crate::stack::{LOCAL_FILE, Stack};
@@ -20,6 +22,31 @@ pub(crate) struct Deployment<'a> {
     env: Vec<(String, String)>,
     data_dir: PathBuf,
     network: String,
+    ingress: IngressPrefs,
+    /// Service names that another registered stack also uses.
+    taken: BTreeSet<String>,
+}
+
+/// The preferences tunnel routes depend on.
+struct IngressPrefs {
+    domain: Option<String>,
+    lan_ip: Option<String>,
+    tunnel_network: String,
+    public_group: String,
+    private_group: String,
+}
+
+impl IngressPrefs {
+    fn new(config: &Config) -> Self {
+        let get = |key| config.get(key).map(str::to_owned);
+        Self {
+            domain: get(Key::PublicDomain),
+            lan_ip: get(Key::LanIp),
+            tunnel_network: get(Key::TunnelNetwork).unwrap_or_default(),
+            public_group: get(Key::DockflarePublicGroup).unwrap_or_default(),
+            private_group: get(Key::DockflarePrivateGroup).unwrap_or_default(),
+        }
+    }
 }
 
 impl<'a> Deployment<'a> {
@@ -29,6 +56,8 @@ impl<'a> Deployment<'a> {
             env: config.exports(),
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
+            ingress: IngressPrefs::new(config),
+            taken: BTreeSet::new(),
         }
     }
 
@@ -36,8 +65,8 @@ impl<'a> Deployment<'a> {
     /// prunes.
     pub(crate) fn up(&self) -> Result<()> {
         self.generate()?;
-        self.prepare_host()?;
-        self.ensure_network()?;
+        let tunnel = self.prepare_host()?;
+        self.ensure_networks(tunnel)?;
         self.login()?;
 
         info!("pulling images");
@@ -71,13 +100,20 @@ impl<'a> Deployment<'a> {
 
         info!("validating configuration");
         self.compose(["config", "--quiet"])?;
-        compose::check_default_network(&self.inspect()?)?;
+        let resolved = self.inspect()?;
+        compose::check_default_network(&resolved)?;
+        if !self.wire_ingress(&resolved)?.is_empty() {
+            info!("validating configuration with tunnel routes");
+            self.compose(["config", "--quiet"])?;
+        }
 
         info!("configuration is valid");
         Ok(())
     }
 
     fn generate(&self) -> Result<()> {
+        // A stale ingress file would feed holo's own labels back to it.
+        ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
         info!(
             "generated {} for network {} with {} service(s)",
@@ -136,48 +172,77 @@ impl<'a> Deployment<'a> {
             .collect())
     }
 
-    /// Creates the network unless one with exactly this name exists. Listing
-    /// names (rather than inspecting) tells "missing" apart from Docker being
+    /// Creates `docker_network`, and the tunnel network when `tunnel` is
+    /// set, unless a network with exactly that name exists. Listing names
+    /// (rather than inspecting) tells "missing" apart from Docker being
     /// unreachable, which is an error, and never matches by ID prefix.
-    fn ensure_network(&self) -> Result<()> {
-        let network = self.network.as_str();
+    fn ensure_networks(&self, tunnel: bool) -> Result<()> {
         let names = Cmd::new("docker", ["network", "ls", "--format", "{{.Name}}"])
             .envs(&self.env)
             .output(self.stack.root())?;
+        let existing: BTreeSet<&str> = names.lines().collect();
 
-        if names.lines().any(|name| name == network) {
-            debug!("docker network {network} exists");
-            return Ok(());
+        let mut wanted = vec![self.network.as_str()];
+        if tunnel {
+            wanted.push(self.ingress.tunnel_network.as_str());
         }
-
-        info!("creating docker network {network}");
-        let label = format!("{}=true", labels::MANAGED);
-        self.run(Cmd::new(
-            "docker",
-            ["network", "create", "--label", &label, network],
-        ))
+        for network in wanted {
+            if existing.contains(network) {
+                debug!("docker network {network} exists");
+                continue;
+            }
+            info!("creating docker network {network}");
+            let label = format!("{}=true", labels::MANAGED);
+            self.run(Cmd::new(
+                "docker",
+                ["network", "create", "--label", &label, network],
+            ))?;
+        }
+        Ok(())
     }
 
-    /// Checks the resolved configuration and creates missing bind-mount
-    /// sources inside the data directory. If the configuration cannot be
-    /// inspected this only warns, so a stack without bind mounts still
-    /// deploys; a conflicting network or a path that cannot be created is an
-    /// error.
-    fn prepare_host(&self) -> Result<()> {
+    /// Checks the resolved configuration, writes the tunnel routes, and
+    /// creates missing bind-mount sources inside the data directory. Returns
+    /// whether a service joins the tunnel network. If the configuration
+    /// cannot be inspected this only warns, so a stack without bind mounts
+    /// still deploys, without routes; a conflicting network or a path that
+    /// cannot be created is an error.
+    fn prepare_host(&self) -> Result<bool> {
         let config = match self.inspect() {
             Ok(config) => config,
             Err(err) => {
                 warn!("skipping host checks: {err:#}; run `holo docker config` for details");
-                return Ok(());
+                return Ok(false);
             }
         };
         compose::check_default_network(&config)?;
+        let tunnel = self.wire_ingress(&config)?.uses_tunnel_network();
 
         info!(
             "ensuring bind-mount paths under {} exist",
             self.data_dir.display()
         );
-        mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))
+        mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))?;
+        Ok(tunnel)
+    }
+
+    /// Plans the tunnel routes from the resolved configuration, reports
+    /// them, and writes the ingress file when there is anything to add.
+    fn wire_ingress(&self, config: &Value) -> Result<Plan> {
+        let prefs = &self.ingress;
+        let settings = Settings {
+            domain: prefs.domain.as_deref(),
+            lan_ip: prefs.lan_ip.as_deref(),
+            docker_network: &self.network,
+            tunnel_network: &prefs.tunnel_network,
+            public_group: &prefs.public_group,
+            private_group: &prefs.private_group,
+            taken: &self.taken,
+        };
+        let plan = ingress::plan(config, &settings);
+        report(&plan);
+        ingress::write(self.stack, &plan, &settings)?;
+        Ok(plan)
     }
 
     /// The resolved configuration. It may contain secrets, so it is never
@@ -212,5 +277,23 @@ impl<'a> Deployment<'a> {
 
     fn run(&self, cmd: Cmd) -> Result<()> {
         cmd.envs(&self.env).run(self.stack.root())
+    }
+}
+
+/// Logs each route, each problem, and a missing domain once.
+fn report(plan: &Plan) {
+    for route in plan.routes() {
+        info!(
+            "tunnel route for {}: {} ({})",
+            route.service,
+            route.hostname,
+            route.kind.as_str()
+        );
+    }
+    for warning in &plan.warnings {
+        warn!("{warning}");
+    }
+    if plan.needs_domain {
+        info!("public_domain is not set; skipping tunnel routes");
     }
 }
