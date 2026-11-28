@@ -68,7 +68,7 @@
   - the roadmap entry, which moves to the agreed model: Dockflare setup (#5) and direct routes through Caddy (#6).
 
   Use only documentation values such as `example.com` and `192.0.2.10`. Verify with `mise run check`. Commit: `docs(readme): describe tunnel ingress`
-- [ ] 5.2 Update the ingress paragraph of the project context in `openspec/config.yaml` to the agreed model:
+- [x] 5.2 Update the ingress paragraph of the project context in `openspec/config.yaml` to the agreed model:
   - `public` and `private` routes go through the Cloudflare tunnel (Dockflare) with different Access groups;
   - `direct` routes go through Caddy;
   - Cloudflare is the DNS provider;
