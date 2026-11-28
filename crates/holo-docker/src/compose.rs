@@ -38,12 +38,18 @@ fn render<'a>(network: &str, enabled: impl IntoIterator<Item = &'a Service>) -> 
 }
 
 /// One include entry: the service's `compose.yml`, or a `path` list with its
-/// local override after it, so Compose merges the two into one service.
+/// local override after it, so Compose merges the two into one service. The
+/// list quotes its paths, so a directory name such as `web #2` stays intact;
+/// the plain entry keeps the form existing stacks already generate.
 fn include_entry(service: &Service) -> String {
-    let compose = service.compose_path();
+    let compose = format!("./{}", service.compose_path());
     match service.local_path() {
-        Some(local) => format!("  - path:\n      - ./{compose}\n      - ./{local}\n"),
-        None => format!("  - ./{compose}\n"),
+        Some(local) => format!(
+            "  - path:\n      - {}\n      - {}\n",
+            yaml_string(&compose),
+            yaml_string(&format!("./{local}"))
+        ),
+        None => format!("  - {compose}\n"),
     }
 }
 
@@ -189,7 +195,7 @@ mod tests {
             format!(
                 "{HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
                  include:\n  - ./core/redis/compose.yml\n  \
-                 - path:\n      - ./app/web/compose.yml\n      - ./app/web/compose.local.yml\n"
+                 - path:\n      - \"./app/web/compose.yml\"\n      - \"./app/web/compose.local.yml\"\n"
             )
         );
     }

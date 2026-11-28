@@ -235,7 +235,7 @@ fn docker_config_includes_a_local_override_after_the_service_file() {
         format!(
             "{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
              include:\n  - ./core/cloudflared/compose.yml\n  \
-             - path:\n      - ./core/redis/compose.yml\n      - ./core/redis/compose.local.yml\n"
+             - path:\n      - \"./core/redis/compose.yml\"\n      - \"./core/redis/compose.local.yml\"\n"
         )
     );
 }
