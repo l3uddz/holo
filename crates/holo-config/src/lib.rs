@@ -3,6 +3,7 @@
 //! Preferences live in a TOML file (see [`default_path`]) and are exported to
 //! `docker` and to plugins as `HOLO_*` variables, so Compose files and stack
 //! `.env` files can use them, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}`.
+//! A `HOLO_*` variable already set in the environment overrides the file.
 
 mod key;
 
@@ -14,34 +15,50 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
 pub use crate::key::Key;
 
-/// Loaded preferences and the file they belong to.
+/// Where a key's effective value comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A `HOLO_*` environment variable.
+    Env,
+    /// The config file.
+    File,
+    /// The key's built-in default.
+    Default,
+}
+
+/// Loaded preferences: the file's values plus environment overrides.
 #[derive(Debug)]
 pub struct Config {
     path: PathBuf,
     values: BTreeMap<Key, String>,
+    overrides: BTreeMap<Key, String>,
 }
 
 impl Config {
-    /// Loads the file at [`default_path`].
+    /// Loads the file at [`default_path`], with overrides from the process
+    /// environment.
     ///
     /// # Errors
     ///
-    /// Returns an error when the path cannot be determined or the file is invalid.
+    /// Returns an error when the path cannot be determined, or the file or an
+    /// override is invalid.
     pub fn load() -> Result<Self> {
-        Self::load_from(default_path(|name| std::env::var_os(name))?)
+        let path = default_path(|name| std::env::var_os(name))?;
+        Self::load_from(path, |name| std::env::var(name).ok())
     }
 
-    /// Loads `path`; a missing file is an empty configuration.
+    /// Loads `path` (a missing file is an empty configuration) and takes
+    /// overrides from non-empty `HOLO_*` variables returned by `env`.
     ///
     /// # Errors
     ///
     /// Returns an error when the file cannot be read, is not TOML, or holds
-    /// unknown keys or invalid values.
-    pub fn load_from(path: PathBuf) -> Result<Self> {
+    /// unknown keys or invalid values, or when an override is invalid.
+    pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
@@ -55,7 +72,21 @@ impl Config {
             values.len(),
             path.display()
         );
-        Ok(Self { path, values })
+        let mut overrides = BTreeMap::new();
+        for key in Key::ALL {
+            let var = key.env_var();
+            if let Some(value) = env(&var).filter(|value| !value.is_empty()) {
+                key.validate(&value)
+                    .with_context(|| format!("invalid {var}"))?;
+                debug!("{var} overrides {}", key.name());
+                overrides.insert(key, value);
+            }
+        }
+        Ok(Self {
+            path,
+            values,
+            overrides,
+        })
     }
 
     /// File the configuration is loaded from and saved to.
@@ -64,22 +95,29 @@ impl Config {
         &self.path
     }
 
-    /// The value set for `key`, or its default.
+    /// The effective value of `key`: its override, else the file, else its default.
     #[must_use]
     pub fn get(&self, key: Key) -> Option<&str> {
-        self.values
-            .get(&key)
-            .map(String::as_str)
-            .or_else(|| key.default_value())
+        self.lookup(key).map(|(value, _)| value)
     }
 
-    /// Whether `key` is set explicitly rather than defaulted.
+    /// Where the effective value of `key` comes from, if it has one.
     #[must_use]
-    pub fn is_set(&self, key: Key) -> bool {
-        self.values.contains_key(&key)
+    pub fn source(&self, key: Key) -> Option<Source> {
+        self.lookup(key).map(|(_, source)| source)
     }
 
-    /// Sets `key` after validating `value`.
+    fn lookup(&self, key: Key) -> Option<(&str, Source)> {
+        if let Some(value) = self.overrides.get(&key) {
+            return Some((value, Source::Env));
+        }
+        if let Some(value) = self.values.get(&key) {
+            return Some((value, Source::File));
+        }
+        key.default_value().map(|value| (value, Source::Default))
+    }
+
+    /// Sets `key` in the file after validating `value`.
     ///
     /// # Errors
     ///
@@ -90,12 +128,13 @@ impl Config {
         Ok(())
     }
 
-    /// Removes `key`. Returns whether it was set.
+    /// Removes `key` from the file. Returns whether it was set there.
     pub fn unset(&mut self, key: Key) -> bool {
         self.values.remove(&key).is_some()
     }
 
-    /// Writes the configuration to [`Config::path`].
+    /// Writes the file's values (not overrides) to [`Config::path`],
+    /// atomically via a temporary file and rename.
     ///
     /// # Errors
     ///
@@ -111,8 +150,12 @@ impl Config {
             .map(|(key, value)| (key.name(), value.as_str()))
             .collect();
         let text = toml::to_string(&table).context("failed to serialize config")?;
-        fs::write(&self.path, text)
-            .with_context(|| format!("failed to write {}", self.path.display()))
+        let mut tmp = self.path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
+        fs::rename(&tmp, &self.path)
+            .with_context(|| format!("failed to replace {}", self.path.display()))
     }
 
     /// Host directory for persistent app data.
@@ -121,21 +164,13 @@ impl Config {
         PathBuf::from(self.get(Key::DataDir).unwrap_or_default())
     }
 
-    /// `HOLO_*` variables for child processes. A variable already present in
-    /// the environment (`is_set`) is left alone, so it overrides the file.
+    /// `HOLO_*` variables with every effective value, for child processes.
     #[must_use]
-    pub fn env(&self, is_set: impl Fn(&str) -> bool) -> Vec<(String, String)> {
+    pub fn exports(&self) -> Vec<(String, String)> {
         Key::ALL
             .into_iter()
             .filter_map(|key| Some((key.env_var(), self.get(key)?.to_owned())))
-            .filter(|(name, _)| !is_set(name))
             .collect()
-    }
-
-    /// [`Config::env`] against the current process environment.
-    #[must_use]
-    pub fn process_env(&self) -> Vec<(String, String)> {
-        self.env(|name| std::env::var_os(name).is_some())
     }
 }
 
@@ -219,10 +254,11 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
     match args.command.as_ref().unwrap_or(&ConfigCommand::List) {
         ConfigCommand::List => {
             for key in Key::ALL {
-                let value = match (config.get(key), config.is_set(key)) {
-                    (Some(value), true) => value.to_owned(),
-                    (Some(value), false) => format!("{value} (default)"),
-                    (None, _) => "(unset)".to_owned(),
+                let value = match config.lookup(key) {
+                    Some((value, Source::File)) => value.to_owned(),
+                    Some((value, Source::Default)) => format!("{value} (default)"),
+                    Some((value, Source::Env)) => format!("{value} (from {})", key.env_var()),
+                    None => "(unset)".to_owned(),
                 };
                 writeln!(out, "{:<14} {:<19} {value}", key.name(), key.env_var())?;
             }
@@ -241,24 +277,39 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
                 key.name(),
                 config.path().display()
             );
+            warn_if_overridden(&config, *key);
         }
         ConfigCommand::Unset { key } => {
             if config.unset(*key) {
                 config.save()?;
                 info!("unset {} in {}", key.name(), config.path().display());
             } else {
-                info!("{} was not set", key.name());
+                info!("{} was not set in {}", key.name(), config.path().display());
             }
+            warn_if_overridden(&config, *key);
         }
         ConfigCommand::Path => writeln!(out, "{}", config.path().display())?,
     }
     Ok(())
 }
 
+fn warn_if_overridden(config: &Config, key: Key) {
+    if config.source(key) == Some(Source::Env) {
+        warn!(
+            "{} is set in the environment and overrides the file",
+            key.env_var()
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
 
     fn config_file(text: &str) -> (TempDir, PathBuf) {
         let tmp = TempDir::new().unwrap();
@@ -271,9 +322,9 @@ mod tests {
     #[test]
     fn missing_file_uses_defaults() {
         let tmp = TempDir::new().unwrap();
-        let config = Config::load_from(tmp.path().join("absent.toml")).unwrap();
+        let config = Config::load_from(tmp.path().join("absent.toml"), no_env).unwrap();
         assert_eq!(config.data_dir(), PathBuf::from("/opt"));
-        assert!(!config.is_set(Key::DataDir));
+        assert_eq!(config.source(Key::DataDir), Some(Source::Default));
         assert_eq!(config.get(Key::PublicDomain), None);
     }
 
@@ -281,13 +332,13 @@ mod tests {
     fn set_save_and_reload() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("nested/config.toml");
-        let mut config = Config::load_from(path.clone()).unwrap();
+        let mut config = Config::load_from(path.clone(), no_env).unwrap();
         config.set(Key::PublicDomain, "example.com").unwrap();
         config.set(Key::DataDir, "/srv").unwrap();
         assert!(config.set(Key::PublicIp, "nope").is_err());
         config.save().unwrap();
 
-        let reloaded = Config::load_from(path).unwrap();
+        let reloaded = Config::load_from(path.clone(), no_env).unwrap();
         assert_eq!(reloaded.get(Key::PublicDomain), Some("example.com"));
         assert_eq!(reloaded.data_dir(), PathBuf::from("/srv"));
     }
@@ -295,30 +346,63 @@ mod tests {
     #[test]
     fn accepts_integers_and_rejects_unknown_or_invalid_keys() {
         let (_tmp, path) = config_file("uid = 1000\n");
-        assert_eq!(Config::load_from(path).unwrap().get(Key::Uid), Some("1000"));
+        let config = Config::load_from(path, no_env).unwrap();
+        assert_eq!(config.get(Key::Uid), Some("1000"));
         let (_tmp, path) = config_file("nope = \"x\"\n");
-        let err = format!("{:#}", Config::load_from(path).unwrap_err());
+        let err = format!("{:#}", Config::load_from(path, no_env).unwrap_err());
         assert!(err.contains("unknown key `nope`"), "{err}");
         let (_tmp, path) = config_file("public_ip = \"x\"\n");
-        assert!(Config::load_from(path).is_err());
+        assert!(Config::load_from(path, no_env).is_err());
         let (_tmp, path) = config_file("uid = true\n");
-        assert!(Config::load_from(path).is_err());
+        assert!(Config::load_from(path, no_env).is_err());
     }
 
     #[test]
-    fn env_exports_set_and_default_values_unless_overridden() {
-        let tmp = TempDir::new().unwrap();
-        let mut config = Config::load_from(tmp.path().join("c.toml")).unwrap();
-        config.set(Key::PublicDomain, "example.com").unwrap();
-        config.set(Key::Uid, "1000").unwrap();
-        let env = config.env(|name| name == "HOLO_UID");
+    fn environment_overrides_file_and_default() {
+        let (_tmp, path) = config_file("public_domain = \"file.example\"\nuid = 1000\n");
+        let env = |name: &str| match name {
+            "HOLO_DATA_DIR" => Some("/srv".to_owned()),
+            "HOLO_PUBLIC_DOMAIN" => Some("env.example".to_owned()),
+            "HOLO_UID" => Some(String::new()),
+            _ => None,
+        };
+        let config = Config::load_from(path, env).unwrap();
+        assert_eq!(config.data_dir(), PathBuf::from("/srv"));
+        assert_eq!(config.source(Key::PublicDomain), Some(Source::Env));
+        // An empty variable does not override.
+        assert_eq!(config.source(Key::Uid), Some(Source::File));
+        assert_eq!(config.source(Key::PublicIp), None);
         assert_eq!(
-            env,
+            config.exports(),
             [
-                ("HOLO_DATA_DIR".to_owned(), "/opt".to_owned()),
-                ("HOLO_PUBLIC_DOMAIN".to_owned(), "example.com".to_owned()),
+                ("HOLO_DATA_DIR".to_owned(), "/srv".to_owned()),
+                ("HOLO_PUBLIC_DOMAIN".to_owned(), "env.example".to_owned()),
+                ("HOLO_UID".to_owned(), "1000".to_owned()),
             ]
         );
+    }
+
+    #[test]
+    fn invalid_override_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let env = |name: &str| (name == "HOLO_PUBLIC_IP").then(|| "nope".to_owned());
+        let err = Config::load_from(tmp.path().join("c.toml"), env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid HOLO_PUBLIC_IP"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn save_does_not_persist_overrides_or_leave_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let env = |name: &str| (name == "HOLO_HOSTNAME").then(|| "env-host".to_owned());
+        let mut config = Config::load_from(path.clone(), env).unwrap();
+        config.set(Key::Uid, "1000").unwrap();
+        config.save().unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "uid = \"1000\"\n");
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -30,7 +30,7 @@ pub(crate) fn run(
     debug!("running plugin `{program}`");
     let status = Command::new(&program)
         .args(plugin_args)
-        .envs(config.process_env())
+        .envs(config.exports())
         .env(LOG_VAR, level.to_string())
         .status();
     match status {

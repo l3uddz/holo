@@ -22,7 +22,9 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    /// Uses `dir` when given, otherwise searches upwards from `cwd`.
+    /// Uses `dir` when given. Otherwise searches upwards from `cwd` for a
+    /// `compose.yml` beside `core/` or `app/`, falling back to `cwd` itself
+    /// when it has a `compose.yml` (a stack with no services yet).
     pub(crate) fn locate(dir: Option<&Path>, cwd: &Path) -> Result<Self> {
         if let Some(dir) = dir {
             if !dir.join(COMPOSE_FILE).is_file() {
@@ -32,6 +34,7 @@ impl Stack {
         }
         cwd.ancestors()
             .find(|candidate| Self::is_root(candidate))
+            .or_else(|| cwd.join(COMPOSE_FILE).is_file().then_some(cwd))
             .map(|root| Self { root: root.into() })
             .with_context(|| {
                 format!(
@@ -210,6 +213,14 @@ mod tests {
         let cwd = tmp.path().join("core/svc");
         let stack = Stack::locate(None, &cwd).unwrap();
         assert_eq!(stack.root(), tmp.path());
+    }
+
+    #[test]
+    fn locate_falls_back_to_a_cwd_without_service_groups() {
+        let tmp = stack(&[]);
+        let stack = Stack::locate(None, tmp.path()).unwrap();
+        assert_eq!(stack.root(), tmp.path());
+        assert!(stack.services().unwrap().is_empty());
     }
 
     #[test]

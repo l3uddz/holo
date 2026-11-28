@@ -62,25 +62,19 @@ impl Cmd {
         Ok(())
     }
 
-    /// Runs and returns stdout. Stdout is never logged or included in errors
-    /// because it may contain resolved secrets (`docker compose config`).
+    /// Runs and returns stdout. Output is never logged or included in errors,
+    /// and stderr is discarded, because `docker compose config` output and
+    /// diagnostics can contain resolved secrets.
     pub(crate) fn output(&self, dir: &Path) -> Result<String> {
         let mut command = self.command(dir);
-        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        command.stdout(Stdio::piped()).stderr(Stdio::null());
         let child = self.spawn(&mut command)?;
-        let Output {
-            status,
-            stdout,
-            stderr,
-        } = child
+        let Output { status, stdout, .. } = child
             .wait_with_output()
             .with_context(|| format!("failed to wait for `{self}`"))?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
-            bail!(
-                "`{self}` failed ({status}): {}",
-                String::from_utf8_lossy(&stderr).trim()
-            );
+            bail!("`{self}` failed ({status})");
         }
         String::from_utf8(stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
     }

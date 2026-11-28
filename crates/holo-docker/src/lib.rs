@@ -69,7 +69,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     debug!("stack root: {}", stack.root().display());
     let docker = Docker {
         stack: &stack,
-        env: config.process_env(),
+        env: config.exports(),
     };
     match &args.command {
         DockerCommand::Up => docker.up(config),
@@ -153,7 +153,7 @@ impl Docker<'_> {
         match sources {
             Ok(paths) => mounts::ensure(&paths),
             Err(err) => {
-                warn!("skipping bind-mount check: {err:#}");
+                warn!("skipping bind-mount check: {err:#}; run `holo docker config` for details");
                 Ok(())
             }
         }

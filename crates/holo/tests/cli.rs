@@ -48,14 +48,16 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("failing-pull", &[("docker", FAILING_DOCKER)]),
 ];
 
-/// Writes every fake program once, before any test can spawn a process.
-/// Writing executables while other test threads fork can make exec fail
-/// with ETXTBSY ("Text file busy"), because a forked child briefly holds the
-/// open file.
+/// Writes every fake program once per test process, before any test can
+/// spawn a process, into a directory unique to that process. Writing
+/// executables while other threads or processes fork can make exec fail with
+/// ETXTBSY ("Text file busy"), because a forked child briefly holds the open
+/// file.
 fn bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("holo-cli-bins");
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("holo-cli-bins-{}", std::process::id()));
         for (bin, programs) in BINS {
             let dir = root.join(bin);
             fs::create_dir_all(&dir).unwrap();
@@ -223,6 +225,49 @@ fn docker_up_logs_in_with_token_on_stdin() {
     );
     assert!(!log.contains("s3cret"), "{log}");
     assert_eq!(fx.read("login.stdin"), "s3cret");
+}
+
+#[test]
+fn unparsable_env_lines_never_reach_the_output() {
+    let fx = Fixture::new();
+    fx.write(
+        "stack/.env",
+        "GHCR_USER=someone\nGHCR_TOKEN=s3cret\nBROKEN='s3cret\n",
+    );
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("s3cret").not())
+        .stderr(predicate::str::contains("s3cret").not())
+        .stderr(predicate::str::contains("could not be parsed"));
+}
+
+#[test]
+fn docker_up_honours_a_data_dir_override_from_the_environment() {
+    let fx = Fixture::new();
+    let data = fx.path("env-data");
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .args(["docker", "up"])
+        .assert()
+        .success();
+    assert!(data.join("a").is_dir());
+}
+
+#[test]
+fn docker_works_in_a_stack_without_services() {
+    let fx = Fixture::new();
+    fx.write("bare/compose.yml", "services: {}\n");
+    fx.holo()
+        .current_dir(fx.path("bare"))
+        .args(["docker", "config"])
+        .assert()
+        .success();
+    assert_eq!(
+        fx.read("bare/compose.auto.yml"),
+        "# No core/* or app/* compose.yml found\n"
+    );
 }
 
 #[test]

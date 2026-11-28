@@ -6,6 +6,7 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
+use tracing::warn;
 
 use crate::exec::Cmd;
 
@@ -64,14 +65,36 @@ impl fmt::Debug for Credentials {
     }
 }
 
+/// Reads `KEY=VALUE` pairs. Lines that cannot be parsed are skipped with a
+/// warning; their contents (which may hold secrets) are never shown.
 fn read_dotenv(path: &Path) -> Result<HashMap<String, String>> {
-    match dotenvy::from_path_iter(path) {
-        Ok(iter) => iter
-            .collect::<Result<_, _>>()
-            .with_context(|| format!("failed to parse {}", path.display())),
-        Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
-        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    let iter = match dotenvy::from_path_iter(path) {
+        Ok(iter) => iter,
+        Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            return Ok(HashMap::new());
+        }
+        Err(dotenvy::Error::Io(err)) => {
+            return Err(err).with_context(|| format!("failed to read {}", path.display()));
+        }
+        Err(_) => anyhow::bail!("failed to read {}", path.display()),
+    };
+    let mut values = HashMap::new();
+    let mut skipped = 0_usize;
+    for item in iter {
+        match item {
+            Ok((key, value)) => {
+                values.insert(key, value);
+            }
+            Err(_) => skipped += 1,
+        }
     }
+    if skipped > 0 {
+        warn!(
+            "ignored {skipped} line(s) of {} that could not be parsed",
+            path.display()
+        );
+    }
+    Ok(values)
 }
 
 #[cfg(test)]
@@ -123,6 +146,13 @@ mod tests {
         let env = |_: &str| Some("env".to_owned());
         let creds = Credentials::resolve(&path, env).unwrap().unwrap();
         assert_eq!((creds.user(), creds.token.as_str()), ("alice", "file"));
+    }
+
+    #[test]
+    fn unparsable_lines_are_skipped_without_exposing_them() {
+        let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=secret\nBROKEN='secret\n");
+        let creds = Credentials::resolve(&path, no_env).unwrap().unwrap();
+        assert_eq!(creds.user(), "alice");
     }
 
     #[test]

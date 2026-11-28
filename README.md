@@ -50,9 +50,10 @@ holo config path
 | `gid` | `HOLO_GID` | | GID that containers run as |
 
 Values are validated when set. Every command that holo runs (`docker` and
-plugins) receives them as the variables above. A variable that is already set
-in the environment wins over the file, so
-`HOLO_PUBLIC_DOMAIN=test.example holo docker config` works for one-off runs.
+plugins) receives them as the variables above. A non-empty variable that is
+already set in the environment overrides the file everywhere, including holo's
+own use of `data_dir`, so `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
+works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
 
 ## Docker stacks: `holo docker`
 
@@ -77,11 +78,13 @@ stack/
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 
 holo finds the stack by searching upwards from the current directory for a
-`compose.yml` beside `core/` or `app/`. Use `--dir <path>` to point at one.
+`compose.yml` beside `core/` or `app/`, falling back to the current directory
+if it has a `compose.yml`. Use `--dir <path>` to point at one.
 
 - **Includes.** `compose.auto.yml` (generated, keep it gitignored) lists every
   enabled service: `core` first, then `app`, each sorted by path in byte
-  order. A regular `.disabled` file in a service directory excludes it. Hidden
+  order (as `stack.sh` did under the C locale; include order does not change
+  Compose's result). A regular `.disabled` file in a service directory excludes it. Hidden
   directories are skipped.
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
@@ -89,6 +92,10 @@ holo finds the stack by searching upwards from the current directory for a
 - **GHCR login.** When `GHCR_TOKEN` is set in the stack's `.env` (or the
   environment), holo runs `docker login ghcr.io` as `GHCR_USER` (default: the
   current user), passing the token on stdin.
+- **Secrets.** holo never prints `docker compose config` output, discards its
+  diagnostics during bind-mount inspection, and never shows unparsable `.env`
+  lines. `holo docker config` passes Compose's own error messages through so
+  you can fix them; like `docker compose` itself, those can quote values.
 - **Variables.** Compose files and `.env` files can use the `HOLO_*`
   preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
