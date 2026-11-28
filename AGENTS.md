@@ -51,8 +51,9 @@ the same way once their preferences match (for example `docker_network` set to
 the network they already use). Keep these stable, and change them only with a
 migration note in the README:
 
-- the stack layout, the `.disabled` marker, and include order (`core` then
-  `app`, byte order by path), pinned by the tests in `compose.rs` and `stack.rs`;
+- the stack layout, the `.disabled` marker, the per-service
+  `compose.local.yml` override, and include order (`core` then `app`, byte
+  order by path), pinned by the tests in `compose.rs` and `stack.rs`;
 - `docker compose` running from the stack root with `[-f compose.yml]
   -f compose.auto.yml`, so the project name stays the same;
 - holo only adding `HOLO_*` variables, never setting a stack's own variable names.
