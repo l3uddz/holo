@@ -7,6 +7,7 @@
 //! file also records registered Docker stacks.
 
 mod cli;
+mod env;
 mod file;
 mod key;
 
@@ -17,6 +18,7 @@ use anyhow::{Context as _, Result, ensure};
 use tracing::debug;
 
 pub use crate::cli::{ConfigArgs, run};
+pub use crate::env::{mask, shown};
 pub use crate::file::default_path;
 pub use crate::key::Key;
 

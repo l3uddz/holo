@@ -2,7 +2,7 @@
 
 ## 1. The store
 
-- [ ] 1.1 Add `crates/holo-config/src/env.rs`, as the `stack-env` spec and design.md describe:
+- [x] 1.1 Add `crates/holo-config/src/env.rs`, as the `stack-env` spec and design.md describe:
   - find `env.toml` next to the config file, and refuse a config file named `env.toml` there;
   - load it, and warn when its mode lets other users read it;
   - save it through a new temporary file created with `create_new` and mode 0600, then rename;
