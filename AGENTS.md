@@ -15,12 +15,14 @@ Cargo workspace; run commands from the repository root.
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` labels override, `deploy.rs` runs the `up`/`down`/`config` steps,
+  `holo.*` labels override, `ingress.rs` plans tunnel routes and writes
+  `compose.auto.ingress.yml`, `deploy.rs` runs the `up`/`down`/`config` steps,
   `files.rs` writes generated files atomically, and `exec.rs` runs `docker`.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
-  `compose-generation`, `stack-deployment` and `service-management`.
+  `compose-generation`, `stack-deployment`, `service-management` and
+  `service-ingress`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.

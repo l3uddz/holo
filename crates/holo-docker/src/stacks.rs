@@ -1,14 +1,41 @@
 //! `holo stack`: register Docker stacks so commands can target them by name.
 
+use std::collections::BTreeMap;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
-use tracing::info;
+use tracing::{debug, info};
 
 use crate::stack::{Group, Stack, clean, logical_cwd};
+
+/// Service directory names of every registered stack other than `stack`,
+/// each mapped to the registered name of the stack that has it. Stacks share
+/// `docker_network` and `tunnel_network`, so a service name must be unique
+/// across them. A registered stack that cannot be read is skipped.
+pub(crate) fn services_elsewhere(config: &Config, stack: &Stack) -> BTreeMap<String, String> {
+    let here = stack.root().canonicalize().ok();
+    let mut names = BTreeMap::new();
+    for (stack_name, path) in config.stacks() {
+        if path.canonicalize().ok() == here && here.is_some() {
+            continue;
+        }
+        let services = Stack::locate(Some(path), path).and_then(|other| other.services());
+        match services {
+            Ok(services) => {
+                for service in services {
+                    names
+                        .entry(service.name().to_owned())
+                        .or_insert_with(|| stack_name.clone());
+                }
+            }
+            Err(err) => debug!("not checking service names of stack {stack_name}: {err:#}"),
+        }
+    }
+    names
+}
 
 /// Arguments for `holo stack`.
 #[derive(Debug, Args)]
@@ -108,4 +135,38 @@ fn remove(config: &mut Config, name: &str) -> Result<()> {
     config.save()?;
     info!("unregistered stack `{name}`; its files were left alone");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn services_elsewhere_skips_this_stack_and_unreadable_ones() {
+        let tmp = TempDir::new().unwrap();
+        for service in ["here/app/web", "there/app/web", "there/core/db"] {
+            let dir = tmp.path().join(service);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("compose.yml"), "services: {}\n").unwrap();
+        }
+        let mut config = Config::load_from(tmp.path().join("c.toml"), |_| None).unwrap();
+        config.add_stack("here", &tmp.path().join("here")).unwrap();
+        config
+            .add_stack("there", &tmp.path().join("there"))
+            .unwrap();
+        config.add_stack("gone", &tmp.path().join("gone")).unwrap();
+        let here = Stack::locate(Some(&tmp.path().join("here")), tmp.path()).unwrap();
+
+        let names = services_elsewhere(&config, &here);
+
+        assert_eq!(
+            names.into_iter().collect::<Vec<_>>(),
+            [
+                ("db".to_owned(), "there".to_owned()),
+                ("web".to_owned(), "there".to_owned())
+            ]
+        );
+    }
 }

@@ -274,6 +274,15 @@ mod tests {
                 ("HOLO_DOCKER_NETWORK".to_owned(), "holo".to_owned()),
                 ("HOLO_PUBLIC_DOMAIN".to_owned(), "env.example".to_owned()),
                 ("HOLO_UID".to_owned(), "1000".to_owned()),
+                ("HOLO_TUNNEL_NETWORK".to_owned(), "holo_tunnel".to_owned()),
+                (
+                    "HOLO_DOCKFLARE_PUBLIC_GROUP".to_owned(),
+                    "public-default-bypass".to_owned()
+                ),
+                (
+                    "HOLO_DOCKFLARE_PRIVATE_GROUP".to_owned(),
+                    "authenticated-default".to_owned()
+                ),
             ]
         );
     }

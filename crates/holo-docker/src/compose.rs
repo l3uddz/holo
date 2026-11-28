@@ -11,6 +11,7 @@ use serde_json::Value;
 
 use crate::exec::Cmd;
 use crate::files;
+use crate::ingress;
 use crate::labels;
 use crate::stack::{BASE_FILE, Service, Stack};
 
@@ -112,8 +113,8 @@ fn is_empty(value: &Value) -> bool {
 }
 
 /// `docker compose [-f compose.yml] -f compose.auto.yml
-/// [-f compose.auto.labels.yml] <args>`, with each optional file included
-/// when it exists.
+/// [-f compose.auto.labels.yml] [-f compose.auto.ingress.yml] <args>`, with
+/// each optional file included when it exists.
 pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
     let mut base = vec!["compose"];
     if stack.has_base_file() {
@@ -122,6 +123,9 @@ pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>
     base.extend(["-f", AUTO_FILE]);
     if stack.root().join(labels::FILE).is_file() {
         base.extend(["-f", labels::FILE]);
+    }
+    if stack.root().join(ingress::FILE).is_file() {
+        base.extend(["-f", ingress::FILE]);
     }
 
     Cmd::new("docker", base.into_iter().chain(args))

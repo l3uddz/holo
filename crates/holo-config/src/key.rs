@@ -31,11 +31,17 @@ pub enum Key {
     Uid,
     /// GID that containers run as.
     Gid,
+    /// Docker network that tunnel services and cloudflared share.
+    TunnelNetwork,
+    /// Dockflare Access group for public tunnel routes.
+    DockflarePublicGroup,
+    /// Dockflare Access group for private tunnel routes.
+    DockflarePrivateGroup,
 }
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::DataDir,
         Self::DockerNetwork,
         Self::PublicDomain,
@@ -46,6 +52,9 @@ impl Key {
         Self::User,
         Self::Uid,
         Self::Gid,
+        Self::TunnelNetwork,
+        Self::DockflarePublicGroup,
+        Self::DockflarePrivateGroup,
     ];
 
     /// Name in the config file and on the command line.
@@ -62,6 +71,9 @@ impl Key {
             Self::User => "user",
             Self::Uid => "uid",
             Self::Gid => "gid",
+            Self::TunnelNetwork => "tunnel_network",
+            Self::DockflarePublicGroup => "dockflare_public_group",
+            Self::DockflarePrivateGroup => "dockflare_private_group",
         }
     }
 
@@ -77,6 +89,9 @@ impl Key {
             Self::User => "User that owns app data",
             Self::Uid => "UID that containers run as",
             Self::Gid => "GID that containers run as",
+            Self::TunnelNetwork => "Docker network that tunnel services and cloudflared share",
+            Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
+            Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
         }
     }
 
@@ -92,6 +107,10 @@ impl Key {
         match self {
             Self::DataDir => Some("/opt"),
             Self::DockerNetwork => Some("holo"),
+            Self::TunnelNetwork => Some("holo_tunnel"),
+            // Dockflare's built-in Access policies.
+            Self::DockflarePublicGroup => Some("public-default-bypass"),
+            Self::DockflarePrivateGroup => Some("authenticated-default"),
             _ => None,
         }
     }
@@ -128,7 +147,7 @@ impl Key {
                     "{name} cannot contain `..`"
                 );
             }
-            Self::DockerNetwork => ensure!(
+            Self::DockerNetwork | Self::TunnelNetwork => ensure!(
                 is_simple_name(value),
                 "{name} must start with a letter or digit and contain only letters, digits, \
                  '_', '.' and '-'"
@@ -146,7 +165,10 @@ impl Key {
             Self::Uid | Self::Gid => {
                 ensure!(value.parse::<u32>().is_ok(), "{name} must be a number");
             }
-            Self::Timezone | Self::User => {}
+            Self::Timezone
+            | Self::User
+            | Self::DockflarePublicGroup
+            | Self::DockflarePrivateGroup => {}
         }
         Ok(())
     }
@@ -189,6 +211,10 @@ mod tests {
         }
         assert_eq!(Key::DataDir.env_var(), "HOLO_DATA_DIR");
         assert_eq!(Key::PublicDomain.env_var(), "HOLO_PUBLIC_DOMAIN");
+        assert_eq!(
+            Key::DockflarePrivateGroup.env_var(),
+            "HOLO_DOCKFLARE_PRIVATE_GROUP"
+        );
         assert_eq!(Key::from_name("nope"), None);
     }
 
@@ -203,6 +229,8 @@ mod tests {
             (Key::Hostname, "server-1"),
             (Key::Timezone, "Europe/London"),
             (Key::Uid, "1000"),
+            (Key::TunnelNetwork, "holo_tunnel"),
+            (Key::DockflarePrivateGroup, "authenticated-sso"),
         ];
         for (key, value) in valid {
             assert!(key.validate(value).is_ok(), "{key:?}={value}");
@@ -220,9 +248,24 @@ mod tests {
             (Key::Uid, "-1"),
             (Key::User, "a b"),
             (Key::Timezone, ""),
+            (Key::TunnelNetwork, "-tunnel"),
+            (Key::DockflarePublicGroup, "a b"),
         ];
         for (key, value) in invalid {
             assert!(key.validate(value).is_err(), "{key:?}={value}");
         }
+    }
+
+    #[test]
+    fn ingress_keys_have_defaults() {
+        assert_eq!(Key::TunnelNetwork.default_value(), Some("holo_tunnel"));
+        assert_eq!(
+            Key::DockflarePublicGroup.default_value(),
+            Some("public-default-bypass")
+        );
+        assert_eq!(
+            Key::DockflarePrivateGroup.default_value(),
+            Some("authenticated-default")
+        );
     }
 }
