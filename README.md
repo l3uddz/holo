@@ -67,7 +67,8 @@ stack/
 ├── compose.yml              # optional: extra shared settings
 ├── .env                     # optional: stack variables
 ├── core/<service>/compose.yml
-└── app/<service>/compose.yml
+├── app/<service>/compose.yml
+└── app/<service>/compose.local.yml   # optional: changes for this host
 ```
 
 | Command | What it does |
@@ -91,6 +92,18 @@ or `--stack <name>` / `--all` for registered stacks (see below).
   includes every enabled service: `core` first, then `app`, each sorted by
   path in byte order. A regular `.disabled` file in a service directory
   excludes it, and hidden directories are skipped.
+- **Local overrides.** A regular `compose.local.yml` in a service directory
+  changes that service on this host without editing its `compose.yml`, for
+  example one that came from a template or a shared stack repository. holo
+  includes it after `compose.yml` as one entry
+  (`- path: [./app/web/compose.yml, ./app/web/compose.local.yml]`), so
+  Compose merges the two with its usual rules for multiple files, where
+  `!reset` removes a setting (`labels: !reset {}`) and `!override` replaces
+  one. Relative paths in it resolve from the service
+  directory. holo does not load `compose.override.yml` for services. If
+  several hosts deploy the stack from one repository, add
+  `compose.local.yml` to its `.gitignore`. `holo -v docker config` shows
+  each include that has an override.
 - **Network.** The stack's default network is the external network
   `docker_network` (default `holo`), so every service that does not declare
   its own `networks` joins it. `holo docker up` creates it if it is missing;
@@ -164,6 +177,13 @@ directory, existing `.env` variables keep working because holo only adds
 `HOLO_*` variables, and with the default `data_dir` of `/opt`, bind mounts
 under `/opt` are prepared as before. Run `holo docker config` to check the
 result before `holo docker up`.
+
+holo needs Docker Compose v2.20.0 or later for `include`; `!override` in a
+local override needs v2.24.4 or later.
+
+**Upgrading to local overrides.** holo now loads any `compose.local.yml` in a
+service directory. Before upgrading, rename or remove such files that are not
+meant for holo, for example ones kept for local development.
 
 ## Plugins
 
