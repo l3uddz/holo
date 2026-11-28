@@ -141,7 +141,8 @@ as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
 `${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Compose stops with a
 hint such as `run holo config set uid <uid>` until those preferences are set.
 The file is yours to edit afterwards; holo still adds its labels and network
-when it deploys. Names use lowercase letters, digits, `_` and `-`, and an
+when it deploys. For changes on one host only, use a `compose.local.yml` next
+to it (see local overrides above). Names use lowercase letters, digits, `_` and `-`, and an
 existing service is never overwritten.
 
 ### Several stacks: `holo stack`

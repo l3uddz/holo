@@ -9,7 +9,7 @@
 
 ## 2. Point the template to the override
 
-- [ ] 2.1 Add one comment line to the `holo docker new` template header that names `compose.local.yml` as the place for changes on one host (`scaffold.rs`), and extend the template unit test to assert the line and that no `compose.local.yml` is created. Mention the file in the README section on `holo docker new`. Verify with `cargo test -p holo-docker`. Commit: `feat(docker): point the service template to compose.local.yml`
+- [x] 2.1 Add one comment line to the `holo docker new` template header that names `compose.local.yml` as the place for changes on one host (`scaffold.rs`), and extend the template unit test to assert the line and that no `compose.local.yml` is created. Mention the file in the README section on `holo docker new`. Verify with `cargo test -p holo-docker`. Commit: `feat(docker): point the service template to compose.local.yml`
 
 ## 3. Specs and checks
 
