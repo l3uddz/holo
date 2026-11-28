@@ -13,8 +13,8 @@
 
 ## 3. Specs and checks
 
-- [ ] 3.1 Sync the delta specs of this change into `openspec/specs/compose-generation/spec.md` and `openspec/specs/service-management/spec.md`, and verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the local override specs`
-- [ ] 3.2 Run `mise run ci` and verify that it passes. No commit.
+- [x] 3.1 Sync the delta specs of this change into `openspec/specs/compose-generation/spec.md` and `openspec/specs/service-management/spec.md`, and verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the local override specs`
+- [x] 3.2 Run `mise run ci` and verify that it passes. No commit.
 
 ## Workflow follow-up
 
