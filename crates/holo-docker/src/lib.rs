@@ -69,11 +69,10 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let stack = Stack::locate(args.dir.as_deref(), &cwd)?;
     debug!("stack root: {}", stack.root().display());
 
-    let deployment = Deployment::new(&stack, config);
     match &args.command {
-        DockerCommand::Up => deployment.up(),
-        DockerCommand::Down => deployment.down(),
-        DockerCommand::Config => deployment.config(),
+        DockerCommand::Up => Deployment::new(&stack, config).up(),
+        DockerCommand::Down => Deployment::new(&stack, config).down(),
+        DockerCommand::Config => Deployment::new(&stack, config).config(),
         DockerCommand::Ls => list(&stack),
         DockerCommand::Enable { service } => set_enabled(&stack, service, true),
         DockerCommand::Disable { service } => set_enabled(&stack, service, false),

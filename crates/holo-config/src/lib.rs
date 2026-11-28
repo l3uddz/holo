@@ -258,17 +258,7 @@ enum ConfigCommand {
 pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
     let mut out = io::stdout().lock();
     match args.command.as_ref().unwrap_or(&ConfigCommand::List) {
-        ConfigCommand::List => {
-            for key in Key::ALL {
-                let value = match config.lookup(key) {
-                    Some((value, Source::File)) => value.to_owned(),
-                    Some((value, Source::Default)) => format!("{value} (default)"),
-                    Some((value, Source::Env)) => format!("{value} (from {})", key.env_var()),
-                    None => "(unset)".to_owned(),
-                };
-                writeln!(out, "{:<14} {:<19} {value}", key.name(), key.env_var())?;
-            }
-        }
+        ConfigCommand::List => list(&config, &mut out)?,
         ConfigCommand::Get { key } => {
             let value = config
                 .get(*key)
@@ -295,6 +285,40 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
             warn_if_overridden(&config, *key);
         }
         ConfigCommand::Path => writeln!(out, "{}", config.path().display())?,
+    }
+    Ok(())
+}
+
+/// Prints a table of every key, its variable and its effective value. Column
+/// widths follow the longest key and variable names.
+fn list(config: &Config, out: &mut impl io::Write) -> Result<()> {
+    const GUTTER: usize = 2;
+    let key_width = Key::ALL
+        .iter()
+        .map(|key| key.name().len())
+        .max()
+        .unwrap_or(0)
+        + GUTTER;
+    let var_width = Key::ALL
+        .iter()
+        .map(|key| key.env_var().len())
+        .max()
+        .unwrap_or(0)
+        + GUTTER;
+
+    for key in Key::ALL {
+        let value = match config.lookup(key) {
+            Some((value, Source::File)) => value.to_owned(),
+            Some((value, Source::Default)) => format!("{value} (default)"),
+            Some((value, Source::Env)) => format!("{value} (from {})", key.env_var()),
+            None => "(unset)".to_owned(),
+        };
+        writeln!(
+            out,
+            "{:<key_width$}{:<var_width$}{value}",
+            key.name(),
+            key.env_var()
+        )?;
     }
     Ok(())
 }
@@ -331,6 +355,8 @@ mod tests {
         let config = Config::load_from(tmp.path().join("absent.toml"), no_env).unwrap();
         assert_eq!(config.data_dir(), PathBuf::from("/opt"));
         assert_eq!(config.source(Key::DataDir), Some(Source::Default));
+        assert_eq!(config.docker_network(), "holo");
+        assert_eq!(config.source(Key::DockerNetwork), Some(Source::Default));
         assert_eq!(config.get(Key::PublicDomain), None);
     }
 

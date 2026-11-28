@@ -90,16 +90,16 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    /// Creates the network unless it exists. Listing (rather than inspecting)
-    /// tells "missing" apart from Docker being unreachable, which is an error.
+    /// Creates the network unless one with exactly this name exists. Listing
+    /// names (rather than inspecting) tells "missing" apart from Docker being
+    /// unreachable, which is an error, and never matches by ID prefix.
     fn ensure_network(&self) -> Result<()> {
         let network = self.network.as_str();
-        let filter = format!("name=^{network}$");
-        let ids = Cmd::new("docker", ["network", "ls", "--quiet", "--filter", &filter])
+        let names = Cmd::new("docker", ["network", "ls", "--format", "{{.Name}}"])
             .envs(&self.env)
             .output(self.stack.root())?;
 
-        if !ids.trim().is_empty() {
+        if names.lines().any(|name| name == network) {
             debug!("docker network {network} exists");
             return Ok(());
         }

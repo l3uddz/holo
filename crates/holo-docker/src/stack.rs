@@ -270,6 +270,24 @@ mod tests {
     }
 
     #[test]
+    fn locate_prefers_a_base_file_stack_over_an_ancestor_without_services() {
+        let tmp = stack(&[]);
+        fs::create_dir_all(tmp.path().join("core")).unwrap();
+        let bare = tmp.path().join("stacks/bare");
+        fs::create_dir_all(&bare).unwrap();
+        fs::write(bare.join(BASE_FILE), "services: {}\n").unwrap();
+        assert_eq!(Stack::locate(None, &bare).unwrap().root(), bare);
+    }
+
+    #[test]
+    fn locate_rejects_a_dir_flag_that_is_not_a_directory() {
+        let tmp = stack(&[]);
+        let file = tmp.path().join("file");
+        fs::write(&file, "").unwrap();
+        assert!(Stack::locate(Some(&file), tmp.path()).is_err());
+    }
+
+    #[test]
     fn locate_fails_outside_a_stack() {
         let tmp = TempDir::new().unwrap();
         assert!(Stack::locate(None, tmp.path()).is_err());
