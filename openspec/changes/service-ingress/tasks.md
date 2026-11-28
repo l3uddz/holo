@@ -75,7 +75,7 @@
   - neither ingress is required.
 
   Verify with `openspec validate --all --strict`. Commit: `docs(openspec): describe the agreed ingress model`
-- [ ] 5.3 Add `ingress.rs` to the module list in AGENTS.md. Verify with `mise run check`. Commit: `docs(agents): add the ingress module to the layout`
+- [x] 5.3 Add `ingress.rs` to the module list in AGENTS.md. Verify with `mise run check`. Commit: `docs(agents): add the ingress module to the layout`
 
 ## 6. Specs and checks
 
