@@ -1,38 +1,43 @@
-//! `holo docker`: manage a Docker Compose stack laid out as `core/*` and
-//! `app/*` service directories.
+//! `holo docker` and `holo stack`: manage Docker Compose stacks laid out as
+//! `core/*` and `app/*` service directories.
 //!
 //! holo generates `compose.auto.yml` with the configured Docker network and an
 //! include per enabled service, layered over an optional hand-written
 //! `compose.yml`, and labels every service and the network it creates with
 //! `holo.*` labels. `docker` runs with the host preferences from `holo config`
-//! exported as `HOLO_*` variables.
+//! exported as `HOLO_*` variables. Stacks can be registered by name, so one
+//! command can target a stack from anywhere, or every stack at once.
 
 mod compose;
 mod deploy;
 mod exec;
 mod files;
+mod ghcr;
 mod labels;
 mod mounts;
-mod registry;
+mod scaffold;
 mod stack;
+mod stacks;
+mod target;
 
 use std::io::{self, Write as _};
-use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use holo_config::Config;
 use tracing::{debug, info};
 
+pub use crate::stacks::{StackArgs, run_stack};
+
 use crate::deploy::Deployment;
-use crate::stack::Stack;
+use crate::stack::{Group, Stack};
+use crate::target::Target;
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
 pub struct DockerArgs {
-    /// Stack root [default: search upwards from the current directory]
-    #[arg(long, global = true, value_name = "DIR")]
-    dir: Option<PathBuf>,
+    #[command(flatten)]
+    target: Target,
 
     #[command(subcommand)]
     command: DockerCommand,
@@ -40,12 +45,12 @@ pub struct DockerArgs {
 
 #[derive(Debug, Subcommand)]
 enum DockerCommand {
-    /// Generate the Compose file, create the network and bind-mount paths,
+    /// Generate the Compose files, create the network and bind-mount paths,
     /// log in to GHCR, pull, start and prune
     Up,
-    /// Generate the Compose file and stop and remove the stack's containers
+    /// Generate the Compose files and stop and remove the stack's containers
     Down,
-    /// Generate the Compose file and validate the combined configuration
+    /// Generate the Compose files and validate the combined configuration
     Config,
     /// List services and whether they are enabled
     Ls,
@@ -59,34 +64,86 @@ enum DockerCommand {
         /// Service name or `group/name`
         service: String,
     },
+    /// Create a service from holo's template
+    New {
+        /// Group to create it in
+        group: Group,
+        /// Service name (lowercase letters, digits, '_' and '-')
+        name: String,
+        /// Container image, such as nginx:1.27
+        #[arg(long)]
+        image: String,
+    },
 }
 
 /// Runs a `holo docker` subcommand.
 ///
 /// # Errors
 ///
-/// Returns an error when the stack cannot be found or read, or when a
+/// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let cwd = stack::logical_cwd()?;
-    let dir = args.dir.as_ref().map(|dir| cwd.join(dir));
-    let stack = Stack::locate(dir.as_deref(), &cwd)?;
-    debug!("stack root: {}", stack.root().display());
+    let stacks = args.target.resolve(config, &cwd)?;
+    for stack in &stacks {
+        debug!("stack root: {}", stack.root().display());
+    }
 
     match &args.command {
-        DockerCommand::Up => Deployment::new(&stack, config).up(),
-        DockerCommand::Down => Deployment::new(&stack, config).down(),
-        DockerCommand::Config => Deployment::new(&stack, config).config(),
-        DockerCommand::Ls => list(&stack),
-        DockerCommand::Enable { service } => set_enabled(&stack, service, true),
-        DockerCommand::Disable { service } => set_enabled(&stack, service, false),
+        DockerCommand::Up => each(&stacks, |stack| Deployment::new(stack, config).up()),
+        DockerCommand::Down => each(&stacks, |stack| Deployment::new(stack, config).down()),
+        DockerCommand::Config => each(&stacks, |stack| Deployment::new(stack, config).config()),
+        DockerCommand::Ls => list(&stacks),
+        DockerCommand::Enable { service } => set_enabled(single(args, &stacks)?, service, true),
+        DockerCommand::Disable { service } => set_enabled(single(args, &stacks)?, service, false),
+        DockerCommand::New { group, name, image } => {
+            new_service(single(args, &stacks)?, *group, name, image)
+        }
     }
 }
 
-fn list(stack: &Stack) -> Result<()> {
+fn new_service(stack: &Stack, group: Group, name: &str, image: &str) -> Result<()> {
+    let path = scaffold::create(stack, group, name, image)?;
+    info!(
+        "created {}; review it, then run `holo docker up`",
+        path.display()
+    );
+    Ok(())
+}
+
+/// The one stack a command that changes files works on.
+fn single<'a>(args: &DockerArgs, stacks: &'a [Stack]) -> Result<&'a Stack> {
+    match stacks {
+        [stack] if !args.target.is_all() => Ok(stack),
+        _ => bail!("this command changes one stack; choose it with --stack <name> or --dir"),
+    }
+}
+
+/// Runs `step` for each stack in turn, stopping at the first failure.
+fn each(stacks: &[Stack], step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
+    for stack in stacks {
+        let name = stack.name()?;
+        if stacks.len() > 1 {
+            info!("stack {name}");
+        }
+        step(stack).with_context(|| format!("stack {name}"))?;
+    }
+    Ok(())
+}
+
+/// Lists services; with several stacks each id is prefixed by its stack.
+fn list(stacks: &[Stack]) -> Result<()> {
     let mut out = io::stdout().lock();
-    for service in stack.services()? {
-        writeln!(out, "{:<9} {}", state(service.is_enabled()), service.id())?;
+    for stack in stacks {
+        let prefix = if stacks.len() > 1 {
+            format!("{}:", stack.name()?)
+        } else {
+            String::new()
+        };
+        for service in stack.services()? {
+            let state = state(service.is_enabled());
+            writeln!(out, "{state:<9} {prefix}{}", service.id())?;
+        }
     }
     Ok(())
 }

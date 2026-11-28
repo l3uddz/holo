@@ -4,8 +4,10 @@ An extensible server management CLI, written in Rust.
 
 ```sh
 holo config set public_domain example.com   # host preferences
-holo docker up                              # deploy a Compose stack
-holo docker down
+holo docker new app whoami --image traefik/whoami:v1.10   # add a service
+holo docker up                              # deploy the stack you are in
+holo stack add ~/stacks/media               # register a stack by name
+holo docker up --all                        # deploy every registered stack
 holo <name> ...                             # runs the holo-<name> plugin from PATH
 ```
 
@@ -76,10 +78,12 @@ stack/
 | `holo docker ls` | List services and whether they are enabled |
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
+| `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
 
 holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
-the current directory if it has a `compose.yml`. Use `--dir <path>` to point at one.
+the current directory if it has a `compose.yml`. Use `--dir <path>` to point at one,
+or `--stack <name>` / `--all` for registered stacks (see below).
 
 - **Generated files.** holo writes `compose.auto.yml` and
   `compose.auto.labels.yml`; keep `compose.auto*.yml` out of version control.
@@ -116,6 +120,40 @@ the current directory if it has a `compose.yml`. Use `--dir <path>` to point at 
   preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
 
+### Adding a service: `holo docker new`
+
+`holo docker new app whoami --image traefik/whoami:v1.10` creates
+`app/whoami/compose.yml` from holo's opinionated template: the container runs
+as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
+`${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Compose stops with a
+hint such as `run holo config set uid <uid>` until those preferences are set.
+The file is yours to edit afterwards; holo still adds its labels and network
+when it deploys. Names use lowercase letters, digits, `_` and `-`, and an
+existing service is never overwritten.
+
+### Several stacks: `holo stack`
+
+Each stack is its own directory and Compose project. Register stacks to use
+them by name from anywhere:
+
+```sh
+holo stack add                      # the stack in the current directory
+holo stack add ~/stacks/media --name media
+holo stack ls
+holo stack rm media                 # unregisters; files are left alone
+```
+
+| Option | Applies to |
+| --- | --- |
+| `--stack <name>`, `-s <name>` | every `holo docker` command |
+| `--all` | `up`, `down`, `config` and `ls`, one stack after another, stopping at the first failure |
+
+holo never searches downwards for stacks, so `holo docker up` in a directory
+that is not inside a stack fails and lists the registered names instead of
+deploying anything unexpected. Registered stacks are stored in the
+`[stacks]` table of the config file. Stacks share `docker_network` and
+`data_dir`, so give services distinct names across stacks.
+
 ### Adopting an existing stack
 
 A stack that already uses this layout needs no changes beyond matching
@@ -147,6 +185,8 @@ letters, digits, `-` and `_`.
 - `holo backup`: btrfs snapshot of `data_dir`, archive to tar, upload to
   Google Drive and remove the snapshot, with no container downtime.
 - `holo restore`: restore from such a backup.
+- Community templates for `holo docker new`, for services that need more
+  than the built-in template.
 
 ## Development
 

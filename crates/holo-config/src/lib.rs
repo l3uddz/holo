@@ -3,20 +3,21 @@
 //! Preferences live in a TOML file (see [`default_path`]) and are exported to
 //! `docker` and to plugins as `HOLO_*` variables, so Compose files and stack
 //! `.env` files can use them, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}`.
-//! A `HOLO_*` variable already set in the environment overrides the file.
+//! A `HOLO_*` variable already set in the environment overrides the file. The
+//! file also records registered Docker stacks.
 
+mod cli;
+mod file;
 mod key;
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
-use std::fs;
-use std::io::{self, ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
-use clap::{Args, Subcommand};
-use tracing::{debug, info, warn};
+use anyhow::{Context as _, Result, ensure};
+use tracing::debug;
 
+pub use crate::cli::{ConfigArgs, run};
+pub use crate::file::default_path;
 pub use crate::key::Key;
 
 /// Where a key's effective value comes from.
@@ -36,6 +37,7 @@ pub struct Config {
     path: PathBuf,
     values: BTreeMap<Key, String>,
     overrides: BTreeMap<Key, String>,
+    stacks: BTreeMap<String, PathBuf>,
 }
 
 impl Config {
@@ -59,14 +61,7 @@ impl Config {
     /// Returns an error when the file cannot be read, is not TOML, or holds
     /// unknown keys or invalid values, or when an override is invalid.
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
-        let values = parse(&text).with_context(|| format!("invalid config {}", path.display()))?;
+        let file::Contents { values, stacks } = file::read(&path)?;
         debug!(
             "loaded {} preference(s) from {}",
             values.len(),
@@ -86,6 +81,7 @@ impl Config {
             path,
             values,
             overrides,
+            stacks,
         })
     }
 
@@ -107,7 +103,7 @@ impl Config {
         self.lookup(key).map(|(_, source)| source)
     }
 
-    fn lookup(&self, key: Key) -> Option<(&str, Source)> {
+    pub(crate) fn lookup(&self, key: Key) -> Option<(&str, Source)> {
         if let Some(value) = self.overrides.get(&key) {
             return Some((value, Source::Env));
         }
@@ -133,29 +129,45 @@ impl Config {
         self.values.remove(&key).is_some()
     }
 
-    /// Writes the file's values (not overrides) to [`Config::path`],
-    /// atomically via a temporary file and rename.
+    /// Writes the file's values and stacks (not overrides) to
+    /// [`Config::path`], atomically.
     ///
     /// # Errors
     ///
     /// Returns an error when the file or its directory cannot be written.
     pub fn save(&self) -> Result<()> {
-        if let Some(dir) = self.path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)
-                .with_context(|| format!("failed to create {}", dir.display()))?;
-        }
-        let table: BTreeMap<&str, &str> = self
-            .values
-            .iter()
-            .map(|(key, value)| (key.name(), value.as_str()))
-            .collect();
-        let text = toml::to_string(&table).context("failed to serialize config")?;
-        let mut tmp = self.path.clone().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
-        fs::rename(&tmp, &self.path)
-            .with_context(|| format!("failed to replace {}", self.path.display()))
+        let contents = file::Contents {
+            values: self.values.clone(),
+            stacks: self.stacks.clone(),
+        };
+        file::write(&self.path, &contents)
+    }
+
+    /// Registered Docker stacks by name.
+    #[must_use]
+    pub fn stacks(&self) -> &BTreeMap<String, PathBuf> {
+        &self.stacks
+    }
+
+    /// Registers stack `name` at `path` (absolute).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name is invalid or taken, or the path is not
+    /// absolute UTF-8.
+    pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
+        file::validate_stack(name, path)?;
+        ensure!(
+            !self.stacks.contains_key(name),
+            "a stack named `{name}` is already registered"
+        );
+        self.stacks.insert(name.to_owned(), path.to_path_buf());
+        Ok(())
+    }
+
+    /// Unregisters stack `name`. Returns whether it was registered.
+    pub fn remove_stack(&mut self, name: &str) -> bool {
+        self.stacks.remove(name).is_some()
     }
 
     /// Host directory for persistent app data.
@@ -180,161 +192,10 @@ impl Config {
     }
 }
 
-fn parse(text: &str) -> Result<BTreeMap<Key, String>> {
-    let table: toml::Table = toml::from_str(text)?;
-    table
-        .into_iter()
-        .map(|(name, value)| {
-            let key = Key::from_name(&name).with_context(|| format!("unknown key `{name}`"))?;
-            let value = match value {
-                toml::Value::String(value) => value,
-                toml::Value::Integer(value) => value.to_string(),
-                other => bail!("`{name}` must be a string, not {}", other.type_str()),
-            };
-            key.validate(&value)?;
-            Ok((key, value))
-        })
-        .collect()
-}
-
-/// `$HOLO_CONFIG`, else `$XDG_CONFIG_HOME/holo/config.toml`, else
-/// `$HOME/.config/holo/config.toml`.
-///
-/// # Errors
-///
-/// Returns an error when none of those variables is set.
-pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
-    let non_empty = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(path) = non_empty("HOLO_CONFIG") {
-        return Ok(path);
-    }
-    let base = non_empty("XDG_CONFIG_HOME")
-        .or_else(|| non_empty("HOME").map(|home| home.join(".config")))
-        .context("cannot locate the config file: set HOLO_CONFIG or HOME")?;
-    Ok(base.join("holo").join("config.toml"))
-}
-
-/// Arguments for `holo config`.
-#[derive(Debug, Args)]
-pub struct ConfigArgs {
-    #[command(subcommand)]
-    command: Option<ConfigCommand>,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigCommand {
-    /// Show every key, its variable and its value (default)
-    List,
-    /// Print a key's value
-    Get {
-        /// Key to read
-        key: Key,
-    },
-    /// Set a key
-    Set {
-        /// Key to set
-        key: Key,
-        /// New value
-        value: String,
-    },
-    /// Remove a key, restoring its default
-    Unset {
-        /// Key to remove
-        key: Key,
-    },
-    /// Print the config file path
-    Path,
-}
-
-/// Runs a `holo config` subcommand against `config`.
-///
-/// # Errors
-///
-/// Returns an error when a value is invalid or unset, or the file cannot be saved.
-pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
-    let mut out = io::stdout().lock();
-    match args.command.as_ref().unwrap_or(&ConfigCommand::List) {
-        ConfigCommand::List => list(&config, &mut out)?,
-        ConfigCommand::Get { key } => {
-            let value = config
-                .get(*key)
-                .with_context(|| format!("`{}` is not set", key.name()))?;
-            writeln!(out, "{value}")?;
-        }
-        ConfigCommand::Set { key, value } => {
-            config.set(*key, value)?;
-            config.save()?;
-            info!(
-                "set {} = {value} in {}",
-                key.name(),
-                config.path().display()
-            );
-            warn_if_overridden(&config, *key);
-        }
-        ConfigCommand::Unset { key } => {
-            if config.unset(*key) {
-                config.save()?;
-                info!("unset {} in {}", key.name(), config.path().display());
-            } else {
-                info!("{} was not set in {}", key.name(), config.path().display());
-            }
-            warn_if_overridden(&config, *key);
-        }
-        ConfigCommand::Path => writeln!(out, "{}", config.path().display())?,
-    }
-    Ok(())
-}
-
-/// Prints a table of every key, its variable and its effective value. Column
-/// widths follow the longest key and variable names.
-fn list(config: &Config, out: &mut impl io::Write) -> Result<()> {
-    const GUTTER: usize = 2;
-    let key_width = Key::ALL
-        .iter()
-        .map(|key| key.name().len())
-        .max()
-        .unwrap_or(0)
-        + GUTTER;
-    let var_width = Key::ALL
-        .iter()
-        .map(|key| key.env_var().len())
-        .max()
-        .unwrap_or(0)
-        + GUTTER;
-
-    for key in Key::ALL {
-        let value = match config.lookup(key) {
-            Some((value, Source::File)) => value.to_owned(),
-            Some((value, Source::Default)) => format!("{value} (default)"),
-            Some((value, Source::Env)) => format!("{value} (from {})", key.env_var()),
-            None => "(unset)".to_owned(),
-        };
-        writeln!(
-            out,
-            "{:<key_width$}{:<var_width$}{value}",
-            key.name(),
-            key.env_var()
-        )?;
-    }
-    Ok(())
-}
-
-fn warn_if_overridden(config: &Config, key: Key) {
-    if config.source(key) == Some(Source::Env) {
-        warn!(
-            "{} is set in the environment and overrides the file",
-            key.env_var()
-        );
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use tempfile::TempDir;
 
     fn no_env(_: &str) -> Option<String> {
@@ -427,6 +288,23 @@ mod tests {
     }
 
     #[test]
+    fn stacks_are_added_saved_and_removed() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let mut config = Config::load_from(path.clone(), no_env).unwrap();
+
+        config.add_stack("edge", Path::new("/srv/edge")).unwrap();
+        assert!(config.add_stack("edge", Path::new("/srv/other")).is_err());
+        assert!(config.add_stack("rel", Path::new("relative")).is_err());
+        config.save().unwrap();
+
+        let mut reloaded = Config::load_from(path, no_env).unwrap();
+        assert_eq!(reloaded.stacks()["edge"], PathBuf::from("/srv/edge"));
+        assert!(reloaded.remove_stack("edge"));
+        assert!(!reloaded.remove_stack("edge"));
+    }
+
+    #[test]
     fn save_does_not_persist_overrides_or_leave_temp_files() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("c.toml");
@@ -436,30 +314,5 @@ mod tests {
         config.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "uid = \"1000\"\n");
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn default_path_precedence() {
-        let vars = |pairs: &'static [(&'static str, &'static str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| OsString::from(value))
-            }
-        };
-        assert_eq!(
-            default_path(vars(&[("HOLO_CONFIG", "/x.toml"), ("HOME", "/h")])).unwrap(),
-            PathBuf::from("/x.toml")
-        );
-        assert_eq!(
-            default_path(vars(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/h")])).unwrap(),
-            PathBuf::from("/xdg/holo/config.toml")
-        );
-        assert_eq!(
-            default_path(vars(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")])).unwrap(),
-            PathBuf::from("/h/.config/holo/config.toml")
-        );
-        assert!(default_path(vars(&[])).is_err());
     }
 }

@@ -11,7 +11,7 @@ use std::io::ErrorKind;
 
 use anyhow::{Context as _, Result};
 
-use crate::compose::HEADER;
+use crate::compose::{HEADER, yaml_string as quote};
 use crate::files;
 use crate::stack::Stack;
 
@@ -58,12 +58,6 @@ fn render(stack_name: &str, services: &[String]) -> String {
     out
 }
 
-/// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
-/// as `$$` so it is never interpolated, and a JSON string is valid YAML.
-fn quote(value: &str) -> String {
-    serde_json::Value::from(value.replace('$', "$$")).to_string()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -79,11 +73,6 @@ mod tests {
                  \"web\":\n    labels:\n      holo.managed: \"true\"\n      holo.stack: \"my \\\"stack\\\"\"\n"
             )
         );
-    }
-
-    #[test]
-    fn dollar_signs_are_not_interpolated() {
-        assert_eq!(quote("a${SECRET}b"), "\"a$${SECRET}b\"");
     }
 
     #[test]

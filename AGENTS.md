@@ -10,9 +10,11 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-config`: host preferences (`holo config`), stored as TOML and
   exported to child processes as `HOLO_*` variables. `src/key.rs` is the single
   list of keys, defaults and validation; add new preferences there.
-- `crates/holo-docker`: `holo docker`. `stack.rs` finds the stack and its
-  services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `registry.rs` handles GHCR login, `labels.rs` writes the
+- `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
+  the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
+  the `holo stack` registry command, `scaffold.rs` is `holo docker new`,
+  `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
+  bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` labels override, `deploy.rs` runs the `up`/`down`/`config` steps, and `exec.rs` runs `docker`.
 
 Each built-in command is its own crate exposing a clap `Args` type and a

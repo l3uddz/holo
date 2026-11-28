@@ -7,12 +7,31 @@
 
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
-/// Service groups in deployment order.
-const GROUPS: [&str; 2] = ["core", "app"];
+/// A service group. Groups deploy in the order of [`Group::ALL`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Group {
+    /// Infrastructure services, deployed first.
+    Core,
+    /// Application services.
+    App,
+}
+
+impl Group {
+    /// Every group, in deployment order.
+    pub(crate) const ALL: [Self; 2] = [Self::Core, Self::App];
+
+    /// Directory name of the group.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Core => "core",
+            Self::App => "app",
+        }
+    }
+}
 
 /// Optional hand-written base file in the stack root.
 pub(crate) const BASE_FILE: &str = "compose.yml";
@@ -89,7 +108,7 @@ impl Stack {
     /// their Compose path.
     pub(crate) fn services(&self) -> Result<Vec<Service>> {
         let mut services = Vec::new();
-        for group in GROUPS {
+        for group in Group::ALL {
             let mut found = self.group_services(group)?;
             found.sort_by_cached_key(Service::compose_path);
             services.extend(found);
@@ -115,8 +134,8 @@ impl Stack {
         }
     }
 
-    fn group_services(&self, group: &'static str) -> Result<Vec<Service>> {
-        let group_dir = self.root.join(group);
+    fn group_services(&self, group: Group) -> Result<Vec<Service>> {
+        let group_dir = self.root.join(group.as_str());
         let read_error = || format!("failed to read {}", group_dir.display());
 
         let entries = match fs::read_dir(&group_dir) {
@@ -153,6 +172,22 @@ fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
 
+/// Resolves `.` and `..` by path text, as a shell's `cd` does, so symlinked
+/// directories keep the name the user gave them.
+pub(crate) fn normalize(path: &Path) -> PathBuf {
+    let mut normal = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normal.pop();
+            }
+            other => normal.push(other),
+        }
+    }
+    normal
+}
+
 fn has_services(dir: &Path) -> bool {
     let candidate = Stack { root: dir.into() };
     candidate
@@ -162,7 +197,7 @@ fn has_services(dir: &Path) -> bool {
 
 /// A service directory with a `compose.yml`.
 pub(crate) struct Service {
-    group: &'static str,
+    group: Group,
     name: String,
     dir: PathBuf,
 }
@@ -170,7 +205,7 @@ pub(crate) struct Service {
 impl Service {
     /// A service for a group directory entry, or `None` for hidden entries
     /// and entries without a `compose.yml`.
-    fn from_entry(group: &'static str, entry: &DirEntry) -> Result<Option<Self>> {
+    fn from_entry(group: Group, entry: &DirEntry) -> Result<Option<Self>> {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             bail!(
@@ -193,7 +228,7 @@ impl Service {
 
     /// `group/name`.
     pub(crate) fn id(&self) -> String {
-        format!("{}/{}", self.group, self.name)
+        format!("{}/{}", self.group.as_str(), self.name)
     }
 
     /// Compose file path relative to the stack root.
@@ -346,6 +381,15 @@ mod tests {
         std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
         let stack = Stack::locate(Some(&link), tmp.path()).unwrap();
         assert_eq!(stack.name().unwrap(), "prod");
+    }
+
+    #[test]
+    fn normalize_resolves_dots_by_text() {
+        assert_eq!(
+            normalize(Path::new("/srv/stacks/a/../b/./")),
+            PathBuf::from("/srv/stacks/b")
+        );
+        assert_eq!(normalize(Path::new("/../srv")), PathBuf::from("/srv"));
     }
 
     #[test]

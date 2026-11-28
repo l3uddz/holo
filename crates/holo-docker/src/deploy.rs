@@ -9,9 +9,9 @@ use tracing::{debug, info, warn};
 
 use crate::compose;
 use crate::exec::Cmd;
+use crate::ghcr::Credentials;
 use crate::labels;
 use crate::mounts;
-use crate::registry::Credentials;
 use crate::stack::Stack;
 
 /// A stack together with the preferences `docker` runs with.

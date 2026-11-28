@@ -651,3 +651,149 @@ fn network_names_are_not_treated_as_patterns() {
         .success();
     assert_eq!(fx.read("networks"), "neta1\nnet.1\n");
 }
+
+/// Registers the fixture's `stack` and a second stack, `other`, with one service.
+fn with_two_registered_stacks(fx: &Fixture) {
+    fx.write("other/core/web/compose.yml", "services: {}\n");
+    fx.holo().args(["stack", "add"]).assert().success();
+    fx.holo()
+        .args(["stack", "add", "../other", "--name", "second"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn stack_add_ls_and_rm_manage_the_registry() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+
+    let config = fx.read("config.toml");
+    assert!(config.contains("[stacks]\n"), "{config}");
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "second  {}\nstack   {}\n",
+            fx.path("other").display(),
+            fx.path("stack").display()
+        ));
+
+    fx.holo()
+        .args(["stack", "add", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already registered as `stack`"));
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["stack", "add", "."])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a stack"));
+
+    fx.holo().args(["stack", "rm", "second"]).assert().success();
+    fx.holo()
+        .args(["stack", "rm", "second"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no stack named `second`"));
+    assert!(fx.path("other/core/web/compose.yml").is_file());
+}
+
+#[test]
+fn docker_targets_registered_stacks_from_anywhere() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    let home = fx.tmp.path();
+
+    fx.holo()
+        .current_dir(home)
+        .args(["docker", "ls", "--stack", "second"])
+        .assert()
+        .success()
+        .stdout("enabled   core/web\n");
+    fx.holo()
+        .current_dir(home)
+        .args(["docker", "ls", "--all"])
+        .assert()
+        .success()
+        .stdout(
+            "enabled   other:core/web\nenabled   stack:core/cloudflared\n\
+             enabled   stack:core/redis\ndisabled  stack:app/plex\n",
+        );
+    fx.holo()
+        .current_dir(home)
+        .args(["docker", "ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("registered: second, stack"));
+}
+
+#[test]
+fn docker_up_all_deploys_each_registered_stack() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["docker", "up", "--all"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack other"))
+        .stderr(predicate::str::contains("stack stack"));
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(" up -d --remove-orphans")
+            .count(),
+        2
+    );
+    assert!(fx.path("other/compose.auto.yml").is_file());
+    assert!(fx.path("stack/compose.auto.yml").is_file());
+}
+
+#[test]
+fn file_changing_commands_need_a_single_stack() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["docker", "disable", "redis", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("changes one stack"));
+    fx.holo()
+        .args(["docker", "ls", "--all", "--stack", "second"])
+        .assert()
+        .failure();
+}
+
+#[test]
+fn docker_new_creates_a_service_that_holo_then_deploys() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "app",
+            "whoami",
+            "--image",
+            "traefik/whoami:v1.10",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("created"));
+    let compose = fx.read("stack/app/whoami/compose.yml");
+    assert!(
+        compose.contains("image: \"traefik/whoami:v1.10\""),
+        "{compose}"
+    );
+
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   app/whoami\n"));
+    fx.holo()
+        .args(["docker", "new", "app", "whoami", "--image", "nginx"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists"));
+}

@@ -54,6 +54,12 @@ pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<String>> {
     Ok(enabled.iter().map(|service| service.id()).collect())
 }
 
+/// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
+/// as `$$` so it is never interpolated, and a JSON string is valid YAML.
+pub(crate) fn yaml_string(value: &str) -> String {
+    Value::from(value.replace('$', "$$")).to_string()
+}
+
 /// Parses `docker compose config --format json` output.
 pub(crate) fn parse_config(json: &str) -> Result<Value> {
     serde_json::from_str(json).context("failed to parse `docker compose config` output")
@@ -174,6 +180,12 @@ mod tests {
         let err = check_default_network(&customised).unwrap_err().to_string();
         assert!(err.contains("networks.default.{driver,ipam}"), "{err}");
         assert!(!err.contains("198.51.100.0"), "{err}");
+    }
+
+    #[test]
+    fn yaml_strings_are_quoted_and_never_interpolated() {
+        assert_eq!(yaml_string("a${SECRET}b"), r#""a$${SECRET}b""#);
+        assert_eq!(yaml_string(r#"say "hi""#), r#""say \"hi\"""#);
     }
 
     #[test]

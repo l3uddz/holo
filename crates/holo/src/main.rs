@@ -39,6 +39,9 @@ enum Command {
     /// Manage a Docker Compose stack of core/* and app/* services
     Docker(holo_docker::DockerArgs),
 
+    /// Register Docker stacks so commands can target them by name
+    Stack(holo_docker::StackArgs),
+
     #[command(external_subcommand)]
     Plugin(Vec<OsString>),
 }
@@ -58,6 +61,7 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
     match command {
         Command::Config(args) => holo_config::run(&args, config)?,
         Command::Docker(args) => holo_docker::run(&args, &config)?,
+        Command::Stack(args) => holo_docker::run_stack(&args, config)?,
         Command::Plugin(command_line) => return plugin::run(&command_line, &config, level),
     }
     Ok(ExitCode::SUCCESS)

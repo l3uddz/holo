@@ -129,7 +129,7 @@ impl Key {
                 );
             }
             Self::DockerNetwork => ensure!(
-                is_network_name(value),
+                is_simple_name(value),
                 "{name} must start with a letter or digit and contain only letters, digits, \
                  '_', '.' and '-'"
             ),
@@ -152,8 +152,8 @@ impl Key {
     }
 }
 
-/// Docker network names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
-fn is_network_name(value: &str) -> bool {
+/// Docker network and stack names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub(crate) fn is_simple_name(value: &str) -> bool {
     let mut chars = value.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
