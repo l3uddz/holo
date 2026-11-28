@@ -98,7 +98,9 @@ fn render(group: Group, name: &str, image: &str) -> String {
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, puts the
 # service on the stack's network (`holo config get docker_network`), and
-# creates missing bind-mount paths under ${{HOLO_DATA_DIR}}.
+# creates missing bind-mount paths under ${{HOLO_DATA_DIR}}. To change this
+# service on one host only, put the changes in compose.local.yml next to this
+# file; holo merges it over this one.
 services:
   {service}:
     image: {image}
@@ -141,6 +143,8 @@ mod tests {
         assert!(text.starts_with("# app/whoami: created by `holo docker new`."));
         assert!(text.contains("\n  \"whoami\":\n    image: \"traefik/whoami:v1.10\"\n"));
         assert!(text.contains("        source: ${HOLO_DATA_DIR}/whoami\n"));
+        assert!(text.contains("put the changes in compose.local.yml next to this"));
+        assert!(!tmp.path().join("app/whoami/compose.local.yml").exists());
         assert_eq!(stack.find("whoami").unwrap().id(), "app/whoami");
     }
 

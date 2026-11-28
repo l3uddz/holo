@@ -12,7 +12,7 @@ use crate::exec::Cmd;
 use crate::ghcr::Credentials;
 use crate::labels;
 use crate::mounts;
-use crate::stack::Stack;
+use crate::stack::{LOCAL_FILE, Stack};
 
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
@@ -78,15 +78,20 @@ impl<'a> Deployment<'a> {
     }
 
     fn generate(&self) -> Result<()> {
-        let ids = compose::generate(self.stack, &self.network)?;
+        let included = compose::generate(self.stack, &self.network)?;
         info!(
             "generated {} for network {} with {} service(s)",
             compose::AUTO_FILE,
             self.network,
-            ids.len()
+            included.len()
         );
-        for id in ids {
-            debug!("  include {id}");
+        for service in included {
+            let local = if service.local_path().is_some() {
+                format!(" (+ {LOCAL_FILE})")
+            } else {
+                String::new()
+            };
+            debug!("  include {}{local}", service.id());
         }
         self.label_services()
     }

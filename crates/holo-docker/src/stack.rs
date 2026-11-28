@@ -3,7 +3,8 @@
 //! A stack root holds service directories under the groups `core/` and
 //! `app/`, each with a `compose.yml`, and optionally a hand-written base
 //! `compose.yml`. A regular `.disabled` file in a service directory excludes
-//! that service.
+//! that service, and a regular `compose.local.yml` overrides its
+//! `compose.yml` on this host.
 
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
@@ -38,6 +39,9 @@ pub(crate) const BASE_FILE: &str = "compose.yml";
 
 /// Compose file of each service.
 pub(crate) const SERVICE_FILE: &str = "compose.yml";
+
+/// Optional per-service override, merged after [`SERVICE_FILE`].
+pub(crate) const LOCAL_FILE: &str = "compose.local.yml";
 
 const DISABLED_MARKER: &str = ".disabled";
 
@@ -211,6 +215,9 @@ pub(crate) struct Service {
     group: Group,
     name: String,
     dir: PathBuf,
+    /// Whether a regular `compose.local.yml` was found when the service was
+    /// discovered, so everything that uses it sees the same answer.
+    local: bool,
 }
 
 impl Service {
@@ -230,10 +237,12 @@ impl Service {
             return Ok(None);
         }
 
+        let local = dir.join(LOCAL_FILE).is_file();
         Ok(Some(Self {
             group,
             name: name.to_owned(),
             dir,
+            local,
         }))
     }
 
@@ -245,6 +254,12 @@ impl Service {
     /// Compose file path relative to the stack root.
     pub(crate) fn compose_path(&self) -> String {
         format!("{}/{SERVICE_FILE}", self.id())
+    }
+
+    /// Path of the service's local override relative to the stack root, when
+    /// it is a regular file or a symlink to one.
+    pub(crate) fn local_path(&self) -> Option<String> {
+        self.local.then(|| format!("{}/{LOCAL_FILE}", self.id()))
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -454,6 +469,36 @@ mod tests {
         assert!(!plex.set_enabled(false).unwrap());
         assert!(plex.set_enabled(true).unwrap());
         assert!(plex.is_enabled());
+    }
+
+    #[test]
+    fn only_a_regular_local_file_overrides() {
+        let tmp = stack(&["app/web", "app/plain", "app/odd"]);
+        fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
+        fs::create_dir(tmp.path().join("app/odd").join(LOCAL_FILE)).unwrap();
+        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let local = |name: &str| stack.find(name).unwrap().local_path();
+
+        assert_eq!(local("web").as_deref(), Some("app/web/compose.local.yml"));
+        assert_eq!(local("plain"), None);
+        assert_eq!(local("odd"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_local_file_overrides_like_its_target() {
+        let tmp = stack(&["app/web", "app/dangling"]);
+        fs::write(tmp.path().join("web.local.yml"), "").unwrap();
+        let link = |service: &str, target: &str| {
+            let path = tmp.path().join(service).join(LOCAL_FILE);
+            std::os::unix::fs::symlink(tmp.path().join(target), path).unwrap();
+        };
+        link("app/web", "web.local.yml");
+        link("app/dangling", "missing.yml");
+        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+
+        assert!(stack.find("web").unwrap().local_path().is_some());
+        assert_eq!(stack.find("dangling").unwrap().local_path(), None);
     }
 
     #[test]
