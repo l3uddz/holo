@@ -2,7 +2,7 @@
 
 ## 1. Preferences
 
-- [ ] 1.1 Add `tunnel_network` (default `holo_tunnel`, validated like `docker_network`), `dockflare_public_group` (default `public-default-bypass`), and `dockflare_private_group` (default `authenticated-default`) to `crates/holo-config/src/key.rs`, with descriptions. Extend the key tests for names, defaults and validation. Update the end-to-end checks of exported variables and of the `holo config` list in `crates/holo/tests/cli.rs`. Add the three rows to the README preference table. Verify with `cargo test -p holo-config` and `cargo test -p holo --test cli`. Commit: `feat(config): add the tunnel network and Dockflare group preferences`
+- [x] 1.1 Add `tunnel_network` (default `holo_tunnel`, validated like `docker_network`), `dockflare_public_group` (default `public-default-bypass`), and `dockflare_private_group` (default `authenticated-default`) to `crates/holo-config/src/key.rs`, with descriptions. Extend the key tests for names, defaults and validation. Update the end-to-end checks of exported variables and of the `holo config` list in `crates/holo/tests/cli.rs`. Add the three rows to the README preference table. Verify with `cargo test -p holo-config` and `cargo test -p holo --test cli`. Commit: `feat(config): add the tunnel network and Dockflare group preferences`
 
 ## 2. Routing rules
 

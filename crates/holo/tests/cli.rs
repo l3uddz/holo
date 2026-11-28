@@ -433,13 +433,16 @@ fn config_set_get_list_unset_and_path() {
         .assert()
         .success()
         .stdout(predicate::str::contains(
-            "data_dir        HOLO_DATA_DIR        /opt (default)",
+            "data_dir                 HOLO_DATA_DIR                 /opt (default)",
         ))
         .stdout(predicate::str::contains(
-            "public_domain   HOLO_PUBLIC_DOMAIN   example.com",
+            "public_domain            HOLO_PUBLIC_DOMAIN            example.com",
         ))
         .stdout(predicate::str::contains(
-            "public_ip       HOLO_PUBLIC_IP       (unset)",
+            "tunnel_network           HOLO_TUNNEL_NETWORK           holo_tunnel (default)",
+        ))
+        .stdout(predicate::str::contains(
+            "public_ip                HOLO_PUBLIC_IP                (unset)",
         ));
     fx.holo()
         .args(["config", "unset", "public_domain"])
@@ -488,8 +491,11 @@ fn docker_receives_preferences_and_environment_overrides_them() {
         fx.read("docker.env"),
         "HOLO_CONFIG=".to_owned()
             + &fx.path("config.toml").display().to_string()
-            + "\nHOLO_DATA_DIR=/opt\nHOLO_DOCKER_NETWORK=holo\nHOLO_LAN_IP=192.0.2.10\n\
-               HOLO_PUBLIC_DOMAIN=example.com\n"
+            + "\nHOLO_DATA_DIR=/opt\nHOLO_DOCKER_NETWORK=holo\n\
+               HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default\n\
+               HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass\n\
+               HOLO_LAN_IP=192.0.2.10\nHOLO_PUBLIC_DOMAIN=example.com\n\
+               HOLO_TUNNEL_NETWORK=holo_tunnel\n"
     );
     fx.holo()
         .env("HOLO_PUBLIC_DOMAIN", "override.test")

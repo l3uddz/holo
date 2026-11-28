@@ -51,6 +51,9 @@ holo config path
 | `user` | `HOLO_USER` | | User that owns app data |
 | `uid` | `HOLO_UID` | | UID that containers run as |
 | `gid` | `HOLO_GID` | | GID that containers run as |
+| `tunnel_network` | `HOLO_TUNNEL_NETWORK` | `holo_tunnel` | Docker network that tunnel services and cloudflared share |
+| `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
+| `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
 
 Values are validated when set. Every command that holo runs (`docker` and
 plugins) receives them as the variables above. A non-empty variable that is
