@@ -3,12 +3,12 @@
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
 use tracing::info;
 
-use crate::stack::{Stack, clean, logical_cwd};
+use crate::stack::{Group, Stack, clean, logical_cwd};
 
 /// Arguments for `holo stack`.
 #[derive(Debug, Args)]
@@ -61,6 +61,13 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
     );
 
     let path = stack.root().to_path_buf();
+    if let Some(enclosing) = enclosing_stack(&path) {
+        bail!(
+            "{} is a service of the stack at {}; register that stack instead",
+            path.display(),
+            enclosing.display()
+        );
+    }
     let name = match name {
         Some(name) => name.to_owned(),
         None => stack.name()?,
@@ -69,6 +76,18 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
     config.save()?;
     info!("registered stack `{name}` at {}", path.display());
     Ok(())
+}
+
+/// The stack `path` is a service directory of, if any: its parent is a
+/// group directory of a stack.
+fn enclosing_stack(path: &Path) -> Option<&Path> {
+    let group = path.parent()?;
+    let is_group = Group::ALL
+        .iter()
+        .any(|g| group.file_name() == Some(g.as_str().as_ref()));
+    let root = group.parent()?;
+    let stack = Stack::locate(Some(root), root).ok()?;
+    (is_group && !stack.services().ok()?.is_empty()).then_some(root)
 }
 
 fn list(config: &Config) -> Result<()> {

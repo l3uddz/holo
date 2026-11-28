@@ -718,7 +718,7 @@ fn docker_targets_registered_stacks_from_anywhere() {
         .assert()
         .success()
         .stdout(
-            "enabled   other:core/web\nenabled   stack:core/cloudflared\n\
+            "enabled   second:core/web\nenabled   stack:core/cloudflared\n\
              enabled   stack:core/redis\ndisabled  stack:app/plex\n",
         );
     fx.holo()
@@ -738,7 +738,7 @@ fn docker_up_all_deploys_each_registered_stack() {
         .args(["docker", "up", "--all"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("stack other"))
+        .stderr(predicate::str::contains("stack second"))
         .stderr(predicate::str::contains("stack stack"));
     assert_eq!(
         fx.read("docker.log")
@@ -845,4 +845,64 @@ fn stacks_with_the_same_directory_name_cannot_both_register() {
         .stderr(predicate::str::contains(
             "would both be Compose project `prod`",
         ));
+}
+
+#[test]
+fn all_without_registered_stacks_explains_how_to_add_one() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["docker", "up", "--all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no stacks are registered"));
+    fx.holo()
+        .args(["docker", "--all", "disable", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("changes one stack"));
+}
+
+#[test]
+fn stack_ls_marks_missing_directories_and_config_set_keeps_stacks() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fs::rename(fx.path("other"), fx.path("gone")).unwrap();
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("/other (missing)\n"));
+
+    fx.set("hostname", "box");
+    let config = fx.read("config.toml");
+    assert!(config.contains("hostname = \"box\""), "{config}");
+    assert!(config.contains("second = "), "{config}");
+}
+
+#[test]
+fn a_service_directory_cannot_be_registered_as_a_stack() {
+    let fx = Fixture::new();
+    fx.holo()
+        .current_dir(fx.path("stack/core/redis"))
+        .args(["stack", "add"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a service of the stack at"));
+}
+
+#[test]
+fn a_bad_dir_is_reported_without_registry_hints() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["docker", "--dir", "missing", "ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a directory"))
+        .stderr(predicate::str::contains("holo stack add").not());
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["docker", "ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("use --dir, or register stacks"));
 }

@@ -75,7 +75,13 @@ fn parse_stacks(value: toml::Value) -> Result<BTreeMap<String, PathBuf>> {
     };
     let mut stacks = BTreeMap::new();
     for (name, path) in table {
-        let path = PathBuf::from(scalar(&format!("{STACKS}.{name}"), path)?);
+        let toml::Value::String(path) = path else {
+            bail!(
+                "`{STACKS}.{name}` must be a string, not {}",
+                path.type_str()
+            );
+        };
+        let path = PathBuf::from(path);
         validate_stack(&name, &path)?;
         check_unique(&stacks, &name, &path)?;
         stacks.insert(name, path);
@@ -202,6 +208,28 @@ mod tests {
         );
         assert_eq!(contents.stacks["edge"], PathBuf::from("/srv/stacks/edge"));
         assert_eq!(render(&contents).unwrap(), text);
+    }
+
+    #[test]
+    fn round_trips_dotted_names_and_unusual_paths() {
+        let mut contents = Contents::default();
+        contents.values.insert(Key::Uid, "1000".to_owned());
+        contents.stacks.insert(
+            "prod.eu".to_owned(),
+            PathBuf::from("/srv/my \"stacks\"/prod.eu"),
+        );
+        let reparsed = parse(&render(&contents).unwrap()).unwrap();
+        assert_eq!(reparsed.stacks, contents.stacks);
+        assert_eq!(reparsed.values, contents.values);
+    }
+
+    #[test]
+    fn stack_paths_must_be_strings() {
+        let err = parse("[stacks]\nedge = 1\n").unwrap_err().to_string();
+        assert!(
+            err.contains("`stacks.edge` must be a string, not integer"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -83,6 +83,9 @@ enum DockerCommand {
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
+    if args.command.changes_one_stack() && args.target.is_all() {
+        bail!("this command changes one stack; choose it with --stack <name> or --dir");
+    }
     let cwd = stack::logical_cwd()?;
     let selected = args.target.resolve(config, &cwd)?;
 
@@ -91,10 +94,10 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Down => each(selected, |stack| Deployment::new(stack, config).down()),
         DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
         DockerCommand::Ls => list(selected),
-        DockerCommand::Enable { service } => set_enabled(&single(args, selected)?, service, true),
-        DockerCommand::Disable { service } => set_enabled(&single(args, selected)?, service, false),
+        DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
+        DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
         DockerCommand::New { group, name, image } => {
-            new_service(&single(args, selected)?, *group, name, image)
+            new_service(&single(selected)?, *group, name, image)
         }
     }
 }
@@ -108,11 +111,21 @@ fn new_service(stack: &Stack, group: Group, name: &str, image: &str) -> Result<(
     Ok(())
 }
 
+impl DockerCommand {
+    /// Commands that change one stack's files and so reject `--all`.
+    fn changes_one_stack(&self) -> bool {
+        matches!(
+            self,
+            Self::Enable { .. } | Self::Disable { .. } | Self::New { .. }
+        )
+    }
+}
+
 /// The one stack a command that changes files works on.
-fn single(args: &DockerArgs, selected: Vec<Selected>) -> Result<Stack> {
+fn single(selected: Vec<Selected>) -> Result<Stack> {
     let mut selected = selected.into_iter();
     match (selected.next(), selected.next()) {
-        (Some(stack), None) if !args.target.is_all() => stack.open(),
+        (Some(stack), None) => Ok(stack.open()?.1),
         _ => bail!("this command changes one stack; choose it with --stack <name> or --dir"),
     }
 }
@@ -122,9 +135,8 @@ fn single(args: &DockerArgs, selected: Vec<Selected>) -> Result<Stack> {
 fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
     let several = selected.len() > 1;
     for stack in selected {
-        let stack = stack.open()?;
-        let name = stack.name()?;
-        debug!("stack root: {}", stack.root().display());
+        let (name, stack) = stack.open()?;
+        debug!("stack {name} root: {}", stack.root().display());
         if several {
             info!("stack {name}");
         }
@@ -138,9 +150,9 @@ fn list(selected: Vec<Selected>) -> Result<()> {
     let several = selected.len() > 1;
     let mut out = io::stdout().lock();
     for stack in selected {
-        let stack = stack.open()?;
+        let (name, stack) = stack.open()?;
         let prefix = if several {
-            format!("{}:", stack.name()?)
+            format!("{name}:")
         } else {
             String::new()
         };

@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use clap::Args;
 use holo_config::Config;
 
@@ -34,12 +34,16 @@ pub(crate) enum Selected {
 }
 
 impl Selected {
-    /// Opens the stack.
-    pub(crate) fn open(self) -> Result<Stack> {
+    /// Opens the stack, with the name to show for it: the registered name,
+    /// or the directory name of a stack found by path.
+    pub(crate) fn open(self) -> Result<(String, Stack)> {
         match self {
-            Self::Found(stack) => Ok(stack),
-            Self::Registered { name, path } => Stack::locate(Some(&path), &path)
-                .with_context(|| format!("registered stack `{name}`")),
+            Self::Found(stack) => Ok((stack.name()?, stack)),
+            Self::Registered { name, path } => {
+                let stack = Stack::locate(Some(&path), &path)
+                    .with_context(|| format!("registered stack `{name}`"))?;
+                Ok((name, stack))
+            }
         }
     }
 }
@@ -63,8 +67,12 @@ impl Target {
             return Ok(vec![registered(config, name)?]);
         }
 
-        let dir = self.dir.as_ref().map(|dir| clean(&cwd.join(dir)));
-        let stack = Stack::locate(dir.as_deref(), cwd).with_context(|| registered_hint(config))?;
+        let stack = match &self.dir {
+            Some(dir) => Stack::locate(Some(&clean(&cwd.join(dir))), cwd)?,
+            // Only a failed search gets the hint about registered stacks.
+            None => Stack::locate(None, cwd)
+                .map_err(|err| anyhow!("{err:#}, or {}", registered_hint(config)))?,
+        };
         Ok(vec![Selected::Found(stack)])
     }
 
