@@ -15,23 +15,25 @@ This change delivers GitHub issue #10. It blocks #5.
   - `holo env unset NAME` removes a variable;
   - `holo env path` prints the file path.
 - **Masked values.** Outside `holo env get`, holo shows a value only masked: its first and last character with eight `*` between them, such as `a********z`. The fixed count hides the length. A value of eight characters or fewer shows as `********`, because its first and last character would give away too much of it.
-- **Host-wide names.** Each name exists once on the host and is shared by every stack.
+- **Host-wide names.** Each name exists once on the host and is shared by every stack. A stack can keep its own value in `.env`, as long as neither `holo env` nor holo's environment sets the same name.
 - **Name rule.** Names use environment-variable syntax, uppercase: `[A-Z_][A-Z0-9_]*`. holo refuses names that would change how holo, `docker` or the shell behave:
-  - the prefixes `HOLO_`, `COMPOSE_`, `DOCKER_`, `BUILDKIT_` and `LC_`;
-  - the names `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG` and `TERM`.
-- **Storage.** Values live in a new file, `env.toml`, in the same directory as the config file, with mode 0600.
+  - the prefixes `HOLO_`, `COMPOSE_`, `DOCKER_`, `BUILDKIT_`, `LC_` and `LD_`;
+  - the names `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG`, `TERM`, `BASH_ENV` and `ENV`.
+- **Storage.** Values live in a new file, `env.toml`, in the same directory as the config file, with mode 0600. A config file named `env.toml` in that directory is refused.
   - holo warns when it loads the file and other users can read it.
   - Preferences stay in `config.toml`, so that file holds no secrets.
 - **Passing variables on.** holo passes each stored variable to every `docker` command and plugin it runs, next to the `HOLO_*` variables, so a Compose file can read `${NAME}`.
   - A non-empty variable of the same name in holo's own environment wins, as it does for `HOLO_*` preferences. So `NAME=value holo docker up` works for one run.
 - **The stack's `.env` stays** for extra or advanced settings. A stored variable wins over the same name in `.env`, because Compose prefers the variables it receives over `.env`.
-  - `holo docker up` and `holo docker config` warn about each name that is set in both places, without printing either value.
+  - `holo docker up` and `holo docker config` warn about each name that is set in both places, and say which source `docker compose` uses, without printing either value. `down` doesn't read `.env`.
 - **GHCR login.** `GHCR_TOKEN` and `GHCR_USER` can come from `holo env`. For these two names, holo uses the same order as Compose: the environment, then `holo env`, then the stack's `.env`.
   - Today a non-empty `.env` value wins over the environment, so the order between the environment and `.env` changes.
   - A stack that keeps the token only in its `.env` logs in as before.
 - **No secret output.**
   - holo never prints a stored value, except through `holo env get`, and never puts one in a log line or an error.
-  - `holo env set` logs the name, never the value.
+  - `holo env set` logs the name, never the value. Errors about a name never repeat it, in case a value was typed in its place.
+  - The GHCR user is logged masked, because it can now come from `holo env`.
+  - holo masks only its own output. The output of `docker` commands that holo streams, such as `up`, passes through as it does today. Plugins receive the full values and are trusted with them.
   - At trace level (`-vv`), the variables passed to a command show their values only for `HOLO_*` names. Every other variable shows its masked value.
 - **Docs.**
   - The README gets a "Key settings: `holo env`" section.

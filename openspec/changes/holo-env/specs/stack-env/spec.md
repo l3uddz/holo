@@ -6,7 +6,7 @@ Define how `holo env` stores key settings for stacks on the host and passes them
 
 ### Requirement: Env file location
 
-holo SHALL store the variables in `env.toml`, in the directory of the config file. A missing file SHALL mean that no variables are stored. `holo env path` SHALL print the path on stdout.
+holo SHALL store the variables in `env.toml`, in the directory of the config file path as given, without resolving symlinks. A missing file SHALL mean that no variables are stored. When the config file path itself names that `env.toml`, holo SHALL fail and say to rename the config file. `holo env path` SHALL print the path on stdout.
 
 #### Scenario: Next to HOLO_CONFIG
 
@@ -14,9 +14,21 @@ holo SHALL store the variables in `env.toml`, in the directory of the config fil
 - **WHEN** the user runs `holo env path`
 - **THEN** stdout is `/tmp/holo/env.toml`
 
+#### Scenario: Relative HOLO_CONFIG
+
+- **GIVEN** `HOLO_CONFIG=holo.toml`
+- **WHEN** the user runs `holo env path`
+- **THEN** stdout is `env.toml`, in the current directory
+
+#### Scenario: Config file named env.toml
+
+- **GIVEN** `HOLO_CONFIG=/tmp/holo/env.toml`
+- **WHEN** the user runs any holo command
+- **THEN** holo fails with an error that says the config file cannot be named `env.toml`
+
 ### Requirement: Variable names
 
-A name SHALL start with an uppercase letter or `_` and contain only uppercase letters, digits and `_`. holo SHALL refuse a name that starts with `HOLO_`, `COMPOSE_`, `DOCKER_`, `BUILDKIT_` or `LC_`, and the names `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG` and `TERM`. The error SHALL name the rule that the name breaks.
+A name SHALL start with an uppercase letter or `_` and hold only uppercase letters, digits and `_`. holo SHALL refuse the prefixes `HOLO_`, `COMPOSE_`, `DOCKER_`, `BUILDKIT_`, `LC_` and `LD_`, and the names `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG`, `TERM`, `BASH_ENV` and `ENV`. The error SHALL name the broken rule and SHALL not repeat the name, which may be a misplaced value.
 
 #### Scenario: Lowercase name
 
@@ -30,7 +42,7 @@ A name SHALL start with an uppercase letter or `_` and contain only uppercase le
 
 ### Requirement: Store a variable
 
-`holo env set NAME VALUE` SHALL store the value. Without `VALUE`, holo SHALL ask for it without echoing it when stdin is a terminal, and otherwise read all of stdin and drop one trailing line break. holo SHALL refuse an empty value. It SHALL log `stored NAME in <path>` and never the value.
+`holo env set NAME VALUE` SHALL store the value. Without `VALUE`, holo SHALL ask for it without echoing when stdin is a terminal, and fail with a hint to use stdin when it cannot; otherwise it SHALL read all of stdin and drop one trailing line break. holo SHALL refuse an empty value or one with a NUL character. It SHALL log `stored NAME in <path>` and never the value.
 
 #### Scenario: Value from stdin
 
@@ -54,7 +66,7 @@ A name SHALL start with an uppercase letter or `_` and contain only uppercase le
 
 ### Requirement: Masked values
 
-Everywhere except `holo env get`, holo SHALL show a stored value only masked. A masked value SHALL be the first character, eight `*` and the last character. A value of eight characters or fewer SHALL show as eight `*`.
+Everywhere except `holo env get`, holo SHALL show a stored value only masked. A masked value SHALL be the first character, eight `*` and the last character, with a control character such as a line break shown escaped, so a masked value stays on one line. A value of eight characters or fewer SHALL show as eight `*`.
 
 #### Scenario: Long value
 
@@ -100,7 +112,7 @@ holo SHALL pass every variable with an effective value to every `docker` command
 
 ### Requirement: File permissions
 
-holo SHALL write `env.toml` atomically, with mode 0600, and create its directory when it is missing. When it loads a file that other users can read, holo SHALL warn with the path and the `chmod 600` command, and keep going.
+holo SHALL write `env.toml` atomically through a new temporary file with mode 0600, which no other process can have opened, and SHALL create the directory when it is missing. When it loads a file that other users can read, holo SHALL warn with the path and the `chmod 600` command, and keep going.
 
 #### Scenario: Readable by others
 
@@ -110,10 +122,20 @@ holo SHALL write `env.toml` atomically, with mode 0600, and create its directory
 
 ### Requirement: Invalid env file
 
-holo SHALL fail when `env.toml` is not TOML, holds a value that is not a string, or holds an invalid name. The error SHALL name the file and the problem, and SHALL never show the file's content or a value.
+holo SHALL fail when `env.toml` is not TOML, or holds a value that is not a string, an invalid name, or a NUL character. The error SHALL name the file and the problem, with a line number for broken TOML. It SHALL never show the file's content: not a value, and not an invalid name.
 
 #### Scenario: Broken TOML
 
 - **GIVEN** `env.toml` holds a line that is not TOML
 - **WHEN** the user runs any `holo` command that loads it
-- **THEN** holo fails with an error that names the file, and the line does not appear in the output
+- **THEN** holo fails with an error that names the file and the line number, and the line does not appear in the output
+
+### Requirement: Output holo does not control
+
+holo SHALL mask stored values only in its own output. It SHALL pass the output of `docker` commands that it streams, such as `pull` and `up`, through unchanged, as running them by hand would. Plugins SHALL receive the full values and are trusted with them.
+
+#### Scenario: Plugin output
+
+- **GIVEN** a plugin that prints a stored variable
+- **WHEN** holo runs the plugin
+- **THEN** the plugin's output is passed through unchanged
