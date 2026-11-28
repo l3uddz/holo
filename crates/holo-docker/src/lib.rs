@@ -31,6 +31,8 @@ use tracing::{debug, info};
 pub use crate::stacks::{StackArgs, run_stack};
 
 use crate::deploy::Deployment;
+use crate::ingress::Kind;
+use crate::scaffold::Ingress;
 use crate::stack::{Group, Stack};
 use crate::target::{Selected, Target};
 
@@ -74,6 +76,15 @@ enum DockerCommand {
         /// Container image, such as nginx:1.27
         #[arg(long)]
         image: String,
+        /// Route it publicly through the Cloudflare tunnel (needs --port)
+        #[arg(long, conflicts_with = "private", requires = "port")]
+        public: bool,
+        /// Route it through the tunnel behind the private Access group (needs --port)
+        #[arg(long, requires = "port")]
+        private: bool,
+        /// Container port of the tunnel route
+        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
+        port: Option<u16>,
     },
 }
 
@@ -97,14 +108,41 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
         DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
-        DockerCommand::New { group, name, image } => {
-            new_service(&single(selected)?, *group, name, image)
+        DockerCommand::New {
+            group,
+            name,
+            image,
+            public,
+            private,
+            port,
+        } => {
+            let ingress = ingress_option(*public, *private, *port)?;
+            new_service(&single(selected)?, *group, name, image, ingress)
         }
     }
 }
 
-fn new_service(stack: &Stack, group: Group, name: &str, image: &str) -> Result<()> {
-    let path = scaffold::create(stack, group, name, image)?;
+/// The tunnel route `holo docker new` asks for. `--port` alone means
+/// nothing, so it is an error.
+fn ingress_option(public: bool, private: bool, port: Option<u16>) -> Result<Option<Ingress>> {
+    let kind = match (public, private) {
+        (true, _) => Kind::Public,
+        (_, true) => Kind::Private,
+        _ if port.is_some() => bail!("--port needs --public or --private"),
+        _ => return Ok(None),
+    };
+    // clap makes --public and --private require --port.
+    Ok(port.map(|port| Ingress { kind, port }))
+}
+
+fn new_service(
+    stack: &Stack,
+    group: Group,
+    name: &str,
+    image: &str,
+    ingress: Option<Ingress>,
+) -> Result<()> {
+    let path = scaffold::create(stack, group, name, image, ingress)?;
     info!(
         "created {}; review it, then run `holo docker up`",
         path.display()

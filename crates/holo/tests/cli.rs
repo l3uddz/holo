@@ -1099,3 +1099,36 @@ fn docker_down_removes_the_ingress_file() {
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
     assert!(!fx.read("docker.log").contains("ingress"));
 }
+
+#[test]
+fn docker_new_writes_ingress_labels_and_checks_the_options() {
+    let fx = Fixture::new();
+    let new = |extra: &[&str]| {
+        let mut cmd = fx.holo();
+        cmd.args(["docker", "new", "app", "web", "--image", "nginx:1.27"])
+            .args(extra);
+        cmd
+    };
+    for (extra, error) in [
+        (&["--private"][..], "--port"),
+        (
+            &["--public", "--private", "--port", "80"][..],
+            "cannot be used with",
+        ),
+        (&["--port", "80"][..], "--port needs --public or --private"),
+        (&["--public", "--port", "0"][..], "0"),
+    ] {
+        new(extra)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+        assert!(!fx.path("stack/app/web").exists(), "{extra:?}");
+    }
+
+    new(&["--private", "--port", "8080"]).assert().success();
+    let compose = fx.read("stack/app/web/compose.yml");
+    assert!(
+        compose.contains("      holo.ingress: \"private\"\n      holo.port: \"8080\"\n"),
+        "{compose}"
+    );
+}

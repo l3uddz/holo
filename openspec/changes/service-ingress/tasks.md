@@ -45,7 +45,7 @@
 ## 4. New services with ingress
 
 - [x] 4.1 In `scaffold.rs`, accept only lowercase DNS labels as names in `holo docker new` (1 to 63 characters, letters, digits and inner `-`), and change the template to `hostname: <name>.internal`. Update the name help in `lib.rs`, the unit tests (`web_ui`, `web-`, `-web` and a 64-character name are refused), an end-to-end test for the refusal, and the README section on `holo docker new`, which states the name rule. Verify with `cargo test -p holo-docker`. Commit: `feat(docker): give new services an .internal hostname`
-- [ ] 4.2 Add `--public`, `--private`, and `--port <port>` to `holo docker new` in `crates/holo-docker/src/lib.rs` (one group, each requiring the other side), and render the quoted `holo.ingress` and `holo.port` labels with a short comment in `scaffold.rs` only when they are given. Unit-test:
+- [x] 4.2 Add `--public`, `--private`, and `--port <port>` to `holo docker new` in `crates/holo-docker/src/lib.rs` (one group, each requiring the other side), and render the quoted `holo.ingress` and `holo.port` labels with a short comment in `scaffold.rs` only when they are given. Unit-test:
   - the rendered labels;
   - the unchanged template without options;
 

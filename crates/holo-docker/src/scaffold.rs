@@ -11,10 +11,24 @@ use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::compose::yaml_string;
 use crate::files;
+use crate::ingress::Kind;
 use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
 
+/// A tunnel route for a new service: who can reach it, and its port.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Ingress {
+    pub(crate) kind: Kind,
+    pub(crate) port: u16,
+}
+
 /// Creates `<group>/<name>/compose.yml` in `stack` and returns its path.
-pub(crate) fn create(stack: &Stack, group: Group, name: &str, image: &str) -> Result<PathBuf> {
+pub(crate) fn create(
+    stack: &Stack,
+    group: Group,
+    name: &str,
+    image: &str,
+    ingress: Option<Ingress>,
+) -> Result<PathBuf> {
     ensure!(
         is_dns_label(name),
         "service name `{name}` must be a lowercase DNS label: 1 to 63 lowercase letters, \
@@ -36,7 +50,7 @@ pub(crate) fn create(stack: &Stack, group: Group, name: &str, image: &str) -> Re
     let dir = stack.root().join(group.as_str()).join(name);
     fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join(SERVICE_FILE);
-    files::write_atomic(&path, &render(group, name, image))?;
+    files::write_atomic(&path, &render(group, name, image, ingress))?;
     Ok(path)
 }
 
@@ -80,8 +94,9 @@ fn is_digest(digest: &str) -> bool {
 }
 
 /// Every value is quoted, so names such as `123` or `true` stay strings.
-fn render(group: Group, name: &str, image: &str) -> String {
+fn render(group: Group, name: &str, image: &str, ingress: Option<Ingress>) -> String {
     let group = group.as_str();
+    let labels = ingress.map(ingress_labels).unwrap_or_default();
     let service = yaml_string(name);
     let hostname = yaml_string(&format!("{name}.internal"));
     let image = yaml_string(image);
@@ -100,7 +115,7 @@ services:
     # Other containers on the stack's network reach it by this name.
     hostname: {hostname}
     restart: unless-stopped
-    # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
+{labels}    # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${{HOLO_UID:?run holo config set uid <uid>}}:${{HOLO_GID:?run holo config set gid <gid>}}"
     environment:
       - TZ=${{HOLO_TIMEZONE:-UTC}}
@@ -111,6 +126,18 @@ services:
         source: ${{HOLO_DATA_DIR}}/{name}
         target: /config
 "#
+    )
+}
+
+/// The labels that ask holo for a tunnel route.
+fn ingress_labels(ingress: Ingress) -> String {
+    format!(
+        "    labels:\n      \
+         # Tunnel route through Dockflare; see the README. To turn it off on one\n      \
+         # host, set holo.ingress: \"none\" in compose.local.yml.\n      \
+         holo.ingress: {}\n      holo.port: \"{}\"\n",
+        yaml_string(ingress.kind.as_str()),
+        ingress.port
     )
 }
 
@@ -129,7 +156,7 @@ mod tests {
     fn creates_a_service_from_the_template() {
         let (tmp, stack) = empty_stack();
 
-        let path = create(&stack, Group::App, "whoami", "traefik/whoami:v1.10").unwrap();
+        let path = create(&stack, Group::App, "whoami", "traefik/whoami:v1.10", None).unwrap();
 
         assert_eq!(path, tmp.path().join("app/whoami/compose.yml"));
         let text = fs::read_to_string(&path).unwrap();
@@ -148,18 +175,36 @@ mod tests {
     }
 
     #[test]
+    fn writes_ingress_labels_only_when_asked() {
+        let (_tmp, stack) = empty_stack();
+        let ingress = Ingress {
+            kind: Kind::Public,
+            port: 8080,
+        };
+        let path = create(&stack, Group::App, "web", "nginx", Some(ingress)).unwrap();
+        let text = fs::read_to_string(path).unwrap();
+        assert!(text.contains(
+            "    restart: unless-stopped\n    labels:\n      # Tunnel route through Dockflare"
+        ));
+        assert!(text.contains("      holo.ingress: \"public\"\n      holo.port: \"8080\"\n"));
+
+        let path = create(&stack, Group::App, "plain", "nginx", None).unwrap();
+        assert!(!fs::read_to_string(path).unwrap().contains("labels:"));
+    }
+
+    #[test]
     fn refuses_to_overwrite_an_existing_service() {
         let (_tmp, stack) = empty_stack();
-        create(&stack, Group::Core, "redis", "redis:7").unwrap();
-        let err = create(&stack, Group::Core, "redis", "redis:8").unwrap_err();
+        create(&stack, Group::Core, "redis", "redis:7", None).unwrap();
+        let err = create(&stack, Group::Core, "redis", "redis:8", None).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]
     fn refuses_a_name_used_in_the_other_group() {
         let (_tmp, stack) = empty_stack();
-        create(&stack, Group::Core, "web", "redis").unwrap();
-        assert!(create(&stack, Group::App, "web", "nginx").is_err());
+        create(&stack, Group::Core, "web", "redis", None).unwrap();
+        assert!(create(&stack, Group::App, "web", "nginx", None).is_err());
     }
 
     #[test]
@@ -186,9 +231,12 @@ mod tests {
         for name in [
             "", "Web", "-web", "web-", "web_ui", "we b", "a/b", "a.b", &long,
         ] {
-            assert!(create(&stack, Group::App, name, "nginx").is_err(), "{name}");
+            assert!(
+                create(&stack, Group::App, name, "nginx", None).is_err(),
+                "{name}"
+            );
         }
-        assert!(create(&stack, Group::App, "web", "").is_err());
-        assert!(create(&stack, Group::App, "web", "nginx latest").is_err());
+        assert!(create(&stack, Group::App, "web", "", None).is_err());
+        assert!(create(&stack, Group::App, "web", "nginx latest", None).is_err());
     }
 }
