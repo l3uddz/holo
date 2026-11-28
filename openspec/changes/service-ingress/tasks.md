@@ -79,7 +79,7 @@
 
 ## 6. Specs and checks
 
-- [ ] 6.1 Sync the delta specs into `openspec/specs/`:
+- [x] 6.1 Sync the delta specs into `openspec/specs/`:
   - the new `service-ingress`;
   - `host-preferences`;
   - `compose-generation`;

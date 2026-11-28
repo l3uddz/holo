@@ -21,7 +21,8 @@ Cargo workspace; run commands from the repository root.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
-  `compose-generation`, `stack-deployment` and `service-management`.
+  `compose-generation`, `stack-deployment`, `service-management` and
+  `service-ingress`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
