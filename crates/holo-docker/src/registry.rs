@@ -1,0 +1,133 @@
+//! GHCR credentials from the stack's `.env`.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::io::ErrorKind;
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+
+use crate::exec::Cmd;
+
+/// `GHCR_USER` / `GHCR_TOKEN` for `docker login ghcr.io`.
+pub(crate) struct Credentials {
+    user: String,
+    token: String,
+}
+
+impl Credentials {
+    /// Reads `.env` at `path` (missing is fine). Each key is taken from `.env`
+    /// first, then from `fallback` (the process environment in production).
+    /// Returns `None` when no token is set.
+    pub(crate) fn resolve(
+        path: &Path,
+        fallback: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>> {
+        let dotenv = read_dotenv(path)?;
+        let get = |key: &str| {
+            dotenv
+                .get(key)
+                .cloned()
+                .or_else(|| fallback(key))
+                .filter(|value| !value.is_empty())
+        };
+        let Some(token) = get("GHCR_TOKEN") else {
+            return Ok(None);
+        };
+        let user = get("GHCR_USER")
+            .or_else(|| get("USER"))
+            .or_else(|| get("LOGNAME"))
+            .context("GHCR_TOKEN is set but GHCR_USER is not, and the current user is unknown")?;
+        Ok(Some(Self { user, token }))
+    }
+
+    pub(crate) fn user(&self) -> &str {
+        &self.user
+    }
+
+    /// `docker login` with the token on stdin, never in arguments.
+    pub(crate) fn login_command(&self) -> Cmd {
+        Cmd::new(
+            "docker",
+            ["login", "ghcr.io", "-u", &self.user, "--password-stdin"],
+        )
+        .stdin(self.token.clone())
+    }
+}
+
+impl fmt::Debug for Credentials {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Credentials")
+            .field("user", &self.user)
+            .field("token", &"<redacted>")
+            .finish()
+    }
+}
+
+fn read_dotenv(path: &Path) -> Result<HashMap<String, String>> {
+    match dotenvy::from_path_iter(path) {
+        Ok(iter) => iter
+            .collect::<Result<_, _>>()
+            .with_context(|| format!("failed to parse {}", path.display())),
+        Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => Ok(HashMap::new()),
+        Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn env_file(contents: &str) -> (TempDir, std::path::PathBuf) {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(".env");
+        fs::write(&path, contents).unwrap();
+        (tmp, path)
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    #[test]
+    fn reads_credentials_from_dotenv() {
+        let (_tmp, path) = env_file("# c\nGHCR_USER=alice\nGHCR_TOKEN=\"secret\"\n");
+        let creds = Credentials::resolve(&path, no_env).unwrap().unwrap();
+        assert_eq!(creds.user(), "alice");
+        assert_eq!(creds.token, "secret");
+        assert!(!format!("{creds:?}").contains("secret"));
+        assert!(!creds.login_command().to_string().contains("secret"));
+    }
+
+    #[test]
+    fn missing_or_empty_token_skips_login() {
+        let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=\n");
+        assert!(Credentials::resolve(&path, no_env).unwrap().is_none());
+        let missing = path.with_file_name("absent.env");
+        assert!(Credentials::resolve(&missing, no_env).unwrap().is_none());
+    }
+
+    #[test]
+    fn falls_back_to_environment_and_current_user() {
+        let (_tmp, path) = env_file("GHCR_TOKEN=secret\n");
+        let env = |key: &str| (key == "USER").then(|| "bob".to_owned());
+        let creds = Credentials::resolve(&path, env).unwrap().unwrap();
+        assert_eq!(creds.user(), "bob");
+    }
+
+    #[test]
+    fn dotenv_wins_over_environment() {
+        let (_tmp, path) = env_file("GHCR_TOKEN=file\nGHCR_USER=alice\n");
+        let env = |_: &str| Some("env".to_owned());
+        let creds = Credentials::resolve(&path, env).unwrap().unwrap();
+        assert_eq!((creds.user(), creds.token.as_str()), ("alice", "file"));
+    }
+
+    #[test]
+    fn token_without_any_user_is_an_error() {
+        let (_tmp, path) = env_file("GHCR_TOKEN=secret\n");
+        assert!(Credentials::resolve(&path, no_env).is_err());
+    }
+}
