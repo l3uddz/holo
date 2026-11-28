@@ -257,6 +257,11 @@ impl Service {
         }))
     }
 
+    /// The service directory's name.
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
     /// `group/name`.
     pub(crate) fn id(&self) -> String {
         format!("{}/{}", self.group.as_str(), self.name)

@@ -1132,3 +1132,58 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
         "{compose}"
     );
 }
+
+#[test]
+fn service_names_must_be_unique_across_registered_stacks() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.write("other/app/redis/compose.yml", "services: {}\n");
+
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "service redis also exists in the registered stack second",
+        ))
+        .stderr(predicate::str::contains("cloudflared also exists").not());
+    // The check reads directories only, so no docker command is added.
+    assert_eq!(
+        fx.read("docker.log"),
+        "compose -f compose.auto.yml --profile * config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n"
+    );
+
+    fx.holo()
+        .args(["docker", "new", "app", "web", "--image", "nginx:1.27"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "service web already exists in the registered stack second",
+        ));
+    assert!(!fx.path("stack/app/web").exists());
+
+    // A registered stack that cannot be read is skipped.
+    fs::remove_dir_all(fx.path("other")).unwrap();
+    fx.holo()
+        .args(["docker", "new", "app", "web", "--image", "nginx:1.27"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn duplicate_service_names_get_no_tunnel_route() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write("other/app/redis/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["stack", "add", "../other", "--name", "second"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("tunnel route").not());
+    assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
+}

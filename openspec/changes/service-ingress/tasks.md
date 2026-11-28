@@ -51,7 +51,7 @@
 
   Add end-to-end tests for the option errors. Verify with `cargo test -p holo-docker` and `cargo test -p holo --test cli`. Commit: `feat(docker): add ingress options to holo docker new`
 
-- [ ] 4.3 Check service names across registered stacks:
+- [x] 4.3 Check service names across registered stacks:
   - **`holo docker new`:** refuse a name whose directory exists in another registered stack, in `scaffold.rs` and `lib.rs`.
   - **`up` and `config`:** warn about each duplicate and continue (`deploy.rs`).
   - **Ingress planning:** give a duplicate name no route (`ingress.rs`).

@@ -172,8 +172,12 @@ holo stack rm media                 # unregisters; files are left alone
 holo never searches downwards for stacks, so `holo docker up` in a directory
 that is not inside a stack fails and lists the registered names instead of
 deploying anything unexpected. Registered stacks are stored in the
-`[stacks]` table of the config file. Stacks share `docker_network` and
-`data_dir`, so give services distinct names across stacks.
+`[stacks]` table of the config file. Stacks share `docker_network`,
+`tunnel_network` and `data_dir`, so a service name must be unique across
+registered stacks: on a shared network the same name would resolve to both
+containers. `holo docker new` refuses a name that another registered stack
+uses, and `holo docker up` and `config` warn about such names in existing
+stacks.
 
 ### Adopting an existing stack
 

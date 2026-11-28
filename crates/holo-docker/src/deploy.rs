@@ -1,6 +1,6 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -15,6 +15,7 @@ use crate::ingress::{self, Plan, Settings};
 use crate::labels;
 use crate::mounts;
 use crate::stack::{LOCAL_FILE, Stack};
+use crate::stacks;
 
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
@@ -23,8 +24,9 @@ pub(crate) struct Deployment<'a> {
     data_dir: PathBuf,
     network: String,
     ingress: IngressPrefs,
-    /// Service names that another registered stack also uses.
-    taken: BTreeSet<String>,
+    /// Service names that another registered stack also uses, each with
+    /// the name of that stack.
+    elsewhere: BTreeMap<String, String>,
 }
 
 /// The preferences tunnel routes depend on.
@@ -57,13 +59,29 @@ impl<'a> Deployment<'a> {
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
             ingress: IngressPrefs::new(config),
-            taken: BTreeSet::new(),
+            elsewhere: stacks::services_elsewhere(config, stack),
         }
+    }
+
+    /// Warns about service names that another registered stack also uses:
+    /// stacks share their networks, so such names resolve to both.
+    fn warn_about_duplicates(&self) -> Result<()> {
+        for service in self.stack.services()? {
+            if let Some(other) = self.elsewhere.get(service.name()) {
+                warn!(
+                    "service {} also exists in the registered stack {other}; stacks share \
+                     docker_network and tunnel_network, so give each service a unique name",
+                    service.name()
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// prunes.
     pub(crate) fn up(&self) -> Result<()> {
+        self.warn_about_duplicates()?;
         self.generate()?;
         let tunnel = self.prepare_host()?;
         self.ensure_networks(tunnel)?;
@@ -96,6 +114,7 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        self.warn_about_duplicates()?;
         self.generate()?;
 
         info!("validating configuration");
@@ -230,6 +249,7 @@ impl<'a> Deployment<'a> {
     /// them, and writes the ingress file when there is anything to add.
     fn wire_ingress(&self, config: &Value) -> Result<Plan> {
         let prefs = &self.ingress;
+        let taken: BTreeSet<String> = self.elsewhere.keys().cloned().collect();
         let settings = Settings {
             domain: prefs.domain.as_deref(),
             lan_ip: prefs.lan_ip.as_deref(),
@@ -237,7 +257,7 @@ impl<'a> Deployment<'a> {
             tunnel_network: &prefs.tunnel_network,
             public_group: &prefs.public_group,
             private_group: &prefs.private_group,
-            taken: &self.taken,
+            taken: &taken,
         };
         let plan = ingress::plan(config, &settings);
         report(&plan);

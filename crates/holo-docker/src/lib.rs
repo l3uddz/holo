@@ -117,7 +117,14 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             port,
         } => {
             let ingress = ingress_option(*public, *private, *port)?;
-            new_service(&single(selected)?, *group, name, image, ingress)
+            let stack = single(selected)?;
+            if let Some(other) = stacks::services_elsewhere(config, &stack).get(name.as_str()) {
+                bail!(
+                    "service {name} already exists in the registered stack {other}; stacks \
+                     share their networks, so service names must be unique"
+                );
+            }
+            new_service(&stack, *group, name, image, ingress)
         }
     }
 }
