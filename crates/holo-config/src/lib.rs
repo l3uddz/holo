@@ -164,6 +164,12 @@ impl Config {
         PathBuf::from(self.get(Key::DataDir).unwrap_or_default())
     }
 
+    /// Docker network that stack containers join.
+    #[must_use]
+    pub fn docker_network(&self) -> &str {
+        self.get(Key::DockerNetwork).unwrap_or_default()
+    }
+
     /// `HOLO_*` variables with every effective value, for child processes.
     #[must_use]
     pub fn exports(&self) -> Vec<(String, String)> {
@@ -376,6 +382,7 @@ mod tests {
             config.exports(),
             [
                 ("HOLO_DATA_DIR".to_owned(), "/srv".to_owned()),
+                ("HOLO_DOCKER_NETWORK".to_owned(), "holo".to_owned()),
                 ("HOLO_PUBLIC_DOMAIN".to_owned(), "env.example".to_owned()),
                 ("HOLO_UID".to_owned(), "1000".to_owned()),
             ]

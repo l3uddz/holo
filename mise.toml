@@ -2,15 +2,16 @@
 [tools]
 actionlint = "1.7.12"
 cargo-deny = "0.22.1"
+taplo = "0.10.0"
 typos = "1.52.2"
 
 [tasks.fmt]
-description = "Format all code"
-run = "cargo fmt --all"
+description = "Format Rust (rustfmt) and TOML (taplo) files"
+run = ["cargo fmt --all", "taplo fmt"]
 
 [tasks."fmt:check"]
-description = "Check formatting"
-run = "cargo fmt --all --check"
+description = "Check Rust and TOML formatting"
+run = ["cargo fmt --all --check", "taplo fmt --check"]
 
 [tasks.lint]
 description = "Run clippy with warnings as errors"

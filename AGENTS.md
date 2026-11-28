@@ -12,8 +12,8 @@ Cargo workspace; run commands from the repository root.
   list of keys, defaults and validation; add new preferences there.
 - `crates/holo-docker`: `holo docker`. `stack.rs` finds the stack and its
   services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `registry.rs` handles GHCR login, and `exec.rs` runs
-  `docker`.
+  bind-mount paths, `registry.rs` handles GHCR login, `deploy.rs` runs the
+  `up`/`down`/`config` steps, and `exec.rs` runs `docker`.
 
 Each built-in command is its own crate exposing a clap `Args` type and a
 `run` function, and the binary wires them together. Shared concerns live in
@@ -34,17 +34,19 @@ crate only when a command or a shared concern needs one.
 
 ## Compatibility
 
-`holo docker` must keep working with existing stacks that were deployed by
-the old `stack.sh` script:
+Existing stacks that use the `core/*` and `app/*` layout must keep deploying
+the same way once their preferences match (for example `docker_network` set to
+the network they already use). Keep these stable, and change them only with a
+migration note in the README:
 
-- `compose.auto.yml` output is byte-for-byte that script's output: the
-  `include:` header, `  - ./<group>/<service>/compose.yml` lines, `core` then
-  `app`, byte-order sort, and the `# No core/* or app/* compose.yml found`
-  placeholder. The tests in `compose.rs` and `stack.rs` pin this; do not change
-  it without a migration plan.
-- `docker compose` runs from the stack root with `-f compose.yml -f
-  compose.auto.yml`, so the project name stays the same.
-- holo only adds `HOLO_*` variables; it never sets a stack's own variable names.
+- the stack layout, the `.disabled` marker, and include order (`core` then
+  `app`, byte order by path), pinned by the tests in `compose.rs` and `stack.rs`;
+- `docker compose` running from the stack root with `[-f compose.yml]
+  -f compose.auto.yml`, so the project name stays the same;
+- holo only adding `HOLO_*` variables, never setting a stack's own variable names.
+
+Behavior that differs between stacks belongs in a `holo config` preference,
+not in hard-coded values.
 
 ## Logging and output
 
@@ -65,9 +67,9 @@ Use documentation values such as `example.com` and `192.0.2.0/24`.
 
 Run `mise run ci` before pushing; it runs exactly what CI runs:
 
-- `mise run check`: `cargo fmt --check`, clippy (`-D warnings`, pedantic and
-  cargo groups enabled in `Cargo.toml`), rustdoc (`-D warnings`), `typos`,
-  `actionlint`.
+- `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
+  (`-D warnings`, pedantic and cargo groups, and cognitive complexity
+  below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`.

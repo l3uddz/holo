@@ -40,6 +40,7 @@ holo config path
 | Key | Variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `data_dir` | `HOLO_DATA_DIR` | `/opt` | Host directory for persistent app data |
+| `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |
 | `lan_ip` | `HOLO_LAN_IP` | | LAN or private-network IP address |
@@ -57,35 +58,40 @@ works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
 
 ## Docker stacks: `holo docker`
 
-A stack is a directory with a base `compose.yml` and service directories under
-`core/` and `app/`:
+A stack is a directory with service directories under `core/` and `app/`:
 
 ```text
 stack/
-├── compose.yml              # base: networks, shared settings
-├── .env                     # stack variables (optional)
+├── compose.yml              # optional: extra shared settings
+├── .env                     # optional: stack variables
 ├── core/<service>/compose.yml
 └── app/<service>/compose.yml
 ```
 
 | Command | What it does |
 | --- | --- |
-| `holo docker up` | Generate includes, create bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, prune unused images |
-| `holo docker down` | Generate includes and `down --remove-orphans` |
-| `holo docker config` | Generate includes and validate with `docker compose config --quiet` |
+| `holo docker up` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, prune unused images |
+| `holo docker down` | Generate the Compose file and `down --remove-orphans` (the network is kept) |
+| `holo docker config` | Generate the Compose file and validate with `docker compose config --quiet` |
 | `holo docker ls` | List services and whether they are enabled |
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 
 holo finds the stack by searching upwards from the current directory for a
-`compose.yml` beside `core/` or `app/`, falling back to the current directory
-if it has a `compose.yml`. Use `--dir <path>` to point at one.
+directory with `core/` or `app/`, falling back to the current directory if it
+has a `compose.yml`. Use `--dir <path>` to point at one.
 
-- **Includes.** `compose.auto.yml` (generated, keep it gitignored) lists every
-  enabled service: `core` first, then `app`, each sorted by path in byte
-  order (as `stack.sh` did under the C locale; include order does not change
-  Compose's result). A regular `.disabled` file in a service directory excludes it. Hidden
-  directories are skipped.
+- **Generated file.** holo writes `compose.auto.yml` (keep it out of version
+  control). It sets the stack's default network to `docker_network` and
+  includes every enabled service: `core` first, then `app`, each sorted by
+  path in byte order. A regular `.disabled` file in a service directory
+  excludes it, and hidden directories are skipped.
+- **Network.** Every service joins the external network `docker_network`
+  (default `holo`). `holo docker up` creates it if it is missing; `down` leaves
+  it in place so other stacks and containers can share it.
+- **Base file.** A `compose.yml` in the stack root is optional. When present it
+  is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
+  settings while the generated network still applies.
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
   as a file mount, so only its parent directory is created.
@@ -100,15 +106,16 @@ if it has a `compose.yml`. Use `--dir <path>` to point at one.
   preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
 
-### Migrating from `stack.sh`
+### Adopting an existing stack
 
-holo replaces the `stack.sh` deploy script that these stacks used. The
-generated `compose.auto.yml` is byte-for-byte the same, the Compose project
-name is unchanged (it still comes from the stack directory), and existing
-`.env` variables keep working because holo only adds `HOLO_*` variables. With
-the default `data_dir` of `/opt`, bind mounts under `/opt` are created as
-before. Run `holo docker config` to compare, then `holo docker up` in place of
-`./stack.sh`.
+A stack that already uses this layout needs no changes beyond matching
+preferences. For example, if its containers share a pre-created network named
+`edge`, run `holo config set docker_network edge`; holo then generates that
+network instead of `holo`. The Compose project name still comes from the stack
+directory, existing `.env` variables keep working because holo only adds
+`HOLO_*` variables, and with the default `data_dir` of `/opt`, bind mounts
+under `/opt` are prepared as before. Run `holo docker config` to check the
+result before `holo docker up`.
 
 ## Plugins
 

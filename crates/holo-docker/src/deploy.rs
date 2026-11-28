@@ -1,0 +1,150 @@
+//! `up`, `down` and `config`: the steps that run `docker` against a stack.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+use holo_config::Config;
+use tracing::{debug, info, warn};
+
+use crate::compose;
+use crate::exec::Cmd;
+use crate::mounts;
+use crate::registry::Credentials;
+use crate::stack::Stack;
+
+/// A stack together with the preferences `docker` runs with.
+pub(crate) struct Deployment<'a> {
+    stack: &'a Stack,
+    env: Vec<(String, String)>,
+    data_dir: PathBuf,
+    network: String,
+}
+
+impl<'a> Deployment<'a> {
+    pub(crate) fn new(stack: &'a Stack, config: &Config) -> Self {
+        Self {
+            stack,
+            env: config.exports(),
+            data_dir: config.data_dir(),
+            network: config.docker_network().to_owned(),
+        }
+    }
+
+    /// Generates the Compose file, prepares the host, then pulls, starts and
+    /// prunes.
+    pub(crate) fn up(&self) -> Result<()> {
+        self.generate()?;
+        self.ensure_network()?;
+        self.ensure_bind_mounts()?;
+        self.login()?;
+
+        info!("pulling images");
+        self.compose(["pull"])?;
+
+        info!("starting containers");
+        self.compose(["up", "-d", "--remove-orphans"])?;
+
+        info!("pruning unused images");
+        self.run(Cmd::new("docker", ["image", "prune", "-a", "-f"]))?;
+
+        info!("stack is up");
+        Ok(())
+    }
+
+    /// Generates the Compose file and removes the stack's containers. The
+    /// network is kept, since other stacks may use it.
+    pub(crate) fn down(&self) -> Result<()> {
+        self.generate()?;
+
+        info!("stopping containers");
+        self.compose(["down", "--remove-orphans"])?;
+
+        info!("stack is down");
+        Ok(())
+    }
+
+    /// Generates the Compose file and validates the combined configuration.
+    pub(crate) fn config(&self) -> Result<()> {
+        self.generate()?;
+
+        info!("validating configuration");
+        self.compose(["config", "--quiet"])?;
+
+        info!("configuration is valid");
+        Ok(())
+    }
+
+    fn generate(&self) -> Result<()> {
+        let ids = compose::generate(self.stack, &self.network)?;
+        info!(
+            "generated {} for network {} with {} service(s)",
+            compose::AUTO_FILE,
+            self.network,
+            ids.len()
+        );
+        for id in ids {
+            debug!("  include {id}");
+        }
+        Ok(())
+    }
+
+    fn ensure_network(&self) -> Result<()> {
+        let network = self.network.as_str();
+        let inspect = Cmd::new("docker", ["network", "inspect", network]).envs(&self.env);
+        if inspect.output(self.stack.root()).is_ok() {
+            debug!("docker network {network} exists");
+            return Ok(());
+        }
+
+        info!("creating docker network {network}");
+        self.run(Cmd::new("docker", ["network", "create", network]))
+    }
+
+    /// Creates missing bind-mount sources inside the data directory. If the
+    /// configuration cannot be inspected, this only warns, so a stack without
+    /// bind mounts still deploys; failing to create a path is an error.
+    fn ensure_bind_mounts(&self) -> Result<()> {
+        info!(
+            "ensuring bind-mount paths under {} exist",
+            self.data_dir.display()
+        );
+
+        let sources = compose::command(self.stack, ["config", "--format", "json"])
+            .envs(&self.env)
+            .output(self.stack.root())
+            .and_then(|json| mounts::bind_sources(&json, &self.data_dir));
+
+        match sources {
+            Ok(paths) => mounts::ensure(&paths),
+            Err(err) => {
+                warn!("skipping bind-mount check: {err:#}; run `holo docker config` for details");
+                Ok(())
+            }
+        }
+    }
+
+    fn login(&self) -> Result<()> {
+        let env_file = self.stack.root().join(".env");
+        let env = |key: &str| std::env::var(key).ok();
+        let current_user = || {
+            let user = Cmd::new("id", ["-un"]).output(self.stack.root()).ok()?;
+            Some(user.trim().to_owned())
+        };
+
+        let Some(credentials) = Credentials::resolve(&env_file, env, current_user)? else {
+            info!("GHCR_TOKEN not set; skipping GHCR login");
+            return Ok(());
+        };
+
+        info!("logging in to ghcr.io as {}", credentials.user());
+        self.run(credentials.login_command())
+    }
+
+    fn compose<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Result<()> {
+        self.run(compose::command(self.stack, args))
+    }
+
+    fn run(&self, cmd: Cmd) -> Result<()> {
+        cmd.envs(&self.env).run(self.stack.root())
+    }
+}

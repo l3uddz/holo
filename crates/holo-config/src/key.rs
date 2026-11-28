@@ -13,6 +13,8 @@ use clap::builder::PossibleValue;
 pub enum Key {
     /// Host directory for persistent app data.
     DataDir,
+    /// Docker network that stack containers join.
+    DockerNetwork,
     /// Public DNS domain for service hostnames.
     PublicDomain,
     /// Public IP address of this host.
@@ -33,8 +35,9 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::DataDir,
+        Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
         Self::LanIp,
@@ -50,6 +53,7 @@ impl Key {
     pub fn name(self) -> &'static str {
         match self {
             Self::DataDir => "data_dir",
+            Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
             Self::LanIp => "lan_ip",
@@ -64,6 +68,7 @@ impl Key {
     fn description(self) -> &'static str {
         match self {
             Self::DataDir => "Host directory for persistent app data",
+            Self::DockerNetwork => "Docker network that stack containers join",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
             Self::LanIp => "LAN or private-network IP address of this host",
@@ -86,6 +91,7 @@ impl Key {
     pub fn default_value(self) -> Option<&'static str> {
         match self {
             Self::DataDir => Some("/opt"),
+            Self::DockerNetwork => Some("holo"),
             _ => None,
         }
     }
@@ -122,6 +128,11 @@ impl Key {
                     "{name} cannot contain `..`"
                 );
             }
+            Self::DockerNetwork => ensure!(
+                is_network_name(value),
+                "{name} must start with a letter or digit and contain only letters, digits, \
+                 '_', '.' and '-'"
+            ),
             Self::PublicIp | Self::LanIp => {
                 ensure!(
                     value.parse::<IpAddr>().is_ok(),
@@ -139,6 +150,13 @@ impl Key {
         }
         Ok(())
     }
+}
+
+/// Docker network names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+fn is_network_name(value: &str) -> bool {
+    let mut chars = value.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn is_dns_name(value: &str) -> bool {
@@ -178,6 +196,7 @@ mod tests {
     fn validates_values() {
         let valid = [
             (Key::DataDir, "/srv/data"),
+            (Key::DockerNetwork, "cloud_flared.net-1"),
             (Key::PublicIp, "203.0.113.7"),
             (Key::LanIp, "fd00::1"),
             (Key::PublicDomain, "example.com"),
@@ -191,6 +210,8 @@ mod tests {
         let invalid = [
             (Key::DataDir, "relative"),
             (Key::DataDir, "/"),
+            (Key::DockerNetwork, "-net"),
+            (Key::DockerNetwork, "net:x"),
             (Key::DataDir, "/opt/.."),
             (Key::PublicIp, "nope"),
             (Key::PublicDomain, "bad_domain.com"),

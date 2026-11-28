@@ -1,0 +1,16 @@
+include = ["*.toml", "crates/*/*.toml"]
+exclude = ["target/**"]
+
+[formatting]
+align_comments = false
+array_auto_collapse = true
+column_width = 100
+indent_string = "    "
+
+# Keep dependency tables sorted; leave [package] in Cargo's conventional order.
+[[rule]]
+include = ["**/Cargo.toml"]
+keys = ["dependencies", "dev-dependencies", "workspace.dependencies"]
+
+[rule.formatting]
+reorder_keys = true

@@ -1,10 +1,11 @@
 //! Stack layout: discovery of the stack root and its services.
 //!
-//! A stack root contains a base `compose.yml` and service directories under
-//! the groups `core/` and `app/`, each with its own `compose.yml`. A regular
-//! `.disabled` file in a service directory excludes that service.
+//! A stack root holds service directories under the groups `core/` and
+//! `app/`, each with a `compose.yml`, and optionally a hand-written base
+//! `compose.yml`. A regular `.disabled` file in a service directory excludes
+//! that service.
 
-use std::fs;
+use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -12,8 +13,13 @@ use anyhow::{Context as _, Result, bail};
 
 /// Service groups in deployment order.
 const GROUPS: [&str; 2] = ["core", "app"];
-/// Base and per-service Compose file name.
-pub(crate) const COMPOSE_FILE: &str = "compose.yml";
+
+/// Optional hand-written base file in the stack root.
+pub(crate) const BASE_FILE: &str = "compose.yml";
+
+/// Compose file of each service.
+pub(crate) const SERVICE_FILE: &str = "compose.yml";
+
 const DISABLED_MARKER: &str = ".disabled";
 
 /// A located stack root.
@@ -23,79 +29,46 @@ pub(crate) struct Stack {
 
 impl Stack {
     /// Uses `dir` when given. Otherwise searches upwards from `cwd` for a
-    /// `compose.yml` beside `core/` or `app/`, falling back to `cwd` itself
-    /// when it has a `compose.yml` (a stack with no services yet).
+    /// directory with `core/` or `app/`, falling back to `cwd` itself when it
+    /// has a base `compose.yml` (a stack with no services yet).
     pub(crate) fn locate(dir: Option<&Path>, cwd: &Path) -> Result<Self> {
         if let Some(dir) = dir {
-            if !dir.join(COMPOSE_FILE).is_file() {
-                bail!("{} has no {COMPOSE_FILE}", dir.display());
+            if !dir.is_dir() {
+                bail!("{} is not a directory", dir.display());
             }
             return Ok(Self { root: dir.into() });
         }
+
         cwd.ancestors()
-            .find(|candidate| Self::is_root(candidate))
-            .or_else(|| cwd.join(COMPOSE_FILE).is_file().then_some(cwd))
+            .find(|candidate| has_groups(candidate))
+            .or_else(|| cwd.join(BASE_FILE).is_file().then_some(cwd))
             .map(|root| Self { root: root.into() })
             .with_context(|| {
                 format!(
-                    "no stack found in {} or its parents (expected {COMPOSE_FILE} beside core/ or app/); use --dir",
+                    "no stack found in {} or its parents (expected a core/ or app/ directory); \
+                     use --dir",
                     cwd.display()
                 )
             })
-    }
-
-    /// A service directory also has a `compose.yml`, so require a group directory.
-    fn is_root(dir: &Path) -> bool {
-        dir.join(COMPOSE_FILE).is_file() && GROUPS.iter().any(|group| dir.join(group).is_dir())
     }
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
     }
 
-    /// All services: `core` before `app`, each sorted by byte order of their
-    /// Compose path (matching `LC_ALL=C sort`).
+    /// Whether the stack has a hand-written base `compose.yml`.
+    pub(crate) fn has_base_file(&self) -> bool {
+        self.root.join(BASE_FILE).is_file()
+    }
+
+    /// All services: `core` before `app`, each sorted by the byte order of
+    /// their Compose path.
     pub(crate) fn services(&self) -> Result<Vec<Service>> {
         let mut services = Vec::new();
         for group in GROUPS {
             let mut found = self.group_services(group)?;
             found.sort_by_cached_key(Service::compose_path);
             services.extend(found);
-        }
-        Ok(services)
-    }
-
-    fn group_services(&self, group: &'static str) -> Result<Vec<Service>> {
-        let group_dir = self.root.join(group);
-        let entries = match fs::read_dir(&group_dir) {
-            Ok(entries) => entries,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(Vec::new());
-            }
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", group_dir.display()));
-            }
-        };
-
-        let mut services = Vec::new();
-        for entry in entries {
-            let entry = entry.with_context(|| format!("failed to read {}", group_dir.display()))?;
-            let file_name = entry.file_name();
-            let Some(name) = file_name.to_str() else {
-                bail!(
-                    "service directory name is not UTF-8: {}",
-                    entry.path().display()
-                );
-            };
-            // Shell globs skip hidden entries; so do we.
-            if name.starts_with('.') || !entry.path().join(COMPOSE_FILE).exists() {
-                continue;
-            }
-            services.push(Service {
-                group,
-                name: name.to_owned(),
-                dir: entry.path(),
-            });
         }
         Ok(services)
     }
@@ -107,6 +80,7 @@ impl Stack {
             .into_iter()
             .filter(|service| service.id() == query || service.name == query)
             .collect();
+
         match matches.len() {
             0 => bail!("no service named `{query}`; see `holo docker ls`"),
             1 => Ok(matches.remove(0)),
@@ -116,6 +90,32 @@ impl Stack {
             }
         }
     }
+
+    fn group_services(&self, group: &'static str) -> Result<Vec<Service>> {
+        let group_dir = self.root.join(group);
+        let read_error = || format!("failed to read {}", group_dir.display());
+
+        let entries = match fs::read_dir(&group_dir) {
+            Ok(entries) => entries,
+            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+                return Ok(Vec::new());
+            }
+            Err(err) => return Err(err).with_context(read_error),
+        };
+
+        let mut services = Vec::new();
+        for entry in entries {
+            let entry = entry.with_context(read_error)?;
+            if let Some(service) = Service::from_entry(group, &entry)? {
+                services.push(service);
+            }
+        }
+        Ok(services)
+    }
+}
+
+fn has_groups(dir: &Path) -> bool {
+    GROUPS.iter().any(|group| dir.join(group).is_dir())
 }
 
 /// A service directory with a `compose.yml`.
@@ -126,6 +126,29 @@ pub(crate) struct Service {
 }
 
 impl Service {
+    /// A service for a group directory entry, or `None` for hidden entries
+    /// and entries without a `compose.yml`.
+    fn from_entry(group: &'static str, entry: &DirEntry) -> Result<Option<Self>> {
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            bail!(
+                "service directory name is not UTF-8: {}",
+                entry.path().display()
+            );
+        };
+
+        let dir = entry.path();
+        if name.starts_with('.') || !dir.join(SERVICE_FILE).exists() {
+            return Ok(None);
+        }
+
+        Ok(Some(Self {
+            group,
+            name: name.to_owned(),
+            dir,
+        }))
+    }
+
     /// `group/name`.
     pub(crate) fn id(&self) -> String {
         format!("{}/{}", self.group, self.name)
@@ -133,7 +156,7 @@ impl Service {
 
     /// Compose file path relative to the stack root.
     pub(crate) fn compose_path(&self) -> String {
-        format!("{}/{COMPOSE_FILE}", self.id())
+        format!("{}/{SERVICE_FILE}", self.id())
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -167,11 +190,10 @@ mod tests {
 
     fn stack(services: &[&str]) -> TempDir {
         let tmp = TempDir::new().unwrap();
-        fs::write(tmp.path().join(COMPOSE_FILE), "services: {}\n").unwrap();
         for service in services {
             let dir = tmp.path().join(service);
             fs::create_dir_all(&dir).unwrap();
-            fs::write(dir.join(COMPOSE_FILE), "services: {}\n").unwrap();
+            fs::write(dir.join(SERVICE_FILE), "services: {}\n").unwrap();
         }
         tmp
     }
@@ -216,9 +238,19 @@ mod tests {
     }
 
     #[test]
-    fn locate_falls_back_to_a_cwd_without_service_groups() {
-        let tmp = stack(&[]);
+    fn locate_needs_no_base_file() {
+        let tmp = stack(&["app/svc"]);
         let stack = Stack::locate(None, tmp.path()).unwrap();
+        assert_eq!(stack.root(), tmp.path());
+        assert!(!stack.has_base_file());
+    }
+
+    #[test]
+    fn locate_falls_back_to_a_cwd_with_only_a_base_file() {
+        let tmp = stack(&[]);
+        fs::write(tmp.path().join(BASE_FILE), "services: {}\n").unwrap();
+        let stack = Stack::locate(None, tmp.path()).unwrap();
+        assert!(stack.has_base_file());
         assert_eq!(stack.root(), tmp.path());
         assert!(stack.services().unwrap().is_empty());
     }
@@ -227,7 +259,7 @@ mod tests {
     fn locate_fails_outside_a_stack() {
         let tmp = TempDir::new().unwrap();
         assert!(Stack::locate(None, tmp.path()).is_err());
-        assert!(Stack::locate(Some(tmp.path()), tmp.path()).is_err());
+        assert!(Stack::locate(Some(&tmp.path().join("missing")), tmp.path()).is_err());
     }
 
     #[test]
