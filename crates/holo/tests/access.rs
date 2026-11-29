@@ -90,6 +90,11 @@ struct Cloudflare {
     hostname_zone: bool,
     /// The name of the one login method.
     provider_name: &'static str,
+    /// After the deployment, the list of the account's applications that
+    /// moves `state-delayed.json` over Dockflare's state, as Dockflare
+    /// applying a group a little later.
+    apply_on_list: Option<usize>,
+    lists_after_deploy: usize,
     requests: Vec<Request>,
     posts: Vec<Value>,
 }
@@ -115,6 +120,8 @@ impl Cloudflare {
             post_drops: false,
             hostname_zone: false,
             provider_name: "Google",
+            apply_on_list: None,
+            lists_after_deploy: 0,
             requests: Vec::new(),
             posts: Vec::new(),
         }
@@ -133,6 +140,20 @@ impl Cloudflare {
             apps.extend(self.dockflare_app.clone());
         }
         apps
+    }
+
+    fn apply_later(&mut self) {
+        if !self.deployed() {
+            return;
+        }
+        self.lists_after_deploy += 1;
+        if self.apply_on_list == Some(self.lists_after_deploy) {
+            fs::rename(
+                self.dir.join("state-delayed.json"),
+                self.dir.join("appdata/dockflare/state.json"),
+            )
+            .unwrap();
+        }
     }
 
     fn policies(&self, id: &str) -> Value {
@@ -185,6 +206,7 @@ impl Cloudflare {
                 {"id": "idp-1", "name": self.provider_name, "type": "google", "config": {"client_secret": IDP_SECRET}}
             ]))),
             ("GET", "/client/v4/accounts/acc-1/access/apps") => {
+                self.apply_later();
                 json(page(&Value::from(self.apps(true))))
             }
             ("GET", "/client/v4/zones/z-1/access/apps") => {
@@ -1132,4 +1154,22 @@ fn keeps_dockflares_secrets_out_of_the_output() {
     for secret in [EMAIL, TOKEN, STATE_TOKEN, AGENT_KEY, IDP_SECRET] {
         assert!(!all.contains(secret), "{secret} in {all}");
     }
+}
+
+#[test]
+fn waits_until_dockflare_applied_the_group() {
+    let fx = group_fixture();
+    // Dockflare's application is there at once, but its rule still has the
+    // custom policy until the second list.
+    let custom =
+        json!({"access_policy_type": "custom", "access_app_id": format!("id-DockFlare-{HOST}")});
+    fx.write("state-later.json", &dockflare_state(&[EMAIL], Some(custom)));
+    fx.write(
+        "state-delayed.json",
+        &dockflare_state(&[EMAIL], Some(applied())),
+    );
+    fx.server.with(|cf| cf.apply_on_list = Some(2));
+    let err = succeeds(&mut fx.access(&["--group", "sso", "--yes"]));
+    assert!(err.contains("verified: dockflare.example.com"), "{err}");
+    fx.server.with(|cf| assert_eq!(cf.lists_after_deploy, 2));
 }
