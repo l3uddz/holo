@@ -234,8 +234,8 @@ fn check_group_policy(what: &str, policy: &Policy, ids: &BTreeSet<String>) -> Re
     let decision = policy.decision.as_str();
     ensure!(
         decision == "allow",
-        "{what} has a policy with the decision `{decision}`; holo supports only groups that \
-         allow the given emails"
+        "{what} has a policy with {}; holo supports only groups that allow the given emails",
+        known(decision, &DECISIONS, "decision")
     );
     if let Some(rule) = policy
         .include
@@ -243,7 +243,7 @@ fn check_group_policy(what: &str, policy: &Policy, ids: &BTreeSet<String>) -> Re
         .find(|rule| !matches!(rule, Rule::Email(_)))
     {
         bail!(
-            "{what} includes a `{}` rule; holo supports only email addresses there",
+            "{what} includes {}; holo supports only email addresses there",
             kind(rule)
         );
     }
@@ -258,19 +258,46 @@ fn check_group_policy(what: &str, policy: &Policy, ids: &BTreeSet<String>) -> Re
     if let Some(rule) = policy.require.first() {
         ensure!(
             matches!(rule, Rule::LoginMethod(id) if ids.contains(id)),
-            "{what} requires a `{}` rule that is not a login method of this account",
+            "{what} requires {}, which is not a login method of this account",
             kind(rule)
         );
     }
     Ok(())
 }
 
-fn kind(rule: &Rule) -> &str {
+/// Decisions and rule kinds that may be named in an error. Any other value
+/// comes from a file or an API and may hold anything, so it is not shown.
+const DECISIONS: [&str; 5] = ["allow", "deny", "bypass", "non_identity", "block"];
+const RULE_KINDS: [&str; 12] = [
+    "email",
+    "email_domain",
+    "email_list",
+    "everyone",
+    "group",
+    "ip",
+    "ip_list",
+    "geo",
+    "login_method",
+    "service_token",
+    "any_valid_service_token",
+    "device_posture",
+];
+
+/// "the decision \`bypass\`" for a known value, else "an unknown decision".
+fn known(value: &str, names: &[&str], what: &str) -> String {
+    if names.contains(&value) {
+        format!("the {what} `{value}`")
+    } else {
+        format!("an unknown {what}")
+    }
+}
+
+fn kind(rule: &Rule) -> String {
     match rule {
-        Rule::Email(_) => "email",
-        Rule::Everyone => "everyone",
-        Rule::LoginMethod(_) => "login_method",
-        Rule::Other(kind) => kind,
+        Rule::Email(_) => known("email", &RULE_KINDS, "rule"),
+        Rule::Everyone => known("everyone", &RULE_KINDS, "rule"),
+        Rule::LoginMethod(_) => known("login_method", &RULE_KINDS, "rule"),
+        Rule::Other(kind) => known(kind, &RULE_KINDS, "rule"),
     }
 }
 
@@ -1591,7 +1618,7 @@ pub(crate) mod tests {
         };
         let mut bypass = allow(&["me@example.com"]);
         bypass.decision = "bypass".to_owned();
-        assert!(refused(&[bypass]).contains("`bypass`"));
+        assert!(refused(&[bypass]).contains("the decision `bypass`"));
         let err = refused(&[allow(&["me@example.com", "you@example.com"])]);
         assert!(
             err.contains("other people") && !err.contains("you@"),
@@ -1599,13 +1626,36 @@ pub(crate) mod tests {
         );
         let mut domain = allow(&["me@example.com"]);
         domain.include.push(Rule::Other("email_domain".to_owned()));
-        assert!(refused(&[domain]).contains("`email_domain`"));
+        assert!(refused(&[domain]).contains("the rule `email_domain`"));
         let mut excluded = allow(&["me@example.com"]);
         excluded.excluded = true;
         assert!(refused(&[excluded]).contains("exclude"));
         assert!(refused(&[login(&["idp-9"], None)]).contains("not a login method"));
         assert!(refused(&[login(&["idp-1", "idp-2"], None)]).contains("two login methods"));
         assert!(refused(&[]).contains("no policy"));
+    }
+
+    #[test]
+    fn names_no_unknown_value_from_a_group() {
+        let t = target();
+        let refused = |policy: Policy| {
+            let err = check_group("sso", &[policy], &t.emails, &providers()).unwrap_err();
+            format!("{err:#}")
+        };
+        let mut odd = allow(&["me@example.com"]);
+        odd.decision = "you@example.com".to_owned();
+        let err = refused(odd);
+        assert!(
+            err.contains("an unknown decision") && !err.contains("you@"),
+            "{err}"
+        );
+        let mut odd = allow(&["me@example.com"]);
+        odd.include.push(Rule::Other("you@example.com".to_owned()));
+        let err = refused(odd);
+        assert!(
+            err.contains("an unknown rule") && !err.contains("you@"),
+            "{err}"
+        );
     }
 
     #[test]

@@ -122,10 +122,7 @@ impl Policy {
             decision: text(item, "decision").unwrap_or_default(),
             include: rules(item, "include"),
             require: rules(item, "require"),
-            excluded: item
-                .get("exclude")
-                .and_then(Value::as_array)
-                .is_some_and(|rules| !rules.is_empty()),
+            excluded: !rules(item, "exclude").is_empty(),
             precedence: item.get("precedence").and_then(Value::as_i64),
         }
     }
@@ -356,10 +353,14 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     })
 }
 
+/// The rules under `key`. A value that is neither missing, `null` nor a
+/// list reads as one rule of no known kind, so every check refuses it.
 fn rules(item: &Value, key: &str) -> Vec<Rule> {
-    item.get(key)
-        .and_then(Value::as_array)
-        .map_or_default(|rules| rules.iter().map(parse_rule).collect())
+    match item.get(key) {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(rules)) => rules.iter().map(parse_rule).collect(),
+        Some(_) => vec![Rule::Other(String::new())],
+    }
 }
 
 fn parse_rule(rule: &Value) -> Rule {
@@ -552,6 +553,16 @@ mod tests {
             (None, Some(2))
         );
         assert!(!format!("{policies:?}").contains("me@example.com"));
+
+        let odd = Policy::from_json(&json!({
+            "decision": "allow",
+            "include": {"email": {"email": "me@example.com"}},
+            "require": {"login_method": {"id": "idp-1"}},
+            "exclude": "x"
+        }));
+        assert_eq!(odd.include, [Rule::Other(String::new())]);
+        assert_eq!(odd.require, [Rule::Other(String::new())]);
+        assert!(odd.excluded);
     }
 
     #[test]

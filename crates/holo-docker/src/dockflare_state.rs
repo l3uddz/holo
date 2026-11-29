@@ -8,7 +8,7 @@
 use std::fs;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_cloudflare::{Policy, Rule};
 use serde_json::{Map, Value};
 
@@ -64,18 +64,12 @@ fn parse(root: &Value, group: &str, hostname: &str) -> Result<State> {
     let policies = list
         .iter()
         .map(|item| {
-            if item.is_object() {
-                Ok(Policy::from_json(item))
-            } else {
-                bail!("a policy of `access_groups.{group}` is not an object")
-            }
+            check_policy_shape(group, item)?;
+            Ok(Policy::from_json(item))
         })
         .collect::<Result<Vec<_>>>()?;
     let rules = object(root, "managed_rules")?;
-    let rule = rules
-        .get(&format!("{hostname}|"))
-        .map(route_rule)
-        .transpose()?;
+    let rule = route_rule_of(rules, hostname)?;
     Ok(State {
         policies: policies.into_iter().filter(|p| !deny_everyone(p)).collect(),
         rule,
@@ -86,6 +80,50 @@ fn parse(root: &Value, group: &str, hostname: &str) -> Result<State> {
 /// effective policies.
 fn deny_everyone(policy: &Policy) -> bool {
     policy.decision == "deny" && policy.include == [Rule::Everyone]
+}
+
+/// The rule of the route: `<hostname>|`, or an older `<hostname>` key with
+/// no path, which Dockflare moves to `<hostname>|` when it loads the state.
+fn route_rule_of(rules: &Map<String, Value>, hostname: &str) -> Result<Option<RouteRule>> {
+    let current = rules.get(&format!("{hostname}|"));
+    let legacy = rules.get(hostname).filter(|rule| {
+        matches!(rule.get("path"), None | Some(Value::Null))
+            || rule.get("path").and_then(Value::as_str) == Some("")
+    });
+    match (current, legacy) {
+        (Some(_), Some(_)) => bail!(
+            "Dockflare's state has two rules for {hostname}; restart Dockflare so it merges \
+             them, then run this again"
+        ),
+        (Some(rule), None) | (None, Some(rule)) => route_rule(rule).map(Some),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Dockflare reads each policy as an object with a string `decision` and
+/// lists of rule objects; anything else stops holo, with no value shown.
+fn check_policy_shape(group: &str, item: &Value) -> Result<()> {
+    let Some(policy) = item.as_object() else {
+        bail!("a policy of `access_groups.{group}` is not an object");
+    };
+    ensure!(
+        policy.get("decision").is_some_and(Value::is_string),
+        "a policy of `access_groups.{group}` has no `decision` string"
+    );
+    for key in ["include", "require", "exclude"] {
+        let rules = match policy.get(key) {
+            None | Some(Value::Null) if key != "include" => continue,
+            Some(Value::Array(rules)) => rules,
+            _ => bail!("a policy of `access_groups.{group}` has an `{key}` that is not a list"),
+        };
+        ensure!(
+            rules
+                .iter()
+                .all(|rule| rule.as_object().is_some_and(|rule| rule.len() == 1)),
+            "a policy of `access_groups.{group}` has an `{key}` rule that is not one object"
+        );
+    }
+    Ok(())
 }
 
 fn object<'a>(root: &'a Value, key: &str) -> Result<&'a Map<String, Value>> {
@@ -204,6 +242,65 @@ mod tests {
         let rule = parse(&root, "sso", HOST).unwrap().rule.unwrap();
         assert_eq!(rule.groups, ["sso"]);
         assert_eq!((rule.app_id, rule.policy_type.as_str()), (None, ""));
+    }
+
+    #[test]
+    fn reads_an_older_rule_key() {
+        let mut root = state();
+        let rule = root["managed_rules"]
+            .as_object_mut()
+            .unwrap()
+            .remove("dockflare.example.com|")
+            .unwrap();
+        root["managed_rules"][HOST] = rule.clone();
+        let found = parse(&root, "sso", HOST).unwrap().rule.unwrap();
+        assert_eq!(found.app_id.as_deref(), Some("app-1"));
+        root["managed_rules"]["dockflare.example.com|"] = rule;
+        let err = parse(&root, "sso", HOST).unwrap_err().to_string();
+        assert!(err.contains("two rules"), "{err}");
+        // An older key with a path is another route.
+        root["managed_rules"][HOST]["path"] = json!("/api");
+        assert!(parse(&root, "sso", HOST).is_ok());
+    }
+
+    #[test]
+    fn refuses_policies_dockflare_would_read_differently() {
+        let policy = |value: Value| {
+            let mut root = state();
+            root["access_groups"]["sso"]["policies"][0] = value;
+            parse(&root, "sso", HOST)
+                .map(|_| ())
+                .map_err(|err| format!("{err:#}"))
+        };
+        let me = json!([{"email": {"email": "me@example.com"}}]);
+        for (value, part) in [
+            (
+                json!({"decision": "allow", "include": me, "require": {"login_method": {"id": "i"}}}),
+                "`require`",
+            ),
+            (
+                json!({"decision": "allow", "include": {"email": {"email": "me@example.com"}}}),
+                "`include`",
+            ),
+            (json!({"decision": "allow"}), "`include`"),
+            (
+                json!({"decision": ["me@example.com"], "include": me}),
+                "`decision`",
+            ),
+            (
+                json!({"decision": "allow", "include": [{"email": {}, "ip": {}}]}),
+                "rule",
+            ),
+            (
+                json!({"decision": "allow", "include": me, "exclude": "me@example.com"}),
+                "`exclude`",
+            ),
+        ] {
+            let err = policy(value).unwrap_err();
+            assert!(err.contains(part), "{err}");
+            assert!(!err.contains("me@example.com"), "{err}");
+        }
+        policy(json!({"decision": "allow", "include": me, "require": null})).unwrap();
     }
 
     #[test]
