@@ -36,7 +36,7 @@ const TOKEN: &str = "ghp_example123";
 
 /// Tests that replace holo's own binary, each with its own copy.
 const COPIES: &[&str] = &[
-    "newer", "direct", "token", "bad", "readonly", "swapped", "handoff", "resumed",
+    "newer", "direct", "token", "bad", "readonly", "swapped", "handoff", "resumed", "noexec",
 ];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
@@ -1450,5 +1450,64 @@ fn a_hand_off_to_the_wrong_version_fails() {
     assert_eq!(
         fs::read_to_string(root.join("core/dockflare/compose.yml")).unwrap(),
         old("dockflare")
+    );
+}
+
+#[test]
+fn a_new_binary_that_cannot_start_asks_to_run_again() {
+    let fx = Fixture::new();
+    // execve fails for a missing interpreter, with no fallback to a shell.
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", b"#!/nonexistent/interpreter\n")],
+        Sums::Good,
+        false,
+    );
+    let holo = copy("noexec");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "holo was updated to 99.0.0, but running the new binary failed; run `holo update` again",
+        ));
+    assert_eq!(fs::read(&holo).unwrap(), b"#!/nonexistent/interpreter\n");
+}
+
+#[test]
+fn only_managed_files_behind_links_fail() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new();
+    fx.current_holo();
+    let elsewhere = fx.tmp.path().join("elsewhere");
+    for (dir, contents) in [
+        ("plain", "services: {}\n".to_owned()),
+        ("managed", old("managed")),
+    ] {
+        fs::create_dir_all(elsewhere.join(dir)).unwrap();
+        fs::write(elsewhere.join(dir).join("compose.yml"), contents).unwrap();
+    }
+    let root = fx.stack("main", &[("core/real/compose.yml", "services: {}\n")]);
+    symlink(elsewhere.join("plain"), root.join("core/plain")).unwrap();
+    fx.holo().args(["update", "--check"]).assert().success();
+    fx.holo().arg("update").assert().success();
+
+    symlink(elsewhere.join("managed"), root.join("core/managed")).unwrap();
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::ends_with("main:core/managed  failed\n"));
+    fx.holo()
+        .args(["update", "--force"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("behind a link"));
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("managed/compose.yml")).unwrap(),
+        old("managed")
     );
 }
