@@ -109,7 +109,7 @@
 
 ## 6. Docs
 
-- [ ] 6.1 README:
+- [x] 6.1 README:
   - **Updating:**
     - `holo update` and `--check`;
     - the token order;

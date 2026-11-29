@@ -9,7 +9,9 @@ holo docker new app whoami --image traefik/whoami:v1.10   # add a service
 holo docker up                              # deploy the stack you are in
 holo stack add ~/stacks/media               # register a stack by name
 holo docker up --all                        # deploy every registered stack
-holo <name> ...                             # runs the holo-<name> plugin from PATH
+holo update                                 # update holo and its plugins
+holo plugin add backup example/holo-backup  # install a plugin from its releases
+holo <name> ...                             # runs the holo-<name> plugin
 ```
 
 ## Install
@@ -27,7 +29,40 @@ holo --version
 
 Without a tag, `gh release download` fetches the latest release. Put a tag such as `v0.1.0` after `download` to install that version.
 
+Install holo into a directory that your user can write to, such as `~/.local/bin`, so that `holo update` can replace it later.
+
 From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`, or `mise run install` from a checkout.
+
+## Updating: `holo update`
+
+```sh
+holo update           # install the latest release of holo and of each plugin
+holo update --check   # only show the installed and the latest versions
+```
+
+`holo update` checks holo first, then each plugin installed with `holo plugin add`, in name order. For each newer release, it does three things:
+
+1. It downloads the archive and `SHA256SUMS`, and checks the checksum.
+2. It takes only the binary out of the archive.
+3. It renames the new binary over the old one, so a binary is never half written.
+
+A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the installed version. holo skips any other tag with a warning, and it never downgrades. When one plugin fails, holo logs an error for it, continues with the others, and exits with 1.
+
+**Token.** holo talks to the GitHub API itself, over HTTPS with the system's CA certificates. It sends a GitHub token when it finds one, in this order:
+
+1. `GITHUB_TOKEN` in its environment;
+2. `GH_TOKEN` in its environment;
+3. `GITHUB_TOKEN` stored with `holo env set GITHUB_TOKEN`.
+
+A private repository needs a token. A public one works without, but a token is still recommended: GitHub allows 60 API requests an hour from one IP address without a token, and 5,000 with one. When the limit is reached, holo stops and says when to try again.
+
+Use a fine-grained token that can only read the contents of the repositories that holo installs from. The simplest way is to pass it for one run, for example from the GitHub CLI:
+
+```sh
+GITHUB_TOKEN="$(gh auth token)" holo update
+```
+
+A token stored with `holo env`, or exported for your whole shell, also reaches `docker compose` and plugins, as every stored variable does. holo's own requests send the token only to `https://api.github.com`. When GitHub redirects a download to its asset storage, holo drops the token. holo never logs the token or a download URL.
 
 ## Logging
 
@@ -423,9 +458,14 @@ meant for holo, for example ones kept for local development.
 
 ## Plugins
 
-`holo <name> [args...]` runs `holo-<name> [args...]` from `PATH` when `<name>`
-is not a built-in command, like `git` and `cargo` subcommands. Plugins can be
-written in any language. They inherit the environment plus:
+`holo <name> [args...]` runs `holo-<name> [args...]` when `<name>` is not a
+built-in command, like `git` and `cargo` subcommands. holo looks for the
+plugin in two places:
+
+1. A plugin installed with `holo plugin add`.
+2. Otherwise, `holo-<name>` on `PATH`.
+
+Plugins can be written in any language. They inherit the environment plus:
 
 - the `HOLO_*` preferences listed above, and
 - `HOLO_LOG`: holo's log level (`off`, `error`, `warn`, `info`, `debug` or `trace`).
@@ -433,11 +473,27 @@ written in any language. They inherit the environment plus:
 holo exits with the plugin's exit code. Plugin names may contain only ASCII
 letters, digits, `-` and `_`.
 
+### Installing plugins: `holo plugin`
+
+```sh
+holo plugin add backup example/holo-backup   # install the latest release
+holo plugin ls                               # name, repository and version
+holo plugin rm backup
+```
+
+holo keeps installed plugins in `~/.local/share/holo/plugins` (`$XDG_DATA_HOME` is honoured). Each plugin is a directory that holds its binary and a `release.toml` with the repository and version it came from. `holo update` keeps these plugins current.
+
+If a plugin's directory is damaged, `holo plugin ls` lists the plugin as `broken`. `holo <name>` and `holo update` then fail for it, rather than run another program of the same name. Run `holo plugin rm <name>`, then `holo plugin add` again.
+
+A plugin repository must publish releases in the same format as holo itself:
+- a tag `vMAJOR.MINOR.PATCH`;
+- an asset `holo-<name>-x86_64-unknown-linux-musl.tar.gz` that holds the binary `holo-<name>` at its top level;
+- an asset `SHA256SUMS` with a `<sha256>  <asset name>` line for that archive.
+
+The asset names must carry no version, so that the latest release is always found.
+
 ## Roadmap
 
-- `holo update`: install the latest release of holo, and of each installed
-  `holo-<name>` plugin, from its checksummed release assets. Release assets
-  keep the same names in every release so that `latest` always resolves.
 - Versioned templates: record the template and its version in the files
   `holo docker new --template` creates, so a template update, such as newer
   pinned image tags, can be found and applied to existing services.
