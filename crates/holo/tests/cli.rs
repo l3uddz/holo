@@ -1385,7 +1385,10 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .stderr(predicate::str::contains("holo env set TUNNEL_ID"))
         .stderr(predicate::str::contains("holo config set public_domain"))
         .stderr(predicate::str::contains("holo docker up"))
-        .stderr(predicate::str::contains("127.0.0.1:5000"));
+        .stderr(predicate::str::contains("127.0.0.1:5000"))
+        .stderr(predicate::str::contains(
+            "`holo docker override dockflare --label dockflare.enable=true` and `holo docker up`",
+        ));
     let compose = fx.read("stack/core/dockflare/compose.yml");
     assert!(
         compose.contains("\n  \"dockflare-cloudflared\":\n"),

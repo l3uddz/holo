@@ -19,8 +19,8 @@
 
 ## 2. Next steps (commit `feat(docker): name the Dockflare UI route in the next steps`)
 
-- [ ] 2.1 In `crates/holo-docker/src/lib.rs`, add a seventh `info` line to the Dockflare next steps. It names, as optional, `holo docker override <name> --label dockflare.enable=true` and then `holo docker up`, and points to the README's security notes. It names no value.
-- [ ] 2.2 Extend the end-to-end test in `crates/holo/tests/cli.rs` that checks the next steps, so it expects `holo docker override dockflare --label dockflare.enable=true` on stderr.
+- [x] 2.1 In `crates/holo-docker/src/lib.rs`, add a seventh `info` line to the Dockflare next steps. It names, as optional, `holo docker override <name> --label dockflare.enable=true` and then `holo docker up`, and points to the README's security notes. It names no value.
+- [x] 2.2 Extend the end-to-end test in `crates/holo/tests/cli.rs` that checks the next steps, so it expects `holo docker override dockflare --label dockflare.enable=true` on stderr.
 
 ## 3. README (commit `docs(docker): document the Dockflare UI route and its limits`)
 
