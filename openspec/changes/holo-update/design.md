@@ -10,7 +10,7 @@ See proposal.md for the motivation.
 - **Private repositories.** `l3uddz/holo` is private for now, so a token is needed until it is public. Plugin repositories can be private too.
 - **Config.** `holo-config` owns `config.toml` and `env.toml`. `Config::variable` returns a stored variable, or a non-empty environment variable of the same name, which overrides it. `Config::exports` passes every stored variable on to `docker compose` and to plugins.
 - **Plugins.** `crates/holo/src/plugin.rs` runs `holo-<name>` from `PATH`, and checks the name with `is_valid_name`.
-- **Builds.** The binary must build on Rust 1.85, pass `cargo deny`, and use no `unsafe`. `mise run test` runs `cargo test`, so the end-to-end tests run a debug build.
+- **Builds.** The binary must build on the `rust-version` in `Cargo.toml` (1.98, raised in this change so the code can use let-chains), pass `cargo deny`, and use no `unsafe`. `mise run test` runs `cargo test`, so the end-to-end tests run a debug build.
 - **Review.** Sol reviewed the first plan. It found three problems:
   - the split between `[plugins]` in `config.toml` and binaries next to holo could disagree after a failed write;
   - an unregistered file next to holo could shadow a plugin on `PATH`;
@@ -196,7 +196,7 @@ The release flow is split into one function per step: metadata, version decision
 `ring` compiles C and assembly, and `mise run ci` builds only for the host. A new task, `mise run build-musl`, runs `cargo build --locked --target x86_64-unknown-linux-musl -p holo` in the debug profile. `ci` depends on it, and CI runs it as a job.
 
 A spike confirmed the stack before this was applied:
-- **It works.** With an explicit `ring` provider and `RootCerts::Specific`, ureq 3.5.2 loaded 120 system certificates, reached `api.github.com`, and returned a 302 as a response. That held on Rust 1.85, and in the static musl build.
+- **It works.** With an explicit `ring` provider and `RootCerts::Specific`, ureq 3.5.2 loaded 120 system certificates, reached `api.github.com`, and returned a 302 as a response. That held on Rust 1.85, the minimum at the time, and in the static musl build.
 - **No `webpki-roots`** is in the tree.
 - **musl needs a C compiler.** `ring`'s build looks for `x86_64-linux-musl-gcc`, which Debian's `musl-tools` provides. The maintainer chose that package over pointing the build at the host `gcc`. So:
   - the CI job and the release workflow install `musl-tools`;

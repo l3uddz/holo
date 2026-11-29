@@ -3,7 +3,7 @@
 ## 1. Crate and release handling
 
 - [ ] 1.1 Add `crates/holo-update` with `release.rs` and `install.rs`, as design.md describes.
-  - Add `flate2`, `tar` (0.4.46 or newer) and `sha2` to the workspace dependencies, with exact versions that build on Rust 1.85.
+  - Add `flate2`, `tar` (0.4.46 or newer) and `sha2` to the workspace dependencies, with exact versions that build on the minimum Rust version.
   - Make `tempfile` a normal dependency of this crate.
 
   Unit tests:
@@ -19,7 +19,7 @@
 ## 2. The GitHub client
 
 - [ ] 2.1 Add `github.rs`, as design.md describes.
-  - Add `ureq` (default features off, `rustls-no-provider`), `rustls` with `ring`, and `rustls-native-certs` to the workspace dependencies, with exact versions that build on Rust 1.85.
+  - Add `ureq` (default features off, `rustls-no-provider`), `rustls` with `ring`, and `rustls-native-certs` to the workspace dependencies, with exact versions that build on the minimum Rust version.
   - Add ISC and BSD-3-Clause to `deny.toml`.
   - Check GitHub's list of supported API versions, and use the newest one.
 
