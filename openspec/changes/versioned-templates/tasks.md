@@ -32,7 +32,7 @@
 
 ## 3. Hand-off to the new binary
 
-- [ ] 3.1 After a self-update, `exec` the new binary with the same arguments and `HOLO_UPDATE_HANDOFF=<installed version>`. In a holo started with the variable:
+- [x] 3.1 After a self-update, `exec` the new binary with the same arguments and `HOLO_UPDATE_HANDOFF=<installed version>`. In a holo started with the variable:
   - skip holo's own release check when the version matches;
   - otherwise fail with the wrong-version error;
   - fail with the rerun hint when `exec` fails.

@@ -35,7 +35,9 @@ const TARGET: &str = "x86_64-unknown-linux-musl";
 const TOKEN: &str = "ghp_example123";
 
 /// Tests that replace holo's own binary, each with its own copy.
-const COPIES: &[&str] = &["newer", "direct", "token", "bad", "readonly", "swapped"];
+const COPIES: &[&str] = &[
+    "newer", "direct", "token", "bad", "readonly", "swapped", "handoff", "resumed",
+];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
 /// written before any test spawns a process: writing executables while other
@@ -429,13 +431,18 @@ fn a_newer_release_replaces_holo() {
     let fx = Fixture::new();
     fx.github.publish_holo(NEWER);
     let holo = copy("newer");
+    // The new binary finishes the update, so its output is holo's.
     fx.holo_at(&holo)
         .arg("update")
         .assert()
         .success()
+        .stdout("new holo\n")
         .stderr(predicate::str::contains(format!(
             "updated holo from {VERSION} to 99.0.0"
-        )));
+        )))
+        .stderr(predicate::str::contains(
+            "running the new holo 99.0.0 to finish the update",
+        ));
     Command::new(&holo).assert().success().stdout("new holo\n");
     assert_eq!(
         fs::metadata(&holo).unwrap().permissions().mode() & 0o777,
@@ -1369,4 +1376,79 @@ fn one_stack_failing_leaves_the_others_updated() {
 
 fn header_of_old(service: &str) -> String {
     old(service).lines().next().unwrap().to_owned()
+}
+
+// ---------------------------------------------------------------- hand-off
+
+#[test]
+fn a_self_update_hands_off_to_the_new_binary() {
+    let fx = Fixture::new();
+    let record = fx.tmp.path().join("handoff.txt");
+    let script = "#!/bin/sh\necho \"$@\" > \"$RECORD\"\necho \"$HOLO_UPDATE_HANDOFF\" >> \"$RECORD\"\nexit 3\n";
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", script.as_bytes())],
+        Sums::Good,
+        false,
+    );
+    fx.holo_at(&copy("handoff"))
+        .args(["-v", "update", "--force"])
+        .env("RECORD", &record)
+        .assert()
+        .code(3);
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        "-v update --force\n99.0.0\n"
+    );
+}
+
+#[test]
+fn a_resumed_update_skips_holo_and_updates_templates() {
+    let fx = Fixture::new();
+    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    let holo = copy("resumed");
+    fx.holo_at(&holo)
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", VERSION)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "holo {VERSION} is installed; finishing the update"
+        )));
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+    assert!(is_current(
+        &root.join("core/dockflare/compose.yml"),
+        "dockflare"
+    ));
+    assert_eq!(fs::read(&holo).unwrap(), original());
+}
+
+#[test]
+fn a_hand_off_to_the_wrong_version_fails() {
+    let fx = Fixture::new();
+    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    fx.holo()
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", "99.0.0")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "holo 99.0.0 was installed, but its binary reports version {VERSION}"
+        )));
+    fx.holo()
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", "v1$x")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "HOLO_UPDATE_HANDOFF is not a version",
+        ))
+        .stderr(predicate::str::contains("v1$x").not());
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+    assert_eq!(
+        fs::read_to_string(root.join("core/dockflare/compose.yml")).unwrap(),
+        old("dockflare")
+    );
 }
