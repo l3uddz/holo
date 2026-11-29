@@ -74,9 +74,9 @@
 
 - [x] 5.1 Sync the delta specs into `openspec/specs/`: the new `stack-env`, and `cli`, `host-preferences` and `stack-deployment`. Verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the holo env specs`
 
-- [ ] 5.2 Archive the change with `openspec archive holo-env --yes --skip-specs`, because 5.1 already synced the specs. Check that no change stays active and that `openspec validate --all --strict` passes. Commit: `docs(openspec): archive the holo env change`
+- [x] 5.2 Archive the change with `openspec archive holo-env --yes --skip-specs`, because 5.1 already synced the specs. Check that no change stays active and that `openspec validate --all --strict` passes. Commit: `docs(openspec): archive the holo env change`
 
-- [ ] 5.3 Run `mise run ci` on the final tree and verify that it passes. No commit of its own: tick this box in the archived `tasks.md`, then amend the unpushed archive commit.
+- [x] 5.3 Run `mise run ci` on the final tree and verify that it passes. No commit of its own: tick this box in the archived `tasks.md`, then amend the unpushed archive commit.
 
 ## Workflow follow-up
 
