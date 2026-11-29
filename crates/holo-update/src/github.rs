@@ -341,10 +341,10 @@ fn status_error(
     }
     let message = match (status, has_token) {
         (401 | 403 | 404, false) => format!(
-            "GitHub has no release of {repo}, or the repository is private: set GITHUB_TOKEN"
+            "GitHub answered {status} for {repo}: it has no release, or the repository is private; set GITHUB_TOKEN"
         ),
         (401 | 403 | 404, true) => format!(
-            "GitHub has no release of {repo}, or the token is expired or cannot read the repository"
+            "GitHub answered {status} for {repo}: it has no release, or the token is expired or cannot read the repository"
         ),
         _ => format!("GitHub answered {status} for {repo}"),
     };
@@ -560,7 +560,7 @@ mod tests {
 
         let err = status_error(404, &none, "a/b", false, now).unwrap();
         assert!(
-            err.to_string().contains("private: set GITHUB_TOKEN"),
+            err.to_string().contains("answered 404 for a/b: it has no release, or the repository is private; set GITHUB_TOKEN"),
             "{err}"
         );
         let err = status_error(401, &none, "a/b", true, now).unwrap();

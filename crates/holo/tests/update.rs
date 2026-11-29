@@ -566,7 +566,7 @@ fn missing_releases_hint_at_the_token() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "l3uddz/holo, or the repository is private: set GITHUB_TOKEN",
+            "GitHub answered 404 for l3uddz/holo: it has no release, or the repository is private; set GITHUB_TOKEN",
         ));
     fx.github.latest("l3uddz/holo", Reply::status(401));
     fx.holo()
@@ -575,7 +575,7 @@ fn missing_releases_hint_at_the_token() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "the token is expired or cannot read the repository",
+            "GitHub answered 401 for l3uddz/holo: it has no release, or the token is expired",
         ));
 }
 
@@ -716,7 +716,7 @@ fn a_failed_plugin_does_not_stop_the_others() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "plugin `alpha`: GitHub has no release of example/holo-alpha",
+            "plugin `alpha`: GitHub answered 404 for example/holo-alpha",
         ))
         .stderr(predicate::str::contains("updated beta from 1.0.0 to 1.1.0"));
     assert_eq!(
@@ -847,7 +847,7 @@ fn plugin_add_changes_nothing_when_it_fails() {
         (&["gone", "example/holo-gone"], "GitHub answered 500"),
         (
             &["missing", "example/holo-missing"],
-            "no release of example/holo-missing",
+            "GitHub answered 404 for example/holo-missing",
         ),
     ];
     for (args, message) in cases {
