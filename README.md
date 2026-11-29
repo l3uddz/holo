@@ -510,7 +510,7 @@ stack's default network, a bad port or name only warns, and
   read-only filesystem and no capabilities, and publishes TCP 80, TCP 443 and
   UDP 443 (HTTP/3). It keeps its certificates, its ACME account and its saved
   configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir`
-  covers it. Its admin API is off.
+  covers it. Its admin API is off, unless a `holo.caddy` label turns it on.
 - **A Docker socket proxy** on a network of its own. It lets only Caddy
   connect, and allows only ping, info, events, the container list and the
   network list.
@@ -545,11 +545,16 @@ for [tunnel controllers](#tunnel-controllers).
   application, also a `*.<public_domain>` one. Moving a service from
   `private` to `direct` removes its login, so the service must protect
   itself. Its hostname also appears in public certificate logs.
+- **The host's address.** The DNS-only record points at the host's public
+  address, which a tunnel route keeps hidden. Anyone can look it up and
+  reach the host's other open ports too.
 - **Labels from any image.** Caddy reads `holo.caddy` labels from every
   container on the host, also outside `direct_network`, and Docker copies an
   image's labels onto its containers. So any container or image you run on
-  the host can add a site, with Caddy's own access: it could publish Caddy's
-  data folder, with the certificate keys, or the Docker proxy. Run only
+  the host can add or change any site, also another service's route, and
+  set Caddy's global options, such as its admin API or ACME account. It does
+  so with Caddy's own access: it could publish Caddy's data folder, with the
+  certificate keys, or the Docker proxy. Run only
   images you trust on a host with the Caddy service, and never put a secret
   in its environment. Dockflare's labels carry the same trust.
 - **Shared networks.** With `direct_network` equal to `tunnel_network` or to

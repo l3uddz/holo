@@ -56,12 +56,13 @@ A prefix of holo's own keeps the two apart. Daemon-wide discovery stays, and v2.
 Such a label gets Caddy's own access, which is more than its container has:
 - a `reverse_proxy` to `<name>-socket-proxy:2375` would publish the read-only Docker API, because Caddy is the one peer the proxy allows;
 - a `file_server` rooted at `/data` would publish the certificate keys and the ACME account key;
-- a label without a site key sets Caddy's global options;
+- a label without a site key sets Caddy's global options, such as `admin`, `acme_ca` or `email`;
+- a label with another service's hostname merges into that service's site block, so it can redirect, log or proxy its traffic;
 - label values are Go templates with sprig's `env`, so they can read Caddy's environment.
 
 So the trust is: run only images you trust on a host with the Caddy template. That is close to Dockflare's, whose `dockflare.*` labels also come from any container. The template and the README say it, and two rules limit the damage:
 - the Caddy service's environment holds no secret, now or in `direct-dns-records`;
-- the admin API is off (`CADDY_ADMIN: "off"`), so no route can reach it.
+- the admin API is off (`CADDY_ADMIN: "off"`). v2.13.1 respects an `admin` option that the generated configuration holds, so a `holo.caddy` label can turn it on again; that is inside the trust above.
 
 The prefix is fixed, not a preference. It is part of the label contract between holo and its template, and nothing differs between hosts.
 
@@ -89,7 +90,7 @@ The controller label value `direct` attaches the container to the direct network
   - It declares only the network `<name>_internal`, so holo adds the direct network and no default network. The direct network is Caddy's way out for ACME, so it must be a normal bridge. holo creates it as one; a network that the user made `internal` breaks certificates, which the README says.
 - `<name>-socket-proxy`: `wollomatic/socket-proxy:1.14.0`, set up like Dockflare's: user `65534:${HOLO_DOCKER_GID}`, read-only, no capabilities, `-listenip=0.0.0.0` (its default is loopback, which Caddy can't reach), `-allowfrom=<name>`, and the Docker socket mounted read-only. It publishes no port, sets no per-container allow-list, and is only on `<name>_internal`, which is `internal: true`. Services that holo wires join only the direct network, so they cannot reach it.
 
-The template sets `CADDY_ADMIN: "off"`. In standalone mode v2.13.1 loads the configuration in its own process through `caddy.Load` (`loader.go`, `pushLocal`), and `buildCaddyAdminConfig` in `cmd.go` disables the API when `CADDY_ADMIN` is `off`. So nothing needs the API, and a `holo.caddy.reverse_proxy: localhost:2019` label reaches nothing. The live check in task 6.1 confirms that Caddy still serves routes.
+The template sets `CADDY_ADMIN: "off"`. In standalone mode v2.13.1 loads the configuration in its own process through `caddy.Load` (`loader.go`, `pushLocal`), and `buildCaddyAdminConfig` in `cmd.go` disables the API when `CADDY_ADMIN` is `off`. So nothing needs the API, and a `holo.caddy.reverse_proxy: localhost:2019` label reaches nothing, unless another label sets the `admin` option. The live check in task 6.1 confirms that Caddy still serves routes.
 
 ### Socket proxy allow-list
 
@@ -122,7 +123,8 @@ The `info` lines say to:
 1. allow TCP 80, TCP 443 and UDP 443 to this host in its firewall and any port forwarding;
 2. create `${HOLO_DATA_DIR}/<name>` owned by `uid:gid` before the first `holo docker up`, and again after a restore: `install -d -o <uid> -g <gid> <data_dir>/<name>`. holo creates a missing bind source as the user who runs holo, which may not be `uid`;
 3. create a DNS-only record for each direct hostname that points at this host's public address;
-4. run `holo docker up`, and give services the labels `holo.ingress: direct` and `holo.port`.
+4. run `holo docker up`;
+5. give services the labels `holo.ingress: direct` and `holo.port`, or create one with `holo docker new … --direct --port <port>`.
 
 The DNS step goes away in `direct-dns-records`.
 

@@ -38,7 +38,7 @@ The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CAD
 
 ### Requirement: Caddy admin API and secrets
 
-The `<name>` service SHALL set `CADDY_ADMIN` to `off`, so that no route can reach Caddy's admin API. Its environment SHALL hold no secret, because labels from any container or image on the host can read it through Caddy's templates.
+The `<name>` service SHALL set `CADDY_ADMIN` to `off`, so that Caddy's admin API is off unless a `holo.caddy` label sets Caddy's `admin` option. Its environment SHALL hold no secret, because labels from any container or image on the host can read it through Caddy's templates.
 
 #### Scenario: Admin API off
 

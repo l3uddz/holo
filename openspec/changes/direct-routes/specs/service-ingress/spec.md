@@ -82,7 +82,7 @@ When a service that asks for `direct` already has a label `holo.caddy` or `holo.
 
 #### Scenario: Labels that cancel nothing
 
-- **GIVEN** the service `media` with `holo.ingress: direct`, `holo.port: "32400"`, and its own labels `caddy: media.example.org` and `caddy_ingress_network: other`
+- **GIVEN** the service `media` with `holo.ingress: direct`, `holo.port: "32400"`, and its own labels `caddy: media.example.org` and `caddy.reverse_proxy: 192.0.2.20:80`
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets its direct route labels from holo
 
