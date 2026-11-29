@@ -605,8 +605,8 @@ setup wizard.
 2. It logs its plan. If there is no Access application for
    `*.<public_domain>`, it asks to create one that admits only the given
    emails. This is the backstop: Cloudflare then asks for a login on every
-   first-level subdomain of the zone that has no Access application of its
-   own, whatever Dockflare does. **This changes access for your other
+   first-level subdomain of `public_domain` that has no Access application
+   of its own, whatever Dockflare does. **This changes access for your other
    subdomains too:** one without its own application now asks for a login.
    A route with its own application, such as a public route with
    `public-default-bypass`, keeps that one. An existing backstop must
