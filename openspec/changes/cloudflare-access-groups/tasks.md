@@ -1,16 +1,16 @@
 # Tasks
 
-## 1. Cloudflare client (commit `feat(cloudflare): read login method rules and policy order`)
+## 1. Cloudflare client (commit `feat(docker): accept the policies a Dockflare group makes`)
 
-- [ ] 1.1 In `crates/holo-cloudflare/src/access.rs`:
+- [x] 1.1 In `crates/holo-cloudflare/src/access.rs`:
   - give `Policy` a `require: Vec<Rule>`, an `excluded: bool` in place of `narrowed`, and a `precedence: Option<i64>`;
   - add `Rule::LoginMethod(String)`, read from `{"login_method":{"id":…}}`, whose `Debug` shows the ID.
 
   Verify with `reads_policies_without_showing_emails`, extended to the new fields.
 
-## 2. Policy and login-method tests (commit `feat(docker): accept the policies a Dockflare group makes`)
+## 2. Policy and login-method tests (in the same commit as group 1, because the client's `Policy` change breaks `access_plan.rs` until both land)
 
-- [ ] 2.1 Widen `admits_exactly` in `crates/holo-docker/src/access_plan.rs` as design §4 describes, with the chosen providers as a parameter. Keep the strict form for the read-back of a new backstop. Verify with unit tests:
+- [x] 2.1 Widen `admits_exactly` in `crates/holo-docker/src/access_plan.rs` as design §4 describes, with the chosen providers as a parameter. Keep the strict form for the read-back of a new backstop. Verify with unit tests:
   - a group shape passes: a required chosen login method and a final deny-everyone;
   - a login method that was not chosen fails;
   - `exclude` fails;
@@ -19,7 +19,7 @@
   - an allow that requires two login methods fails;
   - deny-only policies fail;
   - the backstop read-back refuses `require`.
-- [ ] 2.2 Replace `same_providers` for the application for the hostname with the rules of design §5: subset, empty means every provider, and each required login method is offered. Verify with unit tests:
+- [x] 2.2 Replace `same_providers` for the application for the hostname with the rules of design §5: subset, empty means every provider, and each required login method is offered. Verify with unit tests:
   - an empty list passes when every provider is chosen;
   - an empty list fails when only some are chosen;
   - a subset passes;

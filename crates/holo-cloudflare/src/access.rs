@@ -72,13 +72,15 @@ pub struct App {
     pub warp: Option<bool>,
 }
 
-/// One include rule of a policy.
+/// One rule of a policy.
 #[derive(Clone, PartialEq, Eq)]
 pub enum Rule {
     /// One email address.
     Email(String),
     /// Everyone who logs in.
     Everyone,
+    /// A login through the identity provider with this ID.
+    LoginMethod(String),
     /// Any other kind of rule, by name, such as `group`.
     Other(String),
 }
@@ -88,6 +90,7 @@ impl fmt::Debug for Rule {
         match self {
             Self::Email(_) => f.write_str("Email(***)"),
             Self::Everyone => f.write_str("Everyone"),
+            Self::LoginMethod(id) => write!(f, "LoginMethod({id})"),
             Self::Other(kind) => write!(f, "Other({kind})"),
         }
     }
@@ -102,8 +105,30 @@ pub struct Policy {
     pub decision: String,
     /// Its include rules: anyone who matches one is admitted.
     pub include: Vec<Rule>,
-    /// Whether it has `exclude` or `require` rules, which narrow it.
-    pub narrowed: bool,
+    /// Its require rules: everyone admitted must match each one.
+    pub require: Vec<Rule>,
+    /// Whether it has `exclude` rules.
+    pub excluded: bool,
+    /// Its order of execution, when the API gives one.
+    pub precedence: Option<i64>,
+}
+
+impl Policy {
+    /// Reads a policy in the API's JSON form, which Dockflare also stores.
+    #[must_use]
+    pub fn from_json(item: &Value) -> Self {
+        Self {
+            name: text(item, "name").unwrap_or_default(),
+            decision: text(item, "decision").unwrap_or_default(),
+            include: rules(item, "include"),
+            require: rules(item, "require"),
+            excluded: item
+                .get("exclude")
+                .and_then(Value::as_array)
+                .is_some_and(|rules| !rules.is_empty()),
+            precedence: item.get("precedence").and_then(Value::as_i64),
+        }
+    }
 }
 
 /// The account's Zero Trust organization.
@@ -206,7 +231,11 @@ impl Client {
             scope.name()
         );
         let path = format!("{}/access/apps/{app_id}/policies", scope.path());
-        Ok(self.list(&path, &what)?.iter().map(parse_policy).collect())
+        Ok(self
+            .list(&path, &what)?
+            .iter()
+            .map(Policy::from_json)
+            .collect())
     }
 
     /// The account's identity providers.
@@ -327,20 +356,10 @@ fn strings(value: Option<&Value>) -> Vec<String> {
     })
 }
 
-fn parse_policy(item: &Value) -> Policy {
-    Policy {
-        name: text(item, "name").unwrap_or_default(),
-        decision: text(item, "decision").unwrap_or_default(),
-        include: item
-            .get("include")
-            .and_then(Value::as_array)
-            .map_or_default(|rules| rules.iter().map(parse_rule).collect()),
-        narrowed: ["exclude", "require"].iter().any(|key| {
-            item.get(*key)
-                .and_then(Value::as_array)
-                .is_some_and(|rules| !rules.is_empty())
-        }),
-    }
+fn rules(item: &Value, key: &str) -> Vec<Rule> {
+    item.get(key)
+        .and_then(Value::as_array)
+        .map_or_default(|rules| rules.iter().map(parse_rule).collect())
 }
 
 fn parse_rule(rule: &Value) -> Rule {
@@ -349,6 +368,10 @@ fn parse_rule(rule: &Value) -> Rule {
     };
     match kind.as_str() {
         "everyone" => Rule::Everyone,
+        "login_method" => body.get("id").and_then(Value::as_str).map_or_else(
+            || Rule::Other(kind.clone()),
+            |id| Rule::LoginMethod(id.to_owned()),
+        ),
         "email" => body.get("email").and_then(Value::as_str).map_or_else(
             || Rule::Other(kind.clone()),
             |email| Rule::Email(email.to_owned()),
@@ -498,7 +521,8 @@ mod tests {
             "/client/v4/accounts/acc-1/access/apps/a1/policies?page=1&per_page=100",
             one_page(json!([
                 {"name": "owner", "decision": "allow", "include": [{"email": {"email": "me@example.com"}}, {"everyone": {}}, {"group": {"id": "g"}}]},
-                {"name": "odd", "exclude": [{"email": {"email": "x@example.com"}}]}
+                {"name": "odd", "exclude": [{"email": {"email": "x@example.com"}}], "precedence": 2,
+                 "require": [{"login_method": {"id": "idp-1"}}, {"login_method": {}}]}
             ])),
         );
         let policies = fake
@@ -514,7 +538,19 @@ mod tests {
             ]
         );
         assert_eq!(policies[1].decision, "");
-        assert_eq!((policies[0].narrowed, policies[1].narrowed), (false, true));
+        assert_eq!((policies[0].excluded, policies[1].excluded), (false, true));
+        assert_eq!(
+            policies[1].require,
+            [
+                Rule::LoginMethod("idp-1".to_owned()),
+                Rule::Other("login_method".to_owned())
+            ]
+        );
+        assert_eq!(policies[0].require.len(), 0);
+        assert_eq!(
+            (policies[0].precedence, policies[1].precedence),
+            (None, Some(2))
+        );
         assert!(!format!("{policies:?}").contains("me@example.com"));
     }
 

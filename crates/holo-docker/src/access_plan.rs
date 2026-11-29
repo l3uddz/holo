@@ -34,6 +34,8 @@ pub(crate) struct Target {
     pub(crate) emails: BTreeSet<String>,
     /// The chosen providers' IDs.
     pub(crate) providers: BTreeSet<String>,
+    /// Whether every provider of the account is chosen.
+    pub(crate) every_provider: bool,
     /// Whether the organization counts a WARP session as a login.
     pub(crate) org_warp: bool,
 }
@@ -45,6 +47,7 @@ impl Target {
             wildcard: format!("*.{public_domain}"),
             emails: BTreeSet::new(),
             providers: BTreeSet::new(),
+            every_provider: false,
             org_warp: false,
         }
     }
@@ -243,22 +246,80 @@ fn glob(pattern: &str, host: &str) -> bool {
 
 // Policies.
 
-/// Every policy allows, narrows nothing, and includes only email rules,
-/// whose addresses are exactly `emails`.
-pub(crate) fn admits_exactly(policies: &[Policy], emails: &BTreeSet<String>) -> bool {
+/// Some policy allows, and every one is either:
+/// - an `allow` that includes only email rules, excludes nothing, and
+///   requires at most one login method, which is one of `providers`;
+/// - a `deny` that includes only everyone, after every `allow` by
+///   precedence, which each policy must then have.
+///
+/// The addresses of the `allow` policies are exactly `emails`.
+pub(crate) fn admits_exactly(
+    policies: &[Policy],
+    emails: &BTreeSet<String>,
+    providers: &BTreeSet<String>,
+) -> bool {
+    let (allows, denies): (Vec<&Policy>, Vec<&Policy>) = policies
+        .iter()
+        .partition(|policy| policy.decision == "allow");
     let mut seen = BTreeSet::new();
-    for policy in policies {
-        if policy.decision != "allow" || policy.narrowed || policy.include.is_empty() {
+    for policy in &allows {
+        if !exact_allow(policy, providers) {
             return false;
         }
-        for rule in &policy.include {
-            let Rule::Email(email) = rule else {
-                return false;
-            };
-            seen.insert(email.to_ascii_lowercase());
-        }
+        seen.extend(policy.include.iter().filter_map(|rule| match rule {
+            Rule::Email(email) => Some(email.to_ascii_lowercase()),
+            _ => None,
+        }));
     }
-    !policies.is_empty() && &seen == emails
+    !allows.is_empty()
+        && denies.iter().all(|policy| deny_everyone(policy))
+        && denies_last(&allows, &denies)
+        && &seen == emails
+}
+
+/// [`admits_exactly`] without `require` rules or `deny` policies: the
+/// form of a backstop that holo created.
+fn admits_exactly_strict(policies: &[Policy], emails: &BTreeSet<String>) -> bool {
+    policies
+        .iter()
+        .all(|policy| policy.decision == "allow" && policy.require.is_empty())
+        && admits_exactly(policies, emails, &BTreeSet::new())
+}
+
+fn exact_allow(policy: &Policy, providers: &BTreeSet<String>) -> bool {
+    let login = |rule: &Rule| matches!(rule, Rule::LoginMethod(id) if providers.contains(id));
+    !policy.excluded
+        && !policy.include.is_empty()
+        && policy
+            .include
+            .iter()
+            .all(|rule| matches!(rule, Rule::Email(_)))
+        && policy.require.len() <= 1
+        && policy.require.iter().all(login)
+}
+
+fn deny_everyone(policy: &Policy) -> bool {
+    policy.decision == "deny"
+        && policy.include == [Rule::Everyone]
+        && policy.require.is_empty()
+        && !policy.excluded
+}
+
+/// Each deny runs after every allow. Without denies the order does not
+/// matter; with them, every policy needs a precedence.
+fn denies_last(allows: &[&Policy], denies: &[&Policy]) -> bool {
+    if denies.is_empty() {
+        return true;
+    }
+    let order = |list: &[&Policy]| -> Option<Vec<i64>> {
+        list.iter().map(|policy| policy.precedence).collect()
+    };
+    match (order(allows), order(denies)) {
+        (Some(allows), Some(denies)) => allows
+            .iter()
+            .all(|allow| denies.iter().all(|deny| allow < deny)),
+        _ => false,
+    }
 }
 
 /// Some policy allows, every one allows or denies, and each allow includes
@@ -379,6 +440,28 @@ fn same_providers(app: &App, target: &Target) -> bool {
     app.allowed_idps.iter().cloned().collect::<BTreeSet<_>>() == target.providers
 }
 
+/// The application for the hostname offers only chosen login methods: a
+/// subset of them, or every one (an empty list) while all are chosen. And
+/// it offers each login method that one of its `allow` policies requires.
+pub(crate) fn offers(item: &Covered, target: &Target) -> bool {
+    let offered: BTreeSet<&String> = item.app.allowed_idps.iter().collect();
+    let only_chosen = if offered.is_empty() {
+        target.every_provider
+    } else {
+        offered.iter().all(|id| target.providers.contains(*id))
+    };
+    let required_offered = item
+        .policies
+        .iter()
+        .filter(|policy| policy.decision == "allow")
+        .flat_map(|policy| &policy.require)
+        .all(|rule| match rule {
+            Rule::LoginMethod(id) => offered.is_empty() || offered.contains(id),
+            _ => true,
+        });
+    only_chosen && required_offered
+}
+
 fn check_backstop(item: &Covered, target: &Target) -> Result<()> {
     let what = name(&item.app);
     ensure!(
@@ -407,9 +490,9 @@ fn check_exact(item: &Covered, target: &Target) -> Result<()> {
         && app.domain.eq_ignore_ascii_case(&target.hostname);
     let reason = if !only_host {
         "has destinations other than the route"
-    } else if !same_providers(app, target) {
-        "offers other login methods than the chosen ones"
-    } else if !admits_exactly(&item.policies, &target.emails) {
+    } else if !offers(item, target) {
+        "offers other login methods than the chosen ones, or not one that a policy requires"
+    } else if !admits_exactly(&item.policies, &target.emails, &target.providers) {
         "admits other people than exactly the given emails"
     } else {
         return Ok(());
@@ -444,7 +527,9 @@ pub(crate) fn check_new_backstop(
             .eq_ignore_ascii_case(&target.wildcard)
         && app.domain.eq_ignore_ascii_case(&target.wildcard);
     ensure!(
-        exact && same_providers(app, target) && admits_exactly(&item.policies, &target.emails),
+        exact
+            && same_providers(app, target)
+            && admits_exactly_strict(&item.policies, &target.emails),
         "the new wildcard application {id} differs from what holo created; check it in the \
          Access applications"
     );
@@ -709,7 +794,19 @@ pub(crate) mod tests {
                 .iter()
                 .map(|e| Rule::Email((*e).to_owned()))
                 .collect(),
-            narrowed: false,
+            require: Vec::new(),
+            excluded: false,
+            precedence: None,
+        }
+    }
+
+    /// A `deny` policy that includes everyone, as Dockflare adds it.
+    pub(crate) fn deny_all(precedence: Option<i64>) -> Policy {
+        Policy {
+            decision: "deny".to_owned(),
+            include: vec![Rule::Everyone],
+            precedence,
+            ..allow(&[])
         }
     }
 
@@ -851,26 +948,107 @@ pub(crate) mod tests {
 
     #[test]
     fn tests_policies_exactly() {
-        let emails = target().emails;
-        assert!(admits_exactly(&[allow(&["ME@example.com"])], &emails));
-        assert!(!admits_exactly(
-            &[allow(&["me@example.com", "you@example.com"])],
-            &emails
-        ));
-        assert!(!admits_exactly(&[allow(&[])], &emails));
-        assert!(!admits_exactly(&[], &emails));
-        let mut narrowed = allow(&["me@example.com"]);
-        narrowed.narrowed = true;
-        assert!(!admits_exactly(&[narrowed], &emails));
+        let t = target();
+        let exactly = |policies: &[Policy]| admits_exactly(policies, &t.emails, &t.providers);
+        assert!(exactly(&[allow(&["ME@example.com"])]));
+        assert!(!exactly(&[allow(&["me@example.com", "you@example.com"])]));
+        assert!(!exactly(&[allow(&[])]));
+        assert!(!exactly(&[]));
+        let mut excluded = allow(&["me@example.com"]);
+        excluded.excluded = true;
+        assert!(!exactly(&[excluded]));
         let mut group = allow(&["me@example.com"]);
         group.include.push(Rule::Other("group".to_owned()));
-        assert!(!admits_exactly(&[group], &emails));
+        assert!(!exactly(&[group]));
         let mut deny = allow(&["me@example.com"]);
         deny.decision = "deny".to_owned();
-        assert!(!admits_exactly(
-            &[allow(&["me@example.com"]), deny],
-            &emails
+        assert!(!exactly(&[allow(&["me@example.com"]), deny]));
+    }
+
+    fn login(ids: &[&str], precedence: Option<i64>) -> Policy {
+        Policy {
+            require: ids
+                .iter()
+                .map(|id| Rule::LoginMethod((*id).to_owned()))
+                .collect(),
+            precedence,
+            ..allow(&["me@example.com"])
+        }
+    }
+
+    #[test]
+    fn tests_the_policies_of_a_dockflare_group() {
+        let t = target();
+        let exactly = |policies: &[Policy]| admits_exactly(policies, &t.emails, &t.providers);
+        assert!(exactly(&[login(&["idp-1"], None)]));
+        assert!(exactly(&[login(&["idp-1"], Some(1)), deny_all(Some(2))]));
+        assert!(exactly(&[login(&[], Some(1)), deny_all(Some(2))]));
+        // A login method that was not chosen, or two at once (Cloudflare
+        // ANDs them, so nobody could log in).
+        assert!(!exactly(&[login(&["idp-2"], None)]));
+        assert!(!exactly(&[login(&["idp-1", "idp-1"], None)]));
+        let mut other = login(&["idp-1"], None);
+        other.require.push(Rule::Other("geo".to_owned()));
+        assert!(!exactly(&[other]));
+    }
+
+    #[test]
+    fn needs_each_deny_after_every_allow() {
+        let t = target();
+        let exactly = |policies: &[Policy]| admits_exactly(policies, &t.emails, &t.providers);
+        // A deny that runs first, or whose order is unknown.
+        assert!(!exactly(&[login(&["idp-1"], Some(2)), deny_all(Some(1))]));
+        assert!(!exactly(&[login(&["idp-1"], None), deny_all(Some(2))]));
+        assert!(!exactly(&[login(&["idp-1"], Some(1)), deny_all(None)]));
+        // A deny with another rule, or denies alone.
+        let mut narrow_deny = deny_all(Some(2));
+        narrow_deny.require = vec![Rule::LoginMethod("idp-1".to_owned())];
+        assert!(!exactly(&[login(&["idp-1"], Some(1)), narrow_deny]));
+        assert!(!exactly(&[deny_all(Some(1))]));
+    }
+
+    #[test]
+    fn keeps_the_new_backstop_strict() {
+        let t = target();
+        assert!(!admits_exactly_strict(
+            &[login(&["idp-1"], None)],
+            &t.emails
         ));
+        assert!(!admits_exactly_strict(
+            &[login(&[], Some(1)), deny_all(Some(2))],
+            &t.emails
+        ));
+        assert!(admits_exactly_strict(
+            &[allow(&["me@example.com"])],
+            &t.emails
+        ));
+    }
+
+    #[test]
+    fn checks_the_login_methods_an_application_offers() {
+        let mut t = target();
+        t.providers = BTreeSet::from(["idp-1".to_owned(), "idp-2".to_owned()]);
+        let with = |idps: &[&str], policies: Vec<Policy>| {
+            let mut found = app("d", &[HOST], HOST);
+            found.allowed_idps = idps.iter().map(|id| (*id).to_owned()).collect();
+            covered(found, policies)
+        };
+        let me = || vec![allow(&["me@example.com"])];
+        assert!(offers(&with(&["idp-1"], me()), &t));
+        assert!(offers(&with(&["idp-1", "idp-2"], me()), &t));
+        assert!(!offers(&with(&["idp-1", "idp-3"], me()), &t));
+        assert!(!offers(&with(&[], me()), &t));
+        t.every_provider = true;
+        assert!(offers(&with(&[], me()), &t));
+        let requires = |id: &str| {
+            vec![Policy {
+                require: vec![Rule::LoginMethod(id.to_owned())],
+                ..allow(&["me@example.com"])
+            }]
+        };
+        assert!(offers(&with(&["idp-2"], requires("idp-2")), &t));
+        assert!(offers(&with(&[], requires("idp-2")), &t));
+        assert!(!offers(&with(&["idp-1"], requires("idp-2")), &t));
     }
 
     #[test]
@@ -880,7 +1058,9 @@ pub(crate) mod tests {
             name: "p".to_owned(),
             decision: decision.to_owned(),
             include,
-            narrowed: true,
+            require: vec![Rule::Other("x".to_owned())],
+            excluded: true,
+            precedence: None,
         };
         let me = || vec![Rule::Email("me@example.com".to_owned())];
         assert!(admits_only(&[with("allow", me())], &emails));

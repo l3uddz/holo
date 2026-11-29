@@ -115,8 +115,10 @@ fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Re
     info!("the Cloudflare API token is active");
     let org = client.organization(&zone.account_id)?;
     target.org_warp = org.warp;
-    let providers = select_providers(&client.providers(&zone.account_id)?, options.logins)?;
+    let all = client.providers(&zone.account_id)?;
+    let providers = select_providers(&all, options.logins)?;
     target.providers = providers.iter().map(|p| p.id.clone()).collect();
+    target.every_provider = all.iter().all(|p| target.providers.contains(&p.id));
     let mut run = Run {
         stack,
         config,
