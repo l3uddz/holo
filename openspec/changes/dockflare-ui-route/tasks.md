@@ -35,6 +35,8 @@
     5. if the check fails, turn the route off and delete it in Dockflare's UI at once, and check in the Cloudflare dashboard that the hostname is gone.
 
     It also says how to turn the route off, and that the label alone leaves the route up for the grace period.
+
+    Present this route as the usual way to reach the UI of a headless host, and the SSH forward as the way for the setup wizard. For an SSO login, the subsection says to create an Access group in Dockflare that uses the identity provider, and to point the route at it with `holo docker override <name> --label dockflare.access.groups=<group>`. The same checks apply to that group.
 - [ ] 3.2 Rewrite the "Access groups" paragraph: Dockflare finds a policy by name. A missing or renamed policy, or a failed Access API call, publishes the route without Access. That holds for `authenticated-default` too, for example when Dockflare cannot read the account email. Drop "The built-in groups always exist".
 - [ ] 3.3 Add the security notes:
   - the token permissions from Dockflare v3.1.6's README, with a link to it: `Account:Cloudflare Tunnel:Write`, `Account:Account Settings:Read`, `Account:Access: Apps and Policies:Write`, `Account:Access: Organizations, Identity Providers, and Groups:Write`, `Account:Access: Service Tokens:Write`, `Zone:Zone:Read` and `Zone:DNS:Write`;

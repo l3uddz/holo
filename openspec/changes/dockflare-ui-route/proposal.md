@@ -25,6 +25,7 @@ Issue #29 asks for a safer opt-in route. Now that `holo docker override` (#28) e
   holo docker override dockflare --label dockflare.enable=true
   holo docker up
   ```
+- **The usual way to reach the UI.** Most hosts are headless, so the README presents this route as the way to reach the UI after the setup wizard. For an SSO login, the user points `dockflare.access.groups` at a Dockflare group that uses their identity provider, with `holo docker override`.
 - **Remove the wrong advice.** Remove the `holo.ingress: private` advice from the template's `ports` comment and from step 5 of the README's Dockflare setup.
 - **Correct the README.** Two claims are wrong:
   - "The built-in groups always exist": in fact, Dockflare finds a policy by name. A missing policy, or a failed Access API call, leaves a route open.
