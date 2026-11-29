@@ -28,7 +28,20 @@ Cargo workspace; run commands from the repository root.
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and
-  `environment` of a `compose.local.yml` line by line, and `exec.rs` runs `docker`.
+  `environment` of a `compose.local.yml` line by line, `access.rs` is
+  `holo docker access` (checks, questions, deploy, verification, and the
+  stop on failure), `access_plan.rs` holds its pure checks of Access
+  applications, policies, Dockflare groups and resolved labels,
+  `dockflare_state.rs` reads one access group and one rule from Dockflare's
+  `state.json` for `--group`, and `exec.rs` runs `docker`.
+- `crates/holo-http`: shared HTTP pieces: the transport check, the
+  `Secret` type that never prints, and the debug-only test origins.
+- `crates/holo-cloudflare`: the Cloudflare API client for
+  `holo docker access`. `token.rs` reads `CLOUDFLARE_API_TOKEN` and lists the
+  permissions, `client.rs` sends requests and reads every page of a list,
+  `zones.rs` finds the zone and verifies the token, `access.rs` reads and
+  creates Access applications, and `probe.rs` checks that a route redirects
+  to the Access login.
 - `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
   releases from the GitHub API and follows redirects itself, `release.rs`
   parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
@@ -42,7 +55,8 @@ Cargo workspace; run commands from the repository root.
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress`, `stack-env`, `updates` and `plugin-registry`.
+  `service-ingress`, `stack-env`, `updates`, `plugin-registry` and
+  `cloudflare-access`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -93,6 +107,9 @@ file in `crates/holo-docker/src/templates/` must raise that template's
 `template_versions_match_their_text`, or existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
+A change of the Dockflare template's image must also recheck, against that
+version's source, the fields of Dockflare's `state.json` that
+`dockflare_state.rs` reads and how Dockflare applies an access group.
 
 ## Specs
 
@@ -121,7 +138,11 @@ only masked (`holo_config::mask`), except in `holo env get`. The GitHub token
 goes only to `https://api.github.com`, never on a redirect to another origin,
 and no log line or error names a header or a download URL, because those
 carry signed query strings. Only debug builds read `HOLO_GITHUB_API`, so a
-release binary can't be pointed at another API.
+release binary can't be pointed at another API. In the same way, the
+Cloudflare token goes only to `https://api.cloudflare.com`, never on a
+redirect, and holo never logs it, a `Location` value or an email in clear
+(`mask_email`). Only debug builds read `HOLO_CLOUDFLARE_API` and
+`HOLO_CLOUDFLARE_PROBE`.
 
 ## Privacy
 
@@ -138,8 +159,9 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
-  `PATH` and use a temporary `HOLO_CONFIG`, and in
-  `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
+  `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
+  which run `holo docker access` against a local fake of the Cloudflare
+  API, and in `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
   against local servers in place of the GitHub API.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which

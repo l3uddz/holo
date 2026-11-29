@@ -381,11 +381,25 @@ dependencies = [
  "holo-docker",
  "holo-update",
  "predicates",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "holo-cloudflare"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "holo-config",
+ "holo-http",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -407,12 +421,24 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "holo-cloudflare",
  "holo-config",
  "rustix",
  "serde_json",
  "sha2",
  "tempfile",
  "tracing",
+]
+
+[[package]]
+name = "holo-http"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "rustls",
+ "rustls-native-certs",
+ "tracing",
+ "ureq",
 ]
 
 [[package]]
@@ -424,8 +450,7 @@ dependencies = [
  "flate2",
  "holo-config",
  "holo-docker",
- "rustls",
- "rustls-native-certs",
+ "holo-http",
  "serde_json",
  "sha2",
  "tar",

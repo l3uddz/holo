@@ -385,6 +385,144 @@ impl Override<'_> {
     }
 }
 
+/// A label change that `holo docker access` made, which it can undo.
+pub(crate) struct LabelWrite {
+    dir: Dir,
+    old: Option<Version>,
+    written: Option<Version>,
+    path: PathBuf,
+}
+
+/// What undoing a [`LabelWrite`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Restored {
+    /// holo wrote nothing, so there was nothing to undo.
+    Nothing,
+    /// The file is back as it was.
+    Done,
+    /// The file changed after holo wrote it, so holo left it.
+    ChangedSince,
+}
+
+/// The file and its edit, before anything is written.
+struct Prepared {
+    dir: Dir,
+    old: Option<Version>,
+    path: PathBuf,
+    new: Option<String>,
+}
+
+fn prepare(service: &Service, labels: &[(String, String)]) -> Result<Prepared> {
+    let path = service.dir().join(LOCAL_FILE);
+    let dir = Dir::open(service.dir())?.ok_or_else(|| {
+        anyhow!(
+            "{} is behind a link, which holo never writes through",
+            path.display()
+        )
+    })?;
+    let old = dir.read(LOCAL_FILE)?;
+    let text = match &old {
+        Some(old) => std::str::from_utf8(&old.bytes)
+            .map_err(|_| anyhow!("{} is not UTF-8", path.display()))?,
+        None => "",
+    };
+    let edits: Vec<Edit<'_>> = labels
+        .iter()
+        .map(|(key, value)| Edit::Set {
+            map: Map::Labels,
+            key,
+            value,
+        })
+        .collect();
+    let (new, _) = local_yaml::apply(text, service.name(), &edits)
+        .map_err(|refused| anyhow!("cannot edit {} line by line ({refused})", path.display()))?;
+    let new = (new != text).then_some(new);
+    Ok(Prepared {
+        dir,
+        old,
+        path,
+        new,
+    })
+}
+
+/// The labels of the service in its `compose.local.yml`, with their quoted
+/// values.
+pub(crate) fn local_labels(service: &Service) -> Result<Vec<(String, Option<String>)>> {
+    let prepared = prepare(service, &[])?;
+    let text = prepared.old.as_ref().map_or(&[][..], |old| &old.bytes[..]);
+    let text = std::str::from_utf8(text).unwrap_or_default();
+    local_yaml::entries(text, service.name(), Map::Labels).map_err(|refused| {
+        anyhow!(
+            "cannot read {} line by line ({refused})",
+            prepared.path.display()
+        )
+    })
+}
+
+/// Whether setting `labels` would change the service's `compose.local.yml`.
+pub(crate) fn labels_differ(service: &Service, labels: &[(String, String)]) -> Result<bool> {
+    Ok(prepare(service, labels)?.new.is_some())
+}
+
+/// Sets `labels` in the service's `compose.local.yml`, keeping the rest of
+/// the file, and returns what is needed to undo it. Logs keys only.
+pub(crate) fn write_labels(service: &Service, labels: &[(String, String)]) -> Result<LabelWrite> {
+    let Prepared {
+        dir,
+        old,
+        path,
+        new,
+    } = prepare(service, labels)?;
+    let Some(new) = new else {
+        info!("the route's labels are already set in {}", path.display());
+        return Ok(LabelWrite {
+            dir,
+            old,
+            written: None,
+            path,
+        });
+    };
+    let published = match &old {
+        Some(old) => dir.replace(LOCAL_FILE, old, new.as_bytes())?,
+        None => dir.create(LOCAL_FILE, new.as_bytes())?,
+    };
+    if let Some(err) = &published.unsynced {
+        warn!(
+            "{} is in place, but may not survive a crash: {err:#}",
+            path.display()
+        );
+    }
+    info!("set the route's labels in {}", path.display());
+    Ok(LabelWrite {
+        dir,
+        old,
+        written: Some(published.version),
+        path,
+    })
+}
+
+impl LabelWrite {
+    /// The file this write changed.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Puts the file back as it was, unless it changed since holo wrote it.
+    pub(crate) fn restore(&self) -> Result<Restored> {
+        let Some(written) = &self.written else {
+            return Ok(Restored::Nothing);
+        };
+        if !self.dir.is_current(LOCAL_FILE, written) {
+            return Ok(Restored::ChangedSince);
+        }
+        match &self.old {
+            Some(old) => drop(self.dir.replace(LOCAL_FILE, written, &old.bytes)?),
+            None => self.dir.remove(LOCAL_FILE, written)?,
+        }
+        Ok(Restored::Done)
+    }
+}
+
 /// The variable that names the editor, and its value.
 fn editor() -> (&'static str, String) {
     for var in ["VISUAL", "EDITOR"] {

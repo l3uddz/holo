@@ -175,6 +175,48 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
+    /// Generates the files and returns the configuration `up` would use,
+    /// tunnel routes included. It may hold secrets, so it is never shown.
+    pub(crate) fn resolved(&self) -> Result<Value> {
+        self.generate()?;
+        let first = self.inspect()?;
+        if self.wire_ingress(&first)?.is_empty() {
+            return Ok(first);
+        }
+        self.inspect()
+    }
+
+    /// Stops the running containers of `service` in the Compose project
+    /// `project`, found by their Compose labels, so it works without a
+    /// valid Compose file. Succeeds only when none of them is still running.
+    pub(crate) fn stop_service(&self, project: &str, service: &str) -> Result<()> {
+        let running = || -> Result<Vec<String>> {
+            let out = Cmd::new(
+                "docker",
+                [
+                    "ps".to_owned(),
+                    "-q".to_owned(),
+                    "--filter".to_owned(),
+                    format!("label=com.docker.compose.project={project}"),
+                    "--filter".to_owned(),
+                    format!("label=com.docker.compose.service={service}"),
+                ],
+            )
+            .output(self.stack.root())?;
+            Ok(out.split_whitespace().map(str::to_owned).collect())
+        };
+        let ids = running()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["stop".to_owned()];
+        args.extend(ids);
+        Cmd::new("docker", args).output(self.stack.root())?;
+        let left = running()?;
+        anyhow::ensure!(left.is_empty(), "{} container(s) still run", left.len());
+        Ok(())
+    }
+
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
         self.warn_about_duplicates()?;

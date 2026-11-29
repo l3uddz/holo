@@ -192,6 +192,7 @@ stack/
 | `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
 | `holo docker new <core\|app> <name> --template dockflare` | Create a service from a built-in template |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
+| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
 
 holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
@@ -549,26 +550,123 @@ expect the Cloudflare Access login.
 
 On a headless host, this is the usual way to reach Dockflare's UI after the
 setup wizard. The template has a route for it at `<name>.<public_domain>`,
-such as `dockflare.example.com`, behind Cloudflare Access with the group
-`authenticated-default`. The route is off until you turn it on:
+such as `dockflare.example.com`. The route is off until you turn it on.
+`holo docker access` turns it on behind Cloudflare Access, through the
+Cloudflare API, and then checks that Cloudflare asks for a login:
+
+```sh
+holo env set CLOUDFLARE_API_TOKEN
+holo docker access dockflare --email me@example.com
+```
+
+**The token.** Create a Cloudflare API token (My Profile > API Tokens) for
+the account of your zone, with these permissions:
+
+- `Zone: Zone: Read`
+- `Zone: Access: Apps and Policies: Read`
+- `Account: Access: Apps and Policies: Edit`
+- `Account: Access: Organizations, Identity Providers, and Groups: Read`
+
+holo reads `CLOUDFLARE_API_TOKEN` from its environment first, then from
+`holo env`. It sends the token only to `https://api.cloudflare.com`. Like
+every `holo env` variable, the token is also passed to `docker` and to
+plugins. This is a different token from the one you type into Dockflare's
+setup wizard.
+
+**Options.**
+
+- `--email <address>` (required, repeatable): who may log in.
+- `--login <name>` (repeatable): the login method to offer, by its name or
+  type in Cloudflare Zero Trust, such as `google` or `github`. Without it,
+  holo offers every login method of the account. Add login methods in
+  Cloudflare Zero Trust first.
+- `--group <id>`: take the route's policy from a Dockflare access group
+  that you made in Dockflare's UI, so Dockflare shows the group's name for
+  the route; see [Using a Dockflare access group](#using-a-dockflare-access-group).
+  The group sets the login methods, so it cannot be used with `--login`.
+- `--check`: run only the checks below and change nothing. When the route
+  is on, it also checks the login and logs `verified`; otherwise it logs
+  `not verified`. Run it again after a Dockflare image update.
+- `--yes`: make every change without asking. Without it, holo asks before
+  each change, and needs a terminal.
+
+**What it does.**
+
+1. It checks, and changes nothing yet:
+   - the service is an enabled, unedited service from the Dockflare
+     template, and its `compose.local.yml` sets no other `dockflare.*`
+     label;
+   - `public_domain` is set, and the zone that holds the hostname is
+     `public_domain` or one of its parents. holo logs the zone's name and
+     ID, and the account ID;
+   - the token is active, and the account has Cloudflare Zero Trust and at
+     least one login method;
+   - every Access application of the account and the zone that covers the
+     hostname is safe. holo stops at an application that covers a path,
+     uses another wildcard, is not self-hosted, makes a path public,
+     bypasses Access for preflight requests, lets a WARP session count as a
+     login, or admits anyone other than the given emails.
+2. It logs its plan. If there is no Access application for
+   `*.<public_domain>`, it asks to create one that admits only the given
+   emails. This is the backstop: Cloudflare then asks for a login on every
+   first-level subdomain of `public_domain` that has no Access application
+   of its own, whatever Dockflare does. **This changes access for your other
+   subdomains too:** one without its own application now asks for a login.
+   A route with its own application, such as a public route with
+   `public-default-bypass`, keeps that one. An existing backstop must
+   already admit only the given emails.
+3. It asks to write the route's labels into the service's
+   `compose.local.yml` and deploy the stack. The labels turn the route on
+   and give Dockflare a policy that allows only the given emails, so those
+   addresses are stored in that file. With `--group`, the labels name the
+   group instead, and no address is stored. Before the deployment, holo checks the
+   resolved Compose configuration: the route's labels are exact, no other
+   service routes to the UI, and port 5000 is published on `127.0.0.1`
+   only.
+4. It deploys as `holo docker up` does, then checks for up to 3 minutes
+   that `https://<hostname>/` redirects to your Cloudflare Access login, and
+   for up to 2 minutes that Dockflare's Access application for the hostname
+   admits only the given emails through the chosen login methods.
+
+If any step after the deployment started fails, holo stops the Dockflare
+container, puts `compose.local.yml` back as it was (unless something else
+changed it during the run), and says what it confirmed. If it cannot
+confirm the stop, it says so; then run `docker stop dockflare`.
+
+Running it again is safe: it leaves labels that are already set, reuses a
+safe backstop, and checks everything again.
+
+**Before you run it:**
+
+- The token must see every zone and every Access application of the
+  account. holo can only judge what the token shows it.
+- Nobody else should change Access applications, or the stack's Compose
+  files, while it runs. holo resolves the configuration again after the
+  deployment, and stops the UI if it changed.
+- With `--group`, nobody should edit that group in Dockflare's UI while it
+  runs. holo reads the group again while it waits, and stops the UI if it
+  changed.
+- An Access application that already covers `dockflare.example.com` exactly
+  must already be what holo would make. Otherwise holo stops and asks you
+  to delete it first.
+- Never turn off Dockflare's own password login (see the security notes).
+
+**Doing it by hand.** Without the command:
 
 1. Set `public_domain`. Without it, the route's hostname ends in
    `.public-domain-unset.invalid`, which matches no zone.
 2. In Cloudflare Zero Trust (Access > Applications), add a self-hosted
-   application for `*.example.com` that admits only you. Cloudflare then asks
-   for a login on every first-level subdomain of the zone that has no Access
-   application of its own, whatever Dockflare does. This changes access for
-   your other subdomains too: one without its own application now asks for a
-   login. A route with its own application, such as a public route with
-   `public-default-bypass`, keeps that one. The wildcard covers one level
-   only, so `dockflare.example.com` but not `a.b.example.com`. Do not give
-   Dockflare a wildcard route for `*.example.com`, because Dockflare would
-   then take over this application.
+   application for `*.example.com` that admits only you. This is the
+   backstop described above. The wildcard covers one level only, so
+   `dockflare.example.com` but not `a.b.example.com`. Do not give Dockflare
+   a wildcard route for `*.example.com`, because Dockflare would then take
+   over this application.
 3. In the same list, check that no other application covers
    `dockflare.example.com` or one of its paths. A more specific application
    wins over the wildcard, so one that bypasses Access would open the UI.
 4. In Dockflare's UI, check that the Access group `authenticated-default`
-   exists and admits your email address.
+   exists and admits your email address. The template's route uses that
+   group unless you set other labels.
 5. Turn the route on:
 
    ```sh
@@ -581,21 +679,12 @@ such as `dockflare.example.com`, behind Cloudflare Access with the group
    log in. If you get the Dockflare UI without a login, stop the route at
    once (below).
 
-**Single sign-on.** `authenticated-default` admits your account's email with
-a one-time PIN. To log in through an identity provider such as GitHub or
-Google instead, add the provider in Cloudflare Zero Trust, create an Access
-group in Dockflare that admits the identities you want, and point the route
-at it:
-
-```sh
-holo docker override dockflare --label dockflare.access.groups=sso-github
-holo docker up
-```
-
-Replace `sso-github` with the ID of your group. Make the same checks for
-that group. The route does not use
-`dockflare_private_group`, so changing that preference never changes who
-reaches Dockflare's UI.
+**Single sign-on.** To log in through an identity provider such as GitHub or
+Google, add the provider in Cloudflare Zero Trust, then pass it with
+`--login`, for example
+`holo docker access dockflare --email me@example.com --login github`. The
+route does not use `dockflare_private_group`, so changing that preference
+never changes who reaches Dockflare's UI.
 
 **Turning it off.** Run
 `holo docker override dockflare --unset-label dockflare.enable` and
@@ -618,8 +707,7 @@ period ends.
 3. In Cloudflare Zero Trust (Access > Applications), make sure that
    `dockflare.example.com` asks for a login: find the application that covers
    it or one of its paths, and fix or delete one that bypasses Access or
-   admits too many people, so the wildcard application from step 2 of
-   turning the route on applies. Then delete `dockflare.example.com` from the tunnel's public
+   admits too many people, so the wildcard backstop applies. Then delete `dockflare.example.com` from the tunnel's public
    hostnames, and its DNS record if one is left.
 4. Run `holo docker up`. Dockflare may publish the rule again until its grace
    period ends, but Access now protects it. Check in a private window that
@@ -637,8 +725,8 @@ label, and never puts Dockflare on `tunnel_network`. Do not add
 - Never turn off Dockflare's own password login. Access is a second layer,
   not the only one. The UI holds your Cloudflare API token, and it can read
   every container's environment through the socket proxy.
-- Keep the wildcard Access application from step 2. It is the backstop for
-  any route that ends up without its own Access application. Dockflare's
+- Keep the wildcard Access application for `*.example.com`. It is the
+  backstop for any route that ends up without its own Access application. Dockflare's
   README calls these zone-level defaults.
 - Give the Cloudflare API token only the permissions that
   [Dockflare's README](https://github.com/ChrispyBacon-dev/DockFlare/blob/v3.1.6/README.MD)
@@ -652,6 +740,60 @@ label, and never puts Dockflare on `tunnel_network`. Do not add
   applications live in Cloudflare. Before you reuse a tunnel with an empty
   data directory, delete the old `dockflare.example.com` hostname from the
   tunnel, and its Access application.
+
+#### Using a Dockflare access group
+
+Dockflare's list of rules shows a route's policy by its group name, such as
+"Authenticated SSO", only when the route uses an access group. With the
+custom policy that `holo docker access` writes by default, it shows
+"Custom". To show a group instead:
+
+1. In Dockflare's UI (Access Policies, Create New Group), make a group with
+   your email addresses and, if you want, login methods. Note its group ID,
+   such as `sso`.
+2. Run `holo docker access dockflare --email me@example.com --group sso`.
+   Give the same emails as the group: holo checks the group against them.
+
+holo then works as above, with these differences:
+
+- **It reads the group from Dockflare's own state**, read-only, before it
+  changes anything: `state.json` in the service's data directory
+  (`<data_dir>/dockflare`), which Dockflare writes when you finish its setup
+  wizard. It reads only that group and Dockflare's rule for the route. It
+  stops if the group allows anyone other than exactly the given emails, has
+  a rule other than email addresses and login methods, or requires two login
+  methods in one policy (nobody could log in). It also stops if the route's
+  policy was set in Dockflare's UI, which makes Dockflare ignore the labels,
+  or if Dockflare's rule names an Access application that does not cover the
+  route.
+- **The login methods come from the group.** A group without login methods
+  offers every login method of the account.
+- **The labels name the group:** `dockflare.access.groups` is the group ID,
+  and the three custom policy labels are empty.
+- **After the deployment it also waits** until Dockflare's state shows the
+  group applied to the route's Access application.
+
+A route can move between the custom policy and a group in either direction
+without deleting its Access application: run the command with or without
+`--group`. The existing applications must already pass the checks with the
+new login methods, though. For example, a route and backstop that offer
+Google and the one-time PIN cannot move straight to a group that requires
+Google only: holo stops before any change, and you first narrow them, or
+delete the route's application, in Cloudflare Zero Trust. Running `--check --group` on a route that still uses the custom
+policy logs the label changes and `not verified`.
+
+**A group is shared.** Every route that uses the group gets its policy, so
+editing the group in Dockflare's UI changes who reaches all of them. Run
+`holo docker access dockflare --email <you> --group <id> --check` after you
+edit it. Dockflare also keeps a group with one policy as a reusable
+Cloudflare policy, `DockFlare-AccessGroup-<id>`, that other hosts on the same
+Cloudflare account may use too. When the route deploys, Dockflare overwrites
+that policy with this host's copy of the group, and holo does not prevent
+this. Keep the group the same on every host that shares it.
+
+**Limits.** One group per route; groups with IP, country, email-domain or
+service-token rules are refused; the template's data directory must stay
+bound to `/app/data`, and `STATE_FILE_PATH` must not be set.
 
 #### Updating from template version 2
 
