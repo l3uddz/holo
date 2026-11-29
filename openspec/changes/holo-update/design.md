@@ -147,7 +147,7 @@ Each hop:
 
 **HTTP errors.**
 - **Rate limit.** A 403 or 429 with `x-ratelimit-remaining: 0` or a `retry-after` header is a rate limit. It ends the whole command, because further requests would fail too. The error gives the time from `x-ratelimit-reset`, or the seconds from `retry-after`. Without a token, it suggests one.
-- **Not found or not allowed.** Another 401, 403 or 404 names the repository. Without a token, it says that no release was found, or the repository is private, so set `GITHUB_TOKEN`. With a token, it says that no release was found, or the token is expired or can't read the repository.
+- **Not found or not allowed.** Another 401, 403 or 404 names the status and the repository. Without a token, it says that no release was found, or the repository is private, so set `GITHUB_TOKEN`. With a token, it says that no release was found, or the token is expired or can't read the repository.
 
 ### The test API address
 
@@ -215,7 +215,7 @@ A spike confirmed the stack before this was applied:
 - the atomic install;
 - `Token`'s `Debug`.
 
-**End-to-end tests in `crates/holo/tests/cli.rs`:**
+**End-to-end tests** in `crates/holo/tests/cli.rs` for plugin lookup, and in a separate file, `crates/holo/tests/update.rs`, for `holo update` and `holo plugin`. That file has its own fake programs and its own `OnceLock`, and it is compiled only in debug builds:
 - **Servers.** A small HTTP/1.1 server runs on `std::net::TcpListener` in a thread. It reads at most 16 KiB of request head, with a read timeout, answers with `Connection: close`, and records each request's path and headers. Two of them run on different ports, the API and the asset storage, and stop when the test drops them.
 - **Environment.** Every command gets a temporary `XDG_DATA_HOME`. The proxy variables, `GITHUB_TOKEN` and `GH_TOKEN` are removed, so an ambient token can't change a test.
 - **Release profile.** The update and plugin tests are compiled only under `#[cfg(debug_assertions)]`. A release build ignores `HOLO_GITHUB_API`, so those tests could otherwise reach the real GitHub.
@@ -226,6 +226,17 @@ A spike confirmed the stack before this was applied:
 ### Live check
 
 A 404 from `l3uddz/holo` proves TLS and certificate loading. A bogus token's 401 proves that the header reaches GitHub. A real private download and replacement can't be checked before the first release. #13 records that check on the test server, after `v0.1.0` and a later release exist, as the maintainer chose.
+
+**Results, 2026-11-29, on the development host.** The binary was the static-pie `holo` from `mise run dist`, run from a scratch directory with `env -i`, a temporary `HOLO_CONFIG` and `XDG_DATA_HOME`, and `holo update --check`:
+
+| Run | Result |
+| --- | --- |
+| No token | `GitHub answered 404 for l3uddz/holo … set GITHUB_TOKEN`, exit 1. TLS worked, and the system certificates loaded. |
+| `HOLO_GITHUB_API=http://127.0.0.1:9` | The same 404 from GitHub, not a refused connection, so the release binary ignores the variable. |
+| `GITHUB_TOKEN=bogus` | `GitHub answered 401 … the token is expired or cannot read the repository`, so the header reached the API. |
+| `GITHUB_TOKEN` from `gh auth token`, `-vv` | 404 with the token hint, so GitHub accepted the token and API version `2026-03-10`. The token appeared in neither stderr nor stdout. |
+
+This check first showed that a 401 and a 404 gave the same message, so errors now name the status. The scratch directory was deleted afterwards.
 
 ## Risks / Trade-offs
 

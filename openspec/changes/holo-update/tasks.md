@@ -136,7 +136,7 @@
 
 ## 7. Live check
 
-- [ ] 7.1 On this development host, read-only, check the release binary against the real GitHub API. `l3uddz/holo` has no release yet, so `releases/latest` answers 404 to a valid token.
+- [x] 7.1 On this development host, read-only, check the release binary against the real GitHub API. `l3uddz/holo` has no release yet, so `releases/latest` answers 404 to a valid token.
   - Run `mise run dist`, and copy `dist/`'s `holo` into a scratch directory, so no installed binary can change. Run every command with a temporary `HOLO_CONFIG` and `XDG_DATA_HOME`, and, unless a step sets one, with `GITHUB_TOKEN` and `GH_TOKEN` removed.
   - Run `holo update --check` there without a token. Expect a 404 with the `GITHUB_TOKEN` hint. That shows that TLS works and the system certificates load in the static binary.
   - Run it with `HOLO_GITHUB_API=http://127.0.0.1:9` as well. Expect the same 404 from GitHub, not a refused connection. That shows that the release binary ignores the variable.
