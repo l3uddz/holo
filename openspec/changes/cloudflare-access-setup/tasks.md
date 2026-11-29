@@ -207,7 +207,7 @@
   covers it. The template's comment still names the manual
   `holo docker override` step, which stays valid, so the template keeps
   its version.
-- [ ] 5.2 Update README.md:
+- [x] 5.2 Update README.md:
   - add a `holo docker access` section that covers:
     - the token and the permissions each command needs;
     - the flags, and what the command creates and writes, including the
