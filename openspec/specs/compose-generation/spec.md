@@ -50,7 +50,7 @@ A service SHALL be disabled when its directory holds a regular file named `.disa
 
 ### Requirement: Local override file
 
-When an enabled service's directory holds a regular file named `compose.local.yml`, holo SHALL include it after the service's `compose.yml`, as one include entry with a `path` list of both files. Compose then merges the override into the service with its normal rules. A symbolic link to a regular file SHALL count as that file. A `compose.local.yml` that is a directory, a dangling link, or another non-regular entry SHALL NOT be included. holo SHALL never write or change `compose.local.yml`.
+When an enabled service's directory holds a regular file named `compose.local.yml`, holo SHALL include it after the service's `compose.yml`, as one include entry with a `path` list of both files. Compose then merges the override into the service with its normal rules. A symbolic link to a regular file SHALL count as that file. A `compose.local.yml` that is a directory, a dangling link, or another non-regular entry SHALL NOT be included.
 
 #### Scenario: Service with a local override
 
@@ -180,3 +180,13 @@ holo SHALL write `compose.auto.yml` and `compose.auto.labels.yml` atomically, th
 
 - **WHEN** holo generates the files twice
 - **THEN** each file is complete after each run and no temporary file remains
+
+### Requirement: Writers of the local override
+
+Generating the Compose files, `up`, `down`, and `config` SHALL never write or change `compose.local.yml`. Only `holo docker override` SHALL write it, when the user runs that command.
+
+#### Scenario: Deploy leaves the override alone
+
+- **GIVEN** `app/web/compose.local.yml` exists
+- **WHEN** the user runs `holo docker up`
+- **THEN** the file holds the same bytes, owner, and mode as before
