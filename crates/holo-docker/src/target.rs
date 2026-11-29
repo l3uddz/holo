@@ -80,8 +80,8 @@ impl Target {
     /// a hint: `--stack <name> `, `--dir <path> `, or nothing.
     pub(crate) fn hint(&self) -> String {
         match (&self.stack, &self.dir) {
-            (Some(name), _) => format!("--stack {} ", shell_word(name)),
-            (_, Some(dir)) => format!("--dir {} ", shell_word(&dir.to_string_lossy())),
+            (Some(name), _) => option("--stack", name),
+            (_, Some(dir)) => option("--dir", &dir.to_string_lossy()),
             _ => String::new(),
         }
     }
@@ -128,6 +128,17 @@ fn registered_hint(config: &Config) -> String {
     }
 }
 
+/// `flag` with `value`, for a hint: joined with `=` when the value starts
+/// with `-`, so clap doesn't read it as a flag.
+fn option(flag: &str, value: &str) -> String {
+    let word = shell_word(value);
+    if value.starts_with('-') {
+        format!("{flag}={word} ")
+    } else {
+        format!("{flag} {word} ")
+    }
+}
+
 /// `word` as one shell word: as it is when it holds only safe characters,
 /// else in single quotes.
 fn shell_word(word: &str) -> String {
@@ -152,5 +163,7 @@ mod tests {
         assert_eq!(shell_word("my stack"), "'my stack'");
         assert_eq!(shell_word("it's"), "'it'\\''s'");
         assert_eq!(shell_word(""), "''");
+        assert_eq!(option("--dir", "-stack"), "--dir=-stack ");
+        assert_eq!(option("--dir", "my stack"), "--dir 'my stack' ");
     }
 }

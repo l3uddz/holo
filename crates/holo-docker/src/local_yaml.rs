@@ -174,9 +174,30 @@ fn refuse(index: usize, reason: &'static str) -> Refused {
 impl<'a> Doc<'a> {
     fn parse(text: &'a str) -> Result<Self, Refused> {
         let lines: Vec<Line<'a>> = text.split_inclusive('\n').map(split_end).collect();
+        // The indentation of the line that opened the block scalar whose
+        // body the scan is in. Its body is text, so it is not checked.
+        let mut scalar: Option<usize> = None;
         for (index, line) in lines.iter().enumerate() {
+            let body = line.text.trim_start_matches(' ');
+            let indent = line.text.len() - body.len();
+            if let Some(parent) = scalar {
+                if body.trim_start_matches(BLANK).is_empty() || indent > parent {
+                    continue;
+                }
+                scalar = None;
+            }
             if let Some(reason) = line_problem(line.text) {
                 return Err(refuse(index, reason));
+            }
+            match block_scalar(body) {
+                Some(true) => {
+                    return Err(refuse(
+                        index,
+                        "a block scalar that keeps its trailing lines",
+                    ));
+                }
+                Some(false) => scalar = Some(indent),
+                None => {}
             }
         }
         let newline = match lines.first() {
@@ -456,17 +477,16 @@ fn line_problem(text: &str) -> Option<&'static str> {
         text.strip_prefix(marker)
             .is_some_and(|rest| rest.is_empty() || rest.starts_with(BLANK))
     });
-    if marker {
-        return Some("a document marker");
-    }
-    keeps_trailing_lines(body).then_some("a block scalar that keeps its trailing lines")
+    marker.then_some("a document marker")
 }
 
-/// Whether a line starts a block scalar with the keep indicator `+`, whose
-/// value would change when holo adds a line after it.
-fn keeps_trailing_lines(body: &str) -> bool {
+/// Whether a line, without its indentation, opens a block scalar, and if so
+/// whether its header has the keep indicator `+`, whose value would change
+/// when holo adds a line after it. A tag or an anchor may come before the
+/// header.
+fn block_scalar(body: &str) -> Option<bool> {
     if body.starts_with('#') {
-        return false;
+        return None;
     }
     let mut value = body;
     while is_item(value) {
@@ -475,11 +495,12 @@ fn keeps_trailing_lines(body: &str) -> bool {
     if let Some((_, rest)) = split_key(value) {
         value = rest.trim_start_matches(BLANK);
     }
-    value.starts_with(['|', '>'])
-        && value
-            .split(BLANK)
-            .next()
-            .is_some_and(|head| head.contains('+'))
+    while value.starts_with(['!', '&']) {
+        let end = value.find(BLANK).unwrap_or(value.len());
+        value = value[end..].trim_start_matches(BLANK);
+    }
+    let head = value.split(BLANK).next()?;
+    head.starts_with(['|', '>']).then(|| head.contains('+'))
 }
 
 /// A problem of a content line in a service's block.
@@ -606,7 +627,7 @@ fn unescape(
         }
     };
     let hex: String = chars.take(digits).map(|(_, c)| c).collect();
-    let code = (hex.len() == digits)
+    let code = (hex.len() == digits && hex.chars().all(|c| c.is_ascii_hexdigit()))
         .then(|| u32::from_str_radix(&hex, 16).ok())
         .flatten()
         .ok_or(UNREADABLE)?;
@@ -896,6 +917,12 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_keep_indicator_inside_a_scalar_as_text() {
+        let text = "services:\n  db:\n    command: |\n      line: |+\n  web:\n    image: \"x\"\n";
+        assert!(edit(text, &[label("a", "1")]).ends_with("    labels:\n      \"a\": \"1\"\n"));
+    }
+
+    #[test]
     fn a_plain_or_empty_value_is_rewritten_as_a_string() {
         for text in [
             "services:\n  web:\n    environment:\n      A: 001\n",
@@ -1032,6 +1059,16 @@ mod tests {
                 "services:\n  web:\n    labels:\n      a: \"\\q\"\n",
                 4,
                 "an escape that holo can't read",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: \"\\u+041\"\n",
+                4,
+                "an escape that holo can't read",
+            ),
+            (
+                "services:\n  db:\n    environment:\n      TEXT: !!str |+\n        x\n\n",
+                4,
+                "a block scalar that keeps its trailing lines",
             ),
         ];
         for (text, line, reason) in cases {

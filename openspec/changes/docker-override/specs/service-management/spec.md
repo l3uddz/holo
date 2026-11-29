@@ -70,6 +70,12 @@ After the editor exits with code 0, holo SHALL look at the path again. New bytes
 - **WHEN** the editor saves by writing a new file and renaming it over the old one
 - **THEN** holo reads the new file and validates the stack
 
+#### Scenario: Editor retargets a linked directory
+
+- **GIVEN** `app/web` is a link to a directory without `compose.local.yml`
+- **WHEN** the editor points the link at another directory, whose `compose.local.yml` Compose rejects
+- **THEN** holo removes the skeleton it created in the first directory, validates the file the path now leads to, and fails
+
 #### Scenario: Link to a missing file
 
 - **GIVEN** `app/web` has no `compose.local.yml`
@@ -141,7 +147,7 @@ A label key SHALL start with a letter or digit and hold only letters, digits, `.
 
 ### Requirement: Arguments that may hold a value
 
-An error about an argument of `override` SHALL never show an argument that may hold a value: one without `=`, the argument of an unset, a value that starts with `-`, or an argument after the service. It SHALL name the flag instead. Such an error SHALL come before holo reads or writes any file.
+An error about an argument of `override` SHALL never show an argument that may hold a value: one without `=` or starting with `-`, the argument of an unset, or an argument after the service. It SHALL name the flag instead. Such an error SHALL come before holo selects a stack or reads any of its files.
 
 #### Scenario: Unset of an assignment
 
@@ -157,6 +163,21 @@ An error about an argument of `override` SHALL never show an argument that may h
 
 - **WHEN** the user runs `holo docker override web --env A=1 example-value`
 - **THEN** holo fails with an error that the command takes one service, and stderr holds no `example-value`
+
+#### Scenario: Flag-shaped assignment
+
+- **WHEN** the user runs `holo docker override web --env --example-value=abc`
+- **THEN** holo fails with an error that `--env` needs `KEY=VALUE`, not a flag, and stderr holds no `example-value`
+
+#### Scenario: Unset given twice
+
+- **WHEN** the user runs `holo docker override web --unset-env A_B --unset-env A_B`
+- **THEN** holo fails with an error that `--unset-env` names the same key more than once, without naming the key
+
+#### Scenario: Before the stack
+
+- **WHEN** the user runs `holo docker --dir missing override web junk`
+- **THEN** holo fails with the error about the stray argument, not about the missing directory
 
 #### Scenario: Numeric label key
 
@@ -243,7 +264,7 @@ An edit flag SHALL refuse a file it cannot edit line by line, and write nothing.
 
 #### Scenario: Scalar that keeps its trailing lines
 
-- **GIVEN** another service in `compose.local.yml` holds `command: |+`
+- **GIVEN** another service in `compose.local.yml` holds `command: |+`, or `TEXT: !!str |+` under its `environment`
 - **WHEN** the user runs `holo docker override web --label b=2`
 - **THEN** holo fails the same way, and the file is unchanged
 

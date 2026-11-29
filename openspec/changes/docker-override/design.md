@@ -45,7 +45,7 @@ The new module `local_yaml.rs` in `holo-docker` takes the file's text, the servi
 - **Lines.**
   - Blank lines and comment lines may sit anywhere and at any indentation. They never end a block.
   - Every other line is indented with spaces only. Between tokens, YAML's spaces and tabs both count, as before a comment.
-  - There is no document marker (`---` or `...`), and no block scalar anywhere in the file has the keep indicator `+`, whose value would change when a line follows it.
+  - There is no document marker (`---` or `...`), and no block scalar anywhere in the file has the keep indicator `+`, whose value would change when a line follows it. A tag or an anchor may come before the scalar's header. The lines of a block scalar's body are text, so they are not checked.
   - A sequence item (`- `) at its key's indentation belongs to that key, as YAML allows.
 - **The service.** There is one top-level `services:` key, with nothing after the colon but an optional comment. Under it, the service's key appears once, in plain, single-quoted or double-quoted form, at the indentation of that block's first key. Its value is empty too.
 - **Inside the service block:**
@@ -96,17 +96,17 @@ Alternative: `files::write_atomic`. Rejected: it gives an existing file a new ow
 The new module `overrides.rs` owns `holo docker override`. The name `override` is a Rust keyword, so the module is named `overrides`.
 
 - **The subcommand.** `lib.rs` adds it with `service` and four repeatable flags: `--label`, `--env`, `--unset-label` and `--unset-env`. clap takes each value as a plain string, also one that starts with `-`. A hidden trailing argument takes anything after the service, so clap never echoes a stray value in a parse error; `overrides.rs` refuses it without showing it. The subcommand joins the single-stack commands that reject `--all`. It finds the service with `Stack::find`.
-- **Argument checks.** `overrides.rs` splits `KEY=VALUE` at the first `=`. It validates the keys and refuses a key given twice before it reads the file. An error names the flag, and the key of a set, which comes before its `=`. It never shows the argument of an unset, which may be a whole assignment.
-- **Hints.** They name the service by its id, with the stack option from the command line, quoted for the shell when needed: `--stack <name>`, `--dir <path>`, or none when the stack came from the current directory.
+- **Argument checks.** `lib.rs` runs them before it selects the stack. An argument that starts with `-` is refused as a mistyped flag. `overrides.rs` splits `KEY=VALUE` at the first `=`. It validates the keys and refuses a key given twice before it reads the file. An error names the flag, and the key of a set, which comes before its `=`. It never shows the argument of an unset, which may be a whole assignment, so a repeated unset names only its flag.
+- **Hints.** They name the service by its id, with the stack option from the command line, quoted for the shell when needed, and joined with `=` when its value starts with `-`: `--stack <name>`, `--dir <path>`, or none when the stack came from the current directory.
 - **The flag form:**
   1. Open the file through `files.rs`.
   2. Apply the edits. If the result is unchanged, log `no change` and stop.
   3. Replace or create the file, and keep the published version.
   4. Validate. If it fails, roll back, as described below.
 - **The editor form:**
-  1. If the file is missing, create the skeleton through `files.rs` and keep its version. Otherwise read its bytes, following a link, without blocking on a FIFO, and checking the type on the descriptor. A link to a missing file is an error, not a missing file.
+  1. If the file is missing, open the service directory through any link and create the skeleton there through `files.rs`, and keep its version. The directory is opened only then, so an existing file needs no read access to it. Otherwise read its bytes, following a link, without blocking on a FIFO, and checking the type on the descriptor. A link to a missing file is an error, not a missing file.
   2. Run the editor as `sh -c '<editor> "$1"' sh <path>`, with the terminal inherited. This is how git runs `GIT_EDITOR`, so a value like `code --wait` works. The value is trusted shell text from the user's environment. holo tries `VISUAL`, then `EDITOR`, skipping an empty value, then `vi`.
-  3. When the editor exits, look at the path again, as the spec lists. A skeleton is removed only while it is still the version holo created, with the version-checked remove of `files.rs`. An editor that saves through a rename makes a new file, which holo reads as an edit.
+  3. When the editor exits, look at the path again, as the spec lists. A skeleton is removed only while it is still the version holo created, with the version-checked remove of `files.rs`. After that removal the path is read again, because a link on it may now lead to another file, which is then validated. An editor that saves through a rename makes a new file, which holo reads as an edit.
   4. A non-zero exit of the shell or the editor skips validation. Its error names the variable, not its value.
 - **Validation** is `Deployment::new(stack, config).config()`, which is exactly `holo docker config`. For a disabled service, holo warns first.
 

@@ -132,6 +132,9 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     if args.command.changes_one_stack() && args.target.is_all() {
         bail!("this command changes one stack; choose it with --stack <name> or --dir");
     }
+    if let Some(request) = override_request(args) {
+        overrides::check(&request)?;
+    }
     let cwd = stack::logical_cwd()?;
     let selected = args.target.resolve(config, &cwd)?;
 
@@ -142,26 +145,10 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
         DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
-        DockerCommand::Override {
-            service,
-            labels,
-            envs,
-            unset_labels,
-            unset_envs,
-            extra,
-        } => overrides::run(
-            &single(selected)?,
-            config,
-            &overrides::Request {
-                service,
-                labels,
-                envs,
-                unset_labels,
-                unset_envs,
-                option: args.target.hint(),
-                extra: extra.len(),
-            },
-        ),
+        DockerCommand::Override { .. } => {
+            let request = override_request(args).context("not an override")?;
+            overrides::run(&single(selected)?, config, &request)
+        }
         DockerCommand::New {
             group,
             name,
@@ -190,6 +177,30 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             new_service(&stack, *group, name, source)
         }
     }
+}
+
+/// The request of `holo docker override`, or `None` for another command.
+fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
+    let DockerCommand::Override {
+        service,
+        labels,
+        envs,
+        unset_labels,
+        unset_envs,
+        extra,
+    } = &args.command
+    else {
+        return None;
+    };
+    Some(overrides::Request {
+        service,
+        labels,
+        envs,
+        unset_labels,
+        unset_envs,
+        option: args.target.hint(),
+        extra: extra.len(),
+    })
 }
 
 /// The tunnel route `holo docker new` asks for. `--port` alone means

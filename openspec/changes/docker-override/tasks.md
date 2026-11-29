@@ -138,6 +138,15 @@
 
   Verify with `mise run ci`. Commit: `fix(docker): close the gaps the implementation review of override found`
 
+- [x] 6.2 Fix the findings of Sol's re-check of 6.1:
+  - block scalar headers after a tag or an anchor count, and scalar bodies are not checked;
+  - hex escapes need hex digits;
+  - arguments that start with `-`, and repeated unsets, are refused without showing them, before holo selects the stack;
+  - the editor form opens the service directory only to create a skeleton, and reads the path again after removing one;
+  - hints join a value that starts with `-` with `=`.
+
+  Verify with `mise run ci`. Commit: `fix(docker): close the gaps the re-check of override found`
+
 ## Workflow follow-up
 
 - Ask Sol to review the implementation, and fix the findings.

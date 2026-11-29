@@ -85,7 +85,8 @@ esac
 /// Fake editor: logs its name and arguments, then does what the test's
 /// `editor-mode` says with its last argument, the file: `append` or
 /// `rename` the test's `editor-text`, `delete` the file, replace it with a
-/// `dangle`-ing link, or `fail`. With no
+/// `dangle`-ing link, `retarget` the link of its directory to the test's
+/// `elsewhere`, or `fail`. With no
 /// mode it quits without saving.
 const FAKE_EDITOR: &str = r#"#!/bin/sh
 for file; do :; done
@@ -95,6 +96,7 @@ case "$(cat "$HOLO_TEST_DIR/editor-mode" 2>/dev/null)" in
   rename) cp "$file" "$file.new" && cat "$HOLO_TEST_DIR/editor-text" >> "$file.new" && mv "$file.new" "$file" ;;
   delete) rm "$file" ;;
   dangle) rm "$file" && ln -s "$HOLO_TEST_DIR/missing.yml" "$file" ;;
+  retarget) ln -sfn "$HOLO_TEST_DIR/elsewhere" "$(dirname "$file")" ;;
   fail) exit 1 ;;
 esac
 "#;
@@ -1914,6 +1916,19 @@ fn override_refuses_bad_arguments_without_showing_them() {
         (&["--env", "example-value"][..], "--env needs KEY=VALUE"),
         (&["--env", "--example-value"], "--env needs KEY=VALUE"),
         (
+            &["--env", "--example-value=abc"],
+            "--env needs KEY=VALUE, not a flag",
+        ),
+        (
+            &[
+                "--unset-label",
+                "example-value",
+                "--unset-label",
+                "example-value",
+            ],
+            "--unset-label names the same key more than once",
+        ),
+        (
             &["--unset-env", "A=example-value"],
             "an argument of --unset-env is not a valid",
         ),
@@ -1934,6 +1949,14 @@ fn override_refuses_bad_arguments_without_showing_them() {
     }
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert!(!fx.path("docker.log").exists());
+
+    // The arguments are checked before holo looks for the stack.
+    fx.holo()
+        .args(["docker", "--dir", "missing", "override", "redis", "junk"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("takes one service"))
+        .stderr(predicate::str::contains("missing").not());
 }
 
 #[test]
@@ -2237,6 +2260,44 @@ fn override_refuses_a_dangling_link_left_by_the_editor() {
         .failure()
         .stderr(predicate::str::contains("is a link to a missing file"));
     assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_validates_the_file_a_retargeted_link_leads_to() {
+    let fx = override_fixture();
+    fx.write("first/compose.yml", "services: {}\n");
+    fx.write("elsewhere/compose.yml", "services: {}\n");
+    fx.write(
+        "elsewhere/compose.local.yml",
+        "services:\n  linked:\n    image: [\n",
+    );
+    std::os::unix::fs::symlink(fx.path("first"), fx.path("stack/app/linked")).unwrap();
+    fx.write("fail-config", "");
+    editor_mode(&fx, "retarget", "");
+    fx.holo()
+        .env("EDITOR", "fake-editor")
+        .args(["docker", "override", "linked"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("invalid"));
+    assert!(!fx.path("first/compose.local.yml").exists());
+}
+
+#[test]
+fn override_opens_an_existing_file_in_a_directory_it_cannot_list() {
+    let fx = override_fixture();
+    fx.write(REDIS_LOCAL, "services:\n  redis: {}\n");
+    let dir = fx.path("stack/core/redis");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+    let result = fx
+        .holo()
+        .env("EDITOR", "fake-editor")
+        .args(["docker", "override", "redis"])
+        .assert();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    result
+        .success()
+        .stderr(predicate::str::contains("no change to"));
 }
 
 #[test]

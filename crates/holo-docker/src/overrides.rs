@@ -38,13 +38,21 @@ pub(crate) struct Request<'a> {
     pub(crate) extra: usize,
 }
 
-/// Runs `holo docker override` on `stack`.
-pub(crate) fn run(stack: &Stack, config: &Config, request: &Request<'_>) -> Result<()> {
+/// Checks the arguments of `holo docker override`, before holo selects a
+/// stack or reads any of its files. Fails for a stray argument, a malformed
+/// one, an invalid key, or a key given twice, and never shows a value.
+pub(crate) fn check(request: &Request<'_>) -> Result<()> {
     // clap would show a stray argument, which may be a value.
     ensure!(
         request.extra == 0,
         "holo docker override takes one service; give each value as KEY=VALUE"
     );
+    edits(request).map(drop)
+}
+
+/// Runs `holo docker override` on `stack`.
+pub(crate) fn run(stack: &Stack, config: &Config, request: &Request<'_>) -> Result<()> {
+    check(request)?;
     let edits = edits(request)?;
     let service = stack.find(request.service)?;
     let target = Override {
@@ -70,6 +78,9 @@ fn edits<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
         (Map::Environment, "--env", request.envs),
     ] {
         for arg in args {
+            // An argument that starts with `-` looks like a mistyped flag,
+            // and its key may be a value.
+            ensure!(!arg.starts_with('-'), "{flag} needs KEY=VALUE, not a flag");
             let (key, value) = arg
                 .split_once('=')
                 .ok_or_else(|| anyhow!("{flag} needs KEY=VALUE"))?;
@@ -104,14 +115,18 @@ fn check_keys(edits: &[Edit<'_>]) -> Result<()> {
                 kind(map, true)
             ),
         }
-        let twice = edits[..index]
+        let Some(other) = edits[..index]
             .iter()
-            .any(|other| map_key(*other) == (map, key));
-        ensure!(
-            !twice,
-            "{} `{key}` is given more than once",
-            kind(map, false)
-        );
+            .find(|other| map_key(**other) == (map, key))
+        else {
+            continue;
+        };
+        // Only the key of a set is safe to show.
+        let shown = matches!(edit, Edit::Set { .. }) || matches!(other, Edit::Set { .. });
+        if shown {
+            bail!("{} `{key}` is given more than once", kind(map, false));
+        }
+        bail!("{} names the same key more than once", unset_flag(map));
     }
     Ok(())
 }
@@ -314,18 +329,25 @@ impl Override<'_> {
         }
     }
 
+    /// Creates the skeleton in the service directory, opened through any
+    /// link, as the editor opens it, and gives that directory and the
+    /// skeleton's version. The directory is opened only here, so an existing
+    /// file needs no read access to it.
+    fn create_skeleton(&self) -> Result<(Dir, Version)> {
+        let dir = Dir::open_following(self.service.dir())?;
+        let skeleton = local_yaml::skeleton(self.service.name());
+        let version = self.keep(dir.create(LOCAL_FILE, skeleton.as_bytes())?);
+        Ok((dir, version))
+    }
+
     /// Opens the file in the user's editor, creating a skeleton first when
     /// it is missing, then validates the stack when the file changed.
     fn edit_in_editor(&self) -> Result<()> {
         let path = self.path();
         let before = read_followed(&path)?;
-        // The directory is opened through any link, as the editor opens it.
-        let dir = Dir::open_following(self.service.dir())?;
-        let created = if before.is_none() {
-            let skeleton = local_yaml::skeleton(self.service.name());
-            Some(self.keep(dir.create(LOCAL_FILE, skeleton.as_bytes())?))
-        } else {
-            None
+        let created = match before {
+            Some(_) => None,
+            None => Some(self.create_skeleton()?),
         };
         let (var, editor) = editor();
         debug!("running the editor from {var} on {}", path.display());
@@ -338,11 +360,18 @@ impl Override<'_> {
         let after = match after {
             Ok(after) => after,
             Err(err) => {
-                remove_skeleton(&dir, created.as_ref());
+                remove_skeleton(created.as_ref());
                 return Err(err);
             }
         };
-        if remove_skeleton(&dir, created.as_ref()) || after == before {
+        // The path may lead elsewhere now, so it is read again after the
+        // skeleton is gone.
+        let after = if remove_skeleton(created.as_ref()) {
+            read_followed(&path)?
+        } else {
+            after
+        };
+        if after == before {
             info!("no change to {}", path.display());
             return Ok(());
         }
@@ -381,8 +410,8 @@ fn run_editor(editor: &str, path: &Path) -> Result<()> {
 
 /// Removes the skeleton holo `created` while it is still that version.
 /// Gives whether it did.
-fn remove_skeleton(dir: &Dir, created: Option<&Version>) -> bool {
-    let Some(created) = created else {
+fn remove_skeleton(created: Option<&(Dir, Version)>) -> bool {
+    let Some((dir, created)) = created else {
         return false;
     };
     if !dir.is_current(LOCAL_FILE, created) {
