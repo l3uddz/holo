@@ -10,7 +10,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
 ## 2. Tunnel controllers in the ingress plan
 
-- [ ] 2.1 In `crates/holo-docker/src/ingress.rs`, treat `holo.ingress.controller: tunnel` as "tunnel network only", before every other route check, in a helper that keeps `plan_service` below cognitive complexity 10. A labelled service with any `network_mode` gets no wiring and no warning, and other label values are ignored.
+- [x] 2.1 In `crates/holo-docker/src/ingress.rs`, treat `holo.ingress.controller: tunnel` as "tunnel network only", before every other route check, in a helper that keeps `plan_service` below cognitive complexity 10. A labelled service with any `network_mode` gets no wiring and no warning, and other label values are ignored.
 
   Unit-test these cases:
   - a controller on the default network with distinct and with equal `docker_network` and `tunnel_network`;

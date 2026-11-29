@@ -1078,6 +1078,30 @@ fn docker_up_creates_the_tunnel_network_for_own_dockflare_labels() {
     );
 }
 
+const CONTROLLER_ONLY: &str = r#"{"cloudflared":{"labels":{"holo.ingress.controller":"tunnel"},"networks":{"default":null}}}"#;
+
+#[test]
+fn docker_up_attaches_a_tunnel_controller_and_creates_the_tunnel_network() {
+    let fx = ingress_fixture(CONTROLLER_ONLY);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("tunnel route").not());
+    assert_eq!(
+        fx.read("stack/compose.auto.ingress.yml"),
+        format!(
+            "{AUTO_HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
+             services:\n  \"cloudflared\":\n    networks:\n      default: {{}}\n      \
+             holo_tunnel: {{}}\n"
+        )
+    );
+    assert!(
+        fx.read("docker.log")
+            .contains("network create --label holo.managed=true holo_tunnel\n")
+    );
+}
+
 #[test]
 fn docker_without_routes_writes_no_ingress_file_and_warns() {
     let fx = ingress_fixture(
