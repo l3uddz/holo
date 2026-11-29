@@ -57,7 +57,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 
 ## 5. Documentation and specs
 
-- [ ] 5.1 Update README.md:
+- [x] 5.1 Update README.md:
   - the ingress section: `direct`, `holo.port`, own `holo.caddy` labels with their numeric suffixes such as `holo.caddy_0`, host mode, and the direct controller;
   - the preferences table: `direct_network`;
   - the `holo docker new` section: `--direct` and `--template caddy`;

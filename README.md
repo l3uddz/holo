@@ -333,14 +333,15 @@ characters, starting and ending with a letter or digit), so `<name>.internal`
 is a valid hostname. An existing service is never overwritten.
 
 Add `--public` or `--private` with `--port <port>` to give the new service a
-tunnel route: `holo docker new app whoami --image traefik/whoami:v1.10
---public --port 80` writes the `holo.ingress` and `holo.port` labels described
-below.
+tunnel route, or `--direct` for a [direct route](#direct-routes-holo-docker-new---template-caddy):
+`holo docker new app whoami --image traefik/whoami:v1.10 --public --port 80`
+writes the `holo.ingress` and `holo.port` labels described below.
 
 Instead of `--image`, `--template <template>` creates the service from a
-built-in template. The only one is `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare)).
-A template takes no `--public`, `--private` or `--port`, and the same name
-rules apply.
+built-in template: `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare))
+or `caddy` ([below](#direct-routes-holo-docker-new---template-caddy)).
+A template takes no `--public`, `--private`, `--direct` or `--port`, and the
+same name rules apply.
 
 #### Managed template files
 
@@ -391,12 +392,15 @@ route with two labels in its own Compose file:
 services:
   whoami:
     labels:
-      holo.ingress: public   # public, private or none
+      holo.ingress: public   # public, private, direct or none
       holo.port: "80"        # the container port
 ```
 
-On `holo docker up` and `holo docker config`, holo reads the resolved
-configuration and writes `compose.auto.ingress.yml` for each such service:
+`direct` is a route through Caddy instead of the tunnel; see
+[Direct routes](#direct-routes-holo-docker-new---template-caddy). For
+`public` and `private`, on `holo docker up` and `holo docker config`, holo
+reads the resolved configuration and writes `compose.auto.ingress.yml` for
+each such service:
 
 - `dockflare.hostname` is `<service>.<public_domain>`, such as
   `whoami.example.com`;
@@ -454,6 +458,103 @@ services:
 
 The label also makes holo attach that container to `tunnel_network`, next to
 the networks it already has.
+
+### Direct routes: `holo docker new --template caddy`
+
+Some traffic must not pass through Cloudflare's proxy or tunnel, such as
+media streaming. A direct route serves a service on ports 80 and 443 of the
+host, through [Caddy](https://caddyserver.com) and
+[caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy),
+with a certificate from Let's Encrypt. Like tunnel routes, direct routes are
+optional, per service, and need `public_domain`:
+
+```yaml
+services:
+  media:
+    labels:
+      holo.ingress: direct
+      holo.port: "32400"
+```
+
+For such a service, holo writes these labels into `compose.auto.ingress.yml`:
+
+```yaml
+holo.caddy: "media.example.com"
+holo.caddy.reverse_proxy: "{{upstreams 32400}}"
+holo.ingress.hostname: "media.example.com"
+```
+
+and attaches it to `direct_network` (default `holo_direct`), which `up`
+creates if it is missing. The same rules apply as for tunnel routes: the
+default network is kept, `direct_network` equal to `docker_network` means the
+stack's default network, a bad port or name only warns, and
+`holo.ingress: none` in `compose.local.yml` turns the route off on one host.
+
+- **Host mode.** A service on `network_mode: host` gets
+  `holo.caddy.reverse_proxy: "<lan_ip>:<port>"` and no network. Use an IPv4
+  `lan_ip`: `holo_direct` is an IPv4 network, so Caddy cannot reach an IPv6
+  one.
+- **Your own Caddy labels.** A direct service that sets its own `holo.caddy`
+  labels keeps them, and holo only adds the network. That covers
+  `holo.caddy`, `holo.caddy.<directive>`, and the numbered forms such as
+  `holo.caddy_0` and `holo.caddy_1.<directive>`. Labels that start with
+  plain `caddy` are for another Caddy and change nothing. holo warns about
+  `caddy_ingress_network` on a direct service: it makes Caddy look for the
+  service on another network, so the route may find nothing.
+
+#### The Caddy service
+
+`holo docker new core caddy --template caddy` creates two containers:
+
+- **Caddy** (caddy-docker-proxy 2.13.1). It runs as `uid`/`gid` with a
+  read-only filesystem and no capabilities, and publishes TCP 80, TCP 443 and
+  UDP 443 (HTTP/3). It keeps its certificates, its ACME account and its saved
+  configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir`
+  covers it. Its admin API is off.
+- **A Docker socket proxy** on a network of its own. It lets only Caddy
+  connect, and allows only ping, info, events, the container list and the
+  network list.
+
+Before the first `holo docker up`:
+
+1. Allow TCP 80, TCP 443 and UDP 443 to the host, in its firewall and in any
+   port forwarding. Docker opens published ports past `ufw` and `firewalld`,
+   so they are open as soon as Caddy runs, whatever those say.
+2. Create the data folder owned by `uid`/`gid`, also after a restore:
+   `install -d -o <uid> -g <gid> <data_dir>/<name>`. holo would otherwise
+   create it as the user who runs holo.
+3. For each direct service, create a DNS-only (grey cloud, not proxied)
+   record for `<service>.<public_domain>` that points at the host's public
+   address. Caddy asks Let's Encrypt for the certificate when it sees the
+   site, and gets it once the name points at the host. Until holo creates
+   these records itself ([roadmap](#roadmap)), you make them by hand.
+
+`direct_network` must stay a normal bridge network, which holo creates by
+default: it is also Caddy's way out to Let's Encrypt.
+
+#### Direct controllers
+
+Caddy carries the label `holo.ingress.controller: direct`, so holo attaches
+it to `direct_network` without a route. After a `holo docker up` that wired a
+direct route, holo warns if no running container has that label, as it does
+for [tunnel controllers](#tunnel-controllers).
+
+#### What a direct route exposes
+
+- **No login.** A direct route is outside every Cloudflare Access
+  application, also a `*.<public_domain>` one. Moving a service from
+  `private` to `direct` removes its login, so the service must protect
+  itself. Its hostname also appears in public certificate logs.
+- **Labels from any image.** Caddy reads `holo.caddy` labels from every
+  container on the host, also outside `direct_network`, and Docker copies an
+  image's labels onto its containers. So any container or image you run on
+  the host can add a site, with Caddy's own access: it could publish Caddy's
+  data folder, with the certificate keys, or the Docker proxy. Run only
+  images you trust on a host with the Caddy service, and never put a secret
+  in its environment. Dockflare's labels carry the same trust.
+- **Shared networks.** With `direct_network` equal to `tunnel_network` or to
+  `docker_network`, Caddy shares that network with its services, and can
+  reach all of them. Keep the default to keep them apart.
 
 ### Dockflare: `holo docker new --template dockflare`
 
@@ -890,7 +991,7 @@ holo never searches downwards for stacks, so `holo docker up` in a directory
 that is not inside a stack fails and lists the registered names instead of
 deploying anything unexpected. Registered stacks are stored in the
 `[stacks]` table of the config file. Stacks share `docker_network`,
-`tunnel_network` and `data_dir`, so a service name must be unique across
+`tunnel_network`, `direct_network` and `data_dir`, so a service name must be unique across
 registered stacks: on a shared network the same name would resolve to both
 containers. `holo docker new` refuses a name that another registered stack
 uses, and `holo docker up` and `config` warn about such names in existing
@@ -959,9 +1060,9 @@ The asset names must carry no version, so that the latest release is always foun
 - `holo restore`: restore from such a backup.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
-- More ingress: `direct` routes through Caddy with DNS-only Cloudflare
-  records for traffic that must not pass through the tunnel, such as media
-  streaming. Every kind stays optional.
+- DNS records for direct routes: holo creates and removes the DNS-only
+  Cloudflare record of each direct hostname, so you no longer make it by
+  hand (#6).
 
 ## Development
 
