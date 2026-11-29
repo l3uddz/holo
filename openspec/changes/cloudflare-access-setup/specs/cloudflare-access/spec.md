@@ -52,7 +52,7 @@ holo's own API requests SHALL send the token as a bearer token only to the API o
 
 ### Requirement: API errors
 
-An error from the API SHALL name the request, the HTTP status, and the numeric codes from Cloudflare's `errors` list. For a 401 or a 403, it SHALL add that the token may be invalid or lack a permission, and name the permissions. A 429 SHALL fail with an error that the rate limit is reached. Each request SHALL give up after 30 seconds, or sooner when a check has less time left.
+An error from the API SHALL name the request, the HTTP status, and the numeric codes from Cloudflare's `errors` list. For a 401 or a 403, it SHALL add that the token may be invalid or lack a permission, and name the permissions. A 429 SHALL fail with an error that the rate limit is reached. Each request SHALL end within 30 seconds, and by the deadline of the check it belongs to.
 
 #### Scenario: Rejected token
 
@@ -167,7 +167,7 @@ holo SHALL read every page of each list, and fail when it cannot show that it re
 
 ### Requirement: Applications that cover the route
 
-holo SHALL list the Access applications of the account and of the zone, leaving out `bookmark` applications. An application's destinations SHALL be its `public` entries of `destinations` and its `domain`. A destination type that holo does not know SHALL be an error. A destination covers the route when its host is the hostname, or a wildcard pattern that matches it, where `*` matches characters other than a dot. A destination with a path covers that path.
+holo SHALL list the Access applications of the account and of the zone, except `bookmark` ones. Their destinations SHALL be the `public` entries of `destinations`, the `domain`, and, without `destinations`, the `self_hosted_domains`. An unknown destination type SHALL be an error. A destination covers the route when its host is the hostname or a wildcard that matches it, where `*` matches no dot. A destination with a path covers that path.
 
 #### Scenario: Application in a later page
 
@@ -180,6 +180,12 @@ holo SHALL list the Access applications of the account and of the zone, leaving 
 - **GIVEN** an application of the zone, not of the account, covers `dockflare.example.com/api`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that names it
+
+#### Scenario: Legacy domains
+
+- **GIVEN** an application has no `destinations`, the domain `other.example.com`, and the `self_hosted_domains` `other.example.com` and `dockflare.example.com/api`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo fails with an error that the application covers a path of `dockflare.example.com`
 
 #### Scenario: Domain that differs from the destinations
 
@@ -235,22 +241,39 @@ An application that covers the hostname exactly SHALL be accepted only when it a
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
 - **THEN** holo fails with an error that names the application and says to delete it, and changes nothing
 
-### Requirement: Policies that admit the given emails
+### Requirement: Policies that admit exactly the given emails
 
-holo SHALL apply two tests to a set of policies. Any decision, rule or field that a test does not name SHALL fail it.
+A set of policies SHALL admit exactly the given emails when every policy is `allow`, has no `exclude` or `require` rules, and has a non-empty include list of `email` rules only, and the addresses of all of them are exactly the given emails. Any other decision or rule SHALL fail this test.
 
-- **Admits exactly:** every policy is `allow`, its include list is not empty and holds only `email` rules, and the addresses of all of them are exactly the given emails.
-- **Admits only:** at least one policy is `allow`, every policy is `allow` or `deny`, and each `allow` policy has a non-empty include list that holds only `email` rules for given addresses.
+#### Scenario: Excluded address
+
+- **GIVEN** an `allow` policy includes `me@example.com` and excludes `me@example.com`
+- **WHEN** holo checks that it admits exactly `me@example.com`
+- **THEN** the test fails
+
+### Requirement: Policies that admit only the given emails
+
+A set of policies SHALL admit only the given emails when some policy is `allow`, every policy is `allow` or `deny`, and each `allow` policy has a non-empty include list of `email` rules for given addresses. The test SHALL ignore `exclude` and `require` rules, which only narrow. Any other decision or rule SHALL fail it.
 
 #### Scenario: Group rule
 
 - **GIVEN** a policy with the decision `allow` includes a `group` rule
-- **WHEN** holo applies either test
+- **WHEN** holo checks that the policies admit only the given emails
 - **THEN** the test fails
+
+### Requirement: WARP logins
+
+A covering application SHALL stop holo when a WARP session counts as a login for it: when its `allow_authenticate_via_warp` is `true`, or when it does not set it and the organization's is `true`.
+
+#### Scenario: Organization allows WARP
+
+- **GIVEN** the organization sets `allow_authenticate_via_warp` to `true`, and the backstop does not set it
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo fails with an error that the backstop accepts a WARP session as a login
 
 ### Requirement: Wildcard backstop
 
-An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails. holo SHALL stop at a backstop whose policies do not, and say which policy differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>`, which offers the chosen login methods and has one new policy that allows the given emails.
+An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails, and it offers some of the chosen login methods and no others. holo SHALL stop at any other backstop, and say what differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>`, which offers the chosen login methods and has one new policy that allows the given emails.
 
 #### Scenario: Backstop that bypasses Access
 
@@ -258,15 +281,27 @@ An application for exactly `*.<public_domain>` SHALL serve as the backstop when 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
 - **THEN** holo fails with an error that names the application and the policy
 
+#### Scenario: Backstop with another login method
+
+- **GIVEN** the user chose only Google, and the application for `*.example.com` offers every login method
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --login google`
+- **THEN** holo fails with an error that the backstop offers other login methods
+
 #### Scenario: Existing backstop
 
-- **GIVEN** an application for `*.example.com` has one policy that allows `me@example.com`
+- **GIVEN** an application for `*.example.com` offers only the chosen provider, and has one policy that allows `me@example.com`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo uses it, logs its name, and creates no application
 
 ### Requirement: New backstop read back
 
 After it creates the backstop, holo SHALL list the applications again and repeat every check. The application with the returned ID SHALL have only the destination and the domain `*.<public_domain>`. It SHALL offer exactly the chosen login methods, and its policies SHALL admit exactly the given emails. Otherwise holo SHALL fail before it writes any file, and say that the backstop exists.
+
+#### Scenario: Creation without an answer
+
+- **GIVEN** Cloudflare creates the backstop, but its answer never reaches holo
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that the backstop may exist and to check the Access applications, and writes no file
 
 #### Scenario: Backstop missing after creation
 
@@ -330,7 +365,19 @@ When all five route labels already have these values, holo SHALL leave `compose.
 
 ### Requirement: Resolved labels
 
-After the labels and before the deployment, holo SHALL resolve the stack's Compose configuration, without showing it. The service's `dockflare.*` labels SHALL be exactly the template's with the five route labels applied. No other service SHALL have a `dockflare.*` label that names `<service>:5000`. Otherwise holo SHALL restore `compose.local.yml`, fail with an error that names the label, and start nothing.
+After the labels and before the deployment, holo SHALL resolve the stack's Compose configuration without showing it, and check that:
+
+- the service's `dockflare.*` labels are exactly the template's, with the five route labels applied;
+- no other service has a `dockflare.*` label that names the service, its container name or a network alias of it;
+- the service publishes port 5000 only on `127.0.0.1`.
+
+Otherwise holo SHALL restore `compose.local.yml`, fail naming what differs, and start nothing.
+
+#### Scenario: Route through a network alias
+
+- **GIVEN** the stack's `compose.yml` gives the `dockflare` service the network alias `ui`, and another service has `dockflare.service: http://ui:5000`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that names the other service, and runs no `docker compose up`
 
 #### Scenario: Extra route from the stack file
 

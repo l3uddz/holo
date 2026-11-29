@@ -39,11 +39,10 @@ See proposal.md for the motivation. Constraints that shape the approach:
 
 - One HTTPS agent for holo, shared by the GitHub and Cloudflare clients, with each client keeping its own rules for redirects, tokens and origins.
 - A Cloudflare client that #6 can extend with DNS calls without changing what exists.
-- Fail closed within the boundary below. Every run ends in one of four states:
-  - verified;
-  - nothing changed;
-  - the backstop created and nothing else, with an error that says so;
-  - the UI stopped and the file restored, with an error that says what was confirmed.
+- Fail closed within the boundary below. A run either ends verified, or fails with an error that reports each change only as far as holo confirmed it:
+  - **Backstop:** not created, created and read back, or unknown. The POST failed or timed out, so it may exist; the error says to check the dashboard.
+  - **Labels:** not written, written and restored, or written and left. The file changed after holo wrote it.
+  - **UI:** not started, stopped and confirmed, or possibly running. The error names `docker stop <service>`.
 
 **Boundary.** v1 defends against three things:
 
@@ -93,7 +92,7 @@ Cloudflare can prove enforcement only once the route exists. So holo first reads
     - `auth_domain(account)`;
     - `create_backstop(account, &Backstop)`.
   - `probe.rs`: `Prober::new(hostname)` and `check(auth_domain, timeout) -> Probe`. A check returns `Access`, `Open(status)`, or `Retry(reason)`. It sends no token, follows no redirect, and never keeps or logs `Location`.
-  - `Client::set_timeout` limits each later request, so a caller can keep within its time budget.
+  - `Client::set_deadline` makes each later request end by a deadline, so a check keeps within its time budget.
 - **`crates/holo-docker/src/access_plan.rs`** (new), pure functions:
   - `mask_email` and email validation;
   - provider selection;
@@ -106,7 +105,7 @@ Cloudflare can prove enforcement only once the route exists. So holo first reads
 - **`crates/holo-docker/src/access.rs`** (new): the `holo docker access` subcommand. It runs the flow in section 5 as small fallible functions: `local_checks`, `api_checks`, `confirm`, `create_backstop`, `write_labels`, `check_resolved`, `deploy`, `verify`, `fail_closed`. Each one stays below the complexity limit. It sets the client's request timeout for each phase.
 - **`overrides.rs`** gains a `pub(crate)` entry that applies label edits given as key and value pairs, through the same path as `apply_flags`. That path writes, checks, and rolls back. It also reads the service's current local labels, which `access.rs` needs for the comparison.
 - **`deploy.rs`** gains two methods:
-  - `Deployment::resolved_labels()` generates the files and returns each service's `dockflare.*` labels from `docker compose config --format json`, held in memory only;
+  - `Deployment::resolved_service()` generates the files and returns, from `docker compose config --format json` held in memory only, each service's `dockflare.*` labels, the service's `container_name`, network aliases and published ports;
   - `Deployment::stop_service(service)` finds the containers by their Compose labels with `docker ps`, stops them by ID, and confirms that they stopped. It reads no Compose file.
 
 Alternatives rejected:
@@ -128,13 +127,13 @@ Alternatives rejected:
 |---|---|---|
 | Zone | `GET /zones?name=<candidate>` | `id`, `name`, `status`, `account.id` |
 | Verify | `GET /accounts/{a}/tokens/verify`, then `GET /user/tokens/verify` | `status` |
-| Login domain | `GET /accounts/{a}/access/organizations` | `auth_domain` |
-| Apps | `GET /accounts/{a}/access/apps` and `GET /zones/{z}/access/apps`, with `page` and `per_page=100` | `id`, `name`, `type`, `domain`, `destinations[].{type,uri,overrides[].behavior}`, `options_preflight_bypass`, `allowed_idps` |
-| Policies | `GET /{accounts/{a} or zones/{z}}/access/apps/{id}/policies`, paged | `name`, `decision`, `include[]` as `email` or `everyone` or another kind |
+| Organization | `GET /accounts/{a}/access/organizations` | `auth_domain`, `allow_authenticate_via_warp` |
+| Apps | `GET /accounts/{a}/access/apps` and `GET /zones/{z}/access/apps`, with `page` and `per_page=100` | `id`, `name`, `type`, `domain`, `destinations[].{type,uri,overrides[].behavior}`, `self_hosted_domains`, `options_preflight_bypass`, `allow_authenticate_via_warp`, `allowed_idps` |
+| Policies | `GET /{accounts/{a} or zones/{z}}/access/apps/{id}/policies`, paged | `name`, `decision`, `include[]` as `email` or `everyone` or another kind, and whether `exclude` or `require` is non-empty |
 | Providers | `GET /accounts/{a}/access/identity_providers`, paged | `id`, `name`, `type` |
 | Backstop | `POST /accounts/{a}/access/apps` | `id` |
 
-- **Rules.** An `include` rule is reduced to `Rule::Email(String)`, `Rule::Everyone` or `Rule::Other(kind)`. `exclude` and `require` are not read: they can only narrow access.
+- **Rules.** An `include` rule is reduced to `Rule::Email(String)`, `Rule::Everyone` or `Rule::Other(kind)`. For `exclude` and `require`, holo reads only whether they are empty, as `Policy::narrowed`: `admits_exactly` needs them empty, and `admits_only` ignores them, because they only narrow.
 - **The backstop body.** `name` is `holo backstop *.<public_domain>`. The other fields are:
   - `type: self_hosted`;
   - `domain: *.<public_domain>`;
@@ -151,7 +150,7 @@ Alternatives rejected:
 
 ### 4. Classification
 
-For each app that is not a `bookmark`, the destinations are its `public` entries of `destinations`, plus its `domain` when that is set. The `domain` counts even when `destinations` is set, because Dockflare finds an app by `domain`. An unknown destination type is an error. Each destination is a host pattern and a path, where a path of `/` counts as no path. Each one is compared with the hostname `H` and the backstop pattern `W = *.<public_domain>`:
+For each app that is not a `bookmark`, the destinations are its `public` entries of `destinations`, plus its `domain` when that is set, plus its `self_hosted_domains` when it has no `destinations`. The `domain` counts even when `destinations` is set, because Dockflare finds an app by `domain`. An unknown destination type is an error. Each destination is a host pattern and a path, where a path of `/` counts as no path. Each one is compared with the hostname `H` and the backstop pattern `W = *.<public_domain>`:
 
 | Destination | Meaning |
 |---|---|
@@ -165,7 +164,8 @@ Every app that covers `H` must also pass three checks:
 
 - it is `self_hosted`;
 - none of its destinations has an override with the behavior `public`;
-- `options_preflight_bypass` is not `true`.
+- `options_preflight_bypass` is not `true`;
+- a WARP session is no login for it: its `allow_authenticate_via_warp` is `false`, or unset while the organization's is `false`.
 
 Otherwise holo stops. Two or more backstop candidates, or two or more exact apps, also stop holo.
 
@@ -174,7 +174,7 @@ Otherwise holo stops. Two or more backstop candidates, or two or more exact apps
   - `admits_only(policies, emails)`: at least one policy is `allow`, and every policy is `allow` or `deny`. Each `allow` policy has a non-empty include list of `email` rules for given addresses.
 
   Unknown decisions, rules and missing fields fail both tests.
-- **A backstop candidate** is accepted when `admits_only` holds. Its login methods are not checked: holo cannot fix that app, and the people admitted are the same either way.
+- **A backstop candidate** is accepted when `admits_only` holds and its `allowed_idps` is a non-empty subset of the chosen set. The edge may serve the backstop for the hostname until Dockflare's app takes over, so the backstop must offer no other login method.
 - **An exact app before the run** is accepted only when it already is what the run will make:
   - one destination, which is `H`, and a `domain` equal to `H`;
   - no override, and no preflight bypass;
@@ -216,9 +216,9 @@ Otherwise holo stops. Two or more backstop candidates, or two or more exact apps
 6. **The labels and the deployment**:
    1. question 2. A decline reports what step 5 created;
    2. write the labels if they differ, and keep the written bytes;
-   3. the resolved-label check, with `Deployment::resolved_labels`. On a failure, holo restores the file and fails, having started nothing;
+   3. the resolved check, with `Deployment::resolved_service`. The service's `dockflare.*` labels must be the template's with the five applied, and its published ports must bind 5000 only to `127.0.0.1`. No other service's `dockflare.*` label may name the service, its `container_name`, or any of its network `aliases`. On a failure, holo restores the file and fails, having started nothing;
    4. `Deployment::up`. From its start, any error goes to `fail_closed`.
-7. **Verification**: the login check, then the application check, each with its own time budget. Each request is limited to the smaller of 30 seconds and the time left. Any failure or time-out goes to `fail_closed`.
+7. **Verification**: the login check, then the application check, each with its own deadline. `Client::set_deadline` makes every request, including each page of a list, end by it, and each request takes at most 30 seconds. Any failure or time-out goes to `fail_closed`.
 8. **`fail_closed`** always runs all three steps, independently:
    1. **Find**: `docker ps -q` with the filters `label=com.docker.compose.project=<project>` and `label=com.docker.compose.service=<service>`. This needs no Compose file, so it works when the Compose model is broken.
    2. **Stop**: `docker stop <id>…`, then the same `docker ps` with `status=running`. An empty result confirms the stop.

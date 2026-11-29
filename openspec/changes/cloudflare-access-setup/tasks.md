@@ -65,15 +65,20 @@
   - email validation and `mask_email`;
   - provider selection;
   - the local label check, and the resolved label check;
-  - the classification of design.md section 4, with `domain` counted;
+  - the classification of design.md section 4, with `domain` and the
+    legacy `self_hosted_domains` counted, and the WARP rule;
   - `admits_exactly` and `admits_only`;
   - the backstop decision, and the read-back of a new backstop;
   - the exact-app rule, before and after the deployment;
   - the five label values.
 
   Verify with unit tests:
-  - every row of the classification table, and an app whose `domain`
-    differs from its destinations;
+  - every row of the classification table, an app whose `domain` differs
+    from its destinations, and a legacy app whose `self_hosted_domains`
+    covers a path;
+  - WARP: an app that allows it, and an app that does not set it under an
+    organization that allows it;
+  - a backstop that offers every login method, or one not chosen;
   - each stop rule: a path, a wildcard other than `*.<public_domain>`, an
     app that is not `self_hosted`, a `public` override,
     `options_preflight_bypass`, two backstop candidates, and two exact apps;
@@ -82,13 +87,15 @@
     after the deployment, the recorded ID, or one new `DockFlare-<host>` app;
   - `admits_exactly` and `admits_only` with: `bypass`, `non_identity`, an
     unknown decision, `everyone`, a `group` rule, an empty include list,
-    another email, only `deny` policies, and none;
+    another email, only `deny` policies, none, and an `exclude` rule (fails
+    `admits_exactly`, ignored by `admits_only`);
   - the read-back: a missing ID, other providers, a second destination;
   - `--login` that matches none or several;
   - a label JSON with two emails, byte for byte;
   - the resolved check: the template's labels with the five applied pass;
-    an extra `dockflare.0.hostname` fails; another service naming
-    `dockflare:5000` fails.
+    an extra `dockflare.0.hostname` fails; another service naming the
+    service, its container name or a network alias fails; port 5000
+    published on `0.0.0.0` fails.
 
   Commit: `feat(docker): plan the Cloudflare Access setup`.
 
@@ -132,10 +139,10 @@
   - question 2;
   - write the labels through a key and value entry in `overrides.rs` that
     shares `apply_flags`'s path;
-  - the resolved label check, with `Deployment::resolved_labels`;
+  - the resolved check, with `Deployment::resolved_service`;
   - deploy with `Deployment::up`;
-  - the login check and the application check with `Timing`, and the
-    request timeout set for each phase;
+  - the login check and the application check with `Timing`, and
+    `Client::set_deadline` for each;
   - `fail_closed`, with `Deployment::stop_service` and the restore that
     checks the written bytes.
 
@@ -147,6 +154,9 @@
   - a reused backstop: no `POST`;
   - a read-back that misses the new ID: no file written, no `docker`
     command;
+  - a backstop POST that Cloudflare commits but whose answer never comes:
+    an error that the backstop may exist, and no file written;
+  - a network alias route from another service: no `docker compose up`;
   - an extra `dockflare.0.hostname` in the stack's `compose.yml`: no
     `docker compose up`, and the file restored;
   - a probe that answers 200: `docker ps` with the Compose labels,
