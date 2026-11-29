@@ -174,7 +174,7 @@ holo SHALL read every page of each list, and fail when it cannot show that it re
 
 ### Requirement: Applications that cover the route
 
-holo SHALL list the Access applications of the account and of the zone, except `bookmark` ones. Their destinations SHALL be the `public` entries of `destinations`, the `domain`, and, without `destinations`, the `self_hosted_domains`. An unknown destination type SHALL be an error. A destination covers the route when its host is the hostname or a wildcard that matches it, where `*` matches no dot. A destination with a path covers that path.
+holo SHALL list the Access applications of the account and of the zone, each once by ID, except `bookmark` ones. Their destinations SHALL be the `public` entries of `destinations`, the `domain`, and, without `destinations`, the `self_hosted_domains`. An unknown destination type SHALL be an error. A destination covers the route when its host is the hostname or a wildcard that matches it, where `*` matches no dot. A destination with a path covers that path.
 
 #### Scenario: Application in a later page
 
@@ -187,6 +187,12 @@ holo SHALL list the Access applications of the account and of the zone, except `
 - **GIVEN** an application of the zone, not of the account, covers `dockflare.example.com/api`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that names it
+
+#### Scenario: Application in both lists
+
+- **GIVEN** the account's list and the zone's list both return the wildcard application for `*.example.com`, with the same ID
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo uses it as one wildcard Access application, and does not fail because two applications cover `*.example.com`
 
 #### Scenario: Legacy domains
 

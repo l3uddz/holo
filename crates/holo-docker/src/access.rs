@@ -229,7 +229,7 @@ fn find_zone(client: &Client, hostname: &str, public_domain: &str) -> Result<Zon
 }
 
 /// The Access applications of the account and the zone that cover the
-/// route, each with its policies.
+/// route, each once and with its policies.
 fn covering(run: &Run<'_>) -> Result<Vec<Covered>> {
     Ok(listed(run)?.0)
 }
@@ -243,7 +243,11 @@ fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
         Scope::Zone(&run.zone.id),
     ] {
         for app in run.client.apps(scope)? {
-            ids.insert(app.id.clone());
+            // Cloudflare lists an account's application in the zone's list
+            // too; count each application once.
+            if !ids.insert(app.id.clone()) {
+                continue;
+            }
             let Some(cover) = cover(&app, &run.target) else {
                 continue;
             };
