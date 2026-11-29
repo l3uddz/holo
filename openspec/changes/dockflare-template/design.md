@@ -9,7 +9,7 @@ See proposal.md for the motivation. The current state that shapes the approach:
 - holo creates missing bind-mount paths under `data_dir` with the permissions of the user who runs holo. It changes no owner.
 - Dockflare v3.1.6, read at commit 9c7bed8:
   - In external mode (`USE_EXTERNAL_CLOUDFLARED=true` with `EXTERNAL_TUNNEL_ID`), it starts no cloudflared container and creates no network.
-  - A first reading found these Docker calls in that mode: `ping`, the version check, `containers.list`, `containers.get`, and `events`. The only write found is a restart of `dockflare-mail-manager`, for the email add-on, which this template leaves out. This list is not yet verified; task 1.2 confirms it before the spec's read-only proxy is final.
+  - Its Docker calls in that mode are reads: ping, version, the container list, container inspect and events. See "Docker calls in external mode" below.
   - It keeps `state.json`, its encrypted configuration and `dockflare.key` under `/app/data`.
   - The image's default user is 65532. Upstream's init container only fixes the owner of a named volume.
 
@@ -103,21 +103,42 @@ Variable names: `TUNNEL_TOKEN` and `TUNNEL_ID`. A host runs one tunnel. Distinct
 Tecnativa's proxy grants whole API sections. `CONTAINERS=1` allows every `GET` under `/containers`, including logs, `archive` (files from any container) and `export`. So a compromised Dockflare could read files from unrelated containers. `wollomatic/socket-proxy` instead allows a method only when its own `-allow<METHOD>` regex matches the path, and refuses everything else. The template runs it with:
 
 - `-listenip=0.0.0.0` and `-allowfrom=<name>`, so only the Dockflare container may connect;
-- `-allowGET=^(/v1\.[0-9]+)?/(_ping|version|events|containers/json|containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json)$`;
-- `-allowHEAD=^(/v1\.[0-9]+)?/_ping$`;
+- `-allowGET=(/v1\.[0-9]+)?/(_ping|version|events|containers/json|containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json)`;
+- `-allowHEAD=(/v1\.[0-9]+)?/_ping`;
 - `-watchdoginterval=3600 -stoponwatchdog`, so a broken socket after a Docker upgrade restarts the proxy;
-- `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and the socket mounted read-only.
+- `read_only: true`, `cap_drop: [ALL]`, `security_opt: [no-new-privileges:true]`, and the socket mounted read-only;
+- `user: "0:0"`. The image's default user is `65534:65534`, which cannot open the socket unless the container joins the host's `docker` group by its numeric ID. holo has no preference for that ID. As uid 0, the process owns the socket's access check without any capability, and `cap_drop: [ALL]` with a read-only root leaves it nothing else. The template's comment names `65534:<docker gid>` in `compose.local.yml` as the stricter choice.
 
-The exact regexes depend on the paths docker-py sends, such as an unversioned `/version` for API negotiation. Task 1.1 confirms them against the source.
+**Checked in task 1.1.**
+- Dockflare v3.1.6 pins docker-py 7.1.0 (`requirements.txt`). Its `from_env()` uses `version="auto"`, which reads `GET /version` without a version prefix (`_retrieve_server_version` calls `version(api_version=False)`). Every other call is versioned as `/v<api>/...`: `GET /_ping`, `GET /containers/json` (with `all` and `filters` in the query), `GET /containers/<id or name>/json` for `containers.get` and `reload`, and `GET /events`.
+- docker-py quotes path arguments with `safe="/:"`, so a container name or a 64-character ID matches `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+- The socket-proxy README (1.14.0, "Setting up the allowlist for requests") says the pattern is matched against the request path, that `^` and `$` are added around it, and that an alternation must be grouped. Both patterns above are anchored as a whole, because their alternations sit inside groups. Query strings are not part of the path, as the README's Traefik example `events.*` shows by needing no query in the pattern.
+- `-allowfrom=<name>` takes hostnames as well as networks ("Setting up the IP address or hostname allowlist"). Compose DNS resolves the service name `<name>` on `<name>_internal`.
 
 **Remaining visibility.** Container inspect data includes each container's environment, so Dockflare can read cloudflared's `TUNNEL_TOKEN` and every other container's variables. Dockflare needs inspect for labels, so this is inherent. The README states it.
+
+### Docker calls in external mode (task 1.2)
+
+A full search of v3.1.6 for client calls (`from_env`, `docker_client.*`, `.api.`, `exec_run`, `.logs(`, `.restart(`, `.start(`, `.stop(`, `.remove(`, `.stats(`, archive and attach calls) found:
+
+| Call | Where | In external mode without email |
+| --- | --- | --- |
+| `from_env`, `ping` | `app/__init__.py`, `tunnel_manager.py` | Runs: `/version`, `/_ping`. |
+| `containers.list`, `containers.get`, `reload` | `main.py`, `reconciler.py`, `docker_handler.py` | Runs: list and inspect. |
+| `events` | `docker_handler.py` | Runs. |
+| `containers.get` of `CLOUDFLARED_CONTAINER_NAME` | `tunnel_manager.get_cloudflared_container` | Returns early when `USE_EXTERNAL_CLOUDFLARED` is set. |
+| `networks.get`, `networks.create`, `images.pull`, `containers.run`, `start`, `stop`, `remove` | `tunnel_manager.start_cloudflared_container`, `stop_cloudflared_container` | `main.py`, `initialize_tunnel`, the general-settings route and `/api/v2/agent/*` call them only when external mode is off. The UI's `/start-tunnel` and `/stop-tunnel` buttons have no guard: start returns before any Docker call, because `CLOUDFLARED_NETWORK_NAME` is `None`; stop has no container name. Either way, the proxy would refuse the `POST`. |
+| `containers.get("dockflare-mail-manager")`, `restart` | `main.py`, `email_routes.py` | Only when email is enabled. Without the add-on the `get` fails and Dockflare logs it at debug level. |
+| `containers.get(<own id>)`, then `container.image` | `routes.py`, the UI's version check | The inspect runs. The image lookup is `GET /images/<id>/json`, which the proxy refuses. Dockflare catches it and logs at debug level, so only the UI's "up to date" hint is lost. |
+
+No network-membership filter depends on `CLOUDFLARED_NETWORK_NAME`. It is `None` in external mode, and its only readers are in `start_cloudflared_container`. `SCAN_ALL_NETWORKS` only sets `all=` on `containers.list`, which includes stopped containers, and filters nothing by network. So every labelled container is found whatever network it is on.
 
 ### Image pins
 
 | Service | Image | Reason |
 | --- | --- | --- |
 | Dockflare | `alplat/dockflare:3.1.6` | The source this design was checked against. |
-| Redis | `redis:7-alpine` | Upstream's pin. Run without persistence: `--save ""`, `--appendonly no`. |
+| Redis | `redis:7.4-alpine` | Upstream uses Redis 7. Run without persistence: `--save ""`, `--appendonly no`. Checked in task 1.3: Dockflare's client is redis-py 4.5.5, and it uses only `get`, `setex`, `delete`, `scan`, `ping`, `publish` and `pubsub`, which every supported Redis has. So no newer major is needed, and 7.4 is the last 7.x line. |
 | Socket proxy | `wollomatic/socket-proxy:1.14.0` | Path allow-lists, as above. The current release. |
 | cloudflared | `cloudflare/cloudflared:2026.11.2` | The current release. |
 
@@ -140,7 +161,7 @@ A container's environment is visible to anyone who can run `docker inspect` on t
 - **Teardown with a removed variable.** `:?` makes `down` fail before it stops anything, for example during token rotation. → The README's recovery step: store any value again with `holo env set`, then run `down`. Disabling the service is not a recovery, because it drops the containers from the project and leaves them to orphan cleanup.
 - **`up` when inspection fails.** `prepare_host` only warns when `docker compose config` fails, so a missing variable reaches network creation before `pull` reports it. → This is existing behaviour, and harmless: the networks are shared and `down` keeps them anyway.
 - **Private routes fail open on an unknown Access group.** This is Dockflare's behaviour, recorded in #5. → The README warns. Live acceptance proves that an unauthenticated request to a private route is blocked, and records what an unknown group does.
-- **Unverified facts.** The proxy's regexes, the Docker calls and the Redis major are checked in tasks 1.1 to 1.3 before the template is final. The review confirmed with Compose v5.8.0 that an included service on `default` plus an `internal: true` network resolves to the parent's external default network, and that `--dry-run down` fails on an unset `:?` variable. Task 4.3 repeats this on the real template. A live tunnel run stays open acceptance for the maintainer.
+- **Facts checked from source, not from a running stack.** Tasks 1.1 to 1.3 checked the proxy's paths, the Docker calls and Redis against the source. The review confirmed with Compose v5.8.0 that an included service on `default` plus an `internal: true` network resolves to the parent's external default network, and that `--dry-run down` fails on an unset `:?` variable. Task 4.3 repeats this on the real template. A live tunnel run stays open acceptance for the maintainer.
 
 ## Migration Plan
 
