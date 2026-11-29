@@ -1,6 +1,8 @@
 //! The template step of `holo update`: rewrites each managed `compose.yml` of
 //! the registered stacks whose template this holo has in a newer version.
 
+use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use holo_config::Config;
@@ -21,10 +23,11 @@ pub struct TemplateReport {
     pub failed: bool,
 }
 
-/// One managed file, or one that failed its check.
+/// One managed file, or one that failed its check, or a stack whose
+/// services couldn't be listed.
 #[derive(Debug)]
 pub struct TemplateService {
-    /// `<stack>:<group>/<name>`.
+    /// `<stack>:<group>/<name>`, or `<stack>` for a stack that failed.
     pub id: String,
     /// The template and version its header records; `None` when it failed.
     pub current: Option<(String, u32)>,
@@ -56,16 +59,35 @@ pub enum TemplateStatus {
 pub fn update_templates(config: &Config, check: bool, force: bool) -> TemplateReport {
     let mut report = TemplateReport::default();
     for (name, path) in config.stacks() {
-        if !path.is_dir() {
-            warn!(
+        match fs::metadata(path) {
+            Ok(meta) if meta.is_dir() => {
+                update_stack(name, path, Mode { check, force }, &mut report);
+            }
+            Err(err) if err.kind() != ErrorKind::NotFound => {
+                error!(
+                    "templates of stack `{name}`: cannot read {}: {err}",
+                    path.display()
+                );
+                report.fail_stack(name);
+            }
+            _ => warn!(
                 "registered stack `{name}` is missing: {}; skipping its templates",
                 path.display()
-            );
-            continue;
+            ),
         }
-        update_stack(name, path, Mode { check, force }, &mut report);
     }
     report
+}
+
+impl TemplateReport {
+    fn fail_stack(&mut self, name: &str) {
+        self.failed = true;
+        self.services.push(TemplateService {
+            id: name.to_owned(),
+            current: None,
+            status: TemplateStatus::Failed,
+        });
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -75,12 +97,12 @@ struct Mode {
 }
 
 fn update_stack(name: &str, path: &Path, mode: Mode, report: &mut TemplateReport) {
-    let services = Stack::locate(Some(path), path).and_then(|stack| stack.services());
+    let services = Stack::locate(Some(path), path).and_then(|stack| stack.services_strictly());
     let services = match services {
         Ok(services) => services,
         Err(err) => {
             error!("templates of stack `{name}`: {err:#}");
-            report.failed = true;
+            report.fail_stack(name);
             return;
         }
     };
@@ -124,7 +146,7 @@ fn update_service(stack: &str, service: &Service, mode: Mode) -> Option<Template
 
 fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
     let (template, version) = (&file.header.template, file.header.version);
-    match managed::plan(file) {
+    match managed::plan(&file.header, file.edited) {
         Action::Current => {
             info!("template of {id}: {template} {version} is up to date");
             TemplateStatus::UpToDate
@@ -142,22 +164,22 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
         }
         Action::Edited { to, .. } if !mode.force => {
             error!(
-                "template of {id}: {} was changed by hand; to keep the changes, move them to \
-                 {} and run `holo update` again, or drop them with `holo update --force`",
+                "template of {id}: {} was changed by hand; copy the changes you want to keep to \
+                 {}, then run `holo update --force`, which replaces every edited template file",
                 dir.join(SERVICE_FILE).display(),
                 dir.join(LOCAL_FILE).display(),
             );
             TemplateStatus::Edited(to)
         }
         Action::Update { template, to } | Action::Edited { template, to } => {
-            rewrite(id, dir, file, template, to)
+            rewrite(id, file, template, to)
         }
     }
 }
 
-fn rewrite(id: &str, dir: &Path, file: &Inspected, template: Template, to: u32) -> TemplateStatus {
+fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateStatus {
     let contents = managed::managed(template, &file.header.service);
-    match managed::replace(dir, file, &contents) {
+    match managed::replace(file, &contents) {
         Ok(()) => {
             info!(
                 "updated the {} template of {id} from {} to {to}",

@@ -1223,6 +1223,9 @@ fn edited_template_files_need_force() {
         .stderr(predicate::str::contains("main:core/mine"))
         .stderr(predicate::str::contains("changed by hand"))
         .stderr(predicate::str::contains("core/mine/compose.local.yml"))
+        .stderr(predicate::str::contains(
+            "replaces every edited template file",
+        ))
         .stderr(predicate::str::contains("holo update --force"));
     assert_eq!(fs::read_to_string(&mine).unwrap(), edited("mine"));
     assert!(is_current(&root.join("core/other/compose.yml"), "other"));
@@ -1361,6 +1364,7 @@ fn one_stack_failing_leaves_the_others_updated() {
             "registered stack `alpha` is missing",
         ))
         .stderr(predicate::str::contains("templates of stack `beta`"))
+        .stderr(predicate::str::contains("holo docker up --stack beta").not())
         .stderr(predicate::str::contains("holo docker up --stack gamma"));
     assert_eq!(
         header_of(&bad.join("core/fine/compose.yml")),
@@ -1510,4 +1514,48 @@ fn only_managed_files_behind_links_fail() {
         fs::read_to_string(elsewhere.join("managed/compose.yml")).unwrap(),
         old("managed")
     );
+}
+
+#[test]
+fn check_shows_a_stack_it_cannot_scan() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let root = fx.stack(
+        "main",
+        &[
+            ("core/locked/compose.yml", &old("locked")),
+            ("core/README.md/x", ""),
+        ],
+    );
+    // A stray file in a group is no service, and no error.
+    fs::remove_dir_all(root.join("core/README.md")).unwrap();
+    fs::write(root.join("core/README.md"), "notes\n").unwrap();
+    fx.holo().args(["update", "--check"]).assert().success();
+
+    // A service directory holo may not enter could hold a managed file.
+    let locked = root.join("core/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::metadata(locked.join("compose.yml")).is_ok() {
+        // Root enters it anyway, so there is nothing to check.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let out = fx.holo().args(["update", "--check"]).assert().code(1);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    out.stdout(predicate::str::ends_with("\nmain  failed\n"))
+        .stderr(predicate::str::contains("templates of stack `main`"));
+}
+
+#[test]
+fn check_ignores_a_hand_off() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    for value in [VERSION, "99.0.0"] {
+        fx.holo()
+            .args(["update", "--check"])
+            .env("HOLO_UPDATE_HANDOFF", value)
+            .assert()
+            .success()
+            .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+    }
 }

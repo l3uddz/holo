@@ -85,7 +85,9 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
 /// binary in its place to update the plugins and templates, so the new
 /// binary's templates apply; only a failure to start it returns.
 fn holo_step(client: &Client, installed: Version, check: bool) -> Result<Vec<String>> {
-    if let Some(expected) = std::env::var_os(HANDOFF) {
+    // Only an update hands off; --check never installs, so it ignores the
+    // variable.
+    if !check && let Some(expected) = std::env::var_os(HANDOFF) {
         resume(installed, &expected)?;
         return Ok(vec![
             "holo".to_owned(),

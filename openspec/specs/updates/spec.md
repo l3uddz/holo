@@ -162,9 +162,29 @@ After the plugins, `holo update` SHALL check each service of each registered sta
 - **WHEN** the user runs `holo update`
 - **THEN** holo leaves the file unchanged and prints no row for it in `--check`
 
+### Requirement: Safe template rewrites
+
+`holo update` SHALL write a managed file's new version in the service directory it checked, never through a link, with the old file's owner, group, mode, and access ACL, and SHALL fail and leave the file as it is when it can't keep them. When the file changed after holo read it, holo SHALL leave the changed file in place and fail for that service.
+
+#### Scenario: File saved during the update
+
+- **GIVEN** a managed file at an older version, which another program saves under the same name after holo read it
+- **WHEN** holo replaces the file
+- **THEN** the saved version stays in place, and holo fails for that service with an error that the file changed while the command ran
+
+### Requirement: Stacks that can't be scanned
+
+A registered stack that holo can't scan for managed files, such as one with a service directory that holo may not enter, SHALL be an error for that stack, and holo SHALL continue with the next stack. A registered stack whose directory doesn't exist SHALL give only a warning.
+
+#### Scenario: Service directory holo may not enter
+
+- **GIVEN** a stack registered as `main` with a service directory that holo may not enter
+- **WHEN** the user runs `holo update --check`
+- **THEN** stdout ends with the line `main  failed`, and holo exits with 1
+
 ### Requirement: Hand-edited template files
 
-When a managed file is older and its body doesn't match the checksum, `holo update` SHALL leave it unchanged and log an error that says to move the changes to `compose.local.yml`, or to run `holo update --force`, which rewrites it. An equal or newer version SHALL never be rewritten. A malformed header, a managed file behind a link, or a `compose.yml` that isn't a regular file SHALL be an error, even with `--force`. holo SHALL continue, and exit with 1.
+When a managed file is older and its body doesn't match the checksum, `holo update` SHALL leave it unchanged and log an error that says to copy the changes to keep to `compose.local.yml`, and then to run `holo update --force`, which rewrites every edited file. An equal or newer version SHALL never be rewritten. A malformed header, a managed file behind a link, or a `compose.yml` that isn't a regular file SHALL be an error, even with `--force`. holo SHALL continue, and exit with 1.
 
 #### Scenario: Edited file
 
@@ -180,7 +200,7 @@ When a managed file is older and its body doesn't match the checksum, `holo upda
 
 ### Requirement: Check template files
 
-In `holo update --check`, a managed file's line SHALL be `<stack>:<group>/<name>`, `<template> <version>`, and then `-> <version>`, `up to date`, `edited`, or `unknown template`. A file that failed its check SHALL be `<stack>:<group>/<name>  failed`, with no value from its header. `--check` SHALL exit with 1 only for a failed line, and SHALL refuse `--force` as a usage error.
+In `holo update --check`, a managed file's line SHALL be `<stack>:<group>/<name>`, `<template> <version>`, and then `-> <version>`, `up to date`, `edited`, or `unknown template`. A file that failed its check SHALL be `<stack>:<group>/<name>  failed`, with no value from its header, and a stack that holo couldn't scan SHALL be `<stack>  failed`. `--check` SHALL exit with 1 only for a failed line, and SHALL refuse `--force` as a usage error.
 
 #### Scenario: Edited file in a check
 
@@ -190,7 +210,7 @@ In `holo update --check`, a managed file's line SHALL be `<stack>:<group>/<name>
 
 ### Requirement: Finish with the new binary
 
-After `holo update` replaces holo's own binary, it SHALL replace its process with the new binary, run with the same arguments and `HOLO_UPDATE_HANDOFF=<installed version>`. A holo started with that variable SHALL skip holo's own release check when its version matches, and otherwise fail with an error that the release's binary reports another version. When starting the new binary fails, holo SHALL fail and ask to run `holo update` again.
+After `holo update` replaces holo's own binary, it SHALL replace its process with the new binary, run with the same arguments and `HOLO_UPDATE_HANDOFF=<installed version>`. A `holo update` started with that variable SHALL skip holo's own release check when its version matches, and otherwise fail with an error that the release's binary reports another version. When starting the new binary fails, holo SHALL fail and ask to run `holo update` again.
 
 #### Scenario: Self-update hands off
 
@@ -209,3 +229,13 @@ After `holo update` replaces holo's own binary, it SHALL replace its process wit
 - **GIVEN** `HOLO_UPDATE_HANDOFF=99.0.0`, and a running holo of another version
 - **WHEN** holo runs `holo update`
 - **THEN** it fails with an error that the release's binary reports another version, and changes nothing
+
+### Requirement: Check ignores a hand-off
+
+`holo update --check` installs nothing and never hands off. It SHALL ignore `HOLO_UPDATE_HANDOFF`, and check holo's release as usual.
+
+#### Scenario: Inherited hand-off variable
+
+- **GIVEN** `HOLO_UPDATE_HANDOFF` is set, and the latest release of holo is newer than the running one
+- **WHEN** the user runs `holo update --check`
+- **THEN** holo's line shows the newer release, and holo exits with 0
