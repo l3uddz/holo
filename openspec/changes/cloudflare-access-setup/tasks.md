@@ -16,7 +16,7 @@
 
 ## 2. Cloudflare API client
 
-- [ ] 2.1 Add `crates/holo-cloudflare`. Its parts:
+- [x] 2.1 Add `crates/holo-cloudflare`. Its parts:
   - `client.rs`: the fixed API origin (`HOLO_CLOUDFLARE_API` in debug
     builds), an exact origin check before the token is added, the envelope,
     and complete paging. A 3xx and a 429 are errors, and an error carries
@@ -31,8 +31,12 @@
   - the token goes only to the API origin, and never into `Debug`;
   - a redirect is an error;
   - an error has the codes but neither the message text nor the token;
-  - paging reads two pages, and fails on a page without `result_info`, on
-    inconsistent counts, and at the page cap;
+  - paging reads two pages, accepts a short first page without
+    `result_info`, and fails on a full one, on inconsistent counts, and at
+    the page cap;
+  - a request gives up after the timeout the caller set;
+  - a destination of an unknown type, or a public one without a URI, is an
+    error;
   - a child zone wins over its parent, and the walk reaches the parent;
   - an inactive zone is an error;
   - the verification falls back on 401;
@@ -41,7 +45,7 @@
   - a provider `config` that holds a secret is in no `Debug` output.
 
   Commit: `feat(cloudflare): add a Cloudflare API client crate`.
-- [ ] 2.2 Add `probe.rs`: a tokenless GET that follows no redirect and honors
+- [x] 2.2 Add `probe.rs`: a tokenless GET that follows no redirect and honors
   `HOLO_CLOUDFLARE_PROBE` in debug builds. It maps the answer as the "Login
   check" requirement says, against a given `auth_domain`. Verify with unit
   tests against a loopback fake:
@@ -60,27 +64,31 @@
   functions:
   - email validation and `mask_email`;
   - provider selection;
-  - the local label check;
-  - the classification of design.md section 4, with the ownership rule;
-  - `admits_only`;
-  - the backstop decision;
-  - the five label values;
-  - the check of Dockflare's app.
+  - the local label check, and the resolved label check;
+  - the classification of design.md section 4, with `domain` counted;
+  - `admits_exactly` and `admits_only`;
+  - the backstop decision, and the read-back of a new backstop;
+  - the exact-app rule, before and after the deployment;
+  - the five label values.
 
   Verify with unit tests:
-  - every row of the classification table;
+  - every row of the classification table, and an app whose `domain`
+    differs from its destinations;
   - each stop rule: a path, a wildcard other than `*.<public_domain>`, an
     app that is not `self_hosted`, a `public` override,
-    `options_preflight_bypass`, two backstop candidates, and a foreign
-    exact app;
-  - the ownership rule, with and without `dockflare.enable` before the run;
-  - `admits_only` with these policies: `bypass`, `non_identity`, an
-    unknown decision, `everyone`, a `group` rule, another email, only `deny`
-    policies, and none;
+    `options_preflight_bypass`, two backstop candidates, and two exact apps;
+  - the exact-app rule: a match, and each mismatch (a second destination, a
+    different `domain`, other providers, an extra email, a missing email);
+    after the deployment, the recorded ID, or one new `DockFlare-<host>` app;
+  - `admits_exactly` and `admits_only` with: `bypass`, `non_identity`, an
+    unknown decision, `everyone`, a `group` rule, an empty include list,
+    another email, only `deny` policies, and none;
+  - the read-back: a missing ID, other providers, a second destination;
   - `--login` that matches none or several;
   - a label JSON with two emails, byte for byte;
-  - the checks of Dockflare's app: wrong providers, an extra email, and two
-    exact apps.
+  - the resolved check: the template's labels with the five applied pass;
+    an extra `dockflare.0.hostname` fails; another service naming
+    `dockflare:5000` fails.
 
   Commit: `feat(docker): plan the Cloudflare Access setup`.
 
@@ -88,37 +96,48 @@
 
 - [ ] 4.1 Add `holo docker access` in `lib.rs` and `access.rs`, with
   `--email`, `--login`, `--check` and `--yes`, and add it to
-  `changes_one_stack`. Add the local checks (an unedited managed file, no
-  other local `dockflare.*` labels, and the saved bytes of the local file),
-  the API checks, and the `--check` path with its `verified` and
-  `not verified` logs. Add `confirm(question, yes, input)`, and fail without a
-  terminal when `--yes` is not given.
+  `changes_one_stack`. Add these parts:
+  - the local checks: an unedited managed file, no other local
+    `dockflare.*` labels, and the saved bytes of the local file;
+  - the API checks: the zone, which must not be the hostname itself, and
+    the account's and the zone's apps;
+  - the `--check` path, with its `verified` and `not verified` logs;
+  - `confirm(question, yes, input)`, and a failure without a terminal when
+    `--yes` is not given.
 
   Verify with end-to-end tests in a new `crates/holo/tests/access.rs`, with a
   stateful fake Cloudflare API and the fake `docker` script. Move the local
   HTTP server of `tests/update.rs` into `tests/common/` and use it from both
-  files; `tests/update.rs` still passes. Cover:
+  files; `tests/update.rs` must still pass. Cover:
   - no token;
   - `--all`;
   - a service not made from the template, and an edited one;
   - a local `dockflare.0.hostname`;
   - an email with a `$`;
-  - `--check` on a fresh account: the plan and `not verified` logged, no
-    `POST`, no file written, and exit 0;
-  - a foreign exact app;
+  - `--check` on a fresh account, with stdin not a terminal: the plan and
+    `not verified` logged, no prompt, no `POST`, no file written, and exit 0;
+  - `--check` on a matching exact app with a probe that redirects to the
+    login: `verified`, and exit 0;
+  - an exact app that admits another email;
   - a zone-level path app;
+  - a zone for the hostname itself;
   - no terminal without `--yes`;
-  - at `-vv`, no output line that holds the email, the provider secret or
-    the token.
+  - at `holo -vv docker access …`, no line holo writes that holds the email,
+    the provider secret or the token.
 
   Commit: `feat(docker): add holo docker access checks`.
-- [ ] 4.2 Add the changes, the verification and `fail_closed`:
-  - create the backstop, then run the API checks again;
+- [ ] 4.2 Add the changes, the verification and `fail_closed`, in the order
+  of design.md section 5:
+  - question 1, the backstop, then its read-back;
+  - question 2;
   - write the labels through a key and value entry in `overrides.rs` that
     shares `apply_flags`'s path;
+  - the resolved label check, with `Deployment::resolved_labels`;
   - deploy with `Deployment::up`;
-  - the login check and the application check with `Timing`;
-  - `Deployment::stop`, and the restore of the saved bytes.
+  - the login check and the application check with `Timing`, and the
+    request timeout set for each phase;
+  - `fail_closed`, with `Deployment::stop_service` and the restore that
+    checks the written bytes.
 
   Verify with end-to-end tests:
   - a first run with `--yes`: one `POST` with the backstop body, the labels
@@ -126,9 +145,17 @@
   - a second run: `compose.local.yml` keeps its bytes, no `POST`, and the
     stack deploys;
   - a reused backstop: no `POST`;
-  - a probe that answers 200: `docker compose … stop dockflare`, the file
-    restored, and a failure;
+  - a read-back that misses the new ID: no file written, no `docker`
+    command;
+  - an extra `dockflare.0.hostname` in the stack's `compose.yml`: no
+    `docker compose up`, and the file restored;
+  - a probe that answers 200: `docker ps` with the Compose labels,
+    `docker stop` with the ID, the file restored, and a failure that says
+    the UI is stopped;
   - a failing `docker image prune`: a stop, a restore, and a failure;
+  - a failing `docker stop`: an error that says the UI may still run;
+  - a `compose.local.yml` changed by the fake `docker` during the run: not
+    restored, and said so;
   - Dockflare's app with wrong providers: a stop, a restore, and a failure;
   - `--check` on a route that is on, with a probe that answers 200: no
     `docker` command, and an error that names `docker stop dockflare`.
@@ -136,7 +163,9 @@
   Unit tests with zero durations cover:
   - a login check and an application check that run out of time: both
     call `fail_closed`;
-  - a scripted `confirm` that declines the first question: nothing written;
+  - a conflict that appears before Dockflare's app: the application check
+    fails at once;
+  - a scripted `confirm` that declines the first question: nothing changed;
   - a scripted `confirm` that declines the second: the backstop is
     reported as created, and no file is written.
 
@@ -157,8 +186,10 @@
     - that a failed run stops the UI and restores the file;
     - that the token is exported to `docker` and plugins, like other
       `holo env` variables;
-    - the limits: rerun `--check` after a Dockflare image update, and a
-      stack `compose.yml` that adds `dockflare.*` labels is not read;
+    - the preconditions: a token that sees every zone and Access resource
+      of the account, and nobody else editing Access during a run;
+    - the limits: rerun `--check` after a Dockflare image update; an
+      existing app for the hostname must already match, or be deleted;
   - in "Reaching the UI through the tunnel", put the command first and keep
     the manual steps as the alternative;
   - replace the "Single sign-on" paragraph based on Dockflare groups with

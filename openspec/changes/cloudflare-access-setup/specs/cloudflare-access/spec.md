@@ -15,20 +15,14 @@ Define how `holo docker access` puts a Dockflare UI route behind Cloudflare Acce
 - `--check`;
 - `--yes`.
 
-It SHALL run in this order and stop at the first failure:
-
-1. the read-only checks;
-2. the changes, each one confirmed;
-3. the verification.
-
-It SHALL log each step as an `info` line on stderr, print nothing on stdout, and exit 0 only when every step it ran passes.
+It SHALL run the read-only checks, then the confirmed changes, then the verification, and stop at the first failure. holo's own lines SHALL go to stderr; `docker` output passes through as with `holo docker up`. It SHALL exit 0 only when every step it ran passes.
 
 #### Scenario: First run on a new host
 
 - **GIVEN** `core/dockflare` was made from the Dockflare template, `public_domain` is `example.com`, `CLOUDFLARE_API_TOKEN` is stored, and no Access application covers `example.com`'s subdomains
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo creates the backstop application for `*.example.com`, writes the route's labels, and deploys the stack
-- **AND** it exits 0 once `https://dockflare.example.com/` redirects to the account's Access login, and Dockflare's application for `dockflare.example.com` admits only `me@example.com`
+- **AND** it exits 0 once `https://dockflare.example.com/` redirects to the account's Access login, and Dockflare's new application for `dockflare.example.com` admits exactly `me@example.com`
 
 #### Scenario: No email
 
@@ -48,7 +42,7 @@ holo SHALL take the token from `CLOUDFLARE_API_TOKEN` in its environment when no
 
 ### Requirement: The Cloudflare token stays private
 
-holo SHALL send the token as a bearer token only to the API origin, which is `https://api.cloudflare.com`: the same scheme, host and port. It SHALL follow no redirect from the API; a redirect SHALL be an error. holo SHALL never put the token, a request header, a `Location` value or a message text from Cloudflare in a log line, an error, or stdout, at any verbosity.
+holo's own API requests SHALL send the token as a bearer token only to the API origin, which is `https://api.cloudflare.com`: the same scheme, host and port. They SHALL follow no redirect: a redirect SHALL be an error. holo SHALL never put the token, a request header, a `Location` value or a message text from Cloudflare in its own log lines, errors, or stdout, at any verbosity.
 
 #### Scenario: API redirect
 
@@ -58,7 +52,7 @@ holo SHALL send the token as a bearer token only to the API origin, which is `ht
 
 ### Requirement: API errors
 
-An error from the API SHALL name the request, the HTTP status, and the numeric codes from Cloudflare's `errors` list. For a 401 or a 403, it SHALL add that the token may be invalid or lack a permission, and name the permissions. A 429 SHALL fail with an error that the rate limit is reached.
+An error from the API SHALL name the request, the HTTP status, and the numeric codes from Cloudflare's `errors` list. For a 401 or a 403, it SHALL add that the token may be invalid or lack a permission, and name the permissions. A 429 SHALL fail with an error that the rate limit is reached. Each request SHALL give up after 30 seconds, or sooner when a check has less time left.
 
 #### Scenario: Rejected token
 
@@ -111,13 +105,19 @@ Each `--email` SHALL be one address of the form `local@domain`. The local part S
 
 ### Requirement: Zone and account
 
-holo SHALL find the zone by its name: first the route's hostname, then each parent domain, down to a name of two labels. It SHALL use the first zone found, so a delegated child zone wins over its parent. That zone SHALL be active, and its account SHALL be the account for all later requests. If no zone is found, or the zone is not active, holo SHALL fail with an error that names the hostname and says that the token needs `Zone: Zone: Read` on its zone.
+holo SHALL find the zone by its name: first the route's hostname, then each parent domain, down to a name of two labels. It SHALL use the first zone found. That zone SHALL be active, and SHALL be `public_domain` or one of its parents; a zone for the hostname itself SHALL be an error. The zone's account SHALL be the account for all later requests. With no zone, holo SHALL fail and say that the token needs `Zone: Zone: Read` on the zone.
 
 #### Scenario: Public domain below the zone apex
 
 - **GIVEN** `public_domain` is `apps.example.com`, and the only zone is `example.com`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo uses the zone `example.com` and its account, and the hostname `dockflare.apps.example.com`
+
+#### Scenario: Zone for the hostname
+
+- **GIVEN** `dockflare.example.com` is a zone of its own
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo fails with an error that the hostname is a zone of its own
 
 ### Requirement: Token verification
 
@@ -151,7 +151,7 @@ holo SHALL list the account's identity providers, and read only their ID, name a
 
 ### Requirement: Complete lists
 
-holo SHALL read every page of each list, and fail when it cannot show that it read them all: when a page lacks `result_info`, its counts disagree, or holo reaches 100 pages. The error SHALL name the list.
+holo SHALL read every page of each list, and fail when it cannot show that it read them all. A page without `result_info` SHALL count as complete only when it is the first page and holds fewer items than holo asked for. Page numbers or counts that disagree, or a list longer than 100 pages, SHALL be an error that names the list.
 
 #### Scenario: Inconsistent paging
 
@@ -159,9 +159,15 @@ holo SHALL read every page of each list, and fail when it cannot show that it re
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that it could not read every Access application
 
+#### Scenario: Incomplete policy list
+
+- **GIVEN** the policy list of an application that covers the route returns a full page without `result_info`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo fails with an error that it could not read every policy
+
 ### Requirement: Applications that cover the route
 
-holo SHALL list the Access applications of the account and of the zone, leaving out `bookmark` applications. An application's destinations SHALL be its `public` entries of `destinations`, or else its `domain`. A destination covers the route when its host is the hostname, or a wildcard pattern that matches it, where `*` matches characters other than a dot. A destination with a path covers that path. holo SHALL read each covering application's policies from its policy list.
+holo SHALL list the Access applications of the account and of the zone, leaving out `bookmark` applications. An application's destinations SHALL be its `public` entries of `destinations` and its `domain`. A destination type that holo does not know SHALL be an error. A destination covers the route when its host is the hostname, or a wildcard pattern that matches it, where `*` matches characters other than a dot. A destination with a path covers that path.
 
 #### Scenario: Application in a later page
 
@@ -175,6 +181,22 @@ holo SHALL list the Access applications of the account and of the zone, leaving 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that names it
 
+#### Scenario: Domain that differs from the destinations
+
+- **GIVEN** an application has the destination `other.example.com` and the domain `dockflare.example.com`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo treats it as covering `dockflare.example.com`
+
+### Requirement: Policies of a covering application
+
+holo SHALL read the policies of each covering application from that application's policy list. Every rule SHALL be read as an `email` rule with one address, an `everyone` rule, or a rule of another kind.
+
+#### Scenario: Reusable policy
+
+- **GIVEN** the application for `*.example.com` uses a reusable policy that includes `everyone`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo reads that policy from the application's policy list, and stops at it
+
 ### Requirement: Applications that stop the setup
 
 holo SHALL stop, name the application and its destination, and change nothing, when a covering application:
@@ -183,14 +205,13 @@ holo SHALL stop, name the application and its destination, and change nothing, w
 - uses a wildcard other than `*.<public_domain>`;
 - is not `self_hosted`;
 - has an override with the behavior `public`, or `options_preflight_bypass` set;
-- is one of several for `*.<public_domain>`;
-- covers the hostname exactly, and is not Dockflare's own application.
+- is one of several for `*.<public_domain>`, or for the hostname.
 
-#### Scenario: Another application for the hostname
+#### Scenario: Another wildcard
 
-- **GIVEN** an application named `admin` covers `dockflare.example.com`
+- **GIVEN** an application named `admin` covers `dock*.example.com`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
-- **THEN** holo fails with an error that names `admin` and `dockflare.example.com`, and creates nothing
+- **THEN** holo fails with an error that names `admin` and `dock*.example.com`, and creates nothing
 
 #### Scenario: Public path in the application
 
@@ -198,35 +219,38 @@ holo SHALL stop, name the application and its destination, and change nothing, w
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that the application makes a path public
 
-### Requirement: Dockflare's own application
+### Requirement: Existing application for the hostname
 
-An application that covers the hostname exactly SHALL be accepted only when three things hold before the run: it is named `DockFlare-<hostname>`, it is of type `self_hosted`, and the service's `compose.local.yml` sets `dockflare.enable` to `true`. Otherwise holo SHALL stop, name the application, and say to delete it, or to wait until Dockflare's grace period removes it.
+An application that covers the hostname exactly SHALL be accepted only when it already is what the run would make. It is `self_hosted`, its one destination and its `domain` are the hostname, it has no override and no `options_preflight_bypass`, it offers exactly the chosen login methods, and its policies admit exactly the given emails. Otherwise holo SHALL stop, change nothing, name the application, and say to delete it first.
 
 #### Scenario: Route turned on before
 
-- **GIVEN** `core/dockflare/compose.local.yml` sets `dockflare.enable: "true"`, and `DockFlare-dockflare.example.com` covers `dockflare.example.com`
+- **GIVEN** `DockFlare-dockflare.example.com` covers only `dockflare.example.com`, offers only the chosen provider, and has one `allow` policy that includes only `me@example.com`, and the route redirects to the account's login
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
-- **THEN** holo accepts that application
+- **THEN** holo accepts that application, logs `verified`, and exits 0
 
-#### Scenario: Application left from another host
+#### Scenario: Application that admits more people
 
-- **GIVEN** `core/dockflare/compose.local.yml` does not exist, and `DockFlare-dockflare.example.com` covers `dockflare.example.com`
+- **GIVEN** an application for `dockflare.example.com` has a policy that includes `me@example.com` and `you@example.com`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
-- **THEN** holo fails with an error that names the application, and changes nothing
+- **THEN** holo fails with an error that names the application and says to delete it, and changes nothing
 
-### Requirement: Policies that admit only the given emails
+### Requirement: Policies that admit the given emails
 
-A set of policies SHALL admit only the given emails when it has at least one policy with the decision `allow`, and every policy has the decision `allow` or `deny`. Each `allow` policy SHALL include only `email` rules, each for one of the given addresses. holo SHALL treat any other decision, rule or missing field as not admitting only the given emails.
+holo SHALL apply two tests to a set of policies. Any decision, rule or field that a test does not name SHALL fail it.
+
+- **Admits exactly:** every policy is `allow`, its include list is not empty and holds only `email` rules, and the addresses of all of them are exactly the given emails.
+- **Admits only:** at least one policy is `allow`, every policy is `allow` or `deny`, and each `allow` policy has a non-empty include list that holds only `email` rules for given addresses.
 
 #### Scenario: Group rule
 
 - **GIVEN** a policy with the decision `allow` includes a `group` rule
-- **WHEN** holo checks the policies
-- **THEN** they do not admit only the given emails
+- **WHEN** holo applies either test
+- **THEN** the test fails
 
 ### Requirement: Wildcard backstop
 
-An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails. holo SHALL stop at a backstop whose policies do not, and say which policy differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>` that offers the chosen login methods, with one new policy that allows only the given emails. After it creates one, holo SHALL list the applications again and repeat every check before the next step.
+An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails. holo SHALL stop at a backstop whose policies do not, and say which policy differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>`, which offers the chosen login methods and has one new policy that allows the given emails.
 
 #### Scenario: Backstop that bypasses Access
 
@@ -240,6 +264,16 @@ An application for exactly `*.<public_domain>` SHALL serve as the backstop when 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo uses it, logs its name, and creates no application
 
+### Requirement: New backstop read back
+
+After it creates the backstop, holo SHALL list the applications again and repeat every check. The application with the returned ID SHALL have only the destination and the domain `*.<public_domain>`. It SHALL offer exactly the chosen login methods, and its policies SHALL admit exactly the given emails. Otherwise holo SHALL fail before it writes any file, and say that the backstop exists.
+
+#### Scenario: Backstop missing after creation
+
+- **GIVEN** Cloudflare answers the creation with an ID that the next list does not hold
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that names the ID, and writes no file and runs no `docker` command
+
 ### Requirement: Confirm each change
 
 holo SHALL ask at most two questions, each as `<question> [y/N]` on stderr, and read one line from stdin for each. Only `y` or `yes`, ignoring case, confirms. The first question, about a new backstop, SHALL say that it asks for a login on every first-level subdomain of `<public_domain>` that has no application of its own. The second SHALL name the stack, and ask to write the route's labels and deploy. Any other answer SHALL stop holo with an error that says what was changed.
@@ -249,6 +283,12 @@ holo SHALL ask at most two questions, each as `<question> [y/N]` on stderr, and 
 - **GIVEN** no backstop exists, and the user answers `n` to the first question
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com` in a terminal
 - **THEN** holo fails with an error that nothing was changed, and writes no file
+
+#### Scenario: Declined deployment
+
+- **GIVEN** no backstop exists, and the user answers `y` to the first question and `n` to the second
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com` in a terminal
+- **THEN** holo fails with an error that it created the backstop and changed nothing else
 
 ### Requirement: Confirmation without a terminal
 
@@ -288,21 +328,31 @@ When all five route labels already have these values, holo SHALL leave `compose.
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** `compose.local.yml` keeps its bytes
 
+### Requirement: Resolved labels
+
+After the labels and before the deployment, holo SHALL resolve the stack's Compose configuration, without showing it. The service's `dockflare.*` labels SHALL be exactly the template's with the five route labels applied. No other service SHALL have a `dockflare.*` label that names `<service>:5000`. Otherwise holo SHALL restore `compose.local.yml`, fail with an error that names the label, and start nothing.
+
+#### Scenario: Extra route from the stack file
+
+- **GIVEN** the stack's own `compose.yml` adds `dockflare.0.hostname: admin.example.com` to the `dockflare` service
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that names `dockflare.0.hostname`, and runs no `docker compose up`
+
 ### Requirement: Deploy
 
-After the labels, holo SHALL deploy the stack as `holo docker up` does, also when the labels were already set.
+After the resolved labels pass, holo SHALL deploy the stack as `holo docker up` does, also when the labels were already set.
 
 #### Scenario: Second run
 
 - **GIVEN** an earlier run wrote the labels with the same `--email` and `--login`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
-- **THEN** holo leaves `compose.local.yml` unchanged, and runs the same `docker` commands as `holo docker up`
+- **THEN** holo runs the same `docker` commands as `holo docker up`
 
 ### Requirement: Login check
 
 After the deployment, holo SHALL request `https://<hostname>/` without a token, without a login, and without following redirects, every 5 seconds for up to 3 minutes:
 
-- a redirect to `https://<auth_domain>/` or a path below it SHALL pass;
+- a redirect whose `Location` is an absolute `https://` URL on `auth_domain`, on the default port, SHALL pass;
 - a connection error, a timeout, a 404 or a 5xx status SHALL be retried;
 - any other answer SHALL fail at once.
 
@@ -314,21 +364,21 @@ The check SHALL fail when no answer passes within the time.
 - **WHEN** holo checks the login
 - **THEN** the check fails
 
-#### Scenario: Login of another account
+#### Scenario: Login of another account or port
 
-- **GIVEN** the account's `auth_domain` is `team.cloudflareaccess.com`, and the hostname redirects to `other.cloudflareaccess.com`
+- **GIVEN** the account's `auth_domain` is `team.cloudflareaccess.com`, and the hostname redirects to `https://other.cloudflareaccess.com/` or to `https://team.cloudflareaccess.com:8443/`
 - **WHEN** holo checks the login
 - **THEN** the check fails
 
 #### Scenario: Route not reachable yet
 
-- **GIVEN** the hostname does not resolve for one minute, then redirects to `team.cloudflareaccess.com`
+- **GIVEN** the hostname does not resolve for one minute, then redirects to `https://team.cloudflareaccess.com/cdn-cgi/access/login`
 - **WHEN** holo checks the login
 - **THEN** the check passes
 
 ### Requirement: Application check
 
-After the login check passes, holo SHALL list the applications again, every 5 seconds for up to 2 minutes, until an application covers the hostname exactly. It SHALL then repeat every check of the read-only step. Dockflare's application SHALL offer exactly the chosen providers, and its policies SHALL admit only the given emails. The check SHALL fail on a wrong application at once, and when no application appears within the time.
+After the login check passes, holo SHALL list the applications every 5 seconds for up to 2 minutes, and apply every stop rule on each list. Each list SHALL stop at once on a conflict, and the check SHALL wait only while the expected application is missing. Expected is the application accepted before the run, by ID. Otherwise it is one new application named `DockFlare-<hostname>`. That application SHALL pass the rule for an existing application.
 
 #### Scenario: Group that Dockflare does not know
 
@@ -336,31 +386,54 @@ After the login check passes, holo SHALL list the applications again, every 5 se
 - **WHEN** holo checks the application for 2 minutes
 - **THEN** the check fails with an error that Dockflare created no application
 
+#### Scenario: Conflict that appears first
+
+- **GIVEN** an application with a `public` override for `dockflare.example.com/api/*` appears before Dockflare's application
+- **WHEN** holo checks the application
+- **THEN** the check fails at the first list that holds it
+
 ### Requirement: Stop on a failed run
 
-Once the deployment has started, any failure SHALL make holo do three things: run `docker compose stop <service>` for the stack, restore `compose.local.yml` to what it was before the run, and fail. This covers a failed deployment, a failed check, and a check that runs out of time. The error SHALL name what failed and say that the UI is stopped. It SHALL point to the README's steps for stopping the route at once. If the stop or the restore fails, the error SHALL say so.
+Once the deployment has started, any failure, a time-out included, SHALL make holo stop, restore, and fail:
+
+- **Stop:** `docker stop` each running container of the stack's project and the service, found by their Compose labels, then check that none still runs.
+- **Restore:** put back `compose.local.yml` as it was, only if it still holds what this run wrote.
+
+The error SHALL give the cause and each step's result, and say the UI is stopped only when that was confirmed.
 
 #### Scenario: UI without a login
 
 - **GIVEN** `https://dockflare.example.com/` answers 200 after the deployment
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
-- **THEN** holo runs `docker compose stop dockflare`, restores `compose.local.yml`, and fails
+- **THEN** holo stops the `dockflare` container by its ID, restores `compose.local.yml`, and fails with an error that the UI is stopped
 
 #### Scenario: Deployment fails after it started containers
 
 - **GIVEN** `docker image prune` fails during the deployment
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
-- **THEN** holo runs `docker compose stop dockflare`, restores `compose.local.yml`, and fails
+- **THEN** holo stops the container, restores `compose.local.yml`, and fails
+
+#### Scenario: Stop that fails
+
+- **GIVEN** `docker stop` fails after a failed login check
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that the UI may still be running, and names `docker stop dockflare`
+
+#### Scenario: File changed during the run
+
+- **GIVEN** another command changed `compose.local.yml` after holo wrote it
+- **WHEN** a check fails
+- **THEN** holo leaves the file as it is, and the error says that it did not restore it
 
 ### Requirement: Check only
 
-With `--check`, holo SHALL run only the read-only checks and log the changes it would make. When `compose.local.yml` sets `dockflare.enable` to `true`, it SHALL also run the login check and the application check against the given emails and login methods. It SHALL log `verified` only when they pass, and `not verified` when they did not run. It SHALL never change a file, an application or a container. It SHALL exit 0 when every check it ran passes.
+With `--check`, holo SHALL run only the read-only checks and log the changes it would make. When `compose.local.yml` sets `dockflare.enable` to `true`, it SHALL also run the login check and the application check against the given emails and login methods. It SHALL log `verified` only when they pass, and `not verified` when they did not run. It SHALL ask nothing, and never change a file, an application or a container. It SHALL exit 0 when every check it ran passes.
 
 #### Scenario: Route not on yet
 
-- **GIVEN** the checks pass, and the route is off
+- **GIVEN** the checks pass, the route is off, and stdin is not a terminal
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
-- **THEN** holo logs the changes it would make and `not verified`, changes nothing, and exits 0
+- **THEN** holo logs the changes it would make and `not verified`, asks nothing, changes nothing, and exits 0
 
 #### Scenario: Failed check without a stop
 
@@ -370,9 +443,9 @@ With `--check`, holo SHALL run only the read-only checks and log the changes it 
 
 ### Requirement: Emails and secrets stay out of logs
 
-No log line, error or stdout line SHALL contain a given email in clear, an identity provider's configuration, the token, or a `Location` value, at any verbosity.
+No line that holo itself writes SHALL contain a given email in clear, an identity provider's configuration, the token, or a `Location` value, at any verbosity.
 
 #### Scenario: Debug output
 
-- **WHEN** the user runs `holo -vv docker access dockflare --email me@example.com --check`
-- **THEN** no output line contains `me@example.com`, a provider's client secret, or the token
+- **WHEN** the user runs `holo -vv docker access dockflare --email me@example.com --yes`, and the run deploys and then fails a check
+- **THEN** no line that holo writes contains `me@example.com`, a provider's client secret, or the token

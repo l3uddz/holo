@@ -39,16 +39,35 @@ See proposal.md for the motivation. Constraints that shape the approach:
 
 - One HTTPS agent for holo, shared by the GitHub and Cloudflare clients, with each client keeping its own rules for redirects, tokens and origins.
 - A Cloudflare client that #6 can extend with DNS calls without changing what exists.
-- Fail closed. Every run that changed something ends in one of two states:
+- Fail closed within the boundary below. Every run ends in one of four states:
   - verified;
-  - the UI stopped, with `compose.local.yml` restored and an error.
+  - nothing changed;
+  - the backstop created and nothing else, with an error that says so;
+  - the UI stopped and the file restored, with an error that says what was confirmed.
+
+**Boundary.** v1 defends against three things:
+
+- the user's own mistakes:
+  - wrong labels;
+  - a hand-made app that admits too much or bypasses Access;
+  - an edited template;
+  - extra routes in the Compose files;
+- the Dockflare 3.1.6 behaviors listed in Context;
+- races between the deployment and Access.
+
+It assumes two preconditions, which the README and the missing-token error state:
+
+- the token sees every zone and every Access resource of the account, so no scoped token hides an app;
+- nobody else edits Access on the account during a run.
+
+Cloudflare can prove enforcement only once the route exists. So holo first reads the configuration back, then probes straight after the deployment, and stops on a failure. Anything outside this boundary is a limit listed under Risks, not a blocker.
 
 **Non-Goals:**
 
 - No retries or backoff for rate limits. A 429 is an error.
 - No prompt to pick emails or login methods. The flags carry them, so the command can be scripted.
-- No adoption of an exact-host app that this host did not already route.
-- No reading of the resolved Compose configuration. A hand-written stack `compose.yml` that adds `dockflare.*` labels to the service is a stated limit (see Risks).
+- No adoption or narrowing of an existing app for the hostname: holo accepts one only when it already matches.
+- No revocation of Access sessions.
 
 ## Decisions
 
@@ -73,18 +92,22 @@ See proposal.md for the motivation. Constraints that shape the approach:
     - `providers(account)`;
     - `auth_domain(account)`;
     - `create_backstop(account, &Backstop)`.
-  - `probe.rs`: `probe(url, auth_domain) -> Probe`. It returns `Access`, `Open(status)`, or `Retry(reason)`. It sends no token, follows no redirect, and never logs `Location`.
+  - `probe.rs`: `Prober::new(hostname)` and `check(auth_domain, timeout) -> Probe`. A check returns `Access`, `Open(status)`, or `Retry(reason)`. It sends no token, follows no redirect, and never keeps or logs `Location`.
+  - `Client::set_timeout` limits each later request, so a caller can keep within its time budget.
 - **`crates/holo-docker/src/access_plan.rs`** (new), pure functions:
   - `mask_email` and email validation;
   - provider selection;
   - classifying each app against the hostname;
-  - `admits_only(policies, emails)`;
-  - the backstop decision;
-  - the ownership rule for Dockflare's app;
-  - the five label values, and the check of the local `dockflare.*` labels.
-- **`crates/holo-docker/src/access.rs`** (new): the `holo docker access` subcommand. It runs the flow in section 5 as small fallible functions: `local_checks`, `api_checks`, `confirm`, `create_backstop`, `write_and_deploy`, `verify`, `fail_closed`. Each one stays below the complexity limit.
-- **`overrides.rs`** gains a `pub(crate)` entry that applies label edits given as key and value pairs, through the same path as `apply_flags`. That path writes, checks, and rolls back. It also reads the service's current local labels, which `access.rs` needs for the comparison and the ownership rule.
-- **`deploy.rs`** gains `Deployment::stop(service)`, which runs `docker compose … stop <service>` with the stack's usual `-f` arguments.
+  - `admits_exactly` and `admits_only`;
+  - the backstop decision, and the read-back of a new backstop;
+  - the exact-app rule;
+  - the five label values;
+  - the check of the local `dockflare.*` labels and of the resolved ones.
+- **`crates/holo-docker/src/access.rs`** (new): the `holo docker access` subcommand. It runs the flow in section 5 as small fallible functions: `local_checks`, `api_checks`, `confirm`, `create_backstop`, `write_labels`, `check_resolved`, `deploy`, `verify`, `fail_closed`. Each one stays below the complexity limit. It sets the client's request timeout for each phase.
+- **`overrides.rs`** gains a `pub(crate)` entry that applies label edits given as key and value pairs, through the same path as `apply_flags`. That path writes, checks, and rolls back. It also reads the service's current local labels, which `access.rs` needs for the comparison.
+- **`deploy.rs`** gains two methods:
+  - `Deployment::resolved_labels()` generates the files and returns each service's `dockflare.*` labels from `docker compose config --format json`, held in memory only;
+  - `Deployment::stop_service(service)` finds the containers by their Compose labels with `docker ps`, stops them by ID, and confirms that they stopped. It reads no Compose file.
 
 Alternatives rejected:
 
@@ -128,22 +151,39 @@ Alternatives rejected:
 
 ### 4. Classification
 
-For each app that is not a `bookmark`, the destinations are its `public` entries of `destinations`, or else its `domain`. Each destination is a host pattern and a path. A path of `/` counts as no path. Each one is compared with the hostname `H` and the backstop pattern `W = *.<public_domain>`:
+For each app that is not a `bookmark`, the destinations are its `public` entries of `destinations`, plus its `domain` when that is set. The `domain` counts even when `destinations` is set, because Dockflare finds an app by `domain`. An unknown destination type is an error. Each destination is a host pattern and a path, where a path of `/` counts as no path. Each one is compared with the hostname `H` and the backstop pattern `W = *.<public_domain>`:
 
 | Destination | Meaning |
 |---|---|
-| host `H`, no path | an exact app: the ownership rule, then the checks below |
+| host `H`, no path | an exact app |
 | host `H` or `W`, with a path | a path app: stop |
 | host `W`, no path | a backstop candidate |
 | another pattern that matches `H` | another wildcard: stop |
 | no match | ignored |
 
-Every app that covers `H` must also pass three checks. It is `self_hosted`, none of its destinations has an override with the behavior `public`, and `options_preflight_bypass` is not `true`. Otherwise holo stops.
+Every app that covers `H` must also pass three checks:
 
-- **More than one backstop candidate** stops holo.
-- **A backstop candidate** is accepted when `admits_only(its policies, emails)` holds. Its login methods are not checked: holo cannot fix that app, and the people admitted are the same either way.
-- **The ownership rule** accepts an exact app only when it is named `DockFlare-H`, and `compose.local.yml` already set `dockflare.enable` to `true` before the run.
-- **In the application check after the deployment**, the same scan runs. In addition, the exact app must exist and be the only one. Its `allowed_idps` must equal the chosen set, and `admits_only` must hold for its policies.
+- it is `self_hosted`;
+- none of its destinations has an override with the behavior `public`;
+- `options_preflight_bypass` is not `true`.
+
+Otherwise holo stops. Two or more backstop candidates, or two or more exact apps, also stop holo.
+
+- **The policy tests:**
+  - `admits_exactly(policies, emails)`: every policy is `allow`, with a non-empty include list of `email` rules only, and their addresses equal the given set.
+  - `admits_only(policies, emails)`: at least one policy is `allow`, and every policy is `allow` or `deny`. Each `allow` policy has a non-empty include list of `email` rules for given addresses.
+
+  Unknown decisions, rules and missing fields fail both tests.
+- **A backstop candidate** is accepted when `admits_only` holds. Its login methods are not checked: holo cannot fix that app, and the people admitted are the same either way.
+- **An exact app before the run** is accepted only when it already is what the run will make:
+  - one destination, which is `H`, and a `domain` equal to `H`;
+  - no override, and no preflight bypass;
+  - `allowed_idps` equal to the chosen set;
+  - `admits_exactly` for its policies.
+
+  holo records its ID. Any other exact app stops holo, with advice to delete it. This rule ignores the app's name and whether the route was on, so a first run and a rerun follow the same logic.
+- **The read-back of a new backstop** requires the app with the returned ID to be the only candidate. That app has only `W` as destination and domain, has `allowed_idps` equal to the chosen set, and passes `admits_exactly`.
+- **In the application check after the deployment**, every stop rule applies on each poll. The expected app is the recorded one, by ID, or else the one new exact app named `DockFlare-H`. It must pass the exact-app rule. holo waits only while it is missing.
 
 ### 5. Flow
 
@@ -156,32 +196,39 @@ Every app that covers `H` must also pass three checks. It is `self_hosted`, none
    - the service's local `dockflare.*` labels: only the five are allowed;
    - the token.
 
-   holo records whether the local file set `dockflare.enable` to `true`, and keeps the file's bytes, or the fact that it was missing.
-2. **API checks**:
-   1. the zone;
+   holo keeps the local file's bytes, or notes that it was missing.
+2. **API checks**, each request limited to 30 seconds:
+   1. the zone, which must be `public_domain` or a parent of it;
    2. the verification;
    3. the auth domain;
    4. the providers and the `--login` choice;
    5. the account's and the zone's apps;
    6. the policies of each covering app;
    7. the classification.
-3. **`--check`**: holo logs the planned steps. If the route was on, it runs step 6 without `fail_closed`, and logs `verified` or fails with the manual stop command. Otherwise it logs `not verified`.
-4. **Confirmation**: without a terminal and without `--yes`, holo fails here. Question 1 is asked only when the backstop is missing. Question 2 is always asked: write the labels and deploy.
-5. **Changes**:
-   1. create the backstop, then run step 2 again. This must find the new backstop, which must be valid;
-   2. write the labels if they differ;
-   3. `Deployment::up`.
+3. **`--check`**: holo logs the planned steps. If the local file had `dockflare.enable: "true"`, holo runs step 7 without `fail_closed`, then logs `verified` or fails with the manual stop command. Otherwise it logs `not verified`. It asks nothing.
+4. **No terminal**: without one and without `--yes`, holo fails here, having changed nothing.
+5. **The backstop**, only when it is missing:
+   1. question 1;
+   2. `create_backstop`;
+   3. step 2 again, with the read-back rule.
 
-   From the start of `up`, any error goes to `fail_closed`.
-6. **Verification**: the login check, then the application check. Any failure or time-out goes to `fail_closed`.
-7. **`fail_closed`**:
-   1. `Deployment::stop(service)`;
-   2. restore the saved `compose.local.yml` bytes, or remove the file if it did not exist;
-   3. return an error that holds the cause and the result of each cleanup step.
+   A decline changes nothing. A failure after the creation reports that the backstop exists.
+6. **The labels and the deployment**:
+   1. question 2. A decline reports what step 5 created;
+   2. write the labels if they differ, and keep the written bytes;
+   3. the resolved-label check, with `Deployment::resolved_labels`. On a failure, holo restores the file and fails, having started nothing;
+   4. `Deployment::up`. From its start, any error goes to `fail_closed`.
+7. **Verification**: the login check, then the application check, each with its own time budget. Each request is limited to the smaller of 30 seconds and the time left. Any failure or time-out goes to `fail_closed`.
+8. **`fail_closed`** always runs all three steps, independently:
+   1. **Find**: `docker ps -q` with the filters `label=com.docker.compose.project=<project>` and `label=com.docker.compose.service=<service>`. This needs no Compose file, so it works when the Compose model is broken.
+   2. **Stop**: `docker stop <id>…`, then the same `docker ps` with `status=running`. An empty result confirms the stop.
+   3. **Restore**: only if the file's current bytes equal the bytes this run wrote, holo puts back the saved bytes, or removes the file if it did not exist. Otherwise it leaves the file and says so.
 
-   Restoring the bytes, rather than forcing `dockflare.enable=false`, keeps a route that was on by hand as it was. The UI then stays stopped until the user runs `holo docker up`, and the error says so.
+   The error lists the cause and the result of each step. It says the UI is stopped only when the stop was confirmed; otherwise it says the UI may still be running, and names `docker stop <service>`.
 
-The timings (5 seconds between polls, 3 minutes for the login check and 2 for the application check) live in one `Timing` value. Unit tests use zero durations, and the end-to-end tests use fakes that answer at once.
+   Restoring the bytes, rather than forcing `dockflare.enable=false`, leaves a route that was turned on by hand as it was. The UI then stays stopped until the user runs `holo docker up`, and the error says so.
+
+The timings live in one `Timing` value: 5 seconds between polls, 3 minutes for the login check, 2 minutes for the application check, and 30 seconds per request. Unit tests use zero durations. The end-to-end tests use fakes that answer at once.
 
 ### 6. Prompts
 
@@ -203,10 +250,12 @@ The timings (5 seconds between polls, 3 minutes for the login check and 2 for th
 
 ## Risks / Trade-offs
 
+- **Outside the boundary.** holo does not detect a scoped token that hides apps or a child zone, or another person editing Access during the run. The README and the missing-token error state the preconditions.
 - **Dockflare's behavior** is the 3.1.6 behavior listed in Context. If a later version changes it, the application check fails, and holo stops the UI, which is safe. The README says to run `--check` again after a Dockflare image update.
-- **A UI policy override in Dockflare** skips label reconciliation. The application check catches the mismatch, and holo stops the UI.
-- **A hand-written stack `compose.yml`** that adds `dockflare.*` labels to the service is not read. The application check catches an app that differs, and the README lists this limit.
-- **The zone-level app list** needs the token permission `Zone: Access: Apps and Policies: Read`. A token without it fails, and the error names the permission. This costs one more permission and closes a gap that the probe cannot see.
+- **A policy override in Dockflare's UI** skips label reconciliation. The application check catches the mismatch, and holo stops the UI.
+- **The probe proves enforcement only after the route exists.** Between `up` and the first probe, Access protects the route through the backstop or the matched exact app. holo reads both back before `up`.
+- **Existing sessions.** Narrowing access does not end sessions already granted. holo never narrows an existing app, so no session outlives a policy that holo wrote.
+- **The zone-level app list** needs the token permission `Zone: Access: Apps and Policies: Read`. A token without it fails, and the error names the permission.
 - **The backstop changes access for other subdomains.** The first question says so, and so does the README.
 - **A failed re-run on a working route stops it.** This is fail-closed by design. The error says to run `holo docker up` after fixing the cause, or to rerun the command.
 - **Emails in `compose.local.yml`.** The file stays on the host, and the spec and the README say so.

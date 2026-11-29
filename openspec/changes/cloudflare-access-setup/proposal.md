@@ -24,18 +24,21 @@ shared HTTPS client that #6 (direct routes with DNS records) will use.
     one of its paths, or the wildcard `*.<public_domain>`, with their
     policies. It also lists the account's login methods. It stops on anything
     it cannot prove safe, such as a public path, a policy that admits
-    others, or an application for the hostname that this host did not make.
+    others, or an application for the hostname that does not already match
+    what the run would make. A new backstop is read back before anything
+    else changes.
   - **Changes, each one shown and confirmed:**
     - create a wildcard backstop application for `*.<public_domain>` that
       admits only the given emails, unless a suitable one exists;
-    - write the route's labels to the service's `compose.local.yml` and
-      deploy the stack as `holo docker up` does, as one confirmed step.
+    - write the route's labels to the service's `compose.local.yml`, check
+      the resolved Compose labels, and deploy the stack as `holo docker up`
+      does, as one confirmed step.
   - **Verification.** A request without a login must be redirected to the
     account's own Access login domain. The application that Dockflare creates
     must admit only the given emails and offer only the chosen login methods.
     If anything fails or times out once the deployment has started, holo
-    stops the service with `docker compose stop`, restores
-    `compose.local.yml`, and fails.
+    stops the service's containers, found by their Compose labels, restores
+    `compose.local.yml` if nothing else changed it, and fails.
   - Options:
     - `--email <address>`, repeatable and required: who may log in;
     - `--login <name>`, repeatable: which login methods to offer, by name or
@@ -92,8 +95,11 @@ working, so no migration note is needed.
 - Hostnames other than `<service>.<public_domain>`, other `dockflare.*`
   labels in `compose.local.yml`, and edited template files. The command
   refuses them.
-- Taking over an Access application for the hostname that this host did not
-  route before.
+- Taking over or narrowing an Access application for the hostname. holo
+  accepts one only when it already matches.
+- Anything outside the boundary in design.md: a token scoped so that it
+  hides applications or zones, or another person editing Access during a
+  run. The README states these preconditions.
 
 ## Capabilities
 
