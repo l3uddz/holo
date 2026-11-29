@@ -24,7 +24,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `tunnel_network`, `dockflare_public_group`, and `dockflare_private_group`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default, except the ingress preferences.
+holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `dockflare_public_group`, and `dockflare_private_group`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default, except the ingress preferences.
 
 #### Scenario: Defaults
 
@@ -37,9 +37,14 @@ holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain
 - **WHEN** the user runs `holo config set nope x`, or the file holds the key `nope`
 - **THEN** holo fails and names the unknown key
 
+#### Scenario: Docker GID
+
+- **WHEN** the user runs `holo config set docker_gid 989`
+- **THEN** `holo config get docker_gid` prints `989`, and `docker` and plugins get `HOLO_DOCKER_GID=989`
+
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network` and `tunnel_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid` and `gid` SHALL be unsigned 32-bit numbers.
+Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network` and `tunnel_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
 
 #### Scenario: Invalid value
 
@@ -56,6 +61,11 @@ Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an ab
 
 - **WHEN** the user runs `holo config set tunnel_network -tunnel`
 - **THEN** holo fails with an error that `tunnel_network` must start with a letter or digit
+
+#### Scenario: Invalid Docker GID
+
+- **WHEN** the user runs `holo config set docker_gid docker`
+- **THEN** holo fails with an error that `docker_gid` must be a number, and leaves the file unchanged
 
 ### Requirement: Integer values
 
