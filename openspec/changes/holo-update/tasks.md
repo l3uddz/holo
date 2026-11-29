@@ -147,7 +147,7 @@
 
 ## 8. Integration
 
-- [ ] 8.1 Sync the delta specs into `openspec/specs/updates` and `plugin-registry` (new) and `cli`, add both new capabilities to the list in AGENTS.md, and run `openspec validate --all --strict`. Commit: `docs(openspec): sync the holo update specs`
+- [x] 8.1 Sync the delta specs into `openspec/specs/updates` and `plugin-registry` (new) and `cli`, add both new capabilities to the list in AGENTS.md, and run `openspec validate --all --strict`. Commit: `docs(openspec): sync the holo update specs`
 - [ ] 8.2 Archive the change with `openspec archive holo-update --skip-specs --yes`, and validate again. Commit: `docs(openspec): archive the holo update change`
 - [ ] 8.3 Run `mise run ci` on the final tree.
 

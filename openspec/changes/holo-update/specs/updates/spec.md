@@ -88,7 +88,7 @@ A release tag SHALL be `v` followed by `MAJOR.MINOR.PATCH`, each a decimal numbe
 
 ### Requirement: GitHub token
 
-holo SHALL take the token from `GITHUB_TOKEN`, then `GH_TOKEN`, in its environment when non-empty, else from `GITHUB_TOKEN` stored with `holo env`, and send it as a bearer token. Without one, it SHALL send no `Authorization` header. A 401, 403 or 404 SHALL fail with an error that names the repository: without a token, with a hint to set `GITHUB_TOKEN`; with one, with a hint that the token may be expired or unable to read it.
+holo SHALL take the token from `GITHUB_TOKEN`, then `GH_TOKEN`, in its environment when non-empty, else from `GITHUB_TOKEN` stored with `holo env`, and send it as a bearer token. Without one, it SHALL send no `Authorization` header. A 401, 403 or 404 SHALL fail with an error that names the status and the repository: without a token, with a hint to set `GITHUB_TOKEN`; with one, with a hint that the token may be expired or unable to read it.
 
 #### Scenario: Private repository without a token
 

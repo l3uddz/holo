@@ -34,7 +34,7 @@ Cargo workspace; run commands from the repository root.
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress` and `stack-env`.
+  `service-ingress`, `stack-env`, `updates` and `plugin-registry`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
