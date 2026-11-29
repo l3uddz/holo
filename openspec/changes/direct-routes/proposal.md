@@ -16,7 +16,12 @@ This change is the first half of issue #6: the route itself. The second half, th
 - **New preference `direct_network`** (`HOLO_DIRECT_NETWORK`, default `holo_direct`): the Docker network that direct services and Caddy share. `holo docker up` creates it when the plan uses it, as it does for `tunnel_network`.
 - **New built-in template `caddy`** for `holo docker new <group> <name> --template caddy`: caddy-docker-proxy and a Docker socket proxy with a read-only allow-list. Caddy publishes TCP 80, TCP 443 and UDP 443, runs as `uid:gid`, and keeps its certificates and configuration in `${HOLO_DATA_DIR}/<name>`.
 - **New option `--direct`** on `holo docker new`, beside `--public` and `--private`, with `--port`.
-- **Log wording.** The `info` line for a stack without `public_domain` says that holo skips routes, not only tunnel routes.
+- **Log wording.** Messages that said "tunnel" now cover both kinds of route. Scripts that match holo's stderr see these changes:
+  - the `info` line for a stack without `public_domain` says that holo skips routes, and `holo docker config` logs `validating configuration with routes`;
+  - route warnings (unknown intent, bad port, name that is not a hostname, other `network_mode`, missing `lan_ip`) end in `no route` instead of `no tunnel route`, and the unknown-intent warning lists `direct`;
+  - the duplicate-service warning names `direct_network` too;
+  - a failed controller check names the label it looked for;
+  - `--port` without a route option says `--port needs --public, --private or --direct`.
 
 Generated files: `compose.auto.ingress.yml` gains Caddy labels and the `holo_direct` network key. No file is added or removed.
 

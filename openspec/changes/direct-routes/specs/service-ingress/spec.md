@@ -28,7 +28,7 @@ For a direct route of a service on a Docker network, holo SHALL write the labels
 
 ### Requirement: Both kinds in one stack
 
-When a stack has tunnel and direct routes, holo SHALL declare `holo_tunnel` before `holo_direct` in the ingress file. When `tunnel_network` and `direct_network` are the same name, holo SHALL still declare both keys, each with that name, and attach each service under the key of its own kind.
+When a stack has tunnel and direct routes, holo SHALL declare `holo_tunnel` before `holo_direct` in the ingress file. When `tunnel_network` and `direct_network` are the same name, holo SHALL still declare both keys, each with that name, and attach each service under the key of its own kind. A network whose name is `docker_network` SHALL use the `default` key instead, and that rule wins.
 
 #### Scenario: Public and direct services
 
@@ -41,6 +41,12 @@ When a stack has tunnel and direct routes, holo SHALL declare `holo_tunnel` befo
 - **GIVEN** `tunnel_network` and `direct_network` are both `holo_edge`, and the services `web` and `media` as above
 - **WHEN** holo writes the ingress file
 - **THEN** it declares `holo_tunnel` and `holo_direct`, each with the name `holo_edge`
+
+#### Scenario: One network for everything
+
+- **GIVEN** `docker_network`, `tunnel_network`, and `direct_network` are all `holo`, and the services `web` and `media` as above
+- **WHEN** holo writes the ingress file
+- **THEN** it declares no network, and both services get only their labels
 
 ### Requirement: Direct network attachment
 
@@ -82,13 +88,14 @@ When a service that asks for `direct` already has a label `holo.caddy` or `holo.
 
 ### Requirement: Caddy ingress network label
 
-When a service gets a direct route and also has the label `caddy_ingress_network`, holo SHALL wire the route and warn, naming the service but not the value, that the label makes Caddy look for its upstreams on another network than `direct_network`.
+When a service gets a direct route through `{{upstreams}}` and has the label `caddy_ingress_network` with another value than `direct_network`, holo SHALL wire the route and warn, naming the service but not the value, that Caddy looks for its upstreams only on that network. A host-mode route, or a label that names `direct_network`, SHALL get no warning.
 
 #### Scenario: Route with its own ingress network
 
 - **GIVEN** the service `media` with `holo.ingress: direct`, `holo.port: "32400"`, and `caddy_ingress_network: lan-only`
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets its direct route, and holo warns about `caddy_ingress_network` for `media` without naming `lan-only`
+- **AND** with `caddy_ingress_network: holo_direct` holo warns about nothing
 
 ### Requirement: Direct controller label
 
@@ -108,7 +115,7 @@ A container that serves direct routes, such as Caddy, SHALL be marked with the l
 
 ### Requirement: Direct controller check after up
 
-When `holo docker up` wired at least one direct route, holo SHALL run the controller check with `label=holo.ingress.controller=direct`, after the tunnel check, with the same rules. Its warning SHALL name that label and say that it serves direct routes.
+When `holo docker up` wired at least one direct route, holo SHALL run the controller check with `label=holo.ingress.controller=direct`, after the tunnel check, with the same rules. Its warnings, also the one for a failed `docker ps`, SHALL name that label, and the one for no container SHALL say that it serves direct routes.
 
 #### Scenario: Direct routes without Caddy
 
