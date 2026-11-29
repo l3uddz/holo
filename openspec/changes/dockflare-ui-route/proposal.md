@@ -19,7 +19,7 @@ Issue #29 asks for a safer opt-in route. Now that `holo docker override` (#28) e
   - `dockflare.access.groups: "authenticated-default"`, pinned to Dockflare's built-in policy. It does not follow `dockflare_private_group`.
 
   The template still sets no `holo.ingress` label, so holo plans no route for the UI and never puts Dockflare on the tunnel network.
-- **cloudflared networks.** `<name>-cloudflared` joins `default` and `<name>_egress` explicitly. It can then reach `<name>:5000`. Other services still share no network with Dockflare. holo still adds the tunnel network to cloudflared as before.
+- **cloudflared networks.** `<name>-cloudflared` joins `default` and `<name>_egress` explicitly. It can then reach `<name>:5000`. Services on the stack network and the tunnel network still share no network with Dockflare. holo still adds the tunnel network to cloudflared as before.
 - **Turning the route on.** The template comments, the README and the next-step log lines after `holo docker new --template dockflare` name the opt-in:
   ```sh
   holo docker override dockflare --label dockflare.enable=true
@@ -35,7 +35,8 @@ Issue #29 asks for a safer opt-in route. Now that `holo docker override` (#28) e
   - a check that an unauthenticated visit lands on the Cloudflare Access login;
   - a Zone Default Policy as a backstop;
   - the caveats: a reused hostname, and the grace period before a route that was turned off disappears.
-- **Old advice in an override.** The README tells users who followed the old advice to remove `holo.ingress` and `holo.port` from Dockflare's `compose.local.yml`.
+- **Migration check.** The README lists the v2 overrides and tunnel rules to check before the first v3 `up`, with the fix for each.
+- **Access as a precondition.** Before the opt-in, the README has the user check the Access group in Dockflare's UI. After it, they make a private-window check, and if it fails, delete the route at once.
 
 Commands, options and preferences: none added, changed or removed. `dockflare_private_group` (`HOLO_DOCKFLARE_PRIVATE_GROUP`) keeps its meaning for other services. The template's UI route ignores it.
 
@@ -77,4 +78,7 @@ None.
 
 The next `holo docker up` recreates `<name>` and `<name>-cloudflared`, because their configuration changes. Every tunnel route drops for a moment while cloudflared restarts.
 
-**Migration note in the README.** A stack whose Dockflare override still sets `holo.ingress: private` now gets no route from holo, because the template's own `dockflare.*` labels win. Dockflare stays on the tunnel network, though. Remove those two labels, and turn on the template's route instead.
+**Migration note in the README.** Untuned services need no step. The note lists a check to make before the first v3 `up`, for the cases that need a hand-written override or tunnel rule (see design.md, Risks):
+- a tunnel rule that already targets `<name>:5000`, which v3 makes reachable;
+- a cloudflared override with `network_mode` or its own networks;
+- a Dockflare override with its own `dockflare.*` labels, or with `holo.ingress: private` and `holo.port` from the old advice.

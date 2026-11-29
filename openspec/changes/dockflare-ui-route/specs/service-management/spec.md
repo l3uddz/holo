@@ -12,7 +12,7 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 
 #### Scenario: Host without a public domain
 
-- **GIVEN** `public_domain` is unset, and `TUNNEL_TOKEN` and `TUNNEL_ID` are stored
+- **GIVEN** `public_domain` is unset, so `HOLO_PUBLIC_DOMAIN` is not in Compose's environment, and `TUNNEL_TOKEN` and `TUNNEL_ID` are stored
 - **WHEN** the user runs `holo docker config` for a stack with `core/dockflare`
 - **THEN** the configuration is valid
 - **AND** the `dockflare` service resolves with `dockflare.enable: "false"` and `dockflare.hostname: "dockflare.public-domain-unset.invalid"`
@@ -28,12 +28,13 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 - **GIVEN** the route is turned on, the stack is up, and Dockflare has the Access policy `authenticated-default`
 - **WHEN** a browser without a Cloudflare Access session opens `https://dockflare.example.com`
 - **THEN** it gets the Cloudflare Access login, not the Dockflare UI
+- **AND** after a login with an identity that the policy admits, it gets the Dockflare UI
 
 ## MODIFIED Requirements
 
 ### Requirement: Dockflare web UI
 
-The `<name>` service SHALL publish container port 5000 on host port 5000 at `127.0.0.1` only, in the long port syntax, whatever `lan_ip` is. The template SHALL add no `holo.ingress` label, so holo plans no tunnel route for the UI and never adds `<name>` to `tunnel_network`. Its comments SHALL say how to reach the UI through an SSH tunnel, that a wider binding belongs in `compose.local.yml`, and how to turn on the UI route.
+The `<name>` service SHALL publish container port 5000 on host port 5000 at `127.0.0.1` only, in the long port syntax, whatever `lan_ip` is. The template SHALL add no `holo.ingress` label, so holo plans no tunnel route for the UI and never adds `<name>` to `tunnel_network`. Its comments SHALL say how to reach the UI through an SSH tunnel, that a wider binding belongs in `compose.local.yml` after the setup wizard is done, and how to turn on the UI route.
 
 #### Scenario: Host with a LAN address
 
@@ -56,7 +57,7 @@ The `<name>` service SHALL publish container port 5000 on host port 5000 at `127
 
 ### Requirement: Dockflare template networks
 
-The template SHALL declare two networks: `<name>_internal` with `internal: true`, and `<name>_egress`. `<name>-redis` and `<name>-socket-proxy` SHALL join only `<name>_internal`. `<name>` SHALL join both, so it reaches the Cloudflare API, and SHALL NOT join the `default` network, so other services on `docker_network` cannot reach it. `<name>-cloudflared` SHALL join `default` and `<name>_egress` in the template, so it reaches `<name>:5000`.
+The template SHALL declare two networks: `<name>_internal` with `internal: true`, and `<name>_egress`. `<name>-redis` and `<name>-socket-proxy` SHALL join only `<name>_internal`. `<name>` SHALL join both, so it reaches the Cloudflare API, and SHALL NOT join `default`, so services on `docker_network` or `tunnel_network` cannot reach it. `<name>-cloudflared` SHALL join `default` and `<name>_egress` in the template, so it reaches `<name>:5000`.
 
 #### Scenario: Backends without internet access
 
@@ -78,13 +79,13 @@ The template SHALL declare two networks: `<name>_internal` with `internal: true`
 
 #### Scenario: Peer on the tunnel network
 
-- **GIVEN** the Dockflare stack is up, and a routed service is on `tunnel_network`
+- **GIVEN** the Dockflare stack is up, and a routed service, not in host network mode, is on `tunnel_network`
 - **WHEN** that service connects to `dockflare:5000`
 - **THEN** the connection fails, because the two share no network
 
 ### Requirement: Next steps after a Dockflare template
 
-After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`, set `public_domain`, make `${HOLO_DATA_DIR}/<name>` writable by `uid`, run `holo docker up`, open the setup wizard at `127.0.0.1:5000`, and, optionally, turn on the UI route with `holo docker override <name> --label dockflare.enable=true`. The lines SHALL name no value.
+After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`, set `public_domain`, make `${HOLO_DATA_DIR}/<name>` writable by `uid`, run `holo docker up`, open the setup wizard at `127.0.0.1:5000` through an SSH tunnel, and optionally turn on the UI route with `holo docker override <name> --label dockflare.enable=true`. The lines SHALL name no value.
 
 #### Scenario: Created from the template
 

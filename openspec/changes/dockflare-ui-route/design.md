@@ -11,7 +11,9 @@ See proposal.md - Why. The facts below shape the approach. Fable read them in th
 - **Dockflare finds an Access policy by name.** Two cases publish the route without Access:
   - the policy is missing. `authenticated-default` is missing when Dockflare cannot read the account email, or when the one-time PIN login method is not set up;
   - an Access API call fails.
-- **Compose merges the `labels` of `compose.local.yml` key by key.** So one override label wins over the template's. This was checked with Compose v5.8.0 during #28.
+- **Compose merges the `labels` of `compose.local.yml` key by key.** So one override label wins over the template's. This was checked with Compose v5.8.0 during #28. It merges `networks` maps the same way, so a v2 override's networks for cloudflared add to the template's.
+- **Dockflare's zone lookup skips a hostname that matches no zone** (Sol, `zone_resolver.py:88-112` in v3.1.6). When the zone list is unavailable and a default zone is set, the label path can accept the zone unchecked and add a tunnel rule. DNS creation then rejects a name outside the zone (`cloudflare_api.py:319-341`). For `public-domain-unset.invalid`, the worst case is a tunnel rule that no DNS record can ever point to, because `.invalid` cannot be registered.
+- **`authenticated-default` is a Dockflare group ID.** Finding the group is not enough: creating the Access application can still fail while the tunnel rule and DNS go ahead (`access_manager.py:373-409`).
 
 ## Goals / Non-Goals
 
@@ -57,7 +59,7 @@ The hostname is `<name>.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}`.
 - **Rejected: `:?`.** After `holo update` rewrote the file, it would stop `up`, `config` and `down` for the whole stack on every host without `public_domain`, even with the route off. That breaks the rule that holo never fails a command over a route.
 - **Rejected: `:-` with an empty fallback.** It gives the malformed hostname `dockflare.`.
 
-`.invalid` is reserved (RFC 6761), so no Cloudflare zone matches it. A route turned on without `public_domain` cannot reach a real name. The name also says in Dockflare's log what is missing. Task 1.1 checks what Dockflare's zone lookup does with it.
+`.invalid` is reserved (RFC 6761), so no Cloudflare zone matches it. A route turned on without `public_domain` cannot reach a real name (see Context). The name also says in Dockflare's log what is missing.
 
 ### cloudflared on `default` and `<name>_egress`
 
@@ -66,7 +68,9 @@ The template lists both networks for `<name>-cloudflared`. With `default` listed
 - **Rejected: a new `<name>_ui` network.** `<name>_egress` holds only Dockflare today, and cloudflared already has a way out through `default`. A new network adds nothing.
 - **Rejected: Dockflare on `default` or `tunnel_network`.** Other services could reach the UI.
 
-Other services join neither `<name>_egress` nor `<name>_internal`, so they still share no network with Dockflare.
+Other services join neither `<name>_egress` nor `<name>_internal`, so they still share no network with Dockflare. Two exceptions are unchanged from v2. Redis and the socket proxy share `<name>_internal` with it. A container on the host's network reaches the published port at `127.0.0.1:5000`.
+
+- **Rejected: joining `<name>_egress` only after the opt-in.** Compose has no conditional network, and `holo docker override` edits labels and environment only. The opt-in would need a second, hand-written step. Instead, the README gives a check before the first v3 `up` (see Risks).
 
 ### Where the change lives
 
@@ -87,17 +91,27 @@ The change adds no secret. The template names no token, and the new log line nam
   - the README tells the user to keep Dockflare's password login;
   - the README suggests a wildcard Access application for the zone as a backstop.
 - **[`holo update` and `up` recreate `<name>` and cloudflared]** → Every tunnel route drops for a moment. The README notes it in the upgrade text.
-- **[A v2 override with `holo.ingress: private` puts Dockflare on `tunnel_network`]** → The README migration note says to remove `holo.ingress` and `holo.port` from that override. holo does not detect this case. There are no users of the old advice yet, and a check would be code for one template.
+- **[A tunnel rule that already targets `http://<name>:5000`]** → v3 gives cloudflared a path to that origin even with the label off. Such a rule exists only from the old advice or by hand. With the old advice, cloudflared already reached Dockflare in v2 over `tunnel_network`. A rule made by hand could not connect in v2, and starts to work in v3. The README's check before the first v3 `up` asks the user to list the tunnel's public hostnames and delete any rule to `<name>:5000`.
+- **[v2 overrides that v3 changes]** → `holo update` keeps `compose.local.yml` byte for byte, and Compose merges it over the new template:
+  - a cloudflared override with `network_mode` now fails Compose, because `networks` and `network_mode` exclude each other;
+  - a cloudflared override with its own networks now also gets `default` and `<name>_egress`;
+  - a Dockflare override with `dockflare.enable: "true"` and indexed routes (`dockflare.0.hostname`) now also gets the template's root route;
+  - a Dockflare override with the singular `dockflare.access.group` now loses to the template's plural `dockflare.access.groups`;
+  - a Dockflare override with `holo.ingress: private` now gets no holo route, because the template's own `dockflare.*` labels win, but it stays on `tunnel_network`.
+
+  The README's migration note lists these cases, with the fix for each. holo does not detect them. They need a hand-written override of Dockflare or cloudflared, the only v2 install is the maintainer's test host, and a check would be code for one template. The existing end-to-end test `update_rewrites_old_template_files` already shows that the rewrite keeps `compose.local.yml`, keeps the service name `tunnel`, and runs no `docker`. holo update never touches `data_dir`.
+- **[Access is not in place when the route goes live]** → The README makes Access a precondition. Before the opt-in, the user checks in Dockflare's UI that the group `authenticated-default` exists and admits their email. After the opt-in, they make the private-window check. If it fails, they turn the route off and delete it in Dockflare's UI at once, then check in the Cloudflare dashboard that the hostname is gone. Turning the label off alone leaves the route up for the grace period.
 - **[A reused hostname]** → The first run can adopt an earlier Access application, or a route left in the tunnel. The README says to remove the old `<name>.<domain>` hostname from the tunnel before reusing it with an empty data directory.
 - **[The route stays up for a while after it is turned off]** → Dockflare deletes it only after its grace period: 28800 seconds (8 hours) in the setup wizard unless changed. The README says to delete it in Dockflare's UI for an immediate stop.
 - **[The token permission names drift between Dockflare versions]** → The README lists the names that the v3.1.6 README gives, and links to Dockflare's README as the source.
-- **[A route turned on without `public_domain`]** → The hostname cannot match a zone. Task 1.1 checks that Dockflare then publishes nothing reachable. The README and the next-step lines set `public_domain` before the opt-in.
+- **[A route turned on without `public_domain`]** → The hostname cannot match a zone, and no DNS record can point to it (see Context). The README and the next-step lines set `public_domain` before the opt-in.
 
 ## Migration Plan
 
-1. `holo update` rewrites unedited v2 Dockflare files to v3, as for every template version.
-2. The next `holo docker up` recreates `<name>` and `<name>-cloudflared`. The route stays off.
-3. To turn it on, the user runs `holo docker override <name> --label dockflare.enable=true` and `holo docker up`. Then they make the private-window check.
-4. To turn it off, the user removes the label (`holo docker override <name> --unset-label dockflare.enable`) and runs `holo docker up`. Dockflare removes the route after its grace period.
+1. Before updating, the user makes the README's check: no tunnel rule to `<name>:5000`, and none of the override cases listed under Risks.
+2. `holo update` rewrites unedited v2 Dockflare files to v3, as for every template version.
+3. The next `holo docker up` recreates `<name>` and `<name>-cloudflared`. The route stays off.
+4. To turn it on, the user first checks the Access group in Dockflare's UI. Then they run `holo docker override <name> --label dockflare.enable=true` and `holo docker up`, and make the private-window check.
+5. To turn it off, the user removes the label (`holo docker override <name> --unset-label dockflare.enable`) and runs `holo docker up`. Dockflare removes the route after its grace period. For an immediate stop, they also delete the route in Dockflare's UI.
 
 There is no rollback to v2: `holo update` never installs an older template.
