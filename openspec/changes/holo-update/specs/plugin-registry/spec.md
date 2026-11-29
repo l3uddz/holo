@@ -6,7 +6,7 @@ Define how users install, list, and remove `holo-<name>` plugins from GitHub rel
 
 ### Requirement: Plugins directory
 
-holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. Each plugin SHALL be a directory `<name>` that holds the executable `holo-<name>` and a `release.toml` with the strings `repo` and `version`. holo SHALL ignore entries whose name starts with `.`.
+holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. With neither set, no plugin is managed, and `holo plugin` fails with a hint to set one. Each plugin SHALL be a directory `<name>` that holds the executable `holo-<name>` and a `release.toml` with the strings `repo` and `version`. holo SHALL ignore entries whose name starts with `.`.
 
 #### Scenario: Installed plugin
 

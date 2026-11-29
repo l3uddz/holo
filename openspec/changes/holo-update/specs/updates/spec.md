@@ -22,7 +22,7 @@ Define how `holo update` finds, checks, and installs new releases of holo itself
 
 ### Requirement: Check without installing
 
-`holo update --check` SHALL print one line on stdout for holo and for each managed plugin, in aligned columns: the name, the installed version, and then `-> <latest>`, `up to date`, or `invalid tag <tag>`. It SHALL download no archive and change no file.
+`holo update --check` SHALL print one line on stdout for holo and for each managed plugin, in aligned columns: the name, the installed version, and then `-> <latest>`, `up to date`, or `invalid tag <tag>`. A broken plugin's line SHALL be its name and `broken`. It SHALL download no archive and change no file.
 
 #### Scenario: Update available
 

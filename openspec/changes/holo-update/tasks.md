@@ -11,7 +11,8 @@
   - `SHA256SUMS`: lines with two spaces and with `*`; a missing line; a mismatch; a file over 64 KiB;
   - the archive: a top-level `holo` and `./holo` are taken; none of these is: no `holo`, an empty `holo`, two `holo` entries, `../holo`, a link named `holo`, a truncated archive, and an archive whose inflated size passes the limit;
   - choosing assets: both present, and each one missing;
-  - the install writes mode 0755, replaces an existing file, and leaves no temporary file when the directory is read-only (skipped as root).
+  - the install writes mode 0755, replaces an existing file, and leaves no temporary file when the directory is read-only (skipped as root);
+  - the check of holo's own path refuses a path that ends in ` (deleted)` and one that no longer exists.
 
   Verify with `cargo test -p holo-update`. Commit: `feat(update): add release checks and atomic install`
 
@@ -41,11 +42,11 @@
 - [ ] 3.1 Add `plugins.rs`, as design.md describes, with `is_plugin_name` moved from `crates/holo/src/plugin.rs`. In `crates/holo/src/plugin.rs`, run a managed plugin first, fail for a broken one, and else use `PATH`. Update the unknown-command error and the help text in `main.rs`.
 
   Unit tests:
-  - the directory: `XDG_DATA_HOME` set, empty, and unset;
+  - the directory: `XDG_DATA_HOME` set, empty, and unset, and neither it nor `HOME` set, which gives no plugins directory;
   - the repository rule: `example/holo-backup` is accepted; `example`, `a/b/c`, `../x`, `./x`, `a b/c` and an empty part are refused;
   - reading the states: installed, broken without `release.toml`, broken with an invalid one, broken without the binary, and dot entries ignored.
 
-  End-to-end tests. The test helper sets a temporary `XDG_DATA_HOME` for every command.
+  End-to-end tests. The test helper sets a temporary `XDG_DATA_HOME` for every command, and removes `GITHUB_TOKEN`, `GH_TOKEN` and the proxy variables.
   - A managed plugin runs, and wins over one on `PATH`.
   - A broken one fails with the `holo plugin rm` hint.
   - The existing plugin tests still pass, with the new error text.
@@ -77,7 +78,8 @@
   - Rate limits: a 403 with `x-ratelimit-remaining: 0` fails with the reset time and checks no plugin, and a 429 with `retry-after: 30` fails with that wait.
   - Install problems: a read-only directory fails with an error that names it (skipped as root), and `HOLO_GITHUB_API=http://192.0.2.1` fails before any request.
   - Plugins: with two managed plugins, where the first one's repository answers 404, holo logs an error for it, updates the second's binary and `release.toml`, and exits with 1.
-  - A broken plugin fails in `update` with the `holo plugin rm` hint.
+  - A broken plugin fails in `update` with the `holo plugin rm` hint, and `--check` prints it as `broken`.
+  - Compile these tests only under `#[cfg(debug_assertions)]`.
   - A `holo-update` on `PATH` doesn't run.
 
   Verify with `cargo test -p holo --test cli`. Commit: `feat(update): add holo update for holo and its plugins`
@@ -130,7 +132,7 @@
 ## 7. Live check
 
 - [ ] 7.1 On this development host, read-only, check the release binary against the real GitHub API. `l3uddz/holo` has no release yet, so `releases/latest` answers 404 to a valid token.
-  - Run `mise run dist`, and copy `dist/`'s `holo` into a scratch directory, so no installed binary can change.
+  - Run `mise run dist`, and copy `dist/`'s `holo` into a scratch directory, so no installed binary can change. Run every command with a temporary `HOLO_CONFIG` and `XDG_DATA_HOME`, and, unless a step sets one, with `GITHUB_TOKEN` and `GH_TOKEN` removed.
   - Run `holo update --check` there without a token. Expect a 404 with the `GITHUB_TOKEN` hint. That shows that TLS works and the system certificates load in the static binary.
   - Run it with `HOLO_GITHUB_API=http://127.0.0.1:9` as well. Expect the same 404 from GitHub, not a refused connection. That shows that the release binary ignores the variable.
   - Run it with `GITHUB_TOKEN=bogus`. Expect a 401 with the expired-token hint. That shows that the header reaches the API.

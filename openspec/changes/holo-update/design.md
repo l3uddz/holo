@@ -55,7 +55,12 @@ The binary passes holo's own version (`CARGO_PKG_VERSION`) and its built-in comm
 
 ### The plugins directory
 
-The directory is `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. Each plugin is a directory:
+The directory is `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. When neither is set, there are no managed plugins:
+- plugin lookup uses `PATH`;
+- `holo update` updates holo only;
+- `holo plugin` fails with an error that says to set `XDG_DATA_HOME` or `HOME`.
+
+Each plugin is a directory:
 
 ```text
 plugins/
@@ -127,7 +132,7 @@ ureq is set to `max_redirects(0)` and `max_redirects_will_error(false)`, so a 3x
 
 Each hop:
 1. resolves `Location` against the current URL;
-2. requires `https://`, or, in a debug build only, the loopback `http://` origin of `HOLO_GITHUB_API`;
+2. requires `https://`, or, in a debug build only, `http://` on `127.0.0.1` or `localhost`, so the tests' asset server on another port works;
 3. for metadata, requires the API origin. GitHub uses redirects within the API origin for renamed repositories;
 4. sends `Authorization: Bearer <token>` only when the URL's scheme, host and port equal the API origin.
 
@@ -180,7 +185,7 @@ holo's own target is `std::env::current_exe()`. On Linux that reads `/proc/self/
 
 - **Order.** holo first. An error for holo, or a rate limit, returns it, and the binary exits with 1. Each plugin then runs in name order, in its own step. An error is logged with `error!("plugin `<name>`: {err:#}")`, and holo moves on to the next plugin.
 - **Exit code.** `run_update` returns the exit code: 1 when any plugin failed, otherwise 0.
-- **`--check`.** It runs the metadata step only.
+- **`--check`.** It runs the metadata step only. A broken plugin prints `<name>  broken`.
 
 ### Complexity and errors
 
@@ -205,7 +210,8 @@ The release flow is split into one function per step: metadata, version decision
 
 **End-to-end tests in `crates/holo/tests/cli.rs`:**
 - **Servers.** A small HTTP/1.1 server runs on `std::net::TcpListener` in a thread. It reads at most 16 KiB of request head, with a read timeout, answers with `Connection: close`, and records each request's path and headers. Two of them run on different ports, the API and the asset storage, and stop when the test drops them.
-- **Environment.** Every command gets a temporary `XDG_DATA_HOME`, and has the proxy variables removed.
+- **Environment.** Every command gets a temporary `XDG_DATA_HOME`. The proxy variables, `GITHUB_TOKEN` and `GH_TOKEN` are removed, so an ambient token can't change a test.
+- **Release profile.** The update and plugin tests are compiled only under `#[cfg(debug_assertions)]`. A release build ignores `HOLO_GITHUB_API`, so those tests could otherwise reach the real GitHub.
 - **Self-update.** Tests that replace holo run a copy of the built `holo`. These copies are made once, in the same `OnceLock` that writes the fake programs, before any test spawns a process. That avoids the `ETXTBSY` race that the suite already documents.
 - **Archives.** A test archive holds a shell script as the binary, so a test can check that the new file is in place and runs.
 - **Read-only directory.** This test is skipped when a probe file can be written despite mode 0555, as when it runs as root.
