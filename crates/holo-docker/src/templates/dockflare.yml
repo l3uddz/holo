@@ -1,0 +1,123 @@
+# __NAME__: created by `holo docker new --template dockflare`. Edit freely.
+#
+# Dockflare turns container labels into the routes of a Cloudflare tunnel,
+# and cloudflared runs that tunnel. Dockflare runs in external mode: it starts
+# no containers, and reads Docker only through a proxy that allows a few
+# read-only calls.
+#
+# Before `holo docker up`:
+#   1. Create a tunnel in the Cloudflare dashboard (Zero Trust > Networks >
+#      Tunnels, connector type cloudflared). Keep its token and its ID.
+#   2. Store them; holo asks for each value without echoing it:
+#        holo env set TUNNEL_TOKEN
+#        holo env set TUNNEL_ID
+#      Until both are stored, `holo docker up`, `config` and `down` stop for
+#      this whole stack with that hint. After removing one, store any value
+#      again before `holo docker down`.
+#   3. holo config set public_domain <domain>
+#   4. Make ${HOLO_DATA_DIR}/__NAME__ writable by uid:gid, also after a
+#      restore: chown -R <uid>:<gid> <data_dir>/__NAME__
+# Then run `holo docker up` and finish the setup wizard right away at
+# http://127.0.0.1:5000 on this host, for example through
+# `ssh -L 5000:127.0.0.1:5000 <host>`. Whoever reaches it first sets up
+# Dockflare, and you type your Cloudflare API token into it.
+#
+# At deploy time holo adds the holo.managed and holo.stack labels, attaches
+# cloudflared to the tunnel network (`holo config get tunnel_network`), and
+# creates missing bind-mount paths under ${HOLO_DATA_DIR}. To change this
+# service on one host only, put the changes in compose.local.yml next to this
+# file; holo merges it over this one.
+services:
+  "__NAME__":
+    image: "alplat/dockflare:3.1.6"
+    container_name: "__NAME__"
+    hostname: "__NAME__.internal"
+    restart: "unless-stopped"
+    # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
+    user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
+    environment:
+      TZ: "${HOLO_TIMEZONE:-UTC}"
+      USE_EXTERNAL_CLOUDFLARED: "true"
+      EXTERNAL_TUNNEL_ID: "${TUNNEL_ID:?run holo env set TUNNEL_ID}"
+      REDIS_URL: "redis://__NAME__-redis:6379/0"
+      DOCKER_HOST: "tcp://__NAME__-socket-proxy:2375"
+    volumes:
+      # Dockflare keeps its encrypted configuration and its key here.
+      - type: "bind"
+        source: "${HOLO_DATA_DIR}/__NAME__"
+        target: "/app/data"
+    ports:
+      # The setup wizard and UI, on this host only. Bind it more widely in
+      # compose.local.yml only after the wizard is done, or route it through
+      # the tunnel with the labels holo.ingress: "private" and
+      # holo.port: "5000".
+      - target: "5000"
+        published: "5000"
+        host_ip: "127.0.0.1"
+        protocol: "tcp"
+    # Not on the stack's network, so other services cannot reach the UI.
+    networks:
+      "__NAME___internal": {}
+      "__NAME___egress": {}
+    depends_on:
+      - "__NAME__-redis"
+      - "__NAME__-socket-proxy"
+
+  "__NAME__-redis":
+    image: "redis:7.4-alpine"
+    container_name: "__NAME__-redis"
+    restart: "unless-stopped"
+    # A cache that Dockflare rebuilds, so nothing is saved.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    networks:
+      "__NAME___internal": {}
+
+  "__NAME__-socket-proxy":
+    image: "wollomatic/socket-proxy:1.14.0"
+    container_name: "__NAME__-socket-proxy"
+    restart: "unless-stopped"
+    # uid 0 may open the root-owned socket without any capability. With the
+    # host's docker group ID, user "65534:<gid>" in compose.local.yml is
+    # stricter.
+    user: "0:0"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Only Dockflare may connect, and only to ping, version, events, the
+    # container list and one container's inspect data. Everything else is
+    # refused, including logs, file archives and every POST.
+    command:
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=__NAME__"
+      - "-allowGET=(/v1\\.[0-9]+)?/(_ping|version|events|containers/json|containers/[a-zA-Z0-9][a-zA-Z0-9_.-]*/json)"
+      - "-allowHEAD=(/v1\\.[0-9]+)?/_ping"
+      - "-watchdoginterval=3600"
+      - "-stoponwatchdog"
+      - "-shutdowngracetime=5"
+    volumes:
+      - type: "bind"
+        source: "/var/run/docker.sock"
+        target: "/var/run/docker.sock"
+        read_only: true
+    networks:
+      "__NAME___internal": {}
+
+  "__NAME__-cloudflared":
+    image: "cloudflare/cloudflared:2026.11.2"
+    container_name: "__NAME__-cloudflared"
+    restart: "unless-stopped"
+    command: ["tunnel", "--no-autoupdate", "run"]
+    environment:
+      # cloudflared reads the token from here, never from its command line.
+      TUNNEL_TOKEN: "${TUNNEL_TOKEN:?run holo env set TUNNEL_TOKEN}"
+    labels:
+      # holo attaches containers with this label to the tunnel network, and
+      # `holo docker up` warns when none of them runs.
+      holo.ingress.controller: "tunnel"
+
+networks:
+  # No route outside the host: only Dockflare reaches Redis and the proxy.
+  "__NAME___internal":
+    internal: true
+  # Dockflare's way to the Cloudflare API.
+  "__NAME___egress": {}

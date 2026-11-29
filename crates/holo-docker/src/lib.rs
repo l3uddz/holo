@@ -33,7 +33,7 @@ pub use crate::stacks::{StackArgs, run_stack};
 
 use crate::deploy::Deployment;
 use crate::ingress::Kind;
-use crate::scaffold::Ingress;
+use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::{Group, Stack};
 use crate::target::{Selected, Target};
 
@@ -68,7 +68,8 @@ enum DockerCommand {
         /// Service name or `group/name`
         service: String,
     },
-    /// Create a service from holo's template
+    /// Create a service from holo's template or a built-in one
+    #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
         /// Group to create it in
         group: Group,
@@ -76,7 +77,10 @@ enum DockerCommand {
         name: String,
         /// Container image, such as nginx:1.27
         #[arg(long)]
-        image: String,
+        image: Option<String>,
+        /// Create it from a built-in template instead of an image
+        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "port"])]
+        template: Option<Template>,
         /// Route it publicly through the Cloudflare tunnel (needs --port)
         #[arg(long, conflicts_with = "private", requires = "port")]
         public: bool,
@@ -113,11 +117,20 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             group,
             name,
             image,
+            template,
             public,
             private,
             port,
         } => {
-            let ingress = ingress_option(*public, *private, *port)?;
+            let source = match (image, template) {
+                (Some(image), _) => Source::Image {
+                    image,
+                    ingress: ingress_option(*public, *private, *port)?,
+                },
+                (None, Some(template)) => Source::Template(*template),
+                // clap requires one of them.
+                (None, None) => bail!("holo docker new needs --image or --template"),
+            };
             let stack = single(selected)?;
             if let Some(other) = stacks::services_elsewhere(config, &stack).get(name.as_str()) {
                 bail!(
@@ -125,7 +138,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                      share their networks, so service names must be unique"
                 );
             }
-            new_service(&stack, *group, name, image, ingress)
+            new_service(&stack, *group, name, source)
         }
     }
 }
@@ -143,19 +156,31 @@ fn ingress_option(public: bool, private: bool, port: Option<u16>) -> Result<Opti
     Ok(port.map(|port| Ingress { kind, port }))
 }
 
-fn new_service(
-    stack: &Stack,
-    group: Group,
-    name: &str,
-    image: &str,
-    ingress: Option<Ingress>,
-) -> Result<()> {
-    let path = scaffold::create(stack, group, name, image, ingress)?;
+fn new_service(stack: &Stack, group: Group, name: &str, source: Source<'_>) -> Result<()> {
+    let path = scaffold::create(stack, group, name, source)?;
     info!(
         "created {}; review it, then run `holo docker up`",
         path.display()
     );
+    if let Source::Template(Template::Dockflare) = source {
+        dockflare_next_steps(name);
+    }
     Ok(())
+}
+
+/// What the user does after creating a Dockflare service. Names commands
+/// and variables only, never a value.
+fn dockflare_next_steps(name: &str) {
+    info!("next steps for {name}:");
+    info!("  1. create a tunnel in the Cloudflare dashboard and keep its token and ID");
+    info!("  2. run `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`");
+    info!("  3. run `holo config set public_domain <domain>`");
+    info!("  4. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
+    info!("  5. run `holo docker up`");
+    info!(
+        "  6. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
+         through `ssh -L 5000:127.0.0.1:5000 <host>`"
+    );
 }
 
 impl DockerCommand {

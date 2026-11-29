@@ -1248,6 +1248,89 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 }
 
 #[test]
+fn docker_new_creates_a_service_from_the_dockflare_template() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "dockflare",
+            "--template",
+            "dockflare",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("created "))
+        .stderr(predicate::str::contains("holo env set TUNNEL_TOKEN"))
+        .stderr(predicate::str::contains("holo env set TUNNEL_ID"))
+        .stderr(predicate::str::contains("holo config set public_domain"))
+        .stderr(predicate::str::contains("holo docker up"))
+        .stderr(predicate::str::contains("127.0.0.1:5000"));
+    let compose = fx.read("stack/core/dockflare/compose.yml");
+    assert!(
+        compose.contains("\n  \"dockflare-cloudflared\":\n"),
+        "{compose}"
+    );
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   core/dockflare"));
+
+    // The name checks still apply.
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "app",
+            "dockflare",
+            "--template",
+            "dockflare",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists"));
+}
+
+#[test]
+fn docker_new_needs_exactly_one_of_image_and_template() {
+    let fx = Fixture::new();
+    let cases: [(&[&str], &[&str]); 6] = [
+        (&[], &["--image", "--template"]),
+        (
+            &["--template", "dockflare", "--image", "nginx:1.27"],
+            &["--image", "--template"],
+        ),
+        (
+            &["--template", "dockflare", "--public"],
+            &["--template", "--public"],
+        ),
+        (
+            &["--template", "dockflare", "--private"],
+            &["--template", "--private"],
+        ),
+        (
+            &["--template", "dockflare", "--port", "5000"],
+            &["--template", "--port"],
+        ),
+        (&["--template", "caddy"], &["dockflare"]),
+    ];
+    for (extra, names) in cases {
+        let mut assert = fx
+            .holo()
+            .args(["docker", "new", "core", "proxy"])
+            .args(extra)
+            .assert()
+            .code(2);
+        for name in names {
+            assert = assert.stderr(predicate::str::contains(*name));
+        }
+        assert!(!fx.path("stack/core/proxy").exists(), "{extra:?}");
+    }
+}
+
+#[test]
 fn service_names_must_be_unique_across_registered_stacks() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);

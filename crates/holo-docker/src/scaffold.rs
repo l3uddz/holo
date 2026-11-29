@@ -1,7 +1,8 @@
-//! `holo docker new`: create a service from holo's opinionated template.
+//! `holo docker new`: create a service from holo's opinionated template, or
+//! from a built-in template such as `dockflare`.
 //!
-//! The template follows holo's conventions so a new service deploys cleanly:
-//! it runs as the configured user, keeps its data under `data_dir`, and gets
+//! The templates follow holo's conventions so a new service deploys cleanly:
+//! they run as the configured user, keep data under `data_dir`, and get
 //! holo's labels and network at deploy time. The file is the user's to edit.
 
 use std::fs;
@@ -13,6 +14,31 @@ use crate::compose::yaml_string;
 use crate::files;
 use crate::ingress::Kind;
 use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
+
+/// A built-in template, chosen with `--template`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum Template {
+    /// Dockflare, Redis, a Docker socket proxy and cloudflared
+    Dockflare,
+}
+
+/// Placeholder in a built-in template for the service name.
+const NAME: &str = "__NAME__";
+
+/// The Dockflare template. Its only placeholder is [`NAME`].
+const DOCKFLARE: &str = include_str!("templates/dockflare.yml");
+
+/// What a new service is made from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Source<'a> {
+    /// holo's default template for one image, with an optional route.
+    Image {
+        image: &'a str,
+        ingress: Option<Ingress>,
+    },
+    /// A built-in template.
+    Template(Template),
+}
 
 /// A tunnel route for a new service: who can reach it, and its port.
 #[derive(Debug, Clone, Copy)]
@@ -26,19 +52,20 @@ pub(crate) fn create(
     stack: &Stack,
     group: Group,
     name: &str,
-    image: &str,
-    ingress: Option<Ingress>,
+    source: Source<'_>,
 ) -> Result<PathBuf> {
     ensure!(
         is_dns_label(name),
         "service name `{name}` must be a lowercase DNS label: 1 to 63 lowercase letters, \
          digits and '-', starting and ending with a letter or digit"
     );
-    ensure!(
-        is_image_reference(image),
-        "`{image}` is not an image reference such as nginx:1.27, \
-         ghcr.io/owner/app:v1 or registry:5000/app@sha256:<digest>"
-    );
+    if let Source::Image { image, .. } = source {
+        ensure!(
+            is_image_reference(image),
+            "`{image}` is not an image reference such as nginx:1.27, \
+             ghcr.io/owner/app:v1 or registry:5000/app@sha256:<digest>"
+        );
+    }
     // Service names are unique across groups: Compose would merge the two.
     for existing in Group::ALL {
         let dir = stack.root().join(existing.as_str()).join(name);
@@ -50,7 +77,11 @@ pub(crate) fn create(
     let dir = stack.root().join(group.as_str()).join(name);
     fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
     let path = dir.join(SERVICE_FILE);
-    files::write_atomic(&path, &render(group, name, image, ingress))?;
+    let contents = match source {
+        Source::Image { image, ingress } => render(group, name, image, ingress),
+        Source::Template(Template::Dockflare) => DOCKFLARE.replace(NAME, name),
+    };
+    files::write_atomic(&path, &contents)?;
     Ok(path)
 }
 
@@ -146,6 +177,10 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
+    fn image(image: &str, ingress: Option<Ingress>) -> Source<'_> {
+        Source::Image { image, ingress }
+    }
+
     fn empty_stack() -> (TempDir, Stack) {
         let tmp = TempDir::new().unwrap();
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
@@ -156,7 +191,13 @@ mod tests {
     fn creates_a_service_from_the_template() {
         let (tmp, stack) = empty_stack();
 
-        let path = create(&stack, Group::App, "whoami", "traefik/whoami:v1.10", None).unwrap();
+        let path = create(
+            &stack,
+            Group::App,
+            "whoami",
+            image("traefik/whoami:v1.10", None),
+        )
+        .unwrap();
 
         assert_eq!(path, tmp.path().join("app/whoami/compose.yml"));
         let text = fs::read_to_string(&path).unwrap();
@@ -181,30 +222,120 @@ mod tests {
             kind: Kind::Public,
             port: 8080,
         };
-        let path = create(&stack, Group::App, "web", "nginx", Some(ingress)).unwrap();
+        let path = create(&stack, Group::App, "web", image("nginx", Some(ingress))).unwrap();
         let text = fs::read_to_string(path).unwrap();
         assert!(text.contains(
             "    restart: unless-stopped\n    labels:\n      # Tunnel route through Dockflare"
         ));
         assert!(text.contains("      holo.ingress: \"public\"\n      holo.port: \"8080\"\n"));
 
-        let path = create(&stack, Group::App, "plain", "nginx", None).unwrap();
+        let path = create(&stack, Group::App, "plain", image("nginx", None)).unwrap();
         assert!(!fs::read_to_string(path).unwrap().contains("labels:"));
     }
 
     #[test]
     fn refuses_to_overwrite_an_existing_service() {
         let (_tmp, stack) = empty_stack();
-        create(&stack, Group::Core, "redis", "redis:7", None).unwrap();
-        let err = create(&stack, Group::Core, "redis", "redis:8", None).unwrap_err();
+        create(&stack, Group::Core, "redis", image("redis:7", None)).unwrap();
+        let err = create(&stack, Group::Core, "redis", image("redis:8", None)).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]
     fn refuses_a_name_used_in_the_other_group() {
         let (_tmp, stack) = empty_stack();
-        create(&stack, Group::Core, "web", "redis", None).unwrap();
-        assert!(create(&stack, Group::App, "web", "nginx", None).is_err());
+        create(&stack, Group::Core, "web", image("redis", None)).unwrap();
+        assert!(create(&stack, Group::App, "web", image("nginx", None)).is_err());
+    }
+
+    fn dockflare(name: &str) -> String {
+        let (_tmp, stack) = empty_stack();
+        let path = create(
+            &stack,
+            Group::Core,
+            name,
+            Source::Template(Template::Dockflare),
+        )
+        .unwrap();
+        assert_eq!(path, stack.root().join(format!("core/{name}/compose.yml")));
+        fs::read_to_string(path).unwrap()
+    }
+
+    #[test]
+    fn dockflare_template_names_its_services_after_the_service() {
+        for name in ["dockflare", "tunnel"] {
+            let text = dockflare(name);
+            assert!(!text.contains(NAME), "{name}");
+            for service in ["", "-redis", "-socket-proxy", "-cloudflared"] {
+                let quoted = format!("\"{name}{service}\"");
+                assert!(
+                    text.contains(&format!("\n  {quoted}:\n")),
+                    "{name}{service}"
+                );
+                assert!(
+                    text.contains(&format!("    container_name: {quoted}\n")),
+                    "{name}{service}"
+                );
+            }
+            assert!(text.contains(&format!("\n  \"{name}_internal\":\n    internal: true\n")));
+            assert!(text.contains(&format!("      - \"-allowfrom={name}\"\n")));
+            assert!(text.starts_with(&format!(
+                "# {name}: created by `holo docker new --template dockflare`."
+            )));
+        }
+    }
+
+    #[test]
+    fn dockflare_template_pins_images_and_uses_no_named_volumes() {
+        let text = dockflare("dockflare");
+        let images: Vec<&str> = text
+            .lines()
+            .filter_map(|line| line.trim().strip_prefix("image: "))
+            .collect();
+        assert_eq!(images.len(), 4);
+        for image in images {
+            assert!(
+                !image.ends_with(":latest\"") && !image.ends_with(":stable\""),
+                "{image}"
+            );
+            assert!(image.trim_matches('"').contains(':'), "{image}");
+        }
+        assert!(!text.lines().any(|line| line == "volumes:"));
+    }
+
+    #[test]
+    fn dockflare_template_requires_the_tunnel_variables() {
+        let text = dockflare("dockflare");
+        assert!(
+            text.contains("TUNNEL_TOKEN: \"${TUNNEL_TOKEN:?run holo env set TUNNEL_TOKEN}\"\n")
+        );
+        assert!(
+            text.contains("EXTERNAL_TUNNEL_ID: \"${TUNNEL_ID:?run holo env set TUNNEL_ID}\"\n")
+        );
+        // The token only ever appears in cloudflared's environment.
+        assert_eq!(text.matches("${TUNNEL_TOKEN").count(), 1);
+        let command = text.find("command: [\"tunnel\"").unwrap();
+        assert!(!text[command..].lines().next().unwrap().contains("TOKEN"));
+    }
+
+    #[test]
+    fn dockflare_template_keeps_the_ui_on_loopback_and_off_the_stack_network() {
+        let text = dockflare("dockflare");
+        assert!(text.contains("        host_ip: \"127.0.0.1\"\n"));
+        assert!(!text.contains("HOLO_LAN_IP"));
+        assert!(!text.contains("default:"));
+        assert!(text.contains("    labels:\n      # holo attaches"));
+        assert!(text.contains("      holo.ingress.controller: \"tunnel\"\n"));
+    }
+
+    #[test]
+    fn templates_share_the_name_checks() {
+        let (_tmp, stack) = empty_stack();
+        let source = Source::Template(Template::Dockflare);
+        assert!(create(&stack, Group::Core, "web_ui", source).is_err());
+        create(&stack, Group::App, "dockflare", image("nginx", None)).unwrap();
+        let err = create(&stack, Group::Core, "dockflare", source).unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
     }
 
     #[test]
@@ -232,11 +363,11 @@ mod tests {
             "", "Web", "-web", "web-", "web_ui", "we b", "a/b", "a.b", &long,
         ] {
             assert!(
-                create(&stack, Group::App, name, "nginx", None).is_err(),
+                create(&stack, Group::App, name, image("nginx", None)).is_err(),
                 "{name}"
             );
         }
-        assert!(create(&stack, Group::App, "web", "", None).is_err());
-        assert!(create(&stack, Group::App, "web", "nginx latest", None).is_err());
+        assert!(create(&stack, Group::App, "web", image("", None)).is_err());
+        assert!(create(&stack, Group::App, "web", image("nginx latest", None)).is_err());
     }
 }

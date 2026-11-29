@@ -51,7 +51,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
 ## 4. The Dockflare template
 
-- [ ] 4.1 Add `--template <template>` to `holo docker new` in `crates/holo-docker/src/lib.rs`, with a clap `ValueEnum` whose one value is `dockflare`, defined in `scaffold.rs`.
+- [x] 4.1 Add `--template <template>` to `holo docker new` in `crates/holo-docker/src/lib.rs`, with a clap `ValueEnum` whose one value is `dockflare`, defined in `scaffold.rs`.
   - `--image` and `--template` form a required group that allows one of them.
   - `--template` conflicts with `--public`, `--private` and `--port`.
   - Pass the image or the template to `scaffold::create`, so the name and collision checks stay shared.
@@ -64,7 +64,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
   Each case exits with code 2 and creates nothing. Verify with `cargo test -p holo --test cli`. Commit: `feat(docker): add a template option to holo docker new`
 
-- [ ] 4.2 Add `crates/holo-docker/src/templates/dockflare.yml`, as the `service-management` delta spec and design.md describe, with `__NAME__` as the only placeholder. It holds:
+- [x] 4.2 Add `crates/holo-docker/src/templates/dockflare.yml`, as the `service-management` delta spec and design.md describe, with `__NAME__` as the only placeholder. It holds:
   - the four services, with pinned tags from tasks 1.1 and 1.3, every value quoted, and no named volumes;
   - external mode, run as `${HOLO_UID}:${HOLO_GID}`, the `/app/data` bind mount, and the UI port in long syntax;
   - the `<name>_internal` network with `internal: true`, and `<name>_egress`;
