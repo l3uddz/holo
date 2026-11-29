@@ -35,7 +35,7 @@
 
   Verify with `cargo test -p holo-update`. Commit: `feat(update): add the GitHub release client`
 
-- [ ] 2.2 Add `mise run build-musl`, make `ci` depend on it, and add it as a job to `.github/workflows/ci.yml`.
+- [x] 2.2 Add `mise run build-musl`, make `ci` depend on it, and add it as a job to `.github/workflows/ci.yml`.
   - Install `musl-tools` with `apt-get` in that job and in `release.yml`.
   - List it in the README's developer section.
   - Run `mise run dist` once to confirm that the release archive still builds.

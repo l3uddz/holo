@@ -54,7 +54,17 @@ depends = ["fmt:check", "lint", "doc", "typos", "actionlint"]
 
 [tasks.ci]
 description = "Everything CI runs"
-depends = ["check", "test", "deny", "msrv"]
+depends = ["check", "test", "deny", "msrv", "build-musl"]
+
+[tasks.build-musl]
+description = "Check the static musl build of the release target"
+# ring compiles C code, which needs x86_64-linux-musl-gcc from musl-tools.
+run = '''
+set -eu
+target=x86_64-unknown-linux-musl
+rustup target add "$target" >/dev/null
+cargo build --locked --target "$target" -p holo
+'''
 
 [tasks.build]
 description = "Build an optimized binary"
