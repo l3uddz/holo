@@ -33,7 +33,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
   - `funnel` as the unknown intent, in place of `direct` in the existing test.
 
   Verify with `cargo test -p holo-docker`. Commit: `feat(docker): plan direct routes through caddy`
-- [ ] 3.2 In `crates/holo-docker/src/deploy.rs`, create `direct_network` on `up` when the plan uses it, after the tunnel network, looked up by exact name in the one `docker network ls` output, and each name only once. Run the controller check once for each kind with a wired route, tunnel first, with a warning that names the label.
+- [x] 3.2 In `crates/holo-docker/src/deploy.rs`, create `direct_network` on `up` when the plan uses it, after the tunnel network, looked up by exact name in the one `docker network ls` output, and each name only once. Run the controller check once for each kind with a wired route, tunnel first, with a warning that names the label.
 
   Add end-to-end tests in `crates/holo/tests/cli.rs`:
   - `up` with one direct service creates `holo_direct` and runs only the direct `docker ps` check;

@@ -1222,6 +1222,93 @@ fn docker_up_only_warns_when_the_controller_check_fails() {
     assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
 }
 
+const DIRECT_MEDIA: &str = r#"{"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
+
+const NO_DIRECT_CONTROLLER: &str = "found no running container with the label \
+     holo.ingress.controller=direct, which serves direct routes";
+
+const BOTH_KINDS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"networks":{"default":null}},"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
+
+#[test]
+fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "direct route for media: media.example.com (direct)",
+        ))
+        .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER))
+        .stderr(predicate::str::contains(NO_CONTROLLER).not());
+    assert!(
+        fx.read("stack/compose.auto.ingress.yml")
+            .contains("      holo.caddy.reverse_proxy: \"{{upstreams 32400}}\"\n")
+    );
+    assert_eq!(
+        fx.read("docker.log"),
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         network ls --format {{.Name}}\n\
+         network create --label holo.managed=true holo_direct\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
+         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n\
+         image prune -a -f\n"
+    );
+}
+
+#[test]
+fn docker_up_checks_both_controllers_in_order() {
+    let fx = ingress_fixture(BOTH_KINDS);
+    fx.holo().args(["docker", "up"]).assert().success();
+    let log = fx.read("docker.log");
+    let tunnel = log
+        .find("network create --label holo.managed=true holo_tunnel\n")
+        .unwrap();
+    let direct = log
+        .find("network create --label holo.managed=true holo_direct\n")
+        .unwrap();
+    assert!(tunnel < direct, "{log}");
+    let tunnel = log
+        .find("ps --filter label=holo.ingress.controller=tunnel")
+        .unwrap();
+    let direct = log
+        .find("ps --filter label=holo.ingress.controller=direct")
+        .unwrap();
+    assert!(tunnel < direct, "{log}");
+}
+
+#[test]
+fn docker_up_creates_a_shared_network_once() {
+    let fx = ingress_fixture(BOTH_KINDS);
+    fx.set("tunnel_network", "holo_edge");
+    fx.set("direct_network", "holo_edge");
+    fx.holo().args(["docker", "up"]).assert().success();
+    let log = fx.read("docker.log");
+    assert_eq!(log.matches("network create").count(), 1, "{log}");
+    assert!(log.contains("network create --label holo.managed=true holo_edge\n"));
+}
+
+#[test]
+fn docker_up_attaches_caddy_and_creates_the_direct_network() {
+    let fx = ingress_fixture(
+        r#"{"caddy":{"labels":{"holo.ingress.controller":"direct"},"networks":{"caddy_internal":null}}}"#,
+    );
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(
+        fx.read("stack/compose.auto.ingress.yml")
+            .ends_with("  \"caddy\":\n    networks:\n      holo_direct: {}\n")
+    );
+    let log = fx.read("docker.log");
+    assert!(log.contains("network create --label holo.managed=true holo_direct\n"));
+    assert!(!log.contains("\nps "), "{log}");
+
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert_eq!(fx.read("docker.log").matches("network").count(), 2);
+}
+
 #[test]
 fn docker_up_checks_for_a_controller_only_when_it_wires_routes() {
     for services in [

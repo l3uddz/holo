@@ -34,15 +34,17 @@ pub(crate) struct Deployment<'a> {
 }
 
 /// What the ingress file wires, as far as `up` needs to know.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default)]
 struct Wired {
-    /// A service joins the tunnel network, so `up` must create it.
-    tunnel_network: bool,
-    /// At least one tunnel route was wired.
-    routes: bool,
+    /// The networks services join under their own key, so `up` must create
+    /// them.
+    networks: Vec<Net>,
+    /// The networks with at least one wired route, whose controller `up`
+    /// checks for.
+    routes: Vec<Net>,
 }
 
-/// The preferences tunnel routes depend on.
+/// The preferences routes depend on.
 struct IngressPrefs {
     domain: Option<String>,
     lan_ip: Option<String>,
@@ -53,6 +55,14 @@ struct IngressPrefs {
 }
 
 impl IngressPrefs {
+    /// The name of `net`, from its preference.
+    fn network(&self, net: Net) -> &str {
+        match net {
+            Net::Tunnel => &self.tunnel_network,
+            Net::Direct => &self.direct_network,
+        }
+    }
+
     fn new(config: &Config) -> Self {
         let get = |key| config.get(key).map(str::to_owned);
         Self {
@@ -146,7 +156,7 @@ impl<'a> Deployment<'a> {
         self.warn_about_env_conflicts(&dotenv);
         self.generate()?;
         let wired = self.prepare_host()?;
-        self.ensure_networks(wired.tunnel_network)?;
+        self.ensure_networks(&wired.networks)?;
         self.login(&dotenv)?;
 
         info!("pulling images");
@@ -154,8 +164,8 @@ impl<'a> Deployment<'a> {
 
         info!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"])?;
-        if wired.routes {
-            self.check_controller();
+        for net in wired.routes {
+            self.check_controller(net);
         }
 
         info!("pruning unused images");
@@ -299,19 +309,23 @@ impl<'a> Deployment<'a> {
             .collect())
     }
 
-    /// Creates `docker_network`, and the tunnel network when `tunnel` is
-    /// set, unless a network with exactly that name exists. Listing names
-    /// (rather than inspecting) tells "missing" apart from Docker being
-    /// unreachable, which is an error, and never matches by ID prefix.
-    fn ensure_networks(&self, tunnel: bool) -> Result<()> {
+    /// Creates `docker_network`, then each network of `nets`, unless a
+    /// network with exactly that name exists, and each name only once.
+    /// Listing names (rather than inspecting) tells "missing" apart from
+    /// Docker being unreachable, which is an error, and never matches by ID
+    /// prefix.
+    fn ensure_networks(&self, nets: &[Net]) -> Result<()> {
         let names = Cmd::new("docker", ["network", "ls", "--format", "{{.Name}}"])
             .envs(&self.env)
             .output(self.stack.root())?;
         let existing: BTreeSet<&str> = names.lines().collect();
 
         let mut wanted = vec![self.network.as_str()];
-        if tunnel {
-            wanted.push(self.ingress.tunnel_network.as_str());
+        for net in nets {
+            let name = self.ingress.network(*net);
+            if !wanted.contains(&name) {
+                wanted.push(name);
+            }
         }
         for network in wanted {
             if existing.contains(network) {
@@ -345,8 +359,11 @@ impl<'a> Deployment<'a> {
         compose::check_default_network(&config)?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
-            tunnel_network: plan.uses(Net::Tunnel),
-            routes: plan.routes_on(Net::Tunnel),
+            networks: Net::ALL.into_iter().filter(|net| plan.uses(*net)).collect(),
+            routes: Net::ALL
+                .into_iter()
+                .filter(|net| plan.routes_on(*net))
+                .collect(),
         };
 
         info!(
@@ -357,10 +374,12 @@ impl<'a> Deployment<'a> {
         Ok(wired)
     }
 
-    /// Warns when no running container is labelled as a tunnel controller,
-    /// on any stack. It never fails `up`: the routes are wired either way.
-    fn check_controller(&self) {
-        let filter = format!("label={}={}", ingress::CONTROLLER, Net::Tunnel.as_str());
+    /// Warns when no running container, on any stack, is labelled as the
+    /// controller of `net`. It never fails `up`: the routes are wired either
+    /// way.
+    fn check_controller(&self, net: Net) {
+        let kind = net.as_str();
+        let filter = format!("label={}={kind}", ingress::CONTROLLER);
         let cmd = Cmd::new(
             "docker",
             [
@@ -375,13 +394,12 @@ impl<'a> Deployment<'a> {
         );
         match cmd.envs(&self.env).output(self.stack.root()) {
             Ok(ids) if ids.trim().is_empty() => warn!(
-                "found no running container with the label {}={}, which serves tunnel \
-                 routes; see the README on tunnel controllers",
+                "found no running container with the label {}={kind}, which serves {kind} \
+                 routes; see the README on {kind} controllers",
                 ingress::CONTROLLER,
-                Net::Tunnel.as_str()
             ),
-            Ok(_) => debug!("a tunnel controller is running"),
-            Err(err) => warn!("could not check for a tunnel controller: {err:#}"),
+            Ok(_) => debug!("a {kind} controller is running"),
+            Err(err) => warn!("could not check for a {kind} controller: {err:#}"),
         }
     }
 
