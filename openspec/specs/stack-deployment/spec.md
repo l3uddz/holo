@@ -31,6 +31,16 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
 - **WHEN** `docker compose pull` fails
 - **THEN** holo stops, runs no later step, and exits with a failure code
 
+### Requirement: Docker output on stderr
+
+holo SHALL send the output of the `docker` commands it runs to deploy, stop or check a stack to stderr, so that stdout holds only command results.
+
+#### Scenario: Image prune output
+
+- **GIVEN** `docker image prune` prints `Total reclaimed space: 0B`
+- **WHEN** the user runs `holo docker up`
+- **THEN** the line appears on stderr, and stdout stays empty
+
 ### Requirement: Host checks are optional on up
 
 When `up` cannot read the resolved configuration in step 2, holo SHALL warn, skip the network check and the bind-mount paths, and continue with step 3. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.

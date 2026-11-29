@@ -25,6 +25,7 @@ case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "image prune"*) echo "Total reclaimed space: 0B" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *"config --format json"*)
     printf '{"services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
@@ -369,7 +370,9 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .args(["docker", "up"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("skipping GHCR login"));
+        .stdout("")
+        .stderr(predicate::str::contains("skipping GHCR login"))
+        .stderr(predicate::str::contains("Total reclaimed space: 0B"));
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
