@@ -30,7 +30,9 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 /// test's `resolved.json`; `ps` prints the test's `running`, which `stop`
 /// removes unless `stop-fails` exists; `image prune` fails with
 /// `prune-fails`; `up` appends to the local file with `touch-local`, and
-/// replaces `resolved.json` with `resolved-later.json` when that exists.
+/// replaces `resolved.json` with `resolved-later.json` when that exists,
+/// and Dockflare's `state.json` with `state-later.json`, as Dockflare
+/// would record the route it applied.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -44,6 +46,7 @@ case "$*" in
   *" up -d"*)
     [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/core/dockflare/compose.local.yml"
     [ -e "$HOLO_TEST_DIR/resolved-later.json" ] && mv "$HOLO_TEST_DIR/resolved-later.json" "$HOLO_TEST_DIR/resolved.json"
+    [ -e "$HOLO_TEST_DIR/state-later.json" ] && mv "$HOLO_TEST_DIR/state-later.json" "$HOLO_TEST_DIR/appdata/dockflare/state.json"
     true ;;
 esac
 "##;
@@ -346,6 +349,13 @@ impl Fixture {
             .args(["config", "set", "public_domain", "example.com"])
             .assert()
             .success();
+        // Never the host's own data directory, where a real Dockflare may
+        // keep its state.
+        fx.holo()
+            .args(["config", "set", "data_dir"])
+            .arg(fx.path("appdata"))
+            .assert()
+            .success();
         fx.holo()
             .args(["env", "set", "CLOUDFLARE_API_TOKEN"])
             .write_stdin(TOKEN)
@@ -392,6 +402,12 @@ impl Fixture {
                 "container_name": "dockflare",
                 "networks": {"dockflare_internal": {"aliases": ["ui"]}},
                 "ports": [{"target": 5000, "host_ip": "127.0.0.1", "published": "5000"}],
+                "volumes": [{
+                    "type": "bind",
+                    "source": self.path("appdata/dockflare"),
+                    "target": "/app/data",
+                }],
+                "environment": others.get("environment").cloned().unwrap_or_else(|| json!({"TZ": "UTC"})),
             }
         });
         if let Some(extra) = others.get("labels") {
@@ -880,4 +896,240 @@ fn masks_emails_in_login_method_names() {
         !err.contains(EMAIL) && !err.contains("you@example.org"),
         "{err}"
     );
+}
+
+// ------------------------------------------------------------- --group
+
+const STATE_TOKEN: &str = "state-token-s3cret";
+const AGENT_KEY: &str = "agent-key-s3cret";
+
+/// The route labels with the group `sso`.
+fn group_labels() -> Value {
+    json!({
+        "dockflare.access.groups": "sso",
+        "dockflare.access.policy": "",
+        "dockflare.access.custom_rules": "",
+        "dockflare.access.allowed_idps": "",
+    })
+}
+
+/// Dockflare's state, with the group `sso` allowing `emails`, the route's
+/// `rule` if any, and secrets that holo must never show.
+fn dockflare_state(emails: &[&str], rule: Option<Value>) -> String {
+    let include: Vec<Value> = emails
+        .iter()
+        .map(|e| json!({"email": {"email": e}}))
+        .collect();
+    let mut rules = json!({"wiki.example.com|": {"access_policy_type": "custom"}});
+    if let Some(rule) = rule {
+        rules[format!("{HOST}|")] = rule;
+    }
+    json!({
+        "state_schema_version": 3,
+        "agent_cf_token": STATE_TOKEN,
+        "agents": {"a1": {"api_key": AGENT_KEY}},
+        "access_groups": {
+            "sso": {
+                "id": "sso",
+                "display_name": "SSO",
+                "allowed_idps": [],
+                "policies": [
+                    {"name": "Allow defined users", "decision": "allow", "include": include},
+                    {"name": "Default Deny", "decision": "deny", "include": [{"everyone": {}}]}
+                ]
+            }
+        },
+        "managed_rules": rules
+    })
+    .to_string()
+}
+
+/// The rule Dockflare records once it applied the group to its app.
+fn applied() -> Value {
+    json!({
+        "access_policy_type": "group",
+        "access_group_id": ["sso"],
+        "access_app_id": format!("id-DockFlare-{HOST}"),
+        "access_policy_ui_override": false
+    })
+}
+
+/// A fixture for `--group sso`: the resolved group labels, the group in
+/// Dockflare's state, and the rule Dockflare records on deployment. Its
+/// application offers every login method and ends with a deny.
+fn group_fixture() -> Fixture {
+    let fx = Fixture::new();
+    fx.resolve(&json!({"labels": group_labels()}));
+    fx.write(
+        "appdata/dockflare/state.json",
+        &dockflare_state(&[EMAIL], None),
+    );
+    fx.write(
+        "state-later.json",
+        &dockflare_state(&[EMAIL], Some(applied())),
+    );
+    fx.server.with(|cf| {
+        let mut dockflare = app(&format!("DockFlare-{HOST}"), HOST, &[], &[EMAIL]);
+        dockflare["policies"][0]["precedence"] = json!(1);
+        dockflare["policies"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"name": "Default Deny", "decision": "deny", "include": [{"everyone": {}}], "precedence": 2}));
+        cf.dockflare_app = Some(dockflare);
+    });
+    fx
+}
+
+#[test]
+fn sets_up_the_route_with_a_group_then_checks() {
+    let fx = group_fixture();
+    let err = succeeds(&mut fx.access(&["--group", "sso", "--yes"]));
+    assert!(
+        err.contains("Dockflare group `sso`")
+            && err.contains("verified: dockflare.example.com asks for the Cloudflare Access login"),
+        "{err}"
+    );
+    assert_eq!(
+        fx.local().unwrap(),
+        "services:\n  \"dockflare\":\n    labels:\n      \"dockflare.enable\": \"true\"\n      \
+         \"dockflare.access.groups\": \"sso\"\n      \"dockflare.access.policy\": \"\"\n      \
+         \"dockflare.access.custom_rules\": \"\"\n      \"dockflare.access.allowed_idps\": \"\"\n"
+    );
+    let posts = fx.server.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0]["allowed_idps"], json!(["idp-1"]));
+    assert!(!fx.docker_log().contains("stop"));
+
+    let err = succeeds(&mut fx.access(&["--group", "sso", "--check"]));
+    assert!(err.contains("verified: dockflare.example.com"), "{err}");
+}
+
+#[test]
+fn checks_a_custom_route_against_a_group_without_waiting() {
+    let fx = Fixture::new();
+    first_run(&fx);
+    fx.write(
+        "appdata/dockflare/state.json",
+        &dockflare_state(&[EMAIL], None),
+    );
+    let err = succeeds(&mut fx.access(&["--group", "sso", "--check"]));
+    assert!(
+        err.contains("plan: set the route's labels")
+            && err.contains("not verified: the route does not use the group yet"),
+        "{err}"
+    );
+}
+
+#[test]
+fn refuses_a_group_option_before_any_request() {
+    let fx = group_fixture();
+    for (extra, part) in [
+        (
+            &["--group", "sso", "--login", "google"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--group", "public-default-bypass"][..],
+            "Dockflare's own groups",
+        ),
+        (&["--group", "SSO"][..], "lowercase letters"),
+    ] {
+        let err = fails(&mut fx.access(extra));
+        assert!(err.contains(part), "{extra:?}: {err}");
+    }
+    assert_eq!(fx.server.requests().len(), 0);
+}
+
+#[test]
+fn refuses_a_group_that_dockflare_cannot_apply_safely() {
+    let other = json!({"access_policy_type": "custom", "access_app_id": "id-wiki"});
+    let overridden = json!({"access_policy_ui_override": true});
+    let mut bypass: Value = serde_json::from_str(&dockflare_state(&[EMAIL], None)).unwrap();
+    bypass["access_groups"]["sso"]["policies"][0]["decision"] = json!("bypass");
+    let cases = [
+        (None, "finish Dockflare's setup wizard"),
+        (
+            Some(dockflare_state(&[EMAIL], None).replace("\"sso\":", "\"home\":")),
+            "no access group `sso`",
+        ),
+        (Some(bypass.to_string()), "decision `bypass`"),
+        (
+            Some(dockflare_state(&[EMAIL, "you@example.com"], None)),
+            "other people",
+        ),
+        (
+            Some(dockflare_state(&[EMAIL], Some(overridden))),
+            "set in Dockflare's UI",
+        ),
+        (
+            Some(dockflare_state(&[EMAIL], Some(other))),
+            "names the Access application id-wiki",
+        ),
+    ];
+    for (state, part) in cases {
+        let fx = group_fixture();
+        fx.server.with(|cf| {
+            cf.account_apps
+                .push(app("wiki", "wiki.example.com", &["idp-1"], &[EMAIL]));
+        });
+        let file = fx.path("appdata/dockflare/state.json");
+        match state {
+            Some(state) => fs::write(&file, state).unwrap(),
+            None => fs::remove_file(&file).unwrap(),
+        }
+        let err = fails(&mut fx.access(&["--group", "sso", "--yes"]));
+        assert!(err.contains(part), "{part}: {err}");
+        assert!(!err.contains("you@example.com"), "{err}");
+        assert_eq!(fx.server.posts().len(), 0, "{part}");
+        assert!(!fx.docker_log().contains(" up -d"), "{part}");
+        assert_eq!(fx.local(), None, "{part}");
+    }
+}
+
+#[test]
+fn refuses_a_state_file_holo_did_not_read() {
+    let fx = group_fixture();
+    fx.resolve(
+        &json!({"labels": group_labels(), "environment": {"STATE_FILE_PATH": "/app/data/x.json"}}),
+    );
+    let err = fails(&mut fx.access(&["--group", "sso", "--yes"]));
+    assert!(
+        err.contains("STATE_FILE_PATH") && err.contains("started nothing"),
+        "{err}"
+    );
+    assert!(!fx.docker_log().contains(" up -d"));
+}
+
+#[test]
+fn stops_the_ui_when_the_group_changes_during_the_run() {
+    let fx = group_fixture();
+    fx.write(
+        "state-later.json",
+        &dockflare_state(&[EMAIL, "you@example.com"], Some(applied())),
+    );
+    let err = fails(&mut fx.access(&["--group", "sso", "--yes"]));
+    assert!(
+        err.contains("group `sso` changed during the run") && err.contains("holo stopped the UI"),
+        "{err}"
+    );
+    assert!(!err.contains("you@example.com"), "{err}");
+}
+
+#[test]
+fn keeps_dockflares_secrets_out_of_the_output() {
+    let fx = group_fixture();
+    let output = fx
+        .access(&["--group", "sso", "--yes"])
+        .arg("-vv")
+        .output()
+        .unwrap();
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert!(output.status.success(), "{all}");
+    for secret in [EMAIL, TOKEN, STATE_TOKEN, AGENT_KEY, IDP_SECRET] {
+        assert!(!all.contains(secret), "{secret} in {all}");
+    }
 }

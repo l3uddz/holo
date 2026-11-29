@@ -5,23 +5,26 @@
 //!
 //! No line names an email in clear, the token, or a `Location` value.
 
+use std::collections::BTreeSet;
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use holo_cloudflare::{Backstop, Client, Probe, Prober, Provider, Scope, Zone};
+use holo_cloudflare::{Backstop, Client, Policy, Probe, Prober, Provider, Scope, Zone};
 use holo_config::{Config, Key};
 use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::access_plan::{
-    self, Covered, Scan, Target, check_local_labels, check_new_backstop, check_resolved, cover,
-    dockflare_app_ready, expected_labels, mask_email, mask_emails, route_labels, scan,
+    self, Covered, Policies, Scan, Target, check_group, check_group_id, check_local_labels,
+    check_new_backstop, check_resolved, check_rule, check_state_mount, cover, dockflare_app_ready,
+    expected_labels, group_applied, mask_email, mask_emails, policy_rules, route_labels, scan,
     select_providers,
 };
 use crate::deploy::Deployment;
+use crate::dockflare_state;
 use crate::managed;
 use crate::overrides::{self, LabelWrite, Restored};
 use crate::stack::{Service, Stack};
@@ -34,6 +37,7 @@ pub(crate) struct Options<'a> {
     pub(crate) service: &'a str,
     pub(crate) emails: &'a [String],
     pub(crate) logins: &'a [String],
+    pub(crate) group: Option<&'a str>,
     pub(crate) check: bool,
     pub(crate) yes: bool,
 }
@@ -65,16 +69,36 @@ struct Run<'a> {
     providers: Vec<Provider>,
     target: Target,
     scan: Scan,
+    group: Option<Group>,
     timing: Timing,
+}
+
+/// The Dockflare group of `--group`, as holo read it before any change.
+struct Group {
+    id: String,
+    /// Dockflare's data directory of the service.
+    dir: PathBuf,
+    /// Its policies, which must not change during the run.
+    policies: Vec<Policy>,
+}
+
+impl Group {
+    fn state(&self, hostname: &str) -> Result<dockflare_state::State> {
+        dockflare_state::read(&self.dir.join(dockflare_state::FILE), &self.id, hostname)
+    }
 }
 
 /// Runs `holo docker access` on `stack`.
 pub(crate) fn run(stack: &Stack, config: &Config, options: &Options<'_>) -> Result<()> {
     let mut run = checks(stack, config, options)?;
-    let labels = route_labels(&run.target, &run.providers);
+    let policies = match &run.group {
+        Some(group) => Policies::Group(&group.id),
+        None => Policies::Custom(&run.providers),
+    };
+    let labels = route_labels(&run.target, policies);
     plan(&run, &labels)?;
     if options.check {
-        return check_only(&mut run);
+        return check_only(&mut run, &labels);
     }
     ensure!(
         options.yes || io::stdin().is_terminal(),
@@ -102,6 +126,9 @@ fn changed(created: bool) -> &'static str {
 
 fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
     let emails = access_plan::emails(options.emails)?;
+    if let Some(id) = options.group {
+        check_group_id(id)?;
+    }
     let service = stack.find(options.service)?;
     check_service(&service)?;
     let public_domain = config
@@ -116,9 +143,24 @@ fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Re
     let org = client.organization(&zone.account_id)?;
     target.org_warp = org.warp;
     let all = client.providers(&zone.account_id)?;
-    let providers = select_providers(&all, options.logins)?;
+    let (providers, group) = match options.group {
+        Some(id) => {
+            let dir = config.data_dir().join(service.name());
+            let state =
+                dockflare_state::read(&dir.join(dockflare_state::FILE), id, &target.hostname)?;
+            let providers = check_group(id, &state.policies, &target.emails, &all)?;
+            let group = Group {
+                id: id.to_owned(),
+                dir,
+                policies: state.policies,
+            };
+            (providers, Some((group, state.rule)))
+        }
+        None => (select_providers(&all, options.logins)?, None),
+    };
     target.providers = providers.iter().map(|p| p.id.clone()).collect();
     target.every_provider = all.iter().all(|p| target.providers.contains(&p.id));
+    let (group, rule) = group.unzip();
     let mut run = Run {
         stack,
         config,
@@ -129,9 +171,19 @@ fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Re
         providers,
         target,
         scan: Scan::default(),
+        group,
         timing: Timing::DEFAULT,
     };
-    run.scan = scan(&covering(&run)?, &run.target)?;
+    let (covered, listed) = listed(&run)?;
+    run.scan = scan(&covered, &run.target)?;
+    if run.group.is_some() {
+        check_rule(
+            rule.flatten().as_ref(),
+            run.scan.exact.as_deref(),
+            &listed,
+            &run.target.hostname,
+        )?;
+    }
     Ok(run)
 }
 
@@ -179,12 +231,19 @@ fn find_zone(client: &Client, hostname: &str, public_domain: &str) -> Result<Zon
 /// The Access applications of the account and the zone that cover the
 /// route, each with its policies.
 fn covering(run: &Run<'_>) -> Result<Vec<Covered>> {
+    Ok(listed(run)?.0)
+}
+
+/// [`covering`], and the IDs of every application listed.
+fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
     let mut found = Vec::new();
+    let mut ids = BTreeSet::new();
     for scope in [
         Scope::Account(&run.zone.account_id),
         Scope::Zone(&run.zone.id),
     ] {
         for app in run.client.apps(scope)? {
+            ids.insert(app.id.clone());
             let Some(cover) = cover(&app, &run.target) else {
                 continue;
             };
@@ -196,7 +255,7 @@ fn covering(run: &Run<'_>) -> Result<Vec<Covered>> {
             });
         }
     }
-    Ok(found)
+    Ok((found, ids))
 }
 
 /// Logs the changes the run makes, or would make with `--check`.
@@ -209,6 +268,12 @@ fn plan(run: &Run<'_>, labels: &[(String, String)]) -> Result<()> {
         emails.join(", "),
         logins.join(", ")
     );
+    if let Some(group) = &run.group {
+        info!(
+            "the route takes its policy from the Dockflare group `{}`",
+            group.id
+        );
+    }
     plan_apps(run);
     if overrides::labels_differ(&run.service, labels)? {
         info!(
@@ -242,9 +307,13 @@ fn plan_apps(run: &Run<'_>) {
 
 // --check.
 
-fn check_only(run: &mut Run<'_>) -> Result<()> {
+fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
     if !route_on(&overrides::local_labels(&run.service)?)? {
         info!("not verified: the route is off");
+        return Ok(());
+    }
+    if run.group.is_some() && overrides::labels_differ(&run.service, labels)? {
+        info!("not verified: the route does not use the group yet");
         return Ok(());
     }
     let before = run.scan.clone();
@@ -377,6 +446,9 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
     let expected = expected_labels(run.service.name(), &run.target, labels);
     let checked = deployment.resolved().and_then(|config| {
         check_resolved(&config, run.service.name(), &expected)?;
+        if let Some(group) = &run.group {
+            check_state_mount(&config, run.service.name(), &group.dir)?;
+        }
         Ok((project_name(&config)?, config))
     });
     let (project, config) = match checked {
@@ -480,7 +552,12 @@ fn verify(run: &mut Run<'_>, before: &Scan) -> Result<()> {
     })?;
     run.client
         .set_deadline(Some(Instant::now() + run.timing.app));
-    let found = await_app(run.timing, before, &run.target, || covering(run));
+    let hostname = &run.target.hostname;
+    let applied = |app: Option<&str>| match &run.group {
+        Some(group) => group_ready(group, hostname, app),
+        None => Ok(app.is_some()),
+    };
+    let found = await_app(run.timing, before, &run.target, || covering(run), applied);
     run.client.set_deadline(None);
     found
 }
@@ -512,20 +589,34 @@ fn await_login(
     Ok(())
 }
 
-/// Reads the covering applications until Dockflare's matches. A conflict
-/// fails at once.
+/// With `--group`: re-reads the group, which must not have changed, and
+/// tells whether Dockflare applied it to the application `app`.
+fn group_ready(group: &Group, hostname: &str, app: Option<&str>) -> Result<bool> {
+    let state = group.state(hostname)?;
+    ensure!(
+        policy_rules(&state.policies) == policy_rules(&group.policies),
+        "the Dockflare group `{}` changed during the run",
+        group.id
+    );
+    Ok(app.is_some_and(|app| group_applied(state.rule.as_ref(), &group.id, app)))
+}
+
+/// Reads the covering applications until Dockflare's matches and
+/// `applied` accepts it. A conflict fails at once.
 fn await_app(
     timing: Timing,
     before: &Scan,
     target: &Target,
     mut covered: impl FnMut() -> Result<Vec<Covered>>,
+    mut applied: impl FnMut(Option<&str>) -> Result<bool>,
 ) -> Result<()> {
     let found = poll(timing.poll, timing.app, |_| {
-        Ok(dockflare_app_ready(before, &covered()?, target)?.then_some(()))
+        let app = dockflare_app_ready(before, &covered()?, target)?;
+        Ok(applied(app.as_deref())?.then_some(()))
     })?;
     found.with_context(|| {
         format!(
-            "Dockflare created no Access application for {} in time",
+            "Dockflare created no matching Access application for {} in time",
             target.hostname
         )
     })?;
@@ -645,7 +736,14 @@ mod tests {
         assert!(err.to_string().contains("in time"), "{err}");
         let err = await_login(SOON, "a.example.com", |_| Probe::Open(200)).unwrap_err();
         assert!(err.to_string().contains("answered 200"), "{err}");
-        let err = await_app(ZERO, &Scan::default(), &target(), || Ok(Vec::new())).unwrap_err();
+        let err = await_app(
+            ZERO,
+            &Scan::default(),
+            &target(),
+            || Ok(Vec::new()),
+            |app| Ok(app.is_some()),
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("in time"), "{err}");
     }
 
@@ -654,10 +752,16 @@ mod tests {
         let me = || vec![allow(&["me@example.com"])];
         let path = covered(app("p", &["dockflare.example.com/api"], ""), me());
         let mut calls = 0;
-        let result = await_app(SOON, &Scan::default(), &target(), || {
-            calls += 1;
-            Ok(vec![path.clone()])
-        });
+        let result = await_app(
+            SOON,
+            &Scan::default(),
+            &target(),
+            || {
+                calls += 1;
+                Ok(vec![path.clone()])
+            },
+            |_| Ok(true),
+        );
         assert!(result.is_err());
         assert_eq!(calls, 1);
     }

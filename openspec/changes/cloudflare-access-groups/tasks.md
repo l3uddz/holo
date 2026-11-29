@@ -26,26 +26,26 @@
   - a superset fails;
   - a required method that is not offered fails.
 
-## 3. Dockflare state (commit `feat(docker): read an access group from Dockflare's state`)
+## 3. Dockflare state (in the same commit as group 4, because the reader has no caller until the option lands)
 
-- [ ] 3.1 Add `crates/holo-docker/src/dockflare_state.rs`, which reads `<data_dir>/<service>/state.json`. It returns the group's policies, and for the rule `<hostname>|`, if any, its `access_policy_type`, `access_group_id`, `access_app_id` and `access_policy_ui_override`. A missing file, a missing group or a mistyped key gives an error that names the key, never a value. Verify with unit tests on synthetic files: the live shape, a missing group, a missing rule, and wrong types. Also test a file that holds a token, an agent key and an identity provider secret, whose values appear in no error and no `Debug`.
-- [ ] 3.2 In the resolved checks of group mode, require the service's `/app/data` bind source to be `<data_dir>/<service>`, and `STATE_FILE_PATH` to be unset. Verify with unit tests on resolved JSON.
+- [x] 3.1 Add `crates/holo-docker/src/dockflare_state.rs`, which reads `<data_dir>/<service>/state.json`. It returns the group's policies, and for the rule `<hostname>|`, if any, its `access_policy_type`, `access_group_id`, `access_app_id` and `access_policy_ui_override`. A missing file, a missing group or a mistyped key gives an error that names the key, never a value. Verify with unit tests on synthetic files: the live shape, a missing group, a missing rule, and wrong types. Also test a file that holds a token, an agent key and an identity provider secret, whose values appear in no error and no `Debug`.
+- [x] 3.2 In the resolved checks of group mode, require the service's `/app/data` bind source to be `<data_dir>/<service>`, and `STATE_FILE_PATH` to be unset. Verify with unit tests on resolved JSON.
 
 ## 4. Group option (commit `feat(docker): set up the Dockflare UI route with an access group`)
 
-- [ ] 4.1 Add `--group <id>` in `crates/holo-docker/src/lib.rs`. It conflicts with `--login`, and goes into `access::Options`. Add `check_group_id`, which accepts `[a-z0-9-]+` and refuses Dockflare's two system groups. Verify with unit tests, and with e2e tests showing that `--group x --login google` and `--group public-default-bypass` fail before any request.
-- [ ] 4.2 Add `check_group` and `check_rule` to `access_plan.rs`, as design §2 and §3 describe. Verify with unit tests:
+- [x] 4.1 Add `--group <id>` in `crates/holo-docker/src/lib.rs`. It conflicts with `--login`, and goes into `access::Options`. Add `check_group_id`, which accepts `[a-z0-9-]+` and refuses Dockflare's two system groups. Verify with unit tests, and with e2e tests showing that `--group x --login google` and `--group public-default-bypass` fail before any request.
+- [x] 4.2 Add `check_group` and `check_rule` to `access_plan.rs`, as design §2 and §3 describe. Verify with unit tests:
   - `check_group`: bypass, another email, `email_domain`, `exclude`, an unknown provider, two login methods in one policy, none, and one login method per policy;
   - `check_rule`: no rule, a UI override, the accepted app ID, an unknown app ID, and another app's ID.
-- [ ] 4.3 Give `route_labels` a mode: custom with providers, or group with an ID. Verify with `builds_the_route_labels` and `checks_the_resolved_labels` in both modes.
-- [ ] 4.4 In `crates/holo-docker/src/access.rs`:
+- [x] 4.3 Give `route_labels` a mode: custom with providers, or group with an ID. Verify with `builds_the_route_labels` and `checks_the_resolved_labels` in both modes.
+- [x] 4.4 In `crates/holo-docker/src/access.rs`:
   - with `--group`, read the state and run the group and rule checks with the read-only checks, before the backstop decision. Keep every listed application ID for `check_rule`;
   - log the group and the chosen login methods, with masked names, in the plan;
   - in the application check, also wait for the applied group of design §6, and fail closed when the group's policies changed;
   - in `--check`, follow design §8.
 
   Verify with unit tests of the wait seam.
-- [ ] 4.5 Extend `crates/holo/tests/access.rs`. The fake writes `state.json` into the data directory, and on `up -d` it marks the group as applied. The fake Cloudflare server serves a Dockflare app whose policies come from the group. Add e2e tests:
+- [x] 4.5 Extend `crates/holo/tests/access.rs`. The fake writes `state.json` into the data directory, and on `up -d` it marks the group as applied. The fake Cloudflare server serves a Dockflare app whose policies come from the group. Add e2e tests:
   - a first run with a group writes the group labels, waits for the applied group, and verifies;
   - a missing state file fails before any change;
   - an unknown group fails before any change;

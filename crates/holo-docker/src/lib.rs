@@ -12,6 +12,7 @@ mod access;
 mod access_plan;
 mod compose;
 mod deploy;
+mod dockflare_state;
 mod dotenv;
 mod exec;
 mod files;
@@ -111,6 +112,11 @@ enum DockerCommand {
         /// default: every login method of the account)
         #[arg(long = "login", value_name = "NAME")]
         logins: Vec<String>,
+        /// Take the route's policy from this Dockflare access group, made
+        /// in Dockflare's UI, instead of a custom rule; the group sets the
+        /// login methods
+        #[arg(long, value_name = "ID", conflicts_with = "logins")]
+        group: Option<String>,
         /// Only run the read-only checks, and verify the route when it is on
         #[arg(long)]
         check: bool,
@@ -170,6 +176,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             service,
             emails,
             logins,
+            group,
             check,
             yes,
         } => {
@@ -177,6 +184,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                 service,
                 emails,
                 logins,
+                group: group.as_deref(),
                 check: *check,
                 yes: *yes,
             };

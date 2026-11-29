@@ -7,8 +7,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use std::path::Path;
+
 use anyhow::{Result, bail, ensure};
 use holo_cloudflare::{App, Policy, Provider, Rule};
+
+use crate::dockflare_state::RouteRule;
 use serde_json::Value;
 
 /// The labels that `holo docker access` writes.
@@ -22,6 +26,9 @@ pub(crate) const ROUTE_LABELS: [&str; 5] = [
 
 /// The port of Dockflare's web UI.
 const UI_PORT: u64 = 5000;
+
+/// Where Dockflare keeps its data inside the container.
+const DATA_TARGET: &str = "/app/data";
 
 /// What the run protects and for whom.
 #[derive(Debug)]
@@ -159,6 +166,165 @@ fn one_provider(all: &[Provider], login: &str) -> Result<Provider> {
             )
         }
     }
+}
+
+// Dockflare groups.
+
+/// Dockflare's own groups, which holo never uses for the UI route.
+const SYSTEM_GROUPS: [&str; 2] = ["public-default-bypass", "authenticated-default"];
+
+/// `--group` names a group the user made: lowercase letters, digits and
+/// `-`, as Dockflare's UI allows.
+pub(crate) fn check_group_id(id: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'),
+        "`--group` takes a Dockflare group ID: lowercase letters, digits and -"
+    );
+    ensure!(
+        !SYSTEM_GROUPS.contains(&id),
+        "`{id}` is one of Dockflare's own groups; make a group with your emails in Dockflare's \
+         UI (Access Policies) and pass its ID"
+    );
+    Ok(())
+}
+
+/// Checks the group's policies, as Dockflare will apply them, and returns
+/// the login methods they choose: the ones they require, or every one.
+pub(crate) fn check_group(
+    group: &str,
+    policies: &[Policy],
+    emails: &BTreeSet<String>,
+    all: &[Provider],
+) -> Result<Vec<Provider>> {
+    let ids: BTreeSet<String> = all.iter().map(|p| p.id.clone()).collect();
+    let what = format!("the Dockflare group `{group}`");
+    ensure!(
+        !policies.is_empty(),
+        "{what} has no policy that allows anyone"
+    );
+    for policy in policies {
+        check_group_policy(&what, policy, &ids)?;
+    }
+    ensure!(
+        admits_exactly(policies, emails, &ids),
+        "{what} admits other people than exactly the given emails; change it in Dockflare's UI"
+    );
+    let required: BTreeSet<&String> = policies
+        .iter()
+        .flat_map(|policy| &policy.require)
+        .filter_map(|rule| match rule {
+            Rule::LoginMethod(id) => Some(id),
+            _ => None,
+        })
+        .collect();
+    if required.is_empty() {
+        return select_providers(all, &[]);
+    }
+    Ok(all
+        .iter()
+        .filter(|p| required.contains(&p.id))
+        .cloned()
+        .collect())
+}
+
+fn check_group_policy(what: &str, policy: &Policy, ids: &BTreeSet<String>) -> Result<()> {
+    let decision = policy.decision.as_str();
+    ensure!(
+        decision == "allow",
+        "{what} has a policy with the decision `{decision}`; holo supports only groups that \
+         allow the given emails"
+    );
+    if let Some(rule) = policy
+        .include
+        .iter()
+        .find(|rule| !matches!(rule, Rule::Email(_)))
+    {
+        bail!(
+            "{what} includes a `{}` rule; holo supports only email addresses there",
+            kind(rule)
+        );
+    }
+    ensure!(
+        !policy.excluded,
+        "{what} has exclude rules; holo supports only groups without them"
+    );
+    ensure!(
+        policy.require.len() <= 1,
+        "{what} requires two login methods in one policy, so nobody could log in; choose one"
+    );
+    if let Some(rule) = policy.require.first() {
+        ensure!(
+            matches!(rule, Rule::LoginMethod(id) if ids.contains(id)),
+            "{what} requires a `{}` rule that is not a login method of this account",
+            kind(rule)
+        );
+    }
+    Ok(())
+}
+
+fn kind(rule: &Rule) -> &str {
+    match rule {
+        Rule::Email(_) => "email",
+        Rule::Everyone => "everyone",
+        Rule::LoginMethod(_) => "login_method",
+        Rule::Other(kind) => kind,
+    }
+}
+
+/// The route's rule in Dockflare's state must take its policy from the
+/// labels, and any application it names must be `exact`, the one holo
+/// accepted, or none that exists: Dockflare updates that application.
+pub(crate) fn check_rule(
+    rule: Option<&RouteRule>,
+    exact: Option<&str>,
+    listed: &BTreeSet<String>,
+    hostname: &str,
+) -> Result<()> {
+    let Some(rule) = rule else {
+        return Ok(());
+    };
+    ensure!(
+        !rule.ui_override,
+        "the policy of {hostname} was set in Dockflare's UI, so Dockflare ignores its labels; \
+         revert it to the labels in Dockflare's UI first"
+    );
+    if let Some(id) = rule.app_id.as_deref() {
+        ensure!(
+            exact == Some(id) || !listed.contains(id),
+            "Dockflare's rule for {hostname} names the Access application {id}, which does not \
+             cover {hostname}; Dockflare would change it, so fix the rule in Dockflare first"
+        );
+    }
+    Ok(())
+}
+
+/// Whether Dockflare applied the group `group` to the application `app_id`.
+pub(crate) fn group_applied(rule: Option<&RouteRule>, group: &str, app_id: &str) -> bool {
+    rule.is_some_and(|rule| {
+        rule.policy_type == "group"
+            && rule.groups == [group]
+            && rule.app_id.as_deref() == Some(app_id)
+            && !rule.ui_override
+    })
+}
+
+/// The parts of the group's policies that decide who gets in, without
+/// names that Dockflare may rewrite.
+pub(crate) fn policy_rules(policies: &[Policy]) -> Vec<(&str, &[Rule], &[Rule], bool)> {
+    policies
+        .iter()
+        .map(|p| {
+            (
+                p.decision.as_str(),
+                p.include.as_slice(),
+                p.require.as_slice(),
+                p.excluded,
+            )
+        })
+        .collect()
 }
 
 // Classification.
@@ -536,17 +702,17 @@ pub(crate) fn check_new_backstop(
     Ok(())
 }
 
-/// After the deployment: `Ok(true)` once the expected application is
-/// there and matches, `Ok(false)` while it is missing, an error on any
-/// conflict. `before` is the scan from before the deployment.
+/// After the deployment: the expected application's ID once it is there
+/// and matches, `None` while it is missing, an error on any conflict.
+/// `before` is the scan from before the deployment.
 pub(crate) fn dockflare_app_ready(
     before: &Scan,
     covered: &[Covered],
     target: &Target,
-) -> Result<bool> {
+) -> Result<Option<String>> {
     let now = scan(covered, target)?;
     let Some(id) = now.exact else {
-        return Ok(false);
+        return Ok(None);
     };
     if let Some(expected) = &before.exact {
         ensure!(
@@ -554,7 +720,7 @@ pub(crate) fn dockflare_app_ready(
             "another Access application now covers {}; expected the one checked before",
             target.hostname
         );
-        return Ok(true);
+        return Ok(Some(id));
     }
     let app = covered
         .iter()
@@ -566,30 +732,50 @@ pub(crate) fn dockflare_app_ready(
         "an Access application that Dockflare did not name covers {}",
         target.hostname
     );
-    Ok(true)
+    Ok(Some(id))
 }
 
 // Labels.
 
+/// Where the route's policy comes from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Policies<'a> {
+    /// A custom rule for the given emails, offering these providers.
+    Custom(&'a [Provider]),
+    /// The Dockflare group with this ID.
+    Group(&'a str),
+}
+
 /// The five route labels, in the order of [`ROUTE_LABELS`].
-pub(crate) fn route_labels(target: &Target, providers: &[Provider]) -> Vec<(String, String)> {
-    let include: Vec<String> = target
-        .emails
-        .iter()
-        .map(|email| format!(r#"{{"email":{{"email":{}}}}}"#, Value::from(email.as_str())))
-        .collect();
-    let rules = format!(
-        r#"[{{"name":"holo-owner","decision":"allow","include":[{}]}}]"#,
-        include.join(",")
-    );
-    let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
-    let values = [
-        "true".to_owned(),
-        String::new(),
-        "custom".to_owned(),
-        rules,
-        ids.join(","),
-    ];
+pub(crate) fn route_labels(target: &Target, policies: Policies<'_>) -> Vec<(String, String)> {
+    let values = match policies {
+        Policies::Custom(providers) => {
+            let include: Vec<String> = target
+                .emails
+                .iter()
+                .map(|email| format!(r#"{{"email":{{"email":{}}}}}"#, Value::from(email.as_str())))
+                .collect();
+            let rules = format!(
+                r#"[{{"name":"holo-owner","decision":"allow","include":[{}]}}]"#,
+                include.join(",")
+            );
+            let ids: Vec<&str> = providers.iter().map(|p| p.id.as_str()).collect();
+            [
+                "true".to_owned(),
+                String::new(),
+                "custom".to_owned(),
+                rules,
+                ids.join(","),
+            ]
+        }
+        Policies::Group(id) => [
+            "true".to_owned(),
+            id.to_owned(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ],
+    };
     ROUTE_LABELS
         .iter()
         .map(|key| (*key).to_owned())
@@ -672,6 +858,34 @@ fn check_own_labels(own: &Value, service: &str, expected: &BTreeMap<String, Stri
              access supports only the template's route, so remove it from the stack's files"
         );
     }
+    Ok(())
+}
+
+/// With `--group`: the service keeps its state in `dir`, bound to
+/// `/app/data`, at the default path, so holo read the state Dockflare uses.
+pub(crate) fn check_state_mount(config: &Value, service: &str, dir: &Path) -> Result<()> {
+    let own = config.get("services").and_then(|all| all.get(service));
+    let env = own.and_then(|own| own.get("environment"));
+    ensure!(
+        env.and_then(|env| env.get("STATE_FILE_PATH")).is_none(),
+        "the `{service}` service sets STATE_FILE_PATH; holo docker access --group reads \
+         Dockflare's state only at its default path, so remove it first"
+    );
+    let volumes = own
+        .and_then(|own| own.get("volumes"))
+        .and_then(Value::as_array);
+    let source = volumes
+        .into_iter()
+        .flatten()
+        .find(|volume| volume.get("target").and_then(Value::as_str) == Some(DATA_TARGET))
+        .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
+        .and_then(|volume| volume.get("source").and_then(Value::as_str));
+    ensure!(
+        source.is_some_and(|source| Path::new(source) == dir),
+        "the `{service}` service does not bind {} to {DATA_TARGET}, where holo reads \
+         Dockflare's state; keep the template's volume",
+        dir.display()
+    );
     Ok(())
 }
 
@@ -1252,9 +1466,15 @@ pub(crate) mod tests {
         let me = || vec![allow(&["me@example.com"])];
         let backstop = covered(app("w", &[WILD], WILD), me());
         let none = Scan::default();
-        assert!(!dockflare_app_ready(&none, std::slice::from_ref(&backstop), &t).unwrap());
+        assert_eq!(
+            dockflare_app_ready(&none, std::slice::from_ref(&backstop), &t).unwrap(),
+            None
+        );
         let dockflare = covered(app(&format!("DockFlare-{HOST}"), &[HOST], HOST), me());
-        assert!(dockflare_app_ready(&none, &[backstop.clone(), dockflare.clone()], &t).unwrap());
+        assert_eq!(
+            dockflare_app_ready(&none, &[backstop.clone(), dockflare.clone()], &t).unwrap(),
+            Some(format!("id-DockFlare-{HOST}"))
+        );
         let stranger = covered(app("mine", &[HOST], HOST), me());
         assert!(
             dockflare_app_ready(&none, std::slice::from_ref(&stranger), &t)
@@ -1267,7 +1487,12 @@ pub(crate) mod tests {
             backstop: None,
             exact: Some("id-mine".to_owned()),
         };
-        assert!(dockflare_app_ready(&before, &[stranger], &t).unwrap());
+        assert_eq!(
+            dockflare_app_ready(&before, &[stranger], &t)
+                .unwrap()
+                .as_deref(),
+            Some("id-mine")
+        );
         assert!(
             dockflare_app_ready(&before, &[dockflare], &t)
                 .unwrap_err()
@@ -1294,7 +1519,7 @@ pub(crate) mod tests {
                 kind: "onetimepin".to_owned(),
             },
         ];
-        let labels = route_labels(&t, &providers);
+        let labels = route_labels(&t, Policies::Custom(&providers));
         assert_eq!(
             labels,
             [
@@ -1308,6 +1533,152 @@ pub(crate) mod tests {
                 ("dockflare.access.allowed_idps".to_owned(), "idp-1,idp-2".to_owned()),
             ]
         );
+    }
+
+    fn providers() -> Vec<Provider> {
+        ["google", "onetimepin"]
+            .iter()
+            .enumerate()
+            .map(|(i, kind)| Provider {
+                id: format!("idp-{}", i + 1),
+                name: (*kind).to_owned(),
+                kind: (*kind).to_owned(),
+            })
+            .collect()
+    }
+
+    fn ids(found: &[Provider]) -> Vec<&str> {
+        found.iter().map(|p| p.id.as_str()).collect()
+    }
+
+    #[test]
+    fn checks_the_group_id() {
+        check_group_id("sso").unwrap();
+        check_group_id("home-sso-2").unwrap();
+        for bad in ["", "SSO", "a,b", "a b", "${X}", "a_b"] {
+            assert!(check_group_id(bad).is_err(), "{bad}");
+        }
+        for system in SYSTEM_GROUPS {
+            let err = check_group_id(system).unwrap_err().to_string();
+            assert!(err.contains("Dockflare's own groups"), "{err}");
+        }
+    }
+
+    #[test]
+    fn chooses_the_login_methods_of_a_group() {
+        let t = target();
+        let all = providers();
+        let found = check_group("sso", &[allow(&["me@example.com"])], &t.emails, &all).unwrap();
+        assert_eq!(ids(&found), ["idp-1", "idp-2"]);
+        let found = check_group("sso", &[login(&["idp-2"], None)], &t.emails, &all).unwrap();
+        assert_eq!(ids(&found), ["idp-2"]);
+        let both = [login(&["idp-1"], Some(1)), login(&["idp-2"], Some(2))];
+        assert_eq!(
+            ids(&check_group("sso", &both, &t.emails, &all).unwrap()),
+            ["idp-1", "idp-2"]
+        );
+    }
+
+    #[test]
+    fn refuses_groups_that_admit_others() {
+        let t = target();
+        let all = providers();
+        let refused = |policies: &[Policy]| {
+            format!(
+                "{:#}",
+                check_group("sso", policies, &t.emails, &all).unwrap_err()
+            )
+        };
+        let mut bypass = allow(&["me@example.com"]);
+        bypass.decision = "bypass".to_owned();
+        assert!(refused(&[bypass]).contains("`bypass`"));
+        let err = refused(&[allow(&["me@example.com", "you@example.com"])]);
+        assert!(
+            err.contains("other people") && !err.contains("you@"),
+            "{err}"
+        );
+        let mut domain = allow(&["me@example.com"]);
+        domain.include.push(Rule::Other("email_domain".to_owned()));
+        assert!(refused(&[domain]).contains("`email_domain`"));
+        let mut excluded = allow(&["me@example.com"]);
+        excluded.excluded = true;
+        assert!(refused(&[excluded]).contains("exclude"));
+        assert!(refused(&[login(&["idp-9"], None)]).contains("not a login method"));
+        assert!(refused(&[login(&["idp-1", "idp-2"], None)]).contains("two login methods"));
+        assert!(refused(&[]).contains("no policy"));
+    }
+
+    #[test]
+    fn checks_dockflares_rule_for_the_route() {
+        let listed = BTreeSet::from(["app-1".to_owned(), "app-wiki".to_owned()]);
+        let rule = |app: Option<&str>, ui_override| RouteRule {
+            policy_type: "custom".to_owned(),
+            groups: Vec::new(),
+            app_id: app.map(str::to_owned),
+            ui_override,
+        };
+        let check = |found: &RouteRule, exact| check_rule(Some(found), exact, &listed, HOST);
+        check_rule(None, None, &listed, HOST).unwrap();
+        check(&rule(None, false), None).unwrap();
+        check(&rule(Some("app-1"), false), Some("app-1")).unwrap();
+        check(&rule(Some("gone"), false), None).unwrap();
+        let err = check(&rule(Some("app-wiki"), false), Some("app-1")).unwrap_err();
+        assert!(err.to_string().contains("app-wiki"), "{err}");
+        assert!(check(&rule(Some("app-1"), false), None).is_err());
+        let err = check(&rule(None, true), None).unwrap_err();
+        assert!(err.to_string().contains("Dockflare's UI"), "{err}");
+    }
+
+    #[test]
+    fn tells_when_dockflare_applied_the_group() {
+        let applied = RouteRule {
+            policy_type: "group".to_owned(),
+            groups: vec!["sso".to_owned()],
+            app_id: Some("app-1".to_owned()),
+            ui_override: false,
+        };
+        assert!(group_applied(Some(&applied), "sso", "app-1"));
+        assert!(!group_applied(None, "sso", "app-1"));
+        assert!(!group_applied(Some(&applied), "sso", "app-2"));
+        assert!(!group_applied(Some(&applied), "other", "app-1"));
+        let custom = RouteRule {
+            policy_type: "custom".to_owned(),
+            ..applied.clone()
+        };
+        assert!(!group_applied(Some(&custom), "sso", "app-1"));
+        let two = RouteRule {
+            groups: vec!["sso".to_owned(), "x".to_owned()],
+            ..applied.clone()
+        };
+        assert!(!group_applied(Some(&two), "sso", "app-1"));
+        let overridden = RouteRule {
+            ui_override: true,
+            ..applied
+        };
+        assert!(!group_applied(Some(&overridden), "sso", "app-1"));
+    }
+
+    #[test]
+    fn compares_group_policies_without_names() {
+        let mut renamed = allow(&["me@example.com"]);
+        renamed.name = "Allow defined users".to_owned();
+        assert_eq!(
+            policy_rules(&[allow(&["me@example.com"])]),
+            policy_rules(&[renamed])
+        );
+        assert_ne!(
+            policy_rules(&[allow(&["me@example.com"])]),
+            policy_rules(&[allow(&["me@example.com", "you@example.com"])])
+        );
+    }
+
+    #[test]
+    fn builds_the_group_labels() {
+        let labels = route_labels(&target(), Policies::Group("sso"));
+        let values: Vec<&str> = labels.iter().map(|(_, value)| value.as_str()).collect();
+        assert_eq!(values, ["true", "sso", "", "", ""]);
+        let keys: Vec<&str> = labels.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(keys, ROUTE_LABELS);
     }
 
     #[test]
@@ -1351,7 +1722,11 @@ pub(crate) mod tests {
             name: "G".to_owned(),
             kind: "google".to_owned(),
         }];
-        expected_labels("dockflare", &t, &route_labels(&t, &providers))
+        expected_labels(
+            "dockflare",
+            &t,
+            &route_labels(&t, Policies::Custom(&providers)),
+        )
     }
 
     fn labels_value(extra: &[(&str, &str)]) -> Value {
@@ -1427,6 +1802,38 @@ pub(crate) mod tests {
             &expected(),
         )
         .unwrap();
+    }
+
+    #[test]
+    fn checks_the_state_mount() {
+        let dir = Path::new("/srv/data/dockflare");
+        let with = |volumes: Value, environment: Value| json!({"services": {"dockflare": {"volumes": volumes, "environment": environment}}});
+        let bind =
+            |source: &str| json!([{"type": "bind", "source": source, "target": "/app/data"}]);
+        let ok = with(bind("/srv/data/dockflare"), json!({"TZ": "UTC"}));
+        check_state_mount(&ok, "dockflare", dir).unwrap();
+        for (config, part) in [
+            (with(bind("/srv/other"), json!({})), "does not bind"),
+            (
+                with(
+                    json!([{"type": "volume", "source": "x", "target": "/app/data"}]),
+                    json!({}),
+                ),
+                "does not bind",
+            ),
+            (with(json!([]), json!({})), "does not bind"),
+            (
+                with(
+                    bind("/srv/data/dockflare"),
+                    json!({"STATE_FILE_PATH": "/x"}),
+                ),
+                "STATE_FILE_PATH",
+            ),
+            (json!({"services": {}}), "does not bind"),
+        ] {
+            let err = check_state_mount(&config, "dockflare", dir).unwrap_err();
+            assert!(err.to_string().contains(part), "{err}");
+        }
     }
 
     #[test]
