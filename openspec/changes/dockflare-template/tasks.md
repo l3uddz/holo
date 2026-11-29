@@ -98,7 +98,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
   Run no command that changes containers, images or networks, then delete the stack. Verify by recording the observed results in design.md, and fix the template if any differ. Commit: `docs(openspec): record the compose check of the dockflare template`
 
-- [ ] 4.4 README:
+- [x] 4.4 README:
   - change "Adding a service" for `--template`;
   - add a "Dockflare" setup guide with these steps: create a tunnel in the Cloudflare dashboard, `holo env set TUNNEL_TOKEN` and `TUNNEL_ID`, `holo config set public_domain`, `holo docker up`, finish the wizard on port 5000 promptly, and keep a custom Access group in Dockflare;
   - make `${HOLO_DATA_DIR}/<name>` owned by `uid`:`gid` a prerequisite, including for existing and restored directories;

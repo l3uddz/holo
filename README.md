@@ -124,6 +124,7 @@ stack/
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 | `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
+| `holo docker new <core\|app> <name> --template dockflare` | Create a service from a built-in template |
 
 holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
@@ -208,6 +209,11 @@ tunnel route: `holo docker new app whoami --image traefik/whoami:v1.10
 --public --port 80` writes the `holo.ingress` and `holo.port` labels described
 below.
 
+Instead of `--image`, `--template <template>` creates the service from a
+built-in template. The only one is `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare)).
+A template takes no `--public`, `--private` or `--port`, and the same name
+rules apply.
+
 ### Tunnel ingress
 
 A service can be reachable through a Cloudflare tunnel run by
@@ -259,7 +265,8 @@ The container that serves the routes, cloudflared, carries the label
 `holo.ingress.controller: tunnel`. holo attaches it to `tunnel_network` the
 same way as a routed service, and gives it no route of its own. So `up`
 creates the tunnel network even in a stack whose only tunnel user is
-cloudflared.
+cloudflared. The [Dockflare template](#dockflare-holo-docker-new---template-dockflare)
+sets this label for you.
 
 After a `holo docker up` that wired at least one route, holo looks for a
 running container with that label anywhere on the host, and warns if it finds
@@ -281,6 +288,79 @@ services:
 
 The label also makes holo attach that container to `tunnel_network`, next to
 the networks it already has.
+
+### Dockflare: `holo docker new --template dockflare`
+
+The `dockflare` template sets up everything that serves tunnel routes, as one
+service with four containers:
+
+- **Dockflare** in external mode: it turns the routes' labels into a
+  Cloudflare tunnel configuration, and starts no containers itself. Its data,
+  including its encrypted configuration and the key for it, lives in
+  `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir` covers it.
+- **Redis**, a cache for Dockflare that saves nothing.
+- **A Docker socket proxy**
+  ([wollomatic/socket-proxy](https://github.com/wollomatic/socket-proxy)).
+  It lets only Dockflare connect, and allows only ping, version, events, the
+  container list and container inspect. Every other request is refused,
+  including container logs, file archives and every write.
+- **cloudflared**, which runs the tunnel and carries the
+  [controller label](#tunnel-controllers).
+
+Redis and the proxy sit on a network with no route outside the host. Dockflare
+shares no network with your other services, so only the host itself can
+reach its web UI.
+
+Setup:
+
+1. In the Cloudflare dashboard, create a tunnel (Zero Trust > Networks >
+   Tunnels, connector type cloudflared). Keep its token and its tunnel ID.
+2. Create the service and store both values. `holo env set` asks for each one
+   without echoing it:
+
+   ```sh
+   holo docker new core dockflare --template dockflare
+   holo env set TUNNEL_TOKEN
+   holo env set TUNNEL_ID
+   holo config set public_domain example.com
+   ```
+
+3. Make `${HOLO_DATA_DIR}/dockflare` owned by `uid`:`gid`. holo creates a
+   missing directory as the user who runs holo, and never changes an owner.
+   So after a deploy with `sudo`, or a restore, run
+   `chown -R <uid>:<gid> <data_dir>/dockflare`. Otherwise Dockflare cannot
+   save its configuration.
+4. Run `holo docker up`.
+5. Finish the setup wizard right away. Whoever reaches it first sets up
+   Dockflare, and you type your Cloudflare API token into it. The wizard
+   listens on `127.0.0.1:5000` on the host only. From another machine, use
+   `ssh -L 5000:127.0.0.1:5000 <host>` and open `http://127.0.0.1:5000`.
+   To reach the UI more widely later, publish it in `compose.local.yml`, or
+   give it a private route with `holo.ingress: private` and
+   `holo.port: "5000"`.
+
+**The variables are required.** Until `TUNNEL_TOKEN` and `TUNNEL_ID` are both
+stored, `holo docker up`, `config` and `down` stop for the whole stack, with
+a hint that names `holo env set`. If you remove one later, for example while
+replacing a token, `down` stops too. To recover, store any value again with
+`holo env set`, then run `holo docker down`.
+
+**Access groups.** A private route uses `dockflare_private_group`. If a custom
+group does not exist in Dockflare, Dockflare still creates the route, but
+without Access, so anyone can reach it. Create a custom group in Dockflare
+before you use it. The built-in groups always exist.
+
+Limits:
+
+- `holo docker new` checks only the service name against other registered
+  stacks, not `<name>-redis`, `<name>-socket-proxy` and `<name>-cloudflared`.
+- The tunnel token is in cloudflared's environment. Anyone who can run
+  `docker inspect` on the host can read it, and so can Dockflare, through the
+  proxy's inspect calls.
+- The socket proxy runs as uid 0 without any capability, so it can open the
+  socket. If you know the host's `docker` group ID, `user: "65534:<gid>"` in
+  `compose.local.yml` is stricter.
+- The image tags are pinned. Update them in the service file.
 
 ### Several stacks: `holo stack`
 
@@ -350,8 +430,7 @@ letters, digits, `-` and `_`.
 - `holo restore`: restore from such a backup.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
-- More ingress: a `holo docker new` template that sets up Dockflare and
-  cloudflared, and `direct` routes through Caddy with DNS-only Cloudflare
+- More ingress: `direct` routes through Caddy with DNS-only Cloudflare
   records for traffic that must not pass through the tunnel, such as media
   streaming. Every kind stays optional.
 
