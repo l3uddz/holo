@@ -2,7 +2,7 @@
 
 ## 1. The preference
 
-- [ ] 1.1 Add `Key::DockerGid` (`docker_gid`, exported as `HOLO_DOCKER_GID`, no default) to `crates/holo-config/src/key.rs`, after `gid`, validated as an unsigned 32-bit number like `uid` and `gid`.
+- [x] 1.1 Add `Key::DockerGid` (`docker_gid`, exported as `HOLO_DOCKER_GID`, no default) to `crates/holo-config/src/key.rs`, after `gid`, validated as an unsigned 32-bit number like `uid` and `gid`.
 
   Tests:
   - unit tests for valid and invalid values;

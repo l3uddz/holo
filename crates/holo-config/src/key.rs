@@ -31,6 +31,8 @@ pub enum Key {
     Uid,
     /// GID that containers run as.
     Gid,
+    /// GID of the Docker socket, for containers that use it.
+    DockerGid,
     /// Docker network that tunnel services and cloudflared share.
     TunnelNetwork,
     /// Dockflare Access group for public tunnel routes.
@@ -41,7 +43,7 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 13] = [
+    pub const ALL: [Self; 14] = [
         Self::DataDir,
         Self::DockerNetwork,
         Self::PublicDomain,
@@ -52,6 +54,7 @@ impl Key {
         Self::User,
         Self::Uid,
         Self::Gid,
+        Self::DockerGid,
         Self::TunnelNetwork,
         Self::DockflarePublicGroup,
         Self::DockflarePrivateGroup,
@@ -71,6 +74,7 @@ impl Key {
             Self::User => "user",
             Self::Uid => "uid",
             Self::Gid => "gid",
+            Self::DockerGid => "docker_gid",
             Self::TunnelNetwork => "tunnel_network",
             Self::DockflarePublicGroup => "dockflare_public_group",
             Self::DockflarePrivateGroup => "dockflare_private_group",
@@ -89,6 +93,7 @@ impl Key {
             Self::User => "User that owns app data",
             Self::Uid => "UID that containers run as",
             Self::Gid => "GID that containers run as",
+            Self::DockerGid => "GID of the Docker socket, for containers that use it",
             Self::TunnelNetwork => "Docker network that tunnel services and cloudflared share",
             Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
             Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
@@ -162,7 +167,7 @@ impl Key {
                 is_dns_name(value),
                 "{name} must contain only letters, digits, '-' and '.'"
             ),
-            Self::Uid | Self::Gid => {
+            Self::Uid | Self::Gid | Self::DockerGid => {
                 ensure!(value.parse::<u32>().is_ok(), "{name} must be a number");
             }
             Self::Timezone
@@ -229,6 +234,7 @@ mod tests {
             (Key::Hostname, "server-1"),
             (Key::Timezone, "Europe/London"),
             (Key::Uid, "1000"),
+            (Key::DockerGid, "989"),
             (Key::TunnelNetwork, "holo_tunnel"),
             (Key::DockflarePrivateGroup, "authenticated-sso"),
         ];
@@ -246,6 +252,8 @@ mod tests {
             (Key::PublicDomain, "a..b"),
             (Key::Hostname, "-x"),
             (Key::Uid, "-1"),
+            (Key::DockerGid, "docker"),
+            (Key::DockerGid, "4294967296"),
             (Key::User, "a b"),
             (Key::Timezone, ""),
             (Key::TunnelNetwork, "-tunnel"),

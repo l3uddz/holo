@@ -493,7 +493,16 @@ fn config_set_get_list_unset_and_path() {
         ))
         .stdout(predicate::str::contains(
             "public_ip                HOLO_PUBLIC_IP                (unset)",
+        ))
+        .stdout(predicate::str::contains(
+            "docker_gid               HOLO_DOCKER_GID               (unset)",
         ));
+    fx.holo()
+        .args(["config", "set", "docker_gid", "docker"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("docker_gid must be a number"));
+    assert_eq!(fx.read("config.toml"), "public_domain = \"example.com\"\n");
     fx.holo()
         .args(["config", "unset", "public_domain"])
         .assert()
