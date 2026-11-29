@@ -24,7 +24,7 @@
 
 ## 3. README (commit `docs(docker): document the Dockflare UI route and its limits`)
 
-- [ ] 3.1 In the Dockflare section of `README.md`:
+- [x] 3.1 In the Dockflare section of `README.md`:
   - replace "only the host itself can reach its web UI" with what holds: services on the stack network and the tunnel network share no network with Dockflare. Only cloudflared reaches it, for the route. Redis and the socket proxy share its internal network, and a container on the host's network reaches `127.0.0.1:5000`;
   - remove the `holo.ingress: private` advice from step 5;
   - add a subsection "Reaching the UI through the tunnel". Access is a precondition, in this order:
@@ -37,13 +37,13 @@
     It also says how to turn the route off, and that the label alone leaves the route up for the grace period.
 
     Present this route as the usual way to reach the UI of a headless host, and the SSH forward as the way for the setup wizard. For an SSO login, the subsection says to create an Access group in Dockflare that uses the identity provider, and to point the route at it with `holo docker override <name> --label dockflare.access.groups=<group>`. The same checks apply to that group.
-- [ ] 3.2 Rewrite the "Access groups" paragraph: Dockflare finds a policy by name. A missing or renamed policy, or a failed Access API call, publishes the route without Access. That holds for `authenticated-default` too, for example when Dockflare cannot read the account email. Drop "The built-in groups always exist".
-- [ ] 3.3 Add the security notes:
+- [x] 3.2 Rewrite the "Access groups" paragraph: Dockflare finds a policy by name. A missing or renamed policy, or a failed Access API call, publishes the route without Access. That holds for `authenticated-default` too, for example when Dockflare cannot read the account email. Drop "The built-in groups always exist".
+- [x] 3.3 Add the security notes:
   - the token permissions from Dockflare v3.1.6's README, with a link to it: `Account:Cloudflare Tunnel:Write`, `Account:Account Settings:Read`, `Account:Access: Apps and Policies:Write`, `Account:Access: Organizations, Identity Providers, and Groups:Write`, `Account:Access: Service Tokens:Write`, `Zone:Zone:Read` and `Zone:DNS:Write`;
   - never turn off Dockflare's password login;
   - a wildcard Access application for the zone as a backstop.
-- [ ] 3.4 Add the caveats: a reused hostname with an empty data directory, and that the route gets no holo log line and no `holo.ingress.hostname` label.
-- [ ] 3.5 Add the migration note: holo update rewrites the template to v3, and the next `up` recreates Dockflare and cloudflared, so routes drop for a moment. Untuned services need no step. Before the first v3 `up`, check each case from design.md, Risks, and fix it:
+- [x] 3.4 Add the caveats: a reused hostname with an empty data directory, and that the route gets no holo log line and no `holo.ingress.hostname` label.
+- [x] 3.5 Add the migration note: holo update rewrites the template to v3, and the next `up` recreates Dockflare and cloudflared, so routes drop for a moment. Untuned services need no step. Before the first v3 `up`, check each case from design.md, Risks, and fix it:
   - a tunnel rule to `<name>:5000` in the tunnel's public hostnames: delete it;
   - a cloudflared override with `network_mode`: remove it, because v3 sets networks;
   - a cloudflared override with its own networks: it now also gets `default` and `<name>_egress`;
