@@ -389,6 +389,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-cloudflare"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "holo-config",
+ "holo-http",
+ "serde_json",
+ "tempfile",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "holo-config"
 version = "0.2.0"
 dependencies = [
