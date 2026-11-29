@@ -6,6 +6,7 @@
 //! checksum, takes only the binary out of it, and renames the new file over
 //! the old one, so a binary is never partly written.
 
+mod github;
 mod install;
 mod release;
 

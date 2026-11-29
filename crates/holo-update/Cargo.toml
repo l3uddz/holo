@@ -17,6 +17,12 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 flate2.workspace = true
+holo-config.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
+ureq.workspace = true

@@ -18,7 +18,7 @@
 
 ## 2. The GitHub client
 
-- [ ] 2.1 Add `github.rs`, as design.md describes.
+- [x] 2.1 Add `github.rs`, as design.md describes.
   - Add `ureq` (default features off, `rustls-no-provider`), `rustls` with `ring`, and `rustls-native-certs` to the workspace dependencies, with exact versions that build on the minimum Rust version.
   - Add ISC and BSD-3-Clause to `deny.toml`.
   - Check GitHub's list of supported API versions, and use the newest one.

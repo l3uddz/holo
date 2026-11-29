@@ -1,0 +1,647 @@
+//! The GitHub REST API: a repository's latest release, and its assets.
+//!
+//! The token goes only to the API origin. holo follows redirects itself, so
+//! that rule lives here rather than in a library default: a download that
+//! GitHub redirects to its asset storage, another origin, gets no token.
+//! Errors name the repository, the asset and the status, never a URL or a
+//! header, because download URLs carry signed query strings.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_config::Config;
+use tracing::debug;
+use ureq::Agent;
+use ureq::http::{HeaderMap, Uri};
+use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+
+use crate::release::{Asset, Release};
+
+/// The API that release builds always use.
+const API: &str = "https://api.github.com";
+
+/// Points a debug build, as the tests run it, at a local server.
+#[cfg(debug_assertions)]
+const API_VAR: &str = "HOLO_GITHUB_API";
+
+/// The REST API version holo was written against.
+const API_VERSION: &str = "2026-03-10";
+
+/// Variables holo reads a token from, in order. A stored `GITHUB_TOKEN`
+/// comes after both.
+const TOKEN_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
+
+const MAX_REDIRECTS: usize = 5;
+
+/// The largest release description holo reads.
+const JSON_LIMIT: u64 = 1024 * 1024;
+
+/// Plain HTTP is allowed only to loopback hosts, and only in debug builds.
+const LOOPBACK_HTTP: bool = cfg!(debug_assertions);
+
+/// A GitHub token. Its value appears only in the `Authorization` header.
+pub(crate) struct Token(String);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(***)")
+    }
+}
+
+/// GitHub's rate limit stopped a request, so later requests would fail too.
+#[derive(Debug)]
+pub(crate) struct RateLimited(String);
+
+impl fmt::Display for RateLimited {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RateLimited {}
+
+/// The scheme, host and port of a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    fn of(uri: &Uri) -> Option<Self> {
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let port = uri.port_u16().or(match scheme.as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        })?;
+        Some(Self {
+            host: uri.host()?.to_ascii_lowercase(),
+            scheme,
+            port,
+        })
+    }
+}
+
+/// What a request asks for, which also decides where it may be redirected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Accept {
+    /// API data, which must stay on the API origin.
+    Json,
+    /// An asset, which GitHub may serve from another origin.
+    Binary,
+}
+
+impl Accept {
+    const fn header(self) -> &'static str {
+        match self {
+            Self::Json => "application/vnd.github+json",
+            Self::Binary => "application/octet-stream",
+        }
+    }
+}
+
+/// One answer: a redirect to follow, or the final response.
+enum Hop {
+    Redirect(Uri),
+    Done(ureq::http::Response<ureq::Body>),
+}
+
+/// A client for one command.
+pub(crate) struct Client {
+    agent: Agent,
+    base: String,
+    api: Origin,
+    token: Option<Token>,
+    user_agent: String,
+}
+
+impl Client {
+    /// A client with the token from the environment or `holo env`.
+    pub(crate) fn new(config: &Config, version: &str) -> Result<Self> {
+        let base = api_base(|name| std::env::var(name).ok())?;
+        let api = Origin::of(&parse(&base)?).context("invalid API address")?;
+        let token = token(|name| std::env::var(name).ok(), config);
+        debug!(
+            "using the GitHub API {}",
+            if token.is_some() {
+                "with a token"
+            } else {
+                "without a token"
+            }
+        );
+        Ok(Self {
+            agent: agent()?,
+            base,
+            api,
+            token,
+            user_agent: format!("holo/{version}"),
+        })
+    }
+
+    /// The latest release of `repo`, as `owner/name`.
+    pub(crate) fn latest(&self, repo: &str) -> Result<Release> {
+        debug!("reading the latest release of {repo}");
+        let url = format!("{}/repos/{repo}/releases/latest", self.base);
+        let json = self.get(&url, Accept::Json, JSON_LIMIT, repo, "the latest release")?;
+        parse_release(&json).with_context(|| format!("invalid release data for {repo}"))
+    }
+
+    /// The contents of `asset`, at most `limit` bytes.
+    pub(crate) fn download(&self, repo: &str, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+        debug!("downloading `{}` from {repo}", asset.name);
+        let what = format!("`{}`", asset.name);
+        self.get(&asset.url, Accept::Binary, limit, repo, &what)
+    }
+
+    fn get(
+        &self,
+        url: &str,
+        accept: Accept,
+        limit: u64,
+        repo: &str,
+        what: &str,
+    ) -> Result<Vec<u8>> {
+        let mut uri = parse(url)?;
+        for _ in 0..=MAX_REDIRECTS {
+            match self.hop(&uri, accept, repo, what)? {
+                Hop::Redirect(next) => uri = next,
+                Hop::Done(mut response) => {
+                    return response
+                        .body_mut()
+                        .with_config()
+                        .limit(limit)
+                        .read_to_vec()
+                        .map_err(|err| {
+                            anyhow!("failed to read {what} of {repo}: {}", describe(&err))
+                        });
+                }
+            }
+        }
+        bail!("GitHub redirected {what} of {repo} more than {MAX_REDIRECTS} times")
+    }
+
+    /// Sends one request and decides what its answer means.
+    fn hop(&self, uri: &Uri, accept: Accept, repo: &str, what: &str) -> Result<Hop> {
+        check_transport(uri, LOOPBACK_HTTP)?;
+        let response = self
+            .send(uri, accept)
+            .map_err(|err| anyhow!("failed to request {what} of {repo}: {}", describe(&err)))?;
+        let status = response.status().as_u16();
+        if (300..400).contains(&status) {
+            let next = next_hop(uri, response.headers(), accept, &self.api)
+                .with_context(|| format!("GitHub redirected {what} of {repo}"))?;
+            return Ok(Hop::Redirect(next));
+        }
+        if let Some(err) = status_error(
+            status,
+            response.headers(),
+            repo,
+            self.token.is_some(),
+            SystemTime::now(),
+        ) {
+            return Err(err);
+        }
+        Ok(Hop::Done(response))
+    }
+
+    fn send(
+        &self,
+        uri: &Uri,
+        accept: Accept,
+    ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
+        let mut request = self
+            .agent
+            .get(uri.clone())
+            .header("Accept", accept.header())
+            .header("User-Agent", &self.user_agent)
+            .header("X-GitHub-Api-Version", API_VERSION);
+        if let Some(token) = &self.token
+            && may_send_token(uri, &self.api)
+        {
+            request = request.header("Authorization", format!("Bearer {}", token.0));
+        }
+        request.call()
+    }
+}
+
+/// The token from `GITHUB_TOKEN` or `GH_TOKEN` in the environment, or else
+/// `GITHUB_TOKEN` stored with `holo env`.
+fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Token> {
+    TOKEN_VARS
+        .iter()
+        .find_map(|name| env(name).filter(|value| !value.is_empty()))
+        .or_else(|| {
+            config
+                .variable(TOKEN_VARS[0])
+                .map(|(value, _)| value.to_owned())
+        })
+        .filter(|value| !value.is_empty())
+        .map(Token)
+}
+
+/// The API address: always GitHub's in a release build.
+#[cfg_attr(not(debug_assertions), expect(unused_variables))]
+fn api_base(env: impl Fn(&str) -> Option<String>) -> Result<String> {
+    #[cfg(debug_assertions)]
+    if let Some(value) = env(API_VAR).filter(|value| !value.is_empty()) {
+        return test_api(&value);
+    }
+    Ok(API.to_owned())
+}
+
+/// A test API address: `http://` on a loopback host, with no path.
+#[cfg(debug_assertions)]
+fn test_api(value: &str) -> Result<String> {
+    let invalid =
+        || anyhow!("{API_VAR} must be http://127.0.0.1:<port> or http://localhost:<port>");
+    let uri: Uri = value.parse().map_err(|_| invalid())?;
+    let loopback = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
+    let no_path = matches!(uri.path(), "" | "/") && uri.query().is_none();
+    ensure!(loopback && no_path, invalid());
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+fn is_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+fn parse(url: &str) -> Result<Uri> {
+    url.parse()
+        .map_err(|_| anyhow!("GitHub returned an invalid URL"))
+}
+
+/// Requires HTTPS, or plain HTTP to a loopback host when `loopback_http`.
+fn check_transport(uri: &Uri, loopback_http: bool) -> Result<()> {
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if loopback_http && uri.host().is_some_and(is_loopback) => Ok(()),
+        _ => bail!("the GitHub API address must use HTTPS"),
+    }
+}
+
+fn may_send_token(uri: &Uri, api: &Origin) -> bool {
+    Origin::of(uri).as_ref() == Some(api)
+}
+
+/// The target of a redirect. API data may only move within the API origin.
+fn next_hop(current: &Uri, headers: &HeaderMap, accept: Accept, api: &Origin) -> Result<Uri> {
+    let location = headers
+        .get("location")
+        .and_then(|value| value.to_str().ok())
+        .context("the redirect has no location")?;
+    let next = resolve(current, location)?;
+    ensure!(
+        accept == Accept::Binary || may_send_token(&next, api),
+        "the redirect leaves the GitHub API"
+    );
+    Ok(next)
+}
+
+/// Resolves an absolute URL, or a path on the current origin.
+fn resolve(current: &Uri, location: &str) -> Result<Uri> {
+    if location.starts_with('/') {
+        let authority = current.authority().context("invalid redirect")?;
+        let scheme = current.scheme_str().context("invalid redirect")?;
+        return parse(&format!("{scheme}://{authority}{location}"));
+    }
+    let next = parse(location)?;
+    ensure!(
+        next.scheme().is_some() && next.host().is_some(),
+        "invalid redirect"
+    );
+    Ok(next)
+}
+
+/// The error for a final status, or `None` on success.
+fn status_error(
+    status: u16,
+    headers: &HeaderMap,
+    repo: &str,
+    has_token: bool,
+    now: SystemTime,
+) -> Option<anyhow::Error> {
+    if (200..300).contains(&status) {
+        return None;
+    }
+    if matches!(status, 403 | 429)
+        && let Some(wait) = rate_limit_wait(headers, now)
+    {
+        let hint = if has_token {
+            ""
+        } else {
+            "; set GITHUB_TOKEN for the higher limit of authenticated requests"
+        };
+        return Some(anyhow!(RateLimited(format!(
+            "GitHub's rate limit is reached; try again {wait}{hint}"
+        ))));
+    }
+    let message = match (status, has_token) {
+        (401 | 403 | 404, false) => format!(
+            "GitHub has no release of {repo}, or the repository is private: set GITHUB_TOKEN"
+        ),
+        (401 | 403 | 404, true) => format!(
+            "GitHub has no release of {repo}, or the token is expired or cannot read the repository"
+        ),
+        _ => format!("GitHub answered {status} for {repo}"),
+    };
+    Some(anyhow!(message))
+}
+
+/// When to try again, if the headers say that a rate limit is reached.
+fn rate_limit_wait(headers: &HeaderMap, now: SystemTime) -> Option<String> {
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if let Some(seconds) = header("retry-after").and_then(|value| value.trim().parse::<u64>().ok())
+    {
+        return Some(format!("in {seconds} seconds"));
+    }
+    if header("x-ratelimit-remaining") != Some("0") {
+        return None;
+    }
+    let reset = header("x-ratelimit-reset").and_then(|value| value.trim().parse::<u64>().ok());
+    let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+    Some(match reset {
+        Some(reset) => format!(
+            "in {} minutes",
+            reset.saturating_sub(now).div_ceil(60).max(1)
+        ),
+        None => "later".to_owned(),
+    })
+}
+
+/// A short reason for a failed request, without the URL that some errors
+/// carry.
+fn describe(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Timeout(_) => "the request timed out".to_owned(),
+        ureq::Error::HostNotFound => "the host was not found".to_owned(),
+        ureq::Error::ConnectionFailed => "the connection failed".to_owned(),
+        ureq::Error::BodyExceedsLimit(limit) => format!("it is larger than {limit} bytes"),
+        ureq::Error::Io(err) => format!("{}", err.kind()),
+        ureq::Error::Tls(reason) => format!("TLS failed: {reason}"),
+        ureq::Error::Rustls(err) => format!("TLS failed: {err}"),
+        ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
+            "the proxy failed".to_owned()
+        }
+        _ => "the request failed".to_owned(),
+    }
+}
+
+fn parse_release(json: &[u8]) -> Result<Release> {
+    let value: serde_json::Value = serde_json::from_slice(json)?;
+    let text = |value: &serde_json::Value, key: &str| {
+        value
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+            .with_context(|| format!("missing `{key}`"))
+    };
+    let assets = value
+        .get("assets")
+        .and_then(serde_json::Value::as_array)
+        .context("missing `assets`")?
+        .iter()
+        .map(|asset| {
+            Ok(Asset {
+                name: text(asset, "name")?,
+                url: text(asset, "url")?,
+            })
+        })
+        .collect::<Result<_>>()?;
+    Ok(Release {
+        tag: text(&value, "tag_name")?,
+        assets,
+    })
+}
+
+/// An agent with the system's CA certificates and `ring`, that returns
+/// redirects and error statuses as responses.
+fn agent() -> Result<Agent> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(RootCerts::Specific(Arc::new(native_roots()?)))
+        .build();
+    Ok(Agent::config_builder()
+        .tls_config(tls)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build()
+        .into())
+}
+
+fn native_roots() -> Result<Vec<Certificate<'static>>> {
+    let loaded = rustls_native_certs::load_native_certs();
+    for err in &loaded.errors {
+        debug!("skipping CA certificates: {err}");
+    }
+    ensure!(
+        !loaded.certs.is_empty(),
+        "no CA certificates found; install the ca-certificates package or set SSL_CERT_FILE"
+    );
+    Ok(loaded
+        .certs
+        .iter()
+        .map(|cert| Certificate::from_der(cert.as_ref()).to_owned())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    fn uri(url: &str) -> Uri {
+        url.parse().unwrap()
+    }
+
+    fn github() -> Origin {
+        Origin::of(&uri(API)).unwrap()
+    }
+
+    fn headers(pairs: &[(&'static str, &str)]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for (name, value) in pairs {
+            map.insert(*name, value.parse().unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn sends_the_token_to_the_api_origin_only() {
+        let api = github();
+        assert!(may_send_token(
+            &uri("https://api.github.com/repos/a/b"),
+            &api
+        ));
+        assert!(may_send_token(&uri("https://API.github.com:443/x"), &api));
+        for url in [
+            "https://objects.githubusercontent.com/x?sig=1",
+            "https://api.github.com:8443/x",
+            "http://api.github.com/x",
+        ] {
+            assert!(!may_send_token(&uri(url), &api), "{url}");
+        }
+    }
+
+    #[test]
+    fn keeps_api_redirects_on_the_api_origin() {
+        let api = github();
+        let here = uri("https://api.github.com/repos/a/b/releases/latest");
+        let moved = headers(&[("location", "/repositories/1/releases/latest")]);
+        let next = next_hop(&here, &moved, Accept::Json, &api).unwrap();
+        assert_eq!(
+            next.to_string(),
+            "https://api.github.com/repositories/1/releases/latest"
+        );
+
+        let away = headers(&[("location", "https://example.com/x")]);
+        let err = next_hop(&here, &away, Accept::Json, &api).unwrap_err();
+        assert!(err.to_string().contains("leaves the GitHub API"), "{err}");
+        let next = next_hop(&here, &away, Accept::Binary, &api).unwrap();
+        assert!(!may_send_token(&next, &api));
+
+        let err = next_hop(&here, &HeaderMap::new(), Accept::Binary, &api).unwrap_err();
+        assert!(err.to_string().contains("no location"), "{err}");
+    }
+
+    #[test]
+    fn requires_https_except_for_loopback_in_tests() {
+        check_transport(&uri("https://example.com/x"), false).unwrap();
+        check_transport(&uri("http://127.0.0.1:8080/x"), true).unwrap();
+        check_transport(&uri("http://localhost:8080/x"), true).unwrap();
+        for (url, loopback) in [
+            ("http://127.0.0.1:8080/x", false),
+            ("http://192.0.2.1/x", true),
+            ("ftp://127.0.0.1/x", true),
+        ] {
+            assert!(check_transport(&uri(url), loopback).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn accepts_only_loopback_test_addresses() {
+        assert_eq!(
+            test_api("http://127.0.0.1:9/").unwrap(),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            test_api("http://localhost:9").unwrap(),
+            "http://localhost:9"
+        );
+        for value in [
+            "http://192.0.2.1",
+            "https://example.com",
+            "https://127.0.0.1:9",
+            "http://127.0.0.1:9/api",
+            "nonsense",
+        ] {
+            assert!(test_api(value).is_err(), "{value}");
+        }
+        assert_eq!(api_base(|_| None).unwrap(), API);
+        assert_eq!(api_base(|_| Some(String::new())).unwrap(), API);
+    }
+
+    #[test]
+    fn maps_statuses_to_errors() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let none = HeaderMap::new();
+        assert!(status_error(200, &none, "a/b", false, now).is_none());
+
+        let err = status_error(404, &none, "a/b", false, now).unwrap();
+        assert!(
+            err.to_string().contains("private: set GITHUB_TOKEN"),
+            "{err}"
+        );
+        let err = status_error(401, &none, "a/b", true, now).unwrap();
+        assert!(err.to_string().contains("token is expired"), "{err}");
+        let err = status_error(500, &none, "a/b", true, now).unwrap();
+        assert_eq!(err.to_string(), "GitHub answered 500 for a/b");
+
+        let used_up = headers(&[
+            ("x-ratelimit-remaining", "0"),
+            ("x-ratelimit-reset", "1500"),
+        ]);
+        let err = status_error(403, &used_up, "a/b", false, now).unwrap();
+        assert!(err.downcast_ref::<RateLimited>().is_some());
+        assert!(err.to_string().contains("try again in 9 minutes"), "{err}");
+        assert!(err.to_string().contains("set GITHUB_TOKEN"), "{err}");
+
+        let secondary = headers(&[("x-ratelimit-remaining", "12"), ("retry-after", "30")]);
+        let err = status_error(429, &secondary, "a/b", true, now).unwrap();
+        assert!(err.downcast_ref::<RateLimited>().is_some());
+        assert!(err.to_string().contains("in 30 seconds"), "{err}");
+        assert!(!err.to_string().contains("GITHUB_TOKEN"), "{err}");
+
+        let plain = headers(&[("x-ratelimit-remaining", "12")]);
+        let err = status_error(403, &plain, "a/b", true, now).unwrap();
+        assert!(err.downcast_ref::<RateLimited>().is_none());
+    }
+
+    #[test]
+    fn hides_the_token() {
+        assert_eq!(
+            format!("{:?}", Token("ghp_example123".to_owned())),
+            "Token(***)"
+        );
+    }
+
+    #[test]
+    fn reads_a_release() {
+        let json = br#"{"tag_name":"v1.2.3","assets":[{"name":"SHA256SUMS","url":"https://api.github.com/repos/a/b/releases/assets/1","size":9}]}"#;
+        let release = parse_release(json).unwrap();
+        assert_eq!(release.tag, "v1.2.3");
+        assert_eq!(release.assets[0].name, "SHA256SUMS");
+        assert!(parse_release(br#"{"assets":[]}"#).is_err());
+    }
+
+    /// A server that answers every request with a redirect to itself.
+    fn redirect_loop() -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let location = format!("{base}/again");
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 2 {
+                    line.clear();
+                }
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+        base
+    }
+
+    #[test]
+    fn stops_after_five_redirects() {
+        let base = redirect_loop();
+        let client = Client {
+            agent: agent().unwrap(),
+            api: Origin::of(&uri(&base)).unwrap(),
+            base: base.clone(),
+            token: None,
+            user_agent: "holo/test".to_owned(),
+        };
+        let asset = Asset {
+            name: "SHA256SUMS".to_owned(),
+            url: format!("{base}/asset"),
+        };
+        let err = client.download("a/b", &asset, 10).unwrap_err();
+        assert!(err.to_string().contains("more than 5 times"), "{err}");
+    }
+}
