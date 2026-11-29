@@ -43,9 +43,11 @@ esac
 
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
+/// `ps` prints the test's `controllers`, or fails when `ps-fails` exists.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
+  ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
@@ -1052,10 +1054,63 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          network create --label holo.managed=true holo_tunnel\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
+         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n\
          image prune -a -f\n"
     );
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(fx.read("docker.log").matches("network create").count(), 1);
+}
+
+const NO_CONTROLLER: &str =
+    "found no running container with the label holo.ingress.controller=tunnel";
+
+#[test]
+fn docker_up_warns_when_routes_have_no_running_controller() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(NO_CONTROLLER));
+
+    fx.write("controllers", "0123456789ab\n");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(NO_CONTROLLER).not())
+        .stderr(predicate::str::contains("could not check").not());
+}
+
+#[test]
+fn docker_up_only_warns_when_the_controller_check_fails() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write("ps-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not check for a tunnel controller",
+        ))
+        .stderr(predicate::str::contains(NO_CONTROLLER).not());
+    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+}
+
+#[test]
+fn docker_up_checks_for_a_controller_only_when_it_wires_routes() {
+    for services in [
+        CONTROLLER_ONLY,
+        r#"{"redis":{"networks":{"default":null}}}"#,
+    ] {
+        let fx = ingress_fixture(services);
+        fx.holo()
+            .args(["docker", "up"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(NO_CONTROLLER).not());
+        assert!(!fx.read("docker.log").contains("\nps "), "{services}");
+    }
 }
 
 #[test]

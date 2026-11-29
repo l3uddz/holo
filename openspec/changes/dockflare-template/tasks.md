@@ -27,7 +27,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
 ## 3. Controller check after up
 
-- [ ] 3.1 In `crates/holo-docker/src/deploy.rs`, make `prepare_host` report whether the plan wired a route as well as whether it uses the tunnel network. After `compose up -d`, and only when routes were wired, run `docker ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}`.
+- [x] 3.1 In `crates/holo-docker/src/deploy.rs`, make `prepare_host` report whether the plan wired a route as well as whether it uses the tunnel network. After `compose up -d`, and only when routes were wired, run `docker ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}`.
   - When it lists nothing, warn that holo found no running container with the label.
   - When it fails, warn with the error.
   - Never fail `up`.
