@@ -894,6 +894,20 @@ fn reuses_a_safe_backstop() {
 }
 
 #[test]
+fn reuses_a_backstop_that_offers_every_login_method() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| {
+        cf.account_apps
+            .push(app("wild", "*.example.com", &[], &[EMAIL]));
+    });
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(
+        err.contains("using the existing wildcard Access application id-wild"),
+        "{err}"
+    );
+}
+
+#[test]
 fn counts_an_application_in_both_lists_once() {
     let fx = Fixture::new();
     fx.server.with(|cf| {
