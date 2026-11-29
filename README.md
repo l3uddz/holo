@@ -775,7 +775,11 @@ holo then works as above, with these differences:
 
 A route can move between the custom policy and a group in either direction
 without deleting its Access application: run the command with or without
-`--group`. Running `--check --group` on a route that still uses the custom
+`--group`. The existing applications must already pass the checks with the
+new login methods, though. For example, a route and backstop that offer
+Google and the one-time PIN cannot move straight to a group that requires
+Google only: holo stops before any change, and you first narrow them, or
+delete the route's application, in Cloudflare Zero Trust. Running `--check --group` on a route that still uses the custom
 policy logs the label changes and `not verified`.
 
 **A group is shared.** Every route that uses the group gets its policy, so
