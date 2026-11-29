@@ -1,0 +1,758 @@
+//! End-to-end tests of `holo update` and `holo plugin` against local
+//! servers that stand in for the GitHub API and its asset storage.
+//!
+//! Only debug builds read `HOLO_GITHUB_API`, so these tests would reach the
+//! real GitHub in a release build and are compiled only in debug builds.
+#![cfg(all(unix, debug_assertions))]
+// Test helpers outside #[test] functions also unwrap.
+#![allow(clippy::unwrap_used)]
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::fs;
+use std::io::{Read as _, Write as _};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread;
+use std::time::Duration;
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+
+/// The version of the holo under test.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A newer version than [`VERSION`].
+const NEWER: &str = "v99.0.0";
+
+const TARGET: &str = "x86_64-unknown-linux-musl";
+
+const TOKEN: &str = "ghp_example123";
+
+/// Tests that replace holo's own binary, each with its own copy.
+const COPIES: &[&str] = &["newer", "direct", "token", "bad", "readonly"];
+
+/// Copies of the built holo, and a directory with a fake `holo-update`, all
+/// written before any test spawns a process: writing executables while other
+/// threads fork can make exec fail with ETXTBSY.
+fn bins() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("holo-update-bins-{}", std::process::id()));
+        let holo = assert_cmd::cargo::cargo_bin!("holo");
+        for name in COPIES {
+            let dir = root.join(name);
+            fs::create_dir_all(&dir).unwrap();
+            fs::copy(holo, dir.join("holo")).unwrap();
+        }
+        let path = root.join("path");
+        fs::create_dir_all(&path).unwrap();
+        let fake = path.join("holo-update");
+        fs::write(&fake, "#!/bin/sh\necho fake-holo-update\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        root
+    })
+}
+
+/// The copy of holo for test `name`.
+fn copy(name: &str) -> PathBuf {
+    bins().join(name).join("holo")
+}
+
+// ---------------------------------------------------------------- servers
+
+#[derive(Clone)]
+struct Reply {
+    status: u16,
+    headers: Vec<(String, String)>,
+    body: Vec<u8>,
+}
+
+impl Reply {
+    fn ok(body: impl Into<Vec<u8>>) -> Self {
+        Self {
+            status: 200,
+            headers: Vec::new(),
+            body: body.into(),
+        }
+    }
+
+    fn status(status: u16) -> Self {
+        Self {
+            status,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+
+    fn header(mut self, name: &str, value: &str) -> Self {
+        self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+}
+
+/// One request a server received: its path and its headers, with lowercase
+/// names.
+#[derive(Debug, Clone)]
+struct Seen {
+    path: String,
+    headers: HashMap<String, String>,
+}
+
+type Routes = Arc<Mutex<HashMap<String, Reply>>>;
+
+/// A small HTTP/1.1 server that answers each route with a canned reply and
+/// records every request. Unknown paths get 404.
+struct Server {
+    addr: SocketAddr,
+    routes: Routes,
+    seen: Arc<Mutex<Vec<Seen>>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Server {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            addr: listener.local_addr().unwrap(),
+            routes: Routes::default(),
+            seen: Arc::default(),
+            stop: Arc::default(),
+        };
+        let (routes, seen, stop) = (
+            server.routes.clone(),
+            server.seen.clone(),
+            server.stop.clone(),
+        );
+        thread::spawn(move || {
+            for stream in listener.incoming() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                if let Ok(stream) = stream {
+                    answer(stream, &routes, &seen);
+                }
+            }
+        });
+        server
+    }
+
+    fn base(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    fn route(&self, path: &str, reply: Reply) {
+        self.routes.lock().unwrap().insert(path.to_owned(), reply);
+    }
+
+    fn seen(&self) -> Vec<Seen> {
+        self.seen.lock().unwrap().clone()
+    }
+
+    fn paths(&self) -> Vec<String> {
+        self.seen().into_iter().map(|seen| seen.path).collect()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+/// Reads at most 16 KiB of request head, and answers with `Connection: close`.
+fn answer(mut stream: TcpStream, routes: &Routes, seen: &Mutex<Vec<Seen>>) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut head = Vec::new();
+    let mut buf = [0; 1024];
+    while !head.windows(4).any(|w| w == b"\r\n\r\n") && head.len() < 16 * 1024 {
+        match stream.read(&mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(n) => head.extend_from_slice(&buf[..n]),
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let mut lines = head.split("\r\n");
+    let path = lines
+        .next()
+        .and_then(|line| line.split(' ').nth(1))
+        .unwrap_or_default()
+        .to_owned();
+    let headers = lines
+        .filter_map(|line| line.split_once(':'))
+        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_owned()))
+        .collect();
+    let route = path.split('?').next().unwrap_or_default().to_owned();
+    seen.lock().unwrap().push(Seen { path, headers });
+    let reply = routes
+        .lock()
+        .unwrap()
+        .get(&route)
+        .cloned()
+        .unwrap_or_else(|| Reply::status(404));
+    let mut out = format!(
+        "HTTP/1.1 {} Reply\r\nContent-Length: {}\r\nConnection: close\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    for (name, value) in &reply.headers {
+        let _ = write!(out, "{name}: {value}\r\n");
+    }
+    out.push_str("\r\n");
+    let _ = stream.write_all(out.as_bytes());
+    let _ = stream.write_all(&reply.body);
+}
+
+/// How a release's `SHA256SUMS` looks.
+#[derive(Clone, Copy)]
+enum Sums {
+    Good,
+    Wrong,
+    Missing,
+}
+
+/// The GitHub API and its asset storage on two local ports.
+struct Github {
+    api: Server,
+    storage: Server,
+}
+
+impl Github {
+    fn new() -> Self {
+        Self {
+            api: Server::start(),
+            storage: Server::start(),
+        }
+    }
+
+    /// Publishes release `tag` of `repo`, with an archive of `files` for
+    /// `binary`. Assets redirect to the storage server unless `direct`.
+    fn publish(
+        &self,
+        repo: &str,
+        tag: &str,
+        binary: &str,
+        files: &[(&str, &[u8])],
+        sums: Sums,
+        direct: bool,
+    ) {
+        let archive_name = format!("{binary}-{TARGET}.tar.gz");
+        let archive = archive(files);
+        let sums_text = match sums {
+            Sums::Good => Some(format!("{}  {archive_name}\n", hex(&archive))),
+            Sums::Wrong => Some(format!("{}  {archive_name}\n", hex(b"other"))),
+            Sums::Missing => None,
+        };
+        let mut assets = vec![(archive_name, archive)];
+        if let Some(text) = sums_text {
+            assets.push(("SHA256SUMS".to_owned(), text.into_bytes()));
+        }
+        let json: Vec<String> = assets
+            .iter()
+            .map(|(name, _)| {
+                format!(
+                    r#"{{"name":"{name}","url":"{}/assets/{repo}/{name}"}}"#,
+                    self.api.base()
+                )
+            })
+            .collect();
+        let latest = format!(r#"{{"tag_name":"{tag}","assets":[{}]}}"#, json.join(","));
+        self.api
+            .route(&format!("/repos/{repo}/releases/latest"), Reply::ok(latest));
+        for (name, body) in assets {
+            let path = format!("/assets/{repo}/{name}");
+            if direct {
+                self.api.route(&path, Reply::ok(body));
+            } else {
+                let location = format!("{}/{repo}/{name}?sig=secret456", self.storage.base());
+                self.api
+                    .route(&path, Reply::status(302).header("Location", &location));
+                self.storage
+                    .route(&format!("/{repo}/{name}"), Reply::ok(body));
+            }
+        }
+    }
+
+    /// Publishes a working release of holo at `tag`, whose binary prints
+    /// `new holo`.
+    fn publish_holo(&self, tag: &str) {
+        self.publish(
+            "l3uddz/holo",
+            tag,
+            "holo",
+            &[("holo", b"#!/bin/sh\necho new holo\n")],
+            Sums::Good,
+            false,
+        );
+    }
+
+    fn latest(&self, repo: &str, reply: Reply) {
+        self.api
+            .route(&format!("/repos/{repo}/releases/latest"), reply);
+    }
+}
+
+fn archive(files: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    for (path, contents) in files {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(contents.len() as u64);
+        header.set_mode(0o755);
+        builder.append_data(&mut header, path, *contents).unwrap();
+    }
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    encoder.write_all(&builder.into_inner().unwrap()).unwrap();
+    encoder.finish().unwrap()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut text, byte| {
+            let _ = write!(text, "{byte:02x}");
+            text
+        })
+}
+
+// ---------------------------------------------------------------- fixture
+
+struct Fixture {
+    tmp: TempDir,
+    github: Github,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self {
+            tmp: TempDir::new().unwrap(),
+            github: Github::new(),
+        }
+    }
+
+    fn plugins(&self) -> PathBuf {
+        self.tmp.path().join("data/holo/plugins")
+    }
+
+    /// The built holo in a clean environment, pointed at the local API.
+    fn holo(&self) -> Command {
+        self.holo_at(assert_cmd::cargo::cargo_bin!("holo"))
+    }
+
+    /// The holo at `program`, as [`Fixture::holo`] runs it.
+    fn holo_at(&self, program: &Path) -> Command {
+        let mut cmd = Command::new(program);
+        cmd.env_clear()
+            .env(
+                "PATH",
+                format!("{}:/usr/bin:/bin", bins().join("path").display()),
+            )
+            .env("HOLO_CONFIG", self.tmp.path().join("config.toml"))
+            .env("XDG_DATA_HOME", self.tmp.path().join("data"))
+            .env("HOLO_GITHUB_API", self.github.api.base());
+        cmd
+    }
+
+    /// Writes a managed plugin `name` at `version`, from `repo`. Its binary is
+    /// never run, so writing it here can't race an exec.
+    fn plugin(&self, name: &str, repo: &str, version: &str) {
+        let dir = self.plugins().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join(format!("holo-{name}"));
+        fs::write(&binary, "#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(
+            dir.join("release.toml"),
+            format!("repo = \"{repo}\"\nversion = \"{version}\"\n"),
+        )
+        .unwrap();
+    }
+
+    fn record(&self, name: &str) -> String {
+        fs::read_to_string(self.plugins().join(name).join("release.toml")).unwrap()
+    }
+}
+
+fn original() -> Vec<u8> {
+    fs::read(assert_cmd::cargo::cargo_bin!("holo")).unwrap()
+}
+
+// ---------------------------------------------------------------- holo update
+
+#[test]
+fn a_newer_release_replaces_holo() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    let holo = copy("newer");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "updated holo from {VERSION} to 99.0.0"
+        )));
+    Command::new(&holo).assert().success().stdout("new holo\n");
+    assert_eq!(
+        fs::metadata(&holo).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(fs::read_dir(holo.parent().unwrap()).unwrap().count(), 1);
+}
+
+#[test]
+fn an_equal_release_changes_nothing() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "holo {VERSION} is up to date"
+        )));
+    assert_eq!(
+        fx.github.api.paths(),
+        ["/repos/l3uddz/holo/releases/latest"]
+    );
+}
+
+#[test]
+fn check_reports_and_downloads_nothing() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+    assert_eq!(
+        fx.github.api.paths(),
+        ["/repos/l3uddz/holo/releases/latest"]
+    );
+    assert_eq!(fx.github.storage.paths(), Vec::<String>::new());
+}
+
+#[test]
+fn a_tag_in_another_form_is_skipped() {
+    let fx = Fixture::new();
+    fx.github.publish_holo("release-7");
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "skipping the release tag `release-7`",
+        ));
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!("holo  {VERSION}  invalid tag release-7\n"));
+}
+
+#[test]
+fn bad_releases_leave_holo_unchanged() {
+    type Files<'a> = &'a [(&'a str, &'a [u8])];
+    let holo = copy("bad");
+    let cases: [(Files<'_>, Sums, &str); 3] = [
+        (
+            &[("holo", b"x")],
+            Sums::Wrong,
+            "checksum of `holo-x86_64-unknown-linux-musl.tar.gz` does not match",
+        ),
+        (
+            &[("holo", b"x")],
+            Sums::Missing,
+            "has no asset `SHA256SUMS`",
+        ),
+        (
+            &[("LICENSE-MIT", b"x")],
+            Sums::Good,
+            "the archive has no `holo`",
+        ),
+    ];
+    for (files, sums, message) in cases {
+        let fx = Fixture::new();
+        fx.github
+            .publish("l3uddz/holo", NEWER, "holo", files, sums, false);
+        fx.holo_at(&holo)
+            .arg("update")
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+        assert!(fs::read(&holo).unwrap() == original(), "{message}");
+    }
+}
+
+#[test]
+fn a_direct_download_installs_too() {
+    let fx = Fixture::new();
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", b"#!/bin/sh\necho direct\n")],
+        Sums::Good,
+        true,
+    );
+    let holo = copy("direct");
+    fx.holo_at(&holo).arg("update").assert().success();
+    Command::new(&holo).assert().success().stdout("direct\n");
+    assert_eq!(fx.github.storage.paths(), Vec::<String>::new());
+}
+
+#[test]
+fn the_token_goes_to_the_api_only() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    fx.holo_at(&copy("token"))
+        .env("GITHUB_TOKEN", TOKEN)
+        .arg("update")
+        .assert()
+        .success();
+    let bearer = format!("Bearer {TOKEN}");
+    let api = fx.github.api.seen();
+    assert_eq!(api.len(), 3);
+    for seen in &api {
+        assert_eq!(
+            seen.headers.get("authorization"),
+            Some(&bearer),
+            "{}",
+            seen.path
+        );
+    }
+    let storage = fx.github.storage.seen();
+    assert_eq!(storage.len(), 2);
+    for seen in &storage {
+        assert_eq!(seen.headers.get("authorization"), None, "{}", seen.path);
+        assert_eq!(
+            seen.headers.get("accept").map(String::as_str),
+            Some("application/octet-stream")
+        );
+    }
+}
+
+#[test]
+fn trace_output_hides_the_token_and_download_urls() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    let archive = format!("/l3uddz/holo/holo-{TARGET}.tar.gz");
+    fx.github.storage.route(&archive, Reply::status(500));
+    fx.holo()
+        .env("GITHUB_TOKEN", TOKEN)
+        .args(["-vv", "update"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "GitHub answered 500 for l3uddz/holo",
+        ))
+        .stderr(predicate::str::contains(TOKEN).not())
+        .stderr(predicate::str::contains("secret456").not());
+}
+
+#[test]
+fn missing_releases_hint_at_the_token() {
+    let fx = Fixture::new();
+    fx.holo()
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "l3uddz/holo, or the repository is private: set GITHUB_TOKEN",
+        ));
+    fx.github.latest("l3uddz/holo", Reply::status(401));
+    fx.holo()
+        .env("GITHUB_TOKEN", "bogus")
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the token is expired or cannot read the repository",
+        ));
+}
+
+#[test]
+fn tokens_come_from_gh_token_and_holo_env() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.holo()
+        .env("GH_TOKEN", "from-gh")
+        .args(["update", "--check"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["env", "set", "GITHUB_TOKEN"])
+        .write_stdin("from-store")
+        .assert()
+        .success();
+    fx.holo().args(["update", "--check"]).assert().success();
+    fx.holo()
+        .env("GITHUB_TOKEN", "from-env")
+        .env("GH_TOKEN", "from-gh")
+        .args(["update", "--check"])
+        .assert()
+        .success();
+    let tokens: Vec<_> = fx
+        .github
+        .api
+        .seen()
+        .into_iter()
+        .map(|seen| {
+            seen.headers
+                .get("authorization")
+                .cloned()
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(
+        tokens,
+        ["Bearer from-gh", "Bearer from-store", "Bearer from-env"]
+    );
+}
+
+#[test]
+fn rate_limits_stop_the_command() {
+    let fx = Fixture::new();
+    fx.plugin("alpha", "example/holo-alpha", "1.0.0");
+    let reset = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 600;
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.github.latest(
+        "example/holo-alpha",
+        Reply::status(403)
+            .header("x-ratelimit-remaining", "0")
+            .header("x-ratelimit-reset", &reset.to_string()),
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "GitHub's rate limit is reached; try again in 10 minutes",
+        ))
+        .stderr(predicate::str::contains("set GITHUB_TOKEN"))
+        .stderr(predicate::str::contains("plugin `alpha`").not());
+
+    fx.github.latest(
+        "l3uddz/holo",
+        Reply::status(429).header("retry-after", "30"),
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("try again in 30 seconds"));
+    assert!(
+        !fx.github
+            .api
+            .paths()
+            .iter()
+            .skip(2)
+            .any(|path| path.contains("alpha"))
+    );
+}
+
+#[test]
+fn an_unwritable_directory_is_named() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    let holo = copy("readonly");
+    let dir = holo.parent().unwrap();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let writable = fs::File::create(dir.join("probe")).is_ok();
+    let assert = fx.holo_at(&holo).arg("update").assert();
+    fs::set_permissions(dir, fs::Permissions::from_mode(0o755)).unwrap();
+    // Root writes anyway, so there is nothing to check.
+    if writable {
+        return;
+    }
+    assert.failure().stderr(predicate::str::contains(format!(
+        "cannot write to {}",
+        dir.display()
+    )));
+    assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+}
+
+#[test]
+fn a_remote_plain_http_api_is_refused() {
+    let fx = Fixture::new();
+    fx.holo()
+        .env("HOLO_GITHUB_API", "http://192.0.2.1")
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "HOLO_GITHUB_API must be http://127.0.0.1:<port>",
+        ));
+}
+
+#[test]
+fn a_failed_plugin_does_not_stop_the_others() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.plugin("alpha", "example/holo-alpha", "1.0.0");
+    fx.plugin("beta", "example/holo-beta", "1.0.0");
+    fx.github.publish(
+        "example/holo-beta",
+        "v1.1.0",
+        "holo-beta",
+        &[("holo-beta", b"#!/bin/sh\necho beta\n")],
+        Sums::Good,
+        false,
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "plugin `alpha`: GitHub has no release of example/holo-alpha",
+        ))
+        .stderr(predicate::str::contains("updated beta from 1.0.0 to 1.1.0"));
+    assert_eq!(
+        fx.record("alpha"),
+        "repo = \"example/holo-alpha\"\nversion = \"1.0.0\"\n"
+    );
+    assert!(fx.record("beta").contains("version = \"1.1.0\""));
+    let beta = fs::read_to_string(fx.plugins().join("beta/holo-beta")).unwrap();
+    assert_eq!(beta, "#!/bin/sh\necho beta\n");
+}
+
+#[test]
+fn broken_plugins_fail_update_and_show_in_check() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fs::create_dir_all(fx.plugins().join("gamma")).unwrap();
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("plugin `gamma` is broken"))
+        .stderr(predicate::str::contains("run `holo plugin rm gamma`"));
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!("holo   {VERSION}  up to date\ngamma  broken\n"));
+}
+
+#[test]
+fn update_is_built_in() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("fake-holo-update").not());
+}

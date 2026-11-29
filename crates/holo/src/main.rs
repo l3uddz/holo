@@ -46,8 +46,11 @@ enum Command {
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
+    /// Update holo and its plugins to their latest releases
+    Update(holo_update::UpdateArgs),
+
     #[command(external_subcommand)]
-    Plugin(Vec<OsString>),
+    External(Vec<OsString>),
 }
 
 fn main() -> ExitCode {
@@ -67,7 +70,10 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         Command::Docker(args) => holo_docker::run(&args, &config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
         Command::Stack(args) => holo_docker::run_stack(&args, config)?,
-        Command::Plugin(command_line) => return plugin::run(&command_line, &config, level),
+        Command::Update(args) => {
+            return holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION"));
+        }
+        Command::External(command_line) => return plugin::run(&command_line, &config, level),
     }
     Ok(ExitCode::SUCCESS)
 }

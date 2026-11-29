@@ -376,10 +376,13 @@ dependencies = [
  "assert_cmd",
  "clap",
  "clap-verbosity-flag",
+ "flate2",
  "holo-config",
  "holo-docker",
  "holo-update",
  "predicates",
+ "sha2",
+ "tar",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -415,6 +418,7 @@ name = "holo-update"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "clap",
  "flate2",
  "holo-config",
  "rustls",

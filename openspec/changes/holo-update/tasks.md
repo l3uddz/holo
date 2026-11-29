@@ -60,7 +60,7 @@
 
 ## 4. `holo update`
 
-- [ ] 4.1 Add `update.rs` and `UpdateArgs` with `--check`, and wire `Command::Update` into `crates/holo/src/main.rs`, passing holo's version. Rename the external-subcommand variant to `External`.
+- [x] 4.1 Add `update.rs` and `UpdateArgs` with `--check`, and wire `Command::Update` into `crates/holo/src/main.rs`, passing holo's version. Rename the external-subcommand variant to `External`.
 
   In `crates/holo/tests/cli.rs`, add:
   - the local API and asset servers;
