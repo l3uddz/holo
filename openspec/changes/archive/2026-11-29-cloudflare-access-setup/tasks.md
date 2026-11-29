@@ -233,12 +233,18 @@
 
   Verify: `typos`, and a reread that confirms every flag and variable named
   exists. Commit: `docs(readme): document holo docker access`.
-- [ ] 5.3 Sol reviews the implementation. Fix every finding, with one commit
+- [x] 5.3 Sol reviews the implementation. Fix every finding, with one commit
   per fix.
-- [ ] 5.4 Sync the delta specs into `openspec/specs/` and archive the change.
+  As built: Sol found two blockers (the stop used the stack directory's
+  project name instead of the resolved one; another route through an
+  alias in other case escaped the check), five should-fixes (files changed
+  during `up`, item counts of lists, emails in login method names, a
+  `dockflare.enable` that `--check` cannot read, any 3xx passing the login
+  check) and one README nit. Each has its own `fix` or `docs` commit.
+- [x] 5.4 Sync the delta specs into `openspec/specs/` and archive the change.
   Run `openspec validate --all --strict`.
   Commit: `docs(openspec): archive the cloudflare-access-setup change`.
-- [ ] 5.5 Run `mise run ci`. Every step must pass.
+- [x] 5.5 Run `mise run ci`. Every step must pass.
 
 ## Workflow follow-up
 

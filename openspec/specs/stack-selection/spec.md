@@ -86,7 +86,7 @@ With `--all`, `up`, `down`, `config`, and `ls` SHALL run for each registered sta
 
 ### Requirement: Single-stack commands
 
-`enable`, `disable`, `new`, and `override` SHALL reject `--all` before they open any stack, because they change the files of one stack.
+`enable`, `disable`, `new`, `override`, and `access` SHALL reject `--all` before they open any stack, because they change the files of one stack.
 
 #### Scenario: Change with --all
 
@@ -97,6 +97,11 @@ With `--all`, `up`, `down`, `config`, and `ls` SHALL run for each registered sta
 
 - **WHEN** the user runs `holo docker --all override web --label a=b`
 - **THEN** holo fails with the same error, and writes no file
+
+#### Scenario: Access with --all
+
+- **WHEN** the user runs `holo docker --all access dockflare --email me@example.com`
+- **THEN** holo fails with the same error, and sends no request
 
 ### Requirement: Register a stack
 
