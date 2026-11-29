@@ -410,7 +410,7 @@ After the resolved labels pass, holo SHALL deploy the stack as `holo docker up` 
 
 After the deployment, holo SHALL request `https://<hostname>/` without a token, without a login, and without following redirects, every 5 seconds for up to 3 minutes:
 
-- a redirect whose `Location` is an absolute `https://` URL on `auth_domain`, on the default port, SHALL pass;
+- a 301, 302, 303, 307 or 308 whose `Location` is an absolute `https://` URL on `auth_domain`, on the default port, SHALL pass;
 - a connection error, a timeout, a 404 or a 5xx status SHALL be retried;
 - any other answer SHALL fail at once.
 

@@ -78,9 +78,13 @@ impl Prober {
     }
 }
 
+/// The statuses that send a client to the `Location` URL. A 300 or 304
+/// does not.
+const REDIRECTS: [u16; 5] = [301, 302, 303, 307, 308];
+
 /// What an answer means. `Location` is read, never kept or shown.
 fn classify(status: u16, location: Option<&str>, auth_domain: &str) -> Probe {
-    if (300..400).contains(&status) && location.is_some_and(|to| is_login(to, auth_domain)) {
+    if REDIRECTS.contains(&status) && location.is_some_and(|to| is_login(to, auth_domain)) {
         return Probe::Access;
     }
     if status == 404 || status >= 500 {
@@ -154,6 +158,17 @@ mod tests {
                 Probe::Open(302),
                 "{location}"
             );
+        }
+    }
+
+    #[test]
+    fn passes_only_statuses_that_redirect() {
+        let login = "https://team.cloudflareaccess.com/";
+        for status in [300, 304, 305, 399] {
+            assert_eq!(classify(status, Some(login), TEAM), Probe::Open(status));
+        }
+        for status in REDIRECTS {
+            assert_eq!(classify(status, Some(login), TEAM), Probe::Access);
         }
     }
 
