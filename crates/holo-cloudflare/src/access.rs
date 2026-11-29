@@ -65,6 +65,11 @@ pub struct App {
     pub preflight_bypass: bool,
     /// The identity providers it offers; empty means every provider.
     pub allowed_idps: Vec<String>,
+    /// Its legacy `self_hosted_domains`, which count only when it has no
+    /// `destinations`.
+    pub legacy_domains: Vec<String>,
+    /// Its `allow_authenticate_via_warp`: `None` follows the organization.
+    pub warp: Option<bool>,
 }
 
 /// One include rule of a policy.
@@ -97,6 +102,18 @@ pub struct Policy {
     pub decision: String,
     /// Its include rules: anyone who matches one is admitted.
     pub include: Vec<Rule>,
+    /// Whether it has `exclude` or `require` rules, which narrow it.
+    pub narrowed: bool,
+}
+
+/// The account's Zero Trust organization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Organization {
+    /// Its login domain, such as `team.cloudflareaccess.com`.
+    pub auth_domain: String,
+    /// Whether a WARP session counts as a login, unless an application
+    /// says otherwise.
+    pub warp: bool,
 }
 
 /// An identity provider: a login method.
@@ -122,13 +139,13 @@ pub struct Backstop<'a> {
 }
 
 impl Client {
-    /// The organization's login domain, such as `team.cloudflareaccess.com`.
+    /// The account's Zero Trust organization.
     ///
     /// # Errors
     ///
     /// Fails when the request fails, or the account has no Zero Trust
     /// organization.
-    pub fn auth_domain(&self, account_id: &str) -> Result<String> {
+    pub fn organization(&self, account_id: &str) -> Result<Organization> {
         let missing = || {
             anyhow::anyhow!(
                 "the Cloudflare account has no Zero Trust organization; set up Cloudflare \
@@ -149,11 +166,19 @@ impl Client {
             }
             other => other?,
         };
-        org.get("auth_domain")
+        let auth_domain = org
+            .get("auth_domain")
             .and_then(Value::as_str)
             .filter(|domain| !domain.is_empty())
             .map(str::to_ascii_lowercase)
-            .ok_or_else(missing)
+            .ok_or_else(missing)?;
+        Ok(Organization {
+            auth_domain,
+            warp: org
+                .get("allow_authenticate_via_warp")
+                .and_then(Value::as_bool)
+                == Some(true),
+        })
     }
 
     /// Every Access application of `scope`.
@@ -243,6 +268,10 @@ fn parse_app(item: &Value) -> Result<App> {
             .and_then(Value::as_bool)
             == Some(true),
         allowed_idps: strings(item.get("allowed_idps")),
+        legacy_domains: strings(item.get("self_hosted_domains")),
+        warp: item
+            .get("allow_authenticate_via_warp")
+            .and_then(Value::as_bool),
     })
 }
 
@@ -306,6 +335,11 @@ fn parse_policy(item: &Value) -> Policy {
             .get("include")
             .and_then(Value::as_array)
             .map_or_default(|rules| rules.iter().map(parse_rule).collect()),
+        narrowed: ["exclude", "require"].iter().any(|key| {
+            item.get(*key)
+                .and_then(Value::as_array)
+                .is_some_and(|rules| !rules.is_empty())
+        }),
     }
 }
 
@@ -357,11 +391,16 @@ mod tests {
         fake.route(
             "GET",
             "/client/v4/accounts/acc-1/access/organizations",
-            Reply::ok(json!({"auth_domain": "Team.cloudflareaccess.com", "name": "team"})),
+            Reply::ok(json!({
+                "auth_domain": "Team.cloudflareaccess.com",
+                "name": "team",
+                "allow_authenticate_via_warp": true
+            })),
         );
+        let org = fake.client().organization("acc-1").unwrap();
         assert_eq!(
-            fake.client().auth_domain("acc-1").unwrap(),
-            "team.cloudflareaccess.com"
+            (org.auth_domain.as_str(), org.warp),
+            ("team.cloudflareaccess.com", true)
         );
 
         fake.route(
@@ -369,7 +408,7 @@ mod tests {
             "/client/v4/accounts/acc-1/access/organizations",
             Reply::json(404, json!({"success": false})),
         );
-        let err = fake.client().auth_domain("acc-1").unwrap_err();
+        let err = fake.client().organization("acc-1").unwrap_err();
         assert!(
             err.to_string().contains("set up Cloudflare Zero Trust"),
             "{err}"
@@ -393,7 +432,9 @@ mod tests {
                     "options_preflight_bypass": true,
                     "allowed_idps": ["idp-1"]
                 },
-                {"id": "a2", "name": "old", "type": "self_hosted", "domain": "dockflare.example.com/admin"},
+                {"id": "a2", "name": "old", "type": "self_hosted", "domain": "dockflare.example.com/admin",
+                 "self_hosted_domains": ["dockflare.example.com/admin", "dockflare.example.com/api"],
+                 "allow_authenticate_via_warp": false},
                 {"id": "a3", "name": "bare", "type": "bookmark", "destinations": [{"uri": "x.example.com"}]}
             ])),
         );
@@ -411,6 +452,11 @@ mod tests {
         );
         assert_eq!(apps[0].allowed_idps, ["idp-1"]);
         assert_eq!(apps[1].destinations, []);
+        assert_eq!(
+            apps[1].legacy_domains,
+            ["dockflare.example.com/admin", "dockflare.example.com/api"]
+        );
+        assert_eq!((apps[0].warp, apps[1].warp), (None, Some(false)));
         assert_eq!(
             (apps[1].preflight_bypass, apps[1].domain.as_str()),
             (false, "dockflare.example.com/admin")
@@ -452,7 +498,7 @@ mod tests {
             "/client/v4/accounts/acc-1/access/apps/a1/policies?page=1&per_page=100",
             one_page(json!([
                 {"name": "owner", "decision": "allow", "include": [{"email": {"email": "me@example.com"}}, {"everyone": {}}, {"group": {"id": "g"}}]},
-                {"name": "odd"}
+                {"name": "odd", "exclude": [{"email": {"email": "x@example.com"}}]}
             ])),
         );
         let policies = fake
@@ -468,6 +514,7 @@ mod tests {
             ]
         );
         assert_eq!(policies[1].decision, "");
+        assert_eq!((policies[0].narrowed, policies[1].narrowed), (false, true));
         assert!(!format!("{policies:?}").contains("me@example.com"));
     }
 

@@ -2,7 +2,7 @@
 //! response envelope and complete paging.
 
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
@@ -79,7 +79,7 @@ pub struct Client {
     api: Origin,
     token: Secret,
     user_agent: String,
-    timeout: Option<Duration>,
+    deadline: Option<Instant>,
 }
 
 impl fmt::Debug for Client {
@@ -115,14 +115,25 @@ impl Client {
             api,
             token,
             user_agent: concat!("holo/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: Some(REQUEST_TIMEOUT),
+            deadline: None,
         })
     }
 
-    /// Limits each later request to `timeout`, so a caller with a deadline
-    /// is never held up by one slow request.
-    pub fn set_timeout(&mut self, timeout: Duration) {
-        self.timeout = Some(timeout);
+    /// Makes every later request end by `deadline`, or clears it with
+    /// `None`. Each request still takes at most 30 seconds.
+    pub const fn set_deadline(&mut self, deadline: Option<Instant>) {
+        self.deadline = deadline;
+    }
+
+    /// How long the next request may take, or an error once the deadline
+    /// has passed.
+    fn timeout(&self, what: &str) -> Result<Duration> {
+        let Some(deadline) = self.deadline else {
+            return Ok(REQUEST_TIMEOUT);
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        ensure!(!left.is_zero(), "the time ran out while {what}");
+        Ok(left.min(REQUEST_TIMEOUT))
     }
 
     /// The `result` of `GET <path>`.
@@ -172,8 +183,9 @@ impl Client {
             "refusing to send the token outside the Cloudflare API while {what}"
         );
         debug!("Cloudflare: {what}");
+        let timeout = self.timeout(what)?;
         let response = self
-            .send(method, uri, body)
+            .send(method, uri, body, timeout)
             .map_err(|err| anyhow!("failed while {what}: {}", describe(&err)))?;
         answer(response, what)
     }
@@ -183,6 +195,7 @@ impl Client {
         method: &str,
         uri: Uri,
         body: Option<&Value>,
+        timeout: Duration,
     ) -> Result<Response<ureq::Body>, ureq::Error> {
         let auth = format!("Bearer {}", self.token.expose());
         if method == "POST" {
@@ -194,7 +207,7 @@ impl Client {
                 .header("User-Agent", &self.user_agent)
                 .header("Content-Type", "application/json")
                 .config()
-                .timeout_global(self.timeout)
+                .timeout_global(Some(timeout))
                 .build()
                 .send(text);
         }
@@ -203,7 +216,7 @@ impl Client {
             .header("Authorization", &auth)
             .header("User-Agent", &self.user_agent)
             .config()
-            .timeout_global(self.timeout)
+            .timeout_global(Some(timeout))
             .build()
             .call()
     }
@@ -375,7 +388,7 @@ mod tests {
     }
 
     #[test]
-    fn limits_each_request_to_the_timeout() {
+    fn ends_requests_by_the_deadline() {
         let fake = Fake::start();
         fake.route(
             "GET",
@@ -383,11 +396,33 @@ mod tests {
             Reply::ok(json!([])).delay(Duration::from_secs(5)),
         );
         let mut client = fake.client();
-        client.set_timeout(Duration::from_millis(200));
-        let started = std::time::Instant::now();
+        client.set_deadline(Some(Instant::now() + Duration::from_millis(200)));
+        let started = Instant::now();
         let err = client.get("/zones", "listing zones").unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(3), "{err}");
         assert!(err.to_string().contains("timed out"), "{err}");
+    }
+
+    #[test]
+    fn checks_the_deadline_before_each_page() {
+        let fake = Fake::start();
+        let page = |n: u64| {
+            Reply::ok(json!([n]))
+                .info(json!({"page": n, "total_pages": 2}))
+                .delay(Duration::from_millis(300))
+        };
+        fake.route("GET", "/client/v4/things?page=1&per_page=100", page(1));
+        fake.route("GET", "/client/v4/things?page=2&per_page=100", page(2));
+        let mut client = fake.client();
+        client.set_deadline(Some(Instant::now() + Duration::from_millis(450)));
+        let started = Instant::now();
+        let err = client.list("/things", "listing things").unwrap_err();
+        assert!(started.elapsed() < Duration::from_millis(1500), "{err}");
+
+        client.set_deadline(Some(Instant::now()));
+        let err = client.get("/zones", "listing zones").unwrap_err();
+        assert_eq!(err.to_string(), "the time ran out while listing zones");
+        assert_eq!(fake.seen().len(), 2);
     }
 
     #[test]
