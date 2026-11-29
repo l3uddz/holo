@@ -491,7 +491,7 @@ The error SHALL give the cause and each step's result, and say the UI is stopped
 
 ### Requirement: Check only
 
-With `--check`, holo SHALL run only the read-only checks and log the changes it would make. When `compose.local.yml` sets `dockflare.enable` to `true`, it SHALL also run the login check and the application check against the given emails and login methods. It SHALL log `verified` only when they pass, and `not verified` when they did not run. It SHALL ask nothing, and never change a file, an application or a container. It SHALL exit 0 when every check it ran passes.
+With `--check`, holo SHALL run only the read-only checks and log the changes it would make. When `compose.local.yml` sets `dockflare.enable` to `true`, it SHALL also run the login check and the application check. Any value other than `true` or `false` SHALL be an error. It SHALL log `verified` only when they pass, and `not verified` when they did not run. It SHALL ask nothing, and never change a file, an application or a container. It SHALL exit 0 when every check it ran passes.
 
 #### Scenario: Route not on yet
 

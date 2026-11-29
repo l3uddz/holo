@@ -652,8 +652,28 @@ fn sets_up_the_route_then_reruns_and_checks() {
     assert_eq!(fx.server.posts().len(), 1);
     assert_eq!(fx.docker_log().matches(" up -d").count(), 2);
 
+    let probes = |fx: &Fixture| {
+        let requests = fx.server.requests().into_iter();
+        requests.filter(|(_, target, _)| target == "/").count()
+    };
+    let before = probes(&fx);
     let err = succeeds(&mut fx.access(&["--check"]));
-    assert!(err.contains("verified"), "{err}");
+    assert!(
+        err.contains("verified: dockflare.example.com asks for the Cloudflare Access login"),
+        "{err}"
+    );
+    assert_eq!(probes(&fx), before + 1);
+}
+
+#[test]
+fn checks_only_a_literal_route_switch() {
+    let fx = Fixture::new();
+    fx.write(
+        "stack/core/dockflare/compose.local.yml",
+        "services:\n  dockflare:\n    labels:\n      dockflare.enable: \"${ENABLE_UI}\"\n",
+    );
+    let err = fails(&mut fx.access(&["--check"]));
+    assert!(err.contains("cannot tell whether the route is on"), "{err}");
 }
 
 #[test]
