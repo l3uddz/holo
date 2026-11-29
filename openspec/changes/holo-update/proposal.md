@@ -18,7 +18,7 @@ holo is installed from GitHub releases (#14), but each update repeats the downlo
   - `flate2` and `tar`, for the archive;
   - `sha2`, for the checksum.
 
-  `deny.toml` allows ISC, the licence of `ring`, as the maintainer approved. CI also builds the static musl binary, because `ring` compiles C code.
+  `deny.toml` allows ISC, for `ring`, and BSD-3-Clause, for `subtle`, which rustls requires, as the maintainer approved. CI also builds the static musl binary, because `ring` compiles C code, and installs `musl-tools` for it.
 - **README:** a section on updating, plugin installation, and the token.
 
 ## Non-goals

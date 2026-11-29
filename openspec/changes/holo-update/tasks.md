@@ -20,7 +20,7 @@
 
 - [ ] 2.1 Add `github.rs`, as design.md describes.
   - Add `ureq` (default features off, `rustls-no-provider`), `rustls` with `ring`, and `rustls-native-certs` to the workspace dependencies, with exact versions that build on Rust 1.85.
-  - Add ISC to `deny.toml`.
+  - Add ISC and BSD-3-Clause to `deny.toml`.
   - Check GitHub's list of supported API versions, and use the newest one.
 
   Check that:
@@ -35,7 +35,12 @@
 
   Verify with `cargo test -p holo-update`. Commit: `feat(update): add the GitHub release client`
 
-- [ ] 2.2 Add `mise run build-musl`, make `ci` depend on it, and add it as a job to `.github/workflows/ci.yml`. If the clean musl build needs a C compiler, install it in `ci.yml` and `release.yml`, and describe it in the README's developer section. Run `mise run dist` once to confirm that the release archive still builds. Commit: `ci(build): check the static musl build`
+- [ ] 2.2 Add `mise run build-musl`, make `ci` depend on it, and add it as a job to `.github/workflows/ci.yml`.
+  - Install `musl-tools` with `apt-get` in that job and in `release.yml`.
+  - List it in the README's developer section.
+  - Run `mise run dist` once to confirm that the release archive still builds.
+
+  Commit: `ci(build): check the static musl build`
 
 ## 3. Plugins directory and lookup
 

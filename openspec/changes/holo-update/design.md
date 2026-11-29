@@ -111,7 +111,7 @@ Only binaries that holo installed take priority over `PATH`, so no other file ca
 - **Root certificates.** They come from `rustls_native_certs::load_native_certs()` and go in as `RootCerts::Specific`.
   - On Unix this reads the certificate files that `openssl-probe` finds, which works in a static musl binary. `SSL_CERT_FILE` and `SSL_CERT_DIR` override it.
   - When no certificate loads, holo fails with an error that says to install `ca-certificates`, or to set `SSL_CERT_FILE`.
-- **Licences.** `deny.toml` adds ISC for `ring`. Task 3.1 checks that `webpki-roots` isn't in the tree.
+- **Licences.** `deny.toml` adds ISC, for `ring`, and BSD-3-Clause, for `subtle`, which rustls requires. The maintainer approved both. Task 2.1 checks that `webpki-roots` isn't in the tree.
 - **Proxies.** ureq reads `HTTPS_PROXY` and similar variables. holo keeps that for hosts behind a proxy, and the tests remove those variables.
 - **Limits.**
   - A connect timeout of 30 seconds, and 5 minutes for each request.
@@ -193,7 +193,14 @@ The release flow is split into one function per step: metadata, version decision
 
 ### Musl build check
 
-`ring` compiles C and assembly, and `mise run ci` builds only for the host. A new task, `mise run build-musl`, runs `cargo build --locked --target x86_64-unknown-linux-musl -p holo` in the debug profile. `ci` depends on it, and CI runs it as a job. If the clean build needs a musl C compiler, such as `musl-gcc` from Debian's `musl-tools`, the CI and release workflows install it, and the README's developer section says so.
+`ring` compiles C and assembly, and `mise run ci` builds only for the host. A new task, `mise run build-musl`, runs `cargo build --locked --target x86_64-unknown-linux-musl -p holo` in the debug profile. `ci` depends on it, and CI runs it as a job.
+
+A spike confirmed the stack before this was applied:
+- **It works.** With an explicit `ring` provider and `RootCerts::Specific`, ureq 3.5.2 loaded 120 system certificates, reached `api.github.com`, and returned a 302 as a response. That held on Rust 1.85, and in the static musl build.
+- **No `webpki-roots`** is in the tree.
+- **musl needs a C compiler.** `ring`'s build looks for `x86_64-linux-musl-gcc`, which Debian's `musl-tools` provides. The maintainer chose that package over pointing the build at the host `gcc`. So:
+  - the CI job and the release workflow install `musl-tools`;
+  - the README's developer section lists it.
 
 ### Tests
 
