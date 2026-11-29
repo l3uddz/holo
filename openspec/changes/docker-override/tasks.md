@@ -26,7 +26,7 @@
 
 ## 2. Line editor for labels and environment
 
-- [ ] 2.1 Add `crates/holo-docker/src/local_yaml.rs` with the skeleton for a service, and the pure edit function over the subset that design.md defines. The function returns the new text, "unchanged", or an error with a line number and a reason.
+- [x] 2.1 Add `crates/holo-docker/src/local_yaml.rs` with the skeleton for a service, and the pure edit function over the subset that design.md defines. The function returns the new text, "unchanged", or an error with a line number and a reason.
 
   Unit tests:
   - set on an empty text, on the skeleton, on a file without `services:`, without the service key, and without the map;
