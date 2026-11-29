@@ -47,7 +47,7 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 2,
+            Self::Dockflare => 3,
         }
     }
 
@@ -346,8 +346,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                2,
-                "16cc31ba932564343e87d8852e629470156e9890c0a864b06b41ab87af0f171e"
+                3,
+                "b62d6d34edb638d83494833dc18913733a62255d698d18ff028b7382d55d6936"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -427,14 +427,103 @@ mod tests {
         assert!(!text[command..].lines().next().unwrap().contains("TOKEN"));
     }
 
+    /// The block of one service in a rendered Dockflare template, up to the
+    /// next service or the top-level networks.
+    fn service_block<'a>(text: &'a str, service: &str) -> &'a str {
+        let start = text.find(&format!("\n  \"{service}\":\n")).unwrap() + 1;
+        let rest = &text[start..];
+        let end = rest[1..]
+            .find("\n  \"")
+            .or_else(|| rest.find("\nnetworks:"))
+            .map_or(rest.len(), |end| end + 1);
+        &rest[..end]
+    }
+
+    /// The lines of one service key, such as `networks`, without comments
+    /// and without their indent. Like the other checks here, it reads the
+    /// template's own block syntax; a change to flow syntax must update them.
+    /// The real `docker compose config` check in the change's tasks covers
+    /// the parsed fields.
+    fn entries<'a>(block: &'a str, key: &str) -> Vec<&'a str> {
+        let header = format!("    {key}:");
+        let mut lines = block.lines().skip_while(|line| *line != header);
+        assert!(lines.next().is_some(), "no {key} in {block}");
+        lines
+            .take_while(|line| line.starts_with("      "))
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .collect()
+    }
+
     #[test]
-    fn dockflare_template_keeps_the_ui_on_loopback_and_off_the_stack_network() {
+    fn dockflare_template_keeps_the_ui_on_loopback_and_off_shared_networks() {
         let text = dockflare("dockflare");
-        assert!(text.contains("        host_ip: \"127.0.0.1\"\n"));
         assert!(!text.contains("HOLO_LAN_IP"));
-        assert!(!text.contains("default:"));
-        assert!(text.contains("    labels:\n      # holo attaches"));
-        assert!(text.contains("      holo.ingress.controller: \"tunnel\"\n"));
+        assert_eq!(text.matches("\n    ports:\n").count(), 1, "{text}");
+        let ui = service_block(&text, "dockflare");
+        assert_eq!(
+            entries(ui, "ports"),
+            [
+                "- target: \"5000\"",
+                "published: \"5000\"",
+                "host_ip: \"127.0.0.1\"",
+                "protocol: \"tcp\""
+            ]
+        );
+    }
+
+    #[test]
+    fn dockflare_template_networks_are_exact() {
+        let text = dockflare("dockflare");
+        let networks = |service| entries(service_block(&text, service), "networks");
+        assert_eq!(
+            networks("dockflare"),
+            ["\"dockflare_internal\": {}", "\"dockflare_egress\": {}"]
+        );
+        for backend in ["dockflare-redis", "dockflare-socket-proxy"] {
+            assert_eq!(
+                networks(backend),
+                ["\"dockflare_internal\": {}"],
+                "{backend}"
+            );
+        }
+        assert_eq!(
+            networks("dockflare-cloudflared"),
+            ["default: {}", "\"dockflare_egress\": {}"]
+        );
+        assert_eq!(text.matches("\n    networks:\n").count(), 4, "{text}");
+        assert_eq!(text.matches("network_mode").count(), 0, "{text}");
+    }
+
+    #[test]
+    fn dockflare_template_ships_the_ui_route_turned_off() {
+        let text = dockflare("dockflare");
+        assert_eq!(
+            entries(service_block(&text, "dockflare"), "labels"),
+            [
+                "dockflare.enable: \"false\"",
+                "dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}\"",
+                "dockflare.service: \"http://dockflare:5000\"",
+                "dockflare.access.groups: \"authenticated-default\""
+            ]
+        );
+        assert!(!text.contains("HOLO_DOCKFLARE_PRIVATE_GROUP"));
+        // No holo route: a holo.ingress label would put Dockflare on the
+        // tunnel network. Only cloudflared carries the controller label.
+        let holo_ingress: Vec<&str> = text
+            .lines()
+            .map(|line| line.trim_start().trim_start_matches(['"', '\'']))
+            .filter(|key| key.starts_with("holo.ingress"))
+            .collect();
+        assert_eq!(
+            holo_ingress,
+            ["holo.ingress.controller: \"tunnel\""],
+            "{text}"
+        );
+        assert_eq!(
+            entries(service_block(&text, "dockflare-cloudflared"), "labels"),
+            ["holo.ingress.controller: \"tunnel\""]
+        );
     }
 
     #[test]

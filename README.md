@@ -402,8 +402,9 @@ configuration and writes `compose.auto.ingress.yml` for each such service:
   `hostname` (such as `whoami.internal`) or else its service name;
 - `dockflare.access.groups` is `dockflare_public_group` for `public` and
   `dockflare_private_group` for `private`. The defaults are Dockflare's
-  built-in `public-default-bypass` and `authenticated-default` policies; a
-  custom group must exist in Dockflare;
+  built-in `public-default-bypass` and `authenticated-default` groups. Any
+  group must exist in Dockflare, or the route has no Access
+  ([below](#access-groups));
 - the service joins `tunnel_network` (default `holo_tunnel`), which `up`
   creates if it is missing, and keeps its default network. If
   `tunnel_network` is the same as `docker_network`, holo uses the stack's
@@ -470,9 +471,12 @@ service with four containers:
 - **cloudflared**, which runs the tunnel and carries the
   [controller label](#tunnel-controllers).
 
-Redis and the proxy sit on a network with no route outside the host. Dockflare
-shares no network with your other services, so only the host itself can
-reach its web UI.
+Redis and the proxy sit on a network with no route outside the host.
+Dockflare shares no network with the services on `docker_network` or
+`tunnel_network`. Only these reach its web UI: cloudflared, for the
+[UI route](#reaching-the-ui-through-the-tunnel); Redis and the socket proxy,
+on their internal network; and the host itself at `127.0.0.1:5000`,
+including containers that use the host's network.
 
 Setup:
 
@@ -493,14 +497,14 @@ Setup:
    So after a deploy with `sudo`, or a restore, run
    `chown -R <uid>:<gid> <data_dir>/dockflare`. Otherwise Dockflare cannot
    save its configuration.
-4. Run `holo docker up`.
+4. Run `holo docker up`. The wizard's port is host-only on Docker Engine
+   28.0.0 or newer; see the Limits below for older engines.
 5. Finish the setup wizard right away. Whoever reaches it first sets up
    Dockflare, and you type your Cloudflare API token into it. The wizard
    listens on `127.0.0.1:5000` on the host only. From another machine, use
    `ssh -L 5000:127.0.0.1:5000 <host>` and open `http://127.0.0.1:5000`.
-   To reach the UI more widely later, publish it in `compose.local.yml`, or
-   give it a private route with `holo.ingress: private` and
-   `holo.port: "5000"`.
+   After the wizard, reach the UI
+   [through the tunnel](#reaching-the-ui-through-the-tunnel).
 
 **The variables are required.** Until `TUNNEL_TOKEN` and `TUNNEL_ID` are both
 stored, `holo docker up`, `config` and `down` stop for the whole stack, with
@@ -508,13 +512,12 @@ a hint that names `holo env set`. If you remove one later, for example while
 replacing a token, `down` stops too. To recover, store any value again with
 `holo env set`, then run `holo docker down`.
 
-**Access groups.** A private route uses `dockflare_private_group`. If a custom
-group does not exist in Dockflare, Dockflare still creates the route, but
-without Access, so anyone can reach it. Create a custom group in Dockflare
-before you use it. The built-in groups always exist.
-
 Limits:
 
+- The template publishes the UI on `127.0.0.1` only. Docker Engine before
+  28.0.0 can still let other hosts on the same Layer 2 network reach a port
+  published on `127.0.0.1`. Use Docker Engine 28.0.0 or newer, or block such
+  traffic with the host's firewall.
 - `holo docker new` checks only the service name against other registered
   stacks, not `<name>-redis`, `<name>-socket-proxy` and `<name>-cloudflared`.
 - The tunnel token is in cloudflared's environment. Anyone who can run
@@ -527,6 +530,168 @@ Limits:
 - The image tags are pinned. A newer holo that updates them updates the
   template's version too, and `holo update` rewrites the service file. To use
   other tags before that, set `image:` in `compose.local.yml`.
+
+#### Access groups
+
+A route names its Access group by its ID in Dockflare, such as
+`authenticated-default`. If Dockflare cannot find that group, or a call to
+Cloudflare's Access API fails, Dockflare still publishes the route, but
+without Access, so anyone can reach it. That holds for the built-in groups
+too: Dockflare creates `authenticated-default` only when it can read your
+account's email and the one-time PIN login is set up. Before a private route
+uses a group, check in Dockflare's UI that the group exists and admits the
+right people. A group in Dockflare's UI still does not prove that Cloudflare
+protects the route, because Dockflare keeps the group even when the API call
+for the route fails. So open the route in a private browser window, and
+expect the Cloudflare Access login.
+
+#### Reaching the UI through the tunnel
+
+On a headless host, this is the usual way to reach Dockflare's UI after the
+setup wizard. The template has a route for it at `<name>.<public_domain>`,
+such as `dockflare.example.com`, behind Cloudflare Access with the group
+`authenticated-default`. The route is off until you turn it on:
+
+1. Set `public_domain`. Without it, the route's hostname ends in
+   `.public-domain-unset.invalid`, which matches no zone.
+2. In Cloudflare Zero Trust (Access > Applications), add a self-hosted
+   application for `*.example.com` that admits only you. Cloudflare then asks
+   for a login on every first-level subdomain of the zone that has no Access
+   application of its own, whatever Dockflare does. This changes access for
+   your other subdomains too: one without its own application now asks for a
+   login. A route with its own application, such as a public route with
+   `public-default-bypass`, keeps that one. The wildcard covers one level
+   only, so `dockflare.example.com` but not `a.b.example.com`. Do not give
+   Dockflare a wildcard route for `*.example.com`, because Dockflare would
+   then take over this application.
+3. In the same list, check that no other application covers
+   `dockflare.example.com` or one of its paths. A more specific application
+   wins over the wildcard, so one that bypasses Access would open the UI.
+4. In Dockflare's UI, check that the Access group `authenticated-default`
+   exists and admits your email address.
+5. Turn the route on:
+
+   ```sh
+   holo docker override dockflare --label dockflare.enable=true
+   holo docker up
+   ```
+
+6. Open `https://dockflare.example.com` in a private browser window. You must
+   get the Cloudflare Access login first, and the Dockflare UI only after you
+   log in. If you get the Dockflare UI without a login, stop the route at
+   once (below).
+
+**Single sign-on.** `authenticated-default` admits your account's email with
+a one-time PIN. To log in through an identity provider such as GitHub or
+Google instead, add the provider in Cloudflare Zero Trust, create an Access
+group in Dockflare that admits the identities you want, and point the route
+at it:
+
+```sh
+holo docker override dockflare --label dockflare.access.groups=sso-github
+holo docker up
+```
+
+Replace `sso-github` with the ID of your group. Make the same checks for
+that group. The route does not use
+`dockflare_private_group`, so changing that preference never changes who
+reaches Dockflare's UI.
+
+**Turning it off.** Run
+`holo docker override dockflare --unset-label dockflare.enable` and
+`holo docker up`. Dockflare removes the route only after its grace period,
+which the setup wizard sets (8 hours unless you change it). Until then the
+route stays up, with its Access application.
+
+**Stopping the route at once**, for example after a failed check. Rely on
+Cloudflare Access, not on Dockflare: deleting the route in Dockflare's UI
+does not remove it from the tunnel in external mode, and a restarted
+Dockflare can publish a rule again from its saved state until its grace
+period ends.
+
+1. Run `docker stop dockflare`. While Dockflare is stopped, the route reaches
+   nothing. Your other routes keep working, because the tunnel's
+   configuration lives in Cloudflare. Leave Dockflare stopped until step 3 is
+   done.
+2. Turn the label off with
+   `holo docker override dockflare --unset-label dockflare.enable`.
+3. In Cloudflare Zero Trust (Access > Applications), make sure that
+   `dockflare.example.com` asks for a login: find the application that covers
+   it or one of its paths, and fix or delete one that bypasses Access or
+   admits too many people, so the wildcard application from step 2 of
+   turning the route on applies. Then delete `dockflare.example.com` from the tunnel's public
+   hostnames, and its DNS record if one is left.
+4. Run `holo docker up`. Dockflare may publish the rule again until its grace
+   period ends, but Access now protects it. Check in a private window that
+   `https://dockflare.example.com` gives the Access login or no page at all,
+   never the Dockflare UI. If it does give the UI, stop Dockflare again, and
+   repeat step 3.
+
+holo plans nothing for this route: Dockflare reads the labels on its own
+container. So holo logs no route for it, adds no `holo.ingress.hostname`
+label, and never puts Dockflare on `tunnel_network`. Do not add
+`holo.ingress` to the Dockflare service.
+
+**Security notes:**
+
+- Never turn off Dockflare's own password login. Access is a second layer,
+  not the only one. The UI holds your Cloudflare API token, and it can read
+  every container's environment through the socket proxy.
+- Keep the wildcard Access application from step 2. It is the backstop for
+  any route that ends up without its own Access application. Dockflare's
+  README calls these zone-level defaults.
+- Give the Cloudflare API token only the permissions that
+  [Dockflare's README](https://github.com/ChrispyBacon-dev/DockFlare/blob/v3.1.6/README.MD)
+  lists for version 3.1.6: `Account:Cloudflare Tunnel:Write`,
+  `Account:Account Settings:Read`, `Account:Access: Apps and Policies:Write`,
+  `Account:Access: Organizations, Identity Providers, and Groups:Write`,
+  `Account:Access: Service Tokens:Write`, `Zone:Zone:Read` and
+  `Zone:DNS:Write`. Its optional email features need more.
+- A hostname used before can bring back an old route. The setup wizard
+  starts again whenever the data directory is empty, but routes and Access
+  applications live in Cloudflare. Before you reuse a tunnel with an empty
+  data directory, delete the old `dockflare.example.com` hostname from the
+  tunnel, and its Access application.
+
+#### Updating from template version 2
+
+`holo update` rewrites an unedited version 2 file to version 3. The next
+`holo docker up` recreates Dockflare and cloudflared, so every tunnel route
+drops for a moment while cloudflared restarts. The UI route stays off, and
+Dockflare keeps its data. A service without overrides needs nothing else.
+
+Before the first `holo docker up` with version 3, check these cases, which
+need a hand-written override or tunnel rule:
+
+- **A tunnel rule to `<name>:5000`.** Version 3 lets cloudflared reach the UI
+  even while the route is off, so such a rule starts to work. While version 2
+  still runs:
+  1. Remove the rule where it comes from, or Dockflare publishes it again: a
+     manual rule in Dockflare's UI, or the `dockflare.*` or `holo.ingress`
+     labels of a container. Apply a label change with `holo docker up`, so
+     the running container loses the labels too.
+  2. Wait until Dockflare has dropped the rule after its grace period. Then
+     delete any entry left in the tunnel's public hostnames in the Cloudflare
+     dashboard, including one made there by hand: no hostname may point to
+     `<name>:5000`.
+
+  If you cannot wait, first add the wildcard Access application and make the
+  checks of [Reaching the UI through the tunnel](#reaching-the-ui-through-the-tunnel),
+  steps 2 and 3, so that Access protects the rule.
+- **`network_mode` in an override of `<name>-cloudflared`.** Version 3 lists
+  networks for cloudflared, and Compose refuses both together. Remove it.
+- **Networks in an override of `<name>-cloudflared`.** Compose merges them
+  with the template's, so cloudflared now also joins `default` and
+  `<name>_egress`.
+- **`dockflare.*` labels in an override of `<name>`.** They merge with the
+  template's. With `dockflare.enable: "true"`, indexed routes such as
+  `dockflare.0.hostname` now come with the template's route to the UI. A
+  singular `dockflare.access.group` loses to the template's
+  `dockflare.access.groups`, so set `dockflare.access.groups` instead.
+- **`holo.ingress` and `holo.port` in an override of `<name>`**, from the
+  advice of version 2. holo now plans no route from them, because the
+  template's own `dockflare.*` labels win, but it still puts Dockflare on
+  `tunnel_network`. Remove both, and use the UI route above.
 
 ### Several stacks: `holo stack`
 

@@ -241,6 +241,11 @@ fn dockflare_next_steps(name: &str) {
         "  6. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
          through `ssh -L 5000:127.0.0.1:5000 <host>`"
     );
+    info!(
+        "  7. optional: to reach the UI through the tunnel behind Cloudflare Access, read \
+         the README's notes on the Dockflare UI route, then run \
+         `holo docker override {name} --label dockflare.enable=true` and `holo docker up`"
+    );
 }
 
 impl DockerCommand {
