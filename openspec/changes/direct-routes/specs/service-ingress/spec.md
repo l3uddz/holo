@@ -26,6 +26,22 @@ For a direct route of a service on a Docker network, holo SHALL write the labels
         holo.ingress.hostname: "media.example.com"
   ```
 
+### Requirement: Both kinds in one stack
+
+When a stack has tunnel and direct routes, holo SHALL declare `holo_tunnel` before `holo_direct` in the ingress file. When `tunnel_network` and `direct_network` are the same name, holo SHALL still declare both keys, each with that name, and attach each service under the key of its own kind.
+
+#### Scenario: Public and direct services
+
+- **GIVEN** the service `web` with `holo.ingress: public` and `media` with `holo.ingress: direct`, both with a port and on the default network
+- **WHEN** holo writes the ingress file
+- **THEN** its `networks` section declares `holo_tunnel`, then `holo_direct`, and `web` joins `holo_tunnel` while `media` joins `holo_direct`
+
+#### Scenario: One network for both kinds
+
+- **GIVEN** `tunnel_network` and `direct_network` are both `holo_edge`, and the services `web` and `media` as above
+- **WHEN** holo writes the ingress file
+- **THEN** it declares `holo_tunnel` and `holo_direct`, each with the name `holo_edge`
+
 ### Requirement: Direct network attachment
 
 holo SHALL attach each service that asks for `direct`, and each direct controller, to `direct_network` under the key `holo_direct`. The rules for the default network, for `network_mode`, and for the `default` key SHALL be those of the tunnel network, with `direct_network` in place of `tunnel_network`.
@@ -46,6 +62,12 @@ When a service that asks for `direct` already has a label `holo.caddy` or `holo.
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets the direct network and no labels from holo
 
+#### Scenario: Direct route on a host without a domain
+
+- **GIVEN** `public_domain` is unset and the service `media` with `holo.ingress: direct` and `holo.port: "32400"`
+- **WHEN** holo writes the ingress file
+- **THEN** holo logs the one `info` line that it skips routes, and wires nothing for `media`
+
 #### Scenario: Labels of the other kind
 
 - **GIVEN** the service `web` with `holo.ingress: public`, `holo.port: "80"`, and its own label `holo.caddy_0: (snippet)`
@@ -58,6 +80,16 @@ When a service that asks for `direct` already has a label `holo.caddy` or `holo.
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets its direct route labels from holo
 
+### Requirement: Caddy ingress network label
+
+When a service gets a direct route and also has the label `caddy_ingress_network`, holo SHALL wire the route and warn, naming the service but not the value, that the label makes Caddy look for its upstreams on another network than `direct_network`.
+
+#### Scenario: Route with its own ingress network
+
+- **GIVEN** the service `media` with `holo.ingress: direct`, `holo.port: "32400"`, and `caddy_ingress_network: lan-only`
+- **WHEN** holo writes the ingress file
+- **THEN** `media` gets its direct route, and holo warns about `caddy_ingress_network` for `media` without naming `lan-only`
+
 ### Requirement: Direct controller label
 
 A container that serves direct routes, such as Caddy, SHALL be marked with the label `holo.ingress.controller` set to `direct`. holo SHALL treat it as it treats a tunnel controller, with `direct_network` in place of `tunnel_network`.
@@ -67,6 +99,12 @@ A container that serves direct routes, such as Caddy, SHALL be marked with the l
 - **GIVEN** `holo_direct` does not exist, and the stack's only service with ingress labels is `caddy` with `holo.ingress.controller: direct`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo writes `compose.auto.ingress.yml` that attaches `caddy` to `holo_direct`, and runs `docker network create --label holo.managed=true holo_direct`
+
+#### Scenario: Direct controller that asks for a tunnel route
+
+- **GIVEN** the service `caddy` with `holo.ingress.controller: direct` and `holo.ingress: public`
+- **WHEN** holo writes the ingress file
+- **THEN** `caddy` gets the direct network, no tunnel network, and no route labels
 
 ### Requirement: Direct controller check after up
 
@@ -150,7 +188,7 @@ When holo adds labels or networks to at least one service, it SHALL write `compo
 
 ### Requirement: Host-mode services
 
-For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`, and for a direct route `holo.caddy.reverse_proxy` to `<lan_ip>:<port>`, with an IPv6 `lan_ip` in brackets. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
+For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`, as before. For a direct route only, it SHALL set `holo.caddy.reverse_proxy` to `<lan_ip>:<port>`, with an IPv6 `lan_ip` in brackets. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
 
 #### Scenario: Host-mode service
 
@@ -272,3 +310,44 @@ A container that serves tunnel routes, such as cloudflared, SHALL be marked with
 - **GIVEN** the service `cloudflared` with `network_mode: host` and `holo.ingress.controller: tunnel`
 - **WHEN** holo writes the ingress file
 - **THEN** `cloudflared` gets no entry, and holo warns about nothing for it
+
+### Requirement: Controller check after up
+
+When `holo docker up` wired at least one tunnel route, holo SHALL, after the containers start, run `docker ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}`. When it lists nothing, holo SHALL warn that it found no running container with the label `holo.ingress.controller=tunnel`, which serves tunnel routes. When `docker ps` fails, holo SHALL warn. Neither case SHALL fail the command.
+
+#### Scenario: Routes without a controller
+
+- **GIVEN** the service `web` gets a public route, and no running container has the controller label
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it found no running container with the label `holo.ingress.controller=tunnel`, and the command exits with code 0
+
+#### Scenario: Controller in another stack
+
+- **GIVEN** the service `web` gets a public route, and a running container of another stack has the controller label
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo logs no controller warning
+
+#### Scenario: Stack without routes
+
+- **GIVEN** no service gets a tunnel route or a direct route
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs no `docker ps`
+
+#### Scenario: Stack with only the controller
+
+- **GIVEN** the only labelled service is `cloudflared` with `holo.ingress.controller: tunnel`, and no service gets a route
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs no `docker ps`
+
+#### Scenario: Cloudflared set up by hand
+
+- **GIVEN** a running cloudflared container without the controller label, and the service `web` gets a public route
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it found no running container with the label `holo.ingress.controller=tunnel`
+- **AND** after the user adds the label to that cloudflared service and redeploys it, holo logs no warning
+
+#### Scenario: Docker cannot list containers
+
+- **GIVEN** the service `web` gets a public route, and `docker ps` fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it could not check for a tunnel controller, and the command exits with code 0

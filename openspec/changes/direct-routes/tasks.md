@@ -67,7 +67,10 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
     - the data folder owned by `uid:gid` before the first `up`;
     - the DNS-only record, made by hand for now, and certificates;
     - that the direct network must not be `internal`;
-    - that Caddy reads `holo.caddy*` labels from every container on the host, the same trust as for Dockflare's labels;
+    - that Caddy reads `holo.caddy*` labels from every container and image on the host, what such a label can reach, and that the Caddy service's environment holds no secret;
+    - that published ports bypass `ufw` and `firewalld`;
+    - that a direct route has no Cloudflare Access login and its hostname is public in certificate logs;
+    - what equal network names cost, and that a direct host-mode service needs an IPv4 `lan_ip`;
   - the roadmap line, which keeps only the DNS records.
 
   Update AGENTS.md where it lists the templates or describes `ingress.rs`, and the Purpose of `openspec/specs/service-ingress/spec.md` when the delta specs are synced. Verify with `typos` and by reading the sections. Commit: `docs(readme): describe direct routes through caddy`
@@ -78,7 +81,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
   - confirm that TCP 80 and 443 and UDP 443 are free there;
   - create the Caddy service and one direct whoami service in a throwaway stack;
   - create a DNS-only record by hand;
-  - confirm that Caddy starts without root, writes only under its data folder, finds the service through the socket proxy, gets a certificate, and answers over HTTPS and HTTP/3;
+  - confirm that Caddy starts without root, writes only under its data folder, finds the service through the socket proxy, gets a certificate, and answers over HTTPS and HTTP/3, with the admin API off;
   - remove the throwaway stack, the record, and only the networks that the test created, afterwards.
 
   Record the result in the PR, apart from the local checks. No commit.

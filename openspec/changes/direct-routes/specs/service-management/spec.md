@@ -36,6 +36,15 @@ The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CAD
 - **WHEN** Caddy reads the containers' labels
 - **THEN** it serves no site for `other.example.org`
 
+### Requirement: Caddy admin API and secrets
+
+The `<name>` service SHALL set `CADDY_ADMIN` to `off`, so that no route can reach Caddy's admin API. Its environment SHALL hold no secret, because labels from any container or image on the host can read it through Caddy's templates.
+
+#### Scenario: Admin API off
+
+- **WHEN** the user runs `holo docker new core caddy --template caddy`
+- **THEN** the `caddy` service in `core/caddy/compose.yml` sets `CADDY_ADMIN: "off"` and no token, password, or key
+
 ### Requirement: Caddy socket proxy
 
 `<name>-socket-proxy` SHALL run as `65534:${HOLO_DOCKER_GID}` without root, mount `/var/run/docker.sock` read-only, listen on all addresses of `<name>_internal` and publish no port, accept connections only from `<name>`, and be only on that network. Its allow-list SHALL hold only `GET` for ping, info, events, the container list, and the network list, and `HEAD` for ping. Every other method and path SHALL be refused, including container and network inspect, logs, archives, and every `POST`.

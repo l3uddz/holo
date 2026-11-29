@@ -51,7 +51,17 @@ The template sets `CADDY_DOCKER_LABEL_PREFIX: "holo.caddy"`. caddy-docker-proxy 
 - holo's Caddy would serve sites from any container with `caddy*` labels, such as one set up for another Caddy on the same host;
 - another Caddy would load holo's generated labels.
 
-A prefix of holo's own keeps the two apart. Daemon-wide discovery stays: any container with `holo.caddy*` labels adds a site, also one outside the direct network with a literal upstream. That is the same trust as for Dockflare's `dockflare.*` labels: whoever can start containers on the host already controls it. The README says so.
+A prefix of holo's own keeps the two apart. Daemon-wide discovery stays, and v2.13.1 has no filter for it: any container with `holo.caddy*` labels adds a site, also one outside the direct network with a literal upstream. Docker copies an image's `LABEL`s onto its containers, so this covers every image the host runs, not only the user's own Compose files.
+
+Such a label gets Caddy's own access, which is more than its container has:
+- a `reverse_proxy` to `<name>-socket-proxy:2375` would publish the read-only Docker API, because Caddy is the one peer the proxy allows;
+- a `file_server` rooted at `/data` would publish the certificate keys and the ACME account key;
+- a label without a site key sets Caddy's global options;
+- label values are Go templates with sprig's `env`, so they can read Caddy's environment.
+
+So the trust is: run only images you trust on a host with the Caddy template. That is close to Dockflare's, whose `dockflare.*` labels also come from any container. The template and the README say it, and two rules limit the damage:
+- the Caddy service's environment holds no secret, now or in `direct-dns-records`;
+- the admin API is off (`CADDY_ADMIN: "off"`), so no route can reach it.
 
 The prefix is fixed, not a preference. It is part of the label contract between holo and its template, and nothing differs between hosts.
 
@@ -79,7 +89,7 @@ The controller label value `direct` attaches the container to the direct network
   - It declares only the network `<name>_internal`, so holo adds the direct network and no default network. The direct network is Caddy's way out for ACME, so it must be a normal bridge. holo creates it as one; a network that the user made `internal` breaks certificates, which the README says.
 - `<name>-socket-proxy`: `wollomatic/socket-proxy:1.14.0`, set up like Dockflare's: user `65534:${HOLO_DOCKER_GID}`, read-only, no capabilities, `-listenip=0.0.0.0` (its default is loopback, which Caddy can't reach), `-allowfrom=<name>`, and the Docker socket mounted read-only. It publishes no port, sets no per-container allow-list, and is only on `<name>_internal`, which is `internal: true`. Services that holo wires join only the direct network, so they cannot reach it.
 
-The admin API stays at its default, `localhost:2019` inside the container. The port is not published.
+The template sets `CADDY_ADMIN: "off"`. In standalone mode v2.13.1 loads the configuration in its own process through `caddy.Load` (`loader.go`, `pushLocal`), and `buildCaddyAdminConfig` in `cmd.go` disables the API when `CADDY_ADMIN` is `off`. So nothing needs the API, and a `holo.caddy.reverse_proxy: localhost:2019` label reaches nothing. The live check in task 6.1 confirms that Caddy still serves routes.
 
 ### Socket proxy allow-list
 
@@ -118,9 +128,14 @@ The DNS step goes away in `direct-dns-records`.
 
 ## Risks / Trade-offs
 
+- **Published ports bypass the host firewall.** Docker opens published ports in its own iptables rules, past `ufw` and `firewalld`, so ports 80 and 443 are open once `up` starts Caddy, whatever the firewall says. The next steps and the README say so.
+- **Equal network names remove the separation.** With `direct_network` equal to `tunnel_network` or to `docker_network`, Caddy shares a network with those services. holo allows it, because it is the user's choice, and the README says what it costs.
+- **IPv6 host-mode targets.** holo creates `holo_direct` as an IPv4-only bridge, so Caddy cannot reach an IPv6 `lan_ip`, although holo formats it correctly. The README says to use an IPv4 `lan_ip` for direct host-mode services.
+- **`caddy_ingress_network`** is a fixed label name, not under the prefix. It makes `{{upstreams}}` look only on that network, so holo warns when a direct service has it.
+- **A direct route has no login.** It is outside every Cloudflare Access application, also a `*.<public_domain>` one, and its hostname appears in certificate transparency logs. Moving a service from `private` to `direct` removes its login. The README says so.
 - **Ports 80 and 443 are taken.** If another program uses them, `compose up` fails for the Caddy service. That is Docker's normal error, and holo adds nothing.
 - **Certificates need DNS first.** Caddy asks Let's Encrypt for a certificate when it sees the site. Until the record points at the host, the HTTP-01 challenge fails and Caddy retries with backoff. The next-steps lines say to create the record first.
-- **A writable root is not needed.** caddy-docker-proxy v2.13.1 builds on Caddy v2.11.4 (its `go.mod`). Caddy keeps its storage and autosave under `XDG_DATA_HOME` and `XDG_CONFIG_HOME`, and its non-test code at v2.11.4 calls neither `os.TempDir` nor `os.CreateTemp`; the only search hits outside tests are `x509util.CreateTemplateData` calls. caddy-docker-proxy itself loads the generated Caddyfile through Caddy's API in the same process and writes no file of its own. So the template needs no `tmpfs`, and the live check in task 6.1 proves it.
+- **A writable root is not needed.** caddy-docker-proxy v2.13.1 builds on Caddy v2.11.4 (its `go.mod`). Caddy keeps its storage and autosave under `XDG_DATA_HOME` and `XDG_CONFIG_HOME`, and its non-test code at v2.11.4 calls neither `os.TempDir` nor `os.CreateTemp`; the only search hits outside tests are `x509util.CreateTemplateData` calls. caddy-docker-proxy writes `Caddyfile.autosave` and a `.tmp` file next to it (`loader.go`), both under `XDG_CONFIG_HOME`, which is `/data/config`. So the template needs no `tmpfs`, and the live check in task 6.1 proves it.
 - **The port sysctl is namespaced.** `net.ipv4.ip_unprivileged_port_start` is a `net.*` sysctl, so Docker allows it for a container with its own network namespace and refuses it with `network_mode: host`, which the template does not use. Docker 20.10 and later set it to `0` by default, so the template line only makes that explicit for runtimes that do not.
 - **Labels with `{{` reach Compose.** Compose does not interpret `{{`. holo still writes `$` as `$$`, as it does for every value.
 

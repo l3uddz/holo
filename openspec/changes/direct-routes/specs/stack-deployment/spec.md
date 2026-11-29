@@ -21,3 +21,15 @@ When the ingress file declares `direct_network`, `up` SHALL look for a network w
 - **GIVEN** no service joins the direct network
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo runs no `docker network create` for `holo_direct`
+
+## MODIFIED Requirements
+
+### Requirement: Service names across stacks
+
+Before `up` and `config` run Compose, holo SHALL compare the names of this stack's service directories with those of every other registered stack. For each name found in both, it SHALL warn, naming the service and the other stack, that stacks share `docker_network`, `tunnel_network`, and `direct_network`, so the name should be unique. The command SHALL continue. A registered stack that cannot be read SHALL be skipped with a `debug` line.
+
+#### Scenario: Duplicate name
+
+- **GIVEN** this stack has `app/web` and the registered stack `media` has `app/web`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that `web` also exists in the stack `media`, and deploys the stack
