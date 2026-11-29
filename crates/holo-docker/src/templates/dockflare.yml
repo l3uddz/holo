@@ -33,7 +33,8 @@ services:
   "__NAME__":
     image: "alplat/dockflare:3.1.6"
     container_name: "__NAME__"
-    hostname: "__NAME__.internal"
+    # No hostname of its own: Dockflare finds its own container through the
+    # Docker API by its hostname, which must stay the container ID.
     restart: "unless-stopped"
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"

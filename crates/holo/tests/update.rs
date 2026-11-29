@@ -1089,6 +1089,34 @@ fn check_lists_a_plugin_that_failed() {
 
 // ---------------------------------------------------------------- templates
 
+/// The Dockflare template's version in the holo under test, read from a
+/// file that `holo docker new` writes, so a template change needs no test
+/// change.
+fn current() -> u32 {
+    static VERSION: OnceLock<u32> = OnceLock::new();
+    *VERSION.get_or_init(|| {
+        // Writes the shared executables first, so this spawn can't race them.
+        bins();
+        let tmp = TempDir::new().unwrap();
+        Command::new(assert_cmd::cargo::cargo_bin!("holo"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOLO_CONFIG", tmp.path().join("config.toml"))
+            .args(["docker", "new", "--dir"])
+            .arg(tmp.path())
+            .args(["core", "probe", "--template", "dockflare"])
+            .assert()
+            .success();
+        let text = fs::read_to_string(tmp.path().join("core/probe/compose.yml")).unwrap();
+        let version = text
+            .split_once(" version=")
+            .and_then(|(_, rest)| rest.split_once(' '))
+            .unwrap()
+            .0;
+        version.parse().unwrap()
+    })
+}
+
 /// The first line of a managed Dockflare file at `version` for `service`,
 /// with the checksum `sha256`.
 fn template_header(version: u32, service: &str, sha256: &str) -> String {
@@ -1152,7 +1180,7 @@ fn header_of(path: &Path) -> String {
 fn is_current(path: &Path, service: &str) -> bool {
     let text = fs::read_to_string(path).unwrap();
     let (header, body) = text.split_once('\n').unwrap();
-    header == template_header(1, service, &hex(body.as_bytes()))
+    header == template_header(current(), service, &hex(body.as_bytes()))
         && body.contains(&format!("\"{service}-cloudflared\""))
 }
 
@@ -1174,12 +1202,14 @@ fn update_rewrites_old_template_files() {
         .arg("update")
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "updated the dockflare template of main:core/dockflare from 0 to 1",
-        ))
-        .stderr(predicate::str::contains(
-            "updated the dockflare template of main:app/tunnel from 0 to 1",
-        ))
+        .stderr(predicate::str::contains(format!(
+            "updated the dockflare template of main:core/dockflare from 0 to {}",
+            current()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "updated the dockflare template of main:app/tunnel from 0 to {}",
+            current()
+        )))
         .stderr(predicate::str::contains("holo docker up --stack main"));
     assert!(is_current(
         &root.join("core/dockflare/compose.yml"),
@@ -1198,9 +1228,10 @@ fn update_rewrites_old_template_files() {
         .arg("update")
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "main:core/dockflare: dockflare 1 is up to date",
-        ))
+        .stderr(predicate::str::contains(format!(
+            "main:core/dockflare: dockflare {} is up to date",
+            current()
+        )))
         .stderr(predicate::str::contains("holo docker up").not());
 }
 
@@ -1244,7 +1275,7 @@ fn check_lists_template_files() {
         // An equal version is current, edited or not.
         (
             "core/b-equal/compose.yml",
-            managed(1, "b-equal", "edited\n"),
+            managed(current(), "b-equal", "edited\n"),
         ),
         ("core/c-edited/compose.yml", edited("c-edited")),
         (
@@ -1266,12 +1297,16 @@ fn check_lists_template_files() {
                 .collect()
         })
         .collect();
+    let (to, equal) = (
+        format!("-> {}", current()),
+        format!("dockflare {}", current()),
+    );
     assert_eq!(
         rows,
         [
             vec!["holo", VERSION, "up to date"],
-            vec!["main:core/a-old", "dockflare 0", "-> 1"],
-            vec!["main:core/b-equal", "dockflare 1", "up to date"],
+            vec!["main:core/a-old", "dockflare 0", to.as_str()],
+            vec!["main:core/b-equal", equal.as_str(), "up to date"],
             vec!["main:core/c-edited", "dockflare 0", "edited"],
             vec!["main:core/d-unknown", "caddy 0", "unknown template"],
         ],
