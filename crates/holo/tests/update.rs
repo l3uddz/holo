@@ -1102,6 +1102,7 @@ fn current() -> u32 {
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOLO_CONFIG", tmp.path().join("config.toml"))
+            .env("HOLO_PUBLIC_DOMAIN", "example.com")
             .args(["docker", "new", "--dir"])
             .arg(tmp.path())
             .args(["core", "probe", "--template", "dockflare"])

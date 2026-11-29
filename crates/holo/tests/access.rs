@@ -357,6 +357,10 @@ impl Fixture {
         let fx = Self { tmp, server };
         fx.write("stack/core/redis/compose.yml", "services: {}\n");
         fx.holo()
+            .args(["config", "set", "public_domain", "example.com"])
+            .assert()
+            .success();
+        fx.holo()
             .args([
                 "docker",
                 "new",
@@ -365,10 +369,6 @@ impl Fixture {
                 "--template",
                 "dockflare",
             ])
-            .assert()
-            .success();
-        fx.holo()
-            .args(["config", "set", "public_domain", "example.com"])
             .assert()
             .success();
         // Never the host's own data directory, where a real Dockflare may
@@ -583,7 +583,10 @@ fn checks_a_fresh_account_without_changing_anything() {
         err.contains("plan: create a wildcard Access application for *.example.com"),
         "{err}"
     );
-    assert!(err.contains("not verified: the route is off"), "{err}");
+    assert!(
+        err.contains("not verified: the route does not use these Access labels yet"),
+        "{err}"
+    );
     assert!(err.contains("m***@example.com"), "{err}");
     assert_eq!(fx.server.posts().len(), 0);
     assert_eq!(fx.local(), None);
@@ -712,6 +715,18 @@ fn checks_only_a_literal_route_switch() {
     );
     let err = fails(&mut fx.access(&["--check"]));
     assert!(err.contains("cannot tell whether the route is on"), "{err}");
+}
+
+#[test]
+fn checks_nothing_while_the_route_is_turned_off() {
+    let fx = Fixture::new();
+    fx.write(
+        "stack/core/dockflare/compose.local.yml",
+        "services:\n  dockflare:\n    labels:\n      dockflare.enable: \"false\"\n",
+    );
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(err.contains("not verified: the route is off"), "{err}");
+    assert_eq!(fx.docker_log(), "");
 }
 
 #[test]
@@ -1037,7 +1052,7 @@ fn checks_a_custom_route_against_a_group_without_waiting() {
     let err = succeeds(&mut fx.access(&["--group", "sso", "--check"]));
     assert!(
         err.contains("plan: set the route's labels")
-            && err.contains("not verified: the route does not use the group yet"),
+            && err.contains("not verified: the route does not use these Access labels yet"),
         "{err}"
     );
 }

@@ -34,7 +34,7 @@ use std::io::{self, Write as _};
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
-use holo_config::Config;
+use holo_config::{Config, Key};
 use tracing::{debug, info};
 
 pub use crate::stacks::{StackArgs, run_stack};
@@ -219,7 +219,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                      share their networks, so service names must be unique"
                 );
             }
-            new_service(&stack, *group, name, source)
+            new_service(&stack, config, *group, name, source)
         }
     }
 }
@@ -261,35 +261,49 @@ fn ingress_option(public: bool, private: bool, port: Option<u16>) -> Result<Opti
     Ok(port.map(|port| Ingress { kind, port }))
 }
 
-fn new_service(stack: &Stack, group: Group, name: &str, source: Source<'_>) -> Result<()> {
+fn new_service(
+    stack: &Stack,
+    config: &Config,
+    group: Group,
+    name: &str,
+    source: Source<'_>,
+) -> Result<()> {
+    let dockflare = matches!(source, Source::Template(Template::Dockflare));
+    let domain = config.get(Key::PublicDomain);
+    if dockflare && domain.is_none() {
+        bail!(
+            "the dockflare template publishes its UI at <name>.<public_domain>; set the domain \
+             first: `holo config set public_domain <domain>`"
+        );
+    }
     let path = scaffold::create(stack, group, name, source)?;
     info!(
         "created {}; review it, then run `holo docker up`",
         path.display()
     );
-    if let Source::Template(Template::Dockflare) = source {
-        dockflare_next_steps(name);
+    if let (true, Some(domain)) = (dockflare, domain) {
+        dockflare_next_steps(name, domain);
     }
     Ok(())
 }
 
-/// What the user does after creating a Dockflare service. Names commands
-/// and variables only, never a value.
-fn dockflare_next_steps(name: &str) {
+/// What the user does after creating a Dockflare service. Names commands,
+/// variables and the UI's address only, never a secret.
+fn dockflare_next_steps(name: &str, domain: &str) {
     info!("next steps for {name}:");
     info!("  1. create a tunnel in the Cloudflare dashboard and keep its token and ID");
     info!("  2. run `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`");
-    info!("  3. run `holo config set public_domain <domain>`");
-    info!("  4. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
-    info!("  5. run `holo docker up`");
+    info!("  3. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
+    info!("  4. run `holo docker up`");
     info!(
-        "  6. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
+        "  5. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
          through `ssh -L 5000:127.0.0.1:5000 <host>`"
     );
+    info!("  6. then use the UI at https://{name}.{domain}: public, behind Dockflare's own login");
     info!(
-        "  7. optional: to reach the UI through the tunnel behind Cloudflare Access, run \
+        "  7. optional: to put the UI behind Cloudflare Access, run \
          `holo docker access {name} --email <you>`, with `--group <id>` to use a Dockflare \
-         access group; the README's notes on the Dockflare UI route say what it changes"
+         access group"
     );
 }
 

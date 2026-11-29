@@ -312,8 +312,8 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
         info!("not verified: the route is off");
         return Ok(());
     }
-    if run.group.is_some() && overrides::labels_differ(&run.service, labels)? {
-        info!("not verified: the route does not use the group yet");
+    if overrides::labels_differ(&run.service, labels)? {
+        info!("not verified: the route does not use these Access labels yet");
         return Ok(());
     }
     let before = run.scan.clone();
@@ -331,11 +331,12 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
     Ok(())
 }
 
-/// Whether the local labels turn the route on. Only a literal `true` or
-/// `false` counts: a value such as `${ENABLE}` may resolve either way.
+/// Whether the local labels turn the route on. Without the label the
+/// template's `true` applies. Only a literal `true` or `false` counts: a
+/// value such as `${ENABLE}` may resolve either way.
 fn route_on(labels: &[(String, Option<String>)]) -> Result<bool> {
     let Some((_, value)) = labels.iter().find(|(key, _)| key == "dockflare.enable") else {
-        return Ok(false);
+        return Ok(true);
     };
     match value.as_deref() {
         Some("true") => Ok(true),
@@ -778,7 +779,7 @@ mod tests {
     fn reads_whether_the_route_is_on() {
         let label =
             |value: Option<&str>| vec![("dockflare.enable".to_owned(), value.map(str::to_owned))];
-        assert!(!route_on(&[]).unwrap());
+        assert!(route_on(&[]).unwrap());
         assert!(route_on(&label(Some("true"))).unwrap());
         assert!(!route_on(&label(Some("false"))).unwrap());
         for value in [Some("${ENABLE_UI}"), Some("yes"), Some("True"), None] {
