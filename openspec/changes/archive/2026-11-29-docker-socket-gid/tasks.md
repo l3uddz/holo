@@ -64,8 +64,8 @@
 ## 4. Integration
 
 - [x] 4.1 Sync the delta specs into `openspec/specs/host-preferences`, `stack-deployment` and `service-management`, and run `openspec validate --all --strict`. Commit: `docs(openspec): sync the docker socket gid specs`
-- [ ] 4.2 Archive the change with `openspec archive docker-socket-gid --skip-specs`, and validate again. Commit: `docs(openspec): archive the docker socket gid change`
-- [ ] 4.3 Run `mise run ci` on the final tree.
+- [x] 4.2 Archive the change with `openspec archive docker-socket-gid --skip-specs`, and validate again. Commit: `docs(openspec): archive the docker socket gid change`
+- [x] 4.3 Run `mise run ci` on the final tree.
 
 ## Workflow follow-up
 
