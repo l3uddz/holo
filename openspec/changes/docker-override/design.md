@@ -82,7 +82,7 @@ The directory-relative mechanics move from `managed.rs` into `files.rs`, which o
   4. Where the filesystem can't exchange, fall back to a rename after the last check, as today.
 - **Create.** Publish the staged file with `renameat2(RENAME_NOREPLACE)`, so a file that appeared meanwhile is never replaced. Where that flag is unsupported, publish with `linkat`, which also fails on an existing name, then remove the staged name. The default mode is `0666` minus the umask.
 - **Remove.** Remove a file only when it still has the identity and bytes of a version that holo wrote.
-- **Commit point.** Each call returns either "not published", in which case the staged file is removed and the target is untouched, or the published version's identity and bytes. A failure after publication, such as the directory sync, is a distinct error that says the file is in place.
+- **Commit point.** Each call either fails before publication, in which case the staged file is removed and the target is untouched, or returns the published version's identity and bytes. A failed directory sync after publication is returned beside that version, not as a failure. `holo update` turns it into its error, as before. `override` warns that the file is in place but may not survive a crash, and goes on to validate, so the rollback still applies.
 
 Alternative: `files::write_atomic`. Rejected: it gives an existing file a new owner and the umask's mode. Issue #28 notes that values may be secrets, so a `0600` file must stay `0600`.
 

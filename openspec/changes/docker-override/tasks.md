@@ -99,7 +99,7 @@
 
 ## 4. Documentation
 
-- [ ] 4.1 Document the command in `README.md` next to the local overrides:
+- [x] 4.1 Document the command in `README.md` next to the local overrides:
   - the editor form and its fallback order. The variable is shell text, and a GUI editor needs its wait option, such as `code --wait`;
   - the flags, and the shapes they refuse;
   - the rollback, and running `holo docker config` first when an override is refused;
