@@ -58,7 +58,7 @@ A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the insta
 - **A broken file** is an error, even with `--force`: a malformed header, a managed file behind a link, or a `compose.yml` that is not a regular file.
 - holo continues with the other services and stacks, and exits with 1 when any of these errors happened. A registered stack whose directory is missing gives a warning only.
 
-**`--check`** prints one line for holo, one for each plugin, and one for each managed template file, and changes nothing. A template file's line is `<stack>:<group>/<name>`, the template and its version, and then `-> <version>`, `up to date`, `edited` or `unknown template`. A file that failed its check shows `failed`. `--check` exits with 1 only for a `failed` line, and doesn't take `--force`.
+**`--check`** prints one line for holo, one for each plugin, and one for each managed template file, and changes nothing. A template file's line is `<stack>:<group>/<name>`, the template and its version, and then `-> <version>`, `up to date`, `edited` or `unknown template`. A file that failed its check shows `failed`. `--check` exits with 1 only for a `failed` line, and doesn't take `--force`. It compares the files with the templates of the holo that runs it, so after an update of holo, `holo update` may still rewrite files that `--check` showed as `up to date`.
 
 ```text
 holo                 0.1.0        up to date
