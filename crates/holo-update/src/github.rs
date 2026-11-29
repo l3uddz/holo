@@ -244,7 +244,14 @@ fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Token>
 }
 
 /// The API address: always GitHub's in a release build.
-#[cfg_attr(not(debug_assertions), expect(unused_variables))]
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        unused_variables,
+        clippy::unnecessary_wraps,
+        reason = "only debug builds read the variable"
+    )
+)]
 fn api_base(env: impl Fn(&str) -> Option<String>) -> Result<String> {
     #[cfg(debug_assertions)]
     if let Some(value) = env(API_VAR).filter(|value| !value.is_empty()) {
@@ -455,8 +462,11 @@ fn native_roots() -> Result<Vec<Certificate<'static>>> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(debug_assertions)]
     use std::io::{BufRead as _, BufReader, Write as _};
+    #[cfg(debug_assertions)]
     use std::net::TcpListener;
+    #[cfg(debug_assertions)]
     use std::thread;
 
     use super::*;
@@ -529,6 +539,7 @@ mod tests {
         }
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn accepts_only_loopback_test_addresses() {
         assert_eq!(
@@ -610,6 +621,7 @@ mod tests {
     }
 
     /// A server that answers every request with a redirect to itself.
+    #[cfg(debug_assertions)]
     fn redirect_loop() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -631,6 +643,8 @@ mod tests {
         base
     }
 
+    // Needs plain HTTP to a loopback host, which only debug builds allow.
+    #[cfg(debug_assertions)]
     #[test]
     fn stops_after_five_redirects() {
         let base = redirect_loop();
