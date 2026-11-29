@@ -48,7 +48,7 @@
 
 ## 4. Docs
 
-- [ ] 4.1 README:
+- [x] 4.1 README:
   - **Templates.** In the Dockflare and `holo docker new` sections: a file from `--template` is managed, what its header holds, and that changes go in `compose.local.yml`.
   - **Updating.** Templates, `--force`, the `--check` rows, the hand-off, and that holo never deploys, so run `holo docker up --stack <stack>`.
   - **Adoption.** The procedure from design.md's migration plan. Run it once in a scratch directory, with a temporary `HOLO_CONFIG`, to confirm the commands work as written.

@@ -9,7 +9,7 @@ holo docker new app whoami --image traefik/whoami:v1.10   # add a service
 holo docker up                              # deploy the stack you are in
 holo stack add ~/stacks/media               # register a stack by name
 holo docker up --all                        # deploy every registered stack
-holo update                                 # update holo and its plugins
+holo update                                 # update holo, its plugins and templates
 holo plugin add backup example/holo-backup  # install a plugin from its releases
 holo <name> ...                             # runs the holo-<name> plugin
 ```
@@ -36,17 +36,34 @@ From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`,
 ## Updating: `holo update`
 
 ```sh
-holo update           # install the latest release of holo and of each plugin
-holo update --check   # only show the installed and the latest versions
+holo update           # install the latest release of holo and of each plugin,
+                      # then update the managed template files
+holo update --check   # only show what is installed and what would change
+holo update --force   # also rewrite template files that were edited by hand
 ```
 
-`holo update` checks holo first, then each plugin installed with `holo plugin add`, in name order. For each newer release, it does three things:
+`holo update` checks holo first, then each plugin installed with `holo plugin add`, in name order, then the [managed template files](#managed-template-files). For each newer release, it does three things:
 
 1. It downloads the archive and `SHA256SUMS`, and checks the checksum.
 2. It takes only the binary out of the archive.
 3. It renames the new binary over the old one, so a binary is never half written.
 
 A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the installed version. holo skips any other tag with a warning, and it never downgrades. When one plugin fails, holo logs an error for it, continues with the others, and exits with 1.
+
+**The new binary finishes the update.** After holo replaces itself, it runs the new binary in its place, with the same arguments, so the plugins and templates are updated by the new holo and its newer templates. The new holo sends no second request for its own release. It stops with an error if its version is not the one that was installed. If the new binary can't start, holo says so: run `holo update` again.
+
+**Templates.** For each registered stack, `holo update` looks at every service whose `compose.yml` is a managed template file. When the file is at an older template version, holo rewrites it with the current template, for the service name in its header. Then it says to run `holo docker up --stack <stack>`. holo never deploys by itself, and never changes `compose.local.yml`, `.disabled` or a file without a header.
+
+- **A file edited by hand** at an older version is left alone, with an error that says what to do. Move your changes to `compose.local.yml` next to it and run `holo update` again, or drop them with `holo update --force`. A file at the current version is never rewritten, edited or not.
+- **A broken file** is an error, even with `--force`: a malformed header, a managed file behind a link, or a `compose.yml` that is not a regular file.
+- holo continues with the other services and stacks, and exits with 1 when any of these errors happened. A registered stack whose directory is missing gives a warning only.
+
+**`--check`** prints one line for holo, one for each plugin, and one for each managed template file, and changes nothing. A template file's line is `<stack>:<group>/<name>`, the template and its version, and then `-> <version>`, `up to date`, `edited` or `unknown template`. A file that failed its check shows `failed`. `--check` exits with 1 only for a `failed` line, and doesn't take `--force`.
+
+```text
+holo                 0.1.0        up to date
+main:core/dockflare  dockflare 0  -> 1
+```
 
 **Token.** holo talks to the GitHub API itself, over HTTPS with the system's CA certificates. It sends a GitHub token when it finds one, in this order:
 
@@ -261,6 +278,43 @@ built-in template. The only one is `dockflare` ([below](#dockflare-holo-docker-n
 A template takes no `--public`, `--private` or `--port`, and the same name
 rules apply.
 
+#### Managed template files
+
+A `compose.yml` made with `--template` is managed by holo. Its first line
+records the template, the template's version, the service name, and the
+SHA-256 checksum of the rest of the file:
+
+```text
+# holo-template: template=dockflare version=1 service=dockflare sha256=<64 hex digits>
+```
+
+When a newer holo has a newer version of the template, `holo update` rewrites
+the file ([Updating](#updating-holo-update)). Leave the file and its first
+line as they are, and put your changes in `compose.local.yml` next to it,
+which holo never changes. A file whose first line is removed is no longer
+managed, and `holo update` leaves it alone.
+
+**Adopting a service made before managed files.** A service created with
+`--template` by an older holo has no header. These steps replace only its
+`compose.yml`:
+
+1. Move your changes from `compose.yml` to `compose.local.yml`, and keep a
+   copy of `compose.yml`.
+2. Generate the managed file in a scratch stack, with its own config, so that
+   no registered stack's names get in the way:
+
+   ```sh
+   mkdir -p /tmp/adopt/core
+   HOLO_CONFIG=/tmp/adopt/config.toml holo docker new --dir /tmp/adopt core <name> --template dockflare
+   ```
+
+3. Copy `/tmp/adopt/core/<name>/compose.yml` over the service's
+   `compose.yml`, then delete `/tmp/adopt`.
+
+`.disabled`, `compose.local.yml`, the service's other files, and its data in
+`data_dir` stay as they are. Run `holo docker up --stack <stack>` to deploy
+the new file.
+
 ### Tunnel ingress
 
 A service can be reachable through a Cloudflare tunnel run by
@@ -408,7 +462,9 @@ Limits:
   detects on a usual rootful host. Where it cannot, Compose stops with
   `run holo config set docker_gid <gid>`. A service created before this
   change keeps `user: "0:0"` until you edit it.
-- The image tags are pinned. Update them in the service file.
+- The image tags are pinned. A newer holo that updates them updates the
+  template's version too, and `holo update` rewrites the service file. To use
+  other tags before that, set `image:` in `compose.local.yml`.
 
 ### Several stacks: `holo stack`
 
@@ -494,9 +550,6 @@ The asset names must carry no version, so that the latest release is always foun
 
 ## Roadmap
 
-- Versioned templates: record the template and its version in the files
-  `holo docker new --template` creates, so a template update, such as newer
-  pinned image tags, can be found and applied to existing services.
 - `holo server up`: host maintenance such as package updates.
 - `holo backup`: btrfs snapshot of `data_dir`, archive to tar, upload to
   Google Drive and remove the snapshot, with no container downtime.
@@ -524,6 +577,15 @@ mise run dist    # release archive and SHA256SUMS in dist/
 `build-musl` and `dist` need a C compiler for musl, because `ring` compiles C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
 **Releasing.** Set the new `version` under `[workspace.package]` in `Cargo.toml` through a PR. After it merges, tag that commit on `main` as `v<version>` and push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, runs `mise run ci` and `mise run dist`, and publishes the archive and `SHA256SUMS` as a GitHub Release.
+
+**Changing a template.** A managed file is rewritten only when its template's
+version is newer. So every change to a file in
+`crates/holo-docker/src/templates/` raises that template's version in
+`Template::version`, and updates the pinned hash in the test
+`template_versions_match_their_text`, whose failure says so. The new version
+must keep existing services working: their data in `data_dir`, their
+`compose.local.yml` overrides, and the names other services use to reach
+them.
 
 See [AGENTS.md](AGENTS.md) for the architecture and contribution rules.
 
