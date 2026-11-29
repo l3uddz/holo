@@ -35,7 +35,7 @@ const TARGET: &str = "x86_64-unknown-linux-musl";
 const TOKEN: &str = "ghp_example123";
 
 /// Tests that replace holo's own binary, each with its own copy.
-const COPIES: &[&str] = &["newer", "direct", "token", "bad", "readonly"];
+const COPIES: &[&str] = &["newer", "direct", "token", "bad", "readonly", "swapped"];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
 /// written before any test spawns a process: writing executables while other
@@ -67,11 +67,15 @@ fn copy(name: &str) -> PathBuf {
 
 // ---------------------------------------------------------------- servers
 
+/// Runs before a reply is sent, to change files while holo waits for it.
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
 #[derive(Clone)]
 struct Reply {
     status: u16,
     headers: Vec<(String, String)>,
     body: Vec<u8>,
+    hook: Option<Hook>,
 }
 
 impl Reply {
@@ -80,6 +84,7 @@ impl Reply {
             status: 200,
             headers: Vec::new(),
             body: body.into(),
+            hook: None,
         }
     }
 
@@ -88,11 +93,17 @@ impl Reply {
             status,
             headers: Vec::new(),
             body: Vec::new(),
+            hook: None,
         }
     }
 
     fn header(mut self, name: &str, value: &str) -> Self {
         self.headers.push((name.to_owned(), value.to_owned()));
+        self
+    }
+
+    fn before(mut self, hook: impl Fn() + Send + Sync + 'static) -> Self {
+        self.hook = Some(Arc::new(hook));
         self
     }
 }
@@ -199,6 +210,9 @@ fn answer(mut stream: TcpStream, routes: &Routes, seen: &Mutex<Vec<Seen>>) {
         .get(&route)
         .cloned()
         .unwrap_or_else(|| Reply::status(404));
+    if let Some(hook) = &reply.hook {
+        hook();
+    }
     let mut out = format!(
         "HTTP/1.1 {} Reply\r\nContent-Length: {}\r\nConnection: close\r\n",
         reply.status,
@@ -298,6 +312,19 @@ impl Github {
     fn latest(&self, repo: &str, reply: Reply) {
         self.api
             .route(&format!("/repos/{repo}/releases/latest"), reply);
+    }
+
+    /// Runs `hook` when holo downloads the archive of `binary` from `repo`,
+    /// published with [`Github::publish`] as `body`.
+    fn on_download(
+        &self,
+        repo: &str,
+        binary: &str,
+        body: &[u8],
+        hook: impl Fn() + Send + Sync + 'static,
+    ) {
+        let archive = format!("/{repo}/{binary}-{TARGET}.tar.gz");
+        self.storage.route(&archive, Reply::ok(body).before(hook));
     }
 }
 
@@ -928,4 +955,117 @@ fn plugin_commands_need_a_plugins_directory() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("set XDG_DATA_HOME or HOME"));
+}
+
+// ---------------------------------------------------------------- races and proxies
+
+#[test]
+fn a_plugin_replaced_during_the_download_is_left_alone() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.plugin("beta", "example/holo-beta", "1.0.0");
+    let files: &[(&str, &[u8])] = &[("holo-beta", b"#!/bin/sh\necho beta\n")];
+    fx.github.publish(
+        "example/holo-beta",
+        "v1.1.0",
+        "holo-beta",
+        files,
+        Sums::Good,
+        false,
+    );
+    // While holo downloads, the plugin is removed and installed again from
+    // another repository: a new directory at the same path.
+    let plugins = fx.plugins();
+    fx.github.on_download(
+        "example/holo-beta",
+        "holo-beta",
+        &archive(files),
+        move || {
+            let dir = plugins.join("beta");
+            fs::rename(&dir, plugins.join(".beta.rm-x")).unwrap();
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("holo-beta"), "other\n").unwrap();
+            fs::write(
+                dir.join("release.toml"),
+                "repo = \"other/holo-beta\"\nversion = \"2.0.0\"\n",
+            )
+            .unwrap();
+        },
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "plugin `beta` was replaced while this command ran",
+        ));
+    assert!(fx.record("beta").contains("other/holo-beta"));
+    assert_eq!(
+        fs::read_to_string(fx.plugins().join("beta/holo-beta")).unwrap(),
+        "other\n"
+    );
+}
+
+#[test]
+fn holo_replaced_during_the_download_is_left_alone() {
+    let fx = Fixture::new();
+    let files: &[(&str, &[u8])] = &[("holo", b"#!/bin/sh\necho new holo\n")];
+    fx.github
+        .publish("l3uddz/holo", NEWER, "holo", files, Sums::Good, false);
+    let holo = copy("swapped");
+    let (moved, path) = (holo.with_file_name("holo.previous"), holo.clone());
+    // While holo downloads, a deployment moves it aside and installs another.
+    fx.github
+        .on_download("l3uddz/holo", "holo", &archive(files), move || {
+            fs::rename(&path, &moved).unwrap();
+            fs::write(&path, "deployed\n").unwrap();
+        });
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "holo was replaced while this command ran",
+        ));
+    assert_eq!(fs::read_to_string(&holo).unwrap(), "deployed\n");
+    assert!(fs::read(holo.with_file_name("holo.previous")).unwrap() == original());
+}
+
+#[test]
+fn the_test_api_ignores_proxies() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    let mut cmd = fx.holo();
+    for name in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
+        cmd.env(name, "http://127.0.0.1:9");
+    }
+    cmd.env("GITHUB_TOKEN", TOKEN)
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!("holo  {VERSION}  up to date\n"));
+}
+
+#[test]
+fn check_lists_a_plugin_that_failed() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    fx.plugin("alpha", "example/holo-alpha", "1.0.0");
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(format!(
+            "holo   {VERSION}  up to date\nalpha  1.0.0  failed\n"
+        ))
+        .stderr(predicate::str::contains(
+            "plugin `alpha`: GitHub answered 404",
+        ));
 }

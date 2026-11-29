@@ -1,6 +1,6 @@
 //! `holo update`: holo first, then every managed plugin in name order.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
@@ -8,7 +8,7 @@ use holo_config::Config;
 use tracing::{debug, error, info, warn};
 
 use crate::github::{Client, RateLimited};
-use crate::install::{self, EXECUTABLE};
+use crate::install::{self, EXECUTABLE, Exe, FileId};
 use crate::plugins::{self, Installed, State};
 use crate::release::{self, ARCHIVE_LIMIT, Release, SUMS_LIMIT, Version};
 use crate::table;
@@ -16,12 +16,13 @@ use crate::table;
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
 
-/// Where a new binary goes.
+/// Where a new binary goes, as found before any download, so the install can
+/// check that nobody replaced it meanwhile.
 enum Dest {
-    /// The file holo runs from.
-    Holo,
+    /// The file holo runs from; `None` for `--check`, which installs nothing.
+    Holo(Option<Exe>),
     /// A managed plugin's directory.
-    Plugin(PathBuf),
+    Plugin { dir: PathBuf, id: FileId },
 }
 
 /// One thing to update.
@@ -55,13 +56,18 @@ pub(crate) fn run(config: &Config, version: &str, check: bool) -> Result<ExitCod
     release::check_target()?;
     let installed =
         Version::parse(version).with_context(|| format!("invalid holo version `{version}`"))?;
+    let exe = if check {
+        None
+    } else {
+        Some(install::current_exe()?)
+    };
     let client = Client::new(config, version)?;
     let holo = Target {
         name: "holo",
         repo: HOLO_REPO,
         binary: "holo".to_owned(),
         installed,
-        dest: Dest::Holo,
+        dest: Dest::Holo(exe),
     };
     let mut rows = vec![step(&client, &holo, check)?];
     let failed = update_plugins(&client, check, &mut rows)?;
@@ -84,17 +90,19 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
     };
     let mut failed = false;
     for (name, state) in plugins::list(&dir)? {
-        let result = match state {
-            State::Installed(installed) => plugin_step(client, &dir, &name, &installed, check),
-            State::Broken(_) if check => Ok(vec![name.clone(), "broken".to_owned()]),
-            State::Broken(reason) => Err(plugins::broken(&name, &reason)),
+        let version = match &state {
+            State::Installed(installed) => installed.version.to_string(),
+            State::Broken(_) => String::new(),
         };
-        match result {
+        match plugin_step(client, &dir, &name, state, check) {
             Ok(row) => rows.push(row),
             Err(err) if err.downcast_ref::<RateLimited>().is_some() => return Err(err),
             Err(err) => {
                 error!("plugin `{name}`: {err:#}");
                 failed = true;
+                if check {
+                    rows.push(vec![name, version, "failed".to_owned()]);
+                }
             }
         }
     }
@@ -103,17 +111,28 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
 
 fn plugin_step(
     client: &Client,
-    dir: &std::path::Path,
+    dir: &Path,
     name: &str,
-    installed: &Installed,
+    state: State,
     check: bool,
 ) -> Result<Vec<String>> {
+    let installed = match state {
+        State::Installed(installed) => installed,
+        State::Broken(_) if check => return Ok(vec![name.to_owned(), "broken".to_owned()]),
+        State::Broken(reason) => return Err(plugins::broken(name, &reason)),
+    };
+    let plugin_dir = dir.join(name);
+    let id = install::file_id(&plugin_dir)
+        .with_context(|| format!("cannot read {}", plugin_dir.display()))?;
     let target = Target {
         name,
         repo: &installed.repo,
         binary: format!("holo-{name}"),
         installed: installed.version,
-        dest: Dest::Plugin(dir.join(name)),
+        dest: Dest::Plugin {
+            dir: plugin_dir,
+            id,
+        },
     };
     step(client, &target, check)
 }
@@ -148,19 +167,24 @@ fn step(client: &Client, target: &Target<'_>, check: bool) -> Result<Vec<String>
 fn install(client: &Client, target: &Target<'_>, release: &Release, latest: Version) -> Result<()> {
     let bytes = fetch(client, target.repo, release, &target.binary)?;
     match &target.dest {
-        Dest::Holo => install::write(&install::current_exe()?, &bytes, EXECUTABLE),
-        Dest::Plugin(plugin_dir) => {
-            install::write(
-                &plugins::binary(plugin_dir, target.name),
-                &bytes,
-                EXECUTABLE,
-            )?;
+        Dest::Holo(exe) => {
+            let exe = exe
+                .as_ref()
+                .context("holo update --check installs nothing")?;
+            install::check_unchanged(&exe.path, exe.id, "holo")?;
+            install::write(&exe.path, &bytes, EXECUTABLE)
+        }
+        Dest::Plugin { dir, id } => {
+            // A plugin removed and added again during the download is a new
+            // directory, which this update must not overwrite.
+            install::check_unchanged(dir, *id, &format!("plugin `{}`", target.name))?;
+            install::write(&plugins::binary(dir, target.name), &bytes, EXECUTABLE)?;
             let record = Installed {
                 repo: target.repo.to_owned(),
                 version: latest,
             };
             install::write(
-                &plugin_dir.join(plugins::RECORD),
+                &dir.join(plugins::RECORD),
                 record.record().as_bytes(),
                 install::RECORD,
             )

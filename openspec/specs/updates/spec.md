@@ -24,7 +24,7 @@ Define how `holo update` finds, checks, and installs new releases of holo itself
 
 ### Requirement: Check without installing
 
-`holo update --check` SHALL print one line on stdout for holo and for each managed plugin, in aligned columns: the name, the installed version, and then `-> <latest>`, `up to date`, or `invalid tag <tag>`. A broken plugin's line SHALL be its name and `broken`. It SHALL download no archive and change no file.
+`holo update --check` SHALL print one line on stdout for holo and for each managed plugin, in aligned columns: the name, the installed version, and then `-> <latest>`, `up to date`, or `invalid tag <tag>`. A broken plugin's line SHALL be its name and `broken`, and a plugin whose check failed SHALL end in `failed`. It SHALL download no archive and change no file.
 
 #### Scenario: Update available
 
@@ -54,7 +54,7 @@ holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/re
 
 ### Requirement: Checksum and archive
 
-holo SHALL compare the SHA-256 of the archive with its line in `SHA256SUMS`, and install nothing on a mismatch or with no line. The archive SHALL hold exactly one non-empty regular file `<binary>` at its top level; holo SHALL take only that file and write no other path. It SHALL refuse an archive, an inflated archive, a `SHA256SUMS` or a binary above a fixed size limit.
+holo SHALL compare the SHA-256 of the archive with its line in `SHA256SUMS`, and install nothing on a mismatch or with no line. The archive SHALL hold exactly one non-empty regular file `<binary>` at its top level; holo SHALL take only that file and write no other path. It SHALL read the archive to its end, so a damaged gzip stream fails, and refuse an archive, an inflated archive, a `SHA256SUMS` or a binary above a fixed size limit.
 
 #### Scenario: Wrong checksum
 
@@ -70,7 +70,13 @@ holo SHALL compare the SHA-256 of the archive with its line in `SHA256SUMS`, and
 
 ### Requirement: Atomic install
 
-holo SHALL write a new binary to a new temporary file in the target's directory, with mode 0755, and then rename it over the target, so the target is always the old or the new file. holo's own target is the file it runs from. When that file has been replaced or removed since holo started, holo SHALL fail and ask the user to run `holo update` again. When the directory is not writable, holo SHALL fail with an error that names it.
+holo SHALL write a new binary to a new temporary file in the target's directory, with mode 0755, and then rename it over the target, so the target is always the old or the new file. holo's own target is the file it runs from. When that file, or a plugin's directory, was replaced or removed since holo read it, holo SHALL write nothing there, fail for it, and ask to run `holo update` again. When the directory is not writable, holo SHALL fail with an error that names it.
+
+#### Scenario: Plugin replaced during the download
+
+- **GIVEN** the plugin `beta` is removed and installed again while `holo update` downloads its new release
+- **WHEN** the download ends
+- **THEN** holo fails for `beta` with an error that it was replaced, and leaves the new installation unchanged
 
 #### Scenario: Directory not writable
 
@@ -106,7 +112,7 @@ holo SHALL take the token from `GITHUB_TOKEN`, then `GH_TOKEN`, in its environme
 
 ### Requirement: Rate limit
 
-When the API answers 403 or 429 with `x-ratelimit-remaining: 0` or a `retry-after` header, holo SHALL stop sending requests and fail with an error that GitHub's rate limit is reached and when to try again. Without a token, the error SHALL suggest setting `GITHUB_TOKEN` for the higher limit.
+When GitHub answers 429, or 403 with `x-ratelimit-remaining: 0`, a `retry-after` header or a rate-limit message, holo SHALL stop sending requests and fail with an error that the rate limit is reached and when to try again, by default in a minute. Without a token, the error SHALL suggest setting `GITHUB_TOKEN` for the higher limit.
 
 #### Scenario: Anonymous limit used up
 
@@ -132,7 +138,7 @@ holo SHALL send the token only to `https://api.github.com`, and follow at most f
 
 ### Requirement: Test API address
 
-A release build of holo SHALL always use `https://api.github.com` and ignore `HOLO_GITHUB_API`. A debug build SHALL use `HOLO_GITHUB_API` when it is set to an `http://` URL on `127.0.0.1` or `localhost`, treat that origin as the API origin, and allow plain HTTP only on those hosts. Any other value SHALL be an error.
+A release build of holo SHALL always use `https://api.github.com` and ignore `HOLO_GITHUB_API`. A debug build SHALL use `HOLO_GITHUB_API` when it is set to an `http://` URL on `127.0.0.1` or `localhost`, treat that origin as the API origin, allow plain HTTP only on those hosts, and ignore proxy variables. Any other value SHALL be an error.
 
 #### Scenario: Release build
 

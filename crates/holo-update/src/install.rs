@@ -2,8 +2,8 @@
 //! renamed over the target, so the target is always the old or the new file.
 
 use std::fs::{self, File, Permissions};
-use std::io::Write as _;
-use std::os::unix::fs::PermissionsExt as _;
+use std::io::{self, Write as _};
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -54,11 +54,44 @@ pub(crate) fn not_writable(dir: &Path) -> String {
     )
 }
 
+/// A file or directory by device and inode, which a rename keeps and a new
+/// file doesn't.
+pub(crate) type FileId = (u64, u64);
+
+/// The identity of `path` itself, without following a link.
+pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
+    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// Fails unless `path` is still the file or directory `id`, so holo never
+/// writes over something that another process put there meanwhile.
+pub(crate) fn check_unchanged(path: &Path, id: FileId, what: &str) -> Result<()> {
+    if file_id(path).ok() != Some(id) {
+        bail!("{what} was replaced while this command ran; run `holo update` again");
+    }
+    Ok(())
+}
+
 /// The file holo runs from, which `holo update` replaces.
-pub(crate) fn current_exe() -> Result<PathBuf> {
+#[derive(Debug)]
+pub(crate) struct Exe {
+    pub(crate) path: PathBuf,
+    pub(crate) id: FileId,
+}
+
+/// The file holo runs from, taken before any download, so a later check can
+/// tell whether another process replaced it.
+pub(crate) fn current_exe() -> Result<Exe> {
     let path = std::env::current_exe().context("cannot find holo's own binary")?;
     check_exe(&path, fs::exists(&path).unwrap_or(false))?;
-    Ok(path)
+    let id = file_id(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    // `/proc/self/exe` follows to the file this process runs, even after a
+    // rename, so a different file at `path` means holo was replaced.
+    let running = fs::metadata("/proc/self/exe").map(|meta| (meta.dev(), meta.ino()));
+    if running.is_ok_and(|running| running != id) {
+        bail!("holo was replaced while this command ran; run `holo update` again");
+    }
+    Ok(Exe { path, id })
 }
 
 /// On Linux, `current_exe` reads `/proc/self/exe`, which names a file that
@@ -75,8 +108,6 @@ fn check_exe(path: &Path, exists: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::MetadataExt as _;
-
     use super::*;
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -133,6 +164,27 @@ mod tests {
             let err = check_exe(Path::new(path), exists).unwrap_err();
             assert!(err.to_string().contains("run `holo update` again"), "{err}");
         }
+    }
+
+    #[test]
+    fn notices_a_replaced_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("holo");
+        write(&path, b"old", EXECUTABLE).unwrap();
+        let id = file_id(&path).unwrap();
+        check_unchanged(&path, id, "holo").unwrap();
+        fs::rename(&path, tmp.path().join("holo.previous")).unwrap();
+        write(&path, b"new", EXECUTABLE).unwrap();
+        let err = check_unchanged(&path, id, "holo").unwrap_err();
+        assert!(err.to_string().contains("holo was replaced"), "{err}");
+        fs::remove_file(&path).unwrap();
+        assert!(check_unchanged(&path, id, "holo").is_err());
+    }
+
+    #[test]
+    fn finds_the_running_binary() {
+        let exe = current_exe().unwrap();
+        assert_eq!(file_id(&exe.path).unwrap(), exe.id);
     }
 
     #[test]
