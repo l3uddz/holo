@@ -6,23 +6,19 @@
 //! the file. A flag edit that fails validation is rolled back.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write as _};
-use std::os::unix::fs::MetadataExt as _;
+use std::fs::{self, File};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
 use tracing::{debug, error, info, warn};
 
-use crate::compose;
 use crate::deploy::Deployment;
 use crate::files::{self, Dir, Published, Version};
-use crate::ingress;
-use crate::labels;
 use crate::local_yaml::{self, Applied, Edit, Map};
 use crate::stack::{LOCAL_FILE, Service, Stack};
 
@@ -38,10 +34,17 @@ pub(crate) struct Request<'a> {
     pub(crate) unset_envs: &'a [String],
     /// The stack option to repeat in hints, such as `--stack home `.
     pub(crate) option: String,
+    /// How many arguments followed the service.
+    pub(crate) extra: usize,
 }
 
 /// Runs `holo docker override` on `stack`.
 pub(crate) fn run(stack: &Stack, config: &Config, request: &Request<'_>) -> Result<()> {
+    // clap would show a stray argument, which may be a value.
+    ensure!(
+        request.extra == 0,
+        "holo docker override takes one service; give each value as KEY=VALUE"
+    );
     let edits = edits(request)?;
     let service = stack.find(request.service)?;
     let target = Override {
@@ -90,7 +93,17 @@ fn check_keys(edits: &[Edit<'_>]) -> Result<()> {
             Map::Labels => is_label_key(key),
             Map::Environment => is_variable_name(key),
         };
-        ensure!(valid, "`{key}` is not a valid {}", kind(map, true));
+        // The key of a set comes before its `=`, but an unset's argument may
+        // be a whole assignment, so it is never shown.
+        match edit {
+            Edit::Set { .. } => ensure!(valid, "`{key}` is not a valid {}", kind(map, true)),
+            Edit::Unset { .. } => ensure!(
+                valid,
+                "an argument of {} is not a valid {}",
+                unset_flag(map),
+                kind(map, true)
+            ),
+        }
         let twice = edits[..index]
             .iter()
             .any(|other| map_key(*other) == (map, key));
@@ -101,6 +114,13 @@ fn check_keys(edits: &[Edit<'_>]) -> Result<()> {
         );
     }
     Ok(())
+}
+
+fn unset_flag(map: Map) -> &'static str {
+    match map {
+        Map::Labels => "--unset-label",
+        Map::Environment => "--unset-env",
+    }
 }
 
 fn map_key(edit: Edit<'_>) -> (Map, &str) {
@@ -210,16 +230,20 @@ impl Override<'_> {
             info!("no change to {}", self.path().display());
             return Ok(());
         }
-        let snapshot = Snapshot::take(self.stack)?;
         let published = match &old {
             Some(old) => dir.replace(LOCAL_FILE, old, new.as_bytes())?,
             None => dir.create(LOCAL_FILE, new.as_bytes())?,
         };
         let written = self.keep(published);
-        self.validated().map_err(|err| {
-            let failed = self.roll_back(&dir, old.as_ref(), &written, snapshot);
-            err.context(self.rolled_back(&failed))
-        })
+        let Err(err) = self.validated() else {
+            return Ok(());
+        };
+        let restored = self.restore(&dir, old.as_ref(), &written);
+        // Checking again writes the generated files for the file as it is
+        // now, and tells whether the change caused the failure.
+        info!("checking the stack again without the change");
+        let clean = Deployment::new(self.stack, self.config).config().is_ok();
+        Err(err.context(self.rolled_back(restored, clean)))
     }
 
     /// Logs what each edit did, naming keys only.
@@ -247,52 +271,47 @@ impl Override<'_> {
         published.version
     }
 
-    /// Puts the override and the generated files back, going on after a
-    /// failed step. Gives the files it could not restore.
-    fn roll_back(
-        &self,
-        dir: &Dir,
-        old: Option<&Version>,
-        written: &Version,
-        snapshot: Snapshot,
-    ) -> Vec<PathBuf> {
-        let file = match old {
+    /// Puts the override back as it was, unless it changed since holo wrote
+    /// it. Gives whether it did.
+    fn restore(&self, dir: &Dir, old: Option<&Version>, written: &Version) -> bool {
+        let restored = match old {
             Some(old) => dir
                 .replace(LOCAL_FILE, written, &old.bytes)
                 .map(|published| drop(self.keep(published))),
             None => dir.remove(LOCAL_FILE, written),
         };
-        let mut failed = Vec::new();
-        if let Err(err) = file {
-            error!("cannot restore {}: {err:#}", self.path().display());
-            failed.push(self.path());
-        }
-        failed.extend(snapshot.restore());
-        failed
+        restored
+            .map_err(|err| error!("cannot restore {}: {err:#}", self.path().display()))
+            .is_ok()
     }
 
-    fn rolled_back(&self, failed: &[PathBuf]) -> String {
-        if failed.is_empty() {
-            return format!(
-                "the stack's configuration is invalid, so holo left {} as it was; the flags \
-                 write under the Compose service {}, so if {}/compose.yml names its service \
-                 differently, edit the file with `{}`",
-                self.path().display(),
+    /// The error of a failed flag edit, after the rollback: whether the
+    /// file was `restored`, and whether the stack is `clean` without the
+    /// change.
+    fn rolled_back(&self, restored: bool, clean: bool) -> String {
+        let path = self.path();
+        let config = format!("holo docker {}config", self.option);
+        match (restored, clean) {
+            (true, true) => format!(
+                "the change makes the stack's configuration invalid, so holo left {} as it \
+                 was; the flags write under the Compose service {}, so if {}/compose.yml \
+                 names its service differently, edit the file with `{}`",
+                path.display(),
                 self.service.name(),
                 self.id,
                 self.editor_hint()
-            );
+            ),
+            (true, false) => format!(
+                "the stack's configuration is invalid, also without the change; holo left {} \
+                 as it was; run `{config}` to see why",
+                path.display()
+            ),
+            (false, _) => format!(
+                "the stack's configuration is invalid, and holo could not restore {}; fix \
+                 it, then run `{config}`",
+                path.display()
+            ),
         }
-        let names: Vec<String> = failed
-            .iter()
-            .map(|path| path.display().to_string())
-            .collect();
-        format!(
-            "the stack's configuration is invalid, and holo could not restore {}; fix them, \
-             then run `holo docker {}config`",
-            names.join(", "),
-            self.option
-        )
     }
 
     /// Opens the file in the user's editor, creating a skeleton first when
@@ -300,9 +319,13 @@ impl Override<'_> {
     fn edit_in_editor(&self) -> Result<()> {
         let path = self.path();
         let before = read_followed(&path)?;
-        let created = match before {
-            Some(_) => None,
-            None => Some(create_skeleton(&path, self.service.name())?),
+        // The directory is opened through any link, as the editor opens it.
+        let dir = Dir::open_following(self.service.dir())?;
+        let created = if before.is_none() {
+            let skeleton = local_yaml::skeleton(self.service.name());
+            Some(self.keep(dir.create(LOCAL_FILE, skeleton.as_bytes())?))
+        } else {
+            None
         };
         let (var, editor) = editor();
         debug!("running the editor from {var} on {}", path.display());
@@ -315,11 +338,11 @@ impl Override<'_> {
         let after = match after {
             Ok(after) => after,
             Err(err) => {
-                remove_unchanged(created.as_ref(), &path);
+                remove_skeleton(&dir, created.as_ref());
                 return Err(err);
             }
         };
-        if remove_unchanged(created.as_ref(), &path) || after == before {
+        if remove_skeleton(&dir, created.as_ref()) || after == before {
             info!("no change to {}", path.display());
             return Ok(());
         }
@@ -356,39 +379,18 @@ fn run_editor(editor: &str, path: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The skeleton holo created: its file identity and contents.
-struct Created {
-    id: (u64, u64),
-    bytes: Vec<u8>,
-}
-
-fn create_skeleton(path: &Path, service: &str) -> Result<Created> {
-    let bytes = local_yaml::skeleton(service).into_bytes();
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("cannot create {}", path.display()))?;
-    file.write_all(&bytes)
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write {}", path.display()))?;
-    let meta = file.metadata().with_context(|| files::cannot_read(path))?;
-    Ok(Created {
-        id: (meta.dev(), meta.ino()),
-        bytes,
-    })
-}
-
-/// Removes the skeleton holo created when it is still the same file with
-/// the same contents. Gives whether it did.
-fn remove_unchanged(created: Option<&Created>, path: &Path) -> bool {
+/// Removes the skeleton holo `created` while it is still that version.
+/// Gives whether it did.
+fn remove_skeleton(dir: &Dir, created: Option<&Version>) -> bool {
     let Some(created) = created else {
         return false;
     };
-    let same = fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.dev(), meta.ino()) == created.id)
-        && fs::read(path).is_ok_and(|bytes| bytes == created.bytes);
-    same && fs::remove_file(path).is_ok()
+    if !dir.is_current(LOCAL_FILE, created) {
+        return false;
+    }
+    dir.remove(LOCAL_FILE, created)
+        .map_err(|err| warn!("{err:#}"))
+        .is_ok()
 }
 
 /// The contents of `path`, following a link, or `None` when nothing is
@@ -397,7 +399,8 @@ fn read_followed(path: &Path) -> Result<Option<Vec<u8>>> {
     let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = match sys::openat(CWD, path, flags, Mode::empty()) {
         Ok(fd) => File::from(fd),
-        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::NOENT) if fs::symlink_metadata(path).is_err() => return Ok(None),
+        Err(Errno::NOENT) => bail!("{} is a link to a missing file", path.display()),
         Err(err) => return Err(io::Error::from(err)).with_context(|| files::cannot_read(path)),
     };
     let meta = file.metadata().with_context(|| files::cannot_read(path))?;
@@ -405,49 +408,6 @@ fn read_followed(path: &Path) -> Result<Option<Vec<u8>>> {
     let mut bytes = Vec::new();
     files::read_rest(&file, path, &mut bytes)?;
     Ok(Some(bytes))
-}
-
-/// The generated files of a stack as they were: each one's contents, or
-/// `None` when it was missing.
-struct Snapshot {
-    files: Vec<(PathBuf, Option<String>)>,
-}
-
-impl Snapshot {
-    fn take(stack: &Stack) -> Result<Self> {
-        let mut files = Vec::new();
-        for name in [compose::AUTO_FILE, labels::FILE, ingress::FILE] {
-            let path = stack.root().join(name);
-            let contents = match fs::read_to_string(&path) {
-                Ok(contents) => Some(contents),
-                Err(err) if err.kind() == ErrorKind::NotFound => None,
-                Err(err) => return Err(err).with_context(|| files::cannot_read(&path)),
-            };
-            files.push((path, contents));
-        }
-        Ok(Self { files })
-    }
-
-    /// Puts each file back, and gives those it could not.
-    fn restore(self) -> Vec<PathBuf> {
-        let mut failed = Vec::new();
-        for (path, contents) in self.files {
-            let restored = match &contents {
-                Some(contents) => files::write_atomic(&path, contents),
-                None => match fs::remove_file(&path) {
-                    Err(err) if err.kind() != ErrorKind::NotFound => {
-                        Err(err).with_context(|| format!("failed to remove {}", path.display()))
-                    }
-                    _ => Ok(()),
-                },
-            };
-            if let Err(err) = restored {
-                error!("cannot restore {}: {err:#}", path.display());
-                failed.push(path);
-            }
-        }
-        failed
-    }
 }
 
 #[cfg(test)]
@@ -462,6 +422,7 @@ mod tests {
             unset_labels: unset,
             unset_envs: &[],
             option: String::new(),
+            extra: 0,
         }
     }
 
@@ -483,6 +444,11 @@ mod tests {
         assert!(err.to_string().contains("not a valid label key"), "{err}");
         let err = edits(&request(&strings(&["a=1"]), &[], &strings(&["a"]))).unwrap_err();
         assert_eq!(err.to_string(), "label `a` is given more than once");
+        let mut unset = request(&[], &[], &[]);
+        let assignment = strings(&["A=example-value"]);
+        unset.unset_envs = &assignment;
+        let err = edits(&unset).unwrap_err();
+        assert!(!err.to_string().contains("example-value"), "{err}");
     }
 
     #[test]

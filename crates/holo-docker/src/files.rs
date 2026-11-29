@@ -109,6 +109,19 @@ impl Dir {
         }))
     }
 
+    /// Opens the directory `dir`, following links, for a file that the user
+    /// edits through its path.
+    pub(crate) fn open_following(dir: &Path) -> Result<Self> {
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
+        let fd = sys::openat(CWD, dir, flags, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| cannot_read(dir))?;
+        Ok(Self {
+            fd,
+            path: dir.to_owned(),
+        })
+    }
+
     /// The path of `name` in this directory, for messages.
     pub(crate) fn path(&self, name: &str) -> PathBuf {
         self.path.join(name)
@@ -163,6 +176,7 @@ impl Dir {
     /// filesystem can't exchange, a plain rename follows the last check. A
     /// program that writes into the same file at that moment isn't detected.
     pub(crate) fn replace(&self, name: &str, old: &Version, contents: &[u8]) -> Result<Published> {
+        self.check_size(name, contents)?;
         let mut staged = Staged::create(self, name, 0o600)?;
         staged.write(contents)?;
         keep_attributes(&staged.file, old, &self.path(name))?;
@@ -171,13 +185,14 @@ impl Dir {
         ensure!(self.is_current(name, old), self.changed(name));
         #[cfg(test)]
         tests::before_commit();
-        self.exchange(name, old, &mut staged)?;
+        self.exchange(name, (old, &version), &mut staged)?;
         Ok(self.published(version))
     }
 
     /// Creates `name` with `contents`, with the mode `0666` minus the umask.
     /// Fails, and changes nothing, when `name` exists by then.
     pub(crate) fn create(&self, name: &str, contents: &[u8]) -> Result<Published> {
+        self.check_size(name, contents)?;
         let mut staged = Staged::create(self, name, 0o666)?;
         staged.write(contents)?;
         staged.file.sync_all().with_context(|| staged.failed())?;
@@ -216,6 +231,16 @@ impl Dir {
         bail!(self.changed(name))
     }
 
+    /// Refuses contents that a later read of the file would refuse.
+    fn check_size(&self, name: &str, contents: &[u8]) -> Result<()> {
+        ensure!(
+            u64::try_from(contents.len()).is_ok_and(|len| len <= FILE_LIMIT),
+            "{} would be larger than {FILE_LIMIT} bytes",
+            self.path(name).display()
+        );
+        Ok(())
+    }
+
     fn changed(&self, name: &str) -> String {
         format!(
             "{} changed while this command ran; run the command again",
@@ -237,13 +262,23 @@ impl Dir {
 
     /// Swaps the staged file in for `name`. When the file it displaced is not
     /// `old`, it swaps that file back and fails.
-    fn exchange(&self, name: &str, old: &Version, staged: &mut Staged<'_>) -> Result<()> {
+    fn exchange(
+        &self,
+        name: &str,
+        (old, new): (&Version, &Version),
+        staged: &mut Staged<'_>,
+    ) -> Result<()> {
         let (dir, tmp) = (&self.fd, staged.name.as_str());
         match sys::renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE) {
             // The staged name now holds the displaced file.
             Ok(()) if self.is_current(tmp, old) => Ok(()),
             Ok(()) => {
-                if sys::renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE).is_err() {
+                // Swapping back must bring back the new file; a save that
+                // came in between is kept under the staged name instead.
+                #[cfg(test)]
+                tests::between_swaps();
+                let back = sys::renameat_with(dir, tmp, dir, name, RenameFlags::EXCHANGE);
+                if back.is_err() || !self.is_current(tmp, new) {
                     staged.keep = true;
                     bail!(
                         "{} changed while this command ran, and holo replaced it; the changed \
@@ -481,8 +516,22 @@ pub(crate) mod tests {
         static BEFORE_COMMIT: RefCell<Option<Hook>> = RefCell::new(None);
     }
 
+    thread_local! {
+        /// Runs in [`Dir::replace`] between a commit that displaced another
+        /// file and the swap back.
+        static BETWEEN_SWAPS: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
     pub(super) fn before_commit() {
         BEFORE_COMMIT.with(|hook| {
+            if let Some(hook) = hook.borrow().as_ref() {
+                hook();
+            }
+        });
+    }
+
+    pub(super) fn between_swaps() {
+        BETWEEN_SWAPS.with(|hook| {
             if let Some(hook) = hook.borrow().as_ref() {
                 hook();
             }
@@ -593,6 +642,47 @@ pub(crate) mod tests {
         assert!(err.to_string().contains("changed while"), "{err}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
         assert_eq!(entries(&path), 1);
+    }
+
+    #[test]
+    fn keeps_a_save_that_comes_in_while_it_swaps_back() {
+        let (_tmp, path, dir) = service();
+        let file = path.join("a.yml");
+        fs::write(&file, "old\n").unwrap();
+        let old = dir.read("a.yml").unwrap().unwrap();
+        // A save that replaces the file just before the commit makes holo
+        // swap back, and a second one just before that swap is kept.
+        let target = file.clone();
+        on_commit(move || {
+            fs::write(target.with_extension("one"), "first save\n").unwrap();
+            fs::rename(target.with_extension("one"), &target).unwrap();
+        });
+        let second = file.clone();
+        BETWEEN_SWAPS.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move || {
+                fs::write(second.with_extension("two"), "second save\n").unwrap();
+                fs::rename(second.with_extension("two"), &second).unwrap();
+            }));
+        });
+        let err = dir.replace("a.yml", &old, b"new\n").unwrap_err();
+        assert!(err.to_string().contains("the changed version is"), "{err}");
+        // The first save is back in place, and the second is kept beside it.
+        assert_eq!(fs::read_to_string(&file).unwrap(), "first save\n");
+        let kept: Vec<String> = fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
+            .collect();
+        assert!(kept.contains(&"second save\n".to_owned()), "{kept:?}");
+        assert_eq!(entries(&path), 2);
+    }
+
+    #[test]
+    fn refuses_contents_larger_than_it_reads() {
+        let (_tmp, path, dir) = service();
+        let big = vec![b'x'; usize::try_from(FILE_LIMIT).unwrap() + 1];
+        let err = dir.create("a.yml", &big).unwrap_err();
+        assert!(err.to_string().contains("would be larger"), "{err}");
+        assert_eq!(entries(&path), 0);
     }
 
     #[test]

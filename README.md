@@ -284,15 +284,23 @@ holo docker override web --env TZ=UTC --unset-label holo.port
 - **Secrets** don't belong in `compose.local.yml`, which is plain text. Store
   them with `holo env set NAME`, and write `--env NAME='${NAME}'`.
 - holo never logs a value, only the keys.
+- A plain value such as `A: 001` is rewritten as the string `"001"`, even
+  when its text is the same, because Compose may read the plain value as
+  another type.
 - holo refuses a file it can't edit line by line, and changes nothing. That
-  includes a link to the file or its directory, labels written as a list (`- a=1`) or a flow map
-  (`{a: 1}`), `!reset`, and inherited entries (`<<: *defaults`). The error
-  names the line, and says to use the editor.
+  includes:
+  - a link to the file or its directory;
+  - labels written as a list (`- a=1`) or a flow map (`{a: 1}`);
+  - `!reset`, and inherited entries (`<<: *defaults`);
+  - a `|+` or `>+` block scalar anywhere in the file.
+
+  The error names the line, and says to use the editor.
 - Then holo validates the stack, as `holo docker config` does. **If that
-  fails, holo puts the file back as it was**, together with the generated
-  `compose.auto*.yml` files. Validation covers the whole stack, so a stack
-  that is already invalid refuses every edit. Run `holo docker config` to
-  see why.
+  fails, holo puts the file back as it was** and checks the stack again, so
+  the generated `compose.auto*.yml` files match it. The error says whether
+  the stack also fails without the change. Validation covers the whole
+  stack, so a stack that is already invalid refuses every edit. Run
+  `holo docker config` to see why.
 
 **Without flags**, holo opens the file in your editor: the one `VISUAL`
 names, else `EDITOR`, else `vi`.

@@ -80,8 +80,8 @@ impl Target {
     /// a hint: `--stack <name> `, `--dir <path> `, or nothing.
     pub(crate) fn hint(&self) -> String {
         match (&self.stack, &self.dir) {
-            (Some(name), _) => format!("--stack {name} "),
-            (_, Some(dir)) => format!("--dir {} ", dir.display()),
+            (Some(name), _) => format!("--stack {} ", shell_word(name)),
+            (_, Some(dir)) => format!("--dir {} ", shell_word(&dir.to_string_lossy())),
             _ => String::new(),
         }
     }
@@ -125,5 +125,32 @@ fn registered_hint(config: &Config) -> String {
             "use --stack <name> or --all (registered: {})",
             names.join(", ")
         )
+    }
+}
+
+/// `word` as one shell word: as it is when it holds only safe characters,
+/// else in single quotes.
+fn shell_word(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b':' | b'@')
+        });
+    if safe {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_a_word_for_the_shell_only_when_it_needs_it() {
+        assert_eq!(shell_word("../stacks/home"), "../stacks/home");
+        assert_eq!(shell_word("my stack"), "'my stack'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
     }
 }

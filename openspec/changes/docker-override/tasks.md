@@ -55,7 +55,7 @@
   - `KEY=VALUE` splitting and key checks;
   - service lookup with `Stack::find`, and `--all` refused;
   - hints with the service id and the user's stack option;
-  - the flag form, with the snapshot of the generated files and the rollback that goes on past a failed step;
+  - the flag form, with its rollback;
   - the editor form, with `VISUAL`, `EDITOR` and `vi`, the skeleton, the recheck of the path after the editor, and the editor's exit code;
   - the disabled-service warning;
   - the log lines.
@@ -75,8 +75,8 @@
   - mode `0600`, kept.
 
   Validation failures:
-  - with a new fake that fails the first `config --quiet`: a created file is removed, an existing file is restored, and pre-existing `compose.auto*.yml` hold their old bytes;
-  - with a fake that fails only the second `config --quiet` and has tunnel routes: `compose.auto.ingress.yml` is restored;
+  - with a new fake that fails chosen `config --quiet` runs: a created file is removed, an existing file is restored, and the generated files match the stack without the change;
+  - with tunnel routes: `compose.auto.ingress.yml` holds the stack's routes again;
   - a fake whose `config --quiet` rewrites `compose.local.yml` before failing: the foreign file is kept, and the error names it;
   - the hint names `--stack <name>` and the service id.
 
@@ -114,12 +114,29 @@
 
 ## 5. Verification
 
-- [ ] 5.1 Check against a real Compose, in a throwaway stack under the scratchpad with a unique directory name and dummy values. Run no `up`. Record the results for the PR.
+- [x] 5.1 Check against a real Compose, in a throwaway stack under the scratchpad with a unique directory name and dummy values. Run no `up`. Record the results for the PR.
   - Run `holo docker override` and `holo docker config`.
   - Inspect `docker compose config --format json` of that fixture directly, never printing it in full: it must show that the override label wins over the base value and that the base's other labels stay.
   - A comment-only skeleton is valid.
   - A mismatched Compose service name fails, and the rollback leaves the files as they were.
-- [ ] 5.2 Run `mise run ci`, and fix what it reports. Verify that it exits with code 0.
+- [x] 5.2 Run `mise run ci`, and fix what it reports. Verify that it exits with code 0.
+
+## 6. Implementation review
+
+- [x] 6.1 Fix the findings of Sol's implementation review:
+  - the line editor places new lines after deeper lines, such as a block scalar line that looks like a comment;
+  - it refuses `|+` and `>+` anywhere, reads every YAML escape, and treats tabs as blanks;
+  - it uses the file's line end, steps over sequence items at their key's indentation, and rewrites plain and empty values;
+  - `files.rs` keeps a save that comes in during the swap back, and refuses contents over the read limit;
+  - the editor's skeleton is created and removed through `files.rs`;
+  - a dangling link after the editor is an error;
+  - the rollback checks the stack again instead of restoring a snapshot of the generated files;
+  - arguments that may hold a value are never shown;
+  - hints quote the stack option for the shell.
+
+  Update the spec deltas, the design and the README to match.
+
+  Verify with `mise run ci`. Commit: `fix(docker): close the gaps the implementation review of override found`
 
 ## Workflow follow-up
 

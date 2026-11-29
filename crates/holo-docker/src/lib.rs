@@ -81,17 +81,21 @@ enum DockerCommand {
         /// Service name or `group/name`
         service: String,
         /// Set a label in compose.local.yml (repeatable)
-        #[arg(long = "label", value_name = "KEY=VALUE")]
+        #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
         labels: Vec<String>,
         /// Set an environment variable in compose.local.yml (repeatable)
-        #[arg(long = "env", value_name = "KEY=VALUE")]
+        #[arg(long = "env", value_name = "KEY=VALUE", allow_hyphen_values = true)]
         envs: Vec<String>,
         /// Remove a label from compose.local.yml; one that compose.yml sets stays (repeatable)
-        #[arg(long = "unset-label", value_name = "KEY")]
+        #[arg(long = "unset-label", value_name = "KEY", allow_hyphen_values = true)]
         unset_labels: Vec<String>,
         /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
-        #[arg(long = "unset-env", value_name = "KEY")]
+        #[arg(long = "unset-env", value_name = "KEY", allow_hyphen_values = true)]
         unset_envs: Vec<String>,
+        /// Taken here so that a stray argument, which may be a value, is
+        /// never shown in clap's error
+        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        extra: Vec<String>,
     },
     /// Create a service from holo's template or a built-in one
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
@@ -144,6 +148,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             envs,
             unset_labels,
             unset_envs,
+            extra,
         } => overrides::run(
             &single(selected)?,
             config,
@@ -154,6 +159,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                 unset_labels,
                 unset_envs,
                 option: args.target.hint(),
+                extra: extra.len(),
             },
         ),
         DockerCommand::New {

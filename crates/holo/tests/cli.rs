@@ -58,9 +58,9 @@ esac
 "#;
 
 /// Fake `docker` like [`INGRESS_DOCKER`], whose `config --quiet` fails when
-/// the test asks: always with `fail-config`, on its second run with
-/// `fail-second`, and after rewriting the file named in `rewrite-local` with
-/// that file.
+/// the test asks: always with `fail-config`, on the runs whose numbers
+/// `fail-quiet` lists (counted in `quiet-count`), and after rewriting the
+/// file named in `rewrite-local`.
 const OVERRIDE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -73,20 +73,19 @@ case "$*" in
       printf 'theirs\n' > "$(cat "$HOLO_TEST_DIR/rewrite-local")"
       exit 1
     fi
-    if [ -e "$HOLO_TEST_DIR/fail-config" ]; then
+    n=$(( $(cat "$HOLO_TEST_DIR/quiet-count" 2>/dev/null || echo 0) + 1 ))
+    echo "$n" > "$HOLO_TEST_DIR/quiet-count"
+    if [ -e "$HOLO_TEST_DIR/fail-config" ] || grep -qx "$n" "$HOLO_TEST_DIR/fail-quiet" 2>/dev/null; then
       echo "invalid compose project" >&2
       exit 1
-    fi
-    if [ -e "$HOLO_TEST_DIR/fail-second" ]; then
-      if [ -e "$HOLO_TEST_DIR/quiet-once" ]; then exit 1; fi
-      touch "$HOLO_TEST_DIR/quiet-once"
     fi ;;
 esac
 "#;
 
 /// Fake editor: logs its name and arguments, then does what the test's
 /// `editor-mode` says with its last argument, the file: `append` or
-/// `rename` the test's `editor-text`, `delete` the file, or `fail`. With no
+/// `rename` the test's `editor-text`, `delete` the file, replace it with a
+/// `dangle`-ing link, or `fail`. With no
 /// mode it quits without saving.
 const FAKE_EDITOR: &str = r#"#!/bin/sh
 for file; do :; done
@@ -95,6 +94,7 @@ case "$(cat "$HOLO_TEST_DIR/editor-mode" 2>/dev/null)" in
   append) cat "$HOLO_TEST_DIR/editor-text" >> "$file" ;;
   rename) cp "$file" "$file.new" && cat "$HOLO_TEST_DIR/editor-text" >> "$file.new" && mv "$file.new" "$file" ;;
   delete) rm "$file" ;;
+  dangle) rm "$file" && ln -s "$HOLO_TEST_DIR/missing.yml" "$file" ;;
   fail) exit 1 ;;
 esac
 "#;
@@ -1912,6 +1912,12 @@ fn override_refuses_bad_arguments_without_showing_them() {
     let fx = Fixture::new();
     for (args, message) in [
         (&["--env", "example-value"][..], "--env needs KEY=VALUE"),
+        (&["--env", "--example-value"], "--env needs KEY=VALUE"),
+        (
+            &["--unset-env", "A=example-value"],
+            "an argument of --unset-env is not a valid",
+        ),
+        (&["--env", "A=1", "example-value"], "takes one service"),
         (&["--env", "1TZ=UTC"], "`1TZ` is not a valid variable name"),
         (
             &["--label", "a=1", "--unset-label", "a"],
@@ -1989,12 +1995,20 @@ fn override_keeps_a_private_mode() {
     );
 }
 
+/// Makes the `config --quiet` runs of the next command whose numbers are
+/// `runs` fail.
+fn fail_quiet(fx: &Fixture, runs: &str) {
+    let _ = fs::remove_file(fx.path("quiet-count"));
+    fx.write("fail-quiet", runs);
+}
+
 #[test]
-fn override_rolls_back_when_validation_fails() {
+fn override_rolls_back_a_change_that_breaks_the_stack() {
     let fx = override_fixture();
     fx.holo().args(["docker", "config"]).assert().success();
     let before = generated(&fx);
-    fx.write("fail-config", "");
+    // The edit fails its check, and the check without it passes.
+    fail_quiet(&fx, "1\n");
     fx.holo()
         .args([
             "docker", "--dir", ".", "override", "redis", "--label", "a=1",
@@ -2002,8 +2016,12 @@ fn override_rolls_back_when_validation_fails() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("invalid compose project"))
-        .stderr(predicate::str::contains("so holo left"))
-        .stderr(predicate::str::contains("as it was"))
+        .stderr(predicate::str::contains(
+            "checking the stack again without the change",
+        ))
+        .stderr(predicate::str::contains(
+            "the change makes the stack's configuration invalid",
+        ))
         .stderr(predicate::str::contains(
             "holo docker --dir . override core/redis",
         ));
@@ -2013,11 +2031,11 @@ fn override_rolls_back_when_validation_fails() {
     // An existing file gets its old bytes back.
     let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
     fx.write(REDIS_LOCAL, local);
-    fs::remove_file(fx.path("fail-config")).unwrap();
+    fs::remove_file(fx.path("fail-quiet")).unwrap();
     fx.holo().args(["docker", "config"]).assert().success();
     let before = generated(&fx);
-    fx.write("fail-config", "");
     fx.holo().args(["stack", "add"]).assert().success();
+    fail_quiet(&fx, "1\n");
     fx.holo()
         .args([
             "docker", "override", "redis", "--label", "a=2", "--stack", "stack",
@@ -2032,20 +2050,45 @@ fn override_rolls_back_when_validation_fails() {
 }
 
 #[test]
-fn override_restores_the_tunnel_routes_after_a_late_failure() {
+fn override_says_when_the_stack_fails_without_the_change_too() {
+    let fx = override_fixture();
+    fx.write("fail-config", "");
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("also without the change"))
+        .stderr(predicate::str::contains(
+            "run `holo docker config` to see why",
+        ))
+        .stderr(predicate::str::contains("names its service differently").not());
+    assert!(!fx.path(REDIS_LOCAL).exists());
+}
+
+#[test]
+fn override_writes_the_tunnel_routes_again_after_a_failed_check() {
     let fx = override_fixture();
     fx.write("resolved.json", &format!("{{\"services\":{PUBLIC_REDIS}}}"));
     fx.set("public_domain", "example.com");
     fx.holo().args(["docker", "config"]).assert().success();
     let before = generated(&fx);
     assert!(before[2].is_some());
-    fx.write("fail-second", "");
+    // The first check fails before it writes the routes, so they are there
+    // afterwards only because the second check wrote them again.
+    fail_quiet(&fx, "1\n");
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .failure();
+    assert_eq!(generated(&fx), before);
+
+    // A failure of the check with the routes is rolled back the same way.
+    fail_quiet(&fx, "2\n");
     fx.holo()
         .args(["docker", "override", "redis", "--label", "a=1"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("as it was"));
-    assert!(fx.path("quiet-once").exists());
+        .stderr(predicate::str::contains("the change makes"));
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert_eq!(generated(&fx), before);
 }
@@ -2179,6 +2222,20 @@ fn override_removes_an_unsaved_skeleton_and_prefers_visual() {
         .failure()
         .stderr(predicate::str::contains("the editor from EDITOR failed"));
     assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_refuses_a_dangling_link_left_by_the_editor() {
+    let fx = override_fixture();
+    // The editor replaces the new skeleton with a link to a missing file.
+    editor_mode(&fx, "dangle", "");
+    fx.holo()
+        .env("EDITOR", "fake-editor")
+        .args(["docker", "override", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a link to a missing file"));
     assert!(!fx.path("docker.log").exists());
 }
 
