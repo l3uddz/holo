@@ -35,6 +35,9 @@ const TOKEN_VARS: [&str; 2] = ["GITHUB_TOKEN", "GH_TOKEN"];
 
 const MAX_REDIRECTS: usize = 5;
 
+/// The most holo reads of an error response.
+const ERROR_LIMIT: u64 = 4096;
+
 /// The largest release description holo reads.
 const JSON_LIMIT: u64 = 1024 * 1024;
 
@@ -134,7 +137,8 @@ impl Client {
             }
         );
         Ok(Self {
-            agent: agent()?,
+            // Only the test API of a debug build differs from GitHub's.
+            agent: agent(base != API)?,
             base,
             api,
             token,
@@ -187,7 +191,7 @@ impl Client {
     /// Sends one request and decides what its answer means.
     fn hop(&self, uri: &Uri, accept: Accept, repo: &str, what: &str) -> Result<Hop> {
         check_transport(uri, LOOPBACK_HTTP)?;
-        let response = self
+        let mut response = self
             .send(uri, accept)
             .map_err(|err| anyhow!("failed to request {what} of {repo}: {}", describe(&err)))?;
         let status = response.status().as_u16();
@@ -196,9 +200,22 @@ impl Client {
                 .with_context(|| format!("GitHub redirected {what} of {repo}"))?;
             return Ok(Hop::Redirect(next));
         }
+        // Some secondary rate limits say so only in the body, which is read
+        // to decide and never shown.
+        let body = if status == 403 {
+            response
+                .body_mut()
+                .with_config()
+                .limit(ERROR_LIMIT)
+                .read_to_string()
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
         if let Some(err) = status_error(
             status,
             response.headers(),
+            &body,
             repo,
             self.token.is_some(),
             SystemTime::now(),
@@ -310,12 +327,20 @@ fn next_hop(current: &Uri, headers: &HeaderMap, accept: Accept, api: &Origin) ->
 
 /// Resolves an absolute URL, or a path on the current origin.
 fn resolve(current: &Uri, location: &str) -> Result<Uri> {
-    if location.starts_with('/') {
-        let authority = current.authority().context("invalid redirect")?;
-        let scheme = current.scheme_str().context("invalid redirect")?;
-        return parse(&format!("{scheme}://{authority}{location}"));
-    }
-    let next = parse(location)?;
+    let scheme = current.scheme_str().context("invalid redirect")?;
+    let authority = current.authority().context("invalid redirect")?;
+    let absolute = if location.starts_with("//") {
+        format!("{scheme}:{location}")
+    } else if location.starts_with('/') {
+        format!("{scheme}://{authority}{location}")
+    } else if has_scheme(location) {
+        location.to_owned()
+    } else {
+        let path = current.path();
+        let base = path.rfind('/').map_or("/", |end| &path[..=end]);
+        format!("{scheme}://{authority}{base}{location}")
+    };
+    let next = parse(&absolute)?;
     ensure!(
         next.scheme().is_some() && next.host().is_some(),
         "invalid redirect"
@@ -324,9 +349,20 @@ fn resolve(current: &Uri, location: &str) -> Result<Uri> {
 }
 
 /// The error for a final status, or `None` on success.
+/// Whether `location` starts with a URL scheme, such as `https:`.
+fn has_scheme(location: &str) -> bool {
+    location.split_once(':').is_some_and(|(scheme, _)| {
+        scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 fn status_error(
     status: u16,
     headers: &HeaderMap,
+    body: &str,
     repo: &str,
     has_token: bool,
     now: SystemTime,
@@ -334,9 +370,7 @@ fn status_error(
     if (200..300).contains(&status) {
         return None;
     }
-    if matches!(status, 403 | 429)
-        && let Some(wait) = rate_limit_wait(headers, now)
-    {
+    if let Some(wait) = rate_limit_wait(status, headers, body, now) {
         let hint = if has_token {
             ""
         } else {
@@ -358,25 +392,39 @@ fn status_error(
     Some(anyhow!(message))
 }
 
-/// When to try again, if the headers say that a rate limit is reached.
-fn rate_limit_wait(headers: &HeaderMap, now: SystemTime) -> Option<String> {
-    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
-    if let Some(seconds) = header("retry-after").and_then(|value| value.trim().parse::<u64>().ok())
-    {
-        return Some(format!("in {seconds} seconds"));
-    }
-    if header("x-ratelimit-remaining") != Some("0") {
+/// When to try again, if the response is a rate limit. GitHub may send a
+/// secondary limit as a 429, or a 403 that says so in its body, without any
+/// timing header; then it asks to wait at least a minute.
+fn rate_limit_wait(
+    status: u16,
+    headers: &HeaderMap,
+    body: &str,
+    now: SystemTime,
+) -> Option<String> {
+    if !matches!(status, 403 | 429) {
         return None;
     }
-    let reset = header("x-ratelimit-reset").and_then(|value| value.trim().parse::<u64>().ok());
+    let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    let number = |name: &str| header(name).and_then(|value| value.trim().parse::<u64>().ok());
+    if let Some(seconds) = number("retry-after") {
+        return Some(format!("in {seconds} seconds"));
+    }
+    if header("x-ratelimit-remaining") == Some("0") {
+        return Some(number("x-ratelimit-reset").map_or_else(
+            || "in a minute".to_owned(),
+            |reset| minutes_until(reset, now),
+        ));
+    }
+    let limited = status == 429 || body.to_ascii_lowercase().contains("rate limit");
+    limited.then(|| "in a minute".to_owned())
+}
+
+fn minutes_until(reset: u64, now: SystemTime) -> String {
     let now = now.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-    Some(match reset {
-        Some(reset) => format!(
-            "in {} minutes",
-            reset.saturating_sub(now).div_ceil(60).max(1)
-        ),
-        None => "later".to_owned(),
-    })
+    format!(
+        "in {} minutes",
+        reset.saturating_sub(now).div_ceil(60).max(1)
+    )
 }
 
 /// A short reason for a failed request, without the URL that some errors
@@ -425,23 +473,26 @@ fn parse_release(json: &[u8]) -> Result<Release> {
 }
 
 /// An agent with the system's CA certificates and `ring`, that returns
-/// redirects and error statuses as responses.
-fn agent() -> Result<Agent> {
+/// redirects and error statuses as responses. A `direct` agent ignores proxy
+/// variables, so a token sent to a local test API never passes a proxy.
+fn agent(direct: bool) -> Result<Agent> {
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)
         .unversioned_rustls_crypto_provider(provider)
         .root_certs(RootCerts::Specific(Arc::new(native_roots()?)))
         .build();
-    Ok(Agent::config_builder()
+    let mut config = Agent::config_builder()
         .tls_config(tls)
         .max_redirects(0)
         .max_redirects_will_error(false)
         .http_status_as_error(false)
         .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build()
-        .into())
+        .timeout_global(Some(Duration::from_secs(300)));
+    if direct {
+        config = config.proxy(None);
+    }
+    Ok(config.build().into())
 }
 
 fn native_roots() -> Result<Vec<Certificate<'static>>> {
@@ -521,6 +572,16 @@ mod tests {
         let next = next_hop(&here, &away, Accept::Binary, &api).unwrap();
         assert!(!may_send_token(&next, &api));
 
+        let other = headers(&[("location", "//objects.example.com/x?sig=1")]);
+        let next = next_hop(&here, &other, Accept::Binary, &api).unwrap();
+        assert_eq!(next.to_string(), "https://objects.example.com/x?sig=1");
+        let relative = headers(&[("location", "other?page=2")]);
+        let next = next_hop(&here, &relative, Accept::Json, &api).unwrap();
+        assert_eq!(
+            next.to_string(),
+            "https://api.github.com/repos/a/b/releases/other?page=2"
+        );
+
         let err = next_hop(&here, &HeaderMap::new(), Accept::Binary, &api).unwrap_err();
         assert!(err.to_string().contains("no location"), "{err}");
     }
@@ -567,16 +628,16 @@ mod tests {
     fn maps_statuses_to_errors() {
         let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let none = HeaderMap::new();
-        assert!(status_error(200, &none, "a/b", false, now).is_none());
+        assert!(status_error(200, &none, "", "a/b", false, now).is_none());
 
-        let err = status_error(404, &none, "a/b", false, now).unwrap();
+        let err = status_error(404, &none, "", "a/b", false, now).unwrap();
         assert!(
             err.to_string().contains("answered 404 for a/b: it has no release, or the repository is private; set GITHUB_TOKEN"),
             "{err}"
         );
-        let err = status_error(401, &none, "a/b", true, now).unwrap();
+        let err = status_error(401, &none, "", "a/b", true, now).unwrap();
         assert!(err.to_string().contains("token is expired"), "{err}");
-        let err = status_error(500, &none, "a/b", true, now).unwrap();
+        let err = status_error(500, &none, "", "a/b", true, now).unwrap();
         assert_eq!(err.to_string(), "GitHub answered 500 for a/b");
     }
 
@@ -587,20 +648,38 @@ mod tests {
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", "1500"),
         ]);
-        let err = status_error(403, &used_up, "a/b", false, now).unwrap();
+        let err = status_error(403, &used_up, "", "a/b", false, now).unwrap();
         assert!(err.downcast_ref::<RateLimited>().is_some());
         assert!(err.to_string().contains("try again in 9 minutes"), "{err}");
         assert!(err.to_string().contains("set GITHUB_TOKEN"), "{err}");
 
         let secondary = headers(&[("x-ratelimit-remaining", "12"), ("retry-after", "30")]);
-        let err = status_error(429, &secondary, "a/b", true, now).unwrap();
+        let err = status_error(429, &secondary, "", "a/b", true, now).unwrap();
         assert!(err.downcast_ref::<RateLimited>().is_some());
         assert!(err.to_string().contains("in 30 seconds"), "{err}");
         assert!(!err.to_string().contains("GITHUB_TOKEN"), "{err}");
 
         let plain = headers(&[("x-ratelimit-remaining", "12")]);
-        let err = status_error(403, &plain, "a/b", true, now).unwrap();
+        let err = status_error(403, &plain, "Resource not accessible", "a/b", true, now).unwrap();
         assert!(err.downcast_ref::<RateLimited>().is_none());
+    }
+
+    #[test]
+    fn stops_on_secondary_rate_limits_without_timing() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
+        let plain = headers(&[("x-ratelimit-remaining", "12")]);
+        for (status, body) in [
+            (429, ""),
+            (
+                403,
+                r#"{"message":"You have exceeded a secondary rate limit."}"#,
+            ),
+        ] {
+            let err = status_error(status, &plain, body, "a/b", true, now).unwrap();
+            assert!(err.downcast_ref::<RateLimited>().is_some(), "{status}");
+            assert!(err.to_string().contains("try again in a minute"), "{err}");
+            assert!(!err.to_string().contains("secondary"), "{err}");
+        }
     }
 
     #[test]
@@ -649,7 +728,7 @@ mod tests {
     fn stops_after_five_redirects() {
         let base = redirect_loop();
         let client = Client {
-            agent: agent().unwrap(),
+            agent: agent(true).unwrap(),
             api: Origin::of(&uri(&base)).unwrap(),
             base: base.clone(),
             token: None,
