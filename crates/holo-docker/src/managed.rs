@@ -10,11 +10,6 @@
 //! its template, unless the checksum shows a hand edit. Header values are
 //! checked before use, and never appear in an error unless they passed.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "`update_templates` reads managed files")
-)]
-
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
 use std::os::unix::fs::MetadataExt as _;
@@ -129,25 +124,15 @@ pub(crate) struct Inspected {
 }
 
 /// Reads the `compose.yml` in `dir`, a service directory. Gives `None` for a
-/// file that isn't managed, and an error for a link, another file type, a
-/// malformed header, or a read error.
+/// file that isn't managed, and an error for a managed file behind a link,
+/// another file type, a malformed header, or a read error.
 pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
-    let group = dir.parent().context("a service directory has a group")?;
-    for path in [group, dir] {
-        let meta = fs::symlink_metadata(path).with_context(|| cannot_read(path))?;
-        ensure!(
-            meta.is_dir(),
-            "{} is a link or not a directory",
-            path.display()
-        );
-    }
     let path = dir.join(SERVICE_FILE);
+    let group = dir.parent().context("a service directory has a group")?;
     let meta = fs::symlink_metadata(&path).with_context(|| cannot_read(&path))?;
-    ensure!(
-        meta.is_file(),
-        "{} is a link or not a regular file",
-        path.display()
-    );
+    if is_link(group)? || is_link(dir)? || !meta.is_file() {
+        return refuse_if_managed(&path);
+    }
     let mut file = File::open(&path).with_context(|| cannot_read(&path))?;
     let opened = file.metadata().with_context(|| cannot_read(&path))?;
     let id = (opened.dev(), opened.ino());
@@ -181,6 +166,30 @@ pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
         bytes,
         id,
     }))
+}
+
+fn is_link(path: &Path) -> Result<bool> {
+    let meta = fs::symlink_metadata(path).with_context(|| cannot_read(path))?;
+    Ok(meta.file_type().is_symlink())
+}
+
+/// A `compose.yml` that is a link, lies behind one, or isn't a regular file.
+/// holo never writes through a link, so a managed one is an error. Only the
+/// first line of a regular file is read, to tell; nothing else is opened.
+fn refuse_if_managed(path: &Path) -> Result<Option<Inspected>> {
+    let meta = fs::metadata(path).with_context(|| cannot_read(path))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut first = Vec::new();
+    File::open(path)
+        .and_then(|file| file.take(FIRST_LINE_LIMIT).read_to_end(&mut first))
+        .with_context(|| cannot_read(path))?;
+    if first.starts_with(MARKER) {
+        bail!(
+            "{} is a managed file behind a link, which holo never writes through",
+            path.display()
+        );
+    }
+    Ok(None)
 }
 
 /// The header of a managed file's `bytes`, and whether its body was edited.
@@ -414,22 +423,28 @@ mod tests {
     }
 
     #[test]
-    fn refuses_links_and_other_file_types() {
+    fn refuses_managed_files_behind_links() {
         let (tmp, dir) = service(file_at(0, "x\n").as_bytes());
         let real = tmp.path().join("real.yml");
         fs::rename(dir.join(SERVICE_FILE), &real).unwrap();
         symlink(&real, dir.join(SERVICE_FILE)).unwrap();
-        assert!(inspect(&dir).unwrap_err().to_string().contains("is a link"));
+        let behind_link = |dir: &Path| inspect(dir).unwrap_err().to_string();
+        assert!(behind_link(&dir).contains("behind a link"));
+        // An unmanaged file behind a link is no concern of holo's.
+        fs::write(&real, "services: {}\n").unwrap();
+        assert!(inspect(&dir).unwrap().is_none());
 
+        let (tmp, dir) = service(file_at(0, "x\n").as_bytes());
         let linked = tmp.path().join("core/linked");
         symlink(&dir, &linked).unwrap();
-        assert!(
-            inspect(&linked)
-                .unwrap_err()
-                .to_string()
-                .contains("is a link")
-        );
+        assert!(behind_link(&linked).contains("behind a link"));
+        let group = tmp.path().join("app");
+        symlink(tmp.path().join("core"), &group).unwrap();
+        assert!(behind_link(&group.join("dockflare")).contains("behind a link"));
+    }
 
+    #[test]
+    fn refuses_other_file_types() {
         let (_tmp, dir) = service(b"");
         fs::remove_file(dir.join(SERVICE_FILE)).unwrap();
         let status = std::process::Command::new("mkfifo")

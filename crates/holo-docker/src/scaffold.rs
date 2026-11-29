@@ -27,10 +27,6 @@ pub(crate) enum Template {
 
 impl Template {
     /// Every built-in template.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "`update_templates` reads managed files")
-    )]
     pub(crate) const ALL: [Self; 1] = [Self::Dockflare];
 
     /// The name that `--template` and a managed file's header use.

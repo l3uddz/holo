@@ -1,10 +1,12 @@
-//! `holo update`: holo first, then every managed plugin in name order.
+//! `holo update`: holo first, then every managed plugin in name order, then
+//! the managed template files.
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
 use holo_config::Config;
+use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use tracing::{debug, error, info, warn};
 
 use crate::github::{Client, RateLimited};
@@ -50,9 +52,10 @@ fn decide(release: &Release, installed: Version) -> Outcome {
     }
 }
 
-/// Runs `holo update`, or `holo update --check` when `check`. Returns 1 when
-/// any plugin failed.
-pub(crate) fn run(config: &Config, version: &str, check: bool) -> Result<ExitCode> {
+/// Runs `holo update`, or `holo update --check` when `check`. `force`
+/// rewrites edited template files. Returns 1 when any plugin or template
+/// file failed.
+pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> Result<ExitCode> {
     release::check_target()?;
     let installed =
         Version::parse(version).with_context(|| format!("invalid holo version `{version}`"))?;
@@ -70,7 +73,10 @@ pub(crate) fn run(config: &Config, version: &str, check: bool) -> Result<ExitCod
         dest: Dest::Holo(exe),
     };
     let mut rows = vec![step(&client, &holo, check)?];
-    let failed = update_plugins(&client, check, &mut rows)?;
+    let plugins_failed = update_plugins(&client, check, &mut rows)?;
+    let templates = update_templates(config, check, force);
+    rows.extend(template_rows(&templates));
+    let failed = plugins_failed || templates.failed;
     if check {
         table::print(&rows)?;
     }
@@ -107,6 +113,24 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
         }
     }
     Ok(failed)
+}
+
+/// The `--check` rows of the template files.
+fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> + '_ {
+    report.services.iter().map(|service| {
+        let id = service.id.clone();
+        let status = match service.status {
+            TemplateStatus::UpToDate => "up to date".to_owned(),
+            TemplateStatus::Update(to) | TemplateStatus::Updated(to) => format!("-> {to}"),
+            TemplateStatus::Edited(_) => "edited".to_owned(),
+            TemplateStatus::Unknown => "unknown template".to_owned(),
+            TemplateStatus::Failed => return vec![id, "failed".to_owned()],
+        };
+        match &service.current {
+            Some((template, version)) => vec![id, format!("{template} {version}"), status],
+            None => vec![id, "failed".to_owned()],
+        }
+    })
 }
 
 fn plugin_step(

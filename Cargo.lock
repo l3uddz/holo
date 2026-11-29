@@ -422,6 +422,7 @@ dependencies = [
  "clap",
  "flate2",
  "holo-config",
+ "holo-docker",
  "rustls",
  "rustls-native-certs",
  "serde_json",

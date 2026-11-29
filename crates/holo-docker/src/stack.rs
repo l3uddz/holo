@@ -257,6 +257,11 @@ impl Service {
         }))
     }
 
+    /// The service directory.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
     /// The service directory's name.
     pub(crate) fn name(&self) -> &str {
         &self.name

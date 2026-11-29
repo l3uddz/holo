@@ -46,7 +46,7 @@ After the plugins, `holo update` SHALL check each service of each registered sta
 
 ### Requirement: Hand-edited template files
 
-When a managed file is older and its body doesn't match the checksum, `holo update` SHALL leave it unchanged and log an error that says to move the changes to `compose.local.yml`, or to run `holo update --force`, which rewrites it. An equal or newer version SHALL never be rewritten. A malformed header, a link, or a file that isn't regular SHALL be an error, even with `--force`. holo SHALL continue, and exit with 1.
+When a managed file is older and its body doesn't match the checksum, `holo update` SHALL leave it unchanged and log an error that says to move the changes to `compose.local.yml`, or to run `holo update --force`, which rewrites it. An equal or newer version SHALL never be rewritten. A malformed header, a managed file behind a link, or a `compose.yml` that isn't a regular file SHALL be an error, even with `--force`. holo SHALL continue, and exit with 1.
 
 #### Scenario: Edited file
 

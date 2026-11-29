@@ -11,7 +11,7 @@
   - CRLF and a missing LF;
   - the field checks;
   - unmanaged large or binary files;
-  - links and a FIFO;
+  - managed and unmanaged files behind links, and a FIFO;
   - a file changed before `replace`;
   - the pinned hash, whose failure message says to raise the version.
 
@@ -21,7 +21,7 @@
 
 ## 2. Template updates
 
-- [ ] 2.1 Add `update_templates` and its report types to `holo-docker`, as design.md describes. In `holo-update`:
+- [x] 2.1 Add `update_templates` and its report types to `holo-docker`, as design.md describes. In `holo-update`:
   - turn the report into `--check` rows and log lines in `update.rs`, after the plugins;
   - add `--force`, which conflicts with `--check`;
   - add the `holo-docker` dependency.

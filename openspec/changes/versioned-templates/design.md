@@ -76,7 +76,7 @@ When the text changes, the test fails with a message to raise the version and up
 - **`holo-docker/src/lib.rs`** exposes one entry point and named report fields, so `holo-docker` knows nothing about the updater's columns:
 
   ```rust
-  pub fn update_templates(config: &Config, check: bool, force: bool) -> Result<TemplateReport>
+  pub fn update_templates(config: &Config, check: bool, force: bool) -> TemplateReport
   pub struct TemplateReport { pub services: Vec<TemplateService>, pub failed: bool }
   pub struct TemplateService { pub id: String, pub current: Option<(String, u32)>, pub status: TemplateStatus }
   pub enum TemplateStatus { UpToDate, Update(u32), Updated(u32), Edited(u32), Unknown, Failed }
@@ -94,7 +94,9 @@ When the text changes, the test fails with a message to raise the version and up
 - **A stack whose services can't be listed** gives an error for that stack, sets `failed`, and holo continues with the next stack.
 
 For each service, `inspect` reads `compose.yml`:
-1. **Real paths only.** The group directory, the service directory and `compose.yml` must not be links, and `compose.yml` must be a regular file. These are checked with `symlink_metadata` below the stack root, which itself may be a link. A link or another file type is `Failed`.
+1. **Real paths only.** holo writes only a managed file with no link in its path below the stack root, which itself may be a link: the group directory, the service directory and `compose.yml` are checked with `symlink_metadata`.
+   - **Behind a link.** When one of them is a link, holo reads only the first line of the regular file it points to. A managed file there is `Failed`. An unmanaged one is left alone, so a stack that links its services keeps updating.
+   - **Another file type**, such as a FIFO, is `Failed`, and holo never opens it.
 2. **The marker.** It reads the first line, as [The header](#the-header) describes. Without the marker, the file isn't managed. There is no row for it, and holo reads no further, so a large or binary unmanaged file never fails the update.
 3. **The rest.** For a managed file, it reads the whole file, up to 1 MiB, and records its bytes and its device and inode.
 
@@ -107,7 +109,7 @@ For each service, `inspect` reads `compose.yml`:
 | Older, body matches | Rewrite | Rewrite | `… -> <new>` |
 | Older, body edited | Error for this service | Rewrite | `… edited` |
 | Template this holo doesn't know | `warn`, nothing | `warn`, nothing | `… unknown template` |
-| Malformed, a link, or a read error | Error for this service | Error for this service | `<id>  failed` |
+| Malformed, a managed file behind a link, another file type, or a read error | Error for this service | Error for this service | `<id>  failed` |
 
 - **Exit codes.** `holo update` exits with 1 when any service has an error. `--check` exits with 1 only for `failed` rows, because an `edited` row reports a pending decision, not a failure.
 - **Error messages.** Each is logged as `error!("template of <id>: …")`, and holo continues.
@@ -156,7 +158,8 @@ Errors name the stack, the service id and the file. File contents and header val
 - **Each `Action`.** An equal or newer version counts as `Current`, even when edited.
 - **`inspect`:**
   - an unmanaged file larger than 1 MiB, or holding invalid UTF-8, is ignored;
-  - a linked `compose.yml`, a linked service directory, and a FIFO are `Failed`.
+  - a managed file behind a linked `compose.yml`, service directory or group directory is `Failed`, and an unmanaged one behind a link is ignored;
+  - a FIFO is `Failed`.
 - **`replace`** refuses a file that changed after `inspect`.
 
 **Unit tests in `scaffold.rs`:**
