@@ -47,7 +47,7 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 1,
+            Self::Dockflare => 2,
         }
     }
 
@@ -325,7 +325,8 @@ mod tests {
         assert_eq!(
             header,
             format!(
-                "# holo-template: template=dockflare version=1 service={name} sha256={}",
+                "# holo-template: template=dockflare version={} service={name} sha256={}",
+                Template::Dockflare.version(),
                 managed::sha256(body.as_bytes())
             )
         );
@@ -345,8 +346,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                1,
-                "26d4b912139e7df2da8a78f2da3d2685eda02c059faa1b27b61aa3cb403b9b69"
+                2,
+                "16cc31ba932564343e87d8852e629470156e9890c0a864b06b41ab87af0f171e"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -396,6 +397,19 @@ mod tests {
             assert!(image.trim_matches('"').contains(':'), "{image}");
         }
         assert!(!text.lines().any(|line| line == "volumes:"));
+    }
+
+    /// Dockflare finds its own container through the Docker API by its
+    /// hostname, so the template must not set one.
+    #[test]
+    fn dockflare_template_sets_no_hostname() {
+        let text = dockflare("dockflare");
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim().starts_with("hostname:")),
+            "{text}"
+        );
     }
 
     #[test]

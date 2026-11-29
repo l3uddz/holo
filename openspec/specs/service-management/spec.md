@@ -181,7 +181,7 @@ The Dockflare template for the name `<name>` SHALL define four services: `<name>
 
 ### Requirement: Dockflare service
 
-The `<name>` service SHALL run Dockflare in external mode (`USE_EXTERNAL_CLOUDFLARED=true`), as `${HOLO_UID}:${HOLO_GID}`, with `hostname` `<name>.internal`, and SHALL set `TZ` from `HOLO_TIMEZONE` with `UTC` as the fallback. It SHALL bind-mount `${HOLO_DATA_DIR}/<name>` to `/app/data` in the long volume syntax, and SHALL reach Redis and the Docker API through the template's `<name>-redis` and `<name>-socket-proxy` services.
+The `<name>` service SHALL run Dockflare in external mode (`USE_EXTERNAL_CLOUDFLARED=true`), as `${HOLO_UID}:${HOLO_GID}`, without a `hostname` of its own, because Dockflare finds its own container by its hostname, and SHALL set `TZ` from `HOLO_TIMEZONE` with `UTC` as the fallback. It SHALL bind-mount `${HOLO_DATA_DIR}/<name>` to `/app/data` in the long volume syntax, and SHALL reach Redis and the Docker API through the template's `<name>-redis` and `<name>-socket-proxy` services.
 
 #### Scenario: Data path
 
