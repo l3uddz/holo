@@ -152,7 +152,7 @@ holo SHALL list the account's identity providers, and read only their ID, name a
 
 ### Requirement: Complete lists
 
-holo SHALL read every page of each list, and fail when it cannot show that it read them all. A page without `result_info` SHALL count as complete only when it is the first page and holds fewer items than holo asked for. Page numbers or counts that disagree, or a list longer than 100 pages, SHALL be an error that names the list.
+holo SHALL read every page of each list, and fail when it cannot show that it read them all. A page without `result_info` SHALL count as complete only when it is the first page and holds fewer items than holo asked for. A page whose `result` is not a list, page numbers or counts that disagree, including a `count` or `total_count` that differs from the items read, or a list longer than 100 pages, SHALL be an error that names the list.
 
 #### Scenario: Inconsistent paging
 

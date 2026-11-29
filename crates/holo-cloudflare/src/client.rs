@@ -150,17 +150,22 @@ impl Client {
     /// do not show that the list is complete.
     pub(crate) fn list(&self, path: &str, what: &str) -> Result<Vec<Value>> {
         let separator = if path.contains('?') { '&' } else { '?' };
+        let incomplete = || format!("could not read every item while {what}");
         let mut items = Vec::new();
-        let mut total = None;
+        let (mut total, mut count) = (None, None);
         for page in 1..=PAGE_LIMIT {
             let page_path = format!("{path}{separator}page={page}&per_page={PER_PAGE}");
             let envelope = self.request("GET", &page_path, None, what)?;
-            let batch = envelope.result.as_array().cloned().unwrap_or_default();
-            let pages = page_count(envelope.info.as_ref(), page, batch.len(), total)
-                .with_context(|| format!("could not read every item while {what}"))?;
+            let info = envelope.info.as_ref();
+            let Value::Array(batch) = envelope.result else {
+                return Err(anyhow!("a page is not a list")).with_context(incomplete);
+            };
+            let pages = page_count(info, page, batch.len(), total).with_context(incomplete)?;
+            count = item_count(info, batch.len(), page, count).with_context(incomplete)?;
             total = Some(pages);
             items.extend(batch);
             if page >= pages {
+                all_items(items.len(), count).with_context(incomplete)?;
                 return Ok(items);
             }
         }
@@ -292,6 +297,33 @@ fn page_count(info: Option<&Value>, page: u64, items: usize, seen: Option<u64>) 
     );
     // A list with no items may report no pages.
     Ok(pages.max(1))
+}
+
+/// The `total_count` that page `page` reports, which must not change. Its
+/// `count` must be the number of items it holds.
+fn item_count(
+    info: Option<&Value>,
+    items: usize,
+    page: u64,
+    first: Option<u64>,
+) -> Result<Option<u64>> {
+    let number = |key: &str| info.and_then(|info| info.get(key)).and_then(Value::as_u64);
+    ensure!(
+        number("count").is_none_or(|count| u64::try_from(items).is_ok_and(|n| n == count)),
+        "a page holds another number of items than it reports"
+    );
+    let total = number("total_count");
+    ensure!(page == 1 || total == first, "the item count changed");
+    Ok(total)
+}
+
+/// The list holds as many items as its `total_count` says, when it says.
+fn all_items(items: usize, total: Option<u64>) -> Result<()> {
+    ensure!(
+        total.is_none_or(|total| u64::try_from(items).is_ok_and(|n| n == total)),
+        "the list holds another number of items than it reports"
+    );
+    Ok(())
 }
 
 /// The API origin: always Cloudflare's in a release build.
@@ -484,6 +516,27 @@ mod tests {
             format!("{err:#}").contains("could not read every item while listing things"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn checks_the_item_counts() {
+        let info = |count: u64, total: u64| json!({"page": 1, "total_pages": 1, "count": count, "total_count": total});
+        for (reply, works) in [
+            (Reply::ok(json!([1, 2])).info(info(2, 2)), true),
+            (Reply::ok(json!([1])).info(info(2, 2)), false),
+            (Reply::ok(json!([1])).info(info(1, 2)), false),
+            (Reply::ok(json!({"id": 1})).info(info(1, 1)), false),
+        ] {
+            let fake = Fake::start();
+            fake.route("GET", "/client/v4/things?page=1&per_page=100", reply);
+            let result = fake.client().list("/things", "listing things");
+            assert_eq!(result.is_ok(), works, "{result:?}");
+        }
+        let total = |n: u64| json!({"total_count": n});
+        assert_eq!(item_count(Some(&total(5)), 3, 2, Some(5)).unwrap(), Some(5));
+        assert!(item_count(Some(&total(4)), 3, 2, Some(5)).is_err());
+        assert!(item_count(None, 3, 2, Some(5)).is_err());
+        assert_eq!(item_count(None, 3, 2, None).unwrap(), None);
     }
 
     #[test]
