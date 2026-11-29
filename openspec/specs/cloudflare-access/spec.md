@@ -311,7 +311,7 @@ A covering application SHALL stop holo when a WARP session counts as a login for
 
 ### Requirement: Wildcard backstop
 
-An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails, and it offers some of the chosen login methods and no others. holo SHALL stop at any other backstop, and say what differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>`, which offers the chosen login methods and has one new policy that allows the given emails.
+An application for exactly `*.<public_domain>` SHALL serve as the backstop when its policies admit only the given emails, and it offers only chosen login methods: a non-empty subset of them, or every one (an empty list) while every login method is chosen. holo SHALL stop at any other backstop, and say what differs. With no backstop, holo SHALL create one: a self-hosted application for `*.<public_domain>`, which offers the chosen login methods and has one new policy that allows the given emails.
 
 #### Scenario: Backstop that bypasses Access
 
@@ -324,6 +324,12 @@ An application for exactly `*.<public_domain>` SHALL serve as the backstop when 
 - **GIVEN** the user chose only Google, and the application for `*.example.com` offers every login method
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --login google`
 - **THEN** holo fails with an error that the backstop offers other login methods
+
+#### Scenario: Backstop with every login method
+
+- **GIVEN** the application for `*.example.com` has an empty `allowed_idps`, and one policy that allows `me@example.com`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`, without `--login`
+- **THEN** holo uses it as the backstop
 
 #### Scenario: Existing backstop
 

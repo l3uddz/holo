@@ -638,11 +638,6 @@ fn same_providers(app: &App, target: &Target) -> bool {
 /// it offers each login method that one of its `allow` policies requires.
 pub(crate) fn offers(item: &Covered, target: &Target) -> bool {
     let offered: BTreeSet<&String> = item.app.allowed_idps.iter().collect();
-    let only_chosen = if offered.is_empty() {
-        target.every_provider
-    } else {
-        offered.iter().all(|id| target.providers.contains(*id))
-    };
     let required_offered = item
         .policies
         .iter()
@@ -652,7 +647,19 @@ pub(crate) fn offers(item: &Covered, target: &Target) -> bool {
             Rule::LoginMethod(id) => offered.is_empty() || offered.contains(id),
             _ => true,
         });
-    only_chosen && required_offered
+    only_chosen(&item.app, target) && required_offered
+}
+
+/// The application offers only chosen login methods: a non-empty subset of
+/// them, or every one (an empty list) while all are chosen.
+fn only_chosen(app: &App, target: &Target) -> bool {
+    if app.allowed_idps.is_empty() {
+        target.every_provider
+    } else {
+        app.allowed_idps
+            .iter()
+            .all(|id| target.providers.contains(id))
+    }
 }
 
 fn check_backstop(item: &Covered, target: &Target) -> Result<()> {
@@ -663,9 +670,8 @@ fn check_backstop(item: &Covered, target: &Target) -> Result<()> {
          fix its policies or delete it first",
         target.wildcard
     );
-    let offered: BTreeSet<&String> = item.app.allowed_idps.iter().collect();
     ensure!(
-        !offered.is_empty() && offered.iter().all(|id| target.providers.contains(*id)),
+        only_chosen(&item.app, target),
         "{what} for {} offers login methods other than the chosen ones; change them or \
          delete it first",
         target.wildcard
@@ -1452,6 +1458,24 @@ pub(crate) mod tests {
             ));
             assert!(err.contains("other than the chosen ones"), "{err}");
         }
+    }
+
+    /// An empty `allowed_idps` offers every login method, which is safe
+    /// only while every login method is chosen.
+    #[test]
+    fn accepts_a_backstop_with_every_login_method_while_all_are_chosen() {
+        let mut t = target();
+        let every = || {
+            let mut found = app("w", &[WILD], WILD);
+            found.allowed_idps = Vec::new();
+            covered(found, vec![allow(&["me@example.com"])])
+        };
+        assert!(error(scan(&[every()], &t)).contains("other than the chosen ones"));
+        t.every_provider = true;
+        assert_eq!(
+            scan(&[every()], &t).unwrap().backstop.as_deref(),
+            Some("id-w")
+        );
     }
 
     #[test]
