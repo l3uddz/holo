@@ -9,7 +9,8 @@
 //! - anything else is broken, and `holo plugin rm` removes it.
 
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +20,9 @@ use crate::release::Version;
 
 /// The record of an installed plugin.
 pub(crate) const RECORD: &str = "release.toml";
+
+/// The largest record holo reads.
+const RECORD_LIMIT: u64 = 4096;
 
 /// Where managed plugins live: `$XDG_DATA_HOME/holo/plugins`, or
 /// `$HOME/.local/share/holo/plugins`. `None` when neither is set.
@@ -85,7 +89,8 @@ impl Installed {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        let table: toml::Table = text.parse()?;
+        // The parser's error quotes the input, which is not shown.
+        let table: toml::Table = text.parse().map_err(|_| anyhow!("it is not valid TOML"))?;
         let field = |key: &str| {
             table
                 .get(key)
@@ -118,25 +123,50 @@ pub(crate) fn binary(plugin_dir: &Path, name: &str) -> PathBuf {
 }
 
 /// The state of plugin `name` in `dir`, or `None` when it isn't there.
-pub(crate) fn read(dir: &Path, name: &str) -> Option<State> {
+///
+/// Only a missing entry is absent. Any other error, such as a plugins
+/// directory that can't be searched, is returned, so that `holo <name>`
+/// never falls back to another program on `PATH` by mistake.
+pub(crate) fn read(dir: &Path, name: &str) -> Result<Option<State>> {
     let plugin_dir = dir.join(name);
-    let meta = fs::symlink_metadata(&plugin_dir).ok()?;
+    let meta = match fs::symlink_metadata(&plugin_dir) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(err).with_context(|| format!("cannot read {}", plugin_dir.display()));
+        }
+    };
     if !meta.is_dir() {
-        return Some(State::Broken(format!(
-            "{} is not a directory",
-            plugin_dir.display()
-        )));
+        let reason = format!("{} is not a directory", plugin_dir.display());
+        return Ok(Some(State::Broken(reason)));
     }
-    Some(match check(&plugin_dir, name) {
+    Ok(Some(match check(&plugin_dir, name) {
         Ok(installed) => State::Installed(installed),
         Err(err) => State::Broken(format!("{err:#}")),
-    })
+    }))
+}
+
+/// Reads `release.toml`: a regular file, not a link, of at most
+/// [`RECORD_LIMIT`] bytes.
+fn read_record(path: &Path) -> Result<String> {
+    let cannot = || format!("cannot read {}", path.display());
+    let meta = fs::symlink_metadata(path).with_context(cannot)?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    ensure!(
+        meta.len() <= RECORD_LIMIT,
+        "{} is larger than {RECORD_LIMIT} bytes",
+        path.display()
+    );
+    let mut text = String::new();
+    File::open(path)
+        .and_then(|file| file.take(RECORD_LIMIT).read_to_string(&mut text))
+        .with_context(cannot)?;
+    Ok(text)
 }
 
 fn check(plugin_dir: &Path, name: &str) -> Result<Installed> {
     let record = plugin_dir.join(RECORD);
-    let text =
-        fs::read_to_string(&record).with_context(|| format!("cannot read {}", record.display()))?;
+    let text = read_record(&record)?;
     let installed =
         Installed::parse(&text).with_context(|| format!("invalid {}", record.display()))?;
     let binary = binary(plugin_dir, name);
@@ -155,7 +185,7 @@ fn check(plugin_dir: &Path, name: &str) -> Result<Installed> {
 pub(crate) fn list(dir: &Path) -> Result<Vec<(String, State)>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("cannot read {}", dir.display())),
     };
     let mut plugins = Vec::new();
@@ -169,7 +199,7 @@ pub(crate) fn list(dir: &Path) -> Result<Vec<(String, State)>> {
         else {
             continue;
         };
-        if let Some(state) = read(dir, &name) {
+        if let Some(state) = read(dir, &name)? {
             plugins.push((name, state));
         }
     }
@@ -187,7 +217,7 @@ pub fn plugin_path(name: &str) -> Result<Option<PathBuf>> {
     let Some(dir) = dir(|name| std::env::var_os(name)) else {
         return Ok(None);
     };
-    match read(&dir, name) {
+    match read(&dir, name)? {
         None => Ok(None),
         Some(State::Installed(_)) => Ok(Some(binary(&dir.join(name), name))),
         Some(State::Broken(reason)) => Err(broken(name, &reason)),
@@ -290,8 +320,11 @@ pub(crate) mod tests {
         fs::write(dir.join("file"), "").unwrap();
         install(dir, ".good.add-x", Some(GOOD));
 
-        assert!(matches!(read(dir, "good"), Some(State::Installed(_))));
-        assert_eq!(read(dir, "absent"), None);
+        assert!(matches!(
+            read(dir, "good").unwrap(),
+            Some(State::Installed(_))
+        ));
+        assert_eq!(read(dir, "absent").unwrap(), None);
         let listed = list(dir).unwrap();
         let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, ["badrecord", "file", "good", "nobinary", "norecord"]);
@@ -303,5 +336,44 @@ pub(crate) mod tests {
             );
         }
         assert_eq!(list(&dir.join("missing")).unwrap(), Vec::new());
+    }
+
+    #[test]
+    fn refuses_odd_records_without_quoting_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        let secret = tmp.path().join("secret");
+        fs::write(&secret, "token = ghp_example123 oops\n").unwrap();
+        install(dir, "linked", None);
+        std::os::unix::fs::symlink(&secret, dir.join("linked").join(RECORD)).unwrap();
+        install(dir, "garbled", Some("token = ghp_example123 oops\n"));
+        install(dir, "huge", Some(&"#".repeat(5000)));
+        for (name, message) in [
+            ("linked", "is not a regular file"),
+            ("garbled", "it is not valid TOML"),
+            ("huge", "is larger than 4096 bytes"),
+        ] {
+            let Some(State::Broken(reason)) = read(dir, name).unwrap() else {
+                panic!("{name} is not broken");
+            };
+            assert!(reason.contains(message), "{name}: {reason}");
+            assert!(!reason.contains("ghp_example123"), "{name}: {reason}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_directory_is_an_error_not_an_absence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        install(&dir, "backup", Some(GOOD));
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anyway, so there is nothing to check.
+        let readable = fs::read_dir(&dir).is_ok();
+        let result = read(&dir, "backup");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        if !readable {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains("cannot read"), "{err}");
+        }
     }
 }

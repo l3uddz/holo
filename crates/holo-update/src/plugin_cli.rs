@@ -147,7 +147,7 @@ mod tests {
         let dir = tmp.path().join("plugins");
         place(&dir, "backup", b"#!/bin/sh\n", &installed()).unwrap();
         assert_eq!(
-            plugins::read(&dir, "backup"),
+            plugins::read(&dir, "backup").unwrap(),
             Some(State::Installed(installed()))
         );
         let names: Vec<_> = fs::read_dir(&dir)
