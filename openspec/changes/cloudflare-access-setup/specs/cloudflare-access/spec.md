@@ -105,13 +105,14 @@ Each `--email` SHALL be one address of the form `local@domain`. The local part S
 
 ### Requirement: Zone and account
 
-holo SHALL find the zone by its name: first the route's hostname, then each parent domain, down to a name of two labels. It SHALL use the first zone found. That zone SHALL be active, and SHALL be `public_domain` or one of its parents; a zone for the hostname itself SHALL be an error. The zone's account SHALL be the account for all later requests. With no zone, holo SHALL fail and say that the token needs `Zone: Zone: Read` on the zone.
+holo SHALL find the zone by its name: first the route's hostname, then each parent domain, down to a name of two labels. It SHALL use the first zone found. That zone SHALL be active, and SHALL be `public_domain` or one of its parents; a zone for the hostname itself SHALL be an error. The zone's account SHALL serve all later requests. holo SHALL log the zone's name and ID and the account ID. With no zone, holo SHALL fail and name `Zone: Zone: Read`.
 
 #### Scenario: Public domain below the zone apex
 
 - **GIVEN** `public_domain` is `apps.example.com`, and the only zone is `example.com`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo uses the zone `example.com` and its account, and the hostname `dockflare.apps.example.com`
+- **AND** an `info` line names the zone `example.com`, its zone ID and its account ID
 
 #### Scenario: Zone for the hostname
 
