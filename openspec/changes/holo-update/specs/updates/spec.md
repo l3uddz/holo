@@ -1,12 +1,12 @@
 ## Purpose
 
-Define how `holo update` finds, checks, and installs new releases of holo itself and of registered plugins from GitHub, so a host stays current without manual downloads, and the token for private repositories never leaks.
+Define how `holo update` finds, checks, and installs new releases of holo itself and of managed plugins from GitHub, so a host stays current without manual downloads, and the token never leaves the GitHub API.
 
 ## ADDED Requirements
 
 ### Requirement: Update holo and its plugins
 
-`holo update` SHALL check holo's own repository, `l3uddz/holo`, first, and then each registered plugin, in name order. For each one whose latest release is newer than the installed version, it SHALL download, check, and install that release, and log an `info` line with the name and both versions. For each one that is current, it SHALL log that it is up to date. It SHALL exit with 0 when every check and install succeeded.
+`holo update` SHALL check holo's own repository, `l3uddz/holo`, first, and then each managed plugin, in name order. For each one whose latest release is newer than the installed version, it SHALL download, check, and install that release, and log an `info` line with the name and both versions. For each one that is current, or newer than the latest release, it SHALL log that it is up to date. It SHALL exit with 0 when every check and install succeeded.
 
 #### Scenario: Newer release of holo
 
@@ -16,33 +16,33 @@ Define how `holo update` finds, checks, and installs new releases of holo itself
 
 #### Scenario: Everything current
 
-- **GIVEN** holo and every registered plugin match their latest releases
+- **GIVEN** holo and every managed plugin match their latest releases
 - **WHEN** the user runs `holo update`
 - **THEN** holo changes no file, logs that each one is up to date, and exits with 0
 
 ### Requirement: Check without installing
 
-`holo update --check` SHALL print one line on stdout for each of holo and the registered plugins: the name, the installed version, and the latest version, or `up to date`. It SHALL download no archive and change no file.
+`holo update --check` SHALL print one line on stdout for holo and for each managed plugin, in aligned columns: the name, the installed version, and then `-> <latest>`, `up to date`, or `invalid tag <tag>`. It SHALL download no archive and change no file.
 
 #### Scenario: Update available
 
-- **GIVEN** holo 0.1.0 is installed, the latest release is `v0.1.1`, and no plugin is registered
+- **GIVEN** holo 0.1.0 is installed, the latest release is `v0.1.1`, and no plugin is installed
 - **WHEN** the user runs `holo update --check`
-- **THEN** stdout is `holo  0.1.0 -> 0.1.1`, padded to align the columns, and no file changes
+- **THEN** stdout is the line `holo  0.1.0  -> 0.1.1`, and no file changes
 
 ### Requirement: Continue after a failed plugin
 
-When checking or installing one plugin fails, `holo update` SHALL log an error that names the plugin, continue with the next one, and exit with 1 at the end. A failure for holo itself SHALL stop before any plugin.
+When checking or installing one plugin fails, `holo update` SHALL log an error that names the plugin, continue with the next one, and exit with 1 at the end. A failure for holo itself, or a rate limit, SHALL stop the command.
 
 #### Scenario: One plugin's repository is missing
 
-- **GIVEN** the registered plugins `alpha` and `beta`, and the repository of `alpha` returns 404
+- **GIVEN** the managed plugins `alpha` and `beta`, and the repository of `alpha` returns 404
 - **WHEN** the user runs `holo update`
 - **THEN** holo logs an error for `alpha`, still updates `beta`, and exits with 1
 
 ### Requirement: Release format
 
-holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/releases/latest`. It SHALL download the assets `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS`, where `<binary>` is `holo` or `holo-<name>`. A missing asset SHALL be an error that names it.
+holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/releases/latest`. It SHALL download the assets `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS`, where `<binary>` is `holo` or `holo-<name>`. A missing asset SHALL be an error that names it. A build of holo for another target SHALL refuse to install, with an error that names the supported target.
 
 #### Scenario: Missing asset
 
@@ -50,9 +50,9 @@ holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/re
 - **WHEN** the user runs `holo update`
 - **THEN** holo fails for that plugin with an error that names `SHA256SUMS`, and installs nothing for it
 
-### Requirement: Checksum before install
+### Requirement: Checksum and archive
 
-holo SHALL compute the SHA-256 of the downloaded archive and compare it with the line for that archive in `SHA256SUMS`. On a mismatch, or with no line for the archive, it SHALL install nothing and fail with an error that names the archive. The archive SHALL contain the file `<binary>` at its top level; holo SHALL extract only that file, and never write outside its target directory.
+holo SHALL compare the SHA-256 of the archive with its line in `SHA256SUMS`, and install nothing on a mismatch or with no line. The archive SHALL hold exactly one non-empty regular file `<binary>` at its top level; holo SHALL take only that file and write no other path. It SHALL refuse an archive, an inflated archive, a `SHA256SUMS` or a binary above a fixed size limit.
 
 #### Scenario: Wrong checksum
 
@@ -62,13 +62,13 @@ holo SHALL compute the SHA-256 of the downloaded archive and compare it with the
 
 #### Scenario: Archive without the binary
 
-- **GIVEN** the archive holds no top-level `holo`
+- **GIVEN** the archive holds no top-level `holo`, only `../holo` or a link named `holo`
 - **WHEN** the user runs `holo update`
-- **THEN** holo fails with an error that the archive has no `holo`, and the installed binary is unchanged
+- **THEN** holo fails with an error that the archive has no `holo`, and writes no file
 
 ### Requirement: Atomic install
 
-holo SHALL write a new binary to a new temporary file in the target directory, with mode 0755, and then rename it over the old one. So the binary is either the old or the new file, never a partial one. holo's own target is the file it runs from. When the directory is not writable, holo SHALL fail with an error that names the directory and changes nothing.
+holo SHALL write a new binary to a new temporary file in the target's directory, with mode 0755, and then rename it over the target, so the target is always the old or the new file. holo's own target is the file it runs from. When that file has been replaced or removed since holo started, holo SHALL fail and ask the user to run `holo update` again. When the directory is not writable, holo SHALL fail with an error that names it.
 
 #### Scenario: Directory not writable
 
@@ -78,17 +78,17 @@ holo SHALL write a new binary to a new temporary file in the target directory, w
 
 ### Requirement: Versions
 
-holo SHALL compare a release's tag as `v` followed by `MAJOR.MINOR.PATCH`, each a decimal number, and install it only when it is greater than the installed version. A tag with a pre-release part or any other form SHALL never be installed; `holo update` SHALL log that it skips it.
+A release tag SHALL be `v` followed by `MAJOR.MINOR.PATCH`, each a decimal number, compared by number. holo SHALL install a release only when its version is greater than the installed version. For any other tag, `holo update` SHALL log a warning that it skips the tag, and continue.
 
-#### Scenario: Pre-release tag
+#### Scenario: Tag in another form
 
-- **GIVEN** the latest release of `l3uddz/holo` is tagged `v0.2.0-rc.1`
+- **GIVEN** the latest release of `l3uddz/holo` is tagged `release-7`
 - **WHEN** the user runs `holo update`
-- **THEN** holo installs nothing for holo and logs that it skips the tag
+- **THEN** holo installs nothing for holo, logs a warning that it skips the tag `release-7`, and exits with 0
 
 ### Requirement: GitHub token
 
-When `GITHUB_TOKEN` or `GH_TOKEN` is set and non-empty in holo's environment, in that order, or else `GITHUB_TOKEN` is stored with `holo env`, holo SHALL send it as a bearer token to the GitHub API. Without one, holo SHALL send no `Authorization` header. Without a token, a 401, 403 or 404 for a repository SHALL fail with a hint to set `GITHUB_TOKEN` for a private repository. With a token, it SHALL fail with a hint that the token may be expired or lack read access to the repository.
+holo SHALL take the token from `GITHUB_TOKEN`, then `GH_TOKEN`, in its environment when non-empty, else from `GITHUB_TOKEN` stored with `holo env`, and send it as a bearer token. Without one, it SHALL send no `Authorization` header. A 401, 403 or 404 SHALL fail with an error that names the repository: without a token, with a hint to set `GITHUB_TOKEN`; with one, with a hint that the token may be expired or unable to read it.
 
 #### Scenario: Private repository without a token
 
@@ -96,9 +96,25 @@ When `GITHUB_TOKEN` or `GH_TOKEN` is set and non-empty in holo's environment, in
 - **WHEN** the user runs `holo update`
 - **THEN** holo fails with an error that names the repository and says to set `GITHUB_TOKEN` for a private repository
 
+#### Scenario: Rejected token
+
+- **GIVEN** a token is set, and the API answers 401
+- **WHEN** the user runs `holo update`
+- **THEN** holo fails with an error that the token may be expired or unable to read the repository
+
+### Requirement: Rate limit
+
+When the API answers 403 or 429 with `x-ratelimit-remaining: 0` or a `retry-after` header, holo SHALL stop sending requests and fail with an error that GitHub's rate limit is reached and when to try again. Without a token, the error SHALL suggest setting `GITHUB_TOKEN` for the higher limit.
+
+#### Scenario: Anonymous limit used up
+
+- **GIVEN** no token is available, and the API answers 403 with `x-ratelimit-remaining: 0`
+- **WHEN** the user runs `holo update`
+- **THEN** holo fails with an error about the rate limit and its reset time that suggests setting `GITHUB_TOKEN`, and checks no plugin
+
 ### Requirement: The token stays private
 
-holo SHALL send the token only to the API origin: the scheme, host and port of the API address. It SHALL follow a download redirect to any other origin without the `Authorization` header. It SHALL never write the token to a log line, an error, or stdout, at any verbosity.
+holo SHALL send the token only to `https://api.github.com`, and follow at most five redirects. An API redirect SHALL stay on that origin; a download may move to another HTTPS origin, which gets no `Authorization` header. holo SHALL never put the token, a header, or a download URL in a log line, an error, or stdout, at any verbosity.
 
 #### Scenario: Redirect to asset storage
 
@@ -108,15 +124,16 @@ holo SHALL send the token only to the API origin: the scheme, host and port of t
 
 #### Scenario: Trace output
 
-- **GIVEN** the token `ghp_example123`
+- **GIVEN** the token `ghp_example123`, and a download that fails after a redirect to a URL with `?sig=secret456`
 - **WHEN** the user runs `holo -vv update`
-- **THEN** stderr does not contain `ghp_example123`
+- **THEN** stderr contains neither `ghp_example123` nor `secret456`
 
-### Requirement: API address
+### Requirement: Test API address
 
-holo SHALL use `https://api.github.com` unless `HOLO_GITHUB_API` is set. That value SHALL be an `https://` URL, or an `http://` URL on `127.0.0.1` or `localhost` for tests; any other value SHALL be an error. holo SHALL never use plain HTTP for another host.
+A release build of holo SHALL always use `https://api.github.com` and ignore `HOLO_GITHUB_API`. A debug build SHALL use `HOLO_GITHUB_API` when it is set to an `http://` URL on `127.0.0.1` or `localhost`, treat that origin as the API origin, and allow plain HTTP only on those hosts. Any other value SHALL be an error.
 
-#### Scenario: Plain HTTP to a remote host
+#### Scenario: Release build
 
-- **WHEN** the user runs `holo update` with `HOLO_GITHUB_API=http://192.0.2.1`
-- **THEN** holo fails with an error that the API address must use HTTPS
+- **GIVEN** a release build of holo
+- **WHEN** the user runs `holo update --check` with `HOLO_GITHUB_API=http://127.0.0.1:9`
+- **THEN** holo sends its requests to `https://api.github.com`

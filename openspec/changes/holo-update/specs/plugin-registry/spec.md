@@ -1,43 +1,42 @@
 ## Purpose
 
-Define how users register, list, and remove `holo-<name>` plugins that holo installs from GitHub releases and keeps current with `holo update`.
+Define how users install, list, and remove `holo-<name>` plugins from GitHub releases, which holo keeps in its own directory and updates with `holo update`.
 
 ## ADDED Requirements
 
+### Requirement: Plugins directory
+
+holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. Each plugin SHALL be a directory `<name>` that holds the executable `holo-<name>` and a `release.toml` with the strings `repo` and `version`. holo SHALL ignore entries whose name starts with `.`.
+
+#### Scenario: Installed plugin
+
+- **GIVEN** the plugin `backup` was installed from `example/holo-backup` at `v1.2.0`
+- **THEN** `~/.local/share/holo/plugins/backup/` holds `holo-backup` and a `release.toml` with `repo = "example/holo-backup"` and `version = "1.2.0"`
+
 ### Requirement: Add a plugin
 
-`holo plugin add <name> <owner/repo>` SHALL check the name with the plugin-name rule, check that the repository has the form `owner/repo`, install the latest release of `holo-<name>` from it, and then record the plugin under `[plugins]` in the config file, with its repository and installed version. When the install fails, holo SHALL record nothing.
+`holo plugin add <name> <owner/repo>` SHALL check the name with the plugin-name rule and against the built-in commands, including `help`, and that the repository is `owner/repo`. It SHALL download and check the latest release first, then create the plugin's directory with both files in one rename. It SHALL fail and change nothing when the plugin is already installed, or the latest tag is not `vMAJOR.MINOR.PATCH`.
 
 #### Scenario: New plugin
 
 - **GIVEN** the latest release of `example/holo-backup` is `v1.2.0`, with the asset `holo-backup-x86_64-unknown-linux-musl.tar.gz`
 - **WHEN** the user runs `holo plugin add backup example/holo-backup`
-- **THEN** holo installs `holo-backup` next to its own binary, records `backup` with the repository `example/holo-backup` and the version `1.2.0`, and `holo backup` runs it
+- **THEN** holo installs the plugin `backup` at version 1.2.0, logs that, and `holo backup` runs it
 
-#### Scenario: Name already registered
+#### Scenario: Already installed
 
-- **GIVEN** the plugin `backup` is registered
+- **GIVEN** the plugin `backup` is installed
 - **WHEN** the user runs `holo plugin add backup other/repo`
-- **THEN** holo fails with an error that `backup` is already registered, and changes nothing
+- **THEN** holo fails with an error that `backup` is already installed, and changes nothing
 
 #### Scenario: Name of a built-in command
 
-- **WHEN** the user runs `holo plugin add docker example/holo-docker`
-- **THEN** holo fails with an error that `docker` is a built-in command
-
-### Requirement: Install location
-
-holo SHALL install a plugin as `holo-<name>` in the directory that holds holo's own binary, and SHALL refuse to overwrite a file there that it did not install for a registered plugin.
-
-#### Scenario: File already present
-
-- **GIVEN** a file `holo-backup` exists next to holo, and `backup` is not registered
-- **WHEN** the user runs `holo plugin add backup example/holo-backup`
-- **THEN** holo fails with an error that the file exists, and changes nothing
+- **WHEN** the user runs `holo plugin add docker example/holo-docker` or `holo plugin add help example/holo-help`
+- **THEN** holo fails with an error that the name is a built-in command
 
 ### Requirement: List plugins
 
-`holo plugin ls` SHALL print one line for each registered plugin on stdout, in name order: the name, its repository, and its installed version, in aligned columns. With no plugin registered, it SHALL print nothing and log that none is registered.
+`holo plugin ls` SHALL print one line for each managed plugin on stdout, in name order and aligned columns: the name, its repository, and its version. A plugin directory without a valid `release.toml` or binary SHALL be listed as `broken`. With no plugin, it SHALL print nothing and log that none is installed.
 
 #### Scenario: Two plugins
 
@@ -47,20 +46,20 @@ holo SHALL install a plugin as `holo-<name>` in the directory that holds holo's 
 
 ### Requirement: Remove a plugin
 
-`holo plugin rm <name>` SHALL remove the plugin from `[plugins]` and delete `holo-<name>` from holo's directory. An unknown name SHALL be an error that points to `holo plugin ls`. When the binary is already missing, holo SHALL still unregister the plugin and log that.
+`holo plugin rm <name>` SHALL remove the plugin's directory, broken or not, so the plugin disappears in one rename. An unknown name SHALL be an error that points to `holo plugin ls`.
 
-#### Scenario: Remove a registered plugin
+#### Scenario: Remove an installed plugin
 
-- **GIVEN** the plugin `backup` is registered and installed
+- **GIVEN** the plugin `backup` is installed, and no `holo-backup` is on `PATH`
 - **WHEN** the user runs `holo plugin rm backup`
-- **THEN** `holo-backup` is gone, `holo plugin ls` no longer lists it, and `holo backup` fails as an unknown command
+- **THEN** `holo plugin ls` no longer lists it, and `holo backup` fails as an unknown command
 
-### Requirement: Registry in the config file
+### Requirement: Broken plugins
 
-The `[plugins]` table SHALL map each name to a table with the strings `repo` and `version`. holo SHALL check the table when it loads the file: an invalid name, repository, or version SHALL be an error that names the entry. `holo config set` and `unset` SHALL keep the table.
+When a managed plugin is broken, `holo <name>` and `holo update` SHALL fail for it with an error that suggests `holo plugin rm <name>` and then `holo plugin add`.
 
-#### Scenario: Invalid entry
+#### Scenario: Missing release record
 
-- **GIVEN** the config file holds `[plugins.backup]` with `repo = "not a repo"`
-- **WHEN** holo loads the file
-- **THEN** it fails with an error that names the plugin `backup` and its repository
+- **GIVEN** the directory of the plugin `backup` has no `release.toml`
+- **WHEN** the user runs `holo backup`
+- **THEN** holo fails with an error that `backup` is broken and suggests `holo plugin rm backup`, and runs nothing

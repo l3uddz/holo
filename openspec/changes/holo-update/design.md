@@ -4,156 +4,224 @@
 
 See proposal.md for the motivation.
 
-- Releases come from `.github/workflows/release.yml`. `mise run dist` builds `holo-x86_64-unknown-linux-musl.tar.gz`, which holds `holo`, `LICENSE-APACHE` and `LICENSE-MIT` at its top level, and `SHA256SUMS`, written by `sha256sum` in the `<hex>  <name>` format.
-- `l3uddz/holo` is private for now, so a token is needed until it is public. Plugin repositories can be private too.
-- `holo-config` owns the config file. It already stores `[stacks]` next to the preferences, and `holo env` variables in `env.toml`. `Config::variable` returns a stored variable, or a non-empty environment variable of the same name, which overrides it.
-- `crates/holo/src/plugin.rs` runs `holo-<name>` from `PATH` and checks the name with `is_valid_name`.
-- The binary must build on Rust 1.85, pass `cargo deny`, and use no `unsafe`.
+- **Releases.** They come from `.github/workflows/release.yml`. `mise run dist` builds two assets:
+  - `holo-x86_64-unknown-linux-musl.tar.gz`, which holds `holo`, `LICENSE-APACHE` and `LICENSE-MIT` at its top level;
+  - `SHA256SUMS`, written by `sha256sum` in the `<hex>  <name>` format.
+- **Private repositories.** `l3uddz/holo` is private for now, so a token is needed until it is public. Plugin repositories can be private too.
+- **Config.** `holo-config` owns `config.toml` and `env.toml`. `Config::variable` returns a stored variable, or a non-empty environment variable of the same name, which overrides it. `Config::exports` passes every stored variable on to `docker compose` and to plugins.
+- **Plugins.** `crates/holo/src/plugin.rs` runs `holo-<name>` from `PATH`, and checks the name with `is_valid_name`.
+- **Builds.** The binary must build on Rust 1.85, pass `cargo deny`, and use no `unsafe`. `mise run test` runs `cargo test`, so the end-to-end tests run a debug build.
+- **Review.** Sol reviewed the first plan. It found three problems:
+  - the split between `[plugins]` in `config.toml` and binaries next to holo could disagree after a failed write;
+  - an unregistered file next to holo could shadow a plugin on `PATH`;
+  - the test API override could send the token to any origin.
+
+  The maintainer chose a managed plugins directory and a debug-only override. This design follows those choices.
 
 ## Goals / Non-Goals
 
 **Goals:**
-- One command brings holo and every registered plugin to its latest release, with a checksum check and no partial binary at any time.
-- The same command works for public and private repositories, and the token never leaves the GitHub API host.
+- One command brings holo and every managed plugin to its latest release, with a checksum check and no partial binary at any time.
+- Every interrupted or failed step leaves a state that holo either ignores or reports with a way out.
+- holo's own requests never send the token anywhere but `https://api.github.com`, and a release binary can't be pointed elsewhere.
 - Every network test runs against a local server, with no network.
 
 **Non-Goals:**
 - Templates (#20), other targets, signatures, rollback, version pinning.
+- A lock against concurrent updates. Each write is an atomic rename, and two updates at the same time install the same latest release.
 
 ## Decisions
 
 ### Crate layout
 
-A new crate, `crates/holo-update`, owns both commands. They share the GitHub client, the archive handling and the install step.
+A new crate, `crates/holo-update`, owns both commands and everything they share. `holo-config` doesn't change.
 
-- **`github.rs`**: the API address, the token, `latest(repo) -> Release` and `download(asset) -> Vec<u8>`.
-- **`release.rs`**: picks the archive and `SHA256SUMS` from a release, checks the checksum, and takes `<binary>` out of the archive.
-- **`install.rs`**: writes a binary atomically into a directory.
+- **`github.rs`**: the API origin, the token, the redirect loop, `latest(repo) -> Release` and `download(asset) -> Vec<u8>`.
+- **`release.rs`**: has three parts:
+  - `Version` and the tag rule;
+  - choosing the archive and `SHA256SUMS` from a release, and the checksum check;
+  - taking `<binary>` out of the archive.
+- **`install.rs`**: writes a file atomically, and syncs its directory.
+- **`plugins.rs`**: has four parts:
+  - the plugins directory;
+  - `is_plugin_name`, moved from `crates/holo/src/plugin.rs` so both crates use one rule;
+  - the repository rule;
+  - reading `release.toml` into `Installed { repo, version }`, or `Broken`, and `path(name)`, which gives the binary of a managed plugin.
 - **`update.rs`**: `holo update` and `--check`.
-- **`plugin.rs`**: `holo plugin add`, `ls` and `rm`.
+- **`plugin_cli.rs`**: `holo plugin add`, `ls` and `rm`.
 - **`lib.rs`**: the clap types `UpdateArgs` and `PluginArgs`, with `run_update` and `run_plugin`.
 
-`holo-config` owns the registry and its rules, because it reads and writes the file:
-- **`src/plugins.rs`** (new) has:
-  - `Plugin { repo, version }`;
-  - `Version`, parsed from `MAJOR.MINOR.PATCH` with an optional leading `v`, ordered by number;
-  - `is_plugin_name`, moved from `crates/holo/src/plugin.rs` so both crates use one rule;
-  - the repository rule: two parts split by `/`, each made of ASCII letters, digits, `-`, `_` and `.`, and neither `.` nor `..`.
-- `file.rs` reads and writes `[plugins.<name>]` tables, as it does `[stacks]`.
-- `Config` gains `plugins()`, `add_plugin`, `set_plugin_version` and `remove_plugin`. `save()` writes the plugins with everything else, so `holo config set` and `holo stack add` keep them.
+The binary passes holo's own version (`CARGO_PKG_VERSION`) and its built-in command names. It takes the names from `Cli::command()` after `build()`, so clap's generated `help` is included. The external-subcommand variant in `main.rs` is renamed from `Plugin` to `External`, so it doesn't clash with the new `Plugin` command.
 
-The binary passes holo's own version (`CARGO_PKG_VERSION`) and its list of built-in command names, taken from clap's `Cli::command()`, so `holo-update` hard-codes neither. The external-subcommand variant in `main.rs` is renamed from `Plugin` to `External`, so it doesn't clash with the new `Plugin` command.
+### The plugins directory
+
+The directory is `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.local/share/holo/plugins` when `XDG_DATA_HOME` is unset or empty. Each plugin is a directory:
+
+```text
+plugins/
+  backup/
+    holo-backup      # mode 0755
+    release.toml     # repo = "example/holo-backup"
+                     # version = "1.2.0"
+```
+
+The binary and its record sit in one directory, and one rename creates or removes that directory. Every state that a crash can leave is one of these:
+
+| State | Seen as | Way out |
+| --- | --- | --- |
+| `.<name>.add-*` or `.<name>.rm-*` directory | Ignored, because the name starts with `.` | None needed |
+| `<name>/` with a valid `release.toml` and an executable `holo-<name>` | Installed | — |
+| `<name>/` with a newer binary and the old `release.toml` (an update stopped between its two renames) | Installed at the old version | The next `holo update` installs the same release again |
+| Anything else in `<name>/` | Broken | `holo plugin rm <name>` |
+
+A repository rule, as in the first plan, applies to `repo`. It has two parts split by `/`, each made of ASCII letters, digits, `-`, `_` and `.`, and neither `.` nor `..`. `version` must parse as a bare `MAJOR.MINOR.PATCH`.
+
+- **`add`:**
+  1. Checks the name and the repository.
+  2. Fails when `plugins/<name>` exists.
+  3. Fetches, downloads and checks the release, all in memory.
+  4. Creates a staging directory with `tempfile::Builder::new().prefix(".<name>.add-").tempdir_in(plugins)`.
+  5. Writes both files into it, syncs them, and renames the directory to `<name>`. `rename` fails when `<name>` appeared since step 2 and isn't empty, so a race can't overwrite another install.
+
+  Any failure drops the staging directory, which deletes it.
+- **`update`** of a plugin writes the new binary through `install::replace` and then `release.toml` the same way.
+- **`rm`:**
+  1. Renames `<name>` to a fresh `.<name>.rm-<random>`, so the plugin disappears at once.
+  2. Deletes that directory with `remove_dir_all`.
+- **`ls`** reads each entry that doesn't start with `.`. It prints `name  repo  version`, or `name  broken`, aligned, on stdout.
+
+### Plugin lookup
+
+`crates/holo/src/plugin.rs` asks `holo_update::plugin_path(name)` first:
+- **Installed:** holo runs that binary.
+- **Broken:** holo fails with the hint to run `holo plugin rm <name>` and add it again. It doesn't fall back to `PATH`, which could run a different program with the same name.
+- **Absent:** holo runs `holo-<name>` from `PATH`, as today.
+
+Only binaries that holo installed take priority over `PATH`, so no other file can shadow a plugin. The help text and the unknown-command error say this.
 
 ### HTTPS client
 
-- **Library.** `ureq` 3 with default features off, its `rustls` support with the `ring` provider, and root certificates loaded through `rustls-native-certs`. The exact feature set is settled at implementation; the constraint is that `cargo deny check` passes and `webpki-roots`, whose CDLA licence isn't allowed, isn't in the tree. `deny.toml` adds ISC for `ring`.
-- **Why native certificates.** The release binary is static musl, so there is no system TLS library to call, but Debian hosts have `/etc/ssl/certs`. `rustls-native-certs` reads it, and also honours `SSL_CERT_FILE`.
-- **Limits.** A connect timeout of 30 seconds, a global timeout of 5 minutes, and a body limit of 100 MiB for an archive.
-- **Headers.** Every API request sends:
-  - `User-Agent: holo/<version>`, which GitHub requires;
-  - `Accept: application/vnd.github+json`;
-  - `X-GitHub-Api-Version: 2022-11-28`.
+- **Library.** `ureq` 3 with `default-features = false` and the feature `rustls-no-provider`, so neither `webpki-roots` nor ureq's default provider is pulled in.
+- **TLS setup.** A direct `rustls` dependency, in the version ureq uses, with the `ring` feature. holo builds the `ring` `CryptoProvider` and passes it to ureq's TLS config explicitly, so no code path looks for a process-wide default.
+- **Root certificates.** They come from `rustls_native_certs::load_native_certs()` and go in as `RootCerts::Specific`.
+  - On Unix this reads the certificate files that `openssl-probe` finds, which works in a static musl binary. `SSL_CERT_FILE` and `SSL_CERT_DIR` override it.
+  - When no certificate loads, holo fails with an error that says to install `ca-certificates`, or to set `SSL_CERT_FILE`.
+- **Licences.** `deny.toml` adds ISC for `ring`. Task 3.1 checks that `webpki-roots` isn't in the tree.
+- **Proxies.** ureq reads `HTTPS_PROXY` and similar variables. holo keeps that for hosts behind a proxy, and the tests remove those variables.
+- **Limits.**
+  - A connect timeout of 30 seconds, and 5 minutes for each request.
+  - Release JSON up to 1 MiB, `SHA256SUMS` up to 64 KiB, the archive up to 100 MiB.
+  - The inflated archive stream is read through `Read::take(256 MiB)`, and the binary may be up to 128 MiB.
+- **Logging.** ureq logs through the `log` crate. holo's `tracing-subscriber` has no `log` bridge (the `tracing-log` feature is off), so these lines go nowhere. A test pins this: a failed download after a redirect to a URL with a secret query must not show the query on stderr at `-vv`.
 
-The JSON is read with `serde_json::Value`, so no derive dependency is added.
+### Requests
 
-### The release flow
+Every request sends `User-Agent: holo/<version>` and `X-GitHub-Api-Version`. The version is the newest one that GitHub lists as supported when this is implemented. Sol saw `2026-03-10`, and task 3.1 checks it against both endpoints.
 
-1. `GET <api>/repos/<owner>/<repo>/releases/latest`. GitHub returns the newest release that is neither a draft nor a pre-release. holo reads `tag_name` and, for each asset, `name` and `url`.
-2. Parse the tag with `Version`. A tag that doesn't parse, or has a pre-release part, is skipped with an `info` line. Compare it with the installed version, and stop when it isn't newer.
-3. Find `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS`. A missing one is an error that names it.
-4. Download each asset from its API `url` with `Accept: application/octet-stream`. That URL works for private repositories, unlike `browser_download_url`.
-5. Find the archive's line in `SHA256SUMS`, accepting `<hex>  <name>` and `<hex> *<name>`, and compare it with the SHA-256 of the archive. A mismatch, or no line, is an error.
-6. Read the gzip tar archive entry by entry, and take the regular file whose path is `<binary>` or `./<binary>`. holo reads that one entry into memory and never unpacks paths to disk, so an entry such as `../x` or a link can't write anywhere.
-7. Install it, as the next section describes.
-
-holo runs on x86_64 Linux only. A build for another target fails `update` and `plugin add` with an error that names the supported target, instead of installing a binary that can't run.
+- **Metadata.** `GET <api>/repos/<owner>/<repo>/releases/latest` with `Accept: application/vnd.github+json`. GitHub returns the release marked latest, which is never a draft or a pre-release. holo reads `tag_name` and, for each asset, `name` and `url`. holo reads the JSON with `serde_json::Value`, so no derive dependency is needed.
+- **Asset.** `GET <asset url>` with `Accept: application/octet-stream`. GitHub answers with the body (200) or with a redirect (302). That URL works for private repositories, unlike `browser_download_url`.
 
 ### Redirects and the token
 
-The token is a `Token` newtype whose `Debug` prints `Token(***)` and which has no `Display`. Only `github.rs` reads its value, to build one `Authorization: Bearer` header.
+ureq is set to `max_redirects(0)` and `max_redirects_will_error(false)`, so a 3xx comes back as a response. One function, `github::get`, follows redirects itself, at most five. ureq's own redirect rules can't enforce an origin: its `SameHost` mode ignores the port.
 
-The client follows no redirect by itself, because `max_redirects` is 0 and a redirect is returned, not raised as an error. `download` handles a 3xx itself:
-- It reads `Location` and resolves it against the request URL.
-- It follows at most five redirects.
-- It sends the `Authorization` header only when the URL has the same scheme, host and port as the API address. GitHub's asset storage is another host, so it never gets the token.
-- It refuses `http://` for any host but `127.0.0.1` or `localhost`.
+Each hop:
+1. resolves `Location` against the current URL;
+2. requires `https://`, or, in a debug build only, the loopback `http://` origin of `HOLO_GITHUB_API`;
+3. for metadata, requires the API origin. GitHub uses redirects within the API origin for renamed repositories;
+4. sends `Authorization: Bearer <token>` only when the URL's scheme, host and port equal the API origin.
 
-This keeps the rule in holo's code and under its tests, rather than relying on a default of the library.
+**The token.**
+- It is a `Token` newtype whose `Debug` prints `Token(***)`, and which has no `Display`. Only `github::get` reads its value, to build the header.
+- Errors name the repository, the asset name and the HTTP status. They never name a URL or a header, because download URLs carry signed query strings.
+- Lookup order:
+  1. `GITHUB_TOKEN`, then `GH_TOKEN`, from holo's environment, when non-empty;
+  2. `GITHUB_TOKEN` from `holo env`.
 
-No log line, error or stdout line includes a header. `ureq` errors name the URL and the status, never the headers, and URLs carry no token.
+  The README recommends passing a fine-grained, read-only token for each run, such as `GITHUB_TOKEN="$(gh auth token)" holo update`. A token stored with `holo env`, or exported for the whole shell, also reaches `docker compose` and plugins, as every such variable does. The maintainer accepted that.
 
-Token lookup, in order:
-1. `GITHUB_TOKEN`, then `GH_TOKEN`, from holo's environment, when non-empty;
-2. `GITHUB_TOKEN` from `holo env`.
+**HTTP errors.**
+- **Rate limit.** A 403 or 429 with `x-ratelimit-remaining: 0` or a `retry-after` header is a rate limit. It ends the whole command, because further requests would fail too. The error gives the time from `x-ratelimit-reset`, or the seconds from `retry-after`. Without a token, it suggests one.
+- **Not found or not allowed.** Another 401, 403 or 404 names the repository. Without a token, it says that no release was found, or the repository is private, so set `GITHUB_TOKEN`. With a token, it says that no release was found, or the token is expired or can't read the repository.
 
-Like every stored variable, a stored `GITHUB_TOKEN` is also passed to `docker compose` and to plugins. The README says so and recommends a fine-grained token that can only read the contents of the repositories holo installs from.
+### The test API address
 
-A 401, 403 or 404 from the API is an error that names the repository. Without a token, it says that no release was found, or the repository is private, so set `GITHUB_TOKEN`. With a token, it says that no release was found, or the token is expired or can't read the repository.
+`github::api_origin()` returns `https://api.github.com`. It reads `HOLO_GITHUB_API` only under `#[cfg(debug_assertions)]`, and then accepts only `http://127.0.0.1:<port>` or `http://localhost:<port>`. A release build has no code that reads the variable, so nobody who can set it can redirect the token or serve a binary. The live check confirms this with the release binary.
 
-### API address
+### Releases and versions
 
-`HOLO_GITHUB_API` replaces `https://api.github.com`, so the end-to-end tests can point holo at a local server. It isn't a `holo config` key, because a user has no reason to change it. holo checks it like a redirect target: `https://`, or `http://` on `127.0.0.1` or `localhost` only.
+- **Tags.** A tag is `v` and three decimal numbers, `MAJOR.MINOR.PATCH`. `release.toml` and holo's own version hold the bare form.
+- **What each command does with the latest tag:**
+
+  | Latest tag compared with installed | `update` | `--check` | `plugin add` |
+  | --- | --- | --- | --- |
+  | Newer | Installs, `info` line | `-> <latest>` | — |
+  | Equal or older | `info`: up to date | `up to date` | — |
+  | Invalid | `warn`: skips, exit 0 | `invalid tag <tag>` | Error |
+
+  `plugin add` installs whatever valid version is latest.
+- **Asset names.** holo finds `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS` by name. A missing one is an error that names it.
+- **The checksum.** holo finds the archive's line in `SHA256SUMS`, as `<hex>  <name>` or `<hex> *<name>`, and compares it with the SHA-256 of the archive.
+- **The archive.** It is read entry by entry, through the size limit. holo takes the one regular file whose path is `<binary>` or `./<binary>`. A second matching entry, an empty file, or no match is an error. holo reads that entry into memory and writes no path from the archive, so `../x` and links can't write anywhere. It needs `tar` 0.4.46 or newer, which has the fix for PAX header parsing.
+- **Target.** holo builds for x86_64 Linux only. On another target, `update` and `plugin add` fail with an error that names the supported target.
 
 ### Install
 
-`install::replace(dir, name, bytes)`:
-1. Create a `tempfile::NamedTempFile` in `dir`, so the rename stays on one filesystem.
-2. Write the bytes, set mode 0755, and `sync_all`.
-3. `persist` it over `dir/name`.
+`install::replace(path, bytes)`:
+1. Creates a `tempfile::NamedTempFile` in the parent directory, so the rename stays on one filesystem.
+2. Writes the bytes, sets mode 0755, and calls `sync_all`.
+3. Calls `persist` over `path`, then syncs the directory, by opening it and calling `File::sync_all`.
 
-A failure drops the temporary file, which deletes it. When `dir` isn't writable, the error names `dir` and says to run holo as a user who can write to it. On Linux, renaming over a running binary is safe: the running process keeps the old file.
+A failure drops the temporary file, which deletes it. When the directory isn't writable, the error names it and says to run holo as a user who can write to it.
 
-- **holo's own target** is `std::env::current_exe()`. On Linux that is the real file after links, so a link in `PATH` keeps pointing at the new binary.
-- **A plugin's target** is `holo-<name>` in the same directory.
-
-### Plugin commands
-
-- **`add`:**
-  1. Checks the name with `is_plugin_name` and against the built-in names, then the repository rule.
-  2. Fails when the name is registered, or when `holo-<name>` already exists in the directory.
-  3. Installs the release, then calls `add_plugin` and `save`.
-  4. If saving fails, deletes the binary it just installed, so no unregistered file blocks a retry.
-- **`ls`** prints `name  repo  version` lines, aligned, on stdout.
-- **`rm`** deletes the binary, accepting that it's already missing (with an `info` line), then unregisters and saves.
-
-Only `add` and `update` write a plugin's binary, so holo never overwrites a file that it didn't install for a registered plugin.
+holo's own target is `std::env::current_exe()`. On Linux that reads `/proc/self/exe`, which is the real file after links. If another process replaced the file while holo ran, the path ends in ` (deleted)` or no longer exists. holo checks both, and then fails with "holo was replaced while this command ran; run `holo update` again". Renaming over a running binary is safe on Linux, because the running process keeps the old file.
 
 ### `holo update`
 
-- **Order.** holo first. An error for holo returns it, and the binary exits with 1, as for any command. Each plugin, in name order, then runs in its own step. An error is logged with `error!("plugin `<name>`: {err:#}")`, and holo moves on to the next plugin.
+- **Order.** holo first. An error for holo, or a rate limit, returns it, and the binary exits with 1. Each plugin then runs in name order, in its own step. An error is logged with `error!("plugin `<name>`: {err:#}")`, and holo moves on to the next plugin.
 - **Exit code.** `run_update` returns the exit code: 1 when any plugin failed, otherwise 0.
-- **Plugin versions.** After a plugin installs, holo calls `set_plugin_version` and saves once per plugin, so a later failure keeps the earlier updates recorded.
-- **`--check`.** It runs steps 1 and 2 only. It prints `<name>  <installed> -> <latest>`, or `<name>  <installed>  up to date`, in aligned columns.
-
-### Plugin lookup in holo's directory
-
-`crates/holo/src/plugin.rs` first checks whether `<dir of current_exe>/holo-<name>` exists, and runs that path. Otherwise it runs `holo-<name>` through `PATH` as today. A plugin installed by `holo plugin add` then runs even when holo's directory is not on `PATH`, and it wins over another copy on `PATH`.
+- **`--check`.** It runs the metadata step only.
 
 ### Complexity and errors
 
-The release flow is split at the numbered steps above, one function each, so every function stays below a cognitive complexity of 10. Every function returns `anyhow::Result` with context that names the repository, asset or path. Nothing calls `unwrap`, `expect` or `panic` outside tests.
+The release flow is split into one function per step: metadata, version decision, asset choice, download, checksum, extraction, install. That keeps every function below a cognitive complexity of 10. Every function returns `anyhow::Result` with context that names the repository, asset, plugin or directory. Nothing calls `unwrap`, `expect` or `panic` outside tests.
+
+### Musl build check
+
+`ring` compiles C and assembly, and `mise run ci` builds only for the host. A new task, `mise run build-musl`, runs `cargo build --locked --target x86_64-unknown-linux-musl -p holo` in the debug profile. `ci` depends on it, and CI runs it as a job. If the clean build needs a musl C compiler, such as `musl-gcc` from Debian's `musl-tools`, the CI and release workflows install it, and the README's developer section says so.
 
 ### Tests
 
 **Unit tests in `holo-update`:**
-- version parsing and order;
-- `SHA256SUMS` parsing;
+- versions and tags;
+- `SHA256SUMS`;
 - choosing assets;
-- taking the binary out of an archive built in the test, including `./holo`, a missing binary, and `../holo`, which must not be taken;
-- the same-origin and `http://` rules for redirects;
-- the atomic install into a temporary directory.
+- archive extraction, from archives built in the test;
+- the redirect rules;
+- `release.toml` and the four directory states;
+- `add` and `rm` staging, in a temporary directory;
+- the atomic install;
+- `Token`'s `Debug`.
 
-**End-to-end tests in `crates/holo/tests/cli.rs`.** A small HTTP/1.1 server, written in the test file on `std::net::TcpListener` in a thread, serves canned responses and records each request's path and headers. Two of them run on different ports: the API, and the asset storage that the API redirects downloads to.
+**End-to-end tests in `crates/holo/tests/cli.rs`:**
+- **Servers.** A small HTTP/1.1 server runs on `std::net::TcpListener` in a thread. It reads at most 16 KiB of request head, with a read timeout, answers with `Connection: close`, and records each request's path and headers. Two of them run on different ports, the API and the asset storage, and stop when the test drops them.
+- **Environment.** Every command gets a temporary `XDG_DATA_HOME`, and has the proxy variables removed.
+- **Self-update.** Tests that replace holo run a copy of the built `holo`. These copies are made once, in the same `OnceLock` that writes the fake programs, before any test spawns a process. That avoids the `ETXTBSY` race that the suite already documents.
+- **Archives.** A test archive holds a shell script as the binary, so a test can check that the new file is in place and runs.
+- **Read-only directory.** This test is skipped when a probe file can be written despite mode 0555, as when it runs as root.
 
-Each test copies the built `holo` into a temporary directory and runs the copy, so self-updates and installed plugins land there, never in `target/`. A test archive holds a shell script as the binary, so the tests can check that the new file is in place and runs.
+### Live check
+
+A 404 from `l3uddz/holo` proves TLS and certificate loading. A bogus token's 401 proves that the header reaches GitHub. A real private download and replacement can't be checked before the first release. #13 records that check on the test server, after `v0.1.0` and a later release exist, as the maintainer chose.
 
 ## Risks / Trade-offs
 
-- **The token in `holo env` reaches stacks and plugins** → documented. Environment variables, and a fine-grained read-only token, avoid it. Once `l3uddz/holo` is public, holo itself needs no token.
-- **GitHub API rate limit**, 60 requests an hour without a token → one request per repository per run, plus two downloads per update. That is well within the limit.
-- **No signature, only a checksum from the same release** → the checksum catches corruption, not a compromised repository. Signing stays a non-goal for now.
+- **A token in `holo env` reaches stacks and plugins** → documented, as accepted. The README recommends a token for each run.
+- **GitHub API rate limit**, 60 requests an hour per IP address without a token and 5,000 with one → one metadata request per repository per run, plus two downloads per update. A token stays recommended after the repositories are public.
+- **No signature, only a checksum from the same release** → the checksum catches corruption, not a compromised repository. Signing stays a non-goal.
 - **A binary on a read-only or root-owned path** can't update itself → the error names the directory. The README recommends installing holo in `~/.local/bin`.
+- **A plugin's data directory follows XDG** → a backup of the holo config (#17) doesn't include plugin binaries. They can be installed again from their repositories.
 
 ## Migration Plan
 
-None. `[plugins]` is new, and an older holo would reject it as an unknown key. That matters only when downgrading, which is not supported.
+None. Nothing existing changes on disk.

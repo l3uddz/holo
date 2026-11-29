@@ -6,18 +6,19 @@ holo is installed from GitHub releases (#14), but each update repeats the downlo
 
 ## What Changes
 
-- **`holo update`** checks the latest release of holo and of every registered plugin. Each one with a newer version is downloaded, checked against its release's `SHA256SUMS`, and replaced atomically: holo's own binary in place, and a plugin's binary in its install directory. `holo update --check` only reports what would change. The exit codes are: 0 when everything is current or updated, 1 on an error.
-- **`holo plugin add <name> <owner/repo>`** registers a plugin and installs its latest release. The binary goes into the directory that holds holo's own binary, as `holo-<name>`, and holo runs it from there first. `holo plugin ls` lists registered plugins with their installed versions. `holo plugin rm <name>` unregisters a plugin and removes the binary holo installed.
-- **The registry** is a new `[plugins]` table in holo's config file. It records each plugin's repository and installed version, as `[stacks]` records stacks.
+- **`holo update`** checks the latest release of holo and of every installed plugin. Each one with a newer version is downloaded, checked against its release's `SHA256SUMS`, and replaced atomically. `holo update --check` only reports what would change.
+- **`holo plugin add <name> <owner/repo>`** installs the latest release of `holo-<name>` from a repository. `holo plugin ls` lists the installed plugins with their versions. `holo plugin rm <name>` removes one.
+- **Managed plugins** live in their own directory, `~/.local/share/holo/plugins/<name>/` (under `XDG_DATA_HOME`). Each one holds the binary and a `release.toml` with its repository and version, so the binary and its record are in one place and the config file doesn't change. holo runs a managed plugin before looking on `PATH`. A `holo-<name>` that holo didn't install still runs from `PATH` as today.
 - **Releases.** holo talks to the GitHub REST API over HTTPS itself, with rustls and the system's CA certificates. Every repository must publish the format of #14: `<binary>-x86_64-unknown-linux-musl.tar.gz`, holding `<binary>`, plus `SHA256SUMS`, with names that are the same in every release.
-- **Token.** For private repositories, holo sends a GitHub token from `GITHUB_TOKEN` or `GH_TOKEN` in its environment, or from `GITHUB_TOKEN` stored with `holo env`. It never logs the token, never puts it in an error, and sends it only to the API origin (`https://api.github.com`). In particular, it drops the token when GitHub redirects a download to its asset storage.
-- **Versions** are compared as `vMAJOR.MINOR.PATCH`. A pre-release, or a tag that doesn't parse, is never installed.
+- **Token.** holo sends a GitHub token from `GITHUB_TOKEN` or `GH_TOKEN` in its environment, or from `GITHUB_TOKEN` stored with `holo env`. A token is needed for private repositories, and recommended for public ones, because GitHub allows 5,000 requests an hour with one and 60 without. holo's own requests send the token only to `https://api.github.com`, and drop it when GitHub redirects a download to its asset storage. holo never logs it or puts it in an error.
+- **Versions** are release tags of the form `vMAJOR.MINOR.PATCH`. Any other tag is never installed.
+- **Tests** point holo at a local server through `HOLO_GITHUB_API`. Only debug builds read it, so a release binary always talks to `https://api.github.com`.
 - **Dependencies:**
-  - `ureq` with rustls and `rustls-native-certs`, for HTTPS;
+  - `ureq` with rustls, the `ring` provider and `rustls-native-certs`, for HTTPS;
   - `flate2` and `tar`, for the archive;
   - `sha2`, for the checksum.
 
-  `deny.toml` allows ISC, the licence of `ring`, as the maintainer approved.
+  `deny.toml` allows ISC, the licence of `ring`, as the maintainer approved. CI also builds the static musl binary, because `ring` compiles C code.
 - **README:** a section on updating, plugin installation, and the token.
 
 ## Non-goals
@@ -26,26 +27,30 @@ holo is installed from GitHub releases (#14), but each update repeats the downlo
 - Other targets than `x86_64-unknown-linux-musl`, hosts other than GitHub, signing, and rollback.
 - Updating a plugin that wasn't installed through `holo plugin add`.
 - A downgrade, or pinning a version.
+- Locking against two updates at the same time. Every write is an atomic rename, so the last one wins.
 
 ## Capabilities
 
 ### New Capabilities
 
 - `updates`: `holo update` and `--check`, how releases are found, downloaded, checked and installed, and token handling.
-- `plugin-registry`: `holo plugin add`, `ls` and `rm`, and the `[plugins]` table.
+- `plugin-registry`: `holo plugin add`, `ls` and `rm`, and the managed plugins directory.
 
 ### Modified Capabilities
 
-- `cli`: the built-in commands gain `plugin` and `update`, so those names no longer reach a `holo-plugin` or `holo-update` plugin. holo also looks for `holo-<name>` in its own directory before `PATH`, so an installed plugin runs even when that directory is not on `PATH`.
+- `cli`:
+  - The built-in commands gain `plugin` and `update`, so those names no longer reach a `holo-plugin` or `holo-update` plugin.
+  - holo runs a managed plugin before looking on `PATH`.
+  - `holo update` can report one error for each plugin that failed.
 
 ## Compatibility
 
-Existing stacks and commands behave the same. The names `update` and `plugin` become built-in, so a plugin called `holo-update` or `holo-plugin` can no longer be run through holo. There are no users yet, so this needs no migration note.
+Existing stacks, commands and config files behave the same. The names `update` and `plugin` become built-in, so a plugin called `holo-update` or `holo-plugin` can no longer be run through holo. There are no users yet, so this needs no migration note.
 
 ## Impact
 
-- New crate `crates/holo-update`, for `holo update` and `holo plugin`: the GitHub client, archive and checksum handling, and atomic install.
-- `crates/holo-config`: the `[plugins]` table in the config file, with read, write and validation.
-- `crates/holo/src/main.rs`: the two commands. `crates/holo/src/plugin.rs`: the lookup in holo's own directory.
+- New crate `crates/holo-update`, for `holo update` and `holo plugin`: the GitHub client, archive and checksum handling, the plugins directory, and atomic install.
+- `crates/holo/src/main.rs`: the two commands. `crates/holo/src/plugin.rs`: the lookup of managed plugins.
 - `crates/holo/tests/cli.rs`: end-to-end tests against a local HTTP server started by the test, with no network.
+- `mise.toml` and `.github/workflows/ci.yml`: a musl build check.
 - `Cargo.toml`, `Cargo.lock`, `deny.toml`, `README.md`, `AGENTS.md`, and the specs `cli`, `updates` and `plugin-registry`.
