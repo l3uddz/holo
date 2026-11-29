@@ -62,8 +62,8 @@
 ## 5. Integration
 
 - [x] 5.1 Sync the delta specs into `openspec/specs/service-management` and `updates`, and run `openspec validate --all --strict`. Commit: `docs(openspec): sync the versioned templates specs`
-- [ ] 5.2 Run `mise run ci` on the final tree.
-- [ ] 5.3 Archive the change with `openspec archive versioned-templates --skip-specs --yes`, mark 5.2 and this task, and validate again. Commit: `docs(openspec): archive the versioned templates change`
+- [x] 5.2 Run `mise run ci` on the final tree.
+- [x] 5.3 Archive the change with `openspec archive versioned-templates --skip-specs --yes`, mark 5.2 and this task, and validate again. Commit: `docs(openspec): archive the versioned templates change`
 
 ## Workflow follow-up
 
