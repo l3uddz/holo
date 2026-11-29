@@ -1,0 +1,307 @@
+//! Managed plugins: each one is a directory `<name>` in the plugins
+//! directory, holding the binary `holo-<name>` and `release.toml` with the
+//! repository and version it came from. One rename creates or removes a
+//! plugin, so the binary and its record never disagree for long:
+//!
+//! - entries whose name starts with `.` are staging or removal leftovers, and
+//!   are ignored;
+//! - a directory with a valid record and an executable binary is installed;
+//! - anything else is broken, and `holo plugin rm` removes it.
+
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+
+use crate::release::Version;
+
+/// The record of an installed plugin.
+pub(crate) const RECORD: &str = "release.toml";
+
+/// Where managed plugins live: `$XDG_DATA_HOME/holo/plugins`, or
+/// `$HOME/.local/share/holo/plugins`. `None` when neither is set.
+pub(crate) fn dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        env(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let data = absolute("XDG_DATA_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))?;
+    Some(data.join("holo").join("plugins"))
+}
+
+/// The plugins directory of this process, or an error that says how to
+/// set one.
+pub(crate) fn require_dir() -> Result<PathBuf> {
+    dir(|name| std::env::var_os(name))
+        .context("cannot locate the plugins directory: set XDG_DATA_HOME or HOME")
+}
+
+/// Plugin names map to file names, so reject anything that could form a
+/// path.
+#[must_use]
+pub fn is_plugin_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('-')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+}
+
+/// Checks a repository as `owner/name`.
+pub(crate) fn check_repo(repo: &str) -> Result<()> {
+    let part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let valid = repo
+        .split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name));
+    ensure!(valid, "repository `{repo}` must be `owner/name`");
+    Ok(())
+}
+
+/// Where an installed plugin came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Installed {
+    pub(crate) repo: String,
+    pub(crate) version: Version,
+}
+
+impl Installed {
+    /// The contents of `release.toml`.
+    pub(crate) fn record(&self) -> String {
+        let mut table = toml::Table::new();
+        table.insert("repo".to_owned(), self.repo.clone().into());
+        table.insert("version".to_owned(), self.version.to_string().into());
+        table.to_string()
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let table: toml::Table = text.parse()?;
+        let field = |key: &str| {
+            table
+                .get(key)
+                .and_then(toml::Value::as_str)
+                .with_context(|| format!("`{key}` is missing or not a string"))
+        };
+        let repo = field("repo")?;
+        check_repo(repo)?;
+        let version = field("version")?;
+        let version =
+            Version::parse(version).with_context(|| format!("invalid version `{version}`"))?;
+        Ok(Self {
+            repo: repo.to_owned(),
+            version,
+        })
+    }
+}
+
+/// A managed plugin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum State {
+    Installed(Installed),
+    /// Why it is broken.
+    Broken(String),
+}
+
+/// The binary of plugin `name` in its directory.
+pub(crate) fn binary(plugin_dir: &Path, name: &str) -> PathBuf {
+    plugin_dir.join(format!("holo-{name}"))
+}
+
+/// The state of plugin `name` in `dir`, or `None` when it isn't there.
+pub(crate) fn read(dir: &Path, name: &str) -> Option<State> {
+    let plugin_dir = dir.join(name);
+    let meta = fs::symlink_metadata(&plugin_dir).ok()?;
+    if !meta.is_dir() {
+        return Some(State::Broken(format!(
+            "{} is not a directory",
+            plugin_dir.display()
+        )));
+    }
+    Some(match check(&plugin_dir, name) {
+        Ok(installed) => State::Installed(installed),
+        Err(err) => State::Broken(format!("{err:#}")),
+    })
+}
+
+fn check(plugin_dir: &Path, name: &str) -> Result<Installed> {
+    let record = plugin_dir.join(RECORD);
+    let text =
+        fs::read_to_string(&record).with_context(|| format!("cannot read {}", record.display()))?;
+    let installed =
+        Installed::parse(&text).with_context(|| format!("invalid {}", record.display()))?;
+    let binary = binary(plugin_dir, name);
+    let executable = fs::symlink_metadata(&binary)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0);
+    ensure!(
+        executable,
+        "{} is missing or not executable",
+        binary.display()
+    );
+    Ok(installed)
+}
+
+/// Every managed plugin in `dir`, in name order. A missing directory holds
+/// none.
+pub(crate) fn list(dir: &Path) -> Result<Vec<(String, State)>> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("cannot read {}", dir.display())),
+    };
+    let mut plugins = Vec::new();
+    for entry in entries {
+        let entry = entry.with_context(|| format!("cannot read {}", dir.display()))?;
+        let Some(name) = entry
+            .file_name()
+            .to_str()
+            .filter(|name| is_plugin_name(name))
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if let Some(state) = read(dir, &name) {
+            plugins.push((name, state));
+        }
+    }
+    plugins.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(plugins)
+}
+
+/// The binary to run for `holo <name>`: the managed plugin when one is
+/// installed, `None` when there is none.
+///
+/// # Errors
+///
+/// Returns an error when the plugin `name` is installed but broken.
+pub fn plugin_path(name: &str) -> Result<Option<PathBuf>> {
+    let Some(dir) = dir(|name| std::env::var_os(name)) else {
+        return Ok(None);
+    };
+    match read(&dir, name) {
+        None => Ok(None),
+        Some(State::Installed(_)) => Ok(Some(binary(&dir.join(name), name))),
+        Some(State::Broken(reason)) => Err(broken(name, &reason)),
+    }
+}
+
+/// The error for a broken plugin, with the way out.
+pub(crate) fn broken(name: &str, reason: &str) -> anyhow::Error {
+    anyhow!(
+        "plugin `{name}` is broken ({reason}); run `holo plugin rm {name}` and then `holo plugin add` again"
+    )
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Writes plugin `name` into `dir` with `record` and an executable
+    /// binary.
+    pub(crate) fn install(dir: &Path, name: &str, record: Option<&str>) {
+        let plugin_dir = dir.join(name);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let binary = binary(&plugin_dir, name);
+        fs::write(&binary, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(record) = record {
+            fs::write(plugin_dir.join(RECORD), record).unwrap();
+        }
+    }
+
+    const GOOD: &str = "repo = \"example/holo-backup\"\nversion = \"1.2.0\"\n";
+
+    #[test]
+    fn locates_the_plugins_directory() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        let both = env(&[("XDG_DATA_HOME", "/data"), ("HOME", "/home/u")]);
+        assert_eq!(dir(both), Some(PathBuf::from("/data/holo/plugins")));
+        let home = env(&[("XDG_DATA_HOME", ""), ("HOME", "/home/u")]);
+        assert_eq!(
+            dir(home),
+            Some(PathBuf::from("/home/u/.local/share/holo/plugins"))
+        );
+        let relative = env(&[("XDG_DATA_HOME", "data"), ("HOME", "/home/u")]);
+        assert_eq!(
+            dir(relative),
+            Some(PathBuf::from("/home/u/.local/share/holo/plugins"))
+        );
+        assert_eq!(dir(env(&[])), None);
+    }
+
+    #[test]
+    fn accepts_simple_names_only() {
+        for name in ["server", "docker2", "my-plugin", "my_plugin"] {
+            assert!(is_plugin_name(name), "{name}");
+        }
+        for name in ["", "-x", "../x", "a/b", "a b", "a.b", "é", ".hidden"] {
+            assert!(!is_plugin_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn checks_repositories() {
+        for repo in ["example/holo-backup", "a.b/c_d", "l3uddz/holo"] {
+            check_repo(repo).unwrap();
+        }
+        for repo in [
+            "example", "a/b/c", "../x", "./x", "a b/c", "/x", "x/", "a/..",
+        ] {
+            assert!(check_repo(repo).is_err(), "{repo}");
+        }
+    }
+
+    #[test]
+    fn round_trips_the_record() {
+        let installed = Installed::parse(GOOD).unwrap();
+        assert_eq!(installed.repo, "example/holo-backup");
+        assert_eq!(Installed::parse(&installed.record()).unwrap(), installed);
+    }
+
+    #[test]
+    fn reads_each_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        install(dir, "good", Some(GOOD));
+        install(dir, "norecord", None);
+        install(
+            dir,
+            "badrecord",
+            Some("repo = \"x\"\nversion = \"1.2.0\"\n"),
+        );
+        install(dir, "nobinary", Some(GOOD));
+        fs::remove_file(binary(&dir.join("nobinary"), "nobinary")).unwrap();
+        fs::write(dir.join("file"), "").unwrap();
+        install(dir, ".good.add-x", Some(GOOD));
+
+        assert!(matches!(read(dir, "good"), Some(State::Installed(_))));
+        assert_eq!(read(dir, "absent"), None);
+        let listed = list(dir).unwrap();
+        let names: Vec<_> = listed.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["badrecord", "file", "good", "nobinary", "norecord"]);
+        for (name, state) in &listed {
+            assert_eq!(
+                matches!(state, State::Installed(_)),
+                name == "good",
+                "{name}: {state:?}"
+            );
+        }
+        assert_eq!(list(&dir.join("missing")).unwrap(), Vec::new());
+    }
+}

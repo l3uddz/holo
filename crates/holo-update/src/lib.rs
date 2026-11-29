@@ -8,6 +8,8 @@
 
 mod github;
 mod install;
+mod plugins;
 mod release;
 
+pub use crate::plugins::{is_plugin_name, plugin_path};
 pub use crate::release::Version;

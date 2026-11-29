@@ -107,8 +107,32 @@ fn bins() -> &'static Path {
                 fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
             }
         }
+        write_managed(&root.join("managed"));
         root
     })
+}
+
+/// A data directory with the managed plugins `hello`, which shadows the
+/// `holo-hello` of the default fake programs, and `broken`, which has no
+/// `release.toml`.
+fn write_managed(data: &Path) {
+    let plugins = data.join("holo/plugins");
+    for (name, record) in [
+        (
+            "hello",
+            Some("repo = \"example/holo-hello\"\nversion = \"1.0.0\"\n"),
+        ),
+        ("broken", None),
+    ] {
+        let dir = plugins.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let binary = dir.join(format!("holo-{name}"));
+        fs::write(&binary, "#!/bin/sh\necho \"managed $*\"\n").unwrap();
+        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(record) = record {
+            fs::write(dir.join("release.toml"), record).unwrap();
+        }
+    }
 }
 
 struct Fixture {
@@ -160,7 +184,8 @@ impl Fixture {
             .env_clear()
             .env("PATH", path_with(&bins().join(self.bin)))
             .env("HOLO_TEST_DIR", self.tmp.path())
-            .env("HOLO_CONFIG", self.path("config.toml"));
+            .env("HOLO_CONFIG", self.path("config.toml"))
+            .env("XDG_DATA_HOME", self.path("data"));
         cmd
     }
 
@@ -454,13 +479,39 @@ fn external_plugin_receives_args_and_exit_code() {
 }
 
 #[test]
+fn managed_plugins_run_before_path() {
+    let fx = Fixture::new();
+    fx.holo()
+        .env("XDG_DATA_HOME", bins().join("managed"))
+        .args(["hello", "a"])
+        .assert()
+        .success()
+        .stdout("managed a\n");
+}
+
+#[test]
+fn broken_managed_plugins_fail_with_a_way_out() {
+    let fx = Fixture::new();
+    fx.holo()
+        .env("XDG_DATA_HOME", bins().join("managed"))
+        .arg("broken")
+        .assert()
+        .failure()
+        .stdout("")
+        .stderr(predicate::str::contains("plugin `broken` is broken"))
+        .stderr(predicate::str::contains("run `holo plugin rm broken`"));
+}
+
+#[test]
 fn unknown_or_unsafe_plugin_names_fail() {
     let fx = Fixture::new();
     fx.holo()
         .arg("nope")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no `holo-nope` on PATH"));
+        .stderr(predicate::str::contains(
+            "no built-in command, no installed plugin and no `holo-nope` on PATH",
+        ));
     fx.holo()
         .arg("../default/docker")
         .assert()

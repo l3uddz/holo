@@ -44,7 +44,7 @@
 
 ## 3. Plugins directory and lookup
 
-- [ ] 3.1 Add `plugins.rs`, as design.md describes, with `is_plugin_name` moved from `crates/holo/src/plugin.rs`. In `crates/holo/src/plugin.rs`, run a managed plugin first, fail for a broken one, and else use `PATH`. Update the unknown-command error and the help text in `main.rs`.
+- [x] 3.1 Add `plugins.rs`, as design.md describes, with `is_plugin_name` moved from `crates/holo/src/plugin.rs`. In `crates/holo/src/plugin.rs`, run a managed plugin first, fail for a broken one, and else use `PATH`. Update the unknown-command error and the help text in `main.rs`.
 
   Unit tests:
   - the directory: `XDG_DATA_HOME` set, empty, and unset, and neither it nor `HOME` set, which gives no plugins directory;

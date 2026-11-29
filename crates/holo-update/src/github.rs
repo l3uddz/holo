@@ -567,7 +567,11 @@ mod tests {
         assert!(err.to_string().contains("token is expired"), "{err}");
         let err = status_error(500, &none, "a/b", true, now).unwrap();
         assert_eq!(err.to_string(), "GitHub answered 500 for a/b");
+    }
 
+    #[test]
+    fn stops_on_rate_limits() {
+        let now = UNIX_EPOCH + Duration::from_secs(1_000);
         let used_up = headers(&[
             ("x-ratelimit-remaining", "0"),
             ("x-ratelimit-reset", "1500"),

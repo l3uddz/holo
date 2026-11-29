@@ -1,7 +1,8 @@
 //! `holo`: an extensible server management CLI.
 //!
 //! Built-in subcommands are compiled in. Any other subcommand `holo <name>`
-//! runs an external plugin, `holo-<name>`, found on `PATH`.
+//! runs an external plugin, `holo-<name>`: the one installed with
+//! `holo plugin add`, or else the one found on `PATH`.
 
 mod plugin;
 
@@ -21,7 +22,7 @@ use tracing::level_filters::LevelFilter;
     name = "holo",
     version,
     about = "Extensible server management CLI",
-    after_help = "Other commands run the `holo-<name>` plugin from PATH, e.g. `holo foo` runs `holo-foo`."
+    after_help = "Other commands run the `holo-<name>` plugin, e.g. `holo foo` runs `holo-foo`: the one installed with `holo plugin add`, or else the one on PATH."
 )]
 struct Cli {
     #[command(flatten)]

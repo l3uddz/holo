@@ -378,6 +378,7 @@ dependencies = [
  "clap-verbosity-flag",
  "holo-config",
  "holo-docker",
+ "holo-update",
  "predicates",
  "tempfile",
  "tracing",
@@ -422,6 +423,7 @@ dependencies = [
  "sha2",
  "tar",
  "tempfile",
+ "toml",
  "tracing",
  "ureq",
 ]
