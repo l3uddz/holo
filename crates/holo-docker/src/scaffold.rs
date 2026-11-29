@@ -47,7 +47,7 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 3,
+            Self::Dockflare => 4,
         }
     }
 
@@ -346,8 +346,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                3,
-                "b62d6d34edb638d83494833dc18913733a62255d698d18ff028b7382d55d6936"
+                4,
+                "c1ef45e51f0f0bcc1969e0c4dde9fdfe566c4969143d8d5aee735d70b01a6dd4"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -496,15 +496,15 @@ mod tests {
     }
 
     #[test]
-    fn dockflare_template_ships_the_ui_route_turned_off() {
+    fn dockflare_template_ships_a_public_ui_route() {
         let text = dockflare("dockflare");
         assert_eq!(
             entries(service_block(&text, "dockflare"), "labels"),
             [
-                "dockflare.enable: \"false\"",
-                "dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}\"",
+                "dockflare.enable: \"true\"",
+                "dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}\"",
                 "dockflare.service: \"http://dockflare:5000\"",
-                "dockflare.access.groups: \"authenticated-default\""
+                "dockflare.access.groups: \"public-default-bypass\""
             ]
         );
         assert!(!text.contains("HOLO_DOCKFLARE_PRIVATE_GROUP"));

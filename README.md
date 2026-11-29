@@ -483,14 +483,14 @@ Setup:
 
 1. In the Cloudflare dashboard, create a tunnel (Zero Trust > Networks >
    Tunnels, connector type cloudflared). Keep its token and its tunnel ID.
-2. Create the service and store both values. `holo env set` asks for each one
-   without echoing it:
+2. Set the domain, create the service, and store both values. `holo env set`
+   asks for each one without echoing it:
 
    ```sh
+   holo config set public_domain example.com
    holo docker new core dockflare --template dockflare
    holo env set TUNNEL_TOKEN
    holo env set TUNNEL_ID
-   holo config set public_domain example.com
    ```
 
 3. Make `${HOLO_DATA_DIR}/dockflare` owned by `uid`:`gid`. holo creates a
@@ -504,8 +504,15 @@ Setup:
    Dockflare, and you type your Cloudflare API token into it. The wizard
    listens on `127.0.0.1:5000` on the host only. From another machine, use
    `ssh -L 5000:127.0.0.1:5000 <host>` and open `http://127.0.0.1:5000`.
-   After the wizard, reach the UI
-   [through the tunnel](#reaching-the-ui-through-the-tunnel).
+   Once the wizard has your Cloudflare API token, Dockflare publishes the UI
+   at `https://dockflare.example.com`, behind its own login
+   ([the UI route](#reaching-the-ui-through-the-tunnel)).
+
+**The domain is required.** Dockflare publishes routes under
+`public_domain`, its own UI among them. `holo docker new --template
+dockflare` refuses to create the service until `public_domain` is set. If
+you unset it later, `holo docker up`, `config` and `down` stop for the whole
+stack, with a hint that names `holo config set public_domain`.
 
 **The variables are required.** Until `TUNNEL_TOKEN` and `TUNNEL_ID` are both
 stored, `holo docker up`, `config` and `down` stop for the whole stack, with
@@ -548,11 +555,16 @@ expect the Cloudflare Access login.
 
 #### Reaching the UI through the tunnel
 
-On a headless host, this is the usual way to reach Dockflare's UI after the
-setup wizard. The template has a route for it at `<name>.<public_domain>`,
-such as `dockflare.example.com`. The route is off until you turn it on.
-`holo docker access` turns it on behind Cloudflare Access, through the
-Cloudflare API, and then checks that Cloudflare asks for a login:
+After the setup wizard, this is the way to reach Dockflare's UI. The
+template turns on a route for it at `<name>.<public_domain>`, such as
+`dockflare.example.com`. The route uses the Access group
+`public-default-bypass`, so anyone can reach Dockflare's own login page,
+and only Dockflare's username and password protect the UI. Nothing else is
+needed.
+
+To make the route private, put it behind Cloudflare Access.
+`holo docker access` does that through the Cloudflare API, and then checks
+that Cloudflare asks for a login:
 
 ```sh
 holo env set CLOUDFLARE_API_TOKEN
@@ -653,28 +665,25 @@ safe backstop, and checks everything again.
 
 **Doing it by hand.** Without the command:
 
-1. Set `public_domain`. Without it, the route's hostname ends in
-   `.public-domain-unset.invalid`, which matches no zone.
-2. In Cloudflare Zero Trust (Access > Applications), add a self-hosted
+1. In Cloudflare Zero Trust (Access > Applications), add a self-hosted
    application for `*.example.com` that admits only you. This is the
    backstop described above. The wildcard covers one level only, so
    `dockflare.example.com` but not `a.b.example.com`. Do not give Dockflare
    a wildcard route for `*.example.com`, because Dockflare would then take
    over this application.
-3. In the same list, check that no other application covers
+2. In the same list, check that no other application covers
    `dockflare.example.com` or one of its paths. A more specific application
    wins over the wildcard, so one that bypasses Access would open the UI.
-4. In Dockflare's UI, check that the Access group `authenticated-default`
-   exists and admits your email address. The template's route uses that
-   group unless you set other labels.
-5. Turn the route on:
+3. In Dockflare's UI, check that the Access group `authenticated-default`
+   exists and admits your email address.
+4. Give the route that group:
 
    ```sh
-   holo docker override dockflare --label dockflare.enable=true
+   holo docker override dockflare --label dockflare.access.groups=authenticated-default
    holo docker up
    ```
 
-6. Open `https://dockflare.example.com` in a private browser window. You must
+5. Open `https://dockflare.example.com` in a private browser window. You must
    get the Cloudflare Access login first, and the Dockflare UI only after you
    log in. If you get the Dockflare UI without a login, stop the route at
    once (below).
@@ -687,7 +696,7 @@ route does not use `dockflare_private_group`, so changing that preference
 never changes who reaches Dockflare's UI.
 
 **Turning it off.** Run
-`holo docker override dockflare --unset-label dockflare.enable` and
+`holo docker override dockflare --label dockflare.enable=false` and
 `holo docker up`. Dockflare removes the route only after its grace period,
 which the setup wizard sets (8 hours unless you change it). Until then the
 route stays up, with its Access application.
@@ -703,7 +712,7 @@ period ends.
    configuration lives in Cloudflare. Leave Dockflare stopped until step 3 is
    done.
 2. Turn the label off with
-   `holo docker override dockflare --unset-label dockflare.enable`.
+   `holo docker override dockflare --label dockflare.enable=false`.
 3. In Cloudflare Zero Trust (Access > Applications), make sure that
    `dockflare.example.com` asks for a login: find the application that covers
    it or one of its paths, and fix or delete one that bypasses Access or
@@ -722,8 +731,9 @@ label, and never puts Dockflare on `tunnel_network`. Do not add
 
 **Security notes:**
 
-- Never turn off Dockflare's own password login. Access is a second layer,
-  not the only one. The UI holds your Cloudflare API token, and it can read
+- Never turn off Dockflare's own password login. On the template's public
+  route it is the only protection, and behind Access it is the second
+  layer. The UI holds your Cloudflare API token, and it can read
   every container's environment through the socket proxy.
 - Keep the wildcard Access application for `*.example.com`. It is the
   backstop for any route that ends up without its own Access application. Dockflare's
@@ -795,12 +805,31 @@ this. Keep the group the same on every host that shares it.
 service-token rules are refused; the template's data directory must stay
 bound to `/app/data`, and `STATE_FILE_PATH` must not be set.
 
+#### Updating from template version 3
+
+`holo update` rewrites an unedited version 3 file to version 4. Version 4
+turns the UI route on and makes it public, behind Dockflare's own login.
+What the next `holo docker up` does depends on `compose.local.yml`:
+
+- **No route labels.** The route goes up at `dockflare.<public_domain>` with
+  `public-default-bypass`. To keep it off, first run
+  `holo docker override dockflare --label dockflare.enable=false`.
+- **Only `dockflare.enable: "true"`**, from the steps of version 3 that
+  turned the route on by hand. The route moves from `authenticated-default`
+  to `public-default-bypass`, so it becomes public. To keep it private, first
+  run
+  `holo docker override dockflare --label dockflare.access.groups=authenticated-default`.
+- **Labels from `holo docker access`.** They set the policy and win over the
+  template's, so the route stays as it is.
+- **`public_domain` unset.** `holo docker up`, `config` and `down` stop for
+  the whole stack until you run `holo config set public_domain <domain>`.
+
 #### Updating from template version 2
 
-`holo update` rewrites an unedited version 2 file to version 3. The next
-`holo docker up` recreates Dockflare and cloudflared, so every tunnel route
-drops for a moment while cloudflared restarts. The UI route stays off, and
-Dockflare keeps its data. A service without overrides needs nothing else.
+`holo update` rewrites an unedited version 2 file to the current version,
+so the notes for version 3 above apply too. The next `holo docker up`
+recreates Dockflare and cloudflared, so every tunnel route drops for a moment
+while cloudflared restarts. Dockflare keeps its data.
 
 Before the first `holo docker up` with version 3, check these cases, which
 need a hand-written override or tunnel rule:

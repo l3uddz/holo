@@ -17,14 +17,16 @@
 #      this whole stack with that hint. After removing one, store any value
 #      again before `holo docker down`.
 #   3. holo config set public_domain <domain>
+#      The UI's route below needs it, so without it `holo docker up`,
+#      `config` and `down` stop for this whole stack.
 #   4. Make ${HOLO_DATA_DIR}/__NAME__ writable by uid:gid, also after a
 #      restore: chown -R <uid>:<gid> <data_dir>/__NAME__
 # Then run `holo docker up` and finish the setup wizard right away at
 # http://127.0.0.1:5000 on this host, for example through
 # `ssh -L 5000:127.0.0.1:5000 <host>`. Whoever reaches it first sets up
-# Dockflare, and you type your Cloudflare API token into it. After the
-# wizard, reach the UI through the tunnel behind Cloudflare Access; see the
-# labels of the __NAME__ service below.
+# Dockflare, and you type your Cloudflare API token into it. Once it has the
+# token, Dockflare publishes the UI at https://__NAME__.<public_domain>; see
+# the labels of the __NAME__ service below.
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, attaches
 # cloudflared to the tunnel network (`holo config get tunnel_network`), and
@@ -40,21 +42,22 @@ services:
     restart: "unless-stopped"
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
-    # A tunnel route to this UI, behind Cloudflare Access, and off until you
-    # turn it on. It needs `holo config set public_domain <domain>`, a
-    # wildcard Access application for the zone in Cloudflare, and the Access
-    # group authenticated-default in Dockflare. Make the Access checks in the
-    # README's "Reaching the UI through the tunnel" first, then run:
-    #   holo docker override __NAME__ --label dockflare.enable=true
+    # A public tunnel route to this UI at __NAME__.<public_domain>, behind
+    # Dockflare's own login page and no Cloudflare Access: the Access group
+    # public-default-bypass lets everyone through to that login. To put the
+    # route behind Cloudflare Access, run
+    # `holo docker access __NAME__ --email <you>`, or set these labels in
+    # compose.local.yml. To turn the route off:
+    #   holo docker override __NAME__ --label dockflare.enable=false
     #   holo docker up
     # holo plans no route for it and never puts this service on the tunnel
     # network: Dockflare reads these labels itself, and cloudflared reaches
     # the UI over __NAME___egress.
     labels:
-      dockflare.enable: "false"
-      dockflare.hostname: "__NAME__.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}"
+      dockflare.enable: "true"
+      dockflare.hostname: "__NAME__.${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}"
       dockflare.service: "http://__NAME__:5000"
-      dockflare.access.groups: "authenticated-default"
+      dockflare.access.groups: "public-default-bypass"
     environment:
       TZ: "${HOLO_TIMEZONE:-UTC}"
       USE_EXTERNAL_CLOUDFLARED: "true"
@@ -67,9 +70,8 @@ services:
         source: "${HOLO_DATA_DIR}/__NAME__"
         target: "/app/data"
     ports:
-      # The setup wizard and UI, on this host only. Bind it more widely in
-      # compose.local.yml only after the wizard is done, or turn on the
-      # tunnel route in the labels above.
+      # The setup wizard and UI, on this host only. After the wizard, use
+      # the tunnel route in the labels above.
       - target: "5000"
         published: "5000"
         host_ip: "127.0.0.1"

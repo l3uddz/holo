@@ -224,33 +224,45 @@ The `<name>` service SHALL publish container port 5000 on host port 5000 at `127
 
 ### Requirement: Dockflare UI route
 
-The `<name>` service SHALL carry Dockflare's route labels with the route turned off: `dockflare.enable: "false"`, `dockflare.hostname: "<name>.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}"`, `dockflare.service: "http://<name>:5000"`, and `dockflare.access.groups: "authenticated-default"`, whatever `dockflare_private_group` is. The user turns the route on by setting `dockflare.enable` to `true` in `compose.local.yml`.
+The `<name>` service SHALL carry Dockflare's route labels with the route turned on and public: `dockflare.enable: "true"`, `dockflare.hostname: "<name>.${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}"`, `dockflare.service: "http://<name>:5000"`, and `dockflare.access.groups: "public-default-bypass"`, whatever `dockflare_public_group` is. `holo docker new --template dockflare` SHALL fail, and create nothing, while `public_domain` is unset.
 
 #### Scenario: New service
 
+- **GIVEN** `public_domain` is `example.com`
 - **WHEN** the user runs `holo docker new core dockflare --template dockflare`
-- **THEN** the `dockflare` service in `core/dockflare/compose.yml` has the label `dockflare.enable: "false"`
-- **AND** it has the labels `dockflare.hostname: "dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}"`, `dockflare.service: "http://dockflare:5000"`, and `dockflare.access.groups: "authenticated-default"`
+- **THEN** the `dockflare` service in `core/dockflare/compose.yml` has the label `dockflare.enable: "true"`
+- **AND** it has the labels `dockflare.hostname: "dockflare.${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}"`, `dockflare.service: "http://dockflare:5000"`, and `dockflare.access.groups: "public-default-bypass"`
 
 #### Scenario: Host without a public domain
 
-- **GIVEN** `public_domain` is unset, so `HOLO_PUBLIC_DOMAIN` is not in Compose's environment, and `TUNNEL_TOKEN` and `TUNNEL_ID` are stored
-- **WHEN** the user runs `holo docker config` for a stack with `core/dockflare`
-- **THEN** the configuration is valid
-- **AND** the `dockflare` service resolves with `dockflare.enable: "false"` and `dockflare.hostname: "dockflare.public-domain-unset.invalid"`
+- **GIVEN** `public_domain` is unset
+- **WHEN** the user runs `holo docker new core dockflare --template dockflare`
+- **THEN** holo fails with an error that names `holo config set public_domain`
+- **AND** `core/dockflare` does not exist
 
 #### Scenario: Route turned on
 
-- **GIVEN** `public_domain` is `example.com`, and `dockflare_private_group` is `authenticated-sso`
-- **WHEN** the user runs `holo docker override dockflare --label dockflare.enable=true`
+- **GIVEN** `public_domain` is `example.com`, and `dockflare_public_group` is `public-sso`
+- **WHEN** the user runs `holo docker config` for a stack with `core/dockflare` and no `compose.local.yml`
+- **THEN** the `dockflare` service resolves with `dockflare.enable: "true"`, `dockflare.hostname: "dockflare.example.com"`, `dockflare.service: "http://dockflare:5000"`, and `dockflare.access.groups: "public-default-bypass"`
+
+#### Scenario: Domain unset later
+
+- **GIVEN** the stack has `core/dockflare`, `TUNNEL_TOKEN` and `TUNNEL_ID` are stored, and `public_domain` is unset
+- **WHEN** the user runs `holo docker config`
+- **THEN** Compose fails with the hint `run holo config set public_domain <domain>`
+
+#### Scenario: Route made private
+
+- **GIVEN** `public_domain` is `example.com`
+- **WHEN** the user runs `holo docker override dockflare --label dockflare.access.groups=authenticated-default`
 - **THEN** the `dockflare` service resolves with `dockflare.enable: "true"`, `dockflare.hostname: "dockflare.example.com"`, `dockflare.service: "http://dockflare:5000"`, and `dockflare.access.groups: "authenticated-default"`
 
 #### Scenario: Login before the UI
 
-- **GIVEN** the route is turned on, the stack is up, and Cloudflare Access protects `dockflare.example.com`, through the application that Dockflare creates for `authenticated-default` or a wildcard application for `*.example.com`
-- **WHEN** a browser without a Cloudflare Access session opens `https://dockflare.example.com`
-- **THEN** it gets the Cloudflare Access login, not the Dockflare UI
-- **AND** after a login with an identity that the policy admits, it gets the Dockflare UI
+- **GIVEN** the stack is up and the setup wizard is done
+- **WHEN** a browser opens `https://dockflare.example.com`
+- **THEN** it gets Dockflare's own login page, and the Dockflare UI only after a login
 
 ### Requirement: Dockflare template networks
 
@@ -341,12 +353,13 @@ The template SHALL take the tunnel token from the variable `TUNNEL_TOKEN` and th
 
 ### Requirement: Next steps after a Dockflare template
 
-After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`, set `public_domain`, make `${HOLO_DATA_DIR}/<name>` writable by `uid`, run `holo docker up`, open the setup wizard at `127.0.0.1:5000` through an SSH tunnel, and optionally turn on the UI route with `holo docker access <name> --email <you>`. The lines SHALL name no value.
+After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set`, make `${HOLO_DATA_DIR}/<name>` writable, run `holo docker up`, open the setup wizard at `127.0.0.1:5000` through an SSH tunnel, then use the UI at `https://<name>.<public_domain>`, and optionally run `holo docker access <name> --email <you>`. The lines SHALL name no secret.
 
 #### Scenario: Created from the template
 
+- **GIVEN** `public_domain` is `example.com`
 - **WHEN** the user runs `holo docker new core dockflare --template dockflare`
-- **THEN** stderr holds `info` lines that name `holo env set TUNNEL_TOKEN`, `holo env set TUNNEL_ID`, `holo config set public_domain`, and `holo docker up`
+- **THEN** stderr holds `info` lines that name `holo env set TUNNEL_TOKEN`, `holo env set TUNNEL_ID`, `holo docker up`, and `https://dockflare.example.com`
 - **AND** an `info` line names `holo docker access dockflare --email`
 
 ### Requirement: Socket proxy user

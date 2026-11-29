@@ -1369,23 +1369,36 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 #[test]
 fn docker_new_creates_a_service_from_the_dockflare_template() {
     let fx = Fixture::new();
-    fx.holo()
-        .args([
+    let new = || {
+        let mut cmd = fx.holo();
+        cmd.args([
             "docker",
             "new",
             "core",
             "dockflare",
             "--template",
             "dockflare",
-        ])
+        ]);
+        cmd
+    };
+    new()
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holo config set public_domain"));
+    assert!(!fx.path("stack/core/dockflare").exists());
+
+    fx.set("public_domain", "example.com");
+    new()
         .assert()
         .success()
         .stderr(predicate::str::contains("created "))
         .stderr(predicate::str::contains("holo env set TUNNEL_TOKEN"))
         .stderr(predicate::str::contains("holo env set TUNNEL_ID"))
-        .stderr(predicate::str::contains("holo config set public_domain"))
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("127.0.0.1:5000"))
+        .stderr(predicate::str::contains(
+            "https://dockflare.example.com: public, behind Dockflare's own login",
+        ))
         .stderr(predicate::str::contains(
             "`holo docker access dockflare --email <you>`, with `--group <id>`",
         ));
