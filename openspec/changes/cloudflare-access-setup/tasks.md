@@ -60,7 +60,7 @@
 
 ## 3. Plan of the access setup
 
-- [ ] 3.1 Add `crates/holo-docker/src/access_plan.rs`, with these pure
+- [x] 3.1 Add `crates/holo-docker/src/access_plan.rs`, with these pure
   functions:
   - email validation and `mask_email`;
   - provider selection;

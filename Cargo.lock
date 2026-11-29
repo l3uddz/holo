@@ -420,6 +420,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "holo-cloudflare",
  "holo-config",
  "rustix",
  "serde_json",

@@ -8,6 +8,11 @@
 //! exported as `HOLO_*` variables. Stacks can be registered by name, so one
 //! command can target a stack from anywhere, or every stack at once.
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "holo docker access uses it from the next commit")
+)]
+mod access_plan;
 mod compose;
 mod deploy;
 mod dotenv;
