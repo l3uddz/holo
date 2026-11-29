@@ -4,6 +4,7 @@ An extensible server management CLI, written in Rust.
 
 ```sh
 holo config set public_domain example.com   # host preferences
+holo env set TUNNEL_TOKEN                   # a key setting, asked for without echo
 holo docker new app whoami --image traefik/whoami:v1.10   # add a service
 holo docker up                              # deploy the stack you are in
 holo stack add ~/stacks/media               # register a stack by name
@@ -24,7 +25,8 @@ From a checkout: `mise run install` (or `cargo install --path crates/holo --lock
 Logs go to stderr at `info` by default, with a line for each step. `-v` adds
 debug output (every command holo runs), `-vv` adds trace output (exported
 variables), and `-q` shows warnings and errors only. Command output such as
-`holo docker ls` goes to stdout.
+`holo docker ls` goes to stdout. Trace output masks the value of every
+variable that is not a `HOLO_*` preference.
 
 ## Host preferences: `holo config`
 
@@ -60,6 +62,45 @@ plugins) receives them as the variables above. A non-empty variable that is
 already set in the environment overrides the file everywhere, including holo's
 own use of `data_dir`, so `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
 works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
+
+## Key settings: `holo env`
+
+Some services need settings that only you have, such as a tunnel token. Store
+them with `holo env` instead of editing files:
+
+```sh
+holo env set TUNNEL_TOKEN            # asks for the value without echoing it
+printf '%s' "$TOKEN" | holo env set TUNNEL_TOKEN   # or reads it from stdin
+holo env                             # list names with masked values
+holo env get TUNNEL_TOKEN            # print one value in full
+holo env unset TUNNEL_TOKEN
+holo env path
+```
+
+- **Where values live:** in `env.toml` next to the config file, with mode
+  0600. holo warns when other users can read the file. Keep values out of
+  `holo env set NAME VALUE` for secrets, since the shell history keeps them.
+- **Names:** host-wide, one value for every stack. A name uses uppercase
+  letters, digits and `_`. Names that would change holo, Docker or how
+  programs start are refused: the prefixes `HOLO_` (use `holo config`),
+  `COMPOSE_`, `DOCKER_`, `BUILDKIT_`, `LC_` and `LD_`, and `PATH`, `HOME`,
+  `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG`, `TERM`, `BASH_ENV` and
+  `ENV`.
+- **Masking:** outside `holo env get`, a value shows as its first and last
+  character with eight `*` between, such as `a********z`, or as `********`
+  when it has eight characters or fewer.
+- **Use in a stack:** every `docker` command and plugin that holo runs
+  receives the stored variables, so a Compose file reads
+  `${TUNNEL_TOKEN:?run holo env set TUNNEL_TOKEN}`. A non-empty variable in
+  holo's own environment wins, so `TUNNEL_TOKEN=other holo docker config` works
+  for one run.
+- **The stack's `.env`:** stays for extra or advanced settings. A stored
+  variable wins over the same name in `.env`, because Compose prefers the
+  variables it receives. A stack can keep its own `.env` value for a name that
+  neither `holo env` nor the environment sets.
+- **Output holo does not control:** holo masks values in its own output only.
+  `docker` commands such as `up` print their own output, and plugins receive
+  the full values.
 
 ## Docker stacks: `holo docker`
 
@@ -127,15 +168,23 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
   as a file mount, so only its parent directory is created.
-- **GHCR login.** When `GHCR_TOKEN` is set in the stack's `.env` (or the
-  environment), holo runs `docker login ghcr.io` as `GHCR_USER` (default: the
-  current user), passing the token on stdin.
+- **GHCR login.** When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io`
+  as `GHCR_USER` (default: the current user), passing the token on stdin and
+  showing the user masked. Each of the two names takes the first non-empty
+  value from holo's environment, then `holo env`, then the stack's `.env`, so
+  `holo env set GHCR_TOKEN` is enough. An empty variable in the environment
+  falls through to the next source here, while a Compose file that reads
+  `${GHCR_TOKEN}` sees it as empty.
+- **Variables in two places.** `up` and `config` warn about each name that
+  `holo env` stores and the stack's `.env` also sets, and say which value
+  `docker compose` uses. `config` reads `.env` only when variables are stored,
+  and `down` never reads it.
 - **Secrets.** holo never prints `docker compose config` output, discards its
   diagnostics during bind-mount inspection, and never shows unparsable `.env`
   lines. `holo docker config` passes Compose's own error messages through so
   you can fix them; like `docker compose` itself, those can quote values.
 - **Variables.** Compose files and `.env` files can use the `HOLO_*`
-  preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
+  preferences and the variables stored with `holo env`, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
 
 ### Adding a service: `holo docker new`

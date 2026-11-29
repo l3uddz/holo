@@ -1,6 +1,6 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -9,6 +9,7 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::compose;
+use crate::dotenv;
 use crate::exec::Cmd;
 use crate::ghcr::Credentials;
 use crate::ingress::{self, Plan, Settings};
@@ -27,6 +28,8 @@ pub(crate) struct Deployment<'a> {
     /// Service names that another registered stack also uses, each with
     /// the name of that stack.
     elsewhere: BTreeMap<String, String>,
+    /// Names of the variables stored with `holo env`.
+    variables: Vec<String>,
 }
 
 /// The preferences tunnel routes depend on.
@@ -60,6 +63,43 @@ impl<'a> Deployment<'a> {
             network: config.docker_network().to_owned(),
             ingress: IngressPrefs::new(config),
             elsewhere: stacks::services_elsewhere(config, stack),
+            variables: config.variable_names().map(str::to_owned).collect(),
+        }
+    }
+
+    fn env_file(&self) -> PathBuf {
+        self.stack.root().join(".env")
+    }
+
+    /// Warns about each stored variable that the stack's `.env` also sets,
+    /// naming the source `docker compose` uses. Never logs a value.
+    fn warn_about_env_conflicts(&self, dotenv: &HashMap<String, String>) {
+        for name in self
+            .variables
+            .iter()
+            .filter(|name| dotenv.contains_key(*name))
+        {
+            let source = if in_environment(name) {
+                "holo's environment"
+            } else {
+                "holo env"
+            };
+            warn!(
+                "{name} is set by holo env and in {}; docker compose uses the value from {source}",
+                self.env_file().display()
+            );
+        }
+    }
+
+    /// `config` reads `.env` only to compare it with stored variables, so
+    /// it skips the file without any, and only warns when it cannot read it.
+    fn check_env_file(&self) {
+        if self.variables.is_empty() {
+            return;
+        }
+        match dotenv::read(&self.env_file()) {
+            Ok(values) => self.warn_about_env_conflicts(&values),
+            Err(err) => warn!("not checking .env for variables that holo env also sets: {err:#}"),
         }
     }
 
@@ -82,10 +122,12 @@ impl<'a> Deployment<'a> {
     /// prunes.
     pub(crate) fn up(&self) -> Result<()> {
         self.warn_about_duplicates()?;
+        let dotenv = dotenv::read(&self.env_file())?;
+        self.warn_about_env_conflicts(&dotenv);
         self.generate()?;
         let tunnel = self.prepare_host()?;
         self.ensure_networks(tunnel)?;
-        self.login()?;
+        self.login(&dotenv)?;
 
         info!("pulling images");
         self.compose(["pull"])?;
@@ -115,6 +157,7 @@ impl<'a> Deployment<'a> {
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
         self.warn_about_duplicates()?;
+        self.check_env_file();
         self.generate()?;
 
         info!("validating configuration");
@@ -274,21 +317,38 @@ impl<'a> Deployment<'a> {
         compose::parse_config(&json)
     }
 
-    fn login(&self) -> Result<()> {
-        let env_file = self.stack.root().join(".env");
-        let env = |key: &str| std::env::var(key).ok();
+    /// Logs in to GHCR with credentials from the environment, `holo env`, or
+    /// the stack's parsed `.env`, in that order.
+    fn login(&self, dotenv: &HashMap<String, String>) -> Result<()> {
+        let vars = |key: &str| {
+            std::env::var(key)
+                .ok()
+                .filter(|value| !value.is_empty())
+                .or_else(|| self.exported(key))
+        };
         let current_user = || {
             let user = Cmd::new("id", ["-un"]).output(self.stack.root()).ok()?;
             Some(user.trim().to_owned())
         };
 
-        let Some(credentials) = Credentials::resolve(&env_file, env, current_user)? else {
+        let Some(credentials) = Credentials::resolve(dotenv, vars, current_user)? else {
             info!("GHCR_TOKEN not set; skipping GHCR login");
             return Ok(());
         };
 
-        info!("logging in to ghcr.io as {}", credentials.user());
+        info!(
+            "logging in to ghcr.io as {}",
+            holo_config::mask(credentials.user())
+        );
         self.run(credentials.login_command())
+    }
+
+    /// The value holo passes to child processes as `name`, if any.
+    fn exported(&self, name: &str) -> Option<String> {
+        self.env
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.clone())
     }
 
     fn compose<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Result<()> {
@@ -298,6 +358,11 @@ impl<'a> Deployment<'a> {
     fn run(&self, cmd: Cmd) -> Result<()> {
         cmd.envs(&self.env).run(self.stack.root())
     }
+}
+
+/// Whether holo's own environment sets `name` to a non-empty value.
+fn in_environment(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 /// Logs each route, each problem, and a missing domain once.

@@ -14,6 +14,8 @@ pub(crate) struct Cmd {
     args: Vec<String>,
     envs: Vec<(String, String)>,
     stdin: Option<String>,
+    /// Indexes of arguments that logs and errors show masked.
+    secret_args: Vec<usize>,
 }
 
 impl Cmd {
@@ -27,11 +29,18 @@ impl Cmd {
             args: args.into_iter().map(Into::into).collect(),
             envs: Vec::new(),
             stdin: None,
+            secret_args: Vec::new(),
         }
     }
 
     pub(crate) fn envs(mut self, envs: &[(String, String)]) -> Self {
         self.envs.extend_from_slice(envs);
+        self
+    }
+
+    /// Shows argument `index` masked wherever the command is displayed.
+    pub(crate) fn secret_arg(mut self, index: usize) -> Self {
+        self.secret_args.push(index);
         self
     }
 
@@ -91,7 +100,7 @@ impl Cmd {
     fn spawn(&self, command: &mut Command) -> Result<Child> {
         debug!("running `{self}`");
         for (name, value) in &self.envs {
-            trace!("  with {name}={value}");
+            trace!("  with {name}={}", holo_config::shown(name, value));
         }
         command.spawn().map_err(|err| {
             if err.kind() == ErrorKind::NotFound {
@@ -106,8 +115,12 @@ impl Cmd {
 impl fmt::Display for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.program)?;
-        for arg in &self.args {
-            write!(f, " {arg}")?;
+        for (index, arg) in self.args.iter().enumerate() {
+            if self.secret_args.contains(&index) {
+                write!(f, " {}", holo_config::mask(arg))?;
+            } else {
+                write!(f, " {arg}")?;
+            }
         }
         Ok(())
     }

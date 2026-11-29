@@ -5,8 +5,14 @@
 //! `.env` files can use them, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}`.
 //! A `HOLO_*` variable already set in the environment overrides the file. The
 //! file also records registered Docker stacks.
+//!
+//! Variables stored with `holo env` live in `env.toml` next to the config file
+//! and are exported under their own names. Their values are secrets: only
+//! [`mask`]ed forms appear in logs.
 
 mod cli;
+mod env;
+mod env_cli;
 mod file;
 mod key;
 
@@ -17,6 +23,8 @@ use anyhow::{Context as _, Result, ensure};
 use tracing::debug;
 
 pub use crate::cli::{ConfigArgs, run};
+pub use crate::env::{mask, shown};
+pub use crate::env_cli::{EnvArgs, run_env};
 pub use crate::file::default_path;
 pub use crate::key::Key;
 
@@ -38,6 +46,9 @@ pub struct Config {
     values: BTreeMap<Key, String>,
     overrides: BTreeMap<Key, String>,
     stacks: BTreeMap<String, PathBuf>,
+    variables: env::Store,
+    /// Stored variables that a non-empty environment variable overrides.
+    variable_overrides: BTreeMap<String, String>,
 }
 
 impl Config {
@@ -59,7 +70,8 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error when the file cannot be read, is not TOML, or holds
-    /// unknown keys or invalid values, or when an override is invalid.
+    /// unknown keys or invalid values, or when an override is invalid. Also
+    /// returns an error when `env.toml` next to it is invalid.
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
         let file::Contents { values, stacks } = file::read(&path)?;
         debug!(
@@ -77,11 +89,22 @@ impl Config {
                 overrides.insert(key, value);
             }
         }
+        let variables = env::Store::load(env::path_for(&path)?)?;
+        let variable_overrides = variables
+            .iter()
+            .filter_map(|(name, _)| {
+                let value = env(name).filter(|value| !value.is_empty())?;
+                debug!("{name} in the environment overrides the stored variable");
+                Some((name.to_owned(), value))
+            })
+            .collect();
         Ok(Self {
             path,
             values,
             overrides,
             stacks,
+            variables,
+            variable_overrides,
         })
     }
 
@@ -184,13 +207,67 @@ impl Config {
         self.get(Key::DockerNetwork).unwrap_or_default()
     }
 
-    /// `HOLO_*` variables with every effective value, for child processes.
+    /// Variables for child processes: every `HOLO_*` preference with a value,
+    /// then each stored variable that the environment does not override (a
+    /// child inherits holo's own value for those).
     #[must_use]
     pub fn exports(&self) -> Vec<(String, String)> {
-        Key::ALL
+        let preferences = Key::ALL
             .into_iter()
-            .filter_map(|key| Some((key.env_var(), self.get(key)?.to_owned())))
-            .collect()
+            .filter_map(|key| Some((key.env_var(), self.get(key)?.to_owned())));
+        let stored = self
+            .variables
+            .iter()
+            .filter(|(name, _)| !self.variable_overrides.contains_key(*name))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()));
+        preferences.chain(stored).collect()
+    }
+
+    /// File that `holo env` stores variables in.
+    #[must_use]
+    pub fn env_path(&self) -> &Path {
+        self.variables.path()
+    }
+
+    /// The effective value of the stored variable `name` and where it comes
+    /// from: [`Source::Env`] when the environment overrides it, else
+    /// [`Source::File`].
+    #[must_use]
+    pub fn variable(&self, name: &str) -> Option<(&str, Source)> {
+        let stored = self.variables.get(name)?;
+        Some(match self.variable_overrides.get(name) {
+            Some(value) => (value.as_str(), Source::Env),
+            None => (stored, Source::File),
+        })
+    }
+
+    /// Names of the stored variables, sorted.
+    pub fn variable_names(&self) -> impl Iterator<Item = &str> {
+        self.variables.iter().map(|(name, _)| name)
+    }
+
+    /// Stores `value` as `name` after checking both.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid name, an empty value, or a value with
+    /// a NUL character. The error never contains the value.
+    pub fn set_variable(&mut self, name: &str, value: &str) -> Result<()> {
+        self.variables.set(name, value)
+    }
+
+    /// Removes the stored variable `name`. Returns whether it was stored.
+    pub fn unset_variable(&mut self, name: &str) -> bool {
+        self.variables.unset(name)
+    }
+
+    /// Writes the stored variables to [`Config::env_path`] with mode 0600.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file or its directory cannot be written.
+    pub fn save_variables(&self) -> Result<()> {
+        self.variables.save()
     }
 }
 
@@ -285,6 +362,36 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn exports_stored_variables_after_preferences() {
+        let (_tmp, path) = config_file("");
+        let env_file = path.with_file_name("env.toml");
+        fs::write(&env_file, "TUNNEL_ID = \"id\"\nTUNNEL_TOKEN = \"stored\"\n").unwrap();
+        let env = |name: &str| (name == "TUNNEL_TOKEN").then(|| "from-env".to_owned());
+        let config = Config::load_from(path, env).unwrap();
+
+        let exports = config.exports();
+        let names: Vec<_> = exports.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names.first(), Some(&"HOLO_DATA_DIR"));
+        assert_eq!(names.last(), Some(&"TUNNEL_ID"));
+        assert!(!names.contains(&"TUNNEL_TOKEN"), "{names:?}");
+        assert_eq!(config.variable("TUNNEL_ID"), Some(("id", Source::File)));
+        assert_eq!(
+            config.variable("TUNNEL_TOKEN"),
+            Some(("from-env", Source::Env))
+        );
+        assert_eq!(config.variable("MISSING"), None);
+        assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn invalid_env_file_stops_loading() {
+        let (_tmp, path) = config_file("");
+        fs::write(path.with_file_name("env.toml"), "A = 1\n").unwrap();
+        let err = Config::load_from(path, no_env).unwrap_err();
+        assert!(format!("{err:#}").contains("env.toml"), "{err:#}");
     }
 
     #[test]
