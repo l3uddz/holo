@@ -54,7 +54,7 @@
 
   Run no command that changes containers, images or networks, and delete the stack afterwards. Verify by recording the results in design.md. Commit: `feat(docker): run the dockflare socket proxy without root`
 
-- [ ] 3.2 README:
+- [x] 3.2 README:
   - add `docker_gid` to the preference table;
   - describe the detection: it covers only the root-owned socket at `/var/run/docker.sock` with group access. For rootless Docker, user-namespace remapping or Docker Desktop, `docker_gid` must be the GID the container sees on the mounted socket, and these setups are not supported automatically;
   - replace the Dockflare limit about uid 0.
