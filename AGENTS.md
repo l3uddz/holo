@@ -31,7 +31,9 @@ Cargo workspace; run commands from the repository root.
   `environment` of a `compose.local.yml` line by line, `access.rs` is
   `holo docker access` (checks, questions, deploy, verification, and the
   stop on failure), `access_plan.rs` holds its pure checks of Access
-  applications, policies and resolved labels, and `exec.rs` runs `docker`.
+  applications, policies, Dockflare groups and resolved labels,
+  `dockflare_state.rs` reads one access group and one rule from Dockflare's
+  `state.json` for `--group`, and `exec.rs` runs `docker`.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and the debug-only test origins.
 - `crates/holo-cloudflare`: the Cloudflare API client for
@@ -105,6 +107,9 @@ file in `crates/holo-docker/src/templates/` must raise that template's
 `template_versions_match_their_text`, or existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
+A change of the Dockflare template's image must also recheck, against that
+version's source, the fields of Dockflare's `state.json` that
+`dockflare_state.rs` reads and how Dockflare applies an access group.
 
 ## Specs
 

@@ -61,7 +61,7 @@
 
 ## 5. Docs and spec (commit `docs(docker): document holo docker access --group`)
 
-- [ ] 5.1 README "Reaching the UI through the tunnel":
+- [x] 5.1 README "Reaching the UI through the tunnel":
   - `--group`;
   - how to make the group in Dockflare's UI: emails, and optional login methods;
   - that holo reads Dockflare's state read-only;
@@ -71,8 +71,8 @@
   - the limits.
 
   Also update the command table row. Verify by reading it against the spec.
-- [ ] 5.2 AGENTS.md: add `dockflare_state.rs` to the layout, and a rule that a change of the template's Dockflare image must recheck the state fields. Update the step 7 hint in `lib.rs` and its text in `crates/holo/tests/cli.rs`. Verify with `cargo test -p holo --test cli`.
-- [ ] 5.3 Run `mise run ci` and `openspec validate --all --strict`.
+- [x] 5.2 AGENTS.md: add `dockflare_state.rs` to the layout, and a rule that a change of the template's Dockflare image must recheck the state fields. Update the step 7 hint in `lib.rs` and its text in `crates/holo/tests/cli.rs`. Verify with `cargo test -p holo --test cli`.
+- [x] 5.3 Run `mise run ci` and `openspec validate --all --strict`.
 
 ## Workflow follow-up
 

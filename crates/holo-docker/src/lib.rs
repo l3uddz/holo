@@ -288,8 +288,8 @@ fn dockflare_next_steps(name: &str) {
     );
     info!(
         "  7. optional: to reach the UI through the tunnel behind Cloudflare Access, run \
-         `holo docker access {name} --email <you>`; the README's notes on the Dockflare UI \
-         route say what it changes"
+         `holo docker access {name} --email <you>`, with `--group <id>` to use a Dockflare \
+         access group; the README's notes on the Dockflare UI route say what it changes"
     );
 }
 

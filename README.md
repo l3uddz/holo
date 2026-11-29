@@ -192,7 +192,7 @@ stack/
 | `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
 | `holo docker new <core\|app> <name> --template dockflare` | Create a service from a built-in template |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
-| `holo docker access <service> --email <address> [--login <name>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
+| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
 
 holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
@@ -580,6 +580,10 @@ setup wizard.
   type in Cloudflare Zero Trust, such as `google` or `github`. Without it,
   holo offers every login method of the account. Add login methods in
   Cloudflare Zero Trust first.
+- `--group <id>`: take the route's policy from a Dockflare access group
+  that you made in Dockflare's UI, so Dockflare shows the group's name for
+  the route; see [Using a Dockflare access group](#using-a-dockflare-access-group).
+  The group sets the login methods, so it cannot be used with `--login`.
 - `--check`: run only the checks below and change nothing. When the route
   is on, it also checks the login and logs `verified`; otherwise it logs
   `not verified`. Run it again after a Dockflare image update.
@@ -614,7 +618,8 @@ setup wizard.
 3. It asks to write the route's labels into the service's
    `compose.local.yml` and deploy the stack. The labels turn the route on
    and give Dockflare a policy that allows only the given emails, so those
-   addresses are stored in that file. Before the deployment, holo checks the
+   addresses are stored in that file. With `--group`, the labels name the
+   group instead, and no address is stored. Before the deployment, holo checks the
    resolved Compose configuration: the route's labels are exact, no other
    service routes to the UI, and port 5000 is published on `127.0.0.1`
    only.
@@ -638,6 +643,9 @@ safe backstop, and checks everything again.
 - Nobody else should change Access applications, or the stack's Compose
   files, while it runs. holo resolves the configuration again after the
   deployment, and stops the UI if it changed.
+- With `--group`, nobody should edit that group in Dockflare's UI while it
+  runs. holo reads the group again while it waits, and stops the UI if it
+  changed.
 - An Access application that already covers `dockflare.example.com` exactly
   must already be what holo would make. Otherwise holo stops and asks you
   to delete it first.
@@ -732,6 +740,56 @@ label, and never puts Dockflare on `tunnel_network`. Do not add
   applications live in Cloudflare. Before you reuse a tunnel with an empty
   data directory, delete the old `dockflare.example.com` hostname from the
   tunnel, and its Access application.
+
+#### Using a Dockflare access group
+
+Dockflare's list of rules shows a route's policy by its group name, such as
+"Authenticated SSO", only when the route uses an access group. With the
+custom policy that `holo docker access` writes by default, it shows
+"Custom". To show a group instead:
+
+1. In Dockflare's UI (Access Policies, Create New Group), make a group with
+   your email addresses and, if you want, login methods. Note its group ID,
+   such as `sso`.
+2. Run `holo docker access dockflare --email me@example.com --group sso`.
+   Give the same emails as the group: holo checks the group against them.
+
+holo then works as above, with these differences:
+
+- **It reads the group from Dockflare's own state**, read-only, before it
+  changes anything: `state.json` in the service's data directory
+  (`<data_dir>/dockflare`), which Dockflare writes when you finish its setup
+  wizard. It reads only that group and Dockflare's rule for the route. It
+  stops if the group allows anyone other than exactly the given emails, has
+  a rule other than email addresses and login methods, or requires two login
+  methods in one policy (nobody could log in). It also stops if the route's
+  policy was set in Dockflare's UI, which makes Dockflare ignore the labels,
+  or if Dockflare's rule names an Access application that does not cover the
+  route.
+- **The login methods come from the group.** A group without login methods
+  offers every login method of the account.
+- **The labels name the group:** `dockflare.access.groups` is the group ID,
+  and the three custom policy labels are empty.
+- **After the deployment it also waits** until Dockflare's state shows the
+  group applied to the route's Access application.
+
+A route can move between the custom policy and a group in either direction
+without deleting its Access application: run the command with or without
+`--group`. Running `--check --group` on a route that still uses the custom
+policy logs the label changes and `not verified`.
+
+**A group is shared.** Every route that uses the group gets its policy, so
+editing the group in Dockflare's UI changes who reaches all of them. Run
+`holo docker access dockflare --email <you> --group <id> --check` after you
+edit it. Dockflare also keeps a group with one policy as a reusable
+Cloudflare policy, `DockFlare-AccessGroup-<id>`, that other hosts on the same
+Cloudflare account may use too. When the route deploys, Dockflare overwrites
+that policy with this host's copy of the group, and holo does not prevent
+this. Keep the group the same on every host that shares it.
+
+**Limits.** One group per route; groups with IP, country, email-domain or
+service-token rules are refused; the template's data directory must stay
+bound to `/app/data`, and `STATE_FILE_PATH` must not be set.
 
 #### Updating from template version 2
 

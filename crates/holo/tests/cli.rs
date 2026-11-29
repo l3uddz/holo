@@ -1387,7 +1387,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("127.0.0.1:5000"))
         .stderr(predicate::str::contains(
-            "`holo docker access dockflare --email <you>`",
+            "`holo docker access dockflare --email <you>`, with `--group <id>`",
         ));
     let compose = fx.read("stack/core/dockflare/compose.yml");
     assert!(
