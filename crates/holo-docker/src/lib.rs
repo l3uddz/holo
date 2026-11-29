@@ -135,15 +135,18 @@ enum DockerCommand {
         #[arg(long)]
         image: Option<String>,
         /// Create it from a built-in template instead of an image
-        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "port"])]
+        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "direct", "port"])]
         template: Option<Template>,
         /// Route it publicly through the Cloudflare tunnel (needs --port)
-        #[arg(long, conflicts_with = "private", requires = "port")]
+        #[arg(long, conflicts_with_all = ["private", "direct"], requires = "port")]
         public: bool,
         /// Route it through the tunnel behind the private Access group (needs --port)
-        #[arg(long, requires = "port")]
+        #[arg(long, conflicts_with = "direct", requires = "port")]
         private: bool,
-        /// Container port of the tunnel route
+        /// Route it directly through Caddy, outside Cloudflare (needs --port)
+        #[arg(long, requires = "port")]
+        direct: bool,
+        /// Container port of the route
         #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
         port: Option<u16>,
     },
@@ -201,12 +204,13 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             template,
             public,
             private,
+            direct,
             port,
         } => {
             let source = match (image, template) {
                 (Some(image), _) => Source::Image {
                     image,
-                    ingress: ingress_option(*public, *private, *port)?,
+                    ingress: ingress_option(*public, *private, *direct, *port)?,
                 },
                 (None, Some(template)) => Source::Template(*template),
                 // clap requires one of them.
@@ -248,16 +252,22 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
     })
 }
 
-/// The tunnel route `holo docker new` asks for. `--port` alone means
-/// nothing, so it is an error.
-fn ingress_option(public: bool, private: bool, port: Option<u16>) -> Result<Option<Ingress>> {
-    let kind = match (public, private) {
-        (true, _) => Kind::Public,
-        (_, true) => Kind::Private,
-        _ if port.is_some() => bail!("--port needs --public or --private"),
+/// The route `holo docker new` asks for. `--port` alone means nothing, so
+/// it is an error.
+fn ingress_option(
+    public: bool,
+    private: bool,
+    direct: bool,
+    port: Option<u16>,
+) -> Result<Option<Ingress>> {
+    let kind = match (public, private, direct) {
+        (true, _, _) => Kind::Public,
+        (_, true, _) => Kind::Private,
+        (_, _, true) => Kind::Direct,
+        _ if port.is_some() => bail!("--port needs --public, --private or --direct"),
         _ => return Ok(None),
     };
-    // clap makes --public and --private require --port.
+    // clap makes each of them require --port.
     Ok(port.map(|port| Ingress { kind, port }))
 }
 

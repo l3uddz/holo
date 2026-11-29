@@ -46,7 +46,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 
 ## 4. `holo docker new`
 
-- [ ] 4.1 Add `--direct` to the clap group of `--public` and `--private`, writing `holo.ingress: "direct"`. Add end-to-end tests for `--direct --port 32400`, for `--direct` without `--port`, and for `--direct --public`. Verify with `cargo test -p holo --test cli`. Commit: `feat(docker): add --direct to holo docker new`
+- [x] 4.1 Add `--direct` to the clap group of `--public` and `--private`, writing `holo.ingress: "direct"`. Add end-to-end tests for `--direct --port 32400`, for `--direct` without `--port`, and for `--direct --public`. Verify with `cargo test -p holo --test cli`. Commit: `feat(docker): add --direct to holo docker new`
 - [ ] 4.2 Add the `caddy` template at version 1 as `crates/holo-docker/src/templates/caddy.yml`, as design.md describes, with comments in the style of the Dockflare template. Pin its hash in `template_versions_match_their_text`, and add the next-steps `info` lines of design.md.
 
   Tests:

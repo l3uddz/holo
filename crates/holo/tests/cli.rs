@@ -1441,8 +1441,20 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
             &["--public", "--private", "--port", "80"][..],
             "cannot be used with",
         ),
-        (&["--port", "80"][..], "--port needs --public or --private"),
+        (
+            &["--port", "80"][..],
+            "--port needs --public, --private or --direct",
+        ),
         (&["--public", "--port", "0"][..], "0"),
+        (&["--direct"][..], "--port"),
+        (
+            &["--direct", "--public", "--port", "80"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--direct", "--private", "--port", "80"][..],
+            "cannot be used with",
+        ),
     ] {
         new(extra)
             .assert()
@@ -1457,6 +1469,41 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
         compose.contains("      holo.ingress: \"private\"\n      holo.port: \"8080\"\n"),
         "{compose}"
     );
+
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "app",
+            "media",
+            "--image",
+            "plexinc/pms-docker:1.41.0",
+        ])
+        .args(["--direct", "--port", "32400"])
+        .assert()
+        .success();
+    let compose = fx.read("stack/app/media/compose.yml");
+    assert!(
+        compose.contains(
+            "      # Direct route through Caddy; see the README. To turn it off on one\n"
+        ) && compose.contains("      holo.ingress: \"direct\"\n      holo.port: \"32400\"\n"),
+        "{compose}"
+    );
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "caddy",
+            "--template",
+            "dockflare",
+            "--direct",
+        ])
+        .args(["--port", "80"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("--direct"));
 }
 
 #[test]

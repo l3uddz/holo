@@ -197,11 +197,15 @@ services:
     )
 }
 
-/// The labels that ask holo for a tunnel route.
+/// The labels that ask holo for a route.
 fn ingress_labels(ingress: Ingress) -> String {
+    let how = match ingress.kind {
+        Kind::Public | Kind::Private => "Tunnel route through Dockflare",
+        Kind::Direct => "Direct route through Caddy",
+    };
     format!(
         "    labels:\n      \
-         # Tunnel route through Dockflare; see the README. To turn it off on one\n      \
+         # {how}; see the README. To turn it off on one\n      \
          # host, set holo.ingress: \"none\" in compose.local.yml.\n      \
          holo.ingress: {}\n      holo.port: \"{}\"\n",
         yaml_string(ingress.kind.as_str()),
