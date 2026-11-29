@@ -76,7 +76,12 @@
 
 ## Workflow follow-up
 
-- Sol reviews the implementation, and each finding gets fixed in its own commit.
+- Sol reviews the implementation, and each finding gets fixed in its own commit. Sol's review of `3ac9c34..eb48d02` found:
+  - two blockers. A second mount at or below `/app/data` could shadow `state.json`, and Dockflare's older rule key `<hostname>` (without `|`) was not read. Fixed in `1a54adc` and `91d2e46`.
+  - two should-fixes. Malformed group policies, such as a `require` object, passed as no requirement, and errors could name a value from the file; both are fixed in `91d2e46`. The README overstated when a route can move to a group directly; fixed in `d7a6727`.
+  - one nit: the end-to-end tests marked the group as applied during the deployment, so no test waited for it. Fixed in `4c6fa24`.
+
+  Sol has not re-checked these fixes.
 - Sync the delta into `openspec/specs/cloudflare-access/spec.md`, and archive the change in PR #38.
 - Rewrite PR #38's title and description to cover groups.
 - Live acceptance on the test server after the merge and a release, with the user's go-ahead:
