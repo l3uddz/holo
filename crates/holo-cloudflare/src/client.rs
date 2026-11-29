@@ -33,6 +33,9 @@ pub(crate) const PER_PAGE: usize = 100;
 /// The most pages holo reads of one list.
 const PAGE_LIMIT: u64 = 100;
 
+/// How long one request may take, unless the caller sets less.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 /// The most error codes an error names.
 const MAX_CODES: usize = 5;
 
@@ -112,7 +115,7 @@ impl Client {
             api,
             token,
             user_agent: concat!("holo/", env!("CARGO_PKG_VERSION")).to_owned(),
-            timeout: None,
+            timeout: Some(REQUEST_TIMEOUT),
         })
     }
 

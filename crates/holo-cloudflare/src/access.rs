@@ -58,7 +58,8 @@ pub struct App {
     /// Its `domain`, the primary hostname and path, which Dockflare also
     /// uses to find an application; empty when it has none.
     pub domain: String,
-    /// Its public destinations, or else its `domain`.
+    /// Its public entries of `destinations`; an older application may
+    /// have none and only a `domain`.
     pub destinations: Vec<Destination>,
     /// Whether `OPTIONS` requests pass without a login.
     pub preflight_bypass: bool,
@@ -255,25 +256,12 @@ const NOT_PUBLIC: [&str; 6] = [
     "via_mcp_server_portal",
 ];
 
-/// The public `destinations`, or else the `domain`. Fails for an entry
-/// that holo cannot classify.
+/// The public entries of `destinations`. Fails for an entry that holo
+/// cannot classify.
 fn destinations(item: &Value) -> Result<Vec<Destination>> {
-    let Some(list) = item
-        .get("destinations")
-        .and_then(Value::as_array)
-        .filter(|list| !list.is_empty())
-    else {
-        let domain = text(item, "domain").filter(|domain| !domain.is_empty());
-        return Ok(domain
-            .map(|uri| Destination {
-                uri,
-                public_override: false,
-            })
-            .into_iter()
-            .collect());
-    };
+    let list = item.get("destinations").and_then(Value::as_array);
     let mut public = Vec::new();
-    for entry in list {
+    for entry in list.into_iter().flatten() {
         public.extend(public_destination(entry)?);
     }
     Ok(public)
@@ -417,13 +405,20 @@ mod tests {
                 public_override: true
             }]
         );
-        assert!(apps[0].preflight_bypass);
+        assert_eq!(
+            (apps[0].preflight_bypass, apps[0].domain.as_str()),
+            (true, "*.example.com")
+        );
         assert_eq!(apps[0].allowed_idps, ["idp-1"]);
-        assert_eq!(apps[0].domain, "*.example.com");
-        assert_eq!(apps[1].destinations[0].uri, "dockflare.example.com/admin");
-        assert!(!apps[1].preflight_bypass);
-        assert_eq!(apps[2].destinations[0].uri, "x.example.com");
-        assert_eq!(apps[2].kind, "bookmark");
+        assert_eq!(apps[1].destinations, []);
+        assert_eq!(
+            (apps[1].preflight_bypass, apps[1].domain.as_str()),
+            (false, "dockflare.example.com/admin")
+        );
+        assert_eq!(
+            (apps[2].destinations[0].uri.as_str(), apps[2].kind.as_str()),
+            ("x.example.com", "bookmark")
+        );
     }
 
     #[test]
