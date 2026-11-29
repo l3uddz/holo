@@ -608,16 +608,9 @@ fn names(own: &Value, service: &str) -> BTreeSet<String> {
 }
 
 fn check_other(other: &str, value: &Value, names: &BTreeSet<String>) -> Result<()> {
+    let names: BTreeSet<String> = names.iter().map(|name| dns_name(name)).collect();
     for (key, label) in dockflare_labels(value) {
-        let routes = names.iter().any(|name| {
-            let host = format!("//{name}");
-            label.match_indices(&host).any(|(at, _)| {
-                matches!(
-                    label[at + host.len()..].chars().next(),
-                    None | Some(':' | '/')
-                )
-            })
-        });
+        let routes = url_hosts(&label).any(|host| names.contains(&host));
         ensure!(
             !routes,
             "the service `{other}` routes to the Dockflare UI with its `{key}` label; remove \
@@ -625,6 +618,27 @@ fn check_other(other: &str, value: &Value, names: &BTreeSet<String>) -> Result<(
         );
     }
     Ok(())
+}
+
+/// The host of each URL in `text`, after `//`: without user info or port,
+/// in Docker's DNS form.
+fn url_hosts(text: &str) -> impl Iterator<Item = String> + '_ {
+    text.match_indices("//").map(move |(at, _)| {
+        let rest = &text[at + 2..];
+        let authority = rest
+            .split(['/', '?', '#', '"', '\'', ' ', ',', ']', '}'])
+            .next()
+            .unwrap_or_default();
+        let host = authority.rsplit('@').next().unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        dns_name(host)
+    })
+}
+
+/// A name as Docker's DNS compares it: without a trailing dot, ignoring
+/// ASCII case.
+fn dns_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 #[cfg(test)]
@@ -1177,6 +1191,10 @@ pub(crate) mod tests {
             "http://dockflare:5000",
             "https://dockflare/",
             "http://dockflare",
+            "http://UI:5000",
+            "http://Dockflare.:5000/",
+            "http://user@ui:5000",
+            r#"[{"service":"http://ui:5000"}]"#,
         ] {
             let other = json!({"side": {"labels": {"dockflare.service": target_url}}});
             let err = check_resolved(
@@ -1191,8 +1209,10 @@ pub(crate) mod tests {
                 "{target_url}: {err}"
             );
         }
-        let near =
-            json!({"side": {"labels": {"dockflare.service": "http://dockflare-redis:6379"}}});
+        let near = json!({"side": {"labels": {
+            "dockflare.service": "http://dockflare-redis:6379",
+            "dockflare.hostname": "uix.example.com",
+        }}});
         check_resolved(
             &resolved(labels_value(&[]), &near),
             "dockflare",

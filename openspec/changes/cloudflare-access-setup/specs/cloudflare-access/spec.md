@@ -366,25 +366,29 @@ When all five route labels already have these values, holo SHALL leave `compose.
 
 ### Requirement: Resolved labels
 
-After the labels and before the deployment, holo SHALL resolve the stack's Compose configuration without showing it, and check that:
+Before the deployment, holo SHALL resolve the Compose configuration, without showing it, and check that:
 
 - the service's `dockflare.*` labels are exactly the template's, with the five route labels applied;
-- no other service has a `dockflare.*` label that names the service, its container name or a network alias of it;
+- no other service routes to the UI;
 - the service publishes port 5000 only on `127.0.0.1`.
 
 Otherwise holo SHALL restore `compose.local.yml`, fail naming what differs, and start nothing.
-
-#### Scenario: Route through a network alias
-
-- **GIVEN** the stack's `compose.yml` gives the `dockflare` service the network alias `ui`, and another service has `dockflare.service: http://ui:5000`
-- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
-- **THEN** holo fails with an error that names the other service, and runs no `docker compose up`
 
 #### Scenario: Extra route from the stack file
 
 - **GIVEN** the stack's own `compose.yml` adds `dockflare.0.hostname: admin.example.com` to the `dockflare` service
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo fails with an error that names `dockflare.0.hostname`, and runs no `docker compose up`
+
+### Requirement: Other routes to the UI
+
+Another service SHALL count as a route to the UI when one of its `dockflare.*` labels holds a URL whose host is the service's name, its container name or one of its network aliases. holo SHALL compare the host as Docker's DNS does: without user info or port, ignoring ASCII case and a trailing dot.
+
+#### Scenario: Route through a network alias
+
+- **GIVEN** the stack's `compose.yml` gives the `dockflare` service the network alias `ui`, and another service has `dockflare.service: http://UI:5000`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo fails with an error that names the other service, and runs no `docker compose up`
 
 ### Requirement: Deploy
 

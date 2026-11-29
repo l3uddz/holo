@@ -736,7 +736,7 @@ fn checks_a_route_that_is_on_without_stopping_it() {
 #[test]
 fn refuses_another_route_to_the_ui() {
     let fx = Fixture::new();
-    fx.resolve(&json!({"services": {"side": {"labels": {"dockflare.service": "http://ui:5000"}}}}));
+    fx.resolve(&json!({"services": {"side": {"labels": {"dockflare.service": "http://UI:5000"}}}}));
     let err = fails(&mut fx.access(&["--yes"]));
     assert!(
         err.contains("`side`") && err.contains("started nothing"),
