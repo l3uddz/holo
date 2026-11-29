@@ -159,6 +159,9 @@ pub(crate) fn extract(archive: &[u8], binary: &str) -> Result<Vec<u8>> {
         ensure!(found.is_none(), "the archive has more than one `{binary}`");
         found = Some(read_binary(entry, binary)?);
     }
+    // tar stops at its end marker, but gzip checks its trailer only at the
+    // end of the stream, and bytes after the marker count towards the limit.
+    io::copy(&mut tar.into_inner(), &mut io::sink()).context("failed to read the archive")?;
     found.with_context(|| format!("the archive has no `{binary}`"))
 }
 
@@ -345,13 +348,30 @@ pub(crate) mod tests {
         assert!(extract(&full[..full.len() / 2], "holo").is_err());
         assert!(extract(b"not gzip", "holo").is_err());
 
-        // Zeros compress well: a small archive that inflates past the limit.
-        let size = usize::try_from(INFLATED_LIMIT).unwrap() + 1024;
-        let bomb = gzip(&vec![0; size]);
-        assert!(bomb.len() < size / 100);
-        let mut limited = Limited::new(GzDecoder::new(&bomb[..]), INFLATED_LIMIT);
-        let err = io::copy(&mut limited, &mut io::sink()).unwrap_err();
-        assert!(err.to_string().contains("inflates to more than"), "{err}");
+        // A gzip stream without its trailer, which holds the checksum.
+        let err = extract(&full[..full.len() - 8], "holo").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("failed to read the archive"),
+            "{err:#}"
+        );
+
+        // Zeros compress well: a small archive whose bytes after the tar end
+        // marker inflate past the limit.
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(3);
+        builder
+            .append_data(&mut header, "holo", &b"new"[..])
+            .unwrap();
+        let mut tar = builder.into_inner().unwrap();
+        tar.resize(usize::try_from(INFLATED_LIMIT).unwrap() + 1024, 0);
+        let bomb = gzip(&tar);
+        assert!(bomb.len() < tar.len() / 100);
+        let err = extract(&bomb, "holo").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("inflates to more than"),
+            "{err:#}"
+        );
     }
 
     #[test]
