@@ -586,6 +586,16 @@ With `--check`, holo SHALL run only the read-only checks and log the changes it 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
 - **THEN** holo fails with an error that names `docker stop dockflare`, and runs no `docker` command
 
+### Requirement: Check plan without changes
+
+With `--check`, when the backstop exists, the local labels already are the ones holo would write, and Dockflare's application matches, holo SHALL log `plan: nothing to change` instead of the deployment.
+
+#### Scenario: Nothing to change
+
+- **GIVEN** an earlier run with the same `--email` set up the route
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo logs `plan: nothing to change`, announces no deployment, and logs `verified`
+
 ### Requirement: Emails and secrets stay out of logs
 
 No line that holo itself writes SHALL contain a given email in clear, an identity provider's configuration, the token, or a `Location` value, at any verbosity. holo SHALL also mask any email address in the names it shows of login methods and applications, and in a `--login` value.

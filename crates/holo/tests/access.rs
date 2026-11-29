@@ -732,10 +732,16 @@ fn sets_up_the_route_then_reruns_and_checks() {
         let requests = fx.server.requests().into_iter();
         requests.filter(|(_, target, _)| target == "/").count()
     };
+    assert!(
+        err.contains("plan: deploy the stack, then check the route"),
+        "{err}"
+    );
     let before = probes(&fx);
     let err = succeeds(&mut fx.access(&["--check"]));
     assert!(
-        err.contains("verified: dockflare.example.com asks for the Cloudflare Access login"),
+        err.contains("plan: nothing to change")
+            && !err.contains("plan: deploy")
+            && err.contains("verified: dockflare.example.com asks for the Cloudflare Access login"),
         "{err}"
     );
     assert_eq!(probes(&fx), before + 1);

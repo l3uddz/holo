@@ -96,7 +96,7 @@ pub(crate) fn run(stack: &Stack, config: &Config, options: &Options<'_>) -> Resu
         None => Policies::Custom(&run.providers),
     };
     let labels = route_labels(&run.target, policies);
-    plan(&run, &labels)?;
+    plan(&run, &labels, options.check)?;
     if options.check {
         return check_only(&mut run, &labels);
     }
@@ -263,7 +263,7 @@ fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
 }
 
 /// Logs the changes the run makes, or would make with `--check`.
-fn plan(run: &Run<'_>, labels: &[(String, String)]) -> Result<()> {
+fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
     let emails: Vec<String> = run.target.emails.iter().map(|e| mask_email(e)).collect();
     let logins: Vec<String> = run
         .providers
@@ -283,14 +283,25 @@ fn plan(run: &Run<'_>, labels: &[(String, String)]) -> Result<()> {
         );
     }
     plan_apps(run);
-    if overrides::labels_differ(&run.service, labels)? {
+    let differ = overrides::labels_differ(&run.service, labels)?;
+    if differ {
         info!(
             "plan: set the route's labels in {}/compose.local.yml",
             run.service.id()
         );
     }
-    info!("plan: deploy the stack, then check the route");
+    if check && !differ && in_place(&run.scan) {
+        info!("plan: nothing to change");
+    } else {
+        info!("plan: deploy the stack, then check the route");
+    }
     Ok(())
+}
+
+/// Whether the backstop exists and Dockflare's application already
+/// matches, so the run creates no application and Dockflare changes none.
+fn in_place(scan: &Scan) -> bool {
+    scan.backstop.is_some() && scan.exact.is_some() && !scan.pending
 }
 
 fn plan_apps(run: &Run<'_>) {
