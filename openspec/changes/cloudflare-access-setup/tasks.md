@@ -199,10 +199,14 @@
 
 ## 5. Next steps, docs and checks
 
-- [ ] 5.1 Change `dockflare_next_steps` in `lib.rs` to name
+- [x] 5.1 Change `dockflare_next_steps` in `lib.rs` to name
   `holo docker access <name> --email <you>`. Update its unit test and the
   end-to-end test of `holo docker new --template dockflare`.
   Commit: `feat(docker): suggest holo docker access after the template`.
+  As built, `dockflare_next_steps` has no unit test; the end-to-end test
+  covers it. The template's comment still names the manual
+  `holo docker override` step, which stays valid, so the template keeps
+  its version.
 - [ ] 5.2 Update README.md:
   - add a `holo docker access` section that covers:
     - the token and the permissions each command needs;

@@ -279,9 +279,9 @@ fn dockflare_next_steps(name: &str) {
          through `ssh -L 5000:127.0.0.1:5000 <host>`"
     );
     info!(
-        "  7. optional: to reach the UI through the tunnel behind Cloudflare Access, read \
-         the README's notes on the Dockflare UI route, then run \
-         `holo docker override {name} --label dockflare.enable=true` and `holo docker up`"
+        "  7. optional: to reach the UI through the tunnel behind Cloudflare Access, run \
+         `holo docker access {name} --email <you>`; the README's notes on the Dockflare UI \
+         route say what it changes"
     );
 }
 
