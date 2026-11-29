@@ -14,10 +14,11 @@ Cargo workspace; run commands from the repository root.
   values, and `src/env_cli.rs` is the `holo env` command.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
-  the `holo stack` registry command, `scaffold.rs` is `holo docker new`,
+  the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates in `templates/`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` labels override, `ingress.rs` plans tunnel routes and writes
+  `holo.*` labels override, `ingress.rs` plans tunnel routes, attaches
+  containers labelled `holo.ingress.controller: tunnel` to the tunnel network, and writes
   `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
   atomically, and `exec.rs` runs `docker`.

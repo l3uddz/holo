@@ -43,9 +43,11 @@ esac
 
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
+/// `ps` prints the test's `controllers`, or fails when `ps-fails` exists.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
+  ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
@@ -1052,10 +1054,63 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          network create --label holo.managed=true holo_tunnel\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
+         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n\
          image prune -a -f\n"
     );
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(fx.read("docker.log").matches("network create").count(), 1);
+}
+
+const NO_CONTROLLER: &str =
+    "found no running container with the label holo.ingress.controller=tunnel";
+
+#[test]
+fn docker_up_warns_when_routes_have_no_running_controller() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(NO_CONTROLLER));
+
+    fx.write("controllers", "0123456789ab\n");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(NO_CONTROLLER).not())
+        .stderr(predicate::str::contains("could not check").not());
+}
+
+#[test]
+fn docker_up_only_warns_when_the_controller_check_fails() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write("ps-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not check for a tunnel controller",
+        ))
+        .stderr(predicate::str::contains(NO_CONTROLLER).not());
+    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+}
+
+#[test]
+fn docker_up_checks_for_a_controller_only_when_it_wires_routes() {
+    for services in [
+        CONTROLLER_ONLY,
+        r#"{"redis":{"networks":{"default":null}}}"#,
+    ] {
+        let fx = ingress_fixture(services);
+        fx.holo()
+            .args(["docker", "up"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(NO_CONTROLLER).not());
+        assert!(!fx.read("docker.log").contains("\nps "), "{services}");
+    }
 }
 
 #[test]
@@ -1075,6 +1130,30 @@ fn docker_up_creates_the_tunnel_network_for_own_dockflare_labels() {
     assert!(
         !fx.read("stack/compose.auto.ingress.yml")
             .contains("labels:")
+    );
+}
+
+const CONTROLLER_ONLY: &str = r#"{"cloudflared":{"labels":{"holo.ingress.controller":"tunnel"},"networks":{"default":null}}}"#;
+
+#[test]
+fn docker_up_attaches_a_tunnel_controller_and_creates_the_tunnel_network() {
+    let fx = ingress_fixture(CONTROLLER_ONLY);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("tunnel route").not());
+    assert_eq!(
+        fx.read("stack/compose.auto.ingress.yml"),
+        format!(
+            "{AUTO_HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
+             services:\n  \"cloudflared\":\n    networks:\n      default: {{}}\n      \
+             holo_tunnel: {{}}\n"
+        )
+    );
+    assert!(
+        fx.read("docker.log")
+            .contains("network create --label holo.managed=true holo_tunnel\n")
     );
 }
 
@@ -1166,6 +1245,89 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
         compose.contains("      holo.ingress: \"private\"\n      holo.port: \"8080\"\n"),
         "{compose}"
     );
+}
+
+#[test]
+fn docker_new_creates_a_service_from_the_dockflare_template() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "dockflare",
+            "--template",
+            "dockflare",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("created "))
+        .stderr(predicate::str::contains("holo env set TUNNEL_TOKEN"))
+        .stderr(predicate::str::contains("holo env set TUNNEL_ID"))
+        .stderr(predicate::str::contains("holo config set public_domain"))
+        .stderr(predicate::str::contains("holo docker up"))
+        .stderr(predicate::str::contains("127.0.0.1:5000"));
+    let compose = fx.read("stack/core/dockflare/compose.yml");
+    assert!(
+        compose.contains("\n  \"dockflare-cloudflared\":\n"),
+        "{compose}"
+    );
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   core/dockflare"));
+
+    // The name checks still apply.
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "app",
+            "dockflare",
+            "--template",
+            "dockflare",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("already exists"));
+}
+
+#[test]
+fn docker_new_needs_exactly_one_of_image_and_template() {
+    let fx = Fixture::new();
+    let cases: [(&[&str], &[&str]); 6] = [
+        (&[], &["--image", "--template"]),
+        (
+            &["--template", "dockflare", "--image", "nginx:1.27"],
+            &["--image", "--template"],
+        ),
+        (
+            &["--template", "dockflare", "--public"],
+            &["--template", "--public"],
+        ),
+        (
+            &["--template", "dockflare", "--private"],
+            &["--template", "--private"],
+        ),
+        (
+            &["--template", "dockflare", "--port", "5000"],
+            &["--template", "--port"],
+        ),
+        (&["--template", "caddy"], &["dockflare"]),
+    ];
+    for (extra, names) in cases {
+        let mut assert = fx
+            .holo()
+            .args(["docker", "new", "core", "proxy"])
+            .args(extra)
+            .assert()
+            .code(2);
+        for name in names {
+            assert = assert.stderr(predicate::str::contains(*name));
+        }
+        assert!(!fx.path("stack/core/proxy").exists(), "{extra:?}");
+    }
 }
 
 #[test]

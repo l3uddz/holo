@@ -1,6 +1,8 @@
 //! Tunnel routes: turns a service's `holo.ingress` and `holo.port` labels
 //! into Dockflare labels and a tunnel network, written to a generated
-//! override file, `compose.auto.ingress.yml`, that Compose loads last.
+//! override file, `compose.auto.ingress.yml`, that Compose loads last. A
+//! container labelled `holo.ingress.controller: tunnel`, such as cloudflared,
+//! joins the tunnel network without a route.
 //!
 //! Planning is a pure function of the resolved configuration and the
 //! [`Settings`], so every rule is testable without `docker`.
@@ -28,6 +30,12 @@ const PORT: &str = "holo.port";
 
 /// Label holo stamps on a routed container with its public hostname.
 const HOSTNAME: &str = "holo.ingress.hostname";
+
+/// Label that marks a container serving tunnel routes, such as cloudflared.
+pub(crate) const CONTROLLER: &str = "holo.ingress.controller";
+
+/// The [`CONTROLLER`] value of a tunnel controller.
+pub(crate) const TUNNEL_CONTROLLER: &str = "tunnel";
 
 /// Prefix of the labels Dockflare reads.
 const DOCKFLARE: &str = "dockflare.";
@@ -145,6 +153,9 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
 /// The checks of one service, in the order the spec gives them.
 fn plan_service(name: &str, service: &Value, settings: &Settings<'_>) -> Result<Wiring, Skip> {
     let labels = service.get("labels").and_then(Value::as_object);
+    if label(labels, CONTROLLER) == Some(TUNNEL_CONTROLLER) {
+        return Ok(controller(name, service, settings));
+    }
     let kind = kind(name, labels)?;
     let host_mode = host_mode(name, service)?;
     let networks = if host_mode {
@@ -184,6 +195,21 @@ fn plan_service(name: &str, service: &Value, settings: &Settings<'_>) -> Result<
         }
         .to_owned(),
     })))
+}
+
+/// A tunnel controller joins the tunnel network and gets no route, whatever
+/// its other labels. With any `network_mode` it gets nothing, silently.
+fn controller(name: &str, service: &Value, settings: &Settings<'_>) -> Wiring {
+    let networks = if service.get("network_mode").is_some() {
+        Vec::new()
+    } else {
+        networks(service, settings)
+    };
+    Wiring {
+        service: name.to_owned(),
+        networks,
+        route: None,
+    }
 }
 
 fn label<'a>(labels: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
@@ -573,5 +599,81 @@ mod tests {
         remove(&stack).unwrap();
         remove(&stack).unwrap();
         assert!(!tmp.path().join(FILE).exists());
+    }
+
+    fn controller_with(extra: &Value) -> Value {
+        let mut service = json!({
+            "labels": {"holo.ingress.controller": "tunnel"},
+            "networks": {"default": null}
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            service[key] = value.clone();
+        }
+        json!({ "cloudflared": service })
+    }
+
+    #[test]
+    fn controllers_join_the_tunnel_network_without_a_route() {
+        let fx = Fixture::new();
+        let services = controller_with(&json!({}));
+        let plan = fx.plan(&services);
+        assert!(plan.uses_tunnel_network());
+        assert_eq!(plan.routes().count(), 0);
+        assert_eq!(
+            fx.render(&services),
+            format!(
+                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
+                 services:\n  \"cloudflared\":\n    networks:\n      default: {{}}\n      \
+                 holo_tunnel: {{}}\n"
+            )
+        );
+    }
+
+    #[test]
+    fn controllers_follow_the_network_rules() {
+        let own = controller_with(&json!({"networks": {"backend": null}}));
+        let out = Fixture::new().render(&own);
+        assert!(out.contains("    networks:\n      holo_tunnel: {}\n"));
+        assert!(!out.contains("default: {}"));
+
+        // On the stack's own network a controller on default needs nothing.
+        let mut fx = Fixture::new();
+        fx.tunnel_network = "holo";
+        assert_eq!(fx.plan(&controller_with(&json!({}))), Plan::default());
+        assert!(
+            fx.render(&own)
+                .contains("    networks:\n      default: {}\n")
+        );
+    }
+
+    #[test]
+    fn controllers_get_no_route_whatever_their_labels() {
+        let mut fx = Fixture::new();
+        fx.domain = None;
+        let services = controller_with(&json!({"labels": {
+            "holo.ingress.controller": "tunnel", "holo.ingress": "public", "holo.port": "80"
+        }}));
+        let plan = fx.plan(&services);
+        assert!(plan.uses_tunnel_network());
+        assert_eq!(plan.routes().count(), 0);
+        assert!(plan.warnings.is_empty() && !plan.needs_domain);
+        assert!(!fx.render(&services).contains("labels:"));
+    }
+
+    #[test]
+    fn controllers_with_a_network_mode_get_nothing_silently() {
+        for mode in ["host", "service:vpn"] {
+            let plan = Fixture::new().plan(&controller_with(&json!({"network_mode": mode})));
+            assert_eq!(plan, Plan::default(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn other_controller_values_are_ignored() {
+        let plan = Fixture::new().plan(&json!({"proxy": {
+            "labels": {"holo.ingress.controller": "caddy"},
+            "networks": {"default": null}
+        }}));
+        assert_eq!(plan, Plan::default());
     }
 }

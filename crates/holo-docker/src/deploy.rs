@@ -32,6 +32,15 @@ pub(crate) struct Deployment<'a> {
     variables: Vec<String>,
 }
 
+/// What the ingress file wires, as far as `up` needs to know.
+#[derive(Debug, Default, Clone, Copy)]
+struct Wired {
+    /// A service joins the tunnel network, so `up` must create it.
+    tunnel_network: bool,
+    /// At least one tunnel route was wired.
+    routes: bool,
+}
+
 /// The preferences tunnel routes depend on.
 struct IngressPrefs {
     domain: Option<String>,
@@ -125,8 +134,8 @@ impl<'a> Deployment<'a> {
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         self.generate()?;
-        let tunnel = self.prepare_host()?;
-        self.ensure_networks(tunnel)?;
+        let wired = self.prepare_host()?;
+        self.ensure_networks(wired.tunnel_network)?;
         self.login(&dotenv)?;
 
         info!("pulling images");
@@ -134,6 +143,9 @@ impl<'a> Deployment<'a> {
 
         info!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"])?;
+        if wired.routes {
+            self.check_controller();
+        }
 
         info!("pruning unused images");
         self.run(Cmd::new("docker", ["image", "prune", "-a", "-f"]))?;
@@ -265,27 +277,63 @@ impl<'a> Deployment<'a> {
 
     /// Checks the resolved configuration, writes the tunnel routes, and
     /// creates missing bind-mount sources inside the data directory. Returns
-    /// whether a service joins the tunnel network. If the configuration
-    /// cannot be inspected this only warns, so a stack without bind mounts
-    /// still deploys, without routes; a conflicting network or a path that
-    /// cannot be created is an error.
-    fn prepare_host(&self) -> Result<bool> {
+    /// what the ingress file wires. If the configuration cannot be inspected
+    /// this only warns, so a stack without bind mounts still deploys, without
+    /// routes; a conflicting network or a path that cannot be created is an
+    /// error.
+    fn prepare_host(&self) -> Result<Wired> {
         let config = match self.inspect() {
             Ok(config) => config,
             Err(err) => {
                 warn!("skipping host checks: {err:#}; run `holo docker config` for details");
-                return Ok(false);
+                return Ok(Wired::default());
             }
         };
         compose::check_default_network(&config)?;
-        let tunnel = self.wire_ingress(&config)?.uses_tunnel_network();
+        let plan = self.wire_ingress(&config)?;
+        let wired = Wired {
+            tunnel_network: plan.uses_tunnel_network(),
+            routes: plan.routes().next().is_some(),
+        };
 
         info!(
             "ensuring bind-mount paths under {} exist",
             self.data_dir.display()
         );
         mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))?;
-        Ok(tunnel)
+        Ok(wired)
+    }
+
+    /// Warns when no running container is labelled as a tunnel controller,
+    /// on any stack. It never fails `up`: the routes are wired either way.
+    fn check_controller(&self) {
+        let filter = format!(
+            "label={}={}",
+            ingress::CONTROLLER,
+            ingress::TUNNEL_CONTROLLER
+        );
+        let cmd = Cmd::new(
+            "docker",
+            [
+                "ps",
+                "--filter",
+                &filter,
+                "--filter",
+                "status=running",
+                "--format",
+                "{{.ID}}",
+            ],
+        );
+        match cmd.envs(&self.env).output(self.stack.root()) {
+            Ok(ids) if ids.trim().is_empty() => warn!(
+                "found no running container with the label {}={}, which serves tunnel \
+                 routes; see the README on tunnel controllers",
+                ingress::CONTROLLER,
+                ingress::TUNNEL_CONTROLLER
+            ),
+            Ok(_) => debug!("a tunnel controller is running"),
+            Err(err) => warn!("could not check for a tunnel controller: {err:#}"),
+        }
     }
 
     /// Plans the tunnel routes from the resolved configuration, reports
