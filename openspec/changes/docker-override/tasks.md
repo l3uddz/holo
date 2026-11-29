@@ -2,7 +2,7 @@
 
 ## 1. Shared safe file writes
 
-- [ ] 1.1 Move the directory-relative file mechanics from `managed.rs` into `files.rs`, parameterized by file name, with the commit contract that design.md describes:
+- [x] 1.1 Move the directory-relative file mechanics from `managed.rs` into `files.rs`, parameterized by file name, with the commit contract that design.md describes:
   - open without following links, and record identity, bytes, owner, group, mode and ACL;
   - stage at `0600`, with the owner, group and ACL before the final mode;
   - replace with the full check and the exchange;
