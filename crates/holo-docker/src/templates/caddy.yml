@@ -21,7 +21,8 @@
 #
 # Caddy reads holo.caddy labels from every container on this host, also
 # outside the direct network, and Docker copies an image's labels onto its
-# containers. So any container or image you run here can add a site, with
+# containers. So any container or image you run here can add or change any
+# site, also another service's route, and set Caddy's global options, with
 # Caddy's own access: to its data folder and to the Docker proxy. Run only
 # images you trust, and never put a secret in this service's environment.
 # Labels for another Caddy, which start with caddy, are ignored.
@@ -54,7 +55,8 @@ services:
       # this one never read each other's labels.
       CADDY_DOCKER_LABEL_PREFIX: "holo.caddy"
       # caddy-docker-proxy loads the configuration in its own process, so
-      # the admin API is not needed, and no route can reach it.
+      # the admin API is not needed. This turns it off unless a holo.caddy
+      # label sets Caddy's admin option, which the trust above covers.
       CADDY_ADMIN: "off"
       # Services are reached only on the direct network.
       CADDY_INGRESS_NETWORKS: "${HOLO_DIRECT_NETWORK:?run it through holo docker}"

@@ -331,7 +331,7 @@ mod tests {
     }
 
     /// Lines of the Caddy template that hold for every service name.
-    const CADDY_LINES: [&str; 13] = [
+    const CADDY_LINES: [&str; 14] = [
         "    image: \"lucaslorentz/caddy-docker-proxy:2.13.1\"\n",
         "    user: \"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config \
          set gid <gid>}\"\n    read_only: true\n    cap_drop: [\"ALL\"]\n    \
@@ -339,10 +339,14 @@ mod tests {
          net.ipv4.ip_unprivileged_port_start: \"0\"\n",
         "      holo.ingress.controller: \"direct\"\n",
         "      CADDY_DOCKER_LABEL_PREFIX: \"holo.caddy\"\n",
-        "      CADDY_ADMIN: \"off\"\n",
         "      CADDY_INGRESS_NETWORKS: \"${HOLO_DIRECT_NETWORK:?run it through holo docker}\"\n",
         "      XDG_DATA_HOME: \"/data\"\n      XDG_CONFIG_HOME: \"/data/config\"\n",
-        "      - target: \"443\"\n        published: \"443\"\n        protocol: \"udp\"\n",
+        "    ports:\n      - target: \"80\"\n        published: \"80\"\n        protocol: \"tcp\"\n      \
+         - target: \"443\"\n        published: \"443\"\n        protocol: \"tcp\"\n      \
+         - target: \"443\"\n        published: \"443\"\n        protocol: \"udp\"\n",
+        "        source: \"/var/run/docker.sock\"\n        target: \"/var/run/docker.sock\"\n        \
+         read_only: true\n",
+        "      CADDY_ADMIN: \"off\"\n",
         "    image: \"wollomatic/socket-proxy:1.14.0\"\n",
         "    user: \"65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}\"\n    \
          read_only: true\n    cap_drop: [\"ALL\"]\n    \
@@ -360,6 +364,8 @@ mod tests {
             format!("\n  \"{name}-socket-proxy\":\n"),
             format!("    container_name: \"{name}-socket-proxy\"\n"),
             format!("      DOCKER_HOST: \"tcp://{name}-socket-proxy:2375\"\n"),
+            // Caddy declares only its internal network; holo adds the direct one.
+            format!("    networks:\n      \"{name}_internal\": {{}}\n    depends_on:\n"),
             format!("        source: \"${{HOLO_DATA_DIR}}/{name}\"\n        target: \"/data\"\n"),
             format!("      - \"-allowfrom={name}\"\n"),
             format!("\n  \"{name}_internal\":\n    internal: true\n"),
@@ -425,7 +431,7 @@ mod tests {
             ),
             (
                 1,
-                "32e9d7896e19c8c0e54322761ccd94f8a6d335bac8852bea55ce917462b40fa9"
+                "695f0fdde58c4900807228250eef9d35ada3649232fb7b9dbadf524ef4eb335e"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
