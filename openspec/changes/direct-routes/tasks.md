@@ -58,7 +58,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 ## 5. Documentation and specs
 
 - [ ] 5.1 Update README.md:
-  - the ingress section: `direct`, `holo.port`, own `caddy*` labels, host mode, and the direct controller;
+  - the ingress section: `direct`, `holo.port`, own `holo.caddy` labels with their numeric suffixes such as `holo.caddy_0`, host mode, and the direct controller;
   - the preferences table: `direct_network`;
   - the `holo docker new` section: `--direct` and `--template caddy`;
   - a short "Direct routes" section:
@@ -79,7 +79,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
   - create the Caddy service and one direct whoami service in a throwaway stack;
   - create a DNS-only record by hand;
   - confirm that Caddy starts without root, writes only under its data folder, finds the service through the socket proxy, gets a certificate, and answers over HTTPS and HTTP/3;
-  - remove the throwaway stack, the record and the networks afterwards.
+  - remove the throwaway stack, the record, and only the networks that the test created, afterwards.
 
   Record the result in the PR, apart from the local checks. No commit.
 - [ ] 6.2 Run `mise run ci` and `openspec validate --all --strict`. Sync the delta specs into `openspec/specs/`, archive the change, and run `openspec validate --all --strict` again on the final tree. Commit: `docs(openspec): archive direct-routes`

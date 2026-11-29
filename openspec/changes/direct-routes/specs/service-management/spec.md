@@ -52,6 +52,15 @@ The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CAD
 - **WHEN** `caddy` sends a request to create a container through the proxy
 - **THEN** the proxy refuses it
 
+### Requirement: Caddy socket proxy hardening
+
+`<name>-socket-proxy` SHALL have a read-only root filesystem, drop every capability, and set `no-new-privileges`.
+
+#### Scenario: Hardened proxy
+
+- **WHEN** the user runs `holo docker new core caddy --template caddy`
+- **THEN** `caddy-socket-proxy` in `core/caddy/compose.yml` has `read_only: true`, `cap_drop: ["ALL"]`, and `security_opt: ["no-new-privileges:true"]`
+
 ### Requirement: Next steps after a Caddy template
 
 After it creates a service from the Caddy template, holo SHALL log `info` lines with the next steps: allow TCP 80, TCP 443, and UDP 443 to this host, create `${HOLO_DATA_DIR}/<name>` owned by `uid:gid` before the first `holo docker up`, create a DNS-only record for each direct hostname that points at this host's public address, run `holo docker up`, and give services the labels `holo.ingress: direct` and `holo.port`.
