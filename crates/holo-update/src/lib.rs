@@ -4,7 +4,8 @@
 //! Every release publishes `<binary>-x86_64-unknown-linux-musl.tar.gz`, which
 //! holds `<binary>`, and `SHA256SUMS`. holo checks the archive against its
 //! checksum, takes only the binary out of it, and renames the new file over
-//! the old one, so a binary is never partly written.
+//! the old one, so a binary is never partly written. `holo update` then
+//! rewrites the managed template files of the registered stacks.
 
 mod github;
 mod install;
@@ -29,6 +30,10 @@ pub struct UpdateArgs {
     /// Only show which updates exist, and install nothing
     #[arg(long)]
     check: bool,
+
+    /// Also rewrite managed template files that were edited by hand
+    #[arg(long, conflicts_with = "check")]
+    force: bool,
 }
 
 /// Runs `holo update` for holo at `version`.
@@ -36,9 +41,10 @@ pub struct UpdateArgs {
 /// # Errors
 ///
 /// Returns an error when checking or updating holo itself fails, or GitHub's
-/// rate limit is reached. A failed plugin is logged, and gives exit code 1.
+/// rate limit is reached. A failed plugin or template file is logged, and
+/// gives exit code 1.
 pub fn run_update(args: &UpdateArgs, config: &Config, version: &str) -> Result<ExitCode> {
-    update::run(config, version, args.check)
+    update::run(config, version, args.check, args.force)
 }
 
 /// Arguments of `holo plugin`.

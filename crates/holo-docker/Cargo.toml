@@ -19,7 +19,9 @@ anyhow.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
 holo-config.workspace = true
+rustix.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

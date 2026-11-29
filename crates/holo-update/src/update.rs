@@ -1,10 +1,14 @@
-//! `holo update`: holo first, then every managed plugin in name order.
+//! `holo update`: holo first, then every managed plugin in name order, then
+//! the managed template files.
 
+use std::ffi::OsStr;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
+use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use tracing::{debug, error, info, warn};
 
 use crate::github::{Client, RateLimited};
@@ -15,6 +19,10 @@ use crate::table;
 
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
+
+/// Set to the installed version when a holo that replaced itself runs the
+/// new binary to finish the update.
+const HANDOFF: &str = "HOLO_UPDATE_HANDOFF";
 
 /// Where a new binary goes, as found before any download, so the install can
 /// check that nobody replaced it meanwhile.
@@ -50,27 +58,19 @@ fn decide(release: &Release, installed: Version) -> Outcome {
     }
 }
 
-/// Runs `holo update`, or `holo update --check` when `check`. Returns 1 when
-/// any plugin failed.
-pub(crate) fn run(config: &Config, version: &str, check: bool) -> Result<ExitCode> {
+/// Runs `holo update`, or `holo update --check` when `check`. `force`
+/// rewrites edited template files. Returns 1 when any plugin or template
+/// file failed.
+pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> Result<ExitCode> {
     release::check_target()?;
     let installed =
         Version::parse(version).with_context(|| format!("invalid holo version `{version}`"))?;
-    let exe = if check {
-        None
-    } else {
-        Some(install::current_exe()?)
-    };
     let client = Client::new(config, version)?;
-    let holo = Target {
-        name: "holo",
-        repo: HOLO_REPO,
-        binary: "holo".to_owned(),
-        installed,
-        dest: Dest::Holo(exe),
-    };
-    let mut rows = vec![step(&client, &holo, check)?];
-    let failed = update_plugins(&client, check, &mut rows)?;
+    let mut rows = vec![holo_step(&client, installed, check)?];
+    let plugins_failed = update_plugins(&client, check, &mut rows)?;
+    let templates = update_templates(config, check, force);
+    rows.extend(template_rows(&templates));
+    let failed = plugins_failed || templates.failed;
     if check {
         table::print(&rows)?;
     }
@@ -79,6 +79,69 @@ pub(crate) fn run(config: &Config, version: &str, check: bool) -> Result<ExitCod
     } else {
         ExitCode::SUCCESS
     })
+}
+
+/// Checks holo itself. After installing a newer release, it runs the new
+/// binary in its place to update the plugins and templates, so the new
+/// binary's templates apply; only a failure to start it returns.
+fn holo_step(client: &Client, installed: Version, check: bool) -> Result<Vec<String>> {
+    // Only an update hands off; --check never installs, so it ignores the
+    // variable.
+    if !check && let Some(expected) = std::env::var_os(HANDOFF) {
+        resume(installed, &expected)?;
+        return Ok(vec![
+            "holo".to_owned(),
+            installed.to_string(),
+            "up to date".to_owned(),
+        ]);
+    }
+    let exe = if check {
+        None
+    } else {
+        Some(install::current_exe()?)
+    };
+    let holo = Target {
+        name: "holo",
+        repo: HOLO_REPO,
+        binary: "holo".to_owned(),
+        installed,
+        dest: Dest::Holo(exe),
+    };
+    let (row, updated) = step(client, &holo, check)?;
+    match (updated, &holo.dest) {
+        (Some(latest), Dest::Holo(Some(exe))) => Err(hand_off(&exe.path, latest)),
+        _ => Ok(row),
+    }
+}
+
+/// Replaces this process with the new holo at `exe`, run with the same
+/// arguments. Returns only when that fails.
+fn hand_off(exe: &Path, version: Version) -> anyhow::Error {
+    info!("running the new holo {version} to finish the update");
+    let err = Command::new(exe)
+        .args(std::env::args_os().skip(1))
+        .env(HANDOFF, version.to_string())
+        .exec();
+    anyhow::Error::new(err).context(format!(
+        "holo was updated to {version}, but running the new binary failed; run `holo update` \
+         again"
+    ))
+}
+
+/// Continues an update that the previous holo handed off, after checking
+/// that this binary is the version it installed.
+fn resume(installed: Version, expected: &OsStr) -> Result<()> {
+    let expected = expected
+        .to_str()
+        .and_then(Version::parse)
+        .with_context(|| format!("{HANDOFF} is not a version"))?;
+    ensure!(
+        expected == installed,
+        "holo {expected} was installed, but its binary reports version {installed}; the \
+         release is broken, so no plugin or template was updated"
+    );
+    info!("holo {installed} is installed; finishing the update");
+    Ok(())
 }
 
 /// Updates each managed plugin, logging an error for each that fails. A rate
@@ -109,6 +172,24 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
     Ok(failed)
 }
 
+/// The `--check` rows of the template files.
+fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> + '_ {
+    report.services.iter().map(|service| {
+        let id = service.id.clone();
+        let status = match service.status {
+            TemplateStatus::UpToDate => "up to date".to_owned(),
+            TemplateStatus::Update(to) | TemplateStatus::Updated(to) => format!("-> {to}"),
+            TemplateStatus::Edited(_) => "edited".to_owned(),
+            TemplateStatus::Unknown => "unknown template".to_owned(),
+            TemplateStatus::Failed => return vec![id, "failed".to_owned()],
+        };
+        match &service.current {
+            Some((template, version)) => vec![id, format!("{template} {version}"), status],
+            None => vec![id, "failed".to_owned()],
+        }
+    })
+}
+
 fn plugin_step(
     client: &Client,
     dir: &Path,
@@ -134,14 +215,19 @@ fn plugin_step(
             id,
         },
     };
-    step(client, &target, check)
+    step(client, &target, check).map(|(row, _)| row)
 }
 
 /// Checks one target and installs its newer release unless `check`. Returns
-/// its row for `--check`.
-fn step(client: &Client, target: &Target<'_>, check: bool) -> Result<Vec<String>> {
+/// its row for `--check`, and the version it installed.
+fn step(
+    client: &Client,
+    target: &Target<'_>,
+    check: bool,
+) -> Result<(Vec<String>, Option<Version>)> {
     let release = client.latest(target.repo)?;
     let (name, installed) = (target.name, target.installed);
+    let mut updated = None;
     let status = match decide(&release, installed) {
         Outcome::Current => {
             info!("{name} {installed} is up to date");
@@ -158,10 +244,14 @@ fn step(client: &Client, target: &Target<'_>, check: bool) -> Result<Vec<String>
         Outcome::Newer(latest) => {
             install(client, target, &release, latest)?;
             info!("updated {name} from {installed} to {latest}");
+            updated = Some(latest);
             format!("-> {latest}")
         }
     };
-    Ok(vec![name.to_owned(), installed.to_string(), status])
+    Ok((
+        vec![name.to_owned(), installed.to_string(), status],
+        updated,
+    ))
 }
 
 fn install(client: &Client, target: &Target<'_>, release: &Release, latest: Version) -> Result<()> {

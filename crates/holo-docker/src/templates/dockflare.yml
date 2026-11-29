@@ -1,4 +1,6 @@
-# __NAME__: created by `holo docker new --template dockflare`. Edit freely.
+# __NAME__: managed by holo from the dockflare template. The line above
+# decides how holo renders this file, and `holo update` rewrites it when the
+# template changes. Put your own changes in compose.local.yml next to it.
 #
 # Dockflare turns container labels into the routes of a Cloudflare tunnel,
 # and cloudflared runs that tunnel. Dockflare runs in external mode: it starts
@@ -25,8 +27,8 @@
 # At deploy time holo adds the holo.managed and holo.stack labels, attaches
 # cloudflared to the tunnel network (`holo config get tunnel_network`), and
 # creates missing bind-mount paths under ${HOLO_DATA_DIR}. To change this
-# service on one host only, put the changes in compose.local.yml next to this
-# file; holo merges it over this one.
+# service, put the changes in compose.local.yml next to this file; holo merges
+# it over this one and never changes it.
 services:
   "__NAME__":
     image: "alplat/dockflare:3.1.6"

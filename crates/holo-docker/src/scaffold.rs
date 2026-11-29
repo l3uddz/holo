@@ -3,7 +3,9 @@
 //!
 //! The templates follow holo's conventions so a new service deploys cleanly:
 //! they run as the configured user, keep data under `data_dir`, and get
-//! holo's labels and network at deploy time. The file is the user's to edit.
+//! holo's labels and network at deploy time. A file from `--image` is the
+//! user's to edit. A file from `--template` is managed: its header records
+//! the template and version, and `holo update` rewrites it.
 
 use std::fs;
 use std::path::PathBuf;
@@ -13,6 +15,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use crate::compose::yaml_string;
 use crate::files;
 use crate::ingress::Kind;
+use crate::managed;
 use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
 
 /// A built-in template, chosen with `--template`.
@@ -20,6 +23,40 @@ use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
 pub(crate) enum Template {
     /// Dockflare, Redis, a Docker socket proxy and cloudflared
     Dockflare,
+}
+
+impl Template {
+    /// Every built-in template.
+    pub(crate) const ALL: [Self; 1] = [Self::Dockflare];
+
+    /// The name that `--template` and a managed file's header use.
+    pub(crate) const fn name(self) -> &'static str {
+        match self {
+            Self::Dockflare => "dockflare",
+        }
+    }
+
+    /// The template named `name`, if this holo has it.
+    pub(crate) fn from_name(name: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|template| template.name() == name)
+    }
+
+    /// The template's version. Raise it with every change to its text, so
+    /// `holo update` rewrites the files made from an older one.
+    pub(crate) const fn version(self) -> u32 {
+        match self {
+            Self::Dockflare => 1,
+        }
+    }
+
+    /// The template's text for the service `name`, a DNS label.
+    pub(crate) fn render(self, name: &str) -> String {
+        match self {
+            Self::Dockflare => DOCKFLARE.replace(NAME, name),
+        }
+    }
 }
 
 /// Placeholder in a built-in template for the service name.
@@ -79,7 +116,7 @@ pub(crate) fn create(
     let path = dir.join(SERVICE_FILE);
     let contents = match source {
         Source::Image { image, ingress } => render(group, name, image, ingress),
-        Source::Template(Template::Dockflare) => DOCKFLARE.replace(NAME, name),
+        Source::Template(template) => managed::managed(template, name),
     };
     files::write_atomic(&path, &contents)?;
     Ok(path)
@@ -279,10 +316,68 @@ mod tests {
             }
             assert!(text.contains(&format!("\n  \"{name}_internal\":\n    internal: true\n")));
             assert!(text.contains(&format!("      - \"-allowfrom={name}\"\n")));
-            assert!(text.starts_with(&format!(
-                "# {name}: created by `holo docker new --template dockflare`."
-            )));
+            assert_managed(name, &text);
         }
+    }
+
+    fn assert_managed(name: &str, text: &str) {
+        let (header, body) = text.split_once('\n').unwrap();
+        assert_eq!(
+            header,
+            format!(
+                "# holo-template: template=dockflare version=1 service={name} sha256={}",
+                managed::sha256(body.as_bytes())
+            )
+        );
+        assert!(body.starts_with(&format!(
+            "# {name}: managed by holo from the dockflare template."
+        )));
+    }
+
+    /// Fails whenever a template's text changes: then raise its version in
+    /// `Template::version`, so `holo update` rewrites older files, and put
+    /// the new version and hash here.
+    #[test]
+    fn template_versions_match_their_text() {
+        assert_eq!(
+            (
+                Template::Dockflare.version(),
+                managed::sha256(DOCKFLARE.as_bytes()).as_str()
+            ),
+            (
+                1,
+                "26d4b912139e7df2da8a78f2da3d2685eda02c059faa1b27b61aa3cb403b9b69"
+            ),
+            "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
+        );
+    }
+
+    #[test]
+    fn only_templates_write_a_header() {
+        let (_tmp, stack) = empty_stack();
+        let path = create(
+            &stack,
+            Group::Core,
+            "tunnel",
+            Source::Template(Template::Dockflare),
+        )
+        .unwrap();
+        let file = managed::inspect(path.parent().unwrap()).unwrap().unwrap();
+        assert!(!file.edited);
+        assert_eq!(file.header.service, "tunnel");
+        let path = create(
+            &stack,
+            Group::App,
+            "whoami",
+            image("traefik/whoami:v1.10", None),
+        )
+        .unwrap();
+        assert!(managed::inspect(path.parent().unwrap()).unwrap().is_none());
+        assert!(
+            !fs::read_to_string(path)
+                .unwrap()
+                .starts_with("# holo-template:")
+        );
     }
 
     #[test]

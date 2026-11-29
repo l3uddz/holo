@@ -16,12 +16,14 @@ mod files;
 mod ghcr;
 mod ingress;
 mod labels;
+mod managed;
 mod mounts;
 mod scaffold;
 mod socket;
 mod stack;
 mod stacks;
 mod target;
+mod upgrade;
 
 use std::io::{self, Write as _};
 
@@ -31,6 +33,7 @@ use holo_config::Config;
 use tracing::{debug, info};
 
 pub use crate::stacks::{StackArgs, run_stack};
+pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 
 use crate::deploy::Deployment;
 use crate::ingress::Kind;

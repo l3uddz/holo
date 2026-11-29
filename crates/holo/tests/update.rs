@@ -35,7 +35,9 @@ const TARGET: &str = "x86_64-unknown-linux-musl";
 const TOKEN: &str = "ghp_example123";
 
 /// Tests that replace holo's own binary, each with its own copy.
-const COPIES: &[&str] = &["newer", "direct", "token", "bad", "readonly", "swapped"];
+const COPIES: &[&str] = &[
+    "newer", "direct", "token", "bad", "readonly", "swapped", "handoff", "resumed", "noexec",
+];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
 /// written before any test spawns a process: writing executables while other
@@ -56,6 +58,10 @@ fn bins() -> &'static Path {
         let fake = path.join("holo-update");
         fs::write(&fake, "#!/bin/sh\necho fake-holo-update\n").unwrap();
         fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        // Records each call, so a test can show that holo made none.
+        let docker = path.join("docker");
+        fs::write(&docker, "#!/bin/sh\necho \"$@\" >> \"$DOCKER_LOG\"\n").unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
         root
     })
 }
@@ -384,8 +390,14 @@ impl Fixture {
             )
             .env("HOLO_CONFIG", self.tmp.path().join("config.toml"))
             .env("XDG_DATA_HOME", self.tmp.path().join("data"))
-            .env("HOLO_GITHUB_API", self.github.api.base());
+            .env("HOLO_GITHUB_API", self.github.api.base())
+            .env("DOCKER_LOG", self.docker_log());
         cmd
+    }
+
+    /// The calls the fake `docker` got.
+    fn docker_log(&self) -> PathBuf {
+        self.tmp.path().join("docker.log")
     }
 
     /// Writes a managed plugin `name` at `version`, from `repo`. Its binary is
@@ -419,13 +431,18 @@ fn a_newer_release_replaces_holo() {
     let fx = Fixture::new();
     fx.github.publish_holo(NEWER);
     let holo = copy("newer");
+    // The new binary finishes the update, so its output is holo's.
     fx.holo_at(&holo)
         .arg("update")
         .assert()
         .success()
+        .stdout("new holo\n")
         .stderr(predicate::str::contains(format!(
             "updated holo from {VERSION} to 99.0.0"
-        )));
+        )))
+        .stderr(predicate::str::contains(
+            "running the new holo 99.0.0 to finish the update",
+        ));
     Command::new(&holo).assert().success().stdout("new holo\n");
     assert_eq!(
         fs::metadata(&holo).unwrap().permissions().mode() & 0o777,
@@ -1068,4 +1085,477 @@ fn check_lists_a_plugin_that_failed() {
         .stderr(predicate::str::contains(
             "plugin `alpha`: GitHub answered 404",
         ));
+}
+
+// ---------------------------------------------------------------- templates
+
+/// The first line of a managed Dockflare file at `version` for `service`,
+/// with the checksum `sha256`.
+fn template_header(version: u32, service: &str, sha256: &str) -> String {
+    format!(
+        "# holo-template: template=dockflare version={version} service={service} sha256={sha256}"
+    )
+}
+
+/// A managed Dockflare file at `version` whose body is `body`.
+fn managed(version: u32, service: &str, body: &str) -> String {
+    format!(
+        "{}\n{body}",
+        template_header(version, service, &hex(body.as_bytes()))
+    )
+}
+
+/// An old managed file: version 0, unedited.
+fn old(service: &str) -> String {
+    managed(0, service, "services: {}\n")
+}
+
+/// The same file, edited by hand after holo wrote it.
+fn edited(service: &str) -> String {
+    format!("{}# my change\n", old(service))
+}
+
+impl Fixture {
+    /// Registers the stack directory `name` with `holo stack add`, after
+    /// writing `files` into it.
+    fn stack(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
+        let root = self.tmp.path().join("stacks").join(name);
+        for (path, contents) in files {
+            let path = root.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        self.holo()
+            .args(["stack", "add"])
+            .arg(&root)
+            .assert()
+            .success();
+        root
+    }
+
+    /// Publishes this holo's own version, so the holo step is a no-op.
+    fn current_holo(&self) {
+        self.github.publish_holo(&format!("v{VERSION}"));
+    }
+
+    fn no_docker_calls(&self) {
+        assert!(!self.docker_log().exists(), "holo ran docker");
+    }
+}
+
+fn header_of(path: &Path) -> String {
+    let text = fs::read_to_string(path).unwrap();
+    text.lines().next().unwrap().to_owned()
+}
+
+/// Whether `path` holds a current, unedited Dockflare file for `service`.
+fn is_current(path: &Path, service: &str) -> bool {
+    let text = fs::read_to_string(path).unwrap();
+    let (header, body) = text.split_once('\n').unwrap();
+    header == template_header(1, service, &hex(body.as_bytes()))
+        && body.contains(&format!("\"{service}-cloudflared\""))
+}
+
+#[test]
+fn update_rewrites_old_template_files() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let local = "services: {}\n";
+    let root = fx.stack(
+        "main",
+        &[
+            ("core/dockflare/compose.yml", &old("dockflare")),
+            ("core/dockflare/compose.local.yml", local),
+            ("app/tunnel/compose.yml", &old("tunnel")),
+            ("app/tunnel/.disabled", ""),
+        ],
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "updated the dockflare template of main:core/dockflare from 0 to 1",
+        ))
+        .stderr(predicate::str::contains(
+            "updated the dockflare template of main:app/tunnel from 0 to 1",
+        ))
+        .stderr(predicate::str::contains("holo docker up --stack main"));
+    assert!(is_current(
+        &root.join("core/dockflare/compose.yml"),
+        "dockflare"
+    ));
+    assert!(is_current(&root.join("app/tunnel/compose.yml"), "tunnel"));
+    assert_eq!(
+        fs::read_to_string(root.join("core/dockflare/compose.local.yml")).unwrap(),
+        local
+    );
+    assert!(root.join("app/tunnel/.disabled").is_file());
+    fx.no_docker_calls();
+
+    // A second run finds them current.
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "main:core/dockflare: dockflare 1 is up to date",
+        ))
+        .stderr(predicate::str::contains("holo docker up").not());
+}
+
+#[test]
+fn edited_template_files_need_force() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let root = fx.stack(
+        "main",
+        &[
+            ("core/mine/compose.yml", &edited("mine")),
+            ("core/other/compose.yml", &old("other")),
+        ],
+    );
+    let mine = root.join("core/mine/compose.yml");
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("main:core/mine"))
+        .stderr(predicate::str::contains("changed by hand"))
+        .stderr(predicate::str::contains("core/mine/compose.local.yml"))
+        .stderr(predicate::str::contains(
+            "replaces every edited template file",
+        ))
+        .stderr(predicate::str::contains("holo update --force"));
+    assert_eq!(fs::read_to_string(&mine).unwrap(), edited("mine"));
+    assert!(is_current(&root.join("core/other/compose.yml"), "other"));
+
+    fx.holo().args(["update", "--force"]).assert().success();
+    assert!(is_current(&mine, "mine"));
+    fx.no_docker_calls();
+}
+
+#[test]
+fn check_lists_template_files() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let files = [
+        ("core/a-old/compose.yml", old("a-old")),
+        // An equal version is current, edited or not.
+        (
+            "core/b-equal/compose.yml",
+            managed(1, "b-equal", "edited\n"),
+        ),
+        ("core/c-edited/compose.yml", edited("c-edited")),
+        (
+            "core/d-unknown/compose.yml",
+            old("d-unknown").replace("template=dockflare", "template=caddy"),
+        ),
+        ("core/e-plain/compose.yml", "services: {}\n".to_owned()),
+    ];
+    let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
+    let root = fx.stack("main", &files);
+    let out = fx.holo().args(["update", "--check"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let rows: Vec<Vec<&str>> = stdout
+        .lines()
+        .map(|line| {
+            line.split("  ")
+                .map(str::trim)
+                .filter(|cell| !cell.is_empty())
+                .collect()
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            vec!["holo", VERSION, "up to date"],
+            vec!["main:core/a-old", "dockflare 0", "-> 1"],
+            vec!["main:core/b-equal", "dockflare 1", "up to date"],
+            vec!["main:core/c-edited", "dockflare 0", "edited"],
+            vec!["main:core/d-unknown", "caddy 0", "unknown template"],
+        ],
+        "{stdout}"
+    );
+    for (path, contents) in files {
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            contents,
+            "{path}"
+        );
+    }
+}
+
+#[test]
+fn check_shows_an_edited_file_without_failing() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    fx.stack(
+        "main",
+        &[("core/dockflare/compose.yml", &edited("dockflare"))],
+    );
+    let width = "main:core/dockflare".len() + 2;
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{:<width$}{VERSION:<13}up to date\n{:<width$}dockflare 0  edited\n",
+            "holo", "main:core/dockflare"
+        ));
+}
+
+#[test]
+fn check_fails_for_a_malformed_header() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let broken = format!("{}\nservices: {{}}\n", template_header(0, "a$b", "x"));
+    fx.stack("main", &[("core/dockflare/compose.yml", &broken)]);
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::ends_with("main:core/dockflare  failed\n"))
+        .stderr(predicate::str::contains("malformed holo-template header"))
+        .stderr(predicate::str::contains("a$b").not());
+    // Without --check, and even with --force, it is an error too.
+    fx.holo().args(["update", "--force"]).assert().code(1);
+    assert_eq!(
+        fs::read_to_string(fx.tmp.path().join("stacks/main/core/dockflare/compose.yml")).unwrap(),
+        broken
+    );
+}
+
+#[test]
+fn check_and_force_conflict() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["update", "--check", "--force"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+}
+
+#[test]
+fn one_stack_failing_leaves_the_others_updated() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Fixture::new();
+    fx.current_holo();
+    let gone = fx.stack("alpha", &[("core/gone/compose.yml", &old("gone"))]);
+    fs::remove_dir_all(&gone).unwrap();
+    let bad = fx.stack("beta", &[("core/fine/compose.yml", &old("fine"))]);
+    fs::create_dir(bad.join("core").join(OsStr::from_bytes(b"bad\xff"))).unwrap();
+    let plain = "services: {}\n";
+    let good = fx.stack(
+        "gamma",
+        &[
+            ("core/plain/compose.yml", plain),
+            ("core/tunnel/compose.yml", &old("tunnel")),
+        ],
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "registered stack `alpha` is missing",
+        ))
+        .stderr(predicate::str::contains("templates of stack `beta`"))
+        .stderr(predicate::str::contains("holo docker up --stack beta").not())
+        .stderr(predicate::str::contains("holo docker up --stack gamma"));
+    assert_eq!(
+        header_of(&bad.join("core/fine/compose.yml")),
+        header_of_old("fine")
+    );
+    assert_eq!(
+        fs::read_to_string(good.join("core/plain/compose.yml")).unwrap(),
+        plain
+    );
+    assert!(is_current(&good.join("core/tunnel/compose.yml"), "tunnel"));
+    fx.no_docker_calls();
+}
+
+fn header_of_old(service: &str) -> String {
+    old(service).lines().next().unwrap().to_owned()
+}
+
+// ---------------------------------------------------------------- hand-off
+
+#[test]
+fn a_self_update_hands_off_to_the_new_binary() {
+    let fx = Fixture::new();
+    let record = fx.tmp.path().join("handoff.txt");
+    let script = "#!/bin/sh\necho \"$@\" > \"$RECORD\"\necho \"$HOLO_UPDATE_HANDOFF\" >> \"$RECORD\"\nexit 3\n";
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", script.as_bytes())],
+        Sums::Good,
+        false,
+    );
+    fx.holo_at(&copy("handoff"))
+        .args(["-v", "update", "--force"])
+        .env("RECORD", &record)
+        .assert()
+        .code(3);
+    assert_eq!(
+        fs::read_to_string(&record).unwrap(),
+        "-v update --force\n99.0.0\n"
+    );
+}
+
+#[test]
+fn a_resumed_update_skips_holo_and_updates_templates() {
+    let fx = Fixture::new();
+    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    let holo = copy("resumed");
+    fx.holo_at(&holo)
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", VERSION)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "holo {VERSION} is installed; finishing the update"
+        )));
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+    assert!(is_current(
+        &root.join("core/dockflare/compose.yml"),
+        "dockflare"
+    ));
+    assert_eq!(fs::read(&holo).unwrap(), original());
+}
+
+#[test]
+fn a_hand_off_to_the_wrong_version_fails() {
+    let fx = Fixture::new();
+    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    fx.holo()
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", "99.0.0")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "holo 99.0.0 was installed, but its binary reports version {VERSION}"
+        )));
+    fx.holo()
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", "v1$x")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "HOLO_UPDATE_HANDOFF is not a version",
+        ))
+        .stderr(predicate::str::contains("v1$x").not());
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+    assert_eq!(
+        fs::read_to_string(root.join("core/dockflare/compose.yml")).unwrap(),
+        old("dockflare")
+    );
+}
+
+#[test]
+fn a_new_binary_that_cannot_start_asks_to_run_again() {
+    let fx = Fixture::new();
+    // execve fails for a missing interpreter, with no fallback to a shell.
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", b"#!/nonexistent/interpreter\n")],
+        Sums::Good,
+        false,
+    );
+    let holo = copy("noexec");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "holo was updated to 99.0.0, but running the new binary failed; run `holo update` again",
+        ));
+    assert_eq!(fs::read(&holo).unwrap(), b"#!/nonexistent/interpreter\n");
+}
+
+#[test]
+fn only_managed_files_behind_links_fail() {
+    use std::os::unix::fs::symlink;
+
+    let fx = Fixture::new();
+    fx.current_holo();
+    let elsewhere = fx.tmp.path().join("elsewhere");
+    for (dir, contents) in [
+        ("plain", "services: {}\n".to_owned()),
+        ("managed", old("managed")),
+    ] {
+        fs::create_dir_all(elsewhere.join(dir)).unwrap();
+        fs::write(elsewhere.join(dir).join("compose.yml"), contents).unwrap();
+    }
+    let root = fx.stack("main", &[("core/real/compose.yml", "services: {}\n")]);
+    symlink(elsewhere.join("plain"), root.join("core/plain")).unwrap();
+    fx.holo().args(["update", "--check"]).assert().success();
+    fx.holo().arg("update").assert().success();
+
+    symlink(elsewhere.join("managed"), root.join("core/managed")).unwrap();
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::ends_with("main:core/managed  failed\n"));
+    fx.holo()
+        .args(["update", "--force"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("behind a link"));
+    assert_eq!(
+        fs::read_to_string(elsewhere.join("managed/compose.yml")).unwrap(),
+        old("managed")
+    );
+}
+
+#[test]
+fn check_shows_a_stack_it_cannot_scan() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let root = fx.stack(
+        "main",
+        &[
+            ("core/locked/compose.yml", &old("locked")),
+            ("core/README.md/x", ""),
+        ],
+    );
+    // A stray file in a group is no service, and no error.
+    fs::remove_dir_all(root.join("core/README.md")).unwrap();
+    fs::write(root.join("core/README.md"), "notes\n").unwrap();
+    fx.holo().args(["update", "--check"]).assert().success();
+
+    // A service directory holo may not enter could hold a managed file.
+    let locked = root.join("core/locked");
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::metadata(locked.join("compose.yml")).is_ok() {
+        // Root enters it anyway, so there is nothing to check.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let out = fx.holo().args(["update", "--check"]).assert().code(1);
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    out.stdout(predicate::str::ends_with("\nmain  failed\n"))
+        .stderr(predicate::str::contains("templates of stack `main`"));
+}
+
+#[test]
+fn check_ignores_a_hand_off() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    for value in [VERSION, "99.0.0"] {
+        fx.holo()
+            .args(["update", "--check"])
+            .env("HOLO_UPDATE_HANDOFF", value)
+            .assert()
+            .success()
+            .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+    }
 }

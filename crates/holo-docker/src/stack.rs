@@ -111,9 +111,20 @@ impl Stack {
     /// All services: `core` before `app`, each sorted by the byte order of
     /// their Compose path.
     pub(crate) fn services(&self) -> Result<Vec<Service>> {
+        self.services_with(Lookup::Lenient)
+    }
+
+    /// Like [`Stack::services`], but an entry that can't be checked for a
+    /// `compose.yml`, such as a directory holo may not enter, is an error
+    /// rather than skipped.
+    pub(crate) fn services_strictly(&self) -> Result<Vec<Service>> {
+        self.services_with(Lookup::Strict)
+    }
+
+    fn services_with(&self, lookup: Lookup) -> Result<Vec<Service>> {
         let mut services = Vec::new();
         for group in Group::ALL {
-            let mut found = self.group_services(group)?;
+            let mut found = self.group_services(group, lookup)?;
             found.sort_by_cached_key(Service::compose_path);
             services.extend(found);
         }
@@ -138,7 +149,7 @@ impl Stack {
         }
     }
 
-    fn group_services(&self, group: Group) -> Result<Vec<Service>> {
+    fn group_services(&self, group: Group, lookup: Lookup) -> Result<Vec<Service>> {
         let group_dir = self.root.join(group.as_str());
         let read_error = || format!("failed to read {}", group_dir.display());
 
@@ -153,7 +164,7 @@ impl Stack {
         let mut services = Vec::new();
         for entry in entries {
             let entry = entry.with_context(read_error)?;
-            if let Some(service) = Service::from_entry(group, &entry)? {
+            if let Some(service) = Service::from_entry(group, &entry, lookup)? {
                 services.push(service);
             }
         }
@@ -221,6 +232,28 @@ fn has_services(dir: &Path) -> bool {
         .is_ok_and(|services| !services.is_empty())
 }
 
+/// How service discovery treats an entry it can't check.
+#[derive(Clone, Copy)]
+enum Lookup {
+    /// Skips it, as deployment always has.
+    Lenient,
+    /// Fails, so `holo update` never misses a service it couldn't check.
+    Strict,
+}
+
+impl Lookup {
+    /// Whether `path` exists. A path below a file doesn't.
+    fn exists(self, path: &Path) -> Result<bool> {
+        match self {
+            Self::Lenient => Ok(path.exists()),
+            Self::Strict => match fs::exists(path) {
+                Err(err) if err.kind() == ErrorKind::NotADirectory => Ok(false),
+                result => result.with_context(|| format!("cannot read {}", path.display())),
+            },
+        }
+    }
+}
+
 /// A service directory with a `compose.yml`.
 pub(crate) struct Service {
     group: Group,
@@ -234,7 +267,7 @@ pub(crate) struct Service {
 impl Service {
     /// A service for a group directory entry, or `None` for hidden entries
     /// and entries without a `compose.yml`.
-    fn from_entry(group: Group, entry: &DirEntry) -> Result<Option<Self>> {
+    fn from_entry(group: Group, entry: &DirEntry, lookup: Lookup) -> Result<Option<Self>> {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             bail!(
@@ -244,7 +277,7 @@ impl Service {
         };
 
         let dir = entry.path();
-        if name.starts_with('.') || !dir.join(SERVICE_FILE).exists() {
+        if name.starts_with('.') || !lookup.exists(&dir.join(SERVICE_FILE))? {
             return Ok(None);
         }
 
@@ -255,6 +288,11 @@ impl Service {
             dir,
             local,
         }))
+    }
+
+    /// The service directory.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// The service directory's name.
