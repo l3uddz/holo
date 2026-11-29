@@ -4,7 +4,7 @@
 
 The review of this change already confirmed the Docker calls, the socket-proxy matching, the image layout and the autosave path from the source. This task writes no code.
 
-- [ ] 1.1 Confirm that Caddy v2 in caddy-docker-proxy v2.13.1 writes nothing outside `XDG_DATA_HOME` and `XDG_CONFIG_HOME`, such as a temp folder, so that `read_only: true` holds. Also confirm that `net.ipv4.ip_unprivileged_port_start` is a namespaced sysctl that Docker allows for a container on a bridge network. Verify by recording the result in design.md. If something writes elsewhere, add a `tmpfs` to the template plan. Commit: `docs(openspec): record how caddy runs without root`
+- [x] 1.1 Confirm that Caddy v2 in caddy-docker-proxy v2.13.1 writes nothing outside `XDG_DATA_HOME` and `XDG_CONFIG_HOME`, such as a temp folder, so that `read_only: true` holds. Also confirm that `net.ipv4.ip_unprivileged_port_start` is a namespaced sysctl that Docker allows for a container on a bridge network. Verify by recording the result in design.md. If something writes elsewhere, add a `tmpfs` to the template plan. Commit: `docs(openspec): record how caddy runs without root`
 
 ## 2. Preference
 

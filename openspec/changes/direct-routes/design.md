@@ -120,7 +120,8 @@ The DNS step goes away in `direct-dns-records`.
 
 - **Ports 80 and 443 are taken.** If another program uses them, `compose up` fails for the Caddy service. That is Docker's normal error, and holo adds nothing.
 - **Certificates need DNS first.** Caddy asks Let's Encrypt for a certificate when it sees the site. Until the record points at the host, the HTTP-01 challenge fails and Caddy retries with backoff. The next-steps lines say to create the record first.
-- **A writable root is not needed.** Caddy writes only under `XDG_DATA_HOME` and `XDG_CONFIG_HOME`; the review confirmed the autosave path. Task 1.1 confirms that nothing else writes, such as a temp folder, and the live check in task 6.1 proves it.
+- **A writable root is not needed.** caddy-docker-proxy v2.13.1 builds on Caddy v2.11.4 (its `go.mod`). Caddy keeps its storage and autosave under `XDG_DATA_HOME` and `XDG_CONFIG_HOME`, and its non-test code at v2.11.4 calls neither `os.TempDir` nor `os.CreateTemp`; the only search hits outside tests are `x509util.CreateTemplateData` calls. caddy-docker-proxy itself loads the generated Caddyfile through Caddy's API in the same process and writes no file of its own. So the template needs no `tmpfs`, and the live check in task 6.1 proves it.
+- **The port sysctl is namespaced.** `net.ipv4.ip_unprivileged_port_start` is a `net.*` sysctl, so Docker allows it for a container with its own network namespace and refuses it with `network_mode: host`, which the template does not use. Docker 20.10 and later set it to `0` by default, so the template line only makes that explicit for runtimes that do not.
 - **Labels with `{{` reach Compose.** Compose does not interpret `{{`. holo still writes `$` as `$$`, as it does for every value.
 
 ## Secrets
