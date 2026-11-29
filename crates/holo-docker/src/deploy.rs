@@ -140,7 +140,8 @@ impl<'a> Deployment<'a> {
             if let Some(other) = self.elsewhere.get(service.name()) {
                 warn!(
                     "service {} also exists in the registered stack {other}; stacks share \
-                     docker_network and tunnel_network, so give each service a unique name",
+                     docker_network, tunnel_network and direct_network, so give each service a \
+                     unique name",
                     service.name()
                 );
             }
