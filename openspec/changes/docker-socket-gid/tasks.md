@@ -13,7 +13,7 @@
 
 ## 2. Detection
 
-- [ ] 2.1 Add `crates/holo-docker/src/socket.rs`, with `docker_gid` and the pure `gid_of`, as design.md describes. Call it from `Deployment::new` when `docker_gid` is unset, and add `HOLO_DOCKER_GID` to the `docker` environment. The log lines carry only the GID or a static reason, never the endpoint or a path.
+- [x] 2.1 Add `crates/holo-docker/src/socket.rs`, with `docker_gid` and the pure `gid_of`, as design.md describes. Call it from `Deployment::new` when `docker_gid` is unset, and add `HOLO_DOCKER_GID` to the `docker` environment. The log lines carry only the GID or a static reason, never the endpoint or a path.
 
   Unit-test `gid_of` with injected metadata for:
   - the mounted socket: same device and inode, root-owned, mode 660;

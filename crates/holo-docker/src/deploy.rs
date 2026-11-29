@@ -15,6 +15,7 @@ use crate::ghcr::Credentials;
 use crate::ingress::{self, Plan, Settings};
 use crate::labels;
 use crate::mounts;
+use crate::socket;
 use crate::stack::{LOCAL_FILE, Stack};
 use crate::stacks;
 
@@ -65,9 +66,17 @@ impl IngressPrefs {
 
 impl<'a> Deployment<'a> {
     pub(crate) fn new(stack: &'a Stack, config: &Config) -> Self {
+        let mut env = config.exports();
+        // The preference, or its environment override, wins over detection.
+        if config.get(Key::DockerGid).is_none() {
+            env.extend(
+                socket::docker_gid(&env, stack.root())
+                    .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
+            );
+        }
         Self {
             stack,
-            env: config.exports(),
+            env,
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
             ingress: IngressPrefs::new(config),

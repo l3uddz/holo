@@ -19,7 +19,8 @@ Cargo workspace; run commands from the repository root.
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` labels override, `ingress.rs` plans tunnel routes, attaches
   containers labelled `holo.ingress.controller: tunnel` to the tunnel network, and writes
-  `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `deploy.rs`
+  `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
   atomically, and `exec.rs` runs `docker`.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see

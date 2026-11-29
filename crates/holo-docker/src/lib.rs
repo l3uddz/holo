@@ -18,6 +18,7 @@ mod ingress;
 mod labels;
 mod mounts;
 mod scaffold;
+mod socket;
 mod stack;
 mod stacks;
 mod target;
