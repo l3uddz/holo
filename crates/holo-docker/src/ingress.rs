@@ -48,6 +48,10 @@ const DOCKFLARE: &str = "dockflare.";
 /// `CADDY_DOCKER_LABEL_PREFIX`.
 const CADDY: &str = "holo.caddy";
 
+/// Label that makes caddy-docker-proxy look for a container's upstreams on
+/// that network only, whatever its prefix.
+const CADDY_INGRESS_NETWORK: &str = "caddy_ingress_network";
+
 /// Compose key of the stack's default network.
 const DEFAULT_KEY: &str = "default";
 
@@ -237,13 +241,36 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
     for (name, service) in services.into_iter().flatten() {
         match plan_service(name, service, settings) {
             Ok(wiring) if wiring.networks.is_empty() && wiring.route.is_none() => {}
-            Ok(wiring) => plan.wirings.push(wiring),
+            Ok(wiring) => {
+                if let Some(warning) = upstream_warning(&wiring, service) {
+                    plan.warnings.push(warning);
+                }
+                plan.wirings.push(wiring);
+            }
             Err(Skip::Silent) => {}
             Err(Skip::Warn(message)) => plan.warnings.push(message),
             Err(Skip::NoDomain) => plan.needs_domain = true,
         }
     }
     plan
+}
+
+/// A warning for a direct route whose service carries
+/// [`CADDY_INGRESS_NETWORK`]: Caddy then looks for its upstreams on that
+/// network only, so the route may find none.
+fn upstream_warning(wiring: &Wiring, service: &Value) -> Option<String> {
+    let direct = wiring
+        .route
+        .as_ref()
+        .is_some_and(|route| route.kind == Kind::Direct);
+    let labels = service.get("labels").and_then(Value::as_object);
+    (direct && label(labels, CADDY_INGRESS_NETWORK).is_some()).then(|| {
+        format!(
+            "{}: {CADDY_INGRESS_NETWORK} makes Caddy look for it on another network than \
+             direct_network, so the route may find no upstream; remove the label",
+            wiring.service
+        )
+    })
 }
 
 /// The checks of one service, in the order the spec gives them.
@@ -1006,5 +1033,37 @@ mod tests {
         let out = fx.render(&services);
         assert!(out.contains("  holo_tunnel:\n    name: \"holo_edge\""));
         assert!(out.contains("  holo_direct:\n    name: \"holo_edge\""));
+    }
+
+    #[test]
+    fn direct_routes_share_the_route_checks() {
+        // A name another stack uses gets no route, as for tunnel routes.
+        let mut fx = Fixture::new();
+        fx.taken.insert("media".to_owned());
+        assert_eq!(fx.plan(&direct_media(&json!({}))), Plan::default());
+        // Without public_domain the stack reports it once and wires nothing.
+        let mut fx = Fixture::new();
+        fx.domain = None;
+        let plan = fx.plan(&direct_media(&json!({})));
+        assert!(plan.is_empty() && plan.warnings.is_empty() && plan.needs_domain);
+    }
+
+    #[test]
+    fn warns_about_a_caddy_ingress_network_on_a_direct_route() {
+        let fx = Fixture::new();
+        let services = direct_media(&json!({"labels": {
+            "holo.ingress": "direct", "holo.port": "32400", "caddy_ingress_network": "lan-only"
+        }}));
+        let plan = fx.plan(&services);
+        assert_eq!(plan.routes().count(), 1);
+        assert_eq!(plan.warnings.len(), 1);
+        assert!(plan.warnings[0].starts_with("media: caddy_ingress_network makes Caddy"));
+        assert!(!plan.warnings[0].contains("lan-only"));
+        // A tunnel route does not care.
+        let plan = fx.plan(&json!({"web": {
+            "labels": {"holo.ingress": "public", "holo.port": "80", "caddy_ingress_network": "x"},
+            "networks": {"default": null}
+        }}));
+        assert_eq!(plan.warnings, Vec::<String>::new());
     }
 }
