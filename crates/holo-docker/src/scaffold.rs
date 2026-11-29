@@ -439,62 +439,88 @@ mod tests {
         &rest[..end]
     }
 
+    /// The lines of one service key, such as `networks`, without comments
+    /// and without their indent.
+    fn entries<'a>(block: &'a str, key: &str) -> Vec<&'a str> {
+        let header = format!("    {key}:");
+        let mut lines = block.lines().skip_while(|line| *line != header);
+        assert!(lines.next().is_some(), "no {key} in {block}");
+        lines
+            .take_while(|line| line.starts_with("      "))
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+            .collect()
+    }
+
     #[test]
     fn dockflare_template_keeps_the_ui_on_loopback_and_off_shared_networks() {
         let text = dockflare("dockflare");
-        let ui = service_block(&text, "dockflare");
-        assert!(ui.contains("        host_ip: \"127.0.0.1\"\n"));
         assert!(!text.contains("HOLO_LAN_IP"));
-        assert!(
-            ui.ends_with(
-                "    networks:\n      \"dockflare_internal\": {}\n      \
-                 \"dockflare_egress\": {}\n    depends_on:\n      - \"dockflare-redis\"\n      \
-                 - \"dockflare-socket-proxy\"\n"
-            ),
-            "{ui}"
+        assert_eq!(text.matches("\n    ports:\n").count(), 1, "{text}");
+        let ui = service_block(&text, "dockflare");
+        assert_eq!(
+            entries(ui, "ports"),
+            [
+                "- target: \"5000\"",
+                "published: \"5000\"",
+                "host_ip: \"127.0.0.1\"",
+                "protocol: \"tcp\""
+            ]
+        );
+    }
+
+    #[test]
+    fn dockflare_template_networks_are_exact() {
+        let text = dockflare("dockflare");
+        let networks = |service| entries(service_block(&text, service), "networks");
+        assert_eq!(
+            networks("dockflare"),
+            ["\"dockflare_internal\": {}", "\"dockflare_egress\": {}"]
         );
         for backend in ["dockflare-redis", "dockflare-socket-proxy"] {
-            assert!(
-                service_block(&text, backend)
-                    .contains("    networks:\n      \"dockflare_internal\": {}\n"),
+            assert_eq!(
+                networks(backend),
+                ["\"dockflare_internal\": {}"],
                 "{backend}"
             );
-            assert!(!service_block(&text, backend).contains("egress\": {}"));
         }
+        assert_eq!(
+            networks("dockflare-cloudflared"),
+            ["default: {}", "\"dockflare_egress\": {}"]
+        );
+        assert_eq!(text.matches("\n    networks:\n").count(), 4, "{text}");
+        assert_eq!(text.matches("network_mode").count(), 0, "{text}");
     }
 
     #[test]
     fn dockflare_template_ships_the_ui_route_turned_off() {
         let text = dockflare("dockflare");
-        assert!(service_block(&text, "dockflare").contains(
-            "    labels:\n      dockflare.enable: \"false\"\n      \
-             dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}\"\n      \
-             dockflare.service: \"http://dockflare:5000\"\n      \
-             dockflare.access.groups: \"authenticated-default\"\n"
-        ));
+        assert_eq!(
+            entries(service_block(&text, "dockflare"), "labels"),
+            [
+                "dockflare.enable: \"false\"",
+                "dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}\"",
+                "dockflare.service: \"http://dockflare:5000\"",
+                "dockflare.access.groups: \"authenticated-default\""
+            ]
+        );
         assert!(!text.contains("HOLO_DOCKFLARE_PRIVATE_GROUP"));
         // No holo route: a holo.ingress label would put Dockflare on the
-        // tunnel network.
-        assert!(
-            !text
-                .lines()
-                .any(|line| line.trim_start().starts_with("holo.ingress:")),
+        // tunnel network. Only cloudflared carries the controller label.
+        let holo_ingress: Vec<&str> = text
+            .lines()
+            .map(|line| line.trim_start().trim_start_matches(['"', '\'']))
+            .filter(|key| key.starts_with("holo.ingress"))
+            .collect();
+        assert_eq!(
+            holo_ingress,
+            ["holo.ingress.controller: \"tunnel\""],
             "{text}"
         );
-        assert_eq!(text.matches("dockflare.enable").count(), 2, "{text}");
-    }
-
-    #[test]
-    fn dockflare_cloudflared_reaches_the_ui_and_keeps_the_stack_network() {
-        let text = dockflare("dockflare");
-        let cloudflared = service_block(&text, "dockflare-cloudflared");
-        assert!(cloudflared.contains("      holo.ingress.controller: \"tunnel\"\n"));
-        assert!(cloudflared.contains("      default: {}\n"), "{cloudflared}");
-        assert!(
-            cloudflared.contains("      \"dockflare_egress\": {}\n"),
-            "{cloudflared}"
+        assert_eq!(
+            entries(service_block(&text, "dockflare-cloudflared"), "labels"),
+            ["holo.ingress.controller: \"tunnel\""]
         );
-        assert!(!cloudflared.contains("internal\": {}"), "{cloudflared}");
     }
 
     #[test]

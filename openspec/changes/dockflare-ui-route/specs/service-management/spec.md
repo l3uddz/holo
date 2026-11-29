@@ -25,7 +25,7 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 
 #### Scenario: Login before the UI
 
-- **GIVEN** the route is turned on, the stack is up, and Dockflare has the Access policy `authenticated-default`
+- **GIVEN** the route is turned on, the stack is up, and Cloudflare Access protects `dockflare.example.com`, through the application that Dockflare creates for `authenticated-default` or a wildcard application for `*.example.com`
 - **WHEN** a browser without a Cloudflare Access session opens `https://dockflare.example.com`
 - **THEN** it gets the Cloudflare Access login, not the Dockflare UI
 - **AND** after a login with an identity that the policy admits, it gets the Dockflare UI
@@ -38,7 +38,7 @@ The `<name>` service SHALL publish container port 5000 on host port 5000 at `127
 
 #### Scenario: Host with a LAN address
 
-- **GIVEN** `lan_ip` is `192.0.2.10`
+- **GIVEN** `lan_ip` is `192.0.2.10`, and the host runs Docker Engine 28.0.0 or newer
 - **WHEN** the Dockflare stack is up
 - **THEN** the setup wizard is reachable at `http://127.0.0.1:5000` on the host, and not at `http://192.0.2.10:5000`
 

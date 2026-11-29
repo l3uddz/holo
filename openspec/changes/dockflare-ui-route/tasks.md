@@ -32,7 +32,7 @@
     2. check in Dockflare's UI that the group `authenticated-default` exists and admits your email;
     3. run the two commands;
     4. open the route in a private window and expect the Access login, then the UI after a login;
-    5. if the check fails, turn the route off and delete it in Dockflare's UI at once, and check in the Cloudflare dashboard that the hostname is gone.
+    5. if the check fails, stop the route at once (task 5.1 replaced the first procedure for this).
 
     It also says how to turn the route off, and that the label alone leaves the route up for the grace period.
 
@@ -61,6 +61,15 @@
   - with a non-default service name, merge v3 with each v2 override case of task 3.5. Check that each behaves as the README says: `network_mode` on cloudflared fails Compose, and the others resolve with the labels and networks given;
   - remove the scratch stack.
 - [x] 4.2 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
+
+## 5. Implementation review (commit `fix(docker): close the gaps the review of the UI route found`)
+
+- [x] 5.1 Replace the README's advice to delete the route in Dockflare's UI with the procedure for an immediate stop from design.md, Risks: stop Dockflare, turn the label off, delete the public hostname in Cloudflare before its Access application, `up`, and check twice.
+- [x] 5.2 Make a wildcard Access application for the zone a step before the opt-in, and say that a group in Dockflare's UI does not prove protection. The spec's login scenario names effective Cloudflare protection.
+- [x] 5.3 Tell users to remove a rule to `<name>:5000` at its source before the first v3 `up`, then check the tunnel's public hostnames.
+- [x] 5.4 Name Docker Engine 28.0.0 or a host firewall in the README's Limits for a host-only UI, and in the loopback scenario.
+- [x] 5.5 Pin the template tests: the UI's exact port mapping and labels, the exact network set of every service, no `network_mode`, and no `holo.ingress` key, quoted or not, except cloudflared's controller label.
+- [x] 5.6 Use a concrete group ID in the SSO example, so the shell does not read `<group>` as a redirection.
 
 ## Workflow follow-up
 
