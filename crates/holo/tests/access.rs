@@ -894,6 +894,22 @@ fn reuses_a_safe_backstop() {
 }
 
 #[test]
+fn counts_an_application_in_both_lists_once() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| {
+        let wild = app("wild", "*.example.com", &["idp-1"], &[EMAIL]);
+        cf.account_apps.push(wild.clone());
+        cf.zone_apps.push(wild);
+    });
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(
+        err.contains("using the existing wildcard Access application id-wild"),
+        "{err}"
+    );
+    assert!(!err.contains("keep one"), "{err}");
+}
+
+#[test]
 fn keeps_secrets_and_emails_out_of_the_output() {
     let fx = Fixture::new();
     fx.server.with(|cf| {
