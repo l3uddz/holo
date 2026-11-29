@@ -77,7 +77,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 
 ## 6. Live check and archive
 
-- [ ] 6.1 After the maintainer agrees, check the template on the test server, with a release-like build installed only for the test and removed afterwards:
+- [x] 6.1 After the maintainer agrees, check the template on the test server, with a release-like build installed only for the test and removed afterwards:
   - confirm that TCP 80 and 443 and UDP 443 are free there;
   - create the Caddy service and one direct whoami service in a throwaway stack;
   - create a DNS-only record by hand;
@@ -85,4 +85,4 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
   - remove the throwaway stack, the record, and only the networks that the test created, afterwards.
 
   Record the result in the PR, apart from the local checks. No commit.
-- [ ] 6.2 Run `mise run ci` and `openspec validate --all --strict`. Sync the delta specs into `openspec/specs/`, archive the change, and run `openspec validate --all --strict` again on the final tree. Commit: `docs(openspec): archive direct-routes`
+- [x] 6.2 Run `mise run ci` and `openspec validate --all --strict`. Sync the delta specs into `openspec/specs/`, archive the change, and run `openspec validate --all --strict` again on the final tree. Commit: `docs(openspec): archive direct-routes`
