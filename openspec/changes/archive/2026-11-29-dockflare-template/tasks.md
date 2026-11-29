@@ -113,8 +113,8 @@ These tasks write no code. Record each result in design.md, and correct the spec
 ## 5. Integration
 
 - [x] 5.1 Sync the delta specs into `openspec/specs/service-management/spec.md` and `openspec/specs/service-ingress/spec.md`, and run `openspec validate --all --strict`. Commit: `docs(openspec): sync the dockflare template specs`
-- [ ] 5.2 Archive the change with `openspec archive dockflare-template --skip-specs`, in the same branch as the code, and validate again. Commit: `docs(openspec): archive the dockflare template change`
-- [ ] 5.3 Run `mise run ci` on the final tree, and fix any failure in the commit it belongs to before pushing.
+- [x] 5.2 Archive the change with `openspec archive dockflare-template --skip-specs`, in the same branch as the code, and validate again. Commit: `docs(openspec): archive the dockflare template change`
+- [x] 5.3 Run `mise run ci` on the final tree, and fix any failure in the commit it belongs to before pushing.
 
 ## Workflow follow-up
 
