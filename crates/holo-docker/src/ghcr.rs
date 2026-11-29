@@ -1,12 +1,9 @@
-//! GHCR credentials from the stack's `.env`.
+//! GHCR credentials from the environment, `holo env` or the stack's `.env`.
 
 use std::collections::HashMap;
 use std::fmt;
-use std::io::ErrorKind;
-use std::path::Path;
 
 use anyhow::{Context as _, Result};
-use tracing::warn;
 
 use crate::exec::Cmd;
 
@@ -17,18 +14,18 @@ pub(crate) struct Credentials {
 }
 
 impl Credentials {
-    /// Reads `.env` at `path` (missing is fine). `GHCR_TOKEN` and `GHCR_USER`
-    /// come from `.env` when non-empty there, else from `env` (the process
-    /// environment in production). Without `GHCR_USER`, the login user is
-    /// `current_user()`, like `whoami`. Returns `None` when no token is set.
+    /// `GHCR_TOKEN` and `GHCR_USER` come from `vars` when non-empty there
+    /// (the environment, then `holo env`, in production), else from the
+    /// stack's parsed `.env`, the order Compose uses. Without `GHCR_USER`,
+    /// the login user is `current_user()`, like `whoami`. Returns `None` when
+    /// no token is set.
     pub(crate) fn resolve(
-        path: &Path,
-        env: impl Fn(&str) -> Option<String>,
+        dotenv: &HashMap<String, String>,
+        vars: impl Fn(&str) -> Option<String>,
         current_user: impl FnOnce() -> Option<String>,
     ) -> Result<Option<Self>> {
-        let dotenv = read_dotenv(path)?;
         let non_empty = |value: Option<String>| value.filter(|value| !value.is_empty());
-        let get = |key: &str| non_empty(dotenv.get(key).cloned()).or_else(|| non_empty(env(key)));
+        let get = |key: &str| non_empty(vars(key)).or_else(|| non_empty(dotenv.get(key).cloned()));
         let Some(token) = get("GHCR_TOKEN") else {
             return Ok(None);
         };
@@ -42,12 +39,15 @@ impl Credentials {
         &self.user
     }
 
-    /// `docker login` with the token on stdin, never in arguments.
+    /// `docker login` with the token on stdin, never in arguments. The user
+    /// may come from `holo env`, so logs and errors show it masked.
     pub(crate) fn login_command(&self) -> Cmd {
+        const USER_ARG: usize = 3;
         Cmd::new(
             "docker",
             ["login", "ghcr.io", "-u", &self.user, "--password-stdin"],
         )
+        .secret_arg(USER_ARG)
         .stdin(self.token.clone())
     }
 }
@@ -55,58 +55,24 @@ impl Credentials {
 impl fmt::Debug for Credentials {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Credentials")
-            .field("user", &self.user)
+            .field("user", &holo_config::mask(&self.user))
             .field("token", &"<redacted>")
             .finish()
     }
 }
 
-/// Reads `KEY=VALUE` pairs. Lines that cannot be parsed are skipped with a
-/// warning; their contents (which may hold secrets) are never shown.
-fn read_dotenv(path: &Path) -> Result<HashMap<String, String>> {
-    let iter = match dotenvy::from_path_iter(path) {
-        Ok(iter) => iter,
-        Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => {
-            return Ok(HashMap::new());
-        }
-        Err(dotenvy::Error::Io(err)) => {
-            return Err(err).with_context(|| format!("failed to read {}", path.display()));
-        }
-        Err(_) => anyhow::bail!("failed to read {}", path.display()),
-    };
-    let mut values = HashMap::new();
-    let mut skipped = 0_usize;
-    for item in iter {
-        match item {
-            Ok((key, value)) => {
-                values.insert(key, value);
-            }
-            Err(_) => skipped += 1,
-        }
-    }
-    if skipped > 0 {
-        warn!(
-            "ignored {skipped} line(s) of {} that could not be parsed",
-            path.display()
-        );
-    }
-    Ok(values)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    use tempfile::TempDir;
 
-    fn env_file(contents: &str) -> (TempDir, std::path::PathBuf) {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join(".env");
-        fs::write(&path, contents).unwrap();
-        (tmp, path)
+    fn dotenv(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+            .collect()
     }
 
-    fn no_env(_: &str) -> Option<String> {
+    fn no_vars(_: &str) -> Option<String> {
         None
     }
 
@@ -116,62 +82,55 @@ mod tests {
 
     #[test]
     fn reads_credentials_from_dotenv() {
-        let (_tmp, path) = env_file("# c\nGHCR_USER=alice\nGHCR_TOKEN=\"secret\"\n");
-        let creds = Credentials::resolve(&path, no_env, no_user)
+        let file = dotenv(&[("GHCR_USER", "alice"), ("GHCR_TOKEN", "secret")]);
+        let creds = Credentials::resolve(&file, no_vars, no_user)
             .unwrap()
             .unwrap();
         assert_eq!(creds.user(), "alice");
         assert_eq!(creds.token, "secret");
         assert!(!format!("{creds:?}").contains("secret"));
-        assert!(!creds.login_command().to_string().contains("secret"));
+        assert!(!format!("{creds:?}").contains("alice"));
+        let command = creds.login_command().to_string();
+        assert_eq!(command, "docker login ghcr.io -u ******** --password-stdin");
     }
 
     #[test]
     fn missing_or_empty_token_skips_login() {
-        let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=\n");
+        let file = dotenv(&[("GHCR_USER", "alice"), ("GHCR_TOKEN", "")]);
         assert!(
-            Credentials::resolve(&path, no_env, no_user)
+            Credentials::resolve(&file, no_vars, no_user)
                 .unwrap()
                 .is_none()
         );
-        let missing = path.with_file_name("absent.env");
+        let empty = |_: &str| Some(String::new());
         assert!(
-            Credentials::resolve(&missing, no_env, no_user)
+            Credentials::resolve(&dotenv(&[]), empty, no_user)
                 .unwrap()
                 .is_none()
         );
     }
 
     #[test]
-    fn falls_back_to_environment_then_current_user() {
-        let (_tmp, path) = env_file("GHCR_TOKEN=\nUSER=postgres\n");
-        let env = |key: &str| (key == "GHCR_TOKEN").then(|| "secret".to_owned());
+    fn falls_back_to_dotenv_then_current_user() {
+        let file = dotenv(&[("GHCR_TOKEN", "secret"), ("USER", "postgres")]);
+        // An empty variable falls through to .env, and a stack's USER is ignored.
+        let vars = |key: &str| (key == "GHCR_TOKEN").then(String::new);
         let user = || Some("bob".to_owned());
-        let creds = Credentials::resolve(&path, env, user).unwrap().unwrap();
-        // An empty .env value falls through, and a stack's USER is ignored.
+        let creds = Credentials::resolve(&file, vars, user).unwrap().unwrap();
         assert_eq!((creds.user(), creds.token.as_str()), ("bob", "secret"));
     }
 
     #[test]
-    fn dotenv_wins_over_environment() {
-        let (_tmp, path) = env_file("GHCR_TOKEN=file\nGHCR_USER=alice\n");
-        let env = |_: &str| Some("env".to_owned());
-        let creds = Credentials::resolve(&path, env, no_user).unwrap().unwrap();
-        assert_eq!((creds.user(), creds.token.as_str()), ("alice", "file"));
-    }
-
-    #[test]
-    fn unparsable_lines_are_skipped_without_exposing_them() {
-        let (_tmp, path) = env_file("GHCR_USER=alice\nGHCR_TOKEN=secret\nBROKEN='secret\n");
-        let creds = Credentials::resolve(&path, no_env, no_user)
-            .unwrap()
-            .unwrap();
-        assert_eq!(creds.user(), "alice");
+    fn variables_win_over_dotenv() {
+        let file = dotenv(&[("GHCR_TOKEN", "file"), ("GHCR_USER", "alice")]);
+        let vars = |_: &str| Some("var".to_owned());
+        let creds = Credentials::resolve(&file, vars, no_user).unwrap().unwrap();
+        assert_eq!((creds.user(), creds.token.as_str()), ("var", "var"));
     }
 
     #[test]
     fn token_without_any_user_is_an_error() {
-        let (_tmp, path) = env_file("GHCR_TOKEN=secret\n");
-        assert!(Credentials::resolve(&path, no_env, no_user).is_err());
+        let file = dotenv(&[("GHCR_TOKEN", "secret")]);
+        assert!(Credentials::resolve(&file, no_vars, no_user).is_err());
     }
 }

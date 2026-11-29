@@ -10,6 +10,7 @@
 
 mod compose;
 mod deploy;
+mod dotenv;
 mod exec;
 mod files;
 mod ghcr;

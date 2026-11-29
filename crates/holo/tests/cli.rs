@@ -324,6 +324,31 @@ fn docker_up_logs_in_with_token_on_stdin() {
 }
 
 #[test]
+fn ghcr_credentials_from_holo_env_win_over_the_stack_env_and_the_user_is_masked() {
+    let fx = Fixture::new();
+    fx.write("stack/.env", "GHCR_USER=other\nGHCR_TOKEN=file-token\n");
+    fx.store("GHCR_USER", "someone");
+    fx.store("GHCR_TOKEN", "stored-token");
+    fx.holo()
+        .args(["-v", "docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "logging in to ghcr.io as ********",
+        ))
+        .stderr(predicate::str::contains(
+            "docker login ghcr.io -u ******** --password-stdin",
+        ))
+        .stderr(predicate::str::contains("someone").not())
+        .stderr(predicate::str::contains("stored-token").not());
+    assert!(
+        fx.read("docker.log")
+            .contains("login ghcr.io -u someone --password-stdin\n")
+    );
+    assert_eq!(fx.read("login.stdin"), "stored-token");
+}
+
+#[test]
 fn unparsable_env_lines_never_reach_the_output() {
     let fx = Fixture::new();
     fx.write(
@@ -1353,4 +1378,58 @@ fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
         .stdout("token=s3cr3t-token\n")
         .stderr(predicate::str::contains("with TUNNEL_TOKEN=s********n"))
         .stderr(predicate::str::contains("s3cr3t").not());
+}
+
+#[test]
+fn docker_warns_about_variables_set_by_holo_env_and_the_stack_env() {
+    let fx = Fixture::new();
+    fx.write("stack/.env", "TUNNEL_TOKEN=file-s3cret\nOTHER=1\n");
+    fx.store("TUNNEL_TOKEN", "stored-s3cret");
+    let warning = "TUNNEL_TOKEN is set by holo env and in";
+    for command in ["config", "up"] {
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(warning))
+            .stderr(predicate::str::contains("uses the value from holo env"))
+            .stderr(predicate::str::contains("OTHER").not())
+            .stderr(predicate::str::contains("s3cret").not());
+    }
+    fx.holo()
+        .args(["docker", "config"])
+        .env("TUNNEL_TOKEN", "env-s3cret")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "uses the value from holo's environment",
+        ))
+        .stderr(predicate::str::contains("s3cret").not());
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(warning).not());
+}
+
+#[test]
+fn only_up_and_config_with_stored_variables_read_the_stack_env() {
+    let fx = Fixture::new();
+    // A directory where .env should be: reading it fails.
+    fs::create_dir_all(fx.path("stack/.env")).unwrap();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(".env").not());
+    fx.holo().args(["docker", "down"]).assert().success();
+    fx.holo().args(["docker", "up"]).assert().failure();
+
+    fx.store("TUNNEL_TOKEN", "stored-s3cret");
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not checking .env"));
+    fx.holo().args(["docker", "down"]).assert().success();
 }

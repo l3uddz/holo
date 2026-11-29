@@ -51,7 +51,7 @@
 
   Verify with `cargo test -p holo --test cli`. Commit: `feat(docker): pass stored variables and mask them in trace logs`
 
-- [ ] 3.2 Move `.env` parsing from `ghcr.rs` into `crates/holo-docker/src/dotenv.rs`.
+- [x] 3.2 Move `.env` parsing from `ghcr.rs` into `crates/holo-docker/src/dotenv.rs`.
   - `up` reads `.env` once, for the GHCR login and the conflict check. `config` reads it only when variables are stored, and only warns when it can't. `down` never reads it.
   - Warn on `up` and `config` about each stored name that `.env` also sets, naming the source `docker compose` uses.
   - Change `Credentials::resolve` to the order environment, then stored variables, then `.env`, each the first non-empty value.

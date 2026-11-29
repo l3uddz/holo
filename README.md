@@ -168,15 +168,23 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
   as a file mount, so only its parent directory is created.
-- **GHCR login.** When `GHCR_TOKEN` is set in the stack's `.env` (or the
-  environment), holo runs `docker login ghcr.io` as `GHCR_USER` (default: the
-  current user), passing the token on stdin.
+- **GHCR login.** When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io`
+  as `GHCR_USER` (default: the current user), passing the token on stdin and
+  showing the user masked. Each of the two names takes the first non-empty
+  value from holo's environment, then `holo env`, then the stack's `.env`, so
+  `holo env set GHCR_TOKEN` is enough. An empty variable in the environment
+  falls through to the next source here, while a Compose file that reads
+  `${GHCR_TOKEN}` sees it as empty.
+- **Variables in two places.** `up` and `config` warn about each name that
+  `holo env` stores and the stack's `.env` also sets, and say which value
+  `docker compose` uses. `config` reads `.env` only when variables are stored,
+  and `down` never reads it.
 - **Secrets.** holo never prints `docker compose config` output, discards its
   diagnostics during bind-mount inspection, and never shows unparsable `.env`
   lines. `holo docker config` passes Compose's own error messages through so
   you can fix them; like `docker compose` itself, those can quote values.
 - **Variables.** Compose files and `.env` files can use the `HOLO_*`
-  preferences, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
+  preferences and the variables stored with `holo env`, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
 
 ### Adding a service: `holo docker new`
