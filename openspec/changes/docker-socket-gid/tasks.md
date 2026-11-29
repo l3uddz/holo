@@ -44,7 +44,7 @@
 
 ## 3. The template and docs
 
-- [ ] 3.1 Change the socket proxy in `crates/holo-docker/src/templates/dockflare.yml` to `user: "65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}"`, with a comment that explains the detection and the preference. Update the template unit test.
+- [x] 3.1 Change the socket proxy in `crates/holo-docker/src/templates/dockflare.yml` to `user: "65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}"`, with a comment that explains the detection and the preference. Update the template unit test.
 
   Check with a real Compose, read-only, on this development host:
   - Make a throwaway stack with a unique directory name, a temporary `HOLO_CONFIG`, and dummy tunnel values.

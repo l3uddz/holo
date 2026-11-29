@@ -51,6 +51,16 @@ The inspect runs first, inside `Deployment::new`, before `compose::generate`. Th
 
 The GID is not a secret. The endpoint may be an `ssh://user@host` address, and a socket path may contain a user's name, so holo logs neither, only the GID or the static reason. `Cmd::output` already keeps the inspect's stdout out of logs and errors, and discards its stderr. `-v` still shows the command line, which holds only the fixed format string.
 
+### Compose check (task 3.1)
+
+This ran on the development host, with Docker Compose v5.8.0 and a socket at `/var/run/docker.sock` (`root:docker`, mode 660, reached through `/run`). The throwaway stack had a unique name, a temporary `HOLO_CONFIG` and dummy tunnel values. Only `holo docker config` and `docker compose config` ran:
+
+- `holo -vv docker config` logged `using the Docker socket's GID 999`, and then `configuration is valid`.
+- `docker compose config --format json` with that GID resolved `dockflare-socket-proxy`'s user to `65534:999`. The filter printed only that field.
+- With `HOLO_DOCKER_GID` unset, and again with it empty, Compose failed with `required variable HOLO_DOCKER_GID is missing a value: run holo config set docker_gid <gid>`.
+
+The stack was deleted afterwards. Whether the proxy, running as that user, can actually open the socket stays in #5's live acceptance.
+
 ## Risks / Trade-offs
 
 - **[Extra command on every stack command]** → It's local and fast, and skipped when `docker_gid` is set.

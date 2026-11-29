@@ -76,10 +76,11 @@ services:
     image: "wollomatic/socket-proxy:1.14.0"
     container_name: "__NAME__-socket-proxy"
     restart: "unless-stopped"
-    # uid 0 may open the root-owned socket without any capability. With the
-    # host's docker group ID, user "65534:<gid>" in compose.local.yml is
-    # stricter.
-    user: "0:0"
+    # Not root: the proxy opens the socket through its group. holo detects
+    # the group of a root-owned /var/run/docker.sock; elsewhere, such as with
+    # rootless Docker, run `holo config set docker_gid <gid>` with the GID
+    # that this container sees on the socket.
+    user: "65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}"
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
