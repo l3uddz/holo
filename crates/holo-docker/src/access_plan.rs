@@ -898,22 +898,55 @@ pub(crate) fn check_state_mount(config: &Value, service: &str, dir: &Path) -> Re
         "the `{service}` service sets STATE_FILE_PATH; holo docker access --group reads \
          Dockflare's state only at its default path, so remove it first"
     );
-    let volumes = own
+    let volumes: Vec<&Value> = own
         .and_then(|own| own.get("volumes"))
-        .and_then(Value::as_array);
-    let source = volumes
+        .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .find(|volume| volume.get("target").and_then(Value::as_str) == Some(DATA_TARGET))
-        .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
-        .and_then(|volume| volume.get("source").and_then(Value::as_str));
+        .filter(|volume| {
+            volume
+                .get("target")
+                .and_then(Value::as_str)
+                .is_some_and(in_data)
+        })
+        .collect();
+    let source = match volumes.as_slice() {
+        [only]
+            if only.get("type").and_then(Value::as_str) == Some("bind")
+                && only.get("target").and_then(Value::as_str) == Some(DATA_TARGET) =>
+        {
+            only.get("source").and_then(Value::as_str)
+        }
+        _ => None,
+    };
     ensure!(
         source.is_some_and(|source| Path::new(source) == dir),
-        "the `{service}` service does not bind {} to {DATA_TARGET}, where holo reads \
-         Dockflare's state; keep the template's volume",
+        "the `{service}` service does not bind {} to {DATA_TARGET} alone, where holo reads \
+         Dockflare's state; keep the template's volume, and mount nothing else there",
         dir.display()
     );
+    let tmpfs = own.and_then(|own| own.get("tmpfs"));
+    let tmpfs_paths: Vec<&str> = match tmpfs {
+        Some(Value::String(path)) => vec![path.as_str()],
+        Some(Value::Array(paths)) => paths.iter().filter_map(Value::as_str).collect(),
+        _ => Vec::new(),
+    };
+    let shadowed = tmpfs_paths
+        .iter()
+        .any(|path| in_data(path.split(':').next().unwrap_or(path)))
+        || own.is_some_and(|own| own.get("volumes_from").is_some());
+    ensure!(
+        !shadowed,
+        "the `{service}` service mounts more over {DATA_TARGET}, so Dockflare may read another \
+         state than holo; remove that mount first"
+    );
     Ok(())
+}
+
+/// Whether a container path is Dockflare's data directory or inside it.
+fn in_data(path: &str) -> bool {
+    let path = path.trim_end_matches('/');
+    path == DATA_TARGET || path.starts_with(&format!("{DATA_TARGET}/"))
 }
 
 fn check_ports(own: &Value, service: &str) -> Result<()> {
@@ -1862,6 +1895,15 @@ pub(crate) mod tests {
             |source: &str| json!([{"type": "bind", "source": source, "target": "/app/data"}]);
         let ok = with(bind("/srv/data/dockflare"), json!({"TZ": "UTC"}));
         check_state_mount(&ok, "dockflare", dir).unwrap();
+        let mut tmpfs = ok.clone();
+        tmpfs["services"]["dockflare"]["tmpfs"] = json!(["/app/data/x:size=1m"]);
+        let err = check_state_mount(&tmpfs, "dockflare", dir).unwrap_err();
+        assert!(err.to_string().contains("mounts more"), "{err}");
+        tmpfs["services"]["dockflare"]["tmpfs"] = json!(["/tmp"]);
+        check_state_mount(&tmpfs, "dockflare", dir).unwrap();
+        let mut from = ok.clone();
+        from["services"]["dockflare"]["volumes_from"] = json!(["other"]);
+        assert!(check_state_mount(&from, "dockflare", dir).is_err());
         for (config, part) in [
             (with(bind("/srv/other"), json!({})), "does not bind"),
             (
@@ -1880,6 +1922,16 @@ pub(crate) mod tests {
                 "STATE_FILE_PATH",
             ),
             (json!({"services": {}}), "does not bind"),
+            (
+                with(
+                    json!([
+                        {"type": "bind", "source": "/srv/data/dockflare", "target": "/app/data"},
+                        {"type": "bind", "source": "/tmp/other.json", "target": "/app/data/state.json"}
+                    ]),
+                    json!({}),
+                ),
+                "does not bind",
+            ),
         ] {
             let err = check_state_mount(&config, "dockflare", dir).unwrap_err();
             assert!(err.to_string().contains(part), "{err}");

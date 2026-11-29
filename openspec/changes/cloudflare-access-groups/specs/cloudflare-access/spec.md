@@ -155,7 +155,7 @@ After the login check passes, holo SHALL list the applications every 5 seconds f
 
 ### Requirement: Dockflare's state
 
-With `--group`, holo SHALL read Dockflare's `state.json` from `<data_dir>/<service>`, the template's bind source of `/app/data`. Before the deployment, the resolved service SHALL bind that directory to `/app/data` and SHALL NOT set `STATE_FILE_PATH`. holo SHALL fail when the file is missing or has an unknown shape. It SHALL use only the group and the route's rule, and SHALL never log or print the file or its values.
+With `--group`, holo SHALL read Dockflare's `state.json` from `<data_dir>/<service>`, the template's bind source of `/app/data`. Before the deployment, the resolved service SHALL bind that directory to `/app/data`, mount nothing else at or below it, and not set `STATE_FILE_PATH`. holo SHALL fail when the file is missing or has an unknown shape. It SHALL use only the group and the route's rule, and SHALL never log or print the file or its values.
 
 #### Scenario: Setup wizard not run
 
