@@ -95,6 +95,11 @@ struct Cloudflare {
     /// applying a group a little later.
     apply_on_list: Option<usize>,
     lists_after_deploy: usize,
+    /// The template's public route: Dockflare's application bypasses
+    /// Access and the route answers with Dockflare's own login, before the
+    /// deployment and for this many lists and probes after it.
+    public_for: Option<usize>,
+    probes_after_deploy: usize,
     requests: Vec<Request>,
     posts: Vec<Value>,
 }
@@ -122,6 +127,8 @@ impl Cloudflare {
             provider_name: "Google",
             apply_on_list: None,
             lists_after_deploy: 0,
+            public_for: None,
+            probes_after_deploy: 0,
             requests: Vec::new(),
             posts: Vec::new(),
         }
@@ -136,10 +143,18 @@ impl Cloudflare {
             return self.zone_apps.clone();
         }
         let mut apps = self.account_apps.clone();
-        if self.deployed() {
+        if self.public(self.lists_after_deploy) {
+            apps.push(public_app());
+        } else if self.deployed() {
             apps.extend(self.dockflare_app.clone());
         }
         apps
+    }
+
+    /// Whether the route is still public after `count` lists or probes.
+    fn public(&self, count: usize) -> bool {
+        self.public_for
+            .is_some_and(|n| !self.deployed() || count <= n)
     }
 
     fn apply_later(&mut self) {
@@ -183,7 +198,14 @@ impl Cloudflare {
         let json = |value: Value| Some((200, None, value));
         match (method, path) {
             ("GET", "/") => {
-                let (status, location) = self.probe.clone();
+                if self.deployed() {
+                    self.probes_after_deploy += 1;
+                }
+                let (status, location) = if self.public(self.probes_after_deploy) {
+                    (302, Some("/login".to_owned()))
+                } else {
+                    self.probe.clone()
+                };
                 Some((status, location, Value::Null))
             }
             ("GET", "/client/v4/zones") => {
@@ -252,6 +274,19 @@ fn app(name: &str, uri: &str, idps: &[&str], emails: &[&str]) -> Value {
         "destinations": [{"type": "public", "uri": uri}],
         "allowed_idps": idps,
         "policies": [{"name": "p", "decision": "allow", "include": include}],
+    })
+}
+
+/// Dockflare's application of the template's public route.
+fn public_app() -> Value {
+    json!({
+        "id": format!("id-DockFlare-{HOST}"),
+        "name": format!("DockFlare-{HOST}"),
+        "type": "self_hosted",
+        "domain": HOST,
+        "destinations": [{"type": "public", "uri": HOST}],
+        "allowed_idps": [],
+        "policies": [{"name": "DockFlare-Default-Public-Access-Bypass", "decision": "bypass", "include": [{"everyone": {}}]}],
     })
 }
 
@@ -891,6 +926,36 @@ fn reuses_a_safe_backstop() {
         "{err}"
     );
     assert_eq!(fx.server.posts().len(), 0);
+}
+
+/// The template's route is public: Dockflare has its own bypass
+/// application for the hostname, and the backstop is in both lists and
+/// offers every login method. holo waits for Dockflare to replace it.
+#[test]
+fn makes_the_public_route_of_the_template_private() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| {
+        let wild = app("wild", "*.example.com", &[], &[EMAIL]);
+        cf.account_apps.push(wild.clone());
+        cf.zone_apps.push(wild);
+        cf.public_for = Some(1);
+    });
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(
+        err.contains("Dockflare's Access application for dockflare.example.com does not match yet")
+            && err.contains("not verified: the route does not use these Access labels yet"),
+        "{err}"
+    );
+    let err = succeeds(&mut fx.access(&["--yes"]));
+    assert!(
+        err.contains("waiting for dockflare.example.com: it still answers 302 without a login")
+            && err.contains("verified: dockflare.example.com asks for the Cloudflare Access login"),
+        "{err}"
+    );
+    assert_eq!(fx.server.posts().len(), 0);
+    assert!(!fx.docker_log().contains("stop"));
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(err.contains("verified: dockflare.example.com"), "{err}");
 }
 
 #[test]

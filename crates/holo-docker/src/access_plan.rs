@@ -550,6 +550,10 @@ pub(crate) struct Covered {
 pub(crate) struct Scan {
     pub(crate) backstop: Option<String>,
     pub(crate) exact: Option<String>,
+    /// The exact application is Dockflare's own and does not match yet,
+    /// such as the public one of the template's route. Dockflare replaces
+    /// its policies once the route's labels change.
+    pub(crate) pending: bool,
 }
 
 /// Applies every stop rule, and returns the backstop and the exact
@@ -564,12 +568,11 @@ pub(crate) fn scan(covered: &[Covered], target: &Target) -> Result<Scan> {
         check_backstop(item, target)?;
     }
     let exact = only_one(covered, Cover::Exact, &target.hostname)?;
-    if let Some(item) = exact {
-        check_exact(item, target)?;
-    }
+    let pending = exact.map_or(Ok(false), |item| pending_exact(item, target))?;
     Ok(Scan {
         backstop: backstop.map(|item| item.app.id.clone()),
         exact: exact.map(|item| item.app.id.clone()),
+        pending,
     })
 }
 
@@ -680,14 +683,32 @@ fn check_backstop(item: &Covered, target: &Target) -> Result<()> {
 }
 
 /// An exact application must already be what the run makes.
-fn check_exact(item: &Covered, target: &Target) -> Result<()> {
+/// Checks the exact application. Gives `true` for Dockflare's own
+/// application of the route that does not match yet, which Dockflare
+/// replaces from the new labels; any other mismatch fails.
+fn pending_exact(item: &Covered, target: &Target) -> Result<bool> {
+    let Err(err) = check_exact(item, target) else {
+        return Ok(false);
+    };
     let app = &item.app;
-    let only_host = app.destinations.len() == 1
+    if only_host(app, target) && app.name == format!("DockFlare-{}", target.hostname) {
+        return Ok(true);
+    }
+    Err(err)
+}
+
+/// The application covers the route's hostname and nothing else.
+fn only_host(app: &App, target: &Target) -> bool {
+    app.destinations.len() == 1
         && app.destinations[0]
             .uri
             .eq_ignore_ascii_case(&target.hostname)
-        && app.domain.eq_ignore_ascii_case(&target.hostname);
-    let reason = if !only_host {
+        && app.domain.eq_ignore_ascii_case(&target.hostname)
+}
+
+fn check_exact(item: &Covered, target: &Target) -> Result<()> {
+    let app = &item.app;
+    let reason = if !only_host(app, target) {
         "has destinations other than the route"
     } else if !offers(item, target) {
         "offers other login methods than the chosen ones, or not one that a policy requires"
@@ -744,10 +765,23 @@ pub(crate) fn dockflare_app_ready(
     target: &Target,
 ) -> Result<Option<String>> {
     let now = scan(covered, target)?;
+    if now.pending {
+        // Only an application that was pending before the run may still
+        // wait for Dockflare; a new one that does not match is a conflict.
+        if !before.pending {
+            let item = covered
+                .iter()
+                .find(|item| Some(&item.app.id) == now.exact.as_ref());
+            if let Some(item) = item {
+                check_exact(item, target)?;
+            }
+        }
+        return Ok(None);
+    }
     let Some(id) = now.exact else {
         return Ok(None);
     };
-    if let Some(expected) = &before.exact {
+    if let (Some(expected), false) = (&before.exact, before.pending) {
         ensure!(
             &id == expected,
             "another Access application now covers {}; expected the one checked before",
@@ -1434,7 +1468,8 @@ pub(crate) mod tests {
             found,
             Scan {
                 backstop: Some("id-w".to_owned()),
-                exact: None
+                exact: None,
+                pending: false,
             }
         );
 
@@ -1544,6 +1579,56 @@ pub(crate) mod tests {
         );
     }
 
+    /// Dockflare's public application of the template's route.
+    fn public_dockflare(name: &str, uris: &[&str]) -> Covered {
+        let mut found = app(name, uris, HOST);
+        found.allowed_idps = Vec::new();
+        let bypass = Policy {
+            decision: "bypass".to_owned(),
+            include: vec![Rule::Everyone],
+            ..allow(&[])
+        };
+        covered(found, vec![bypass])
+    }
+
+    #[test]
+    fn waits_for_dockflare_to_replace_its_public_application() {
+        let t = target();
+        let public = public_dockflare(&format!("DockFlare-{HOST}"), &[HOST]);
+        let found = scan(std::slice::from_ref(&public), &t).unwrap();
+        assert!(found.pending, "{found:?}");
+        assert_eq!(found.exact, Some(format!("id-DockFlare-{HOST}")));
+        assert_eq!(
+            dockflare_app_ready(&found, std::slice::from_ref(&public), &t).unwrap(),
+            None
+        );
+        // A public application that appears only after the deployment is a
+        // conflict at once.
+        assert!(
+            dockflare_app_ready(&Scan::default(), std::slice::from_ref(&public), &t)
+                .unwrap_err()
+                .to_string()
+                .contains("delete it first")
+        );
+        let replaced = covered(
+            app(&format!("DockFlare-{HOST}"), &[HOST], HOST),
+            vec![allow(&["me@example.com"])],
+        );
+        assert_eq!(
+            dockflare_app_ready(&found, &[replaced], &t).unwrap(),
+            Some(format!("id-DockFlare-{HOST}"))
+        );
+    }
+
+    #[test]
+    fn refuses_other_public_applications_of_the_route() {
+        let t = target();
+        let other = public_dockflare("mine", &[HOST]);
+        assert!(error(scan(&[other], &t)).contains("holo changes no existing application"));
+        let wider = public_dockflare(&format!("DockFlare-{HOST}"), &[HOST, "x.example.com"]);
+        assert!(error(scan(&[wider], &t)).contains("destinations other than the route"));
+    }
+
     #[test]
     fn waits_for_dockflares_application() {
         let t = target();
@@ -1570,6 +1655,7 @@ pub(crate) mod tests {
         let before = Scan {
             backstop: None,
             exact: Some("id-mine".to_owned()),
+            pending: false,
         };
         assert_eq!(
             dockflare_app_ready(&before, &[stranger], &t)

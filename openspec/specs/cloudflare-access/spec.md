@@ -240,7 +240,7 @@ holo SHALL stop, name the application and its destination, and change nothing, w
 
 ### Requirement: Existing application for the hostname
 
-An application that covers the hostname exactly SHALL be accepted only when it already is what the run would make. It is `self_hosted`, its one destination and its `domain` are the hostname, it has no override and no `options_preflight_bypass`, it offers only chosen login methods, and its policies admit exactly the given emails. Otherwise holo SHALL stop, change nothing, name the application, and say to delete it first.
+An application that covers the hostname exactly SHALL be accepted only when it already is what the run would make. It is `self_hosted`, its one destination and its `domain` are the hostname, it has no override and no `options_preflight_bypass`, it offers only chosen login methods, and its policies admit exactly the given emails. Otherwise holo SHALL stop, change nothing, name the application, and say to delete it first, unless it is Dockflare's pending application.
 
 #### Scenario: Route turned on before
 
@@ -449,6 +449,22 @@ After the resolved labels pass, holo SHALL deploy the stack as `holo docker up` 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo stops the UI, and fails with an error that the Compose files changed during the deployment
 
+### Requirement: Dockflare's pending application
+
+An application for the hostname that does not match SHALL be pending when it is named `DockFlare-<hostname>`, and its one destination and its `domain` are the hostname, such as the bypass of the template's public route. Dockflare replaces its policies from the new labels. holo SHALL log that it does not match yet, and go on. The login check SHALL then retry answers without the login, until its time runs out.
+
+#### Scenario: Template's public route
+
+- **GIVEN** `DockFlare-dockflare.example.com` covers only `dockflare.example.com` with a `bypass` policy for everyone, and the route answers 302 to `/login`
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo deploys, waits until the route redirects to the account's login and the application admits only `me@example.com`, and logs `verified`
+
+#### Scenario: Public application of another name
+
+- **GIVEN** an application named `mine` covers only `dockflare.example.com` with a `bypass` policy
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo fails with an error that names it and says to delete it
+
 ### Requirement: Login check
 
 After the deployment, holo SHALL request `https://<hostname>/` without a token, without a login, and without following redirects, every 5 seconds for up to 3 minutes:
@@ -461,7 +477,7 @@ The check SHALL fail when no answer passes within the time.
 
 #### Scenario: Dockflare answers
 
-- **GIVEN** `https://dockflare.example.com/` answers 302 to `/login`
+- **GIVEN** no application was pending before the run, and `https://dockflare.example.com/` answers 302 to `/login`
 - **WHEN** holo checks the login
 - **THEN** the check fails
 
@@ -479,7 +495,7 @@ The check SHALL fail when no answer passes within the time.
 
 ### Requirement: Application check
 
-After the login check passes, holo SHALL list the applications every 5 seconds for up to 2 minutes, apply every stop rule on each list, and stop at once on a conflict. It SHALL wait only while the expected application is missing or, with `--group`, while Dockflare's state does not show the group applied to it. Expected is the application accepted before the run, by ID, else one new `DockFlare-<hostname>`. It SHALL pass the rule for an existing application.
+After the login check passes, holo SHALL list the applications every 5 seconds for up to 2 minutes, apply every stop rule on each list, and stop at once on a conflict. It SHALL wait only while the expected application is missing, or pending since before the run, or, with `--group`, while Dockflare's state does not show the group applied. Expected is the application accepted before the run, by ID, else a `DockFlare-<hostname>`. It SHALL pass the rule for an existing application.
 
 #### Scenario: Group that Dockflare does not know
 

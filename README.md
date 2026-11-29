@@ -660,7 +660,11 @@ safe backstop, and checks everything again.
   changed.
 - An Access application that already covers `dockflare.example.com` exactly
   must already be what holo would make. Otherwise holo stops and asks you
-  to delete it first.
+  to delete it first. The one exception is Dockflare's own application,
+  `DockFlare-dockflare.example.com`, such as the public one of the
+  template's route: Dockflare replaces its policies from the new labels, so
+  holo deploys and then waits, within the times above, until the route asks
+  for the Access login and the application admits only the given emails.
 - Never turn off Dockflare's own password login (see the security notes).
 
 **Doing it by hand.** Without the command:
