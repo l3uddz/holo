@@ -72,7 +72,7 @@
 
 ## 5. Specs, archive and checks
 
-- [ ] 5.1 Sync the delta specs into `openspec/specs/`: the new `stack-env`, and `cli`, `host-preferences` and `stack-deployment`. Verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the holo env specs`
+- [x] 5.1 Sync the delta specs into `openspec/specs/`: the new `stack-env`, and `cli`, `host-preferences` and `stack-deployment`. Verify with `openspec validate --all --strict`. Commit: `docs(openspec): sync the holo env specs`
 
 - [ ] 5.2 Archive the change with `openspec archive holo-env --yes --skip-specs`, because 5.1 already synced the specs. Check that no change stays active and that `openspec validate --all --strict` passes. Commit: `docs(openspec): archive the holo env change`
 
