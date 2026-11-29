@@ -8,7 +8,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 
 ## 2. Preference
 
-- [ ] 2.1 Add `direct_network` (`HOLO_DIRECT_NETWORK`, default `holo_direct`) to `crates/holo-config/src/key.rs` beside `tunnel_network`, with the same validation. Update the key-list tests and the end-to-end test of exported defaults in `crates/holo/tests/cli.rs`. Verify with `cargo test -p holo-config` and `cargo test -p holo --test cli`. Commit: `feat(config): add the direct_network preference`
+- [x] 2.1 Add `direct_network` (`HOLO_DIRECT_NETWORK`, default `holo_direct`) to `crates/holo-config/src/key.rs` beside `tunnel_network`, with the same validation. Update the key-list tests and the end-to-end test of exported defaults in `crates/holo/tests/cli.rs`. Verify with `cargo test -p holo-config` and `cargo test -p holo --test cli`. Commit: `feat(config): add the direct_network preference`
 
 ## 3. Direct routes in the ingress plan
 

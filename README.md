@@ -118,6 +118,7 @@ holo config path
 | `gid` | `HOLO_GID` | | GID that containers run as |
 | `docker_gid` | `HOLO_DOCKER_GID` | detected | GID of the Docker socket, for containers that use it |
 | `tunnel_network` | `HOLO_TUNNEL_NETWORK` | `holo_tunnel` | Docker network that tunnel services and cloudflared share |
+| `direct_network` | `HOLO_DIRECT_NETWORK` | `holo_direct` | Docker network that direct services and Caddy share |
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
 

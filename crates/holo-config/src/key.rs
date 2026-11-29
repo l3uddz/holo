@@ -35,6 +35,8 @@ pub enum Key {
     DockerGid,
     /// Docker network that tunnel services and cloudflared share.
     TunnelNetwork,
+    /// Docker network that direct services and Caddy share.
+    DirectNetwork,
     /// Dockflare Access group for public tunnel routes.
     DockflarePublicGroup,
     /// Dockflare Access group for private tunnel routes.
@@ -43,7 +45,7 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::DataDir,
         Self::DockerNetwork,
         Self::PublicDomain,
@@ -56,6 +58,7 @@ impl Key {
         Self::Gid,
         Self::DockerGid,
         Self::TunnelNetwork,
+        Self::DirectNetwork,
         Self::DockflarePublicGroup,
         Self::DockflarePrivateGroup,
     ];
@@ -76,6 +79,7 @@ impl Key {
             Self::Gid => "gid",
             Self::DockerGid => "docker_gid",
             Self::TunnelNetwork => "tunnel_network",
+            Self::DirectNetwork => "direct_network",
             Self::DockflarePublicGroup => "dockflare_public_group",
             Self::DockflarePrivateGroup => "dockflare_private_group",
         }
@@ -95,6 +99,7 @@ impl Key {
             Self::Gid => "GID that containers run as",
             Self::DockerGid => "GID of the Docker socket, for containers that use it",
             Self::TunnelNetwork => "Docker network that tunnel services and cloudflared share",
+            Self::DirectNetwork => "Docker network that direct services and Caddy share",
             Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
             Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
         }
@@ -113,6 +118,7 @@ impl Key {
             Self::DataDir => Some("/opt"),
             Self::DockerNetwork => Some("holo"),
             Self::TunnelNetwork => Some("holo_tunnel"),
+            Self::DirectNetwork => Some("holo_direct"),
             // Dockflare's built-in Access policies.
             Self::DockflarePublicGroup => Some("public-default-bypass"),
             Self::DockflarePrivateGroup => Some("authenticated-default"),
@@ -152,7 +158,7 @@ impl Key {
                     "{name} cannot contain `..`"
                 );
             }
-            Self::DockerNetwork | Self::TunnelNetwork => ensure!(
+            Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => ensure!(
                 is_simple_name(value),
                 "{name} must start with a letter or digit and contain only letters, digits, \
                  '_', '.' and '-'"
@@ -236,6 +242,7 @@ mod tests {
             (Key::Uid, "1000"),
             (Key::DockerGid, "989"),
             (Key::TunnelNetwork, "holo_tunnel"),
+            (Key::DirectNetwork, "holo_direct"),
             (Key::DockflarePrivateGroup, "authenticated-sso"),
         ];
         for (key, value) in valid {
@@ -257,6 +264,7 @@ mod tests {
             (Key::User, "a b"),
             (Key::Timezone, ""),
             (Key::TunnelNetwork, "-tunnel"),
+            (Key::DirectNetwork, "direct net"),
             (Key::DockflarePublicGroup, "a b"),
         ];
         for (key, value) in invalid {
@@ -267,6 +275,7 @@ mod tests {
     #[test]
     fn ingress_keys_have_defaults() {
         assert_eq!(Key::TunnelNetwork.default_value(), Some("holo_tunnel"));
+        assert_eq!(Key::DirectNetwork.default_value(), Some("holo_direct"));
         assert_eq!(
             Key::DockflarePublicGroup.default_value(),
             Some("public-default-bypass")

@@ -603,6 +603,9 @@ fn config_set_get_list_unset_and_path() {
             "tunnel_network           HOLO_TUNNEL_NETWORK           holo_tunnel (default)",
         ))
         .stdout(predicate::str::contains(
+            "direct_network           HOLO_DIRECT_NETWORK           holo_direct (default)",
+        ))
+        .stdout(predicate::str::contains(
             "public_ip                HOLO_PUBLIC_IP                (unset)",
         ))
         .stdout(predicate::str::contains(
@@ -661,7 +664,7 @@ fn docker_receives_preferences_and_environment_overrides_them() {
         fx.read("docker.env"),
         "HOLO_CONFIG=".to_owned()
             + &fx.path("config.toml").display().to_string()
-            + "\nHOLO_DATA_DIR=/opt\nHOLO_DOCKER_NETWORK=holo\n\
+            + "\nHOLO_DATA_DIR=/opt\nHOLO_DIRECT_NETWORK=holo_direct\nHOLO_DOCKER_NETWORK=holo\n\
                HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default\n\
                HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass\n\
                HOLO_LAN_IP=192.0.2.10\nHOLO_PUBLIC_DOMAIN=example.com\n\
