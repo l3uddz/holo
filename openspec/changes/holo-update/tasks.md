@@ -127,7 +127,7 @@
 
   Verify by reading the README against the delta specs. Commit: `docs(readme): describe holo update and plugins`
 
-- [ ] 6.2 AGENTS.md:
+- [x] 6.2 AGENTS.md:
   - add `crates/holo-update` and its modules to the layout;
   - add the `build-musl` task to the list of checks;
   - add the rules that the token goes only to `https://api.github.com`, that `HOLO_GITHUB_API` exists only in debug builds, and that download URLs are never logged.
