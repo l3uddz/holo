@@ -1281,7 +1281,7 @@ fn check_lists_template_files() {
         ("core/c-edited/compose.yml", edited("c-edited")),
         (
             "core/d-unknown/compose.yml",
-            old("d-unknown").replace("template=dockflare", "template=caddy"),
+            old("d-unknown").replace("template=dockflare", "template=traefik"),
         ),
         ("core/e-plain/compose.yml", "services: {}\n".to_owned()),
     ];
@@ -1309,7 +1309,7 @@ fn check_lists_template_files() {
             vec!["main:core/a-old", "dockflare 0", to.as_str()],
             vec!["main:core/b-equal", equal.as_str(), "up to date"],
             vec!["main:core/c-edited", "dockflare 0", "edited"],
-            vec!["main:core/d-unknown", "caddy 0", "unknown template"],
+            vec!["main:core/d-unknown", "traefik 0", "unknown template"],
         ],
         "{stdout}"
     );

@@ -1427,6 +1427,29 @@ fn docker_down_removes_the_ingress_file() {
 }
 
 #[test]
+fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["docker", "new", "core", "caddy", "--template", "caddy"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
+        .stderr(predicate::str::contains(
+            "install -d -o <uid> -g <gid> <data_dir>/caddy",
+        ))
+        .stderr(predicate::str::contains("DNS-only"))
+        .stderr(predicate::str::contains("holo docker up"))
+        .stderr(predicate::str::contains("holo.ingress: direct"));
+    let compose = fx.read("stack/core/caddy/compose.yml");
+    assert!(compose.starts_with("# holo-template: template=caddy version=1 service=caddy "));
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   core/caddy"));
+}
+
+#[test]
 fn docker_new_writes_ingress_labels_and_checks_the_options() {
     let fx = Fixture::new();
     let new = |extra: &[&str]| {
@@ -1578,7 +1601,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
 #[test]
 fn docker_new_needs_exactly_one_of_image_and_template() {
     let fx = Fixture::new();
-    let cases: [(&[&str], &[&str]); 6] = [
+    let cases: [(&[&str], &[&str]); 7] = [
         (&[], &["--image", "--template"]),
         (
             &["--template", "dockflare", "--image", "nginx:1.27"],
@@ -1596,7 +1619,11 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
             &["--template", "dockflare", "--port", "5000"],
             &["--template", "--port"],
         ),
-        (&["--template", "caddy"], &["dockflare"]),
+        (&["--template", "traefik"], &["dockflare", "caddy"]),
+        (
+            &["--template", "caddy", "--direct", "--port", "80"],
+            &["--template", "--direct"],
+        ),
     ];
     for (extra, names) in cases {
         let mut assert = fx

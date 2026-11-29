@@ -362,7 +362,7 @@ mod tests {
             }
         );
         let mut unknown = at(0);
-        unknown.template = "caddy".to_owned();
+        unknown.template = "traefik".to_owned();
         assert_eq!(plan(&unknown, false), Action::Unknown);
     }
 

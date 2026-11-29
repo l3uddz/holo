@@ -294,7 +294,31 @@ fn new_service(
     if let (true, Some(domain)) = (dockflare, domain) {
         dockflare_next_steps(name, domain);
     }
+    if matches!(source, Source::Template(Template::Caddy)) {
+        caddy_next_steps(name);
+    }
     Ok(())
+}
+
+/// What the user does after creating a Caddy service.
+fn caddy_next_steps(name: &str) {
+    info!("next steps for {name}:");
+    info!(
+        "  1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port forwarding"
+    );
+    info!(
+        "  2. create the data folder owned by your uid and gid before the first deploy: \
+         `install -d -o <uid> -g <gid> <data_dir>/{name}`"
+    );
+    info!(
+        "  3. for each direct service, create a DNS-only (not proxied) record for \
+         <service>.<public_domain> that points at this host's public address"
+    );
+    info!("  4. run `holo docker up`");
+    info!(
+        "  5. give a service the labels holo.ingress: direct and holo.port, or create one with \
+         `holo docker new app <name> --image <image> --direct --port <port>`"
+    );
 }
 
 /// What the user does after creating a Dockflare service. Names commands,

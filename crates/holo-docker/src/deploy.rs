@@ -240,7 +240,7 @@ impl<'a> Deployment<'a> {
         let resolved = self.inspect()?;
         compose::check_default_network(&resolved)?;
         if !self.wire_ingress(&resolved)?.is_empty() {
-            info!("validating configuration with tunnel routes");
+            info!("validating configuration with routes");
             self.compose(["config", "--quiet"])?;
         }
 
