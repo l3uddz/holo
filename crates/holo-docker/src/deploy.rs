@@ -175,6 +175,49 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
+    /// Generates the files and returns the configuration `up` would use,
+    /// tunnel routes included. It may hold secrets, so it is never shown.
+    pub(crate) fn resolved(&self) -> Result<Value> {
+        self.generate()?;
+        let first = self.inspect()?;
+        if self.wire_ingress(&first)?.is_empty() {
+            return Ok(first);
+        }
+        self.inspect()
+    }
+
+    /// Stops the running containers of `service` in this stack, found by
+    /// their Compose labels, so it works without a valid Compose file.
+    /// Succeeds only when none of them is still running.
+    pub(crate) fn stop_service(&self, service: &str) -> Result<()> {
+        let project = compose_project(&self.stack.name()?);
+        let running = || -> Result<Vec<String>> {
+            let out = Cmd::new(
+                "docker",
+                [
+                    "ps".to_owned(),
+                    "-q".to_owned(),
+                    "--filter".to_owned(),
+                    format!("label=com.docker.compose.project={project}"),
+                    "--filter".to_owned(),
+                    format!("label=com.docker.compose.service={service}"),
+                ],
+            )
+            .output(self.stack.root())?;
+            Ok(out.split_whitespace().map(str::to_owned).collect())
+        };
+        let ids = running()?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec!["stop".to_owned()];
+        args.extend(ids);
+        Cmd::new("docker", args).output(self.stack.root())?;
+        let left = running()?;
+        anyhow::ensure!(left.is_empty(), "{} container(s) still run", left.len());
+        Ok(())
+    }
+
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
         self.warn_about_duplicates()?;
@@ -418,6 +461,15 @@ impl<'a> Deployment<'a> {
 }
 
 /// Whether holo's own environment sets `name` to a non-empty value.
+/// The Compose project name of a stack directory: lower case, with only
+/// letters, digits, `-` and `_`, as Compose makes it.
+fn compose_project(name: &str) -> String {
+    name.to_ascii_lowercase()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        .collect()
+}
+
 fn in_environment(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }

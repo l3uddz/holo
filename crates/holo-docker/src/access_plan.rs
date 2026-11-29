@@ -628,7 +628,7 @@ fn check_other(other: &str, value: &Value, names: &BTreeSet<String>) -> Result<(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use holo_cloudflare::Destination;
     use serde_json::json;
 
@@ -637,14 +637,14 @@ mod tests {
     const HOST: &str = "dockflare.example.com";
     const WILD: &str = "*.example.com";
 
-    fn target() -> Target {
+    pub(crate) fn target() -> Target {
         let mut target = Target::new("dockflare", "example.com");
         target.emails = BTreeSet::from(["me@example.com".to_owned()]);
         target.providers = BTreeSet::from(["idp-1".to_owned()]);
         target
     }
 
-    fn app(name: &str, uris: &[&str], domain: &str) -> App {
+    pub(crate) fn app(name: &str, uris: &[&str], domain: &str) -> App {
         App {
             id: format!("id-{name}"),
             name: name.to_owned(),
@@ -664,7 +664,7 @@ mod tests {
         }
     }
 
-    fn allow(emails: &[&str]) -> Policy {
+    pub(crate) fn allow(emails: &[&str]) -> Policy {
         Policy {
             name: "p".to_owned(),
             decision: "allow".to_owned(),
@@ -676,7 +676,7 @@ mod tests {
         }
     }
 
-    fn covered(app: App, policies: Vec<Policy>) -> Covered {
+    pub(crate) fn covered(app: App, policies: Vec<Policy>) -> Covered {
         let cover = cover(&app, &target()).unwrap();
         Covered {
             app,

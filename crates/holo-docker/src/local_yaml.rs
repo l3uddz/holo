@@ -102,6 +102,24 @@ pub(crate) fn apply(
     Ok((text, applied))
 }
 
+/// The keys of a map of `service` in `text`, each with its value when it
+/// is quoted. A plain value is `None`, as Compose may read another type.
+pub(crate) fn entries(
+    text: &str,
+    service: &str,
+    map: Map,
+) -> Result<Vec<(String, Option<String>)>, Refused> {
+    let doc = Doc::parse(text)?;
+    let found = doc.locate(service, map)?;
+    Ok(found.map.map_or_default(|block| {
+        block
+            .entries
+            .into_iter()
+            .map(|entry| (entry.key, entry.value))
+            .collect()
+    }))
+}
+
 fn apply_one(text: &str, service: &str, edit: Edit<'_>) -> Result<(String, Applied), Refused> {
     let doc = Doc::parse(text)?;
     let found = doc.locate(service, edit.map())?;
@@ -733,6 +751,21 @@ fn render_same(doc: &Doc<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lists_the_entries_of_a_map() {
+        let text = "services:\n  web:\n    labels:\n      a.b: \"x\"\n      c: plain\n";
+        assert_eq!(
+            entries(text, "web", Map::Labels).unwrap(),
+            [
+                ("a.b".to_owned(), Some("x".to_owned())),
+                ("c".to_owned(), None)
+            ]
+        );
+        assert_eq!(entries(text, "db", Map::Labels).unwrap(), []);
+        assert_eq!(entries("", "web", Map::Labels).unwrap(), []);
+        assert!(entries("services:\n  web: &a\n", "web", Map::Labels).is_err());
+    }
 
     fn label<'a>(key: &'a str, value: &'a str) -> Edit<'a> {
         Edit::Set {

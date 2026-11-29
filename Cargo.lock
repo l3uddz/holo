@@ -381,6 +381,7 @@ dependencies = [
  "holo-docker",
  "holo-update",
  "predicates",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",

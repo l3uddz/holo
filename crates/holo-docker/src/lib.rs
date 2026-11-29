@@ -8,10 +8,7 @@
 //! exported as `HOLO_*` variables. Stacks can be registered by name, so one
 //! command can target a stack from anywhere, or every stack at once.
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "holo docker access uses it from the next commit")
-)]
+mod access;
 mod access_plan;
 mod compose;
 mod deploy;
@@ -102,6 +99,25 @@ enum DockerCommand {
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
+    /// Put the Dockflare UI route behind Cloudflare Access through the
+    /// Cloudflare API: check first, ask before each change, then verify
+    Access {
+        /// Service name or `group/name` of a service from the Dockflare template
+        service: String,
+        /// Email address that may log in (repeatable, required)
+        #[arg(long = "email", value_name = "ADDRESS", required = true)]
+        emails: Vec<String>,
+        /// Login method to offer, by name or type, such as google (repeatable;
+        /// default: every login method of the account)
+        #[arg(long = "login", value_name = "NAME")]
+        logins: Vec<String>,
+        /// Only run the read-only checks, and verify the route when it is on
+        #[arg(long)]
+        check: bool,
+        /// Make every change without asking
+        #[arg(long, conflicts_with = "check")]
+        yes: bool,
+    },
     /// Create a service from holo's template or a built-in one
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
@@ -150,6 +166,22 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
         DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
+        DockerCommand::Access {
+            service,
+            emails,
+            logins,
+            check,
+            yes,
+        } => {
+            let options = access::Options {
+                service,
+                emails,
+                logins,
+                check: *check,
+                yes: *yes,
+            };
+            access::run(&single(selected)?, config, &options)
+        }
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
             overrides::run(&single(selected)?, config, &request)
@@ -258,7 +290,11 @@ impl DockerCommand {
     fn changes_one_stack(&self) -> bool {
         matches!(
             self,
-            Self::Enable { .. } | Self::Disable { .. } | Self::New { .. } | Self::Override { .. }
+            Self::Enable { .. }
+                | Self::Disable { .. }
+                | Self::New { .. }
+                | Self::Override { .. }
+                | Self::Access { .. }
         )
     }
 }

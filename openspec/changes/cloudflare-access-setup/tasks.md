@@ -101,7 +101,7 @@
 
 ## 4. The command
 
-- [ ] 4.1 Add `holo docker access` in `lib.rs` and `access.rs`, with
+- [x] 4.1 Add `holo docker access` in `lib.rs` and `access.rs`, with
   `--email`, `--login`, `--check` and `--yes`, and add it to
   `changes_one_stack`. Add these parts:
   - the local checks: an unedited managed file, no other local
@@ -133,7 +133,7 @@
     the provider secret or the token.
 
   Commit: `feat(docker): add holo docker access checks`.
-- [ ] 4.2 Add the changes, the verification and `fail_closed`, in the order
+- [x] 4.2 Add the changes, the verification and `fail_closed`, in the order
   of design.md section 5:
   - question 1, the backstop, then its read-back;
   - question 2;
@@ -180,6 +180,22 @@
     reported as created, and no file is written.
 
   Commit: `feat(docker): set up Cloudflare Access for the Dockflare UI`.
+
+  As built, 4.1 and 4.2 landed in that one commit, and differ from the
+  text above in three points:
+  - `tests/access.rs` has its own fake Cloudflare API instead of sharing
+    the server of `tests/update.rs`. The fake needs methods, query
+    strings, `POST` bodies, changing state and the probe's answers, which
+    the update server does not have; `tests/update.rs` is unchanged.
+  - The resolved check uses `Deployment::resolved`, which returns the whole
+    resolved configuration, because the check also reads other services.
+  - The login check and the application check are `await_login` and
+    `await_app`, which take the probe and the application list as
+    closures, so unit tests run them with zero durations. No unit test
+    shows that a timeout calls `fail_closed`: `deploy` sends every error
+    after `up` to `fail_closed` through one arm, and the end-to-end tests
+    of a probe that answers 200, a failing prune and Dockflare's wrong app
+    go through that arm.
 
 ## 5. Next steps, docs and checks
 
