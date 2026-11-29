@@ -15,9 +15,10 @@ A user changes a service on one host through its `compose.local.yml`, which holo
   - `--label KEY=VALUE` and `--unset-label KEY` set or remove a label;
   - `--env KEY=VALUE` and `--unset-env KEY` set or remove an environment variable.
 
-  holo creates the file if it is missing, and keeps every other line of it, comments included. It refuses a file whose `labels` or `environment` it can't edit line by line, and points to the editor form. Then it validates the stack. If validation fails, holo puts the file back as it was, or removes the file it created.
+  holo creates the file if it is missing, and keeps every other line of it, comments included. It refuses a file it can't edit line by line, such as labels in list form, `!reset`, or inherited `<<:` entries, and points to the editor form. Then it validates the stack. If validation fails, holo puts the file and the generated `compose.auto*.yml` files back as they were, or removes the file it created.
 - **Unset scope.** `--unset-label` and `--unset-env` remove only the entry in `compose.local.yml`. A label or variable that the service's `compose.yml` sets stays.
-- **Values.** holo never logs a value. Log lines name only the keys.
+- **Values.** holo never logs a value, and never echoes a malformed flag argument. Log lines name only the keys. Compose's own errors pass through, as in `holo docker config`.
+- **Hints** name the service by its `group/name` id, with the user's `--stack` or `--dir`, so they can be copied.
 - **Docs.** The README documents the command next to the local overrides. The `service-management` spec gains the command.
 - No new `holo config` preference, no new `HOLO_*` variable, and no new generated file. `compose.auto.yml` changes only as today: an include gains or loses `compose.local.yml` when the file appears or disappears.
 
@@ -39,6 +40,7 @@ None.
 
 - `service-management`: the new `holo docker override` command, and service names on the command line now cover it too.
 - `stack-selection`: `override` joins the single-stack commands that reject `--all`.
+- `compose-generation`: the guarantee that holo never writes `compose.local.yml` now covers generation and deployment, and names `override` as the one command that writes it.
 
 ## Impact
 
