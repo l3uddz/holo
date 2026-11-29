@@ -13,10 +13,11 @@ A service created with `holo docker new --template dockflare` keeps the pinned i
   - Files from `--image` stay the user's to edit, as before.
 - **Template versions.** Each built-in template has a version number in the code. A unit test pins the template's content to its version, so changing a template without raising its version fails the tests.
 - **`holo update` also updates templates.** After holo and its plugins, it looks at every service of every registered stack whose `compose.yml` has the header. For each one, it renders the current built-in template for the recorded service name, with the same variables.
-  - When the recorded version is older, holo rewrites the file, atomically, and says to run `holo docker up` to apply it.
-  - When the file's checksum shows a hand edit, holo refuses, explains how to move the edit to `compose.local.yml`, and continues. `holo update --force` rewrites the file anyway.
+  - When the recorded version is older, holo rewrites the file safely, in the service directory it checked, and says to run `holo docker up --stack <stack>` to apply it.
+  - When the file's checksum shows a hand edit, holo refuses, explains how to move the edit to `compose.local.yml`, and continues. `holo update --force` rewrites an older file anyway. An equal or newer version is never rewritten.
+  - Links and malformed headers are always refused.
   - `holo update --check` lists these services too, and changes nothing.
-- **Finish with the new binary.** When `holo update` replaces holo itself, the running process still holds the old templates. holo runs the new binary with the same arguments to finish the update, and exits with its exit code. A guard stops a second hand-off, for example when a release's binary reports the wrong version.
+- **Finish with the new binary.** When `holo update` replaces holo itself, the running process still holds the old templates. holo replaces its process with the new binary, with the same arguments and the installed version in `HOLO_UPDATE_HANDOFF`. The new holo skips its own release check when its version matches, then updates the plugins and templates. It fails if its version differs, which catches a release whose binary reports the wrong version.
 - **README:** managed templates, `compose.local.yml` for changes, `--force`, and how to adopt a service that was created before this change.
 
 ## Non-goals
