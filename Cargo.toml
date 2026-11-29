@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -16,9 +16,9 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
-holo-config = { path = "crates/holo-config", version = "0.1.0" }
-holo-docker = { path = "crates/holo-docker", version = "0.1.0" }
-holo-update = { path = "crates/holo-update", version = "0.1.0" }
+holo-config = { path = "crates/holo-config", version = "0.1.1" }
+holo-docker = { path = "crates/holo-docker", version = "0.1.1" }
+holo-update = { path = "crates/holo-update", version = "0.1.1" }
 predicates = "3.1.4"
 rpassword = "7.5.5"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
