@@ -29,6 +29,8 @@ jobs:
             echo "::error::tag $GITHUB_REF_NAME does not match the workspace version $version"
             exit 1
           fi
+      # ring compiles C code for the static musl target.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - run: mise run ci
       - run: mise run dist
       - name: Publish the release

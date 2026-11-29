@@ -1,7 +1,8 @@
 //! `holo`: an extensible server management CLI.
 //!
 //! Built-in subcommands are compiled in. Any other subcommand `holo <name>`
-//! runs an external plugin, `holo-<name>`, found on `PATH`.
+//! runs an external plugin, `holo-<name>`: the one installed with
+//! `holo plugin add`, or else the one found on `PATH`.
 
 mod plugin;
 
@@ -10,7 +11,7 @@ use std::io::{self, IsTerminal as _};
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use holo_config::Config;
 use tracing::error;
@@ -21,7 +22,7 @@ use tracing::level_filters::LevelFilter;
     name = "holo",
     version,
     about = "Extensible server management CLI",
-    after_help = "Other commands run the `holo-<name>` plugin from PATH, e.g. `holo foo` runs `holo-foo`."
+    after_help = "Other commands run the `holo-<name>` plugin, e.g. `holo foo` runs `holo-foo`: the one installed with `holo plugin add`, or else the one on PATH."
 )]
 struct Cli {
     #[command(flatten)]
@@ -42,11 +43,17 @@ enum Command {
     /// Store key settings for stacks, such as tokens, passed on as variables
     Env(holo_config::EnvArgs),
 
+    /// Install, list and remove plugins from GitHub releases
+    Plugin(holo_update::PluginArgs),
+
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
+    /// Update holo and its plugins to their latest releases
+    Update(holo_update::UpdateArgs),
+
     #[command(external_subcommand)]
-    Plugin(Vec<OsString>),
+    External(Vec<OsString>),
 }
 
 fn main() -> ExitCode {
@@ -65,10 +72,27 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         Command::Config(args) => holo_config::run(&args, config)?,
         Command::Docker(args) => holo_docker::run(&args, &config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
+        Command::Plugin(args) => {
+            holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())?;
+        }
         Command::Stack(args) => holo_docker::run_stack(&args, config)?,
-        Command::Plugin(command_line) => return plugin::run(&command_line, &config, level),
+        Command::Update(args) => {
+            return holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION"));
+        }
+        Command::External(command_line) => return plugin::run(&command_line, &config, level),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The names of the built-in commands, including clap's `help`, which a
+/// plugin may not take.
+fn builtins() -> Vec<String> {
+    let mut command = Cli::command();
+    command.build();
+    command
+        .get_subcommands()
+        .map(|subcommand| subcommand.get_name().to_owned())
+        .collect()
 }
 
 /// Logs go to stderr so stdout stays clean for command output. Timestamps

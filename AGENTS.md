@@ -6,7 +6,7 @@ Cargo workspace; run commands from the repository root.
 
 - `crates/holo`: the binary. Parses the CLI, sets up logging, loads the
   config, dispatches built-in commands, and runs external `holo-<name>`
-  plugins (`src/plugin.rs`).
+  plugins (`src/plugin.rs`): a managed plugin first, else one from `PATH`.
 - `crates/holo-config`: host preferences (`holo config`), stored as TOML and
   exported to child processes as `HOLO_*` variables. `src/key.rs` is the single
   list of keys, defaults and validation; add new preferences there. `src/env.rs`
@@ -23,11 +23,18 @@ Cargo workspace; run commands from the repository root.
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
   atomically, and `exec.rs` runs `docker`.
+- `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
+  releases from the GitHub API and follows redirects itself, `release.rs`
+  parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
+  files atomically, `plugins.rs` reads the managed plugins directory
+  (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
+  `update.rs` is `holo update`, `plugin_cli.rs` is `holo plugin`, and
+  `table.rs` prints aligned columns.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress` and `stack-env`.
+  `service-ingress`, `stack-env`, `updates` and `plugin-registry`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -35,8 +42,7 @@ Cargo workspace; run commands from the repository root.
   calls them. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
   publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
-  asset names carry no version, so a future `holo update` can always fetch
-  `latest`.
+  asset names carry no version, so `holo update` can always fetch `latest`.
 
 Each built-in command is its own crate exposing a clap `Args` type and a
 `run` function, and the binary wires them together. Shared concerns live in
@@ -96,7 +102,11 @@ recoverable problems. Logs go to stderr. Only command results (such as
 `holo docker ls` or `holo config get`) go to stdout. Never log secrets: the
 GHCR token travels on stdin, `docker compose config` output, which may
 hold resolved secrets, is never printed, and the values of `holo env` appear
-only masked (`holo_config::mask`), except in `holo env get`.
+only masked (`holo_config::mask`), except in `holo env get`. The GitHub token
+goes only to `https://api.github.com`, never on a redirect to another origin,
+and no log line or error names a header or a download URL, because those
+carry signed query strings. Only debug builds read `HOLO_GITHUB_API`, so a
+release binary can't be pointed at another API.
 
 ## Privacy
 
@@ -113,9 +123,14 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
-  `PATH` and use a temporary `HOLO_CONFIG`.
+  `PATH` and use a temporary `HOLO_CONFIG`, and in
+  `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
+  against local servers in place of the GitHub API.
 - `mise run deny`: `cargo deny check`.
-- `mise run msrv`: builds on the `rust-version` in `Cargo.toml`.
+- `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
+  tracks a recent stable release.
+- `mise run build-musl`: builds the static release target, which needs
+  `musl-tools` for `ring`.
 
 Add or update tests with every behavior change. Keep `Cargo.lock` committed.
 
