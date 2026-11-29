@@ -497,7 +497,8 @@ Setup:
    So after a deploy with `sudo`, or a restore, run
    `chown -R <uid>:<gid> <data_dir>/dockflare`. Otherwise Dockflare cannot
    save its configuration.
-4. Run `holo docker up`.
+4. Run `holo docker up`. The wizard's port is host-only on Docker Engine
+   28.0.0 or newer; see the Limits below for older engines.
 5. Finish the setup wizard right away. Whoever reaches it first sets up
    Dockflare, and you type your Cloudflare API token into it. The wizard
    listens on `127.0.0.1:5000` on the host only. From another machine, use
@@ -555,19 +556,27 @@ such as `dockflare.example.com`, behind Cloudflare Access with the group
    `.public-domain-unset.invalid`, which matches no zone.
 2. In Cloudflare Zero Trust (Access > Applications), add a self-hosted
    application for `*.example.com` that admits only you. Cloudflare then asks
-   for a login on every hostname of the zone that has no Access application
-   of its own, whatever Dockflare does. A route with its own application,
-   such as a public route with `public-default-bypass`, keeps that one.
-3. In Dockflare's UI, check that the Access group `authenticated-default`
+   for a login on every first-level subdomain of the zone that has no Access
+   application of its own, whatever Dockflare does. This changes access for
+   your other subdomains too: one without its own application now asks for a
+   login. A route with its own application, such as a public route with
+   `public-default-bypass`, keeps that one. The wildcard covers one level
+   only, so `dockflare.example.com` but not `a.b.example.com`. Do not give
+   Dockflare a wildcard route for `*.example.com`, because Dockflare would
+   then take over this application.
+3. In the same list, check that no other application covers
+   `dockflare.example.com` or one of its paths. A more specific application
+   wins over the wildcard, so one that bypasses Access would open the UI.
+4. In Dockflare's UI, check that the Access group `authenticated-default`
    exists and admits your email address.
-4. Turn the route on:
+5. Turn the route on:
 
    ```sh
    holo docker override dockflare --label dockflare.enable=true
    holo docker up
    ```
 
-5. Open `https://dockflare.example.com` in a private browser window. You must
+6. Open `https://dockflare.example.com` in a private browser window. You must
    get the Cloudflare Access login first, and the Dockflare UI only after you
    log in. If you get the Dockflare UI without a login, stop the route at
    once (below).
@@ -594,23 +603,29 @@ reaches Dockflare's UI.
 which the setup wizard sets (8 hours unless you change it). Until then the
 route stays up, with its Access application.
 
-**Stopping the route at once**, for example after a failed check. Deleting
-the route in Dockflare's UI is not enough: in external mode, Dockflare does
-not remove it from the tunnel.
+**Stopping the route at once**, for example after a failed check. Rely on
+Cloudflare Access, not on Dockflare: deleting the route in Dockflare's UI
+does not remove it from the tunnel in external mode, and a restarted
+Dockflare can publish a rule again from its saved state until its grace
+period ends.
 
 1. Run `docker stop dockflare`. While Dockflare is stopped, the route reaches
    nothing. Your other routes keep working, because the tunnel's
-   configuration lives in Cloudflare.
+   configuration lives in Cloudflare. Leave Dockflare stopped until step 3 is
+   done.
 2. Turn the label off with
    `holo docker override dockflare --unset-label dockflare.enable`.
-3. In the Cloudflare dashboard (Zero Trust > Networks > Tunnels, your
-   tunnel's public hostnames), delete `dockflare.example.com`. Delete its DNS
-   record if one is left. Only then delete its Access application.
-4. Run `holo docker up`. Check in a private window that
-   `https://dockflare.example.com` no longer reaches Dockflare, and check the
-   tunnel's public hostnames again after a few minutes. If the hostname comes
-   back, stop Dockflare again and leave it stopped until its grace period has
-   passed with the route removed.
+3. In Cloudflare Zero Trust (Access > Applications), make sure that
+   `dockflare.example.com` asks for a login: find the application that covers
+   it or one of its paths, and fix or delete one that bypasses Access or
+   admits too many people, so the wildcard application from step 2 of
+   turning the route on applies. Then delete `dockflare.example.com` from the tunnel's public
+   hostnames, and its DNS record if one is left.
+4. Run `holo docker up`. Dockflare may publish the rule again until its grace
+   period ends, but Access now protects it. Check in a private window that
+   `https://dockflare.example.com` gives the Access login or no page at all,
+   never the Dockflare UI. If it does give the UI, stop Dockflare again, and
+   repeat step 3.
 
 holo plans nothing for this route: Dockflare reads the labels on its own
 container. So holo logs no route for it, adds no `holo.ingress.hostname`
@@ -649,11 +664,20 @@ Before the first `holo docker up` with version 3, check these cases, which
 need a hand-written override or tunnel rule:
 
 - **A tunnel rule to `<name>:5000`.** Version 3 lets cloudflared reach the UI
-  even while the route is off, so such a rule starts to work. Remove it where
-  it comes from, or Dockflare publishes it again: a manual rule in
-  Dockflare's UI, or the `dockflare.*` or `holo.ingress` labels of a
-  container. Then check the tunnel's public hostnames in the Cloudflare
-  dashboard: no hostname may point to `<name>:5000`.
+  even while the route is off, so such a rule starts to work. While version 2
+  still runs:
+  1. Remove the rule where it comes from, or Dockflare publishes it again: a
+     manual rule in Dockflare's UI, or the `dockflare.*` or `holo.ingress`
+     labels of a container. Apply a label change with `holo docker up`, so
+     the running container loses the labels too.
+  2. Wait until Dockflare has dropped the rule after its grace period. Then
+     delete any entry left in the tunnel's public hostnames in the Cloudflare
+     dashboard, including one made there by hand: no hostname may point to
+     `<name>:5000`.
+
+  If you cannot wait, first add the wildcard Access application and make the
+  checks of [Reaching the UI through the tunnel](#reaching-the-ui-through-the-tunnel),
+  steps 2 and 3, so that Access protects the rule.
 - **`network_mode` in an override of `<name>-cloudflared`.** Version 3 lists
   networks for cloudflared, and Compose refuses both together. Remove it.
 - **Networks in an override of `<name>-cloudflared`.** Compose merges them

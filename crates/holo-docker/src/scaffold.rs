@@ -347,7 +347,7 @@ mod tests {
             ),
             (
                 3,
-                "7a7dc8ea0aa86345310c227ffc4557a695a2a5d0341feda837980003bea98286"
+                "b62d6d34edb638d83494833dc18913733a62255d698d18ff028b7382d55d6936"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -440,7 +440,10 @@ mod tests {
     }
 
     /// The lines of one service key, such as `networks`, without comments
-    /// and without their indent.
+    /// and without their indent. Like the other checks here, it reads the
+    /// template's own block syntax; a change to flow syntax must update them.
+    /// The real `docker compose config` check in the change's tasks covers
+    /// the parsed fields.
     fn entries<'a>(block: &'a str, key: &str) -> Vec<&'a str> {
         let header = format!("    {key}:");
         let mut lines = block.lines().skip_while(|line| *line != header);

@@ -41,9 +41,10 @@ services:
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
     # A tunnel route to this UI, behind Cloudflare Access, and off until you
-    # turn it on. It needs `holo config set public_domain <domain>`, and the
-    # Access group authenticated-default in Dockflare. Read the README's
-    # notes on the route first, then run:
+    # turn it on. It needs `holo config set public_domain <domain>`, a
+    # wildcard Access application for the zone in Cloudflare, and the Access
+    # group authenticated-default in Dockflare. Make the Access checks in the
+    # README's "Reaching the UI through the tunnel" first, then run:
     #   holo docker override __NAME__ --label dockflare.enable=true
     #   holo docker up
     # holo plans no route for it and never puts this service on the tunnel

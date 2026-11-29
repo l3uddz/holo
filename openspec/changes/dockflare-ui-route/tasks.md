@@ -27,12 +27,14 @@
 - [x] 3.1 In the Dockflare section of `README.md`:
   - replace "only the host itself can reach its web UI" with what holds: services on the stack network and the tunnel network share no network with Dockflare. Only cloudflared reaches it, for the route. Redis and the socket proxy share its internal network, and a container on the host's network reaches `127.0.0.1:5000`;
   - remove the `holo.ingress: private` advice from step 5;
-  - add a subsection "Reaching the UI through the tunnel". Access is a precondition, in this order:
+  - add a subsection "Reaching the UI through the tunnel". Access is a precondition. Tasks 5.2 and 6.2 set the final order of the steps:
     1. set `public_domain`;
-    2. check in Dockflare's UI that the group `authenticated-default` exists and admits your email;
-    3. run the two commands;
-    4. open the route in a private window and expect the Access login, then the UI after a login;
-    5. if the check fails, stop the route at once (task 5.1 replaced the first procedure for this).
+    2. add a wildcard Access application for the zone;
+    3. check that no other application covers the hostname;
+    4. check in Dockflare's UI that the group `authenticated-default` exists and admits your email;
+    5. run the two commands;
+    6. open the route in a private window and expect the Access login, then the UI after a login;
+    7. if the check fails, stop the route at once (tasks 5.1 and 6.1).
 
     It also says how to turn the route off, and that the label alone leaves the route up for the grace period.
 
@@ -70,6 +72,13 @@
 - [x] 5.4 Name Docker Engine 28.0.0 or a host firewall in the README's Limits for a host-only UI, and in the loopback scenario.
 - [x] 5.5 Pin the template tests: the UI's exact port mapping and labels, the exact network set of every service, no `network_mode`, and no `holo.ingress` key, quoted or not, except cloudflared's controller label.
 - [x] 5.6 Use a concrete group ID in the SSO example, so the shell does not read `<group>` as a redirection.
+
+## 6. Re-check (commit `fix(docker): rely on Access to stop the Dockflare UI route`)
+
+- [x] 6.1 Rewrite the immediate stop so it relies on Access, because a restarted Dockflare can publish the rule again: stop Dockflare and keep it stopped, turn the label off, make Access cover the hostname, delete the public hostname and DNS record, then `up` and check that the UI never shows without a login.
+- [x] 6.2 Before the opt-in, check that no more specific Access application covers the hostname or its paths. Say that the wildcard covers one level, changes access for other subdomains, and must stay separate from any Dockflare wildcard route.
+- [x] 6.3 In the v2 check, remove a rule to the UI at its source while v2 runs, apply it with `up`, wait until Dockflare drops it, then delete what is left in Cloudflare. A user who cannot wait sets up Access first.
+- [x] 6.4 Name the Engine requirement in setup step 4, point the template's opt-in comment to the Access checks, update the pinned hash, and say that the template tests read the template's block syntax.
 
 ## Workflow follow-up
 
