@@ -646,6 +646,38 @@ mod tests {
         );
     }
 
+    /// The Dockflare template's own UI route: holo must leave it alone, so
+    /// Dockflare never joins the tunnel network.
+    #[test]
+    fn own_route_labels_without_an_intent_get_nothing() {
+        let services = json!({
+            "dockflare": {
+                "labels": {
+                    "dockflare.enable": "true",
+                    "dockflare.hostname": "dockflare.example.com",
+                    "dockflare.service": "http://dockflare:5000",
+                    "dockflare.access.groups": "authenticated-default"
+                },
+                "networks": {"dockflare_internal": null, "dockflare_egress": null}
+            },
+            "dockflare-cloudflared": {
+                "labels": {"holo.ingress.controller": "tunnel"},
+                "networks": {"default": null, "dockflare_egress": null}
+            }
+        });
+        let fx = Fixture::new();
+        let plan = fx.plan(&services);
+        assert_eq!(plan.routes().count(), 0);
+        assert_eq!(
+            fx.render(&services),
+            format!(
+                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
+                 services:\n  \"dockflare-cloudflared\":\n    networks:\n      default: {{}}\n      \
+                 holo_tunnel: {{}}\n"
+            )
+        );
+    }
+
     #[test]
     fn controllers_get_no_route_whatever_their_labels() {
         let mut fx = Fixture::new();

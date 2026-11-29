@@ -22,7 +22,9 @@
 # Then run `holo docker up` and finish the setup wizard right away at
 # http://127.0.0.1:5000 on this host, for example through
 # `ssh -L 5000:127.0.0.1:5000 <host>`. Whoever reaches it first sets up
-# Dockflare, and you type your Cloudflare API token into it.
+# Dockflare, and you type your Cloudflare API token into it. After the
+# wizard, reach the UI through the tunnel behind Cloudflare Access; see the
+# labels of the __NAME__ service below.
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, attaches
 # cloudflared to the tunnel network (`holo config get tunnel_network`), and
@@ -38,6 +40,20 @@ services:
     restart: "unless-stopped"
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
+    # A tunnel route to this UI, behind Cloudflare Access, and off until you
+    # turn it on. It needs `holo config set public_domain <domain>`, and the
+    # Access group authenticated-default in Dockflare. Read the README's
+    # notes on the route first, then run:
+    #   holo docker override __NAME__ --label dockflare.enable=true
+    #   holo docker up
+    # holo plans no route for it and never puts this service on the tunnel
+    # network: Dockflare reads these labels itself, and cloudflared reaches
+    # the UI over __NAME___egress.
+    labels:
+      dockflare.enable: "false"
+      dockflare.hostname: "__NAME__.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}"
+      dockflare.service: "http://__NAME__:5000"
+      dockflare.access.groups: "authenticated-default"
     environment:
       TZ: "${HOLO_TIMEZONE:-UTC}"
       USE_EXTERNAL_CLOUDFLARED: "true"
@@ -51,14 +67,14 @@ services:
         target: "/app/data"
     ports:
       # The setup wizard and UI, on this host only. Bind it more widely in
-      # compose.local.yml only after the wizard is done, or route it through
-      # the tunnel with the labels holo.ingress: "private" and
-      # holo.port: "5000".
+      # compose.local.yml only after the wizard is done, or turn on the
+      # tunnel route in the labels above.
       - target: "5000"
         published: "5000"
         host_ip: "127.0.0.1"
         protocol: "tcp"
-    # Not on the stack's network, so other services cannot reach the UI.
+    # Not on the stack's network or the tunnel network, so other services
+    # cannot reach the UI.
     networks:
       "__NAME___internal": {}
       "__NAME___egress": {}
@@ -118,10 +134,17 @@ services:
       # holo attaches containers with this label to the tunnel network, and
       # `holo docker up` warns when none of them runs.
       holo.ingress.controller: "tunnel"
+    networks:
+      # The stack's network, for the way out to Cloudflare. It must be listed,
+      # or Compose leaves it out.
+      default: {}
+      # The way to Dockflare's UI, for the route in its labels.
+      "__NAME___egress": {}
 
 networks:
   # No route outside the host: only Dockflare reaches Redis and the proxy.
   "__NAME___internal":
     internal: true
-  # Dockflare's way to the Cloudflare API.
+  # Dockflare's way to the Cloudflare API, shared only with cloudflared so
+  # that it reaches the UI.
   "__NAME___egress": {}

@@ -2,20 +2,20 @@
 
 ## 1. Template v3 (commit `feat(docker): add an opt-in UI route to the Dockflare template`)
 
-- [ ] 1.1 In `crates/holo-docker/src/templates/dockflare.yml`, give the `__NAME__` service a `labels` block with a comment. The comment says that the route is off, what it needs (`public_domain`, the Access policy), how to turn it on with `holo docker override __NAME__ --label dockflare.enable=true` and `holo docker up`, and to read the README's security notes first. The labels are:
+- [x] 1.1 In `crates/holo-docker/src/templates/dockflare.yml`, give the `__NAME__` service a `labels` block with a comment. The comment says that the route is off, what it needs (`public_domain`, the Access policy), how to turn it on with `holo docker override __NAME__ --label dockflare.enable=true` and `holo docker up`, and to read the README's security notes first. The labels are:
   - `dockflare.enable: "false"`;
   - `dockflare.hostname: "__NAME__.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}"`;
   - `dockflare.service: "http://__NAME__:5000"`;
   - `dockflare.access.groups: "authenticated-default"`.
-- [ ] 1.2 In the same file, replace the `holo.ingress: private` advice in the `ports` comment with a pointer to the route above. Give `__NAME__-cloudflared` the networks `default` and `__NAME___egress`, with a comment on why it needs each. Update the steps in the header comment and the comment on `__NAME___egress`.
-- [ ] 1.3 In `crates/holo-docker/src/scaffold.rs`, raise `Template::Dockflare`'s version to 3, and update the hash pinned in `template_versions_match_their_text`.
-- [ ] 1.4 Update the template tests in `scaffold.rs`:
+- [x] 1.2 In the same file, replace the `holo.ingress: private` advice in the `ports` comment with a pointer to the route above. Give `__NAME__-cloudflared` the networks `default` and `__NAME___egress`, with a comment on why it needs each. Update the steps in the header comment and the comment on `__NAME___egress`.
+- [x] 1.3 In `crates/holo-docker/src/scaffold.rs`, raise `Template::Dockflare`'s version to 3, and update the hash pinned in `template_versions_match_their_text`.
+- [x] 1.4 Update the template tests in `scaffold.rs`:
   - the UI stays on loopback, and only the `dockflare` service block has no `default` network;
   - the four route labels, with `dockflare.enable: "false"` and the `authenticated-default` literal, and no `HOLO_DOCKFLARE_PRIVATE_GROUP`;
   - `holo.ingress` appears in no label line;
   - cloudflared lists `default` and `dockflare_egress`;
   - redis and the socket proxy still join only `dockflare_internal`.
-- [ ] 1.5 Add a unit test in `crates/holo-docker/src/ingress.rs`. A service with `dockflare.enable: "true"` and its other `dockflare.*` labels, but no `holo.ingress`, gets no wiring: no route and no network. A controller with `default` and another network gets `default` and the tunnel network.
+- [x] 1.5 Add a unit test in `crates/holo-docker/src/ingress.rs`. A service with `dockflare.enable: "true"` and its other `dockflare.*` labels, but no `holo.ingress`, gets no wiring: no route and no network. A controller with `default` and another network gets `default` and the tunnel network.
 
 ## 2. Next steps (commit `feat(docker): name the Dockflare UI route in the next steps`)
 

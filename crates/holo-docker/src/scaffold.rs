@@ -47,7 +47,7 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 2,
+            Self::Dockflare => 3,
         }
     }
 
@@ -346,8 +346,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                2,
-                "16cc31ba932564343e87d8852e629470156e9890c0a864b06b41ab87af0f171e"
+                3,
+                "7a7dc8ea0aa86345310c227ffc4557a695a2a5d0341feda837980003bea98286"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -427,14 +427,74 @@ mod tests {
         assert!(!text[command..].lines().next().unwrap().contains("TOKEN"));
     }
 
+    /// The block of one service in a rendered Dockflare template, up to the
+    /// next service or the top-level networks.
+    fn service_block<'a>(text: &'a str, service: &str) -> &'a str {
+        let start = text.find(&format!("\n  \"{service}\":\n")).unwrap() + 1;
+        let rest = &text[start..];
+        let end = rest[1..]
+            .find("\n  \"")
+            .or_else(|| rest.find("\nnetworks:"))
+            .map_or(rest.len(), |end| end + 1);
+        &rest[..end]
+    }
+
     #[test]
-    fn dockflare_template_keeps_the_ui_on_loopback_and_off_the_stack_network() {
+    fn dockflare_template_keeps_the_ui_on_loopback_and_off_shared_networks() {
         let text = dockflare("dockflare");
-        assert!(text.contains("        host_ip: \"127.0.0.1\"\n"));
+        let ui = service_block(&text, "dockflare");
+        assert!(ui.contains("        host_ip: \"127.0.0.1\"\n"));
         assert!(!text.contains("HOLO_LAN_IP"));
-        assert!(!text.contains("default:"));
-        assert!(text.contains("    labels:\n      # holo attaches"));
-        assert!(text.contains("      holo.ingress.controller: \"tunnel\"\n"));
+        assert!(
+            ui.ends_with(
+                "    networks:\n      \"dockflare_internal\": {}\n      \
+                 \"dockflare_egress\": {}\n    depends_on:\n      - \"dockflare-redis\"\n      \
+                 - \"dockflare-socket-proxy\"\n"
+            ),
+            "{ui}"
+        );
+        for backend in ["dockflare-redis", "dockflare-socket-proxy"] {
+            assert!(
+                service_block(&text, backend)
+                    .contains("    networks:\n      \"dockflare_internal\": {}\n"),
+                "{backend}"
+            );
+            assert!(!service_block(&text, backend).contains("egress\": {}"));
+        }
+    }
+
+    #[test]
+    fn dockflare_template_ships_the_ui_route_turned_off() {
+        let text = dockflare("dockflare");
+        assert!(service_block(&text, "dockflare").contains(
+            "    labels:\n      dockflare.enable: \"false\"\n      \
+             dockflare.hostname: \"dockflare.${HOLO_PUBLIC_DOMAIN:-public-domain-unset.invalid}\"\n      \
+             dockflare.service: \"http://dockflare:5000\"\n      \
+             dockflare.access.groups: \"authenticated-default\"\n"
+        ));
+        assert!(!text.contains("HOLO_DOCKFLARE_PRIVATE_GROUP"));
+        // No holo route: a holo.ingress label would put Dockflare on the
+        // tunnel network.
+        assert!(
+            !text
+                .lines()
+                .any(|line| line.trim_start().starts_with("holo.ingress:")),
+            "{text}"
+        );
+        assert_eq!(text.matches("dockflare.enable").count(), 2, "{text}");
+    }
+
+    #[test]
+    fn dockflare_cloudflared_reaches_the_ui_and_keeps_the_stack_network() {
+        let text = dockflare("dockflare");
+        let cloudflared = service_block(&text, "dockflare-cloudflared");
+        assert!(cloudflared.contains("      holo.ingress.controller: \"tunnel\"\n"));
+        assert!(cloudflared.contains("      default: {}\n"), "{cloudflared}");
+        assert!(
+            cloudflared.contains("      \"dockflare_egress\": {}\n"),
+            "{cloudflared}"
+        );
+        assert!(!cloudflared.contains("internal\": {}"), "{cloudflared}");
     }
 
     #[test]
