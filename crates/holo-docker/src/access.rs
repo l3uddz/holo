@@ -301,7 +301,13 @@ fn plan_apps(run: &Run<'_>) {
             run.target.wildcard
         );
     }
-    if run.scan.exact.is_some() {
+    if run.scan.pending {
+        info!(
+            "Dockflare's Access application for {} does not match yet; Dockflare replaces its \
+             policies after the deployment",
+            run.target.hostname
+        );
+    } else if run.scan.exact.is_some() {
         info!(
             "the existing Access application for {} already matches",
             run.target.hostname
@@ -552,9 +558,12 @@ fn fail_closed(
 /// The login check, then the application check.
 fn verify(run: &mut Run<'_>, before: &Scan) -> Result<()> {
     let prober = Prober::new(&run.target.hostname)?;
-    await_login(run.timing, &run.target.hostname, |timeout| {
-        prober.check(&run.auth_domain, timeout)
-    })?;
+    await_login(
+        run.timing,
+        &run.target.hostname,
+        before.pending,
+        |timeout| prober.check(&run.auth_domain, timeout),
+    )?;
     run.client
         .set_deadline(Some(Instant::now() + run.timing.app));
     let hostname = &run.target.hostname;
@@ -571,23 +580,25 @@ fn verify(run: &mut Run<'_>, before: &Scan) -> Result<()> {
 const PROBE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Probes the route until it redirects to the Access login. An answer
-/// without the login fails at once.
+/// without the login fails at once, unless the route was `public` before
+/// the run: then it waits for Dockflare to replace the policies.
 fn await_login(
     timing: Timing,
     hostname: &str,
+    public: bool,
     mut probe: impl FnMut(Duration) -> Probe,
 ) -> Result<()> {
     let login = poll(timing.poll, timing.login, |left| {
-        match probe(left.min(PROBE_TIMEOUT)) {
-            Probe::Access => Ok(Some(())),
+        let reason = match probe(left.min(PROBE_TIMEOUT)) {
+            Probe::Access => return Ok(Some(())),
+            Probe::Open(status) if public => format!("it still answers {status} without a login"),
             Probe::Open(status) => {
                 bail!("{hostname} answered {status} without the Cloudflare Access login")
             }
-            Probe::Retry(reason) => {
-                info!("waiting for {hostname}: {reason}");
-                Ok(None)
-            }
-        }
+            Probe::Retry(reason) => reason,
+        };
+        info!("waiting for {hostname}: {reason}");
+        Ok(None)
     })?;
     login.with_context(|| format!("{hostname} did not ask for the Access login in time"))?;
     info!("{hostname} redirects to the Cloudflare Access login");
@@ -737,9 +748,9 @@ mod tests {
 
     #[test]
     fn runs_out_of_time() {
-        let err = await_login(ZERO, "a.example.com", |_| Probe::Access).unwrap_err();
+        let err = await_login(ZERO, "a.example.com", false, |_| Probe::Access).unwrap_err();
         assert!(err.to_string().contains("in time"), "{err}");
-        let err = await_login(SOON, "a.example.com", |_| Probe::Open(200)).unwrap_err();
+        let err = await_login(SOON, "a.example.com", false, |_| Probe::Open(200)).unwrap_err();
         assert!(err.to_string().contains("answered 200"), "{err}");
         let err = await_app(
             ZERO,
@@ -749,6 +760,15 @@ mod tests {
             |app| Ok(app.is_some()),
         )
         .unwrap_err();
+        assert!(err.to_string().contains("in time"), "{err}");
+    }
+
+    #[test]
+    fn waits_for_the_login_of_a_route_that_was_public() {
+        let mut answers = vec![Probe::Access, Probe::Open(302), Probe::Open(302)];
+        await_login(SOON, "a.example.com", true, |_| answers.pop().unwrap()).unwrap();
+        assert_eq!(answers, Vec::new());
+        let err = await_login(ZERO, "a.example.com", true, |_| Probe::Open(302)).unwrap_err();
         assert!(err.to_string().contains("in time"), "{err}");
     }
 
