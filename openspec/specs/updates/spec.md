@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Define how `holo update` finds, checks, and installs new releases of holo itself and of managed plugins from GitHub, so a host stays current without manual downloads, and the token never leaves the GitHub API.
+Define how `holo update` finds, checks, and installs new releases of holo itself and of managed plugins from GitHub, so a host stays current without manual downloads, and holo's own requests never send the token anywhere but the GitHub API.
 
 ## Requirements
 

@@ -56,7 +56,7 @@ A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the insta
 
 A private repository needs a token. A public one works without, but a token is still recommended: GitHub allows 60 API requests an hour from one IP address without a token, and 5,000 with one. When the limit is reached, holo stops and says when to try again.
 
-Use a fine-grained token that can only read the contents of the repositories that holo installs from. The simplest way is to pass it for one run, for example from the GitHub CLI:
+The best token is a fine-grained one that can only read the contents of the repositories that holo installs from. Pass it for one run, as in `GITHUB_TOKEN=<token> holo update`, typed or read from a file only you can read. On a host where the GitHub CLI is signed in, this also works, but the CLI's token has every scope the CLI was granted:
 
 ```sh
 GITHUB_TOKEN="$(gh auth token)" holo update
