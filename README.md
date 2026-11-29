@@ -14,11 +14,20 @@ holo <name> ...                             # runs the holo-<name> plugin from P
 
 ## Install
 
+Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum in `SHA256SUMS`. With the [GitHub CLI](https://cli.github.com/) signed in, which also works while the repository is private:
+
 ```sh
-cargo install --git https://github.com/l3uddz/holo --locked holo
+gh release download --repo l3uddz/holo \
+  --pattern holo-x86_64-unknown-linux-musl.tar.gz --pattern SHA256SUMS
+sha256sum -c SHA256SUMS
+tar -xzf holo-x86_64-unknown-linux-musl.tar.gz holo
+install -m 0755 holo ~/.local/bin/holo
+holo --version
 ```
 
-From a checkout: `mise run install` (or `cargo install --path crates/holo --locked`).
+Without a tag, `gh release download` fetches the latest release. Put a tag such as `v0.1.0` after `download` to install that version.
+
+From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`, or `mise run install` from a checkout.
 
 ## Logging
 
@@ -422,8 +431,12 @@ letters, digits, `-` and `_`.
 
 ## Roadmap
 
-- `holo update`: self-update to the latest release (needs a release pipeline
-  that publishes checksummed binaries).
+- `holo update`: install the latest release of holo, and of each installed
+  `holo-<name>` plugin, from its checksummed release assets. Release assets
+  keep the same names in every release so that `latest` always resolves.
+- Versioned templates: record the template and its version in the files
+  `holo docker new --template` creates, so a template update, such as newer
+  pinned image tags, can be found and applied to existing services.
 - `holo server up`: host maintenance such as package updates.
 - `holo backup`: btrfs snapshot of `data_dir`, archive to tar, upload to
   Google Drive and remove the snapshot, with no container downtime.
@@ -444,7 +457,10 @@ mise run test
 mise run deny    # advisories, licenses, bans, sources
 mise run msrv    # build on the minimum supported Rust version
 mise run ci      # all of the above
+mise run dist    # release archive and SHA256SUMS in dist/
 ```
+
+**Releasing.** Set the new `version` under `[workspace.package]` in `Cargo.toml` through a PR. After it merges, tag that commit on `main` as `v<version>` and push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, runs `mise run ci` and `mise run dist`, and publishes the archive and `SHA256SUMS` as a GitHub Release.
 
 See [AGENTS.md](AGENTS.md) for the architecture and contribution rules.
 
