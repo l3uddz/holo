@@ -242,7 +242,7 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
         match plan_service(name, service, settings) {
             Ok(wiring) if wiring.networks.is_empty() && wiring.route.is_none() => {}
             Ok(wiring) => {
-                if let Some(warning) = upstream_warning(&wiring, service) {
+                if let Some(warning) = upstream_warning(&wiring, service, settings) {
                     plan.warnings.push(warning);
                 }
                 plan.wirings.push(wiring);
@@ -258,16 +258,23 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
 /// A warning for a direct route whose service carries
 /// [`CADDY_INGRESS_NETWORK`]: Caddy then looks for its upstreams on that
 /// network only, so the route may find none.
-fn upstream_warning(wiring: &Wiring, service: &Value) -> Option<String> {
-    let direct = wiring
-        .route
-        .as_ref()
-        .is_some_and(|route| route.kind == Kind::Direct);
+fn upstream_warning(wiring: &Wiring, service: &Value, settings: &Settings<'_>) -> Option<String> {
+    // Only `{{upstreams}}` reads the label; a host-mode route names its
+    // address itself.
+    let upstreams = wiring.route.as_ref().is_some_and(|route| {
+        route.kind == Kind::Direct
+            && route
+                .labels
+                .iter()
+                .any(|(_, value)| value.starts_with("{{upstreams"))
+    });
     let labels = service.get("labels").and_then(Value::as_object);
-    (direct && label(labels, CADDY_INGRESS_NETWORK).is_some()).then(|| {
+    let other = label(labels, CADDY_INGRESS_NETWORK)
+        .is_some_and(|network| network != settings.direct_network);
+    (upstreams && other).then(|| {
         format!(
-            "{}: {CADDY_INGRESS_NETWORK} makes Caddy look for it on another network than \
-             direct_network, so the route may find no upstream; remove the label",
+            "{}: {CADDY_INGRESS_NETWORK} names another network than direct_network, so Caddy \
+             looks for the service only there and may find no upstream; remove the label",
             wiring.service
         )
     })
@@ -1057,13 +1064,39 @@ mod tests {
         let plan = fx.plan(&services);
         assert_eq!(plan.routes().count(), 1);
         assert_eq!(plan.warnings.len(), 1);
-        assert!(plan.warnings[0].starts_with("media: caddy_ingress_network makes Caddy"));
+        assert!(plan.warnings[0].starts_with("media: caddy_ingress_network names another network"));
         assert!(!plan.warnings[0].contains("lan-only"));
+        // Naming direct_network, or a host-mode route, is fine.
+        let named = direct_media(&json!({"labels": {
+            "holo.ingress": "direct", "holo.port": "32400", "caddy_ingress_network": "holo_direct"
+        }}));
+        assert_eq!(fx.plan(&named).warnings, Vec::<String>::new());
+        let mut host = Fixture::new();
+        host.lan_ip = Some("192.0.2.10");
+        let services = direct_media(&json!({"network_mode": "host", "labels": {
+            "holo.ingress": "direct", "holo.port": "32400", "caddy_ingress_network": "lan-only"
+        }}));
+        assert_eq!(host.plan(&services).warnings, Vec::<String>::new());
         // A tunnel route does not care.
         let plan = fx.plan(&json!({"web": {
             "labels": {"holo.ingress": "public", "holo.port": "80", "caddy_ingress_network": "x"},
             "networks": {"default": null}
         }}));
         assert_eq!(plan.warnings, Vec::<String>::new());
+    }
+
+    #[test]
+    fn one_network_for_everything_uses_the_default_key() {
+        let mut services = direct_media(&json!({}));
+        services["web"] = public_web()["web"].clone();
+        let mut fx = Fixture::new();
+        fx.tunnel_network = "holo";
+        fx.direct_network = "holo";
+        let plan = fx.plan(&services);
+        assert!(!plan.uses(Net::Tunnel) && !plan.uses(Net::Direct));
+        let out = fx.render(&services);
+        assert!(!out.contains("networks:"), "{out}");
+        assert!(out.contains("  \"media\":\n    labels:\n      holo.caddy:"));
+        assert!(out.contains("  \"web\":\n    labels:\n      dockflare.enable:"));
     }
 }
