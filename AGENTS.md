@@ -15,6 +15,9 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates in `templates/`,
+  `managed.rs` reads, checks and safely rewrites the managed files those
+  templates make (the `# holo-template:` header), `upgrade.rs` is the
+  template step of `holo update`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` labels override, `ingress.rs` plans tunnel routes, attaches
@@ -28,7 +31,9 @@ Cargo workspace; run commands from the repository root.
   parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
   files atomically, `plugins.rs` reads the managed plugins directory
   (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
-  `update.rs` is `holo update`, `plugin_cli.rs` is `holo plugin`, and
+  `update.rs` is `holo update` (holo, then plugins, then templates, with a
+  hand-off to the new binary after a self-update), `plugin_cli.rs` is
+  `holo plugin`, and
   `table.rs` prints aligned columns.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
@@ -78,6 +83,13 @@ migration note in the README:
 
 Behavior that differs between stacks belongs in a `holo config` preference,
 not in hard-coded values.
+
+`holo update` rewrites managed template files on every host. Any change to a
+file in `crates/holo-docker/src/templates/` must raise that template's
+`Template::version` and update the hash pinned in
+`template_versions_match_their_text`, or existing services never get it. The
+new version must keep existing services working: their data in `data_dir`,
+their `compose.local.yml` overrides, and the names other services use.
 
 ## Specs
 

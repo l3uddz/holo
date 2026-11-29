@@ -57,7 +57,7 @@
 
   Verify by reading the README against the delta specs. Commit: `docs(readme): describe managed template files`
 
-- [ ] 4.2 AGENTS.md: add `managed.rs` to the layout of `holo-docker`, with the rule that changing a template raises its version. Commit: `docs(agents): describe managed template files`
+- [x] 4.2 AGENTS.md: add `managed.rs` to the layout of `holo-docker`, with the rule that changing a template raises its version. Commit: `docs(agents): describe managed template files`
 
 ## 5. Integration
 
