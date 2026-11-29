@@ -31,7 +31,11 @@ Cargo workspace; run commands from the repository root.
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
-  calls them.
+  calls them. `.github/workflows/release.yml` runs on a `v<version>` tag: it
+  checks the tag against the workspace version, runs `mise run ci`, and
+  publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
+  asset names carry no version, so a future `holo update` can always fetch
+  `latest`.
 
 Each built-in command is its own crate exposing a clap `Args` type and a
 `run` function, and the binary wires them together. Shared concerns live in

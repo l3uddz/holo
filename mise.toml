@@ -60,6 +60,21 @@ depends = ["check", "test", "deny", "msrv"]
 description = "Build an optimized binary"
 run = "cargo build --release --locked"
 
+[tasks.dist]
+description = "Build the release archive and its checksum into dist/"
+run = '''
+set -eu
+target=x86_64-unknown-linux-musl
+rustup target add "$target" >/dev/null
+cargo build --release --locked --target "$target" -p holo
+rm -rf dist
+mkdir dist
+# Asset names carry no version, so `releases/latest` always finds them.
+tar -czf "dist/holo-$target.tar.gz" --owner=0 --group=0 --numeric-owner \
+  -C "target/$target/release" holo -C "$PWD" LICENSE-APACHE LICENSE-MIT
+(cd dist && sha256sum "holo-$target.tar.gz" > SHA256SUMS)
+'''
+
 [tasks.install]
 description = "Install holo into ~/.cargo/bin"
 run = "cargo install --path crates/holo --locked"
