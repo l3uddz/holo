@@ -50,7 +50,7 @@
 
 ## 3. The override command
 
-- [ ] 3.1 Add `crates/holo-docker/src/overrides.rs` and the `override` subcommand in `lib.rs`, as design.md describes:
+- [x] 3.1 Add `crates/holo-docker/src/overrides.rs` and the `override` subcommand in `lib.rs`, as design.md describes:
   - plain-string flags, so clap never echoes a value;
   - `KEY=VALUE` splitting and key checks;
   - service lookup with `Stack::find`, and `--all` refused;

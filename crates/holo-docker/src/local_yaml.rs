@@ -6,7 +6,6 @@
 //! service, and maps of one-line entries. Anything else is refused before a
 //! byte changes. A refusal names a line number and a reason, never the
 //! line's text, which may hold a secret.
-#![cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
 
 use std::fmt;
 

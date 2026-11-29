@@ -76,6 +76,16 @@ impl Target {
         Ok(vec![Selected::Found(stack)])
     }
 
+    /// The option that chose the stack, with a trailing space, to repeat in
+    /// a hint: `--stack <name> `, `--dir <path> `, or nothing.
+    pub(crate) fn hint(&self) -> String {
+        match (&self.stack, &self.dir) {
+            (Some(name), _) => format!("--stack {name} "),
+            (_, Some(dir)) => format!("--dir {} ", dir.display()),
+            _ => String::new(),
+        }
+    }
+
     /// Whether every registered stack was selected.
     pub(crate) fn is_all(&self) -> bool {
         self.all

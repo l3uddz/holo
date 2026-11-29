@@ -19,6 +19,7 @@ mod labels;
 mod local_yaml;
 mod managed;
 mod mounts;
+mod overrides;
 mod scaffold;
 mod socket;
 mod stack;
@@ -73,6 +74,25 @@ enum DockerCommand {
         /// Service name or `group/name`
         service: String,
     },
+    /// Change a service's compose.local.yml: set or remove labels and
+    /// variables with the flags, or edit it in $VISUAL or $EDITOR; then
+    /// validate the stack
+    Override {
+        /// Service name or `group/name`
+        service: String,
+        /// Set a label in compose.local.yml (repeatable)
+        #[arg(long = "label", value_name = "KEY=VALUE")]
+        labels: Vec<String>,
+        /// Set an environment variable in compose.local.yml (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        envs: Vec<String>,
+        /// Remove a label from compose.local.yml; one that compose.yml sets stays (repeatable)
+        #[arg(long = "unset-label", value_name = "KEY")]
+        unset_labels: Vec<String>,
+        /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
+        #[arg(long = "unset-env", value_name = "KEY")]
+        unset_envs: Vec<String>,
+    },
     /// Create a service from holo's template or a built-in one
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
@@ -118,6 +138,24 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
         DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
+        DockerCommand::Override {
+            service,
+            labels,
+            envs,
+            unset_labels,
+            unset_envs,
+        } => overrides::run(
+            &single(selected)?,
+            config,
+            &overrides::Request {
+                service,
+                labels,
+                envs,
+                unset_labels,
+                unset_envs,
+                option: args.target.hint(),
+            },
+        ),
         DockerCommand::New {
             group,
             name,
@@ -193,7 +231,7 @@ impl DockerCommand {
     fn changes_one_stack(&self) -> bool {
         matches!(
             self,
-            Self::Enable { .. } | Self::Disable { .. } | Self::New { .. }
+            Self::Enable { .. } | Self::Disable { .. } | Self::New { .. } | Self::Override { .. }
         )
     }
 }

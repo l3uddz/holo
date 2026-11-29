@@ -86,7 +86,6 @@ pub(crate) struct Version {
 /// survive a crash.
 #[derive(Debug)]
 pub(crate) struct Published {
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
     pub(crate) version: Version,
     pub(crate) unsynced: Option<anyhow::Error>,
 }
@@ -125,7 +124,6 @@ impl Dir {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
     /// Reads the regular file `name` in full. Gives `None` when it is
     /// missing, and an error for a link, another file type, or a file larger
     /// than [`FILE_LIMIT`].
@@ -177,7 +175,6 @@ impl Dir {
         Ok(self.published(version))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
     /// Creates `name` with `contents`, with the mode `0666` minus the umask.
     /// Fails, and changes nothing, when `name` exists by then.
     pub(crate) fn create(&self, name: &str, contents: &[u8]) -> Result<Published> {
@@ -189,7 +186,6 @@ impl Dir {
         Ok(self.published(version))
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
     /// Removes `name` when it is still `version`. A file that changed is put
     /// back, and is an error.
     pub(crate) fn remove(&self, name: &str, version: &Version) -> Result<()> {
@@ -273,7 +269,6 @@ impl Dir {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
     /// Gives the staged file the name `name`, unless `name` exists.
     fn publish(&self, name: &str, staged: &mut Staged<'_>) -> Result<()> {
         let (dir, tmp) = (&self.fd, staged.name.as_str());
@@ -301,7 +296,6 @@ impl Dir {
     }
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "used by holo docker override"))]
 /// Renames `from` to `to` in `dir`, unless `to` exists.
 fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> rustix::io::Result<()> {
     #[cfg(test)]
