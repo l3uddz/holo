@@ -12,7 +12,7 @@ The review of this change already confirmed the Docker calls, the socket-proxy m
 
 ## 3. Direct routes in the ingress plan
 
-- [ ] 3.1 In `crates/holo-docker/src/ingress.rs`:
+- [x] 3.1 In `crates/holo-docker/src/ingress.rs`:
   - add the kind `direct`, with its network, its "own labels" rule (the `holo.caddy` matcher of design.md) and its `holo.caddy` labels;
   - add the controller value `direct`;
   - declare `holo_direct` in the rendered file when a service joins it;

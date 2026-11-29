@@ -1285,14 +1285,14 @@ fn docker_up_attaches_a_tunnel_controller_and_creates_the_tunnel_network() {
 #[test]
 fn docker_without_routes_writes_no_ingress_file_and_warns() {
     let fx = ingress_fixture(
-        r#"{"redis":{"labels":{"holo.ingress":"none"}},"cloudflared":{"labels":{"holo.ingress":"direct","holo.port":"80"}}}"#,
+        r#"{"redis":{"labels":{"holo.ingress":"none"}},"cloudflared":{"labels":{"holo.ingress":"funnel","holo.port":"80"}}}"#,
     );
     fx.holo()
         .args(["docker", "up"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "cloudflared: holo.ingress must be public, private or none",
+            "cloudflared: holo.ingress must be public, private, direct or none",
         ));
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
     let log = fx.read("docker.log");
@@ -1314,7 +1314,7 @@ fn docker_skips_routes_without_a_domain() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "public_domain is not set; skipping tunnel routes",
+            "public_domain is not set; skipping routes",
         ));
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
 }
