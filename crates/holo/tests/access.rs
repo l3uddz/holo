@@ -85,6 +85,8 @@ struct Cloudflare {
     post_drops: bool,
     /// The route's hostname is a zone of its own.
     hostname_zone: bool,
+    /// The name of the one login method.
+    provider_name: &'static str,
     requests: Vec<Request>,
     posts: Vec<Value>,
 }
@@ -109,6 +111,7 @@ impl Cloudflare {
             post_listed: true,
             post_drops: false,
             hostname_zone: false,
+            provider_name: "Google",
             requests: Vec::new(),
             posts: Vec::new(),
         }
@@ -176,7 +179,7 @@ impl Cloudflare {
                 &json!({"auth_domain": "team.cloudflareaccess.com", "allow_authenticate_via_warp": false}),
             )),
             ("GET", "/client/v4/accounts/acc-1/access/identity_providers") => json(page(&json!([
-                {"id": "idp-1", "name": "Google", "type": "google", "config": {"client_secret": IDP_SECRET}}
+                {"id": "idp-1", "name": self.provider_name, "type": "google", "config": {"client_secret": IDP_SECRET}}
             ]))),
             ("GET", "/client/v4/accounts/acc-1/access/apps") => {
                 json(page(&Value::from(self.apps(true))))
@@ -840,4 +843,21 @@ fn keeps_secrets_and_emails_out_of_the_output() {
     for secret in [EMAIL, TOKEN, IDP_SECRET, "location-s3cret"] {
         assert!(!all.contains(secret), "{secret} in {all}");
     }
+}
+
+#[test]
+fn masks_emails_in_login_method_names() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| cf.provider_name = EMAIL);
+    let err = succeeds(fx.access(&["--check"]).arg("-vv"));
+    assert!(err.contains("through m***@example.com"), "{err}");
+    let err = fails(&mut fx.access(&["--check", "--login", "you@example.org"]));
+    assert!(
+        err.contains("`--login y***@example.org` matches no"),
+        "{err}"
+    );
+    assert!(
+        !err.contains(EMAIL) && !err.contains("you@example.org"),
+        "{err}"
+    );
 }

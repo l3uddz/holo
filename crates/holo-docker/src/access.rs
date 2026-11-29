@@ -18,7 +18,8 @@ use tracing::{info, warn};
 
 use crate::access_plan::{
     self, Covered, Scan, Target, check_local_labels, check_new_backstop, check_resolved, cover,
-    dockflare_app_ready, expected_labels, mask_email, route_labels, scan, select_providers,
+    dockflare_app_ready, expected_labels, mask_email, mask_emails, route_labels, scan,
+    select_providers,
 };
 use crate::deploy::Deployment;
 use crate::managed;
@@ -199,7 +200,7 @@ fn covering(run: &Run<'_>) -> Result<Vec<Covered>> {
 /// Logs the changes the run makes, or would make with `--check`.
 fn plan(run: &Run<'_>, labels: &[(String, String)]) -> Result<()> {
     let emails: Vec<String> = run.target.emails.iter().map(|e| mask_email(e)).collect();
-    let logins: Vec<&str> = run.providers.iter().map(|p| p.name.as_str()).collect();
+    let logins: Vec<String> = run.providers.iter().map(|p| mask_emails(&p.name)).collect();
     info!(
         "the route {} admits {} through {}",
         run.target.hostname,

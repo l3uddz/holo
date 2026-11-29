@@ -507,7 +507,7 @@ With `--check`, holo SHALL run only the read-only checks and log the changes it 
 
 ### Requirement: Emails and secrets stay out of logs
 
-No line that holo itself writes SHALL contain a given email in clear, an identity provider's configuration, the token, or a `Location` value, at any verbosity.
+No line that holo itself writes SHALL contain a given email in clear, an identity provider's configuration, the token, or a `Location` value, at any verbosity. holo SHALL also mask any email address in the names it shows of login methods and applications, and in a `--login` value.
 
 #### Scenario: Debug output
 

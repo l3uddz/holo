@@ -92,6 +92,28 @@ pub(crate) fn mask_email(email: &str) -> String {
     format!("{first}***@{domain}")
 }
 
+/// `text` with every email address in it masked, for names that come from
+/// Cloudflare or the user, such as a login method named after an address.
+pub(crate) fn mask_emails(text: &str) -> String {
+    let in_address = |c: char| c.is_ascii_alphanumeric() || "._%+-@".contains(c);
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(start) = rest.find(in_address) {
+        out.push_str(&rest[..start]);
+        let word = &rest[start..];
+        let end = word.find(|c: char| !in_address(c)).unwrap_or(word.len());
+        let token = &word[..end];
+        if token.contains('@') {
+            out.push_str(&mask_email(token));
+        } else {
+            out.push_str(token);
+        }
+        rest = &word[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 // Login methods.
 
 /// The providers that `--login` names, by name or type, or all of them.
@@ -120,7 +142,7 @@ fn one_provider(all: &[Provider], login: &str) -> Result<Provider> {
         found => {
             let names: Vec<String> = all
                 .iter()
-                .map(|p| format!("`{}` ({})", p.name, p.kind))
+                .map(|p| mask_emails(&format!("`{}` ({})", p.name, p.kind)))
                 .collect();
             let how = if found.is_empty() {
                 "no"
@@ -128,7 +150,8 @@ fn one_provider(all: &[Provider], login: &str) -> Result<Provider> {
                 "more than one"
             };
             bail!(
-                "`--login {login}` matches {how} login method; the account has {}",
+                "`--login {}` matches {how} login method; the account has {}",
+                mask_emails(login),
                 names.join(", ")
             )
         }
@@ -297,7 +320,7 @@ pub(crate) fn scan(covered: &[Covered], target: &Target) -> Result<Scan> {
 }
 
 fn name(app: &App) -> String {
-    format!("the Access application `{}`", app.name)
+    format!("the Access application `{}`", mask_emails(&app.name))
 }
 
 fn check_cover(item: &Covered) -> Result<()> {
@@ -729,6 +752,11 @@ pub(crate) mod tests {
                 .contains("`--email` is required")
         );
         assert_eq!(mask_email("me@example.com"), "m***@example.com");
+        assert_eq!(
+            mask_emails("`me@example.com` (google), you@example.org's"),
+            "`m***@example.com` (google), y***@example.org's"
+        );
+        assert_eq!(mask_emails("plain name"), "plain name");
     }
 
     #[test]
