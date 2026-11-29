@@ -329,6 +329,18 @@ mod tests {
     }
 
     #[test]
+    fn dockflare_socket_proxy_runs_as_nobody_with_the_docker_gid() {
+        let text = dockflare("dockflare");
+        let proxy = text.find("\n  \"dockflare-socket-proxy\":\n").unwrap();
+        let proxy = &text[proxy..];
+        let proxy = &proxy[..proxy.find("\n  \"dockflare-cloudflared\":").unwrap()];
+        assert!(proxy.contains(
+            "    user: \"65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}\"\n"
+        ));
+        assert!(!text.contains("\"0:0\""));
+    }
+
+    #[test]
     fn templates_share_the_name_checks() {
         let (_tmp, stack) = empty_stack();
         let source = Source::Template(Template::Dockflare);

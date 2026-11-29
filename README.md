@@ -62,6 +62,7 @@ holo config path
 | `user` | `HOLO_USER` | | User that owns app data |
 | `uid` | `HOLO_UID` | | UID that containers run as |
 | `gid` | `HOLO_GID` | | GID that containers run as |
+| `docker_gid` | `HOLO_DOCKER_GID` | detected | GID of the Docker socket, for containers that use it |
 | `tunnel_network` | `HOLO_TUNNEL_NETWORK` | `holo_tunnel` | Docker network that tunnel services and cloudflared share |
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
@@ -71,6 +72,8 @@ plugins) receives them as the variables above. A non-empty variable that is
 already set in the environment overrides the file everywhere, including holo's
 own use of `data_dir`, so `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
 works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
+
+**`docker_gid` is detected.** While it is unset, `holo docker up`, `config` and `down` run `docker context inspect` to find the socket that `docker` uses. If that is the root-owned `/var/run/docker.sock` with group read and write, holo passes the socket's GID to `docker` as `HOLO_DOCKER_GID`. This is the usual rootful setup. A container such as the Dockflare socket proxy can then open the socket through that group without running as root. With rootless Docker, user-namespace remapping, Docker Desktop, a remote daemon, or another socket path, holo detects nothing. In those setups, set `docker_gid` to the GID that the container sees on the mounted socket. holo does not support them automatically. Only holo's own `docker` commands get the detected value; plugins see `HOLO_DOCKER_GID` only when `docker_gid` is set.
 
 ## Key settings: `holo env`
 
@@ -366,9 +369,10 @@ Limits:
 - The tunnel token is in cloudflared's environment. Anyone who can run
   `docker inspect` on the host can read it, and so can Dockflare, through the
   proxy's inspect calls.
-- The socket proxy runs as uid 0 without any capability, so it can open the
-  socket. If you know the host's `docker` group ID, `user: "65534:<gid>"` in
-  `compose.local.yml` is stricter.
+- The socket proxy runs as `65534` with the socket's group, [`docker_gid`](#host-preferences-holo-config), which holo
+  detects on a usual rootful host. Where it cannot, Compose stops with
+  `run holo config set docker_gid <gid>`. A service created before this
+  change keeps `user: "0:0"` until you edit it.
 - The image tags are pinned. Update them in the service file.
 
 ### Several stacks: `holo stack`

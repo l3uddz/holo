@@ -21,6 +21,7 @@ const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
+  "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
@@ -47,6 +48,7 @@ esac
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
+  "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
@@ -237,7 +239,8 @@ fn docker_config_generates_includes_and_validates() {
     );
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n"
     );
@@ -277,7 +280,7 @@ fn docker_uses_the_configured_network_and_an_existing_base_file() {
     );
     assert!(
         fx.read("docker.log").starts_with(
-            "compose -f compose.yml -f compose.auto.yml --profile * config --services\n"
+            "context inspect --format {{.Endpoints.docker.Host}}\ncompose -f compose.yml -f compose.auto.yml --profile * config --services\n"
         )
     );
 }
@@ -292,7 +295,8 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::contains("skipping GHCR login"));
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo\n\
@@ -411,7 +415,8 @@ fn docker_down_removes_orphans() {
     fx.holo().args(["docker", "down"]).assert().success();
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml down --remove-orphans\n"
     );
 }
@@ -493,7 +498,16 @@ fn config_set_get_list_unset_and_path() {
         ))
         .stdout(predicate::str::contains(
             "public_ip                HOLO_PUBLIC_IP                (unset)",
+        ))
+        .stdout(predicate::str::contains(
+            "docker_gid               HOLO_DOCKER_GID               (unset)",
         ));
+    fx.holo()
+        .args(["config", "set", "docker_gid", "docker"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("docker_gid must be a number"));
+    assert_eq!(fx.read("config.toml"), "public_domain = \"example.com\"\n");
     fx.holo()
         .args(["config", "unset", "public_domain"])
         .assert()
@@ -1025,7 +1039,8 @@ fn docker_config_writes_tunnel_routes_and_validates_them() {
     assert_eq!(fx.read("stack/compose.auto.ingress.yml"), expected);
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml config --quiet\n"
@@ -1038,7 +1053,7 @@ fn docker_config_writes_tunnel_routes_and_validates_them() {
     assert_eq!(fx.read("stack/compose.auto.ingress.yml"), expected);
     assert!(
         fx.read("docker.log")
-            .starts_with("compose -f compose.auto.yml --profile * config --services\n")
+            .starts_with("context inspect --format {{.Endpoints.docker.Host}}\ncompose -f compose.auto.yml --profile * config --services\n")
     );
 }
 
@@ -1048,7 +1063,8 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_tunnel\n\
@@ -1347,7 +1363,8 @@ fn service_names_must_be_unique_across_registered_stacks() {
     // The check reads directories only, so no docker command is added.
     assert_eq!(
         fx.read("docker.log"),
-        "compose -f compose.auto.yml --profile * config --services\n\
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n"
     );
@@ -1594,4 +1611,66 @@ fn only_up_and_config_with_stored_variables_read_the_stack_env() {
         .success()
         .stderr(predicate::str::contains("not checking .env"));
     fx.holo().args(["docker", "down"]).assert().success();
+}
+
+const INSPECT: &str = "context inspect --format {{.Endpoints.docker.Host}}\n";
+
+#[test]
+fn a_set_docker_gid_reaches_docker_without_detection() {
+    let fx = Fixture::new();
+    fx.set("docker_gid", "1001");
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(fx.read("docker.env").contains("HOLO_DOCKER_GID=1001\n"));
+    assert!(!fx.read("docker.log").contains(INSPECT));
+
+    // The environment override counts as set too.
+    let fx = Fixture::new();
+    fx.holo()
+        .env("HOLO_DOCKER_GID", "1001")
+        .args(["docker", "config"])
+        .assert()
+        .success();
+    assert!(fx.read("docker.env").contains("HOLO_DOCKER_GID=1001\n"));
+    assert!(!fx.read("docker.log").contains(INSPECT));
+}
+
+#[test]
+fn a_remote_endpoint_detects_no_gid_and_is_never_logged() {
+    let fx = Fixture::new();
+    fx.write("endpoint", "ssh://admin@192.0.2.1\n");
+    fx.holo()
+        .args(["-vv", "docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "not detecting the Docker socket's GID",
+        ))
+        .stderr(predicate::str::contains("admin").not())
+        .stderr(predicate::str::contains("192.0.2.1").not());
+    assert!(fx.read("docker.log").starts_with(INSPECT));
+    assert!(!fx.read("docker.env").contains("HOLO_DOCKER_GID"));
+}
+
+#[test]
+fn a_failing_inspect_still_deploys() {
+    let fx = Fixture::new();
+    fx.write("inspect-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack is up"));
+    assert!(!fx.read("docker.env").contains("HOLO_DOCKER_GID"));
+}
+
+#[test]
+fn every_stack_is_checked_for_the_docker_gid() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["docker", "config", "--all"])
+        .assert()
+        .success();
+    assert_eq!(fx.read("docker.log").matches(INSPECT).count(), 2);
 }
