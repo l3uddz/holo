@@ -331,7 +331,7 @@ mod tests {
     }
 
     /// Lines of the Caddy template that hold for every service name.
-    const CADDY_LINES: [&str; 12] = [
+    const CADDY_LINES: [&str; 13] = [
         "    image: \"lucaslorentz/caddy-docker-proxy:2.13.1\"\n",
         "    user: \"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config \
          set gid <gid>}\"\n    read_only: true\n    cap_drop: [\"ALL\"]\n    \
@@ -339,6 +339,7 @@ mod tests {
          net.ipv4.ip_unprivileged_port_start: \"0\"\n",
         "      holo.ingress.controller: \"direct\"\n",
         "      CADDY_DOCKER_LABEL_PREFIX: \"holo.caddy\"\n",
+        "      CADDY_ADMIN: \"off\"\n",
         "      CADDY_INGRESS_NETWORKS: \"${HOLO_DIRECT_NETWORK:?run it through holo docker}\"\n",
         "      XDG_DATA_HOME: \"/data\"\n      XDG_CONFIG_HOME: \"/data/config\"\n",
         "      - target: \"443\"\n        published: \"443\"\n        protocol: \"udp\"\n",
@@ -424,7 +425,7 @@ mod tests {
             ),
             (
                 1,
-                "66a4a7293df271c1f2e3ccf34fdd1b919b8e32210dc5f4f267540562b0acddb7"
+                "32e9d7896e19c8c0e54322761ccd94f8a6d335bac8852bea55ce917462b40fa9"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
