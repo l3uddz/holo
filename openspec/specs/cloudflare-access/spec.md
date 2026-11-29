@@ -156,6 +156,16 @@ holo SHALL list the account's identity providers, and read only their ID, name a
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --login google`
 - **THEN** holo offers only the Google provider on the route and on a new backstop application
 
+### Requirement: Login method names
+
+holo SHALL show a login method by its name, or by its type when the name is blank.
+
+#### Scenario: Login method without a name
+
+- **GIVEN** the account has a provider of type `onetimepin` with an empty name
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --check`
+- **THEN** holo logs that the route admits `m***@example.com` through `onetimepin`
+
 ### Requirement: Complete lists
 
 holo SHALL read every page of each list, and fail when it cannot show that it read them all. A page without `result_info` SHALL count as complete only when it is the first page and holds fewer items than holo asked for. A page whose `result` is not a list, page numbers or counts that disagree, including a `count` or `total_count` that differs from the items read, or a list longer than 100 pages, SHALL be an error that names the list.

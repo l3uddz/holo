@@ -149,6 +149,19 @@ pub struct Provider {
     pub kind: String,
 }
 
+impl Provider {
+    /// Its name, or its type when the name is blank, as a one-time PIN
+    /// login method's can be.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        if self.name.trim().is_empty() {
+            &self.kind
+        } else {
+            &self.name
+        }
+    }
+}
+
 /// The wildcard application holo creates.
 #[derive(Debug)]
 pub struct Backstop<'a> {

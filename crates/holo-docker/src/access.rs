@@ -265,7 +265,11 @@ fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
 /// Logs the changes the run makes, or would make with `--check`.
 fn plan(run: &Run<'_>, labels: &[(String, String)]) -> Result<()> {
     let emails: Vec<String> = run.target.emails.iter().map(|e| mask_email(e)).collect();
-    let logins: Vec<String> = run.providers.iter().map(|p| mask_emails(&p.name)).collect();
+    let logins: Vec<String> = run
+        .providers
+        .iter()
+        .map(|p| mask_emails(p.label()))
+        .collect();
     info!(
         "the route {} admits {} through {}",
         run.target.hostname,

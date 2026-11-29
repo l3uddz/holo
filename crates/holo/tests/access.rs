@@ -1030,6 +1030,14 @@ fn masks_emails_in_login_method_names() {
     );
 }
 
+#[test]
+fn names_a_login_method_without_a_name_by_its_type() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| cf.provider_name = " ");
+    let err = succeeds(&mut fx.access(&["--check"]));
+    assert!(err.contains("@example.com through google\n"), "{err}");
+}
+
 // ------------------------------------------------------------- --group
 
 const STATE_TOKEN: &str = "state-token-s3cret";
