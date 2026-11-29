@@ -253,6 +253,35 @@ stack, when the service uses another `network_mode`, and when a host-mode
 service has no `lan_ip`. To turn a route off on one host, set
 `holo.ingress: none` in that service's `compose.local.yml`.
 
+#### Tunnel controllers
+
+The container that serves the routes, cloudflared, carries the label
+`holo.ingress.controller: tunnel`. holo attaches it to `tunnel_network` the
+same way as a routed service, and gives it no route of its own. So `up`
+creates the tunnel network even in a stack whose only tunnel user is
+cloudflared.
+
+After a `holo docker up` that wired at least one route, holo looks for a
+running container with that label anywhere on the host, and warns if it finds
+none. The warning never fails the command, and the routes stay wired, so the
+order in which stacks deploy does not matter. The check only sees whether such
+a container runs: it cannot tell that Dockflare is down, that cloudflared has
+a wrong token or tunnel ID, or that the tunnel is unhealthy in Cloudflare.
+
+**Adopting a cloudflared you set up by hand.** Until it has the label, every
+routed `up` warns. Add the label to its service, for example in its
+`compose.local.yml`, and redeploy it:
+
+```yaml
+services:
+  cloudflared:
+    labels:
+      holo.ingress.controller: tunnel
+```
+
+The label also makes holo attach that container to `tunnel_network`, next to
+the networks it already has.
+
 ### Several stacks: `holo stack`
 
 Each stack is its own directory and Compose project. Register stacks to use

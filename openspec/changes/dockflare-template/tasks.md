@@ -43,7 +43,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
   Verify with `cargo test -p holo --test cli`. Commit: `feat(docker): warn when tunnel routes have no running controller`
 
-- [ ] 3.2 README, "Tunnel ingress" section:
+- [x] 3.2 README, "Tunnel ingress" section:
   - describe the `holo.ingress.controller: tunnel` label and the warning, and what the check cannot see (Dockflare down, a wrong token or tunnel ID, an unhealthy tunnel);
   - add the adoption note for a cloudflared set up by hand: add the label to its service, which also attaches it to `tunnel_network`.
 
