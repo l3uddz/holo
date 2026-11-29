@@ -756,3 +756,176 @@ fn update_is_built_in() {
         .success()
         .stdout(predicate::str::contains("fake-holo-update").not());
 }
+
+// ---------------------------------------------------------------- holo plugin
+
+/// Publishes `holo-backup` 1.2.0 from `example/holo-backup`.
+fn publish_backup(fx: &Fixture) {
+    fx.github.publish(
+        "example/holo-backup",
+        "v1.2.0",
+        "holo-backup",
+        &[("holo-backup", b"#!/bin/sh\necho \"backup $*\"\n")],
+        Sums::Good,
+        false,
+    );
+}
+
+fn entries(dir: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<_> = entries
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn plugin_add_installs_a_runnable_plugin() {
+    let fx = Fixture::new();
+    publish_backup(&fx);
+    fx.holo()
+        .args(["plugin", "add", "backup", "example/holo-backup"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "installed plugin `backup` 1.2.0 from example/holo-backup",
+        ));
+    assert_eq!(entries(&fx.plugins()), ["backup"]);
+    assert_eq!(
+        fx.record("backup"),
+        "repo = \"example/holo-backup\"\nversion = \"1.2.0\"\n"
+    );
+    fx.holo()
+        .args(["backup", "now"])
+        .assert()
+        .success()
+        .stdout("backup now\n");
+}
+
+#[test]
+fn plugin_add_changes_nothing_when_it_fails() {
+    let fx = Fixture::new();
+    publish_backup(&fx);
+    fx.github.publish(
+        "example/holo-odd",
+        "release-7",
+        "holo-odd",
+        &[("holo-odd", b"x")],
+        Sums::Good,
+        false,
+    );
+    fx.github.publish(
+        "example/holo-gone",
+        "v1.0.0",
+        "holo-gone",
+        &[("holo-gone", b"x")],
+        Sums::Good,
+        false,
+    );
+    fx.github.storage.route(
+        &format!("/example/holo-gone/holo-gone-{TARGET}.tar.gz"),
+        Reply::status(500),
+    );
+    let cases: [(&[&str], &str); 7] = [
+        (
+            &["docker", "example/holo-backup"],
+            "`docker` is a built-in command",
+        ),
+        (
+            &["help", "example/holo-backup"],
+            "`help` is a built-in command",
+        ),
+        (&["a.b", "example/holo-backup"], "invalid plugin name `a.b`"),
+        (
+            &["backup", "nope"],
+            "repository `nope` must be `owner/name`",
+        ),
+        (&["odd", "example/holo-odd"], "the tag `release-7`"),
+        (&["gone", "example/holo-gone"], "GitHub answered 500"),
+        (
+            &["missing", "example/holo-missing"],
+            "no release of example/holo-missing",
+        ),
+    ];
+    for (args, message) in cases {
+        fx.holo()
+            .args(["plugin", "add"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message));
+        assert_eq!(entries(&fx.plugins()), Vec::<String>::new(), "{args:?}");
+    }
+    fx.plugin("backup", "example/holo-backup", "1.0.0");
+    fx.holo()
+        .args(["plugin", "add", "backup", "other/repo"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "plugin `backup` is already installed",
+        ));
+    assert!(fx.record("backup").contains("1.0.0"));
+}
+
+#[test]
+fn plugin_ls_lists_plugins_in_name_order() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["plugin", "ls"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no plugins are installed"));
+    fx.plugin("dns", "example/holo-dns", "0.3.1");
+    fx.plugin("backup", "example/holo-backup", "1.2.0");
+    fs::create_dir_all(fx.plugins().join("gamma")).unwrap();
+    fs::create_dir_all(fx.plugins().join(".backup.add-x")).unwrap();
+    fx.holo().args(["plugin", "ls"]).assert().success().stdout(
+        "backup  example/holo-backup  1.2.0\ndns     example/holo-dns     0.3.1\ngamma   broken\n",
+    );
+}
+
+#[test]
+fn plugin_rm_removes_installed_and_broken_plugins() {
+    let fx = Fixture::new();
+    publish_backup(&fx);
+    fx.holo()
+        .args(["plugin", "add", "backup", "example/holo-backup"])
+        .assert()
+        .success();
+    fs::create_dir_all(fx.plugins().join("gamma")).unwrap();
+    for name in ["backup", "gamma"] {
+        fx.holo()
+            .args(["plugin", "rm", name])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(format!("removed plugin `{name}`")));
+    }
+    assert_eq!(entries(&fx.plugins()), Vec::<String>::new());
+    fx.holo()
+        .arg("backup")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("unknown command `backup`"));
+    fx.holo()
+        .args(["plugin", "rm", "backup"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "plugin `backup` is not installed; see `holo plugin ls`",
+        ));
+}
+
+#[test]
+fn plugin_commands_need_a_plugins_directory() {
+    let fx = Fixture::new();
+    fx.holo()
+        .env_remove("XDG_DATA_HOME")
+        .args(["plugin", "ls"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("set XDG_DATA_HOME or HOME"));
+}

@@ -91,7 +91,7 @@
 
 ## 5. `holo plugin`
 
-- [ ] 5.1 Add `plugin_cli.rs` and `PluginArgs` with `add`, `ls` and `rm`, and wire `Command::Plugin` into `main.rs`. Pass the built-in command names from `Cli::command()` after `build()`, so they include `help`.
+- [x] 5.1 Add `plugin_cli.rs` and `PluginArgs` with `add`, `ls` and `rm`, and wire `Command::Plugin` into `main.rs`. Pass the built-in command names from `Cli::command()` after `build()`, so they include `help`.
 
   End-to-end tests:
   - `add` installs `backup` under `XDG_DATA_HOME`, and `holo backup` then runs it;

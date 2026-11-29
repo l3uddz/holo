@@ -11,7 +11,7 @@ use std::io::{self, IsTerminal as _};
 use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use holo_config::Config;
 use tracing::error;
@@ -43,6 +43,9 @@ enum Command {
     /// Store key settings for stacks, such as tokens, passed on as variables
     Env(holo_config::EnvArgs),
 
+    /// Install, list and remove plugins from GitHub releases
+    Plugin(holo_update::PluginArgs),
+
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
@@ -69,6 +72,9 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         Command::Config(args) => holo_config::run(&args, config)?,
         Command::Docker(args) => holo_docker::run(&args, &config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
+        Command::Plugin(args) => {
+            holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())?;
+        }
         Command::Stack(args) => holo_docker::run_stack(&args, config)?,
         Command::Update(args) => {
             return holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION"));
@@ -76,6 +82,17 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         Command::External(command_line) => return plugin::run(&command_line, &config, level),
     }
     Ok(ExitCode::SUCCESS)
+}
+
+/// The names of the built-in commands, including clap's `help`, which a
+/// plugin may not take.
+fn builtins() -> Vec<String> {
+    let mut command = Cli::command();
+    command.build();
+    command
+        .get_subcommands()
+        .map(|subcommand| subcommand.get_name().to_owned())
+        .collect()
 }
 
 /// Logs go to stderr so stdout stays clean for command output. Timestamps
