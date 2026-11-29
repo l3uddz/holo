@@ -1,0 +1,236 @@
+//! The HTTPS agent that holo's API clients share: `ring`, the system's CA
+//! certificates, no redirects followed by the library, and error statuses
+//! returned as responses. Each client keeps its own rules for redirects,
+//! tokens and origins.
+
+use std::fmt;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail, ensure};
+use tracing::debug;
+use ureq::Agent;
+use ureq::http::Uri;
+use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
+
+/// Plain HTTP is allowed only to loopback hosts, and only in debug builds.
+pub const LOOPBACK_HTTP: bool = cfg!(debug_assertions);
+
+/// A credential. Its value is reachable only through [`Secret::expose`], and
+/// its `Debug` output hides it.
+pub struct Secret(String);
+
+impl Secret {
+    /// Wraps `value`.
+    #[must_use]
+    pub const fn new(value: String) -> Self {
+        Self(value)
+    }
+
+    /// The value, for the one header that carries it.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Debug for Secret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret(***)")
+    }
+}
+
+/// The scheme, host and port of a URL.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    scheme: String,
+    host: String,
+    port: u16,
+}
+
+impl Origin {
+    /// The origin of `uri`, with the default port filled in. `None` for a
+    /// URL without a scheme or host, or with a scheme other than HTTP(S).
+    #[must_use]
+    pub fn of(uri: &Uri) -> Option<Self> {
+        let scheme = uri.scheme_str()?.to_ascii_lowercase();
+        let port = uri.port_u16().or(match scheme.as_str() {
+            "https" => Some(443),
+            "http" => Some(80),
+            _ => None,
+        })?;
+        Some(Self {
+            host: uri.host()?.to_ascii_lowercase(),
+            scheme,
+            port,
+        })
+    }
+}
+
+/// Whether `host` is a loopback name that a test server may use.
+#[must_use]
+pub fn is_loopback(host: &str) -> bool {
+    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Requires HTTPS, or plain HTTP to a loopback host when `loopback_http`.
+/// `what` names the address in the error, such as `the GitHub API`.
+///
+/// # Errors
+///
+/// Fails for any other scheme or host.
+pub fn check_transport(uri: &Uri, loopback_http: bool, what: &str) -> Result<()> {
+    match uri.scheme_str() {
+        Some("https") => Ok(()),
+        Some("http") if loopback_http && uri.host().is_some_and(is_loopback) => Ok(()),
+        _ => bail!("the {what} address must use HTTPS"),
+    }
+}
+
+/// A test address from the variable `var`: `http://` on a loopback host,
+/// with no path. Returned without a trailing slash.
+///
+/// # Errors
+///
+/// Fails for any other value.
+pub fn test_origin(var: &str, value: &str) -> Result<String> {
+    let invalid = || anyhow!("{var} must be http://127.0.0.1:<port> or http://localhost:<port>");
+    let uri: Uri = value.parse().map_err(|_| invalid())?;
+    let loopback = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
+    let no_path = matches!(uri.path(), "" | "/") && uri.query().is_none();
+    ensure!(loopback && no_path, invalid());
+    Ok(value.trim_end_matches('/').to_owned())
+}
+
+/// A short reason for a failed request, without the URL that some errors
+/// carry.
+#[must_use]
+pub fn describe(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::Timeout(_) => "the request timed out".to_owned(),
+        ureq::Error::HostNotFound => "the host was not found".to_owned(),
+        ureq::Error::ConnectionFailed => "the connection failed".to_owned(),
+        ureq::Error::BodyExceedsLimit(limit) => format!("it is larger than {limit} bytes"),
+        ureq::Error::Io(err) => format!("{}", err.kind()),
+        ureq::Error::Tls(reason) => format!("TLS failed: {reason}"),
+        ureq::Error::Rustls(err) => format!("TLS failed: {err}"),
+        ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
+            "the proxy failed".to_owned()
+        }
+        _ => "the request failed".to_owned(),
+    }
+}
+
+/// An agent with the system's CA certificates and `ring`, that returns
+/// redirects and error statuses as responses. A `direct` agent ignores proxy
+/// variables, so a token sent to a local test API never passes a proxy.
+///
+/// # Errors
+///
+/// Fails when the system has no CA certificates.
+pub fn agent(direct: bool) -> Result<Agent> {
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(provider)
+        .root_certs(RootCerts::Specific(Arc::new(native_roots()?)))
+        .build();
+    let mut config = Agent::config_builder()
+        .tls_config(tls)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_global(Some(Duration::from_secs(300)));
+    if direct {
+        config = config.proxy(None);
+    }
+    Ok(config.build().into())
+}
+
+fn native_roots() -> Result<Vec<Certificate<'static>>> {
+    let loaded = rustls_native_certs::load_native_certs();
+    for err in &loaded.errors {
+        debug!("skipping CA certificates: {err}");
+    }
+    ensure!(
+        !loaded.certs.is_empty(),
+        "no CA certificates found; install the ca-certificates package or set SSL_CERT_FILE"
+    );
+    Ok(loaded
+        .certs
+        .iter()
+        .map(|cert| Certificate::from_der(cert.as_ref()).to_owned())
+        .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uri(url: &str) -> Uri {
+        url.parse().unwrap()
+    }
+
+    #[test]
+    fn requires_https_except_for_loopback_in_tests() {
+        check_transport(&uri("https://example.com/x"), false, "test").unwrap();
+        check_transport(&uri("http://127.0.0.1:8080/x"), true, "test").unwrap();
+        check_transport(&uri("http://localhost:8080/x"), true, "test").unwrap();
+        for (url, loopback) in [
+            ("http://127.0.0.1:8080/x", false),
+            ("http://192.0.2.1/x", true),
+            ("ftp://127.0.0.1/x", true),
+        ] {
+            let err = check_transport(&uri(url), loopback, "test API").unwrap_err();
+            assert_eq!(err.to_string(), "the test API address must use HTTPS");
+        }
+    }
+
+    #[test]
+    fn accepts_only_loopback_test_addresses() {
+        assert_eq!(
+            test_origin("V", "http://127.0.0.1:9/").unwrap(),
+            "http://127.0.0.1:9"
+        );
+        assert_eq!(
+            test_origin("V", "http://localhost:9").unwrap(),
+            "http://localhost:9"
+        );
+        for value in [
+            "http://192.0.2.1",
+            "https://example.com",
+            "https://127.0.0.1:9",
+            "http://127.0.0.1:9/api",
+            "http://127.0.0.1:9/?a=1",
+            "nonsense",
+        ] {
+            let err = test_origin("V", value).unwrap_err();
+            assert!(err.to_string().starts_with("V must be"), "{value}");
+        }
+    }
+
+    #[test]
+    fn compares_origins_with_default_ports() {
+        let api = Origin::of(&uri("https://api.example.com")).unwrap();
+        assert_eq!(
+            Origin::of(&uri("https://API.example.com:443/x")),
+            Some(api.clone())
+        );
+        for url in [
+            "https://api.example.com:8443/x",
+            "http://api.example.com/x",
+            "https://example.com/x",
+        ] {
+            assert_ne!(Origin::of(&uri(url)).as_ref(), Some(&api), "{url}");
+        }
+        assert!(Origin::of(&uri("ftp://example.com/x")).is_none());
+    }
+
+    #[test]
+    fn hides_the_secret() {
+        let secret = Secret::new("ghp_example123".to_owned());
+        assert_eq!(format!("{secret:?}"), "Secret(***)");
+        assert_eq!(secret.expose(), "ghp_example123");
+    }
+}

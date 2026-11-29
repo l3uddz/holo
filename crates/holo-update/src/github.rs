@@ -7,15 +7,14 @@
 //! header, because download URLs carry signed query strings.
 
 use std::fmt;
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
+use holo_http::{LOOPBACK_HTTP, Origin, Secret, agent, describe};
 use tracing::debug;
 use ureq::Agent;
 use ureq::http::{HeaderMap, Uri};
-use ureq::tls::{Certificate, RootCerts, TlsConfig, TlsProvider};
 
 use crate::release::{Asset, Release};
 
@@ -41,18 +40,6 @@ const ERROR_LIMIT: u64 = 4096;
 /// The largest release description holo reads.
 const JSON_LIMIT: u64 = 1024 * 1024;
 
-/// Plain HTTP is allowed only to loopback hosts, and only in debug builds.
-const LOOPBACK_HTTP: bool = cfg!(debug_assertions);
-
-/// A GitHub token. Its value appears only in the `Authorization` header.
-pub(crate) struct Token(String);
-
-impl fmt::Debug for Token {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Token(***)")
-    }
-}
-
 /// GitHub's rate limit stopped a request, so later requests would fail too.
 #[derive(Debug)]
 pub(crate) struct RateLimited(String);
@@ -64,30 +51,6 @@ impl fmt::Display for RateLimited {
 }
 
 impl std::error::Error for RateLimited {}
-
-/// The scheme, host and port of a URL.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
-
-impl Origin {
-    fn of(uri: &Uri) -> Option<Self> {
-        let scheme = uri.scheme_str()?.to_ascii_lowercase();
-        let port = uri.port_u16().or(match scheme.as_str() {
-            "https" => Some(443),
-            "http" => Some(80),
-            _ => None,
-        })?;
-        Some(Self {
-            host: uri.host()?.to_ascii_lowercase(),
-            scheme,
-            port,
-        })
-    }
-}
 
 /// What a request asks for, which also decides where it may be redirected.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +81,7 @@ pub(crate) struct Client {
     agent: Agent,
     base: String,
     api: Origin,
-    token: Option<Token>,
+    token: Option<Secret>,
     user_agent: String,
 }
 
@@ -239,7 +202,7 @@ impl Client {
         if let Some(token) = &self.token
             && may_send_token(uri, &self.api)
         {
-            request = request.header("Authorization", format!("Bearer {}", token.0));
+            request = request.header("Authorization", format!("Bearer {}", token.expose()));
         }
         request.call()
     }
@@ -247,7 +210,7 @@ impl Client {
 
 /// The token from `GITHUB_TOKEN` or `GH_TOKEN` in the environment, or else
 /// `GITHUB_TOKEN` stored with `holo env`.
-fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Token> {
+fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Secret> {
     TOKEN_VARS
         .iter()
         .find_map(|name| env(name).filter(|value| !value.is_empty()))
@@ -257,7 +220,7 @@ fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Token>
                 .map(|(value, _)| value.to_owned())
         })
         .filter(|value| !value.is_empty())
-        .map(Token)
+        .map(Secret::new)
 }
 
 /// The API address: always GitHub's in a release build.
@@ -280,17 +243,7 @@ fn api_base(env: impl Fn(&str) -> Option<String>) -> Result<String> {
 /// A test API address: `http://` on a loopback host, with no path.
 #[cfg(debug_assertions)]
 fn test_api(value: &str) -> Result<String> {
-    let invalid =
-        || anyhow!("{API_VAR} must be http://127.0.0.1:<port> or http://localhost:<port>");
-    let uri: Uri = value.parse().map_err(|_| invalid())?;
-    let loopback = uri.scheme_str() == Some("http") && uri.host().is_some_and(is_loopback);
-    let no_path = matches!(uri.path(), "" | "/") && uri.query().is_none();
-    ensure!(loopback && no_path, invalid());
-    Ok(value.trim_end_matches('/').to_owned())
-}
-
-fn is_loopback(host: &str) -> bool {
-    host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
+    holo_http::test_origin(API_VAR, value)
 }
 
 fn parse(url: &str) -> Result<Uri> {
@@ -300,11 +253,7 @@ fn parse(url: &str) -> Result<Uri> {
 
 /// Requires HTTPS, or plain HTTP to a loopback host when `loopback_http`.
 fn check_transport(uri: &Uri, loopback_http: bool) -> Result<()> {
-    match uri.scheme_str() {
-        Some("https") => Ok(()),
-        Some("http") if loopback_http && uri.host().is_some_and(is_loopback) => Ok(()),
-        _ => bail!("the GitHub API address must use HTTPS"),
-    }
+    holo_http::check_transport(uri, loopback_http, "GitHub API")
 }
 
 fn may_send_token(uri: &Uri, api: &Origin) -> bool {
@@ -427,24 +376,6 @@ fn minutes_until(reset: u64, now: SystemTime) -> String {
     )
 }
 
-/// A short reason for a failed request, without the URL that some errors
-/// carry.
-fn describe(err: &ureq::Error) -> String {
-    match err {
-        ureq::Error::Timeout(_) => "the request timed out".to_owned(),
-        ureq::Error::HostNotFound => "the host was not found".to_owned(),
-        ureq::Error::ConnectionFailed => "the connection failed".to_owned(),
-        ureq::Error::BodyExceedsLimit(limit) => format!("it is larger than {limit} bytes"),
-        ureq::Error::Io(err) => format!("{}", err.kind()),
-        ureq::Error::Tls(reason) => format!("TLS failed: {reason}"),
-        ureq::Error::Rustls(err) => format!("TLS failed: {err}"),
-        ureq::Error::ConnectProxyFailed(_) | ureq::Error::InvalidProxyUrl => {
-            "the proxy failed".to_owned()
-        }
-        _ => "the request failed".to_owned(),
-    }
-}
-
 fn parse_release(json: &[u8]) -> Result<Release> {
     let value: serde_json::Value = serde_json::from_slice(json)?;
     let text = |value: &serde_json::Value, key: &str| {
@@ -472,45 +403,6 @@ fn parse_release(json: &[u8]) -> Result<Release> {
     })
 }
 
-/// An agent with the system's CA certificates and `ring`, that returns
-/// redirects and error statuses as responses. A `direct` agent ignores proxy
-/// variables, so a token sent to a local test API never passes a proxy.
-fn agent(direct: bool) -> Result<Agent> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let tls = TlsConfig::builder()
-        .provider(TlsProvider::Rustls)
-        .unversioned_rustls_crypto_provider(provider)
-        .root_certs(RootCerts::Specific(Arc::new(native_roots()?)))
-        .build();
-    let mut config = Agent::config_builder()
-        .tls_config(tls)
-        .max_redirects(0)
-        .max_redirects_will_error(false)
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_global(Some(Duration::from_secs(300)));
-    if direct {
-        config = config.proxy(None);
-    }
-    Ok(config.build().into())
-}
-
-fn native_roots() -> Result<Vec<Certificate<'static>>> {
-    let loaded = rustls_native_certs::load_native_certs();
-    for err in &loaded.errors {
-        debug!("skipping CA certificates: {err}");
-    }
-    ensure!(
-        !loaded.certs.is_empty(),
-        "no CA certificates found; install the ca-certificates package or set SSL_CERT_FILE"
-    );
-    Ok(loaded
-        .certs
-        .iter()
-        .map(|cert| Certificate::from_der(cert.as_ref()).to_owned())
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(debug_assertions)]
@@ -519,6 +411,8 @@ mod tests {
     use std::net::TcpListener;
     #[cfg(debug_assertions)]
     use std::thread;
+
+    use std::time::Duration;
 
     use super::*;
 
@@ -680,14 +574,6 @@ mod tests {
             assert!(err.to_string().contains("try again in a minute"), "{err}");
             assert!(!err.to_string().contains("secondary"), "{err}");
         }
-    }
-
-    #[test]
-    fn hides_the_token() {
-        assert_eq!(
-            format!("{:?}", Token("ghp_example123".to_owned())),
-            "Token(***)"
-        );
     }
 
     #[test]

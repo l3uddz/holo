@@ -1,0 +1,22 @@
+[package]
+name = "holo-http"
+description = "The HTTPS agent that holo's API clients share"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "http", "tls"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
+tracing.workspace = true
+ureq.workspace = true

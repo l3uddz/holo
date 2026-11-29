@@ -18,6 +18,7 @@ dotenvy = "0.15.7"
 flate2 = "1.1.11"
 holo-config = { path = "crates/holo-config", version = "0.2.0" }
 holo-docker = { path = "crates/holo-docker", version = "0.2.0" }
+holo-http = { path = "crates/holo-http", version = "0.2.0" }
 holo-update = { path = "crates/holo-update", version = "0.2.0" }
 predicates = "3.1.4"
 rpassword = "7.5.5"
