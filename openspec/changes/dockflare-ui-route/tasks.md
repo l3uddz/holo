@@ -54,13 +54,13 @@
 
 ## 4. Verify
 
-- [ ] 4.1 In a throwaway scratch stack with a unique name and fake tunnel values, run a real `docker compose config` through `holo docker config`. Never print its output; check single fields with a JSON query:
+- [x] 4.1 In a throwaway scratch stack with a unique name and fake tunnel values, run a real `docker compose config` through `holo docker config`. Never print its output; check single fields with a JSON query:
   - without `public_domain`, the configuration is valid, `dockflare.enable` is `false`, and the hostname ends in `.public-domain-unset.invalid`;
   - after `holo docker override <name> --label dockflare.enable=true` with `public_domain` set, the label is `true` and the hostname is `<name>.example.com`;
   - cloudflared is on the default network, `<name>_egress` and the tunnel network. Dockflare is not on the tunnel network, and `compose.auto.ingress.yml` has no entry for it;
   - with a non-default service name, merge v3 with each v2 override case of task 3.5. Check that each behaves as the README says: `network_mode` on cloudflared fails Compose, and the others resolve with the labels and networks given;
   - remove the scratch stack.
-- [ ] 4.2 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
+- [x] 4.2 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
 
 ## Workflow follow-up
 
