@@ -1,0 +1,123 @@
+# __NAME__: managed by holo from the caddy template. The line above
+# decides how holo renders this file, and `holo update` rewrites it when the
+# template changes. Put your own changes in compose.local.yml next to it.
+#
+# Caddy serves direct routes: services with the labels holo.ingress: direct
+# and holo.port, reached on ports 80 and 443 of this host without passing
+# through Cloudflare. caddy-docker-proxy turns the holo.caddy labels that
+# holo writes for them into Caddy's configuration, and gets a certificate for
+# each hostname from Let's Encrypt. It reads Docker only through a proxy that
+# allows a few read-only calls.
+#
+# Before `holo docker up`:
+#   1. Allow TCP 80, TCP 443 and UDP 443 (HTTP/3) to this host, in its
+#      firewall and in any port forwarding. Docker opens published ports
+#      past ufw and firewalld, so they are open once the service runs.
+#   2. Create ${HOLO_DATA_DIR}/__NAME__ owned by uid:gid, also after a
+#      restore: install -d -o <uid> -g <gid> <data_dir>/__NAME__
+#   3. For each direct service, create a DNS-only (not proxied) record for
+#      <service>.<public_domain> that points at this host's public address.
+#      Caddy gets the certificate only once the name points here.
+#
+# Caddy reads holo.caddy labels from every container on this host, also
+# outside the direct network, and Docker copies an image's labels onto its
+# containers. So any container or image you run here can add or change any
+# site, also another service's route, and set Caddy's global options, with
+# Caddy's own access: to its data folder and to the Docker proxy. Run only
+# images you trust, and never put a secret in this service's environment.
+# Labels for another Caddy, which start with caddy, are ignored.
+#
+# At deploy time holo adds the holo.managed and holo.stack labels, attaches
+# Caddy to the direct network (`holo config get direct_network`), and creates
+# missing bind-mount paths under ${HOLO_DATA_DIR}. To change this service,
+# put the changes in compose.local.yml next to this file; holo merges it over
+# this one and never changes it.
+services:
+  "__NAME__":
+    image: "lucaslorentz/caddy-docker-proxy:2.13.1"
+    container_name: "__NAME__"
+    restart: "unless-stopped"
+    # Runs as the user from `holo config set uid <uid>` and `gid <gid>`,
+    # without root and without capabilities. The sysctl lets that user bind
+    # ports 80 and 443 inside the container's own network namespace.
+    user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    sysctls:
+      net.ipv4.ip_unprivileged_port_start: "0"
+    labels:
+      # holo attaches containers with this label to the direct network, and
+      # `holo docker up` warns when direct routes exist but none of them runs.
+      holo.ingress.controller: "direct"
+    environment:
+      # Only labels with this prefix count, so another Caddy on this host and
+      # this one never read each other's labels.
+      CADDY_DOCKER_LABEL_PREFIX: "holo.caddy"
+      # caddy-docker-proxy loads the configuration in its own process, so
+      # the admin API is not needed. This turns it off unless a holo.caddy
+      # label sets Caddy's admin option, which the trust above covers.
+      CADDY_ADMIN: "off"
+      # Services are reached only on the direct network.
+      CADDY_INGRESS_NETWORKS: "${HOLO_DIRECT_NETWORK:?run it through holo docker}"
+      DOCKER_HOST: "tcp://__NAME__-socket-proxy:2375"
+      # All of Caddy's state in the one folder below: certificates and the
+      # ACME account under caddy/, the saved configuration under config/.
+      XDG_DATA_HOME: "/data"
+      XDG_CONFIG_HOME: "/data/config"
+    volumes:
+      - type: "bind"
+        source: "${HOLO_DATA_DIR}/__NAME__"
+        target: "/data"
+    ports:
+      - target: "80"
+        published: "80"
+        protocol: "tcp"
+      - target: "443"
+        published: "443"
+        protocol: "tcp"
+      - target: "443"
+        published: "443"
+        protocol: "udp"
+    # Only the way to the proxy here. holo adds the direct network, which is
+    # also Caddy's way out to Let's Encrypt, so it must not be internal.
+    networks:
+      "__NAME___internal": {}
+    depends_on:
+      - "__NAME__-socket-proxy"
+
+  "__NAME__-socket-proxy":
+    image: "wollomatic/socket-proxy:1.14.0"
+    container_name: "__NAME__-socket-proxy"
+    restart: "unless-stopped"
+    # Not root: the proxy opens the socket through its group. holo detects
+    # the group of a root-owned /var/run/docker.sock; elsewhere, such as with
+    # rootless Docker, run `holo config set docker_gid <gid>` with the GID
+    # that this container sees on the socket.
+    user: "65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Only Caddy may connect, and only to ping, info, events, the container
+    # list and the network list. Everything else is refused, including
+    # inspect data, logs, file archives and every POST.
+    command:
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=__NAME__"
+      - "-allowGET=(/v1\\.[0-9]+)?/(_ping|info|events|containers/json|networks)"
+      - "-allowHEAD=(/v1\\.[0-9]+)?/_ping"
+      - "-watchdoginterval=3600"
+      - "-stoponwatchdog"
+      - "-shutdowngracetime=5"
+    volumes:
+      - type: "bind"
+        source: "/var/run/docker.sock"
+        target: "/var/run/docker.sock"
+        read_only: true
+    networks:
+      "__NAME___internal": {}
+
+networks:
+  # No route outside the host: only Caddy reaches the proxy.
+  "__NAME___internal":
+    internal: true

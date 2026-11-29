@@ -23,16 +23,19 @@ use crate::stack::{Group, SERVICE_FILE, Stack, is_dns_label};
 pub(crate) enum Template {
     /// Dockflare, Redis, a Docker socket proxy and cloudflared
     Dockflare,
+    /// caddy-docker-proxy for direct routes, and a Docker socket proxy
+    Caddy,
 }
 
 impl Template {
     /// Every built-in template.
-    pub(crate) const ALL: [Self; 1] = [Self::Dockflare];
+    pub(crate) const ALL: [Self; 2] = [Self::Dockflare, Self::Caddy];
 
     /// The name that `--template` and a managed file's header use.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Dockflare => "dockflare",
+            Self::Caddy => "caddy",
         }
     }
 
@@ -48,6 +51,7 @@ impl Template {
     pub(crate) const fn version(self) -> u32 {
         match self {
             Self::Dockflare => 4,
+            Self::Caddy => 1,
         }
     }
 
@@ -55,6 +59,7 @@ impl Template {
     pub(crate) fn render(self, name: &str) -> String {
         match self {
             Self::Dockflare => DOCKFLARE.replace(NAME, name),
+            Self::Caddy => CADDY.replace(NAME, name),
         }
     }
 }
@@ -64,6 +69,9 @@ const NAME: &str = "__NAME__";
 
 /// The Dockflare template. Its only placeholder is [`NAME`].
 const DOCKFLARE: &str = include_str!("templates/dockflare.yml");
+
+/// The Caddy template. Its only placeholder is [`NAME`].
+const CADDY: &str = include_str!("templates/caddy.yml");
 
 /// What a new service is made from.
 #[derive(Debug, Clone, Copy)]
@@ -197,11 +205,15 @@ services:
     )
 }
 
-/// The labels that ask holo for a tunnel route.
+/// The labels that ask holo for a route.
 fn ingress_labels(ingress: Ingress) -> String {
+    let how = match ingress.kind {
+        Kind::Public | Kind::Private => "Tunnel route through Dockflare",
+        Kind::Direct => "Direct route through Caddy",
+    };
     format!(
         "    labels:\n      \
-         # Tunnel route through Dockflare; see the README. To turn it off on one\n      \
+         # {how}; see the README. To turn it off on one\n      \
          # host, set holo.ingress: \"none\" in compose.local.yml.\n      \
          holo.ingress: {}\n      holo.port: \"{}\"\n",
         yaml_string(ingress.kind.as_str()),
@@ -285,17 +297,15 @@ mod tests {
         assert!(create(&stack, Group::App, "web", image("nginx", None)).is_err());
     }
 
-    fn dockflare(name: &str) -> String {
+    fn from_template(template: Template, name: &str) -> String {
         let (_tmp, stack) = empty_stack();
-        let path = create(
-            &stack,
-            Group::Core,
-            name,
-            Source::Template(Template::Dockflare),
-        )
-        .unwrap();
+        let path = create(&stack, Group::Core, name, Source::Template(template)).unwrap();
         assert_eq!(path, stack.root().join(format!("core/{name}/compose.yml")));
         fs::read_to_string(path).unwrap()
+    }
+
+    fn dockflare(name: &str) -> String {
+        from_template(Template::Dockflare, name)
     }
 
     #[test]
@@ -316,22 +326,85 @@ mod tests {
             }
             assert!(text.contains(&format!("\n  \"{name}_internal\":\n    internal: true\n")));
             assert!(text.contains(&format!("      - \"-allowfrom={name}\"\n")));
-            assert_managed(name, &text);
+            assert_managed(Template::Dockflare, name, &text);
         }
     }
 
-    fn assert_managed(name: &str, text: &str) {
+    /// Lines of the Caddy template that hold for every service name.
+    const CADDY_LINES: [&str; 14] = [
+        "    image: \"lucaslorentz/caddy-docker-proxy:2.13.1\"\n",
+        "    user: \"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config \
+         set gid <gid>}\"\n    read_only: true\n    cap_drop: [\"ALL\"]\n    \
+         security_opt: [\"no-new-privileges:true\"]\n    sysctls:\n      \
+         net.ipv4.ip_unprivileged_port_start: \"0\"\n",
+        "      holo.ingress.controller: \"direct\"\n",
+        "      CADDY_DOCKER_LABEL_PREFIX: \"holo.caddy\"\n",
+        "      CADDY_INGRESS_NETWORKS: \"${HOLO_DIRECT_NETWORK:?run it through holo docker}\"\n",
+        "      XDG_DATA_HOME: \"/data\"\n      XDG_CONFIG_HOME: \"/data/config\"\n",
+        "    ports:\n      - target: \"80\"\n        published: \"80\"\n        protocol: \"tcp\"\n      \
+         - target: \"443\"\n        published: \"443\"\n        protocol: \"tcp\"\n      \
+         - target: \"443\"\n        published: \"443\"\n        protocol: \"udp\"\n",
+        "        source: \"/var/run/docker.sock\"\n        target: \"/var/run/docker.sock\"\n        \
+         read_only: true\n",
+        "      CADDY_ADMIN: \"off\"\n",
+        "    image: \"wollomatic/socket-proxy:1.14.0\"\n",
+        "    user: \"65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}\"\n    \
+         read_only: true\n    cap_drop: [\"ALL\"]\n    \
+         security_opt: [\"no-new-privileges:true\"]\n",
+        "      - \"-listenip=0.0.0.0\"\n",
+        "      - \"-allowGET=(/v1\\\\.[0-9]+)?/(_ping|info|events|containers/json|networks)\"\n",
+        "      - \"-allowHEAD=(/v1\\\\.[0-9]+)?/_ping\"\n",
+    ];
+
+    /// Lines of the Caddy template for the service `name`.
+    fn caddy_named_lines(name: &str) -> Vec<String> {
+        vec![
+            format!("\n  \"{name}\":\n"),
+            format!("    container_name: \"{name}\"\n"),
+            format!("\n  \"{name}-socket-proxy\":\n"),
+            format!("    container_name: \"{name}-socket-proxy\"\n"),
+            format!("      DOCKER_HOST: \"tcp://{name}-socket-proxy:2375\"\n"),
+            // Caddy declares only its internal network; holo adds the direct one.
+            format!("    networks:\n      \"{name}_internal\": {{}}\n    depends_on:\n"),
+            format!("        source: \"${{HOLO_DATA_DIR}}/{name}\"\n        target: \"/data\"\n"),
+            format!("      - \"-allowfrom={name}\"\n"),
+            format!("\n  \"{name}_internal\":\n    internal: true\n"),
+        ]
+    }
+
+    #[test]
+    fn caddy_template_runs_caddy_without_root_behind_a_proxy() {
+        for name in ["caddy", "edge"] {
+            let text = from_template(Template::Caddy, name);
+            let named = caddy_named_lines(name);
+            let missing: Vec<&str> = CADDY_LINES
+                .into_iter()
+                .chain(named.iter().map(String::as_str))
+                .filter(|line| !text.contains(line))
+                .collect();
+            assert_eq!(missing, Vec::<&str>::new(), "{name}");
+            assert!(!text.contains(NAME), "{name}");
+            // One volume besides the socket, no version endpoint, no volumes.
+            assert_eq!(text.matches("type: \"bind\"").count(), 2, "{name}");
+            assert!(!text.contains("version|") && !text.contains("\nvolumes:"));
+            assert_managed(Template::Caddy, name, &text);
+        }
+    }
+
+    fn assert_managed(template: Template, name: &str, text: &str) {
         let (header, body) = text.split_once('\n').unwrap();
         assert_eq!(
             header,
             format!(
-                "# holo-template: template=dockflare version={} service={name} sha256={}",
-                Template::Dockflare.version(),
+                "# holo-template: template={} version={} service={name} sha256={}",
+                template.name(),
+                template.version(),
                 managed::sha256(body.as_bytes())
             )
         );
         assert!(body.starts_with(&format!(
-            "# {name}: managed by holo from the dockflare template."
+            "# {name}: managed by holo from the {} template.",
+            template.name()
         )));
     }
 
@@ -350,6 +423,17 @@ mod tests {
                 "c1ef45e51f0f0bcc1969e0c4dde9fdfe566c4969143d8d5aee735d70b01a6dd4"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
+        );
+        assert_eq!(
+            (
+                Template::Caddy.version(),
+                managed::sha256(CADDY.as_bytes()).as_str()
+            ),
+            (
+                1,
+                "695f0fdde58c4900807228250eef9d35ada3649232fb7b9dbadf524ef4eb335e"
+            ),
+            "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
     }
 

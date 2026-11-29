@@ -352,6 +352,7 @@ mod tests {
                 ("HOLO_PUBLIC_DOMAIN".to_owned(), "env.example".to_owned()),
                 ("HOLO_UID".to_owned(), "1000".to_owned()),
                 ("HOLO_TUNNEL_NETWORK".to_owned(), "holo_tunnel".to_owned()),
+                ("HOLO_DIRECT_NETWORK".to_owned(), "holo_direct".to_owned()),
                 (
                     "HOLO_DOCKFLARE_PUBLIC_GROUP".to_owned(),
                     "public-default-bypass".to_owned()

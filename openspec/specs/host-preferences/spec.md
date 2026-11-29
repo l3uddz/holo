@@ -24,7 +24,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `dockflare_public_group`, and `dockflare_private_group`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default, except the ingress preferences.
+holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, and `dockflare_private_group`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default, except the ingress preferences.
 
 #### Scenario: Defaults
 
@@ -44,7 +44,7 @@ holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain
 
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network` and `tunnel_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
+Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
 
 #### Scenario: Invalid value
 
@@ -142,7 +142,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 - **GIVEN** an empty config file
 - **WHEN** holo runs `docker`
-- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
+- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
 
 #### Scenario: Nothing stored
 
@@ -164,3 +164,13 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 - **GIVEN** an empty config file
 - **WHEN** the user runs `holo config get tunnel_network`
 - **THEN** stdout is `holo_tunnel`
+
+### Requirement: Direct network preference
+
+`direct_network` SHALL name the Docker network that direct services and Caddy share, and SHALL default to `holo_direct`.
+
+#### Scenario: Direct network default
+
+- **GIVEN** an empty config file
+- **WHEN** the user runs `holo config get direct_network`
+- **THEN** stdout is `holo_direct`

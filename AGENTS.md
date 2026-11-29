@@ -20,9 +20,10 @@ Cargo workspace; run commands from the repository root.
   template step of `holo update`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` labels override, `ingress.rs` plans tunnel routes, attaches
-  containers labelled `holo.ingress.controller: tunnel` to the tunnel network, and writes
-  `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  `holo.*` labels override, `ingress.rs` plans tunnel routes (Dockflare
+  labels) and direct routes (`holo.caddy` labels), attaches containers
+  labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
+  direct network, and writes `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
@@ -109,7 +110,11 @@ new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
 A change of the Dockflare template's image must also recheck, against that
 version's source, the fields of Dockflare's `state.json` that
-`dockflare_state.rs` reads and how Dockflare applies an access group.
+`dockflare_state.rs` reads and how Dockflare applies an access group. A
+change of the Caddy template's image must recheck, against that version's
+source, the Docker calls of caddy-docker-proxy against the socket proxy's
+allow-list, its label matcher for `CADDY_DOCKER_LABEL_PREFIX`, and how
+`CADDY_ADMIN: "off"` loads the configuration.
 
 ## Specs
 

@@ -603,6 +603,9 @@ fn config_set_get_list_unset_and_path() {
             "tunnel_network           HOLO_TUNNEL_NETWORK           holo_tunnel (default)",
         ))
         .stdout(predicate::str::contains(
+            "direct_network           HOLO_DIRECT_NETWORK           holo_direct (default)",
+        ))
+        .stdout(predicate::str::contains(
             "public_ip                HOLO_PUBLIC_IP                (unset)",
         ))
         .stdout(predicate::str::contains(
@@ -661,7 +664,7 @@ fn docker_receives_preferences_and_environment_overrides_them() {
         fx.read("docker.env"),
         "HOLO_CONFIG=".to_owned()
             + &fx.path("config.toml").display().to_string()
-            + "\nHOLO_DATA_DIR=/opt\nHOLO_DOCKER_NETWORK=holo\n\
+            + "\nHOLO_DATA_DIR=/opt\nHOLO_DIRECT_NETWORK=holo_direct\nHOLO_DOCKER_NETWORK=holo\n\
                HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default\n\
                HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass\n\
                HOLO_LAN_IP=192.0.2.10\nHOLO_PUBLIC_DOMAIN=example.com\n\
@@ -1219,6 +1222,135 @@ fn docker_up_only_warns_when_the_controller_check_fails() {
     assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
 }
 
+const DIRECT_MEDIA: &str = r#"{"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
+
+const NO_DIRECT_CONTROLLER: &str = "found no running container with the label \
+     holo.ingress.controller=direct, which serves direct routes";
+
+const BOTH_KINDS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"networks":{"default":null}},"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
+
+#[test]
+fn docker_config_writes_direct_routes_and_validates_them() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "direct route for media: media.example.com (direct)",
+        ))
+        .stderr(predicate::str::contains(
+            "validating configuration with routes",
+        ));
+    assert_eq!(
+        fx.read("stack/compose.auto.ingress.yml"),
+        format!(
+            "{AUTO_HEADER}networks:\n  holo_direct:\n    name: \"holo_direct\"\n    external: true\n\
+             services:\n  \"media\":\n    networks:\n      default: {{}}\n      holo_direct: {{}}\n    \
+             labels:\n      holo.caddy: \"media.example.com\"\n      \
+             holo.caddy.reverse_proxy: \"{{{{upstreams 32400}}}}\"\n      \
+             holo.ingress.hostname: \"media.example.com\"\n"
+        )
+    );
+    assert!(!fx.read("docker.log").contains("network create"));
+}
+
+#[test]
+fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "direct route for media: media.example.com (direct)",
+        ))
+        .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER))
+        .stderr(predicate::str::contains(NO_CONTROLLER).not());
+    assert!(
+        fx.read("stack/compose.auto.ingress.yml")
+            .contains("      holo.caddy.reverse_proxy: \"{{upstreams 32400}}\"\n")
+    );
+    assert_eq!(
+        fx.read("docker.log"),
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f compose.auto.yml --profile * config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         network ls --format {{.Name}}\n\
+         network create --label holo.managed=true holo_direct\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
+         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n\
+         image prune -a -f\n"
+    );
+}
+
+#[test]
+fn docker_up_only_warns_when_the_direct_controller_check_fails() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.write("ps-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not check for a direct controller, a running container with the label \
+             holo.ingress.controller=direct",
+        ))
+        .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER).not());
+    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+}
+
+#[test]
+fn docker_up_checks_both_controllers_in_order() {
+    let fx = ingress_fixture(BOTH_KINDS);
+    fx.holo().args(["docker", "up"]).assert().success();
+    let log = fx.read("docker.log");
+    let tunnel = log
+        .find("network create --label holo.managed=true holo_tunnel\n")
+        .unwrap();
+    let direct = log
+        .find("network create --label holo.managed=true holo_direct\n")
+        .unwrap();
+    assert!(tunnel < direct, "{log}");
+    let tunnel = log
+        .find("ps --filter label=holo.ingress.controller=tunnel")
+        .unwrap();
+    let direct = log
+        .find("ps --filter label=holo.ingress.controller=direct")
+        .unwrap();
+    assert!(tunnel < direct, "{log}");
+}
+
+#[test]
+fn docker_up_creates_a_shared_network_once() {
+    let fx = ingress_fixture(BOTH_KINDS);
+    fx.set("tunnel_network", "holo_edge");
+    fx.set("direct_network", "holo_edge");
+    fx.holo().args(["docker", "up"]).assert().success();
+    let log = fx.read("docker.log");
+    assert_eq!(log.matches("network create").count(), 1, "{log}");
+    assert!(log.contains("network create --label holo.managed=true holo_edge\n"));
+}
+
+#[test]
+fn docker_up_attaches_caddy_and_creates_the_direct_network() {
+    let fx = ingress_fixture(
+        r#"{"caddy":{"labels":{"holo.ingress.controller":"direct"},"networks":{"caddy_internal":null}}}"#,
+    );
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(
+        fx.read("stack/compose.auto.ingress.yml")
+            .ends_with("  \"caddy\":\n    networks:\n      holo_direct: {}\n")
+    );
+    let log = fx.read("docker.log");
+    assert!(log.contains("network create --label holo.managed=true holo_direct\n"));
+    assert!(!log.contains("\nps "), "{log}");
+
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert_eq!(fx.read("docker.log").matches("network").count(), 2);
+}
+
 #[test]
 fn docker_up_checks_for_a_controller_only_when_it_wires_routes() {
     for services in [
@@ -1282,14 +1414,14 @@ fn docker_up_attaches_a_tunnel_controller_and_creates_the_tunnel_network() {
 #[test]
 fn docker_without_routes_writes_no_ingress_file_and_warns() {
     let fx = ingress_fixture(
-        r#"{"redis":{"labels":{"holo.ingress":"none"}},"cloudflared":{"labels":{"holo.ingress":"direct","holo.port":"80"}}}"#,
+        r#"{"redis":{"labels":{"holo.ingress":"none"}},"cloudflared":{"labels":{"holo.ingress":"funnel","holo.port":"80"}}}"#,
     );
     fx.holo()
         .args(["docker", "up"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "cloudflared: holo.ingress must be public, private or none",
+            "cloudflared: holo.ingress must be public, private, direct or none",
         ));
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
     let log = fx.read("docker.log");
@@ -1311,7 +1443,7 @@ fn docker_skips_routes_without_a_domain() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "public_domain is not set; skipping tunnel routes",
+            "public_domain is not set; skipping routes",
         ));
     assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
 }
@@ -1337,6 +1469,29 @@ fn docker_down_removes_the_ingress_file() {
 }
 
 #[test]
+fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["docker", "new", "core", "caddy", "--template", "caddy"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
+        .stderr(predicate::str::contains(
+            "install -d -o <uid> -g <gid> <data_dir>/caddy",
+        ))
+        .stderr(predicate::str::contains("DNS-only"))
+        .stderr(predicate::str::contains("holo docker up"))
+        .stderr(predicate::str::contains("holo.ingress: direct"));
+    let compose = fx.read("stack/core/caddy/compose.yml");
+    assert!(compose.starts_with("# holo-template: template=caddy version=1 service=caddy "));
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   core/caddy"));
+}
+
+#[test]
 fn docker_new_writes_ingress_labels_and_checks_the_options() {
     let fx = Fixture::new();
     let new = |extra: &[&str]| {
@@ -1351,8 +1506,20 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
             &["--public", "--private", "--port", "80"][..],
             "cannot be used with",
         ),
-        (&["--port", "80"][..], "--port needs --public or --private"),
+        (
+            &["--port", "80"][..],
+            "--port needs --public, --private or --direct",
+        ),
         (&["--public", "--port", "0"][..], "0"),
+        (&["--direct"][..], "--port"),
+        (
+            &["--direct", "--public", "--port", "80"][..],
+            "cannot be used with",
+        ),
+        (
+            &["--direct", "--private", "--port", "80"][..],
+            "cannot be used with",
+        ),
     ] {
         new(extra)
             .assert()
@@ -1367,6 +1534,41 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
         compose.contains("      holo.ingress: \"private\"\n      holo.port: \"8080\"\n"),
         "{compose}"
     );
+
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "app",
+            "media",
+            "--image",
+            "plexinc/pms-docker:1.41.0",
+        ])
+        .args(["--direct", "--port", "32400"])
+        .assert()
+        .success();
+    let compose = fx.read("stack/app/media/compose.yml");
+    assert!(
+        compose.contains(
+            "      # Direct route through Caddy; see the README. To turn it off on one\n"
+        ) && compose.contains("      holo.ingress: \"direct\"\n      holo.port: \"32400\"\n"),
+        "{compose}"
+    );
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "caddy",
+            "--template",
+            "dockflare",
+            "--direct",
+        ])
+        .args(["--port", "80"])
+        .assert()
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("--direct"));
 }
 
 #[test]
@@ -1441,7 +1643,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
 #[test]
 fn docker_new_needs_exactly_one_of_image_and_template() {
     let fx = Fixture::new();
-    let cases: [(&[&str], &[&str]); 6] = [
+    let cases: [(&[&str], &[&str]); 7] = [
         (&[], &["--image", "--template"]),
         (
             &["--template", "dockflare", "--image", "nginx:1.27"],
@@ -1459,7 +1661,11 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
             &["--template", "dockflare", "--port", "5000"],
             &["--template", "--port"],
         ),
-        (&["--template", "caddy"], &["dockflare"]),
+        (&["--template", "traefik"], &["dockflare", "caddy"]),
+        (
+            &["--template", "caddy", "--direct", "--port", "80"],
+            &["--template", "--direct"],
+        ),
     ];
     for (extra, names) in cases {
         let mut assert = fx
