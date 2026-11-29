@@ -152,6 +152,20 @@ No network-membership filter depends on `CLOUDFLARED_NETWORK_NAME`. It is `None`
 
 A container's environment is visible to anyone who can run `docker inspect` on the host. The README states this, because it is inherent to cloudflared's token mode.
 
+### Compose check (task 4.3)
+
+These checks ran on Docker Compose v5.8.0, in a throwaway stack with a temporary `HOLO_CONFIG` and dummy variable values. They used only `holo docker config`, `docker compose config --format json` read through a filter that printed no environment, and `docker compose --dry-run down`:
+
+- Without the variables, `holo docker config` fails with `required variable TUNNEL_TOKEN is missing a value: run holo env set TUNNEL_TOKEN`. `docker compose --dry-run down` fails with the same hint for both variables, which confirms the `down` part of "Required tunnel variables". A mistyped command in the same session also ran a real `holo docker down` without the variables. It stopped at the same interpolation error before Compose did anything.
+- With both stored, `holo docker config` is valid, and the ingress file attaches only `dockflare-cloudflared`, with `default: {}` and `holo_tunnel: {}`.
+- In the resolved model:
+  - `dockflare` is on `dockflare_egress` and `dockflare_internal` only, and publishes `127.0.0.1:5000`;
+  - Redis and the proxy are on `dockflare_internal` only, which is `internal: true`;
+  - the proxy runs as `0:0` with a read-only root and keeps the escaped `\.` in its patterns;
+  - cloudflared is on `default` (`holo`) and `holo_tunnel`;
+  - the quoted long-syntax port (`target: "5000"`) resolves to the number 5000.
+- With `tunnel_network` set to `holo`, holo writes no ingress file, and cloudflared stays on `default`, the tunnel network.
+
 ## Risks / Trade-offs
 
 - **The extra service names skip the cross-stack checks.** `new` only checks directories, so `<name>-redis` could collide with another stack's Compose service. → Document it in the README. Names with the template name as prefix make a clash unlikely.

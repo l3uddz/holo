@@ -90,7 +90,7 @@ These tasks write no code. Record each result in design.md, and correct the spec
 
   Verify with `cargo test -p holo-docker` and `cargo test -p holo --test cli`. Commit: `feat(docker): add the dockflare template`
 
-- [ ] 4.3 Check the template against a real Compose, read-only. Create a throwaway stack in the scratchpad with a temporary `HOLO_CONFIG`, dummy values for `TUNNEL_TOKEN` and `TUNNEL_ID`, and `holo docker new core dockflare --template dockflare`. Then:
+- [x] 4.3 Check the template against a real Compose, read-only. Create a throwaway stack in the scratchpad with a temporary `HOLO_CONFIG`, dummy values for `TUNNEL_TOKEN` and `TUNNEL_ID`, and `holo docker new core dockflare --template dockflare`. Then:
   - Run `holo docker config`. It fails with the `holo env set` hint before the variables are stored, and passes after.
   - Run `docker compose --dry-run down` with the stack's compose files and the variables unset. It fails with the same hint, which proves the `down` part of the requirement. If it does not fail, narrow the requirement.
   - Read `docker compose config --format json` through a filter that prints only each service's networks and the network definitions, never the environment. Confirm that `dockflare` is on `dockflare_internal` and `dockflare_egress` and not on `docker_network`, `dockflare_internal` is internal, the UI port binds `127.0.0.1`, and cloudflared gets `holo_tunnel` from the ingress file.
