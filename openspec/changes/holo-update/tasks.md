@@ -2,7 +2,7 @@
 
 ## 1. Crate and release handling
 
-- [ ] 1.1 Add `crates/holo-update` with `release.rs` and `install.rs`, as design.md describes.
+- [x] 1.1 Add `crates/holo-update` with `release.rs` and `install.rs`, as design.md describes.
   - Add `flate2`, `tar` (0.4.46 or newer) and `sha2` to the workspace dependencies, with exact versions that build on the minimum Rust version.
   - Make `tempfile` a normal dependency of this crate.
 
