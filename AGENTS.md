@@ -9,20 +9,23 @@ Cargo workspace; run commands from the repository root.
   plugins (`src/plugin.rs`).
 - `crates/holo-config`: host preferences (`holo config`), stored as TOML and
   exported to child processes as `HOLO_*` variables. `src/key.rs` is the single
-  list of keys, defaults and validation; add new preferences there.
+  list of keys, defaults and validation; add new preferences there. `src/env.rs`
+  stores the variables of `holo env` in `env.toml` (mode 0600) and masks their
+  values, and `src/env_cli.rs` is the `holo env` command.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` labels override, `ingress.rs` plans tunnel routes and writes
-  `compose.auto.ingress.yml`, `deploy.rs` runs the `up`/`down`/`config` steps,
-  `files.rs` writes generated files atomically, and `exec.rs` runs `docker`.
+  `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `deploy.rs`
+  runs the `up`/`down`/`config` steps, `files.rs` writes generated files
+  atomically, and `exec.rs` runs `docker`.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
-  `compose-generation`, `stack-deployment`, `service-management` and
-  `service-ingress`.
+  `compose-generation`, `stack-deployment`, `service-management`,
+  `service-ingress` and `stack-env`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -58,7 +61,8 @@ migration note in the README:
   order by path), pinned by the tests in `compose.rs` and `stack.rs`;
 - `docker compose` running from the stack root with `[-f compose.yml]
   -f compose.auto.yml`, so the project name stays the same;
-- holo only adding `HOLO_*` variables, never setting a stack's own variable names.
+- holo only adding `HOLO_*` variables and the variables the user stored with
+  `holo env`, never setting a stack's own variable names otherwise.
 
 Behavior that differs between stacks belongs in a `holo config` preference,
 not in hard-coded values.
@@ -84,8 +88,9 @@ Use `tracing`: `info!` for each user-visible step, `debug!` for commands and
 decisions, `trace!` for detail such as exported variables, `warn!` for
 recoverable problems. Logs go to stderr. Only command results (such as
 `holo docker ls` or `holo config get`) go to stdout. Never log secrets: the
-GHCR token travels on stdin, and `docker compose config` output, which may
-hold resolved secrets, is never printed.
+GHCR token travels on stdin, `docker compose config` output, which may
+hold resolved secrets, is never printed, and the values of `holo env` appear
+only masked (`holo_config::mask`), except in `holo env get`.
 
 ## Privacy
 

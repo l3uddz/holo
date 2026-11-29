@@ -68,7 +68,7 @@
 
 ## 4. Project rules
 
-- [ ] 4.1 Update the compatibility rule in AGENTS.md and the project context in `openspec/config.yaml`: holo adds `HOLO_*` variables and the variables the user stored with `holo env`, and never sets a stack's own variable names otherwise. Add `env.rs`, `env_cli.rs` and `dotenv.rs` to the AGENTS.md layout, and `stack-env` to its capability list. Verify with `openspec validate --all --strict`. Commit: `docs(agents): describe stored variables in the project rules`
+- [x] 4.1 Update the compatibility rule in AGENTS.md and the project context in `openspec/config.yaml`: holo adds `HOLO_*` variables and the variables the user stored with `holo env`, and never sets a stack's own variable names otherwise. Add `env.rs`, `env_cli.rs` and `dotenv.rs` to the AGENTS.md layout, and `stack-env` to its capability list. Verify with `openspec validate --all --strict`. Commit: `docs(agents): describe stored variables in the project rules`
 
 ## 5. Specs, archive and checks
 
