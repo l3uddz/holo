@@ -16,6 +16,7 @@ mod files;
 mod ghcr;
 mod ingress;
 mod labels;
+mod managed;
 mod mounts;
 mod scaffold;
 mod socket;

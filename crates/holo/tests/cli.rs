@@ -1339,6 +1339,11 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         compose.contains("\n  \"dockflare-cloudflared\":\n"),
         "{compose}"
     );
+    let (header, _) = compose.split_once('\n').unwrap();
+    let hash = header
+        .strip_prefix("# holo-template: template=dockflare version=1 service=dockflare sha256=")
+        .unwrap_or_else(|| panic!("{header}"));
+    assert_eq!(hash.len(), 64, "{header}");
     fx.holo()
         .args(["docker", "ls"])
         .assert()

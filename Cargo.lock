@@ -409,6 +409,7 @@ dependencies = [
  "dotenvy",
  "holo-config",
  "serde_json",
+ "sha2",
  "tempfile",
  "tracing",
 ]

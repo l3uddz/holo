@@ -2,7 +2,7 @@
 
 ## 1. Managed files
 
-- [ ] 1.1 Add `crates/holo-docker/src/managed.rs` with `Header`, `managed`, `inspect`, `plan` and `replace`, as design.md describes. Give `Template` a `version`, with Dockflare at version 1.
+- [x] 1.1 Add `crates/holo-docker/src/managed.rs` with `Header`, `managed`, `inspect`, `plan` and `replace`, as design.md describes. Give `Template` a `version`, with Dockflare at version 1.
   - Change the first comment of `templates/dockflare.yml`: holo manages the file, its header decides how holo renders it, and changes go in `compose.local.yml` next to it.
   - Make `scaffold::create` write `managed::managed` for `--template`.
   - Add `sha2` to `holo-docker`, and make `tempfile` a normal dependency.

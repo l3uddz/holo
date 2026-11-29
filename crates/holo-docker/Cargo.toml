@@ -20,7 +20,6 @@ clap.workspace = true
 dotenvy.workspace = true
 holo-config.workspace = true
 serde_json.workspace = true
-tracing.workspace = true
-
-[dev-dependencies]
+sha2.workspace = true
 tempfile.workspace = true
+tracing.workspace = true
