@@ -553,7 +553,10 @@ mod tests {
             (None, Some(2))
         );
         assert!(!format!("{policies:?}").contains("me@example.com"));
+    }
 
+    #[test]
+    fn reads_rule_lists_of_another_shape_as_unknown() {
         let odd = Policy::from_json(&json!({
             "decision": "allow",
             "include": {"email": {"email": "me@example.com"}},
