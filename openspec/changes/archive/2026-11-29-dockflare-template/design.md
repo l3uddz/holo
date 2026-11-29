@@ -114,6 +114,7 @@ Tecnativa's proxy grants whole API sections. `CONTAINERS=1` allows every `GET` u
 - docker-py quotes path arguments with `safe="/:"`, so a container name or a 64-character ID matches `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
 - The socket-proxy README (1.14.0, "Setting up the allowlist for requests") says the pattern is matched against the request path, that `^` and `$` are added around it, and that an alternation must be grouped. Both patterns above are anchored as a whole, because their alternations sit inside groups. Query strings are not part of the path, as the README's Traefik example `events.*` shows by needing no query in the pattern.
 - `-allowfrom=<name>` takes hostnames as well as networks ("Setting up the IP address or hostname allowlist"). Compose DNS resolves the service name `<name>` on `<name>_internal`.
+- Confirmed in the proxy's source at tag 1.14.0 (commit 09e1d85). `cmd/socket-proxy/handlehttprequest.go` matches `r.URL.Path`, so the query is excluded, against patterns compiled as `"^" + regex + "$"` (`internal/config/config.go`). It resolves an `-allowfrom` hostname with `net.LookupIP` on every request, not at startup. So the proxy may start before Dockflare, as `depends_on` makes it, and still admit it.
 
 **Remaining visibility.** Container inspect data includes each container's environment, so Dockflare can read cloudflared's `TUNNEL_TOKEN` and every other container's variables. Dockflare needs inspect for labels, so this is inherent. The README states it.
 
