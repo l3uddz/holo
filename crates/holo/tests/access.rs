@@ -29,7 +29,8 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 /// Fake `docker`: logs each call; `compose config --format json` prints the
 /// test's `resolved.json`; `ps` prints the test's `running`, which `stop`
 /// removes unless `stop-fails` exists; `image prune` fails with
-/// `prune-fails`; `up` appends to the local file with `touch-local`.
+/// `prune-fails`; `up` appends to the local file with `touch-local`, and
+/// replaces `resolved.json` with `resolved-later.json` when that exists.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -40,7 +41,10 @@ case "$*" in
   *"config --services"*) printf 'dockflare\n' ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
   *"image prune"*) [ -e "$HOLO_TEST_DIR/prune-fails" ] && exit 1; true ;;
-  *" up -d"*) [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/core/dockflare/compose.local.yml"; true ;;
+  *" up -d"*)
+    [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/core/dockflare/compose.local.yml"
+    [ -e "$HOLO_TEST_DIR/resolved-later.json" ] && mv "$HOLO_TEST_DIR/resolved-later.json" "$HOLO_TEST_DIR/resolved.json"
+    true ;;
 esac
 "##;
 
@@ -678,6 +682,24 @@ fn stops_the_ui_of_the_project_compose_resolved() {
         "{log}"
     );
     assert!(log.contains("stop abc123"), "{log}");
+}
+
+#[test]
+fn stops_the_ui_when_the_files_change_during_the_deployment() {
+    let fx = Fixture::new();
+    let checked = fs::read_to_string(fx.path("resolved.json")).unwrap();
+    fx.resolve(&json!({"services": {"side": {"labels": {"dockflare.service": "http://ui:5000"}}}}));
+    fs::rename(fx.path("resolved.json"), fx.path("resolved-later.json")).unwrap();
+    fx.write("resolved.json", &checked);
+    let err = fails(&mut fx.access(&["--yes"]));
+    assert!(err.contains("changed during the deployment"), "{err}");
+    assert!(err.contains("holo stopped the UI"), "{err}");
+    let probes = fx
+        .server
+        .requests()
+        .into_iter()
+        .filter(|(_, target, _)| target == "/");
+    assert_eq!(probes.count(), 0);
 }
 
 #[test]

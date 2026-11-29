@@ -392,13 +392,19 @@ Another service SHALL count as a route to the UI when one of its `dockflare.*` l
 
 ### Requirement: Deploy
 
-After the resolved labels pass, holo SHALL deploy the stack as `holo docker up` does, also when the labels were already set.
+After the resolved labels pass, holo SHALL deploy the stack as `holo docker up` does, also when the labels were already set. After the deployment, holo SHALL resolve the configuration again. If it differs from the one holo checked, the run SHALL fail, before the login check.
 
 #### Scenario: Second run
 
 - **GIVEN** an earlier run wrote the labels with the same `--email` and `--login`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo runs the same `docker` commands as `holo docker up`
+
+#### Scenario: Files changed during the deployment
+
+- **GIVEN** a service gains a route to the UI while the images are pulled
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo stops the UI, and fails with an error that the Compose files changed during the deployment
 
 ### Requirement: Login check
 

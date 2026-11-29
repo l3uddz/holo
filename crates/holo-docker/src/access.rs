@@ -361,14 +361,17 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
     let expected = expected_labels(run.service.name(), &run.target, labels);
     let checked = deployment.resolved().and_then(|config| {
         check_resolved(&config, run.service.name(), &expected)?;
-        project_name(&config)
+        Ok((project_name(&config)?, config))
     });
-    let project = match checked {
-        Ok(project) => project,
+    let (project, config) = match checked {
+        Ok(checked) => checked,
         Err(err) => return Err(restore_after(err, &write)),
     };
     let before = run.scan.clone();
-    let result = deployment.up().and_then(|()| verify(run, &before));
+    let result = deployment
+        .up()
+        .and_then(|()| unchanged(&deployment, &config))
+        .and_then(|()| verify(run, &before));
     match result {
         Ok(()) => {
             info!(
@@ -379,6 +382,17 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
         }
         Err(err) => Err(fail_closed(run, &project, &write, err)),
     }
+}
+
+/// The configuration after `up` must still be the one holo checked, or the
+/// containers may come from files that changed during the deployment.
+fn unchanged(deployment: &Deployment<'_>, checked: &Value) -> Result<()> {
+    ensure!(
+        &deployment.resolved()? == checked,
+        "the stack's Compose files changed during the deployment, so holo cannot tell what \
+         it started"
+    );
+    Ok(())
 }
 
 /// The Compose project that `up` starts, as Compose resolved it: from

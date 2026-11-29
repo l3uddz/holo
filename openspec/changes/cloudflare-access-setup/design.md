@@ -54,10 +54,11 @@ See proposal.md for the motivation. Constraints that shape the approach:
 - the Dockflare 3.1.6 behaviors listed in Context;
 - races between the deployment and Access.
 
-It assumes two preconditions, which the README and the missing-token error state:
+It assumes three preconditions, which the README and the missing-token error state:
 
 - the token sees every zone and every Access resource of the account, so no scoped token hides an app;
-- nobody else edits Access on the account during a run.
+- nobody else edits Access on the account during a run;
+- nobody edits the stack's Compose files during a run. holo resolves the configuration again after `up` and fails closed when it changed, which catches an edit that stays, but not one undone before that check.
 
 Cloudflare can prove enforcement only once the route exists. So holo first reads the configuration back, then probes straight after the deployment, and stops on a failure. Anything outside this boundary is a limit listed under Risks, not a blocker.
 

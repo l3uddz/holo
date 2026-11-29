@@ -635,7 +635,9 @@ safe backstop, and checks everything again.
 
 - The token must see every zone and every Access application of the
   account. holo can only judge what the token shows it.
-- Nobody else should change Access applications while it runs.
+- Nobody else should change Access applications, or the stack's Compose
+  files, while it runs. holo resolves the configuration again after the
+  deployment, and stops the UI if it changed.
 - An Access application that already covers `dockflare.example.com` exactly
   must already be what holo would make. Otherwise holo stops and asks you
   to delete it first.
