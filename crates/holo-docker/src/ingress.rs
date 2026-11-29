@@ -176,6 +176,8 @@ pub(crate) struct Route {
     pub(crate) hostname: String,
     /// The labels holo writes, in order.
     labels: Vec<(&'static str, String)>,
+    /// Whether Caddy finds the upstreams itself, with `{{upstreams}}`.
+    upstreams: bool,
 }
 
 /// What holo adds to one service: networks, and a route unless the service
@@ -261,13 +263,7 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
 fn upstream_warning(wiring: &Wiring, service: &Value, settings: &Settings<'_>) -> Option<String> {
     // Only `{{upstreams}}` reads the label; a host-mode route names its
     // address itself.
-    let upstreams = wiring.route.as_ref().is_some_and(|route| {
-        route.kind == Kind::Direct
-            && route
-                .labels
-                .iter()
-                .any(|(_, value)| value.starts_with("{{upstreams"))
-    });
+    let upstreams = wiring.route.as_ref().is_some_and(|route| route.upstreams);
     let labels = service.get("labels").and_then(Value::as_object);
     let other = label(labels, CADDY_INGRESS_NETWORK)
         .is_some_and(|network| network != settings.direct_network);
@@ -319,6 +315,7 @@ fn plan_service(name: &str, service: &Value, settings: &Settings<'_>) -> Result<
         kind,
         hostname,
         labels,
+        upstreams: kind == Kind::Direct && !host_mode,
     })))
 }
 
@@ -963,6 +960,7 @@ mod tests {
         fx.domain = None;
         for key in [
             "holo.caddy",
+            "holo.caddy.",
             "holo.caddy_0",
             "holo.caddy.reverse_proxy",
             "holo.caddy_12.tls",
@@ -985,6 +983,8 @@ mod tests {
             "holo.caddyfile",
             "holo.caddy_",
             "holo.caddy_x",
+            "holo.caddy_1x",
+            "holo.caddy_1_2",
             "dockflare.hostname",
         ] {
             let services = direct_media(&json!({"labels": {
@@ -1098,5 +1098,29 @@ mod tests {
         assert!(!out.contains("networks:"), "{out}");
         assert!(out.contains("  \"media\":\n    labels:\n      holo.caddy:"));
         assert!(out.contains("  \"web\":\n    labels:\n      dockflare.enable:"));
+    }
+
+    #[test]
+    fn a_direct_controller_on_the_stack_network_gets_the_default_key() {
+        let mut fx = Fixture::new();
+        fx.direct_network = "holo";
+        let out = fx.render(&json!({"caddy": {
+            "labels": {"holo.ingress.controller": "direct"},
+            "networks": {"caddy_internal": null}
+        }}));
+        assert!(
+            out.ends_with("  \"caddy\":\n    networks:\n      default: {}\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn own_caddy_labels_need_no_ingress_network_warning() {
+        let plan = Fixture::new().plan(&direct_media(&json!({"labels": {
+            "holo.ingress": "direct", "holo.caddy": "media.example.org",
+            "caddy_ingress_network": "lan-only"
+        }})));
+        assert_eq!(plan.routes().count(), 0);
+        assert_eq!(plan.warnings, Vec::<String>::new());
     }
 }

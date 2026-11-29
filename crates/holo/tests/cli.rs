@@ -1230,6 +1230,32 @@ const NO_DIRECT_CONTROLLER: &str = "found no running container with the label \
 const BOTH_KINDS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"networks":{"default":null}},"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
 
 #[test]
+fn docker_config_writes_direct_routes_and_validates_them() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "direct route for media: media.example.com (direct)",
+        ))
+        .stderr(predicate::str::contains(
+            "validating configuration with routes",
+        ));
+    assert_eq!(
+        fx.read("stack/compose.auto.ingress.yml"),
+        format!(
+            "{AUTO_HEADER}networks:\n  holo_direct:\n    name: \"holo_direct\"\n    external: true\n\
+             services:\n  \"media\":\n    networks:\n      default: {{}}\n      holo_direct: {{}}\n    \
+             labels:\n      holo.caddy: \"media.example.com\"\n      \
+             holo.caddy.reverse_proxy: \"{{{{upstreams 32400}}}}\"\n      \
+             holo.ingress.hostname: \"media.example.com\"\n"
+        )
+    );
+    assert!(!fx.read("docker.log").contains("network create"));
+}
+
+#[test]
 fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
     let fx = ingress_fixture(DIRECT_MEDIA);
     fx.holo()
