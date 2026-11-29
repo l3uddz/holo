@@ -444,7 +444,7 @@ After the login check passes, holo SHALL list the applications every 5 seconds f
 
 Once the deployment has started, any failure, a time-out included, SHALL make holo stop, restore, and fail:
 
-- **Stop:** `docker stop` each running container of the stack's project and the service, found by their Compose labels, then check that none still runs.
+- **Stop:** `docker stop` each running container of the service in the resolved Compose project, found by their Compose labels, then check that none runs.
 - **Restore:** put back `compose.local.yml` as it was, only if it still holds what this run wrote.
 
 The error SHALL give the cause and each step's result, and say the UI is stopped only when that was confirmed.
@@ -454,6 +454,12 @@ The error SHALL give the cause and each step's result, and say the UI is stopped
 - **GIVEN** `https://dockflare.example.com/` answers 200 after the deployment
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo stops the `dockflare` container by its ID, restores `compose.local.yml`, and fails with an error that the UI is stopped
+
+#### Scenario: Project named in the Compose file
+
+- **GIVEN** the stack's `compose.yml` sets `name: edge`, and the route answers 200 after the deployment
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
+- **THEN** holo looks for the containers of the project `edge`, and stops them
 
 #### Scenario: Deployment fails after it started containers
 

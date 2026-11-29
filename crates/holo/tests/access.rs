@@ -35,7 +35,7 @@ echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
   "context inspect"*) true ;;
   "network ls"*) echo bridge ;;
-  ps*) cat "$HOLO_TEST_DIR/running" 2>/dev/null || true ;;
+  ps*) case "$*" in *"compose.project=$(cat "$HOLO_TEST_DIR/project")"*) cat "$HOLO_TEST_DIR/running" 2>/dev/null ;; esac; true ;;
   stop*) [ -e "$HOLO_TEST_DIR/stop-fails" ] && exit 1; rm -f "$HOLO_TEST_DIR/running" ;;
   *"config --services"*) printf 'dockflare\n' ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
@@ -401,7 +401,15 @@ impl Fixture {
         {
             services[name] = value.clone();
         }
-        self.write("resolved.json", &json!({"services": services}).to_string());
+        let name = others
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("stack");
+        self.write("project", name);
+        self.write(
+            "resolved.json",
+            &json!({"name": name, "services": services}).to_string(),
+        );
     }
 
     fn holo(&self) -> Command {
@@ -655,6 +663,21 @@ fn stops_the_ui_when_the_route_answers_without_a_login() {
     assert!(log.contains("ps -q --filter label=com.docker.compose.project=stack --filter label=com.docker.compose.service=dockflare"), "{log}");
     assert!(log.contains("stop abc123"), "{log}");
     assert_eq!(fx.local(), None);
+}
+
+#[test]
+fn stops_the_ui_of_the_project_compose_resolved() {
+    let fx = Fixture::new();
+    fx.resolve(&json!({"name": "edge"}));
+    fx.server.with(|cf| cf.probe = (200, None));
+    let err = fails(&mut fx.access(&["--yes"]));
+    assert!(err.contains("holo stopped the UI"), "{err}");
+    let log = fx.docker_log();
+    assert!(
+        log.contains("label=com.docker.compose.project=edge "),
+        "{log}"
+    );
+    assert!(log.contains("stop abc123"), "{log}");
 }
 
 #[test]

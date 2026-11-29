@@ -186,11 +186,10 @@ impl<'a> Deployment<'a> {
         self.inspect()
     }
 
-    /// Stops the running containers of `service` in this stack, found by
-    /// their Compose labels, so it works without a valid Compose file.
-    /// Succeeds only when none of them is still running.
-    pub(crate) fn stop_service(&self, service: &str) -> Result<()> {
-        let project = compose_project(&self.stack.name()?);
+    /// Stops the running containers of `service` in the Compose project
+    /// `project`, found by their Compose labels, so it works without a
+    /// valid Compose file. Succeeds only when none of them is still running.
+    pub(crate) fn stop_service(&self, project: &str, service: &str) -> Result<()> {
         let running = || -> Result<Vec<String>> {
             let out = Cmd::new(
                 "docker",
@@ -461,15 +460,6 @@ impl<'a> Deployment<'a> {
 }
 
 /// Whether holo's own environment sets `name` to a non-empty value.
-/// The Compose project name of a stack directory: lower case, with only
-/// letters, digits, `-` and `_`, as Compose makes it.
-fn compose_project(name: &str) -> String {
-    name.to_ascii_lowercase()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .collect()
-}
-
 fn in_environment(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }

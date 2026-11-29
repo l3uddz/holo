@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_cloudflare::{Backstop, Client, Probe, Prober, Provider, Scope, Zone};
 use holo_config::{Config, Key};
+use serde_json::Value;
 use tracing::{info, warn};
 
 use crate::access_plan::{
@@ -358,12 +359,14 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
     let deployment = Deployment::new(run.stack, run.config);
     let expected = expected_labels(run.service.name(), &run.target, labels);
-    let resolved = deployment
-        .resolved()
-        .and_then(|config| check_resolved(&config, run.service.name(), &expected));
-    if let Err(err) = resolved {
-        return Err(restore_after(err, &write));
-    }
+    let checked = deployment.resolved().and_then(|config| {
+        check_resolved(&config, run.service.name(), &expected)?;
+        project_name(&config)
+    });
+    let project = match checked {
+        Ok(project) => project,
+        Err(err) => return Err(restore_after(err, &write)),
+    };
     let before = run.scan.clone();
     let result = deployment.up().and_then(|()| verify(run, &before));
     match result {
@@ -374,8 +377,19 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
             );
             Ok(())
         }
-        Err(err) => Err(fail_closed(run, &write, err)),
+        Err(err) => Err(fail_closed(run, &project, &write, err)),
     }
+}
+
+/// The Compose project that `up` starts, as Compose resolved it: from
+/// `name:`, `COMPOSE_PROJECT_NAME` or the stack directory.
+fn project_name(config: &Value) -> Result<String> {
+    config
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .context("the resolved Compose configuration names no project")
 }
 
 /// Undoes the label write after a failure before the deployment.
@@ -397,9 +411,14 @@ fn restore_after(err: anyhow::Error, write: &LabelWrite) -> anyhow::Error {
 
 /// Stops the UI and restores the file, then gives the error with what each
 /// step confirmed.
-fn fail_closed(run: &Run<'_>, write: &LabelWrite, err: anyhow::Error) -> anyhow::Error {
+fn fail_closed(
+    run: &Run<'_>,
+    project: &str,
+    write: &LabelWrite,
+    err: anyhow::Error,
+) -> anyhow::Error {
     let name = run.service.name();
-    let stopped = Deployment::new(run.stack, run.config).stop_service(name);
+    let stopped = Deployment::new(run.stack, run.config).stop_service(project, name);
     let stop = match &stopped {
         Ok(()) => format!("holo stopped the UI ({name})"),
         Err(stop) => {
@@ -611,6 +630,14 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn reads_the_resolved_project_name() {
+        let config = serde_json::json!({"name": "edge"});
+        assert_eq!(project_name(&config).unwrap(), "edge");
+        assert!(project_name(&serde_json::json!({"name": ""})).is_err());
+        assert!(project_name(&serde_json::json!({})).is_err());
     }
 
     #[test]
