@@ -400,7 +400,11 @@ impl<'a> Deployment<'a> {
                 ingress::CONTROLLER,
             ),
             Ok(_) => debug!("a {kind} controller is running"),
-            Err(err) => warn!("could not check for a {kind} controller: {err:#}"),
+            Err(err) => warn!(
+                "could not check for a {kind} controller, a running container with the label \
+                 {}={kind}: {err:#}",
+                ingress::CONTROLLER
+            ),
         }
     }
 

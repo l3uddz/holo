@@ -1260,6 +1260,22 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
 }
 
 #[test]
+fn docker_up_only_warns_when_the_direct_controller_check_fails() {
+    let fx = ingress_fixture(DIRECT_MEDIA);
+    fx.write("ps-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not check for a direct controller, a running container with the label \
+             holo.ingress.controller=direct",
+        ))
+        .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER).not());
+    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+}
+
+#[test]
 fn docker_up_checks_both_controllers_in_order() {
     let fx = ingress_fixture(BOTH_KINDS);
     fx.holo().args(["docker", "up"]).assert().success();
