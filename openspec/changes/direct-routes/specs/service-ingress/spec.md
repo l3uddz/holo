@@ -2,7 +2,7 @@
 
 ### Requirement: Direct route labels
 
-For a direct route of a service on a Docker network, holo SHALL write the labels `caddy` set to `<service>.<public_domain>`, `caddy.reverse_proxy` set to `{{upstreams <port>}}`, and `holo.ingress.hostname` set to the hostname.
+For a direct route of a service on a Docker network, holo SHALL write the labels `holo.caddy` set to `<service>.<public_domain>`, `holo.caddy.reverse_proxy` set to `{{upstreams <port>}}`, and `holo.ingress.hostname` set to the hostname.
 
 #### Scenario: One direct service
 
@@ -21,8 +21,8 @@ For a direct route of a service on a Docker network, holo SHALL write the labels
         default: {}
         holo_direct: {}
       labels:
-        caddy: "media.example.com"
-        caddy.reverse_proxy: "{{upstreams 32400}}"
+        holo.caddy: "media.example.com"
+        holo.caddy.reverse_proxy: "{{upstreams 32400}}"
         holo.ingress.hostname: "media.example.com"
   ```
 
@@ -36,31 +36,27 @@ holo SHALL attach each service that asks for `direct`, and each direct controlle
 - **WHEN** holo writes the ingress file
 - **THEN** the file declares no `holo_direct` network and gives `media` no `networks` entry, only its labels
 
-### Requirement: Direct network on up
-
-`holo docker up` SHALL create `direct_network` with `docker network create --label holo.managed=true <name>` when the plan uses it and it does not exist, after the tunnel network.
-
-#### Scenario: Network created on up
-
-- **GIVEN** `holo_direct` does not exist and the service `media` gets a direct route
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo runs `docker network create --label holo.managed=true holo_direct` before `docker compose pull`
-
 ### Requirement: Own Caddy labels win
 
-When a service that asks for `direct` already has a label `caddy`, or one that starts with `caddy.` or `caddy_`, holo SHALL attach it to the direct network as usual, and SHALL write no `caddy*` or `holo.ingress.hostname` label for it. Such a service SHALL need no `holo.port`, no hostname-label name, and no `public_domain`. `dockflare.*` labels SHALL not count for a direct route, and `caddy*` labels SHALL not count for a tunnel route.
+When a service that asks for `direct` already has a label `holo.caddy` or `holo.caddy_<n>`, where `<n>` is a decimal number, or one that starts with either of them followed by `.`, holo SHALL attach it to the direct network as usual, and SHALL write no `holo.caddy*` or `holo.ingress.hostname` label for it. Such a service SHALL need no `holo.port`, no hostname-label name, and no `public_domain`. No other label SHALL count, and `holo.caddy*` labels SHALL not count for a tunnel route.
 
 #### Scenario: Site set by the service
 
-- **GIVEN** the service `media` with `holo.ingress: direct` and its own labels `caddy: media.example.org` and `caddy.reverse_proxy: "{{upstreams 32400}}"`
+- **GIVEN** the service `media` with `holo.ingress: direct` and its own labels `holo.caddy: media.example.org` and `holo.caddy.reverse_proxy: "{{upstreams 32400}}"`
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets the direct network and no labels from holo
 
 #### Scenario: Labels of the other kind
 
-- **GIVEN** the service `web` with `holo.ingress: public`, `holo.port: "80"`, and its own label `caddy_0: (snippet)`
+- **GIVEN** the service `web` with `holo.ingress: public`, `holo.port: "80"`, and its own label `holo.caddy_0: (snippet)`
 - **WHEN** holo writes the ingress file
 - **THEN** `web` gets its tunnel route labels from holo
+
+#### Scenario: Labels that cancel nothing
+
+- **GIVEN** the service `media` with `holo.ingress: direct`, `holo.port: "32400"`, and its own labels `caddy: media.example.org` and `caddy_ingress_network: other`
+- **WHEN** holo writes the ingress file
+- **THEN** `media` gets its direct route labels from holo
 
 ### Requirement: Direct controller label
 
@@ -154,7 +150,7 @@ When holo adds labels or networks to at least one service, it SHALL write `compo
 
 ### Requirement: Host-mode services
 
-For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`, and for a direct route `caddy.reverse_proxy` to `<lan_ip>:<port>`. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
+For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`, and for a direct route `holo.caddy.reverse_proxy` to `<lan_ip>:<port>`, with an IPv6 `lan_ip` in brackets. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
 
 #### Scenario: Host-mode service
 
@@ -172,7 +168,13 @@ For a service with `network_mode: host`, holo SHALL attach no network. For a tun
 
 - **GIVEN** `lan_ip` is `192.0.2.10` and the service `media` with `network_mode: host`, `holo.ingress: direct`, and `holo.port: "32400"`
 - **WHEN** holo writes the ingress file
-- **THEN** `media` gets `caddy.reverse_proxy: "192.0.2.10:32400"` and no `networks` entry
+- **THEN** `media` gets `holo.caddy.reverse_proxy: "192.0.2.10:32400"` and no `networks` entry
+
+#### Scenario: Direct host-mode service with an IPv6 address
+
+- **GIVEN** `lan_ip` is `2001:db8::10` and the service `media` with `network_mode: host`, `holo.ingress: direct`, and `holo.port: "32400"`
+- **WHEN** holo writes the ingress file
+- **THEN** `media` gets `holo.caddy.reverse_proxy: "[2001:db8::10]:32400"`
 
 ### Requirement: Routes that cannot be wired
 

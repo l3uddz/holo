@@ -12,17 +12,17 @@ The Caddy template for the name `<name>` SHALL define two services: `<name>` (ca
 
 ### Requirement: Caddy service
 
-The `<name>` service SHALL run as `${HOLO_UID}:${HOLO_GID}` with a read-only root filesystem, no capabilities, `no-new-privileges`, and the sysctl `net.ipv4.ip_unprivileged_port_start` set to `0`. It SHALL publish `80/tcp`, `443/tcp`, and `443/udp`, and SHALL bind-mount `${HOLO_DATA_DIR}/<name>/data` to `/data` and `${HOLO_DATA_DIR}/<name>/config` to `/config`.
+The `<name>` service SHALL run as `${HOLO_UID}:${HOLO_GID}` with a read-only root filesystem, no capabilities, `no-new-privileges`, and the sysctl `net.ipv4.ip_unprivileged_port_start` set to `0`. It SHALL publish `80/tcp`, `443/tcp`, and `443/udp`, and SHALL bind-mount `${HOLO_DATA_DIR}/<name>` to `/data`, with `XDG_CONFIG_HOME` set to `/data/config`, so that Caddy keeps all its state in that one folder.
 
 #### Scenario: Data paths
 
 - **GIVEN** `data_dir` is `/srv/data`
 - **WHEN** the user runs `holo docker up` for a stack with `core/caddy`
-- **THEN** holo creates `/srv/data/caddy/data` and `/srv/data/caddy/config` if they are missing
+- **THEN** holo creates `/srv/data/caddy` if it is missing, and Caddy keeps its certificates under `/srv/data/caddy/caddy` and its saved configuration under `/srv/data/caddy/config`
 
 ### Requirement: Caddy service wiring
 
-The `<name>` service SHALL set `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWORK}` and `DOCKER_HOST` to `tcp://<name>-socket-proxy:2375`, carry the label `holo.ingress.controller: "direct"`, and declare only the network `<name>_internal`.
+The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWORK}`, and `DOCKER_HOST` to `tcp://<name>-socket-proxy:2375`, carry the label `holo.ingress.controller: "direct"`, and declare only the network `<name>_internal`.
 
 #### Scenario: Networks after holo wires it
 
@@ -30,9 +30,15 @@ The `<name>` service SHALL set `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWOR
 - **WHEN** the user runs `holo docker config`
 - **THEN** the resolved `caddy` service is on `caddy_internal` and `holo_direct`, and not on `holo`
 
+#### Scenario: Labels for another Caddy
+
+- **GIVEN** the Caddy service is up, and another container has the labels `caddy: other.example.org` and `caddy.reverse_proxy: 192.0.2.20:80`
+- **WHEN** Caddy reads the containers' labels
+- **THEN** it serves no site for `other.example.org`
+
 ### Requirement: Caddy socket proxy
 
-`<name>-socket-proxy` SHALL run as `65534:${HOLO_DOCKER_GID}` with a read-only root filesystem and no capabilities, mount `/var/run/docker.sock` read-only, accept connections only from `<name>`, and be only on `<name>_internal`. Its allow-list SHALL hold only `GET` for ping, version, info, events, the container list, and the network list, and `HEAD` for ping. Every other method and path SHALL be refused, including container and network inspect, logs, archives, and every `POST`.
+`<name>-socket-proxy` SHALL run as `65534:${HOLO_DOCKER_GID}` without root, mount `/var/run/docker.sock` read-only, listen on all addresses of `<name>_internal` and publish no port, accept connections only from `<name>`, and be only on that network. Its allow-list SHALL hold only `GET` for ping, info, events, the container list, and the network list, and `HEAD` for ping. Every other method and path SHALL be refused, including container and network inspect, logs, archives, and every `POST`.
 
 #### Scenario: Calls Caddy needs
 
@@ -48,12 +54,12 @@ The `<name>` service SHALL set `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWOR
 
 ### Requirement: Next steps after a Caddy template
 
-After it creates a service from the Caddy template, holo SHALL log `info` lines with the next steps: open ports 80 and 443 of this host to the internet, make `${HOLO_DATA_DIR}/<name>` writable by `uid:gid`, create a DNS-only record for each direct hostname that points at this host's public address, run `holo docker up`, and give services the labels `holo.ingress: direct` and `holo.port`.
+After it creates a service from the Caddy template, holo SHALL log `info` lines with the next steps: allow TCP 80, TCP 443, and UDP 443 to this host, create `${HOLO_DATA_DIR}/<name>` owned by `uid:gid` before the first `holo docker up`, create a DNS-only record for each direct hostname that points at this host's public address, run `holo docker up`, and give services the labels `holo.ingress: direct` and `holo.port`.
 
 #### Scenario: Created from the template
 
 - **WHEN** the user runs `holo docker new core caddy --template caddy`
-- **THEN** stderr holds `info` lines that name ports 80 and 443, a DNS-only record, `holo docker up`, and `holo.ingress: direct`
+- **THEN** stderr holds `info` lines that name TCP 80, TCP 443, UDP 443, `install -d -o`, a DNS-only record, `holo docker up`, and `holo.ingress: direct`
 
 ## MODIFIED Requirements
 
