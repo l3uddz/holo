@@ -90,7 +90,7 @@ pub fn mask(value: &str) -> String {
     let mut chars = value.chars();
     let first = chars.next().map(char::escape_debug);
     let last = chars.next_back().map(char::escape_debug);
-    let show = |c: Option<std::char::EscapeDebug>| c.map(|c| c.to_string()).unwrap_or_default();
+    let show = |c: Option<std::char::EscapeDebug>| c.map_or_default(|c| c.to_string());
     format!("{}{STARS}{}", show(first), show(last))
 }
 

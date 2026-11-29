@@ -127,7 +127,7 @@ fn is_digest(digest: &str) -> bool {
 /// Every value is quoted, so names such as `123` or `true` stay strings.
 fn render(group: Group, name: &str, image: &str, ingress: Option<Ingress>) -> String {
     let group = group.as_str();
-    let labels = ingress.map(ingress_labels).unwrap_or_default();
+    let labels = ingress.map_or_default(ingress_labels);
     let service = yaml_string(name);
     let hostname = yaml_string(&format!("{name}.internal"));
     let image = yaml_string(image);

@@ -24,7 +24,7 @@ pub(crate) fn run(
     let name = name
         .to_str()
         .filter(|name| is_valid_name(name))
-        .with_context(|| format!("invalid command name {name:?}"))?;
+        .with_context(|| format!("invalid command name `{}`", name.display()))?;
     let program = format!("holo-{name}");
 
     let mut env = config.exports();
