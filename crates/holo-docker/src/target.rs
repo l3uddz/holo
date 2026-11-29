@@ -76,6 +76,16 @@ impl Target {
         Ok(vec![Selected::Found(stack)])
     }
 
+    /// The option that chose the stack, with a trailing space, to repeat in
+    /// a hint: `--stack <name> `, `--dir <path> `, or nothing.
+    pub(crate) fn hint(&self) -> String {
+        match (&self.stack, &self.dir) {
+            (Some(name), _) => option("--stack", name),
+            (_, Some(dir)) => option("--dir", &dir.to_string_lossy()),
+            _ => String::new(),
+        }
+    }
+
     /// Whether every registered stack was selected.
     pub(crate) fn is_all(&self) -> bool {
         self.all
@@ -115,5 +125,45 @@ fn registered_hint(config: &Config) -> String {
             "use --stack <name> or --all (registered: {})",
             names.join(", ")
         )
+    }
+}
+
+/// `flag` with `value`, for a hint: joined with `=` when the value starts
+/// with `-`, so clap doesn't read it as a flag.
+fn option(flag: &str, value: &str) -> String {
+    let word = shell_word(value);
+    if value.starts_with('-') {
+        format!("{flag}={word} ")
+    } else {
+        format!("{flag} {word} ")
+    }
+}
+
+/// `word` as one shell word: as it is when it holds only safe characters,
+/// else in single quotes.
+fn shell_word(word: &str) -> String {
+    let safe = !word.is_empty()
+        && word.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b':' | b'@')
+        });
+    if safe {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_a_word_for_the_shell_only_when_it_needs_it() {
+        assert_eq!(shell_word("../stacks/home"), "../stacks/home");
+        assert_eq!(shell_word("my stack"), "'my stack'");
+        assert_eq!(shell_word("it's"), "'it'\\''s'");
+        assert_eq!(shell_word(""), "''");
+        assert_eq!(option("--dir", "-stack"), "--dir=-stack ");
+        assert_eq!(option("--dir", "my stack"), "--dir 'my stack' ");
     }
 }

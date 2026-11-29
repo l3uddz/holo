@@ -191,6 +191,7 @@ stack/
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 | `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
 | `holo docker new <core\|app> <name> --template dockflare` | Create a service from a built-in template |
+| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
 
 holo finds the stack by searching upwards from the current directory for a
 directory whose `core/` or `app/` holds at least one service, falling back to
@@ -253,6 +254,65 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 - **Variables.** Compose files and `.env` files can use the `HOLO_*`
   preferences and the variables stored with `holo env`, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
   `${HOLO_DATA_DIR}/redis:/data` in a volume.
+
+### Changing a service on one host: `holo docker override`
+
+`holo docker override <service>` changes the service's `compose.local.yml`
+(see local overrides above). The service is a name or a `group/name` id, as
+for `enable`. The command works on one stack, so it refuses `--all`.
+
+**With flags**, holo sets or removes labels and environment variables
+without an editor:
+
+```sh
+holo docker override web --label holo.ingress=private
+holo docker override web --env TZ=UTC --unset-label holo.port
+```
+
+- `--label KEY=VALUE` and `--env KEY=VALUE` set an entry, and
+  `--unset-label KEY` and `--unset-env KEY` remove one. Each flag may repeat.
+  holo creates the file when it is missing.
+- holo changes only the lines of those entries, and keeps every other line,
+  comments included. Entries go under the Compose service whose name is the
+  service directory's name. To change another one, such as
+  `<name>-cloudflared` of the Dockflare template, use the editor.
+- **An unset removes only holo's entry.** A label or variable that the
+  service's `compose.yml` sets stays. To change it, set it to another value,
+  or reset it in the editor with `!reset`.
+- A value is written exactly as given, in double quotes, so Compose still
+  reads `${NAME}` in it. Write `$$` for a literal `$`.
+- **Secrets** don't belong in `compose.local.yml`, which is plain text. Store
+  them with `holo env set NAME`, and write `--env NAME='${NAME}'`.
+- holo never logs a value, only the keys.
+- A plain value such as `A: 001` is rewritten as the string `"001"`, even
+  when its text is the same, because Compose may read the plain value as
+  another type.
+- holo refuses a file it can't edit line by line, and changes nothing. That
+  includes:
+  - a link to the file or its directory;
+  - labels written as a list (`- a=1`) or a flow map (`{a: 1}`);
+  - `!reset`, and inherited entries (`<<: *defaults`);
+  - a `|+` or `>+` block scalar anywhere in the file.
+
+  The error names the line, and says to use the editor.
+- Then holo validates the stack, as `holo docker config` does. **If that
+  fails, holo puts the file back as it was** and checks the stack again, so
+  the generated `compose.auto*.yml` files match it. The error says whether
+  the stack also fails without the change. Validation covers the whole
+  stack, so a stack that is already invalid refuses every edit. Run
+  `holo docker config` to see why.
+
+**Without flags**, holo opens the file in your editor: the one `VISUAL`
+names, else `EDITOR`, else `vi`.
+
+- If the file is missing, holo first creates it with a commented starting
+  point. When you save nothing, holo removes it again.
+- holo runs the variable as shell text, so it may hold options. A graphical
+  editor must wait until you close the file, for example `code --wait`.
+- After the editor exits, holo validates the stack. It keeps your edit even
+  when validation fails, and says to run the command again to fix it.
+
+Then run `holo docker up` to apply the change.
 
 ### Adding a service: `holo docker new`
 

@@ -10,19 +10,15 @@
 //! its template, unless the checksum shows a hand edit. Header values are
 //! checked before use, and never appear in an error unless they passed.
 
-use std::fs::{File, Permissions};
-use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::fs::File;
+use std::io::{self, Read as _};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use rustix::fs::{self as sys, AtFlags, CWD, Mode, OFlags, RenameFlags, XattrFlags};
-use rustix::io::Errno;
+use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
-use tracing::debug;
 
+use crate::files::{self, Dir, Entry, Version, cannot_read};
 use crate::scaffold::Template;
 use crate::stack::{SERVICE_FILE, is_dns_label};
 
@@ -31,9 +27,6 @@ const MARKER: &[u8] = b"# holo-template:";
 
 /// The most holo reads of a first line.
 const FIRST_LINE_LIMIT: u64 = 512;
-
-/// The largest managed file holo reads.
-const FILE_LIMIT: u64 = 1024 * 1024;
 
 /// The longest template name.
 const TEMPLATE_NAME_LIMIT: usize = 32;
@@ -125,54 +118,26 @@ pub(crate) struct Inspected {
     pub(crate) header: Header,
     /// Whether the body no longer matches the header's checksum.
     pub(crate) edited: bool,
-    /// The file's path, for messages.
-    path: PathBuf,
-    bytes: Vec<u8>,
-    id: (u64, u64),
     /// The service directory, opened without following a link.
-    dir: OwnedFd,
-    owner: (u32, u32),
-    mode: u32,
-    /// The file's access ACL, if it has one.
-    acl: Option<Vec<u8>>,
+    dir: Dir,
+    version: Version,
 }
-
-/// Flags to open a directory that must not be a link.
-const DIR_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::DIRECTORY)
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::CLOEXEC);
-
-/// Flags to read a file that must not be a link. Opening a FIFO with them
-/// never blocks; its type is checked on the descriptor.
-const READ_FLAGS: OFlags = OFlags::RDONLY
-    .union(OFlags::NOFOLLOW)
-    .union(OFlags::NONBLOCK)
-    .union(OFlags::CLOEXEC);
-
-/// The extended attribute that holds a file's access ACL.
-const ACL: &str = "system.posix_acl_access";
 
 /// Reads the `compose.yml` in `dir`, a service directory. Gives `None` for a
 /// file that isn't managed, and an error for a managed file behind a link,
 /// another file type, a malformed header, or a read error.
 pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
     let path = dir.join(SERVICE_FILE);
-    let (Some(group), Some(name)) = (dir.parent(), dir.file_name()) else {
-        bail!("{} is not a service directory", dir.display());
-    };
     // The group directory, the service directory and the file are each
     // opened without following a link, relative to the one before.
-    let Some(group) = open(CWD, group, DIR_FLAGS)? else {
+    let Some(dir) = Dir::open(dir)? else {
         return refuse_if_managed(&path);
     };
-    let Some(dir) = open(&group, Path::new(name), DIR_FLAGS)? else {
-        return refuse_if_managed(&path);
+    let file = match dir.entry(SERVICE_FILE)? {
+        Entry::File(file) => file,
+        Entry::Link => return refuse_if_managed(&path),
+        Entry::Missing => bail!("{} does not exist", path.display()),
     };
-    let Some(file) = open(&dir, Path::new(SERVICE_FILE), READ_FLAGS)? else {
-        return refuse_if_managed(&path);
-    };
-    let file = File::from(file);
     let meta = file.metadata().with_context(|| cannot_read(&path))?;
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
     let Some(bytes) = read_managed(&file, &path)? else {
@@ -180,30 +145,13 @@ pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
     };
     let (header, edited) = parse(&bytes, FIRST_LINE_LIMIT)
         .ok_or_else(|| anyhow!("{} has a malformed holo-template header", path.display()))?;
-    let acl = read_acl(&file).with_context(|| cannot_read(&path))?;
+    let version = dir.version(SERVICE_FILE, &file, bytes)?;
     Ok(Some(Inspected {
         header,
         edited,
-        bytes,
-        id: (meta.dev(), meta.ino()),
         dir,
-        owner: (meta.uid(), meta.gid()),
-        mode: meta.mode() & 0o7777,
-        acl,
-        path,
+        version,
     }))
-}
-
-/// Opens `name` relative to `parent` with `flags`. Gives `None` when it is a
-/// link, which `flags` refuse to follow: Linux reports a link as `ELOOP`, and
-/// as `ENOTDIR` when `flags` ask for a directory.
-fn open(parent: impl AsFd, name: &Path, flags: OFlags) -> Result<Option<OwnedFd>> {
-    match sys::openat(parent, name, flags, Mode::empty()) {
-        Ok(fd) => Ok(Some(fd)),
-        Err(Errno::LOOP) => Ok(None),
-        Err(Errno::NOTDIR) if flags.contains(OFlags::DIRECTORY) => Ok(None),
-        Err(err) => Err(io::Error::from(err)).with_context(|| cannot_read(name)),
-    }
 }
 
 /// The whole of a managed `file`, or `None` when its first line has no
@@ -216,27 +164,8 @@ fn read_managed(file: &File, path: &Path) -> Result<Option<Vec<u8>>> {
     if !bytes.starts_with(MARKER) {
         return Ok(None);
     }
-    file.take(FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| cannot_read(path))?;
-    ensure!(
-        u64::try_from(bytes.len()).is_ok_and(|len| len <= FILE_LIMIT),
-        "{} is larger than {FILE_LIMIT} bytes",
-        path.display()
-    );
+    files::read_rest(file, path, &mut bytes)?;
     Ok(Some(bytes))
-}
-
-fn read_acl(file: &File) -> io::Result<Option<Vec<u8>>> {
-    let len = match sys::fgetxattr_query(file, ACL) {
-        Ok(len) => len,
-        Err(Errno::NODATA | Errno::NOTSUP) => return Ok(None),
-        Err(err) => return Err(err.into()),
-    };
-    let mut acl = vec![0; len];
-    let len = sys::fgetxattr(file, ACL, &mut acl[..])?;
-    acl.truncate(len);
-    Ok(Some(acl))
 }
 
 /// A `compose.yml` that is a link, or lies behind one. holo never writes
@@ -272,10 +201,6 @@ fn parse(bytes: &[u8], limit: u64) -> Option<(Header, bool)> {
     Some((header, edited))
 }
 
-fn cannot_read(path: &Path) -> String {
-    format!("cannot read {}", path.display())
-}
-
 /// What `holo update` does with a managed file.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Action {
@@ -307,204 +232,25 @@ pub(crate) fn plan(header: &Header, edited: bool) -> Action {
 /// Replaces the managed file with `contents`, in the service directory that
 /// [`inspect`] opened. Fails, and leaves the file as it is, when it is no
 /// longer the one that `inspect` read.
-///
-/// The new file is swapped in with one atomic exchange, so a save that
-/// replaced the file just before is found and put back. Where the
-/// filesystem can't exchange, a plain rename follows the last check. A
-/// program that writes into the same file at that moment isn't detected.
 pub(crate) fn replace(file: &Inspected, contents: &str) -> Result<()> {
-    let mut staged = Staged::create(file)?;
-    staged
-        .file
-        .write_all(contents.as_bytes())
-        .with_context(|| staged.failed())?;
-    keep_attributes(&staged.file, file)?;
-    staged.file.sync_all().with_context(|| staged.failed())?;
-    ensure!(is_unchanged(file, Path::new(SERVICE_FILE)), changed(file));
-    #[cfg(test)]
-    tests::before_commit();
-    commit(file, &mut staged)?;
-    File::from(
-        file.dir
-            .try_clone()
-            .with_context(|| cannot_read(&file.path))?,
-    )
-    .sync_all()
-    .with_context(|| format!("failed to sync the directory of {}", file.path.display()))
-}
-
-/// A new file next to the managed one, removed again unless kept.
-struct Staged<'a> {
-    dir: BorrowedFd<'a>,
-    name: String,
-    file: File,
-    path: &'a Path,
-    keep: bool,
-}
-
-impl<'a> Staged<'a> {
-    fn create(inspected: &'a Inspected) -> Result<Self> {
-        let dir = inspected.dir.as_fd();
-        let flags =
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
-        let mut last = Errno::EXIST;
-        for attempt in 0..8_u32 {
-            let name = format!(".compose.yml.holo-{}-{nanos}-{attempt}", std::process::id());
-            match sys::openat(dir, name.as_str(), flags, Mode::from_raw_mode(0o600)) {
-                Ok(fd) => {
-                    return Ok(Self {
-                        dir,
-                        name,
-                        file: File::from(fd),
-                        path: &inspected.path,
-                        keep: false,
-                    });
-                }
-                Err(Errno::EXIST) => last = Errno::EXIST,
-                Err(err) => {
-                    last = err;
-                    break;
-                }
-            }
-        }
-        Err(io::Error::from(last)).with_context(|| {
-            format!(
-                "cannot write next to {}; run holo as a user who can write to it",
-                inspected.path.display()
-            )
-        })
-    }
-
-    fn failed(&self) -> String {
-        format!("failed to write the new version of {}", self.path.display())
-    }
-}
-
-impl Drop for Staged<'_> {
-    fn drop(&mut self) {
-        if !self.keep {
-            let _ = sys::unlinkat(self.dir, self.name.as_str(), AtFlags::empty());
-        }
-    }
-}
-
-/// Gives the new file the owner, group, mode and access ACL of the old one,
-/// so the rewrite changes nobody's access. Fails when it can't.
-fn keep_attributes(new: &File, old: &Inspected) -> Result<()> {
-    let keep = || {
-        format!(
-            "cannot keep the owner, group and mode of {}",
-            old.path.display()
-        )
-    };
-    let meta = new.metadata().with_context(keep)?;
-    let (uid, gid) = old.owner;
-    if (meta.uid(), meta.gid()) != old.owner {
-        fchown(new, Some(uid), Some(gid)).with_context(keep)?;
-    }
-    new.set_permissions(Permissions::from_mode(old.mode))
-        .with_context(keep)?;
-    let acl = match &old.acl {
-        Some(acl) => sys::fsetxattr(new, ACL, acl, XattrFlags::empty()),
-        None => match sys::fremovexattr(new, ACL) {
-            Err(Errno::NODATA | Errno::NOTSUP) => Ok(()),
-            other => other,
-        },
-    };
-    acl.map_err(io::Error::from)
-        .with_context(|| format!("cannot keep the access ACL of {}", old.path.display()))
-}
-
-/// Whether `name` in the service directory is still the file `inspect`
-/// read: the same regular file, with the same bytes.
-fn is_unchanged(file: &Inspected, name: &Path) -> bool {
-    let Ok(Some(fd)) = open(&file.dir, name, READ_FLAGS) else {
-        return false;
-    };
-    let current = File::from(fd);
-    let same = current
-        .metadata()
-        .is_ok_and(|meta| meta.is_file() && (meta.dev(), meta.ino()) == file.id);
-    let mut bytes = Vec::new();
-    same && current.take(FILE_LIMIT + 1).read_to_end(&mut bytes).is_ok() && bytes == file.bytes
-}
-
-fn changed(file: &Inspected) -> String {
-    format!(
-        "{} changed while this command ran; run `holo update` again",
-        file.path.display()
-    )
-}
-
-/// Swaps the staged file in. When the file it displaced is not the one
-/// `inspect` read, it swaps that file back and fails.
-fn commit(file: &Inspected, staged: &mut Staged<'_>) -> Result<()> {
-    let dir = staged.dir;
-    let name = staged.name.as_str();
-    match sys::renameat_with(dir, name, dir, SERVICE_FILE, RenameFlags::EXCHANGE) {
-        // The staged name now holds the displaced file.
-        Ok(()) if is_unchanged(file, Path::new(name)) => Ok(()),
-        Ok(()) => {
-            if sys::renameat_with(dir, name, dir, SERVICE_FILE, RenameFlags::EXCHANGE).is_err() {
-                staged.keep = true;
-                bail!(
-                    "{} changed while this command ran, and holo replaced it; the changed \
-                     version is {name} next to it",
-                    file.path.display()
-                );
-            }
-            bail!(changed(file))
-        }
-        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
-            debug!(
-                "the filesystem can't exchange files; renaming over {}",
-                file.path.display()
-            );
-            sys::renameat(dir, name, dir, SERVICE_FILE)
-                .map_err(io::Error::from)
-                .with_context(|| format!("failed to replace {}", file.path.display()))?;
-            staged.keep = true;
-            Ok(())
-        }
-        Err(err) => Err(io::Error::from(err))
-            .with_context(|| format!("failed to replace {}", file.path.display())),
-    }
+    let published = file
+        .dir
+        .replace(SERVICE_FILE, &file.version, contents.as_bytes())?;
+    published.unsynced.map_or(Ok(()), Err)
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::fs;
-    use std::os::unix::fs::symlink;
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink};
+    use std::path::PathBuf;
+
+    use rustix::fs::XattrFlags;
+    use rustix::io::Errno;
 
     use super::*;
-
-    type Hook = Box<dyn Fn()>;
-
-    thread_local! {
-        /// Runs in [`replace`] between its last check and the commit, to
-        /// change the file at that moment. Each test has its own thread.
-        static BEFORE_COMMIT: RefCell<Option<Hook>> = RefCell::new(None);
-    }
-
-    pub(super) fn before_commit() {
-        BEFORE_COMMIT.with(|hook| {
-            if let Some(hook) = hook.borrow().as_ref() {
-                hook();
-            }
-        });
-    }
-
-    fn on_commit(hook: impl Fn() + 'static) {
-        BEFORE_COMMIT.with(|slot| *slot.borrow_mut() = Some(Box::new(hook)));
-    }
-
-    fn entries(dir: &Path) -> usize {
-        fs::read_dir(dir).unwrap().count()
-    }
+    use crate::files::tests::{entries, on_commit};
+    use crate::files::{ACL, read_acl};
 
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

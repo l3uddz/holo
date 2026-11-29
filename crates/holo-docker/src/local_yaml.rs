@@ -1,0 +1,1084 @@
+//! Line-based edits of the `labels` and `environment` maps of one service in
+//! a `compose.local.yml`. Every other byte of the file stays as it is.
+//!
+//! Only a small YAML subset is edited: block maps with spaces for
+//! indentation, without merge keys, anchors, aliases or tags around the
+//! service, and maps of one-line entries. Anything else is refused before a
+//! byte changes. A refusal names a line number and a reason, never the
+//! line's text, which may hold a secret.
+
+use std::fmt;
+
+/// The map of a service that an edit changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Map {
+    Labels,
+    Environment,
+}
+
+impl Map {
+    fn key(self) -> &'static str {
+        match self {
+            Self::Labels => "labels",
+            Self::Environment => "environment",
+        }
+    }
+}
+
+/// One change to a map.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Edit<'a> {
+    Set {
+        map: Map,
+        key: &'a str,
+        value: &'a str,
+    },
+    Unset {
+        map: Map,
+        key: &'a str,
+    },
+}
+
+impl Edit<'_> {
+    fn map(self) -> Map {
+        match self {
+            Self::Set { map, .. } | Self::Unset { map, .. } => map,
+        }
+    }
+}
+
+/// What an edit did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The entry was added or got a new value.
+    Set,
+    /// The entry already had the value.
+    Same,
+    /// The entry was removed.
+    Removed,
+    /// There was no entry to remove.
+    NotSet,
+}
+
+/// Why a file can't be edited line by line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Refused {
+    /// The line, counted from 1.
+    pub(crate) line: usize,
+    pub(crate) reason: &'static str,
+}
+
+impl fmt::Display for Refused {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "line {}: {}", self.line, self.reason)
+    }
+}
+
+/// The file the editor form starts from: comments and the service's key,
+/// which Compose accepts as it is.
+pub(crate) fn skeleton(service: &str) -> String {
+    format!(
+        "# Changes to the service {service} on this host. holo merges this file over\n\
+         # compose.yml next to it, and `holo update` never changes it. See \"Local\n\
+         # overrides\" in holo's README for the merge rules.\n\
+         services:\n  \"{service}\":\n    # labels:\n    #   holo.ingress: \"private\"\n\
+         \x20   # environment:\n    #   TZ: \"UTC\"\n"
+    )
+}
+
+/// Applies `edits` in order to the maps of `service` in `text`.
+pub(crate) fn apply(
+    text: &str,
+    service: &str,
+    edits: &[Edit<'_>],
+) -> Result<(String, Vec<Applied>), Refused> {
+    let mut text = text.to_owned();
+    let mut applied = Vec::with_capacity(edits.len());
+    for edit in edits {
+        let (next, result) = apply_one(&text, service, *edit)?;
+        text = next;
+        applied.push(result);
+    }
+    Ok((text, applied))
+}
+
+fn apply_one(text: &str, service: &str, edit: Edit<'_>) -> Result<(String, Applied), Refused> {
+    let doc = Doc::parse(text)?;
+    let found = doc.locate(service, edit.map())?;
+    Ok(match edit {
+        Edit::Set { map, key, value } => set(&doc, &found, service, (map, key, value)),
+        Edit::Unset { key, .. } => unset(&doc, &found, key),
+    })
+}
+
+/// A line without its line end, and its line end.
+struct Line<'a> {
+    text: &'a str,
+    end: &'a str,
+}
+
+struct Doc<'a> {
+    lines: Vec<Line<'a>>,
+    /// The line end of new lines: the file's first one, or LF.
+    newline: &'a str,
+}
+
+/// A key line and the lines under it, up to `end`.
+#[derive(Clone, Copy)]
+struct Block {
+    header: usize,
+    end: usize,
+}
+
+/// One entry of a map.
+struct Entry {
+    index: usize,
+    key: String,
+    /// The decoded value of a quoted entry. A plain or empty value is
+    /// `None`, because Compose may read it as another type than the string.
+    value: Option<String>,
+    /// The byte offset in the line where the text after the value starts.
+    suffix: usize,
+}
+
+struct MapBlock {
+    block: Block,
+    entry_indent: Option<usize>,
+    entries: Vec<Entry>,
+}
+
+/// Where the parts that an edit needs are, as far as they exist, and the
+/// indentation of each level.
+struct Found {
+    services: Option<Block>,
+    service: Option<Block>,
+    map: Option<MapBlock>,
+    /// The indentation of the service, its keys, and map entries.
+    indents: [usize; 3],
+}
+
+/// A change to the lines of a [`Doc`].
+enum Change {
+    Insert(usize, Vec<String>),
+    Replace(usize, String),
+    Remove(Vec<usize>),
+}
+
+fn refuse(index: usize, reason: &'static str) -> Refused {
+    Refused {
+        line: index + 1,
+        reason,
+    }
+}
+
+impl<'a> Doc<'a> {
+    fn parse(text: &'a str) -> Result<Self, Refused> {
+        let lines: Vec<Line<'a>> = text.split_inclusive('\n').map(split_end).collect();
+        // The indentation of the line that opened the block scalar whose
+        // body the scan is in. Its body is text, so it is not checked.
+        let mut scalar: Option<usize> = None;
+        for (index, line) in lines.iter().enumerate() {
+            let body = line.text.trim_start_matches(' ');
+            let indent = line.text.len() - body.len();
+            if let Some(parent) = scalar {
+                if body.trim_start_matches(BLANK).is_empty() || indent > parent {
+                    continue;
+                }
+                scalar = None;
+            }
+            if let Some(reason) = line_problem(line.text) {
+                return Err(refuse(index, reason));
+            }
+            match block_scalar(body) {
+                Some(true) => {
+                    return Err(refuse(
+                        index,
+                        "a block scalar that keeps its trailing lines",
+                    ));
+                }
+                Some(false) => scalar = Some(indent),
+                None => {}
+            }
+        }
+        let newline = match lines.first() {
+            Some(line) if line.end == "\r\n" => "\r\n",
+            _ => "\n",
+        };
+        Ok(Self { lines, newline })
+    }
+
+    /// The indentation of a line that holds content, or `None` for a blank
+    /// line or a comment.
+    fn indent(&self, index: usize) -> Option<usize> {
+        let text = self.lines[index].text;
+        let body = text.trim_start_matches(' ');
+        (!body.is_empty() && !body.starts_with('#')).then(|| text.len() - body.len())
+    }
+
+    fn body(&self, index: usize) -> &'a str {
+        self.lines[index].text.trim_start_matches(' ')
+    }
+
+    /// The block of the key line `header`: the lines after it up to the next
+    /// content line that is not deeper, except a sequence item at the
+    /// header's indentation, which YAML allows as the header's value.
+    fn block(&self, header: usize) -> Block {
+        let indent = self.indent(header).unwrap_or(0);
+        let ends = |index: usize| {
+            self.indent(index).is_some_and(|other| {
+                other < indent || (other == indent && !is_item(self.body(index)))
+            })
+        };
+        let end = (header + 1..self.lines.len())
+            .find(|&index| ends(index))
+            .unwrap_or(self.lines.len());
+        Block { header, end }
+    }
+
+    /// The content lines of `block` at its first content line's
+    /// indentation, with that indentation. Refuses a line less deep.
+    fn children(&self, block: Block) -> Result<Option<(usize, Vec<usize>)>, Refused> {
+        let mut content = (block.header + 1..block.end)
+            .filter_map(|index| Some((index, self.indent(index)?)))
+            .peekable();
+        let Some(&(_, indent)) = content.peek() else {
+            return Ok(None);
+        };
+        let mut children = Vec::new();
+        for (index, other) in content {
+            if other < indent {
+                return Err(refuse(index, "uneven indentation"));
+            }
+            if other == indent {
+                children.push(index);
+            }
+        }
+        Ok(Some((indent, children)))
+    }
+
+    /// The one line among `lines` whose key is `key`. Each line must be a
+    /// key line, and no key may repeat.
+    fn find(&self, lines: &[usize], key: &str) -> Result<Option<usize>, Refused> {
+        let mut found = None;
+        for &index in lines {
+            if is_item(self.body(index)) {
+                continue;
+            }
+            let (name, _) =
+                split_key(self.body(index)).ok_or(refuse(index, "a line that is not a key"))?;
+            if name == "<<" {
+                return Err(refuse(index, "a merge key"));
+            }
+            if name == key {
+                if found.is_some() {
+                    return Err(refuse(index, "a repeated key"));
+                }
+                found = Some(index);
+            }
+        }
+        Ok(found)
+    }
+
+    /// The block of the key line `index`, which must hold a block map:
+    /// nothing after its colon but a comment, and no list under it. Refuses
+    /// a flow map, a tag, an anchor, or a list.
+    fn map_value(&self, index: usize) -> Result<Block, Refused> {
+        let (_, rest) =
+            split_key(self.body(index)).ok_or(refuse(index, "a line that is not a key"))?;
+        let rest = rest.trim_start_matches(BLANK);
+        if !rest.is_empty() && !rest.starts_with('#') {
+            return Err(refuse(index, "a value that is not a block map"));
+        }
+        let block = self.block(index);
+        let first = (block.header + 1..block.end).find(|&line| self.indent(line).is_some());
+        match first {
+            Some(line) if is_item(self.body(line)) => Err(refuse(line, "a list instead of a map")),
+            _ => Ok(block),
+        }
+    }
+
+    /// Where a new line at `indent` goes in `block`: after its last content
+    /// line and after every line deeper than `indent`, such as the lines of
+    /// a block scalar that look like comments, or after its header when it
+    /// has none.
+    fn after_last(&self, block: Block, indent: usize) -> usize {
+        let belongs = |index: usize| {
+            let text = self.lines[index].text;
+            let body = text.trim_start_matches(' ');
+            self.indent(index).is_some() || (!body.is_empty() && text.len() - body.len() > indent)
+        };
+        (block.header + 1..block.end)
+            .rev()
+            .find(|&index| belongs(index))
+            .map_or(block.header + 1, |index| index + 1)
+    }
+
+    fn locate(&self, service: &str, map: Map) -> Result<Found, Refused> {
+        let mut found = Found {
+            services: None,
+            service: None,
+            map: None,
+            indents: [2, 4, 6],
+        };
+        let top: Vec<usize> = (0..self.lines.len())
+            .filter(|&index| self.indent(index) == Some(0))
+            .collect();
+        let Some(header) = self.find(&top, "services")? else {
+            return Ok(found);
+        };
+        let services = self.map_value(header)?;
+        found.services = Some(services);
+        let Some((indent, children)) = self.children(services)? else {
+            return Ok(found);
+        };
+        found.indents = [indent, indent * 2, indent * 3];
+        let Some(header) = self.find(&children, service)? else {
+            return Ok(found);
+        };
+        let block = self.map_value(header)?;
+        self.check_service(block)?;
+        found.service = Some(block);
+        self.locate_map(block, map, &mut found)?;
+        Ok(found)
+    }
+
+    /// Refuses a merge key, an anchor, an alias, or a tag anywhere in the
+    /// service's block.
+    fn check_service(&self, block: Block) -> Result<(), Refused> {
+        for index in block.header + 1..block.end {
+            if self.indent(index).is_none() {
+                continue;
+            }
+            if let Some(reason) = content_problem(self.body(index)) {
+                return Err(refuse(index, reason));
+            }
+        }
+        Ok(())
+    }
+
+    fn locate_map(&self, service: Block, map: Map, found: &mut Found) -> Result<(), Refused> {
+        let Some((indent, fields)) = self.children(service)? else {
+            return Ok(());
+        };
+        let step = found.indents[0];
+        found.indents[1] = indent;
+        found.indents[2] = indent + step;
+        let Some(header) = self.find(&fields, map.key())? else {
+            return Ok(());
+        };
+        let map = self.map_block(self.map_value(header)?)?;
+        if let Some(indent) = map.entry_indent {
+            found.indents[2] = indent;
+        }
+        found.map = Some(map);
+        Ok(())
+    }
+
+    fn map_block(&self, block: Block) -> Result<MapBlock, Refused> {
+        let mut map = MapBlock {
+            block,
+            entry_indent: None,
+            entries: Vec::new(),
+        };
+        for index in block.header + 1..block.end {
+            let Some(indent) = self.indent(index) else {
+                continue;
+            };
+            if *map.entry_indent.get_or_insert(indent) != indent {
+                return Err(refuse(index, "a value over several lines"));
+            }
+            let entry = self.entry(index)?;
+            if map.entries.iter().any(|other| other.key == entry.key) {
+                return Err(refuse(index, "a repeated key"));
+            }
+            map.entries.push(entry);
+        }
+        Ok(map)
+    }
+
+    fn entry(&self, index: usize) -> Result<Entry, Refused> {
+        let line = self.lines[index].text;
+        let body = self.body(index);
+        if body == "-" || body.starts_with("- ") {
+            return Err(refuse(index, "a list instead of a map"));
+        }
+        let (key, rest) = split_key(body).ok_or(refuse(index, "a line that is not a key"))?;
+        let (value, offset) = split_value(rest).map_err(|reason| refuse(index, reason))?;
+        Ok(Entry {
+            index,
+            key,
+            value,
+            suffix: line.len() - rest.len() + offset,
+        })
+    }
+
+    fn render(&self, change: &Change) -> String {
+        let mut out = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            match change {
+                Change::Insert(at, new) if *at == index => push_lines(&mut out, new, self.newline),
+                Change::Replace(at, text) if *at == index => {
+                    out.push_str(text);
+                    out.push_str(line.end);
+                    continue;
+                }
+                Change::Remove(lines) if lines.contains(&index) => continue,
+                _ => {}
+            }
+            out.push_str(line.text);
+            out.push_str(line.end);
+        }
+        if let Change::Insert(at, new) = change
+            && *at == self.lines.len()
+        {
+            push_lines(&mut out, new, self.newline);
+        }
+        out
+    }
+}
+
+fn split_end(line: &str) -> Line<'_> {
+    let text = line.strip_suffix('\n').unwrap_or(line);
+    let text = text.strip_suffix('\r').unwrap_or(text);
+    Line {
+        text,
+        end: &line[text.len()..],
+    }
+}
+
+fn push_lines(out: &mut String, lines: &[String], newline: &str) {
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push_str(newline);
+    }
+    for line in lines {
+        out.push_str(line);
+        out.push_str(newline);
+    }
+}
+
+/// The characters YAML allows between tokens on a line.
+const BLANK: [char; 2] = [' ', '\t'];
+
+/// Whether a line's text, without its indentation, is a sequence item.
+fn is_item(body: &str) -> bool {
+    body == "-" || body.starts_with(['-']) && body[1..].starts_with(BLANK)
+}
+
+/// A problem of any line: a tab in its indentation, or a document marker.
+fn line_problem(text: &str) -> Option<&'static str> {
+    let body = text.trim_start_matches([' ', '\t']);
+    if body.is_empty() {
+        return None;
+    }
+    if text[..text.len() - body.len()].contains('\t') {
+        return Some("a tab in the indentation");
+    }
+    let marker = ["---", "..."].iter().any(|marker| {
+        text.strip_prefix(marker)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(BLANK))
+    });
+    marker.then_some("a document marker")
+}
+
+/// Whether a line, without its indentation, opens a block scalar, and if so
+/// whether its header has the keep indicator `+`, whose value would change
+/// when holo adds a line after it. A tag or an anchor may come before the
+/// header.
+fn block_scalar(body: &str) -> Option<bool> {
+    if body.starts_with('#') {
+        return None;
+    }
+    let mut value = body;
+    while is_item(value) {
+        value = value[1..].trim_start_matches(BLANK);
+    }
+    if let Some((_, rest)) = split_key(value) {
+        value = rest.trim_start_matches(BLANK);
+    }
+    while value.starts_with(['!', '&']) {
+        let end = value.find(BLANK).unwrap_or(value.len());
+        value = value[end..].trim_start_matches(BLANK);
+    }
+    let head = value.split(BLANK).next()?;
+    head.starts_with(['|', '>']).then(|| head.contains('+'))
+}
+
+/// A problem of a content line in a service's block.
+fn content_problem(body: &str) -> Option<&'static str> {
+    let mut body = body;
+    while is_item(body) {
+        body = body[1..].trim_start_matches(BLANK);
+    }
+    if body.starts_with(['&', '*', '!']) {
+        return Some("an anchor, alias or tag");
+    }
+    let (key, rest) = split_key(body)?;
+    if key == "<<" {
+        return Some("a merge key");
+    }
+    let value = rest.trim_start_matches(BLANK);
+    value
+        .starts_with(['&', '*', '!'])
+        .then_some("an anchor, alias or tag")
+}
+
+/// The key of a key line, decoded, and the text after its colon. `None`
+/// when the line is not a key line.
+fn split_key(body: &str) -> Option<(String, &str)> {
+    let (key, rest) = match body.as_bytes().first()? {
+        b'"' => {
+            let (key, len) = double_quoted(body).ok()?;
+            (key, &body[len..])
+        }
+        b'\'' => {
+            let (key, len) = single_quoted(body)?;
+            (key, &body[len..])
+        }
+        b'-' | b'[' | b'{' | b'&' | b'*' | b'!' | b'?' | b'|' | b'>' | b'#' => return None,
+        _ => {
+            let end = body
+                .match_indices(':')
+                .map(|(at, _)| at)
+                .find(|&at| body[at + 1..].is_empty() || body[at + 1..].starts_with(BLANK))?;
+            (body[..end].trim_end_matches(BLANK).to_owned(), &body[end..])
+        }
+    };
+    let rest = rest.trim_start_matches(BLANK).strip_prefix(':')?;
+    (rest.is_empty() || rest.starts_with(BLANK)).then_some((key, rest))
+}
+
+/// The value after a key's colon, decoded, and the offset in `rest` where
+/// the text after the value, such as a comment, starts.
+fn split_value(rest: &str) -> Result<(Option<String>, usize), &'static str> {
+    let lead = rest.len() - rest.trim_start_matches(BLANK).len();
+    let value = &rest[lead..];
+    let (decoded, len) = match value.as_bytes().first() {
+        None | Some(b'#') => return Ok((None, 0)),
+        Some(b'"') => double_quoted(value)?,
+        Some(b'\'') => single_quoted(value).ok_or("an unterminated quoted value")?,
+        Some(b'|' | b'>') => return Err("a value over several lines"),
+        Some(b'{' | b'[') => return Err("a flow collection"),
+        Some(b'&' | b'*' | b'!') => return Err("an anchor, alias or tag"),
+        Some(_) => {
+            // A comment starts at a `#` after a space or a tab.
+            let end = value
+                .match_indices('#')
+                .map(|(at, _)| at)
+                .find(|&at| value[..at].ends_with(BLANK))
+                .unwrap_or(value.len());
+            let plain = value[..end].trim_end_matches(BLANK);
+            return Ok((None, lead + plain.len()));
+        }
+    };
+    let after = value[len..].trim_start_matches(BLANK);
+    if after.is_empty() || after.starts_with('#') {
+        Ok((Some(decoded), lead + len))
+    } else {
+        Err("text after a quoted value")
+    }
+}
+
+/// A double-quoted scalar at the start of `text`, decoded, and its length.
+fn double_quoted(text: &str) -> Result<(String, usize), &'static str> {
+    let mut decoded = String::new();
+    let mut chars = text.char_indices().skip(1);
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '"' => return Ok((decoded, at + 1)),
+            '\\' => {
+                let (_, escaped) = chars.next().ok_or("an unterminated quoted value")?;
+                decoded.push(unescape(escaped, &mut chars)?);
+            }
+            _ => decoded.push(c),
+        }
+    }
+    Err("an unterminated quoted value")
+}
+
+/// The character of the escape `\\<escaped>` in a double-quoted scalar,
+/// reading the hex digits of `\\x`, `\\u` and `\\U` from `chars`.
+fn unescape(
+    escaped: char,
+    chars: &mut impl Iterator<Item = (usize, char)>,
+) -> Result<char, &'static str> {
+    const UNREADABLE: &str = "an escape that holo can't read";
+    let digits = match escaped {
+        'x' => 2,
+        'u' => 4,
+        'U' => 8,
+        _ => {
+            return Ok(match escaped {
+                '0' => '\0',
+                'a' => '\u{7}',
+                'b' => '\u{8}',
+                't' | '\t' => '\t',
+                'n' => '\n',
+                'v' => '\u{b}',
+                'f' => '\u{c}',
+                'r' => '\r',
+                'e' => '\u{1b}',
+                'N' => '\u{85}',
+                '_' => '\u{a0}',
+                'L' => '\u{2028}',
+                'P' => '\u{2029}',
+                ' ' | '"' | '/' | '\\' => escaped,
+                _ => return Err(UNREADABLE),
+            });
+        }
+    };
+    let hex: String = chars.take(digits).map(|(_, c)| c).collect();
+    let code = (hex.len() == digits && hex.chars().all(|c| c.is_ascii_hexdigit()))
+        .then(|| u32::from_str_radix(&hex, 16).ok())
+        .flatten()
+        .ok_or(UNREADABLE)?;
+    char::from_u32(code).ok_or(UNREADABLE)
+}
+
+/// A single-quoted scalar at the start of `text`, decoded, and its length.
+fn single_quoted(text: &str) -> Option<(String, usize)> {
+    let mut decoded = String::new();
+    let mut chars = text.char_indices().skip(1).peekable();
+    while let Some((at, c)) = chars.next() {
+        if c != '\'' {
+            decoded.push(c);
+        } else if chars.next_if(|&(_, next)| next == '\'').is_some() {
+            decoded.push('\'');
+        } else {
+            return Some((decoded, at + 1));
+        }
+    }
+    None
+}
+
+/// `text` as a double-quoted YAML scalar.
+pub(crate) fn quote(text: &str) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from('"');
+    for c in text.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}') => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn entry_line(indent: usize, key: &str, value: &str) -> String {
+    format!("{}{}: {}", " ".repeat(indent), quote(key), quote(value))
+}
+
+fn set(doc: &Doc<'_>, found: &Found, service: &str, edit: (Map, &str, &str)) -> (String, Applied) {
+    let (map, key, value) = edit;
+    let [service_indent, map_indent, entry_indent] = found.indents;
+    let entry = entry_line(entry_indent, key, value);
+    let map_line = format!("{}{}:", " ".repeat(map_indent), map.key());
+    let change = match (found.services, found.service, &found.map) {
+        (None, ..) => {
+            let service_line = format!("{}{}:", " ".repeat(service_indent), quote(service));
+            Change::Insert(
+                doc.lines.len(),
+                vec!["services:".to_owned(), service_line, map_line, entry],
+            )
+        }
+        (Some(services), None, _) => {
+            let service_line = format!("{}{}:", " ".repeat(service_indent), quote(service));
+            Change::Insert(
+                doc.after_last(services, service_indent),
+                vec![service_line, map_line, entry],
+            )
+        }
+        (_, Some(block), None) => {
+            Change::Insert(doc.after_last(block, map_indent), vec![map_line, entry])
+        }
+        (_, _, Some(map)) => match map.entries.iter().find(|entry| entry.key == key) {
+            Some(old) if old.value.as_deref() == Some(value) => {
+                return (render_same(doc), Applied::Same);
+            }
+            Some(old) => {
+                let suffix = &doc.lines[old.index].text[old.suffix..];
+                Change::Replace(old.index, format!("{entry}{suffix}"))
+            }
+            None => Change::Insert(doc.after_last(map.block, entry_indent), vec![entry]),
+        },
+    };
+    (doc.render(&change), Applied::Set)
+}
+
+fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> (String, Applied) {
+    let Some(map) = &found.map else {
+        return (render_same(doc), Applied::NotSet);
+    };
+    let Some(entry) = map.entries.iter().find(|entry| entry.key == key) else {
+        return (render_same(doc), Applied::NotSet);
+    };
+    let mut lines = vec![entry.index];
+    if map.entries.len() == 1 {
+        lines.push(map.block.header);
+    }
+    (doc.render(&Change::Remove(lines)), Applied::Removed)
+}
+
+fn render_same(doc: &Doc<'_>) -> String {
+    doc.render(&Change::Remove(Vec::new()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn label<'a>(key: &'a str, value: &'a str) -> Edit<'a> {
+        Edit::Set {
+            map: Map::Labels,
+            key,
+            value,
+        }
+    }
+
+    fn unset_label(key: &str) -> Edit<'_> {
+        Edit::Unset {
+            map: Map::Labels,
+            key,
+        }
+    }
+
+    fn edit(text: &str, edits: &[Edit<'_>]) -> String {
+        apply(text, "web", edits).unwrap().0
+    }
+
+    fn refused(text: &str) -> Refused {
+        apply(text, "web", &[label("b", "2")]).unwrap_err()
+    }
+
+    #[test]
+    fn sets_a_label_in_an_empty_file() {
+        assert_eq!(
+            edit("", &[label("holo.ingress", "private")]),
+            "services:\n  \"web\":\n    labels:\n      \"holo.ingress\": \"private\"\n"
+        );
+    }
+
+    #[test]
+    fn sets_a_label_in_the_skeleton() {
+        let skeleton = skeleton("web");
+        let edited = edit(&skeleton, &[label("a", "1")]);
+        assert_eq!(
+            edited,
+            skeleton.replacen(
+                "  \"web\":\n",
+                "  \"web\":\n    labels:\n      \"a\": \"1\"\n",
+                1
+            )
+        );
+    }
+
+    #[test]
+    fn adds_services_after_other_keys_and_a_missing_line_end() {
+        assert_eq!(
+            edit("x-note: \"kept\"", &[label("a", "1")]),
+            "x-note: \"kept\"\nservices:\n  \"web\":\n    labels:\n      \"a\": \"1\"\n"
+        );
+    }
+
+    #[test]
+    fn adds_the_service_after_the_last_one() {
+        let text = "services:\n  db:\n    image: \"x\"\n\n# end\n";
+        assert_eq!(
+            edit(text, &[label("a", "1")]),
+            "services:\n  db:\n    image: \"x\"\n  \"web\":\n    labels:\n      \"a\": \"1\"\n\n# end\n"
+        );
+    }
+
+    #[test]
+    fn adds_the_map_at_the_end_of_the_service() {
+        let text = "services:\n  web:\n    image: \"x\"\n    command: |\n      echo hi\n  # next\n  db: {}\n";
+        assert_eq!(
+            edit(text, &[label("a", "1")]),
+            "services:\n  web:\n    image: \"x\"\n    command: |\n      echo hi\n    labels:\n      \"a\": \"1\"\n  # next\n  db: {}\n"
+        );
+    }
+
+    #[test]
+    fn replaces_a_value_in_place_and_keeps_its_comment() {
+        let text = "services:\n  web:\n    labels:\n      a: \"1\" # why\n      'b': 'it''s' # two\n      c: plain # three\n";
+        let edited = edit(text, &[label("a", "2"), label("b", "3"), label("c", "4")]);
+        assert_eq!(
+            edited,
+            "services:\n  web:\n    labels:\n      \"a\": \"2\" # why\n      \"b\": \"3\" # two\n      \"c\": \"4\" # three\n"
+        );
+    }
+
+    #[test]
+    fn appends_after_the_last_entry_before_comments() {
+        let text = "# top\nservices:\n  \"web\":\n    labels:\n      a: \"1\"\n      # after\n\n    image: \"x\"\n";
+        assert_eq!(
+            edit(text, &[label("b", "2")]),
+            "# top\nservices:\n  \"web\":\n    labels:\n      a: \"1\"\n      \"b\": \"2\"\n      # after\n\n    image: \"x\"\n"
+        );
+    }
+
+    #[test]
+    fn keeps_other_services_and_block_scalars_byte_for_byte() {
+        let text = "services:\n  db:\n    command: >\n      --a\n      --b\n  web:\n    environment:\n      TZ: UTC\n";
+        let edited = apply(
+            text,
+            "web",
+            &[Edit::Set {
+                map: Map::Environment,
+                key: "A",
+                value: "b",
+            }],
+        )
+        .unwrap()
+        .0;
+        assert!(edited.starts_with("services:\n  db:\n    command: >\n      --a\n      --b\n"));
+        assert!(edited.ends_with("      TZ: UTC\n      \"A\": \"b\"\n"));
+    }
+
+    #[test]
+    fn uses_the_step_the_file_uses() {
+        let text = "services:\n    web:\n        image: \"x\"\n";
+        assert_eq!(
+            edit(text, &[label("a", "1")]),
+            "services:\n    web:\n        image: \"x\"\n        labels:\n            \"a\": \"1\"\n"
+        );
+    }
+
+    #[test]
+    fn matches_quoted_and_plain_keys() {
+        let text = "services:\n  'web':\n    labels:\n      \"a.b\": 'x'\n";
+        let (edited, applied) = apply(text, "web", &[label("a.b", "x")]).unwrap();
+        assert_eq!((edited.as_str(), applied), (text, vec![Applied::Same]));
+    }
+
+    #[test]
+    fn quotes_keys_that_look_like_numbers() {
+        assert!(edit("", &[label("001", "x")]).contains("      \"001\": \"x\"\n"));
+    }
+
+    #[test]
+    fn removes_an_entry_and_an_emptied_map() {
+        let text =
+            "services:\n  web:\n    labels:\n      # note\n      a: \"1\"\n    image: \"x\"\n";
+        let (edited, applied) = apply(text, "web", &[unset_label("a")]).unwrap();
+        assert_eq!(
+            edited,
+            "services:\n  web:\n      # note\n    image: \"x\"\n"
+        );
+        assert_eq!(applied, vec![Applied::Removed]);
+
+        let text = "services:\n  web:\n    labels:\n      a: \"1\"\n      b: \"2\"\n";
+        assert_eq!(
+            edit(text, &[unset_label("a")]),
+            "services:\n  web:\n    labels:\n      b: \"2\"\n"
+        );
+    }
+
+    #[test]
+    fn removing_a_missing_key_changes_nothing() {
+        for text in ["", "services:\n  web:\n    labels:\n      a: \"1\"\n"] {
+            let (edited, applied) = apply(text, "web", &[unset_label("b")]).unwrap();
+            assert_eq!((edited.as_str(), applied), (text, vec![Applied::NotSet]));
+        }
+    }
+
+    #[test]
+    fn escapes_values() {
+        assert_eq!(quote("say \"hi\"\\\n${A}"), "\"say \\\"hi\\\"\\\\\\n${A}\"");
+        assert_eq!(quote("\u{7}"), "\"\\u0007\"");
+        let edited = edit("", &[label("note", "say \"hi\"")]);
+        let again = apply(&edited, "web", &[label("note", "say \"hi\"")]).unwrap();
+        assert_eq!(again.1, vec![Applied::Same]);
+    }
+
+    #[test]
+    fn keeps_crlf_line_ends() {
+        let text = "services:\r\n  web:\r\n    labels:\r\n      a: \"1\"\r\n";
+        assert_eq!(
+            edit(text, &[label("a", "2")]),
+            "services:\r\n  web:\r\n    labels:\r\n      \"a\": \"2\"\r\n"
+        );
+    }
+
+    #[test]
+    fn keeps_comment_like_lines_inside_a_block_scalar() {
+        let text = "services:\n  web:\n    command: |\n      echo hi\n      # still the command\n  # next\n";
+        assert_eq!(
+            edit(text, &[label("a", "1")]),
+            "services:\n  web:\n    command: |\n      echo hi\n      # still the command\n    labels:\n      \"a\": \"1\"\n  # next\n"
+        );
+    }
+
+    #[test]
+    fn reads_a_keep_indicator_inside_a_scalar_as_text() {
+        let text = "services:\n  db:\n    command: |\n      line: |+\n  web:\n    image: \"x\"\n";
+        assert!(edit(text, &[label("a", "1")]).ends_with("    labels:\n      \"a\": \"1\"\n"));
+    }
+
+    #[test]
+    fn a_plain_or_empty_value_is_rewritten_as_a_string() {
+        for text in [
+            "services:\n  web:\n    environment:\n      A: 001\n",
+            "services:\n  web:\n    environment:\n      A:\n",
+        ] {
+            let value = if text.contains("001") { "001" } else { "" };
+            let edit = Edit::Set {
+                map: Map::Environment,
+                key: "A",
+                value,
+            };
+            let (edited, applied) = apply(text, "web", &[edit]).unwrap();
+            assert_eq!(applied, vec![Applied::Set], "{text}");
+            assert!(
+                edited.ends_with(&format!("      \"A\": \"{value}\"\n")),
+                "{edited}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_every_escape_it_writes() {
+        let value = "bell\u{7} line\u{2028} \"q\" \\ tab\t";
+        let once = edit("", &[label("a", value)]);
+        let (again, applied) = apply(&once, "web", &[label("a", value)]).unwrap();
+        assert_eq!((again, applied), (once, vec![Applied::Same]));
+
+        let text = "services:\n  web:\n    labels:\n      \"\\u0041\": \"1\"\n";
+        let (edited, applied) = apply(text, "web", &[unset_label("A")]).unwrap();
+        assert_eq!(applied, vec![Applied::Removed]);
+        assert_eq!(edited, "services:\n  web:\n");
+    }
+
+    #[test]
+    fn keeps_tabs_before_a_comment_and_crlf_on_new_lines() {
+        let text = "services:\n  web:\n    labels:\n      a: x\t# keep\n";
+        assert_eq!(
+            edit(text, &[label("a", "y")]),
+            "services:\n  web:\n    labels:\n      \"a\": \"y\"\t# keep\n"
+        );
+        let text = "services:\r\n  web:\r\n    labels:\r\n      a: \"1\"\r\n";
+        assert_eq!(
+            edit(text, &[label("b", "2")]),
+            "services:\r\n  web:\r\n    labels:\r\n      a: \"1\"\r\n      \"b\": \"2\"\r\n"
+        );
+    }
+
+    #[test]
+    fn steps_over_a_list_written_at_its_key() {
+        let text = "include:\n- other.yml\nservices:\n  web:\n    command:\n    - echo\n    image: \"x\"\n";
+        assert_eq!(
+            edit(text, &[label("a", "1")]),
+            format!("{text}    labels:\n      \"a\": \"1\"\n")
+        );
+    }
+
+    #[test]
+    fn refuses_what_it_cannot_edit() {
+        let cases = [
+            (
+                "services:\n  web:\n    labels:\n      - a=1\n",
+                4,
+                "a list instead of a map",
+            ),
+            (
+                "services:\n  web:\n    labels: {a: \"1\"}\n",
+                3,
+                "a value that is not a block map",
+            ),
+            (
+                "services:\n  web:\n    labels: !reset {}\n",
+                3,
+                "an anchor, alias or tag",
+            ),
+            ("services:\n  web:\n    <<: *defaults\n", 3, "a merge key"),
+            (
+                "services:\n  web: &web\n    image: x\n",
+                2,
+                "a value that is not a block map",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: *x\n",
+                4,
+                "an anchor, alias or tag",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: |\n        x\n",
+                4,
+                "a value over several lines",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: \"x\n",
+                4,
+                "an unterminated quoted value",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: x\n        y\n",
+                5,
+                "a value over several lines",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: x\n      a: y\n",
+                5,
+                "a repeated key",
+            ),
+            (
+                "services:\n  web:\n    labels:\n\t a: x\n",
+                4,
+                "a tab in the indentation",
+            ),
+            (
+                "services:\n  web: {}\n---\nservices: {}\n",
+                3,
+                "a document marker",
+            ),
+            (
+                "services:\n  web:\n    command: |+\n      x\n",
+                3,
+                "a block scalar that keeps its trailing lines",
+            ),
+            ("services: {}\n", 1, "a value that is not a block map"),
+            ("services:\n  web:\n  web:\n", 3, "a repeated key"),
+            (
+                "services:\n  web:\n    labels:\n    - a=1\n",
+                4,
+                "a list instead of a map",
+            ),
+            (
+                "services:\n  db:\n    command: |+\n      x\n\n",
+                3,
+                "a block scalar that keeps its trailing lines",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: \"\\q\"\n",
+                4,
+                "an escape that holo can't read",
+            ),
+            (
+                "services:\n  web:\n    labels:\n      a: \"\\u+041\"\n",
+                4,
+                "an escape that holo can't read",
+            ),
+            (
+                "services:\n  db:\n    environment:\n      TEXT: !!str |+\n        x\n\n",
+                4,
+                "a block scalar that keeps its trailing lines",
+            ),
+        ];
+        for (text, line, reason) in cases {
+            assert_eq!(refused(text), Refused { line, reason }, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_refusal_never_holds_the_line() {
+        let err = refused("services:\n  web:\n    labels: \"s3cret\" !x\n");
+        assert!(!err.to_string().contains("s3cret"), "{err}");
+    }
+}

@@ -15,7 +15,7 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates in `templates/`,
-  `managed.rs` reads, checks and safely rewrites the managed files those
+  `managed.rs` reads and checks the managed files those
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
@@ -25,7 +25,10 @@ Cargo workspace; run commands from the repository root.
   `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
-  atomically, and `exec.rs` runs `docker`.
+  atomically and safely replaces the user's files in a service directory
+  (no links followed, owner, mode and ACL kept), `overrides.rs` is
+  `holo docker override`, `local_yaml.rs` edits the `labels` and
+  `environment` of a `compose.local.yml` line by line, and `exec.rs` runs `docker`.
 - `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
   releases from the GitHub API and follows redirects itself, `release.rs`
   parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
