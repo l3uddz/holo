@@ -7,6 +7,7 @@
 
 mod access;
 mod client;
+mod probe;
 mod token;
 mod zones;
 
@@ -15,5 +16,6 @@ mod fake;
 
 pub use crate::access::{App, Backstop, Destination, Policy, Provider, Rule, Scope};
 pub use crate::client::{ApiError, Client};
+pub use crate::probe::{Probe, Prober};
 pub use crate::token::{PERMISSIONS, TOKEN_VAR};
 pub use crate::zones::Zone;
