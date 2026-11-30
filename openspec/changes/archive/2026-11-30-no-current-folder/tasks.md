@@ -35,8 +35,8 @@ Each numbered group is one commit, and each commit must pass `mise run ci` on it
 
 ## 7. Integration
 
-- [ ] 7.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
-- [ ] 7.2 Check that `grep` finds no `--dir`, `--stack`, `--all`, `--port`, `new app `, `new core `, `<stack>:` or relative stack path such as `./base` in `crates/`, `README.md`, `AGENTS.md` and `openspec/specs/`, apart from Compose paths and the tests of refused input. Check that every hint that runs `holo docker up`, `down` or `config` about one stack names it.
+- [x] 7.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
+- [x] 7.2 Check that `grep` finds no `--dir`, `--stack`, `--all`, `--port`, `new app `, `new core `, `<stack>:` or relative stack path such as `./base` in `crates/`, `README.md`, `AGENTS.md` and `openspec/specs/`, apart from Compose paths and the tests of refused input. Check that every hint that runs `holo docker up`, `down` or `config` about one stack names it.
 
 ## Workflow follow-up
 

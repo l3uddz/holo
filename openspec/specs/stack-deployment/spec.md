@@ -146,9 +146,9 @@ Before `up` and `config` run Compose, holo SHALL compare the names of this stack
 
 #### Scenario: Duplicate name
 
-- **GIVEN** this stack has `app/web` and the registered stack `media` has `app/web`
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo warns that `web` also exists in the stack `media`, and deploys the stack
+- **GIVEN** the stack `home` has `app/web` and the registered stack `media` has `app/web`
+- **WHEN** the user runs `holo docker up home`
+- **THEN** holo warns that `web` also exists in the stack `media`, and deploys `home`
 
 ### Requirement: Tunnel routes on up
 
@@ -251,7 +251,7 @@ Before `up`, `down`, or `config` runs Compose for a stack, and only while `docke
 #### Scenario: Every stack is checked
 
 - **GIVEN** two registered stacks and `docker_gid` unset
-- **WHEN** the user runs `holo docker config --all`
+- **WHEN** the user runs `holo docker config`
 - **THEN** holo runs `docker context inspect` once for each stack
 
 ### Requirement: Direct network
@@ -535,22 +535,22 @@ When the stack has bind sources inside `data_dir`, holo SHALL log the step `ensu
 
 ### Requirement: Up on a stack with no services
 
-When a stack has a `core/` or `app/` folder but no service directory and no base `compose.yml`, such as a new stack from `holo stack new`, `holo docker up` SHALL log a `note` line that the stack has no services and that `holo docker down` stops the containers of removed services, run no `docker` command, and exit with success. With `--all`, holo SHALL then go on with the next stack. Any other stack SHALL deploy as before.
+When a stack has a `core/` or `app/` folder but no service directory and no base `compose.yml`, such as a new stack from `holo stack new`, `holo docker up` SHALL log a `note` line that the stack has no services and that `holo docker down <stack>` stops the containers of removed services, run no `docker` command, and exit with success. When it acts on several stacks, holo SHALL then go on with the next one. Any other stack SHALL deploy as before.
 
 #### Scenario: Up on a new stack
 
 - **GIVEN** the registered stack `media` has empty `core/` and `app/` folders
-- **WHEN** the user runs `holo docker up --stack media`
+- **WHEN** the user runs `holo docker up media`
 - **THEN** holo logs that `media` has no services, runs no `docker` command, and exits with success
 
 #### Scenario: Empty directory or all services disabled
 
-- **GIVEN** a directory with no `core/`, `app/` or `compose.yml`, or a stack whose services are all disabled
-- **WHEN** the user runs `holo docker up --dir` on it
+- **GIVEN** a registered stack whose directory is empty because its mount is down, or a registered stack whose services are all disabled
+- **WHEN** the user runs `holo docker up` for it
 - **THEN** holo runs `docker compose … up -d --remove-orphans` as for any stack
 
 #### Scenario: Up on every stack with a new one
 
 - **GIVEN** the registered stacks `edge`, with a service, and `media`, with empty `core/` and `app/` folders
-- **WHEN** the user runs `holo docker up --all`
+- **WHEN** the user runs `holo docker up`
 - **THEN** holo deploys `edge`, notes that `media` has no services, and exits with success

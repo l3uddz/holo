@@ -123,7 +123,7 @@ At the default level and with `-q`, each log line SHALL start with the icon of i
 
 #### Scenario: Numbered next steps
 
-- **WHEN** the user runs `holo docker new core caddy --template caddy`
+- **WHEN** the user runs `holo docker new caddy --template caddy`
 - **THEN** stderr shows a line `· next steps for caddy:` and each numbered step below it indented by four spaces, without an icon
 
 ### Requirement: Colour
