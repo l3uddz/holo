@@ -20,7 +20,7 @@ It SHALL run the read-only checks, then the confirmed changes, then the verifica
 
 #### Scenario: First run on a new host
 
-- **GIVEN** `core/dockflare` was made from the Dockflare template, `public_domain` is `example.com`, `CLOUDFLARE_API_TOKEN` is stored, and no Access application covers `example.com`'s subdomains
+- **GIVEN** `dockflare` was made from the Dockflare template, `public_domain` is `example.com`, `CLOUDFLARE_API_TOKEN` is stored, and no Access application covers `example.com`'s subdomains
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo creates the backstop application for `*.example.com`, writes the route's labels, and deploys the stack
 - **AND** it exits 0 once `https://dockflare.example.com/` redirects to the account's Access login, and Dockflare's new application for `dockflare.example.com` admits exactly `me@example.com`
@@ -90,13 +90,13 @@ The route's hostname SHALL be `<service>.<public_domain>`.
 
 #### Scenario: Service from no template
 
-- **GIVEN** `app/web/compose.yml` has no `# holo-template:` header
+- **GIVEN** `web/compose.yml` has no `# holo-template:` header
 - **WHEN** the user runs `holo docker access web --email me@example.com`
 - **THEN** holo fails with an error that the command works only on an unedited service from the Dockflare template
 
 #### Scenario: Other Dockflare label
 
-- **GIVEN** `core/dockflare/compose.local.yml` sets `dockflare.hostname` or `dockflare.0.hostname`
+- **GIVEN** `dockflare/compose.local.yml` sets `dockflare.hostname` or `dockflare.0.hostname`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
 - **THEN** holo fails with an error that names the label, and says that the command supports only the template's route
 
@@ -405,7 +405,7 @@ The emails are thus stored in the file.
 
 - **GIVEN** the chosen provider has the ID `idp-1`
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
-- **THEN** the `dockflare` service in `core/dockflare/compose.local.yml` has `dockflare.access.custom_rules` set to `[{"name":"holo-owner","decision":"allow","include":[{"email":{"email":"me@example.com"}}]}]`, and `dockflare.access.allowed_idps` set to `idp-1`
+- **THEN** the `dockflare` service in `dockflare/compose.local.yml` has `dockflare.access.custom_rules` set to `[{"name":"holo-owner","decision":"allow","include":[{"email":{"email":"me@example.com"}}]}]`, and `dockflare.access.allowed_idps` set to `idp-1`
 
 ### Requirement: Labels already set
 
@@ -689,7 +689,7 @@ With `--group <id>`, the route labels SHALL be `dockflare.enable` set to `true`,
 #### Scenario: Group labels written
 
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --group sso --yes`
-- **THEN** the `dockflare` service in `core/dockflare/compose.local.yml` has `dockflare.access.groups` set to `sso`, and the three other access labels empty
+- **THEN** the `dockflare` service in `dockflare/compose.local.yml` has `dockflare.access.groups` set to `sso`, and the three other access labels empty
 
 ### Requirement: Check only with a group
 

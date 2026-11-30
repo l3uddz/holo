@@ -60,11 +60,11 @@ A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the insta
 - **A stack holo can't scan**, such as one with a service directory that holo may not enter, is an error for that stack. A registered stack whose directory is missing gives a warning only.
 - holo continues with the other services and stacks, and exits with 1 when any of these errors happened.
 
-**`--check`** prints one line for holo, one for each plugin, and one for each managed template file, and changes nothing. A template file's line is `<stack>/<group>/<name>`, the template and its version, and then `-> <version>`, `up to date`, `edited` or `unknown template`. A file that failed its check shows `failed`, and so does a stack that holo couldn't scan, as `<stack>  failed`. `--check` exits with 1 only for a `failed` line, and doesn't take `--force`. It compares the files with the templates of the holo that runs it, so after an update of holo, `holo update` may still rewrite files that `--check` showed as `up to date`.
+**`--check`** prints one line for holo, one for each plugin, and one for each managed template file, and changes nothing. A template file's line is `<stack>/<name>`, the template and its version, and then `-> <version>`, `up to date`, `edited` or `unknown template`. A file that failed its check shows `failed`, and so does a stack that holo couldn't scan, as `<stack>  failed`. `--check` exits with 1 only for a `failed` line, and doesn't take `--force`. It compares the files with the templates of the holo that runs it, so after an update of holo, `holo update` may still rewrite files that `--check` showed as `up to date`.
 
 ```text
-holo                 0.1.0        up to date
-main/core/dockflare  dockflare 0  -> 1
+holo             0.1.0        up to date
+infra/dockflare  dockflare 0  -> 1
 ```
 
 **Token.** holo talks to the GitHub API itself, over HTTPS with the system's CA certificates. It sends a GitHub token when it finds one, in this order:
@@ -199,16 +199,21 @@ holo env path
 
 ## Docker stacks: `holo docker`
 
-A stack is a directory with service directories under `core/` and `app/`:
+A stack is a directory with one directory per service:
 
 ```text
-stack/
+media/
+├── .holo-stack              # marks the stack, also while it has no service
 ├── compose.yml              # optional: extra shared settings
 ├── .env                     # optional: stack variables
-├── core/<service>/compose.yml
-├── app/<service>/compose.yml
-└── app/<service>/compose.local.yml   # optional: changes for this host
+├── plex/compose.yml
+└── plex/compose.local.yml   # optional: changes for this host
 ```
+
+A directory counts as a service only when it holds a `compose.yml`. holo
+skips hidden directories and `lost+found`. The empty file `.holo-stack` tells
+an empty stack apart from an empty mount point; `holo stack new`,
+`holo stack add` and `holo docker up` write it, and nothing removes it.
 
 | Command | What it does |
 | --- | --- |
@@ -218,7 +223,7 @@ stack/
 | `holo docker ls [<stack>…]` | List services and whether they are enabled |
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
-| `holo docker new [<stack>/]<name> --image <image> [--core] [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template |
+| `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
 | `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
@@ -226,23 +231,23 @@ stack/
 holo works only on registered stacks ([Several stacks](#several-stacks)),
 never on the current folder, so every command works the same from any folder.
 `up`, `down`, `config` and `ls` act on the stacks you name, in that order, or
-on every registered stack when you name none. A `<service>` is its name, such
-as `plex`, or, when the name alone is ambiguous, `app/plex`, `media/plex` or
-`media/app/plex`. holo finds it in whichever registered stack has it.
+on every registered stack when you name none, with the
+[infra stack](#the-infra-stack) first (last for `down`). A `<service>` is its
+name, such as `plex`, or, when two stacks have that name, `media/plex`. holo
+finds it in whichever registered stack has it.
 
 - **Generated files.** holo writes `compose.auto.yml` and
   `compose.auto.labels.yml`, and `compose.auto.ingress.yml` when a service
   gets a tunnel route (see below); keep `compose.auto*.yml` out of version
   control.
   `compose.auto.yml` sets the stack's default network to `docker_network` and
-  includes every enabled service: `core` first, then `app`, each sorted by
-  path in byte order. A regular `.disabled` file in a service directory
+  includes every enabled service, sorted by path in byte order. A regular `.disabled` file in a service directory
   excludes it, and hidden directories are skipped.
 - **Local overrides.** A regular `compose.local.yml` in a service directory
   changes that service on this host without editing its `compose.yml`, for
   example one that came from a template or a shared stack repository. holo
   includes it after `compose.yml` as one entry
-  (`- path: [./app/web/compose.yml, ./app/web/compose.local.yml]`), so
+  (`- path: [./web/compose.yml, ./web/compose.local.yml]`), so
   Compose merges the two with its usual rules for multiple files, where
   `!reset` removes a setting (`labels: !reset {}`) and `!override` replaces
   one. Relative paths in it resolve from the service
@@ -375,7 +380,7 @@ Then run `holo docker up <stack>` to apply the change.
 ### Adding a service: `holo docker new`
 
 `holo docker new whoami --image traefik/whoami:v1.10` creates
-`app/whoami/compose.yml` from holo's opinionated template: the container runs
+`whoami/compose.yml` from holo's opinionated template: the container runs
 as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
 `${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Its hostname is
 `whoami.internal`, the name other containers on the stack's network use to
@@ -386,11 +391,13 @@ only, use a `compose.local.yml` next to it (see local overrides above).
 
 Names must be lowercase DNS labels (letters, digits and `-`, at most 63
 characters, starting and ending with a letter or digit), so `<name>.internal`
-is a valid hostname. An existing service is never overwritten.
+is a valid hostname. `core` and `app` are not allowed, because older holo
+versions used folders of these names. An existing service is never
+overwritten.
 
-When more than one stack is registered, name the stack first:
-`holo docker new media/whoami …`. The service goes to `app/`, or to `core/`
-with `--core`.
+When more than one stack other than `infra` is registered, name the stack
+first: `holo docker new media/whoami …`. Without a name, holo never picks
+`infra`.
 
 Add `--public <port>` or `--private <port>` to give the new service a
 tunnel route on that container port, or `--direct <port>` for a
@@ -402,8 +409,9 @@ Instead of `--image`, `--template <template>` creates the service from a
 built-in template: `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare)),
 `caddy` ([below](#direct-routes-holo-docker-new---template-caddy)) or
 `autoheal` ([below](#autoheal-holo-docker-new---template-autoheal)).
-A template always goes to `core/`, takes no `--public`, `--private` or
-`--direct`, and the same name rules apply.
+These three are infra templates: each makes a host-wide service, which
+goes to the [infra stack](#the-infra-stack). A template takes no `--public`,
+`--private` or `--direct`, and the same name rules apply.
 
 #### Managed template files
 
@@ -441,15 +449,15 @@ existing containers, removes their old networks and then cannot start them.
    no registered stack's names get in the way:
 
    ```sh
-   mkdir -p /tmp/adopt/core
+   mkdir -p /tmp/adopt && touch /tmp/adopt/.holo-stack
    export HOLO_CONFIG=/tmp/adopt/config.toml
    holo config set public_domain example.com   # any domain: the file reads it at deploy time
-   holo stack add /tmp/adopt
+   holo stack add /tmp/adopt --name infra
    holo docker new <name> --template dockflare
    unset HOLO_CONFIG
    ```
 
-3. Copy `/tmp/adopt/core/<name>/compose.yml` over the service's
+3. Copy `/tmp/adopt/<name>/compose.yml` over the service's
    `compose.yml`, then delete `/tmp/adopt`.
 
 `.disabled`, `compose.local.yml`, the service's other files, and its data in
@@ -655,8 +663,8 @@ service name. This marker is how holo knows its own records.
 - its comment is exactly this stack's marker;
 - the service is no longer direct: it has another `holo.ingress`, it is
   disabled, or its directory is removed;
-- no other registered stack has a directory of that name in `core` or
-  `app`, with or without its `compose.yml`;
+- no other registered stack has a directory of that name, with or without
+  its `compose.yml`;
 - this stack has no directory of that name without its `compose.yml`, such
   as one being restored;
 - it is an `A` or `AAAA` record that is not proxied, named
@@ -718,17 +726,15 @@ without direct services, a token without DNS permissions logs only at
   does not check for blocking records;
 - the record of a moved service that is disabled in its new stack, through
   `down`;
-- the records of a stack without a base `compose.yml` whose last service
-  directory is removed: holo sees an empty stack and deletes nothing.
+- the records of a stack without `.holo-stack` and without a base
+  `compose.yml` whose last service directory is removed: holo sees an empty
+  directory, such as a mount point that is down, and deletes nothing. The
+  next `holo docker up` of a stack with a service writes the marker.
 
 holo may also delete a record you still need:
 
 - the record of a service that drops `holo.ingress: direct` but keeps its
-  own `holo.caddy` labels, so Caddy still serves its name;
-- the records of a stack whose `app` (or `core`) directory is an empty
-  mount point while the other one, or a base `compose.yml`, is there: holo
-  sees those services as removed. Mount the directory before `up` or
-  `down`.
+  own `holo.caddy` labels, so Caddy still serves its name.
 
 The first DNS step of `up`, before the containers start, has 10 seconds for
 all its requests: the zone, holo's own records, then a check and maybe a
@@ -829,14 +835,14 @@ Setup:
 **The domain is required.** Dockflare publishes routes under
 `public_domain`, its own UI among them. `holo docker new --template
 dockflare` refuses to create the service until `public_domain` is set. If
-you unset it later, `holo docker up`, `config` and `down` stop for the whole
+you unset it later, `holo docker up`, `config` and `down` stop at the infra
 stack, with a hint that names `holo config set public_domain`.
 
 **The variables are required.** Until `TUNNEL_TOKEN` and `TUNNEL_ID` are both
-stored, `holo docker up`, `config` and `down` stop for the whole stack, with
+stored, `holo docker up`, `config` and `down` stop at the infra stack, with
 a hint that names `holo env set`. If you remove one later, for example while
 replacing a token, `down` stops too. To recover, store any value again with
-`holo env set`, then run `holo docker down <stack>`.
+`holo env set`, then run `holo docker down infra`.
 
 Limits:
 
@@ -1256,30 +1262,83 @@ registered stacks, which you then name:
 
 ```sh
 holo stack new media                # creates <stacks_dir>/media and registers it
-holo stack add base                 # registers <stacks_dir>/base, which exists
+holo stack add tools                # registers <stacks_dir>/tools, which exists
 holo stack add /srv/web --name web  # an absolute path; a relative one is refused
 holo stack ls
 holo stack rm media                 # unregisters; files are left alone
-holo docker up media base           # these stacks, in this order
+holo docker up media tools          # these stacks, in this order
 holo docker down                    # every registered stack
 ```
 
-`stacks_dir` defaults to `~/holo`. `holo stack new` creates the stack with
-empty `core/` and `app/` folders. Its name uses lowercase letters, digits,
-`-` and `_`, because it is also the Compose project name. The names `core`
-and `app` are reserved, because `core/web` names a group. Until the stack
-has a service, `holo docker up` skips it with a note.
+`stacks_dir` defaults to `~/holo`. `holo stack new` creates the stack folder
+with only the marker `.holo-stack`. Its name uses lowercase letters, digits,
+`-` and `_`, because it is also the Compose project name. Until the stack
+has a service, `holo docker up` skips it with a note. `holo stack add` takes a
+folder that has a service, a base `compose.yml` or the marker, and writes the
+marker.
 
 Without a stack name, `up`, `down`, `config` and `ls` run for every
-registered stack in name order, one after another, and stop at the first
-failure. With several stacks, `ls` prints each service as
-`<stack>/<group>/<name>`. Registered stacks are stored in the `[stacks]`
+registered stack, one after another, and stop at the first failure: `infra`
+first (last for `down`), then the others in name order. With several stacks,
+`ls` prints each service as `<stack>/<name>`. Registered stacks are stored in the `[stacks]`
 table of the config file. Stacks share `docker_network`,
 `tunnel_network`, `direct_network` and `data_dir`, so a service name must be unique across
 registered stacks: on a shared network the same name would resolve to both
 containers. `holo docker new` refuses a name that another registered stack
 uses, and `holo docker up` and `config` warn about such names in existing
 stacks.
+
+### The infra stack
+
+The stack named `infra` holds the host-wide services: the ones from the
+`dockflare`, `caddy` and `autoheal` templates, with their helpers such as
+the socket proxies, Redis and cloudflared. Each runs once per host and
+serves every stack.
+
+- `holo docker new <name> --template <template>` puts the service in
+  `infra`. When `infra` is not registered, it creates `<stacks_dir>/infra`
+  and registers it, as `holo stack new infra` does. Naming another stack in
+  the address is refused.
+- A host has one service of each of these templates. A second one is
+  refused, also while the first is disabled.
+- `holo docker up` runs `infra` first, so the tunnel and the proxy run
+  before the apps that use them, and `holo docker down` stops it last.
+- `holo docker up` and `holo docker access` refuse a stack other than
+  `infra` that holds an enabled service from one of these templates, and
+  say how to move it. `holo docker config` warns, and `holo docker down`
+  works as before.
+
+Your apps belong in other stacks. `holo docker new <name> --image <image>`
+never picks `infra` by itself; name it, as in `infra/<name>`, only when you
+mean it.
+
+### Moving to the flat layout and the infra stack
+
+Before this version, services lived in `core/<name>` and `app/<name>`, and
+template services could live in any stack. holo now refuses a stack that
+still has a `core/` or `app/` folder, with a hint to move its services. Move
+each stack once:
+
+1. In each stack, move every service folder from `core/<name>` or
+   `app/<name>` up one level to `<name>`, then remove `core/` and `app/`.
+   The stack keeps its Compose project, so its containers stay.
+2. Run `holo docker down <stack>` for each stack that holds a Dockflare,
+   Caddy or autoheal service. Do this before you move those folders, because
+   their containers and networks have fixed names.
+3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal
+   folders into `<stacks_dir>/infra/`. Unregister a stack that is now empty
+   with `holo stack rm`.
+4. Run `holo update`, which rewrites the template files, then
+   `holo docker up`. It starts `infra` first and writes `.holo-stack` into
+   the stacks that lack it.
+
+Data in `data_dir`, `compose.local.yml` overrides, container names and
+networks stay the same, and no DNS record changes. Compose recreates a
+container whose configuration names a path relative to its service folder.
+The Dockflare Redis container starts with a new anonymous volume, which
+holds only a cache; the old one stays. `docker volume ls -f dangling=true`
+lists it among any other unused volumes: remove only that one, with
+`docker volume rm <id>`.
 
 ### Adopting an existing stack
 

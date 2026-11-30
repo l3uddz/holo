@@ -173,10 +173,7 @@ mod tests {
 
     #[test]
     fn renders_network_and_enabled_includes_in_order() {
-        let (tmp, stack) = stack_with(
-            &["core/redis", "core/cloudflared", "app/plex", "app/dozzle"],
-            &["app/plex"],
-        );
+        let (tmp, stack) = stack_with(&["redis", "cloudflared", "plex", "dozzle"], &["plex"]);
 
         let ids: Vec<String> = generate(&stack, "holo")
             .unwrap()
@@ -184,19 +181,19 @@ mod tests {
             .map(Service::id)
             .collect();
 
-        assert_eq!(ids, ["core/cloudflared", "core/redis", "app/dozzle"]);
+        assert_eq!(ids, ["cloudflared", "dozzle", "redis"]);
         assert_eq!(
             fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
             format!(
                 "{HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
-                 include:\n  - ./core/cloudflared/compose.yml\n  - ./core/redis/compose.yml\n  - ./app/dozzle/compose.yml\n"
+                 include:\n  - ./cloudflared/compose.yml\n  - ./dozzle/compose.yml\n  - ./redis/compose.yml\n"
             )
         );
     }
 
     #[test]
     fn renders_only_the_network_when_nothing_is_enabled() {
-        let (tmp, stack) = stack_with(&["app/plex"], &["app/plex"]);
+        let (tmp, stack) = stack_with(&["plex"], &["plex"]);
 
         assert!(generate(&stack, "edge").unwrap().is_empty());
         assert_eq!(
@@ -207,9 +204,9 @@ mod tests {
 
     #[test]
     fn includes_a_local_override_after_the_service_file() {
-        let (tmp, stack) = stack_with(&["core/redis", "app/web", "app/off"], &["app/off"]);
-        fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
-        fs::write(tmp.path().join("app/off").join(LOCAL_FILE), "").unwrap();
+        let (tmp, stack) = stack_with(&["redis", "web", "off"], &["off"]);
+        fs::write(tmp.path().join("web").join(LOCAL_FILE), "").unwrap();
+        fs::write(tmp.path().join("off").join(LOCAL_FILE), "").unwrap();
 
         generate(&stack, "holo").unwrap();
 
@@ -217,8 +214,8 @@ mod tests {
             fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
             format!(
                 "{HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
-                 include:\n  - ./core/redis/compose.yml\n  \
-                 - path:\n      - \"./app/web/compose.yml\"\n      - \"./app/web/compose.local.yml\"\n"
+                 include:\n  - ./redis/compose.yml\n  \
+                 - path:\n      - \"./web/compose.yml\"\n      - \"./web/compose.local.yml\"\n"
             )
         );
     }
@@ -254,7 +251,7 @@ mod tests {
 
     #[test]
     fn command_layers_an_existing_base_file_first() {
-        let (tmp, stack) = stack_with(&["core/redis"], &[]);
+        let (tmp, stack) = stack_with(&["redis"], &[]);
         assert_eq!(
             command(&stack, ["up", "-d"]).to_string(),
             "docker compose -f compose.auto.yml up -d"

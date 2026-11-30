@@ -18,8 +18,10 @@ Cargo workspace; run commands from the repository root.
   `src/save.rs` saves either file through a new temporary file.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the registered stacks a command acts on (named as words, or every one),
-  `address.rs` finds a service by its address (`name`, `group/name`,
-  `stack/name`, `stack/group/name`) across registered stacks, `stacks.rs` is
+  `address.rs` finds a service by its address (`name` or `stack/name`)
+  across registered stacks, `infra.rs` is the infra stack (the fixed stack
+  `infra` for the infra templates: where `new` puts them, one per host, and
+  the refusal of `up` outside it), `stacks.rs` is
   the `holo stack` registry command (`new` creates a stack in `stacks_dir`), `scaffold.rs` is `holo docker new`, with its built-in templates (`dockflare`, `caddy` and `autoheal`) in `templates/`,
   `managed.rs` reads and checks the managed files those
   templates make (the `# holo-template:` header), `upgrade.rs` is the
@@ -100,14 +102,14 @@ crate only when a command or a shared concern needs one.
 
 ## Compatibility
 
-Existing stacks that use the `core/*` and `app/*` layout must keep deploying
-the same way once their preferences match (for example `docker_network` set to
-the network they already use). Keep these stable, and change them only with a
-migration note in the README:
+Existing stacks in the flat layout (`<stack>/<service>/compose.yml`) must
+keep deploying the same way once their preferences match (for example
+`docker_network` set to the network they already use). Keep these stable, and
+change them only with a migration note in the README:
 
-- the stack layout, the `.disabled` marker, the per-service
-  `compose.local.yml` override, and include order (`core` then `app`, byte
-  order by path), pinned by the tests in `compose.rs` and `stack.rs`;
+- the stack layout, the `.holo-stack` marker, the `.disabled` marker, the
+  per-service `compose.local.yml` override, and include order (byte order by
+  path), pinned by the tests in `compose.rs` and `stack.rs`;
 - `docker compose` running from the stack root with `[-f compose.yml]
   -f compose.auto.yml`, so the project name stays the same;
 - holo only adding `HOLO_*` variables and the variables the user stored with
@@ -115,6 +117,10 @@ migration note in the README:
 
 Behavior that differs between stacks belongs in a `holo config` preference,
 not in hard-coded values.
+
+Every template states in `Template::is_infra` whether it makes a host-wide
+service, which goes to the infra stack once per host. A new template must
+choose, and only a host-wide controller is an infra template.
 
 `holo update` rewrites managed template files on every host. Any change to a
 file in `crates/holo-docker/src/templates/` must raise that template's

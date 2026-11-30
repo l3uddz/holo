@@ -28,6 +28,7 @@ use crate::address::{self, Address, Found};
 use crate::compose;
 use crate::deploy::Deployment;
 use crate::dockflare_state;
+use crate::infra;
 use crate::managed;
 use crate::overrides::{self, LabelWrite, Restored};
 use crate::stack::{Service, Stack};
@@ -139,6 +140,7 @@ fn checks<'a>(config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
         stack,
         service,
     } = address::find(config, &Address::parse(options.service)?)?;
+    infra::check(&stack_name, &stack)?;
     check_service(&service)?;
     let public_domain = config
         .get(Key::PublicDomain)

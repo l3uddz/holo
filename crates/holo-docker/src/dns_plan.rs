@@ -275,7 +275,7 @@ pub(crate) struct Ownership<'a> {
     /// The services labelled `holo.ingress: direct` in the active
     /// configuration; empty on `down`.
     pub(crate) active_direct: &'a BTreeSet<String>,
-    /// The stack's own directories in `core` and `app` that hold no
+    /// The stack's own directories in its root that hold no
     /// `compose.yml`, such as one being restored, when the stack itself
     /// could be read strictly.
     pub(crate) own: Result<&'a BTreeSet<String>, String>,

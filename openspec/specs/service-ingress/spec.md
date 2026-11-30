@@ -24,7 +24,7 @@ A service SHALL ask for a route with the label `holo.ingress` set to `public`, `
 
 #### Scenario: Route turned off on one host
 
-- **GIVEN** `app/web/compose.yml` sets `holo.ingress: public`, and `app/web/compose.local.yml` sets `holo.ingress: none`
+- **GIVEN** `web/compose.yml` sets `holo.ingress: public`, and `web/compose.local.yml` sets `holo.ingress: none`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo wires no route for `web` and logs no warning for it
 

@@ -8,9 +8,12 @@
 # true. While that preference is set, holo adds the label to every service
 # that does not set it itself.
 #
-# Before `holo docker up`:
+# holo keeps this service in the infra stack, with the other host-wide
+# services that serve every stack, and starts that stack first.
+#
+# Before `holo docker up infra`:
 #   1. Run `holo config set autoheal_label autoheal`. Then `holo docker up`
-#      of each stack recreates its containers with the label. Unsetting or
+#      recreates the containers of every stack with the label. Unsetting or
 #      renaming the label recreates them again.
 #   2. To keep a service out, set its label to false:
 #      holo docker override <service> --label autoheal=false

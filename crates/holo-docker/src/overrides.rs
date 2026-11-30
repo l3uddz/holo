@@ -198,7 +198,7 @@ struct Override<'a> {
     stack: &'a Stack,
     config: &'a Config,
     service: &'a Service,
-    /// The service's full id, `<stack>/<group>/<name>`.
+    /// The service's full id, `<stack>/<name>`.
     id: String,
     /// The stack's registered name.
     stack_name: &'a str,

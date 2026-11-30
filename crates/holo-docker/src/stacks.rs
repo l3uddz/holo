@@ -11,14 +11,16 @@ use holo_config::Config;
 use holo_log::{done, note};
 use tracing::debug;
 
-use crate::stack::{Group, SERVICE_FILE, Stack, clean};
+use crate::stack::{MARKER, SERVICE_FILE, Stack, clean, is_skipped};
 
-/// Service directory names of every registered stack other than `stack`,
-/// each mapped to the registered name of the stack that has it. Stacks share
-/// `docker_network` and `tunnel_network`, so a service name must be unique
-/// across them. A registered stack that cannot be read is skipped.
-pub(crate) fn services_elsewhere(config: &Config, stack: &Stack) -> BTreeMap<String, String> {
-    let here = stack.root().canonicalize().ok();
+/// Service directory names of every registered stack other than the one at
+/// `here`, each mapped to the registered name of the stack that has it.
+/// Stacks share `docker_network` and `tunnel_network`, so a service name
+/// must be unique across them. A registered stack that cannot be read is
+/// skipped. Without `here`, such as for a stack not created yet, every
+/// registered stack counts.
+pub(crate) fn services_elsewhere(config: &Config, here: Option<&Path>) -> BTreeMap<String, String> {
+    let here = here.and_then(|path| path.canonicalize().ok());
     let mut names = BTreeMap::new();
     for (stack_name, path) in config.stacks() {
         if path.canonicalize().ok() == here && here.is_some() {
@@ -97,24 +99,23 @@ fn dir_name(path: &Path) -> String {
 }
 
 /// The service directory names of the stack at `path`, read strictly. A
-/// stack that is missing, has an entry holo cannot read, or has no service,
-/// no group directory and no base `compose.yml`, such as an empty mount
-/// point, cannot be read. A directory in `core` or `app` counts also without its
-/// `compose.yml`, such as one that is being restored.
+/// stack that is missing, has the old layout, has an entry holo cannot
+/// read, or is no stack, such as an empty mount point, cannot be read. A
+/// directory in the root counts also without its `compose.yml`, such as one
+/// that is being restored.
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let stack = Stack::open(path).map_err(drop)?;
     let mut names = readable_services(&stack).ok_or(())?;
-    names.extend(group_dirs(stack.root())?.into_iter().map(|(name, _)| name));
+    names.extend(root_dirs(stack.root())?.into_iter().map(|(name, _)| name));
     Ok(names)
 }
 
-/// The directories in `core` and `app` of `stack` that hold no
-/// `compose.yml`, or `None` when the stack cannot be read strictly or is
-/// empty.
+/// The directories in the root of `stack` that hold no `compose.yml`, or
+/// `None` when the stack cannot be read strictly or is no stack.
 pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
     readable_services(stack)?;
     let mut unfinished = BTreeSet::new();
-    for (name, dir) in group_dirs(stack.root()).ok()? {
+    for (name, dir) in root_dirs(stack.root()).ok()? {
         if !fs::exists(dir.join(SERVICE_FILE)).ok()? {
             unfinished.insert(name);
         }
@@ -122,32 +123,21 @@ pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
     Some(unfinished)
 }
 
-/// The names and paths of the visible directories in the group directories
-/// of the stack at `root`. Any entry that cannot be read is an error.
-fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
+/// The names and paths of the directories in the stack root that holo does
+/// not skip. Any entry that cannot be read is an error.
+fn root_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
     let mut names = Vec::new();
-    for group in Group::ALL {
-        let entries = match fs::read_dir(root.join(group.as_str())) {
-            Ok(entries) => entries,
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return Err(()),
-        };
-        for entry in entries {
-            let entry = entry.map_err(drop)?;
-            let name = entry.file_name().into_string().map_err(drop)?;
-            let path = entry.path();
-            // Follows a link, so a link whose target cannot be read, such
-            // as one on a mount that is down, is an error.
-            if !name.starts_with('.') && fs::metadata(&path).map_err(drop)?.is_dir() {
-                names.push((name, path));
-            }
+    for entry in fs::read_dir(root).map_err(drop)? {
+        let entry = entry.map_err(drop)?;
+        let name = entry.file_name().into_string().map_err(drop)?;
+        if is_skipped(&name) {
+            continue;
+        }
+        let path = entry.path();
+        // Follows a link, so a link whose target cannot be read, such as
+        // one on a mount that is down, is an error.
+        if fs::metadata(&path).map_err(drop)?.is_dir() {
+            names.push((name, path));
         }
     }
     Ok(names)
@@ -155,7 +145,7 @@ fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
 
 /// The service directory names of `stack`, or `None` when it cannot be read
 /// strictly or is not a stack, such as an empty mount point. A new stack
-/// with only its group directories has none.
+/// with only its marker has none.
 pub(crate) fn readable_services(stack: &Stack) -> Option<Vec<String>> {
     let services = stack.services_strictly().ok()?;
     if services.is_empty() && !stack.is_stack() {
@@ -221,27 +211,33 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
 /// The error when `stacks_dir` has no value.
 const NO_STACKS_DIR: &str = "stacks_dir has no value because HOME is not set; set it with `holo config set stacks_dir <dir>`";
 
-/// Creates the stack `name` in `stacks_dir`, with empty group directories,
-/// and registers it. It never uses an existing path, and leaves no stack
-/// directory behind when it fails.
+/// `holo stack new`: creates and registers the stack `name`, and says how
+/// to add a service.
 fn new_stack(config: &mut Config, name: &str) -> Result<()> {
-    check_new_name(name)?;
-    check_reserved(name)?;
-    let home = config.stacks_dir().context(NO_STACKS_DIR)?;
-    check_free(config, name)?;
-    let path = home.join(name);
-    fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
-    let created = create_stack_dirs(&path, name)?;
-    if let Err(err) = config.add_stack(name, &path) {
-        remove_created(&created);
-        return Err(err);
-    }
+    let path = create(config, name)?;
     done!(
         "created and registered stack `{name}` at {}",
         path.display()
     );
     note!("add a service with `holo docker new {name}/<service> --image <image>`");
     Ok(())
+}
+
+/// Creates the stack `name` in `stacks_dir`, with its marker, registers it
+/// and returns its path. It never uses an existing path, and leaves no
+/// stack directory behind when it fails.
+pub(crate) fn create(config: &mut Config, name: &str) -> Result<PathBuf> {
+    check_new_name(name)?;
+    let home = config.stacks_dir().context(NO_STACKS_DIR)?;
+    check_free(config, name)?;
+    let path = home.join(name);
+    fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
+    create_stack_dir(&path, name)?;
+    if let Err(err) = config.add_stack(name, &path) {
+        remove_created(&path);
+        return Err(err);
+    }
+    Ok(path)
 }
 
 /// A new stack's name is its directory name, and so its Compose project:
@@ -254,16 +250,6 @@ fn check_new_name(name: &str) -> Result<()> {
         chars.next().is_some_and(allowed) && chars.all(|c| allowed(c) || matches!(c, '-' | '_')),
         "stack name `{name}` must start with a lowercase letter or digit and use only lowercase \
          letters, digits, '-' and '_'"
-    );
-    Ok(())
-}
-
-/// A stack may not be named after a group: the service address
-/// `core/<name>` or `app/<name>` names a group.
-fn check_reserved(name: &str) -> Result<()> {
-    ensure!(
-        Group::ALL.iter().all(|group| group.as_str() != name),
-        "the stack name `{name}` is reserved for the service group; choose another name"
     );
     Ok(())
 }
@@ -288,9 +274,9 @@ fn check_free(config: &Config, name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Creates `path` and its group directories, and returns them in the
-/// order they were made. `path` must not exist yet, not even as a link.
-fn create_stack_dirs(path: &Path, name: &str) -> Result<Vec<PathBuf>> {
+/// Creates `path` with its marker. `path` must not exist yet, not even as
+/// a link.
+fn create_stack_dir(path: &Path, name: &str) -> Result<()> {
     fs::create_dir(path).map_err(|err| match err.kind() {
         io::ErrorKind::AlreadyExists => anyhow!(
             "{} already exists; to register a stack that is there, run `holo stack add {name}`",
@@ -298,26 +284,24 @@ fn create_stack_dirs(path: &Path, name: &str) -> Result<Vec<PathBuf>> {
         ),
         _ => anyhow!(err).context(format!("failed to create {}", path.display())),
     })?;
-    let mut created = vec![path.to_path_buf()];
-    for group in Group::ALL {
-        let dir = path.join(group.as_str());
-        if let Err(err) = fs::create_dir(&dir) {
-            remove_created(&created);
-            return Err(err).with_context(|| format!("failed to create {}", dir.display()));
-        }
-        created.push(dir);
+    let marker = path.join(MARKER);
+    if let Err(err) = fs::write(&marker, "") {
+        remove_created(path);
+        return Err(err).with_context(|| format!("failed to create {}", marker.display()));
     }
-    Ok(created)
+    Ok(())
 }
 
-/// Removes the empty directories that `holo stack new` created, newest
-/// first. Never removes anything else, so a directory that is no longer
+/// Removes the marker and the stack directory that `holo stack new`
+/// created. Never removes anything else, so a directory that is no longer
 /// empty stays.
-fn remove_created(created: &[PathBuf]) {
-    for dir in created.iter().rev() {
-        if let Err(err) = fs::remove_dir(dir) {
-            debug!("could not remove {}: {err}", dir.display());
-        }
+fn remove_created(path: &Path) {
+    let marker = path.join(MARKER);
+    if let Err(err) = fs::remove_file(&marker) {
+        debug!("could not remove {}: {err}", marker.display());
+    }
+    if let Err(err) = fs::remove_dir(path) {
+        debug!("could not remove {}: {err}", path.display());
     }
 }
 
@@ -351,12 +335,13 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
     let stack = Stack::open(&path)?;
     ensure!(
         stack.is_stack(),
-        "{} is not a stack: it has no core/ or app/ folder and no compose.yml",
+        "{} is not a stack: it has no service, no compose.yml and no {MARKER}; to start a new \
+         stack there, remove the empty folder and run `holo stack new <name>`",
         stack.root().display()
     );
 
     let path = stack.root().to_path_buf();
-    if let Some(enclosing) = enclosing_stack(&path) {
+    if let Some(enclosing) = enclosing_stack(config, &path) {
         bail!(
             "{} is a service of the stack at {}; register that stack instead",
             path.display(),
@@ -367,22 +352,27 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
-    check_reserved(&name)?;
     config.add_stack(&name, &path)?;
+    stack.mark()?;
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
 }
 
-/// The stack `path` is a service directory of, if any: its parent is a
-/// group directory of a stack.
-fn enclosing_stack(path: &Path) -> Option<&Path> {
-    let group = path.parent()?;
-    let is_group = Group::ALL
-        .iter()
-        .any(|g| group.file_name() == Some(g.as_str().as_ref()));
-    let root = group.parent()?;
-    let stack = Stack::open(root).ok()?;
-    (is_group && !stack.services().ok()?.is_empty()).then_some(root)
+/// The stack `path` is a service directory of, if any: `path` holds a
+/// `compose.yml`, and its parent is a registered stack or holds the marker.
+/// A parent that merely has services is no sign, because a stack with a
+/// base `compose.yml` in `stacks_dir` would make `stacks_dir` look like one.
+fn enclosing_stack<'a>(config: &Config, path: &'a Path) -> Option<&'a Path> {
+    let parent = path.parent()?;
+    if !path.join(SERVICE_FILE).is_file() {
+        return None;
+    }
+    let canonical = parent.canonicalize().ok();
+    let registered = config
+        .stacks()
+        .values()
+        .any(|stack| canonical.is_some() && stack.canonicalize().ok() == canonical);
+    (registered || parent.join(MARKER).is_file()).then_some(parent)
 }
 
 fn list(config: &Config) -> Result<()> {
@@ -434,7 +424,7 @@ mod tests {
 
     #[test]
     fn registry_maps_services_to_directory_names() {
-        let tmp = tree(&["here/app/web", "srv/media/app/plex"]);
+        let tmp = tree(&["here/web", "srv/media/plex"]);
         let config = config_with(&tmp, &[("here", "here"), ("home", "srv/media")]);
         let found = registry(&config, &located(&tmp, "here"), "here");
         assert!(!found.clash);
@@ -446,22 +436,22 @@ mod tests {
 
     #[test]
     fn registry_cannot_read_missing_or_empty_stacks() {
-        let tmp = tree(&["here/app/web", "gone/app/x"]);
+        let tmp = tree(&["here/web", "gone/x"]);
         let config = config_with(&tmp, &[("here", "here"), ("gone", "gone")]);
         fs::remove_dir_all(tmp.path().join("gone")).unwrap();
         let found = registry(&config, &located(&tmp, "here"), "here");
         assert_eq!(found.elsewhere, Err("gone".to_owned()));
 
-        let tmp = tree(&["here/app/web", "empty/app/x"]);
+        let tmp = tree(&["here/web", "empty/x"]);
         let config = config_with(&tmp, &[("here", "here"), ("empty", "empty")]);
-        fs::remove_dir_all(tmp.path().join("empty/app")).unwrap();
+        fs::remove_dir_all(tmp.path().join("empty/x")).unwrap();
         let found = registry(&config, &located(&tmp, "here"), "here");
         assert_eq!(found.elsewhere, Err("empty".to_owned()));
     }
 
     #[test]
     fn registry_sees_another_stack_with_this_name() {
-        let tmp = tree(&["one/media/app/a", "two/media/app/b"]);
+        let tmp = tree(&["one/media/a", "two/media/b"]);
         let config = config_with(&tmp, &[("media", "one/media")]);
         assert!(registry(&config, &located(&tmp, "two/media"), "media").clash);
         assert!(!registry(&config, &located(&tmp, "one/media"), "media").clash);
@@ -469,7 +459,7 @@ mod tests {
 
     #[test]
     fn registry_sees_a_missing_stack_with_this_name() {
-        let tmp = tree(&["one/media/app/a", "two/media/app/b"]);
+        let tmp = tree(&["one/media/a", "two/media/b"]);
         let config = config_with(&tmp, &[("media", "one/media")]);
         fs::remove_dir_all(tmp.path().join("one")).unwrap();
         assert!(registry(&config, &located(&tmp, "two/media"), "media").clash);
@@ -478,7 +468,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn registry_compares_link_and_target_names() {
-        let tmp = tree(&["data/media/app/a", "other/media/app/b", "here/app/c"]);
+        let tmp = tree(&["data/media/a", "other/media/b", "here/c"]);
         std::os::unix::fs::symlink(tmp.path().join("data/media"), tmp.path().join("link")).unwrap();
         let config = config_with(&tmp, &[("link", "link")]);
         // A registered link whose target has the name.
@@ -493,9 +483,10 @@ mod tests {
 
     #[test]
     fn a_service_directory_without_its_file_still_counts_elsewhere() {
-        let tmp = tree(&["here/app/web", "there/app/db"]);
-        fs::create_dir_all(tmp.path().join("there/app/plex")).unwrap();
-        fs::create_dir_all(tmp.path().join("there/app/.hidden")).unwrap();
+        let tmp = tree(&["here/web", "there/db"]);
+        fs::create_dir_all(tmp.path().join("there/plex")).unwrap();
+        fs::create_dir_all(tmp.path().join("there/.hidden")).unwrap();
+        fs::create_dir_all(tmp.path().join("there/lost+found")).unwrap();
         let config = config_with(&tmp, &[("here", "here"), ("there", "there")]);
         let found = registry(&config, &located(&tmp, "here"), "here");
         let names: Vec<String> = found.elsewhere.unwrap().into_keys().collect();
@@ -504,30 +495,41 @@ mod tests {
 
     #[test]
     fn unfinished_services_are_directories_without_their_file() {
-        let tmp = tree(&["s/app/web"]);
-        fs::create_dir_all(tmp.path().join("s/core/plex")).unwrap();
-        fs::write(tmp.path().join("s/app/notes.txt"), "").unwrap();
-        let found = unfinished_services(&located(&tmp, "s")).unwrap();
-        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
-        // A complete directory of the same name in the other group does
-        // not hide it.
-        fs::create_dir_all(tmp.path().join("s/app/plex")).unwrap();
-        fs::write(tmp.path().join("s/app/plex/compose.yml"), "services: {}\n").unwrap();
+        let tmp = tree(&["s/web"]);
+        fs::create_dir_all(tmp.path().join("s/plex")).unwrap();
+        fs::create_dir_all(tmp.path().join("s/.git")).unwrap();
+        fs::write(tmp.path().join("s/notes.txt"), "").unwrap();
         let found = unfinished_services(&located(&tmp, "s")).unwrap();
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
     }
 
     #[test]
     fn a_broken_link_in_a_group_is_unreadable() {
-        let tmp = tree(&["s/app/web"]);
-        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app/plex")).unwrap();
+        let tmp = tree(&["s/web"]);
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/plex")).unwrap();
         assert_eq!(unfinished_services(&located(&tmp, "s")), None);
     }
 
+    #[cfg(unix)]
     #[test]
-    fn a_new_stack_with_only_group_directories_is_readable() {
+    fn a_lost_found_holo_may_not_enter_is_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tree(&["s/web"]);
+        let lost = tmp.path().join("s/lost+found");
+        fs::create_dir(&lost).unwrap();
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = unfinished_services(&located(&tmp, "s"));
+        let readable = readable_services(&located(&tmp, "s"));
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found, Some(BTreeSet::new()));
+        assert_eq!(readable, Some(vec!["web".to_owned()]));
+    }
+
+    #[test]
+    fn a_new_stack_with_only_its_marker_is_readable() {
         let tmp = TempDir::new().unwrap();
-        fs::create_dir_all(tmp.path().join("s/app")).unwrap();
+        fs::create_dir_all(tmp.path().join("s")).unwrap();
+        fs::write(tmp.path().join("s").join(MARKER), "").unwrap();
         assert_eq!(readable_services(&located(&tmp, "s")), Some(Vec::new()));
         assert_eq!(
             unfinished_services(&located(&tmp, "s")),
@@ -539,18 +541,29 @@ mod tests {
     }
 
     #[test]
-    fn a_group_directory_link_to_nothing_is_not_a_stack() {
+    fn a_link_to_nothing_alone_is_not_a_stack() {
         let tmp = TempDir::new().unwrap();
         fs::create_dir_all(tmp.path().join("s")).unwrap();
-        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/plex")).unwrap();
         assert_eq!(readable_services(&located(&tmp, "s")), None);
     }
 
     #[test]
+    fn an_old_stack_cannot_be_read() {
+        let tmp = tree(&["here/web"]);
+        let old = tmp.path().join("old").join("app").join("plex");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("compose.yml"), "services: {}\n").unwrap();
+        let config = config_with(&tmp, &[("here", "here"), ("old", "old")]);
+        let found = registry(&config, &located(&tmp, "here"), "here");
+        assert_eq!(found.elsewhere, Err("old".to_owned()));
+    }
+
+    #[test]
     fn registry_reads_a_new_stack_as_one_without_services() {
-        let tmp = tree(&["here/app/web"]);
-        fs::create_dir_all(tmp.path().join("media/core")).unwrap();
-        fs::create_dir_all(tmp.path().join("media/app")).unwrap();
+        let tmp = tree(&["here/web"]);
+        fs::create_dir_all(tmp.path().join("media")).unwrap();
+        fs::write(tmp.path().join("media").join(MARKER), "").unwrap();
         let config = config_with(&tmp, &[("here", "here"), ("media", "media")]);
         let found = registry(&config, &located(&tmp, "here"), "here");
         assert_eq!(found.elsewhere, Ok(BTreeMap::new()));
@@ -578,22 +591,26 @@ mod tests {
 
     #[test]
     fn stack_dirs_are_new_and_a_failed_registration_removes_them() {
-        let tmp = tree(&["one/media/app/web"]);
+        let tmp = tree(&["one/media/web"]);
         let path = tmp.path().join("home/media");
         fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let created = create_stack_dirs(&path, "media").unwrap();
-        assert_eq!(created, [path.clone(), path.join("core"), path.join("app")]);
+        create_stack_dir(&path, "media").unwrap();
+        let entries: Vec<_> = fs::read_dir(&path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, [MARKER]);
         // Another stack with the directory name won the race.
         let mut config = config_with(&tmp, &[("media", "one/media")]);
         assert!(config.add_stack("other", &path).is_err());
-        remove_created(&created);
+        remove_created(&path);
         assert!(!path.exists());
         assert!(path.parent().unwrap().is_dir());
     }
 
     #[test]
     fn new_stack_removes_its_folders_when_another_command_registered_the_name() {
-        let tmp = tree(&["srv/media/app/web"]);
+        let tmp = tree(&["srv/media/web"]);
         let home = tmp.path().join("home");
         let mut first = config_with(&tmp, &[]);
         first
@@ -620,35 +637,53 @@ mod tests {
         fs::write(tmp.path().join("file"), "").unwrap();
         std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("link")).unwrap();
         for name in ["dir", "file", "link"] {
-            let err = create_stack_dirs(&tmp.path().join(name), name).unwrap_err();
+            let err = create_stack_dir(&tmp.path().join(name), name).unwrap_err();
             assert!(
                 format!("{err:#}").contains("already exists"),
                 "{name}: {err:#}"
             );
         }
         assert!(!tmp.path().join("gone").exists());
-        assert!(!tmp.path().join("dir/core").exists());
+        assert!(!tmp.path().join("dir").join(MARKER).exists());
     }
 
     #[test]
     fn removing_created_dirs_keeps_one_that_is_no_longer_empty() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("media");
-        let created = create_stack_dirs(&path, "media").unwrap();
-        fs::write(path.join("app/notes"), "").unwrap();
-        remove_created(&created);
-        assert!(path.join("app/notes").is_file());
-        assert!(!path.join("core").exists());
+        create_stack_dir(&path, "media").unwrap();
+        fs::write(path.join("notes"), "").unwrap();
+        remove_created(&path);
+        assert!(path.join("notes").is_file());
+        assert!(!path.join(MARKER).exists());
+    }
+
+    #[test]
+    fn a_service_folder_is_one_of_a_registered_or_marked_stack() {
+        let tmp = tree(&["srv/stack/plex", "home/infra/caddy"]);
+        fs::write(tmp.path().join("home/infra/compose.yml"), "").unwrap();
+        let plex = tmp.path().join("srv/stack/plex");
+        let infra = tmp.path().join("home/infra");
+        // Neither parent is registered or marked: a base file in a stack of
+        // `stacks_dir` must not make `stacks_dir` a stack.
+        let config = config_with(&tmp, &[]);
+        assert_eq!(enclosing_stack(&config, &infra), None);
+        assert_eq!(enclosing_stack(&config, &plex), None);
+        let config = config_with(&tmp, &[("stack", "srv/stack")]);
+        let stack = tmp.path().join("srv/stack");
+        assert_eq!(enclosing_stack(&config, &plex), Some(stack.as_path()));
+        fs::write(tmp.path().join("home").join(MARKER), "").unwrap();
+        assert!(enclosing_stack(&config, &infra).is_some());
     }
 
     #[test]
     fn readable_services_needs_a_service_or_a_base_file() {
-        let tmp = tree(&["s/app/web"]);
+        let tmp = tree(&["s/web"]);
         assert_eq!(
             readable_services(&located(&tmp, "s")),
             Some(vec!["web".to_owned()])
         );
-        fs::remove_dir_all(tmp.path().join("s/app")).unwrap();
+        fs::remove_dir_all(tmp.path().join("s/web")).unwrap();
         assert_eq!(readable_services(&located(&tmp, "s")), None);
         fs::write(tmp.path().join("s/compose.yml"), "services: {}\n").unwrap();
         assert_eq!(readable_services(&located(&tmp, "s")), Some(Vec::new()));
@@ -657,7 +692,7 @@ mod tests {
     #[test]
     fn services_elsewhere_skips_this_stack_and_unreadable_ones() {
         let tmp = TempDir::new().unwrap();
-        for service in ["here/app/web", "there/app/web", "there/core/db"] {
+        for service in ["here/web", "there/web", "there/db"] {
             let dir = tmp.path().join(service);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("compose.yml"), "services: {}\n").unwrap();
@@ -668,9 +703,7 @@ mod tests {
             .add_stack("there", &tmp.path().join("there"))
             .unwrap();
         config.add_stack("gone", &tmp.path().join("gone")).unwrap();
-        let here = Stack::open(&tmp.path().join("here")).unwrap();
-
-        let names = services_elsewhere(&config, &here);
+        let names = services_elsewhere(&config, Some(&tmp.path().join("here")));
 
         assert_eq!(
             names.into_iter().collect::<Vec<_>>(),

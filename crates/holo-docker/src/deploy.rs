@@ -114,7 +114,7 @@ impl<'a> Deployment<'a> {
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
             ingress: IngressPrefs::new(config),
-            elsewhere: stacks::services_elsewhere(config, stack),
+            elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
             variables: config.variable_names().map(str::to_owned).collect(),
         }
     }

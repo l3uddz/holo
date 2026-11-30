@@ -1099,11 +1099,11 @@ fn current() -> u32 {
         bins();
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("probe");
-        fs::create_dir_all(root.join("core")).unwrap();
+        fs::create_dir_all(&root).unwrap();
         let config = tmp.path().join("config.toml");
         fs::write(
             &config,
-            format!("[stacks]\nprobe = \"{}\"\n", root.display()),
+            format!("[stacks]\ninfra = \"{}\"\n", root.display()),
         )
         .unwrap();
         Command::new(assert_cmd::cargo::cargo_bin!("holo"))
@@ -1114,7 +1114,7 @@ fn current() -> u32 {
             .args(["docker", "new", "probe", "--template", "dockflare"])
             .assert()
             .success();
-        let text = fs::read_to_string(root.join("core/probe/compose.yml")).unwrap();
+        let text = fs::read_to_string(root.join("probe/compose.yml")).unwrap();
         let version = text
             .split_once(" version=")
             .and_then(|(_, rest)| rest.split_once(' '))
@@ -1199,10 +1199,10 @@ fn update_rewrites_old_template_files() {
     let root = fx.stack(
         "main",
         &[
-            ("core/dockflare/compose.yml", &old("dockflare")),
-            ("core/dockflare/compose.local.yml", local),
-            ("app/tunnel/compose.yml", &old("tunnel")),
-            ("app/tunnel/.disabled", ""),
+            ("dockflare/compose.yml", &old("dockflare")),
+            ("dockflare/compose.local.yml", local),
+            ("tunnel/compose.yml", &old("tunnel")),
+            ("tunnel/.disabled", ""),
         ],
     );
     fx.holo()
@@ -1210,24 +1210,21 @@ fn update_rewrites_old_template_files() {
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(
-            "updated the dockflare template of main/core/dockflare from 0 to {}",
+            "updated the dockflare template of main/dockflare from 0 to {}",
             current()
         )))
         .stderr(predicate::str::contains(format!(
-            "updated the dockflare template of main/app/tunnel from 0 to {}",
+            "updated the dockflare template of main/tunnel from 0 to {}",
             current()
         )))
         .stderr(predicate::str::contains("holo docker up main"));
-    assert!(is_current(
-        &root.join("core/dockflare/compose.yml"),
-        "dockflare"
-    ));
-    assert!(is_current(&root.join("app/tunnel/compose.yml"), "tunnel"));
+    assert!(is_current(&root.join("dockflare/compose.yml"), "dockflare"));
+    assert!(is_current(&root.join("tunnel/compose.yml"), "tunnel"));
     assert_eq!(
-        fs::read_to_string(root.join("core/dockflare/compose.local.yml")).unwrap(),
+        fs::read_to_string(root.join("dockflare/compose.local.yml")).unwrap(),
         local
     );
-    assert!(root.join("app/tunnel/.disabled").is_file());
+    assert!(root.join("tunnel/.disabled").is_file());
     fx.no_docker_calls();
 
     // A second run finds them current.
@@ -1236,7 +1233,7 @@ fn update_rewrites_old_template_files() {
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(
-            "main/core/dockflare: dockflare {} is up to date",
+            "main/dockflare: dockflare {} is up to date",
             current()
         )))
         .stderr(predicate::str::contains("holo docker up").not());
@@ -1249,24 +1246,24 @@ fn edited_template_files_need_force() {
     let root = fx.stack(
         "main",
         &[
-            ("core/mine/compose.yml", &edited("mine")),
-            ("core/other/compose.yml", &old("other")),
+            ("mine/compose.yml", &edited("mine")),
+            ("other/compose.yml", &old("other")),
         ],
     );
-    let mine = root.join("core/mine/compose.yml");
+    let mine = root.join("mine/compose.yml");
     fx.holo()
         .arg("update")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("main/core/mine"))
+        .stderr(predicate::str::contains("main/mine"))
         .stderr(predicate::str::contains("changed by hand"))
-        .stderr(predicate::str::contains("core/mine/compose.local.yml"))
+        .stderr(predicate::str::contains("mine/compose.local.yml"))
         .stderr(predicate::str::contains(
             "replaces every edited template file",
         ))
         .stderr(predicate::str::contains("holo update --force"));
     assert_eq!(fs::read_to_string(&mine).unwrap(), edited("mine"));
-    assert!(is_current(&root.join("core/other/compose.yml"), "other"));
+    assert!(is_current(&root.join("other/compose.yml"), "other"));
 
     fx.holo().args(["update", "--force"]).assert().success();
     assert!(is_current(&mine, "mine"));
@@ -1278,18 +1275,18 @@ fn check_lists_template_files() {
     let fx = Fixture::new();
     fx.current_holo();
     let files = [
-        ("core/a-old/compose.yml", old("a-old")),
+        ("a-old/compose.yml", old("a-old")),
         // An equal version is current, edited or not.
         (
-            "core/b-equal/compose.yml",
+            "b-equal/compose.yml",
             managed(current(), "b-equal", "edited\n"),
         ),
-        ("core/c-edited/compose.yml", edited("c-edited")),
+        ("c-edited/compose.yml", edited("c-edited")),
         (
-            "core/d-unknown/compose.yml",
+            "d-unknown/compose.yml",
             old("d-unknown").replace("template=dockflare", "template=traefik"),
         ),
-        ("core/e-plain/compose.yml", "services: {}\n".to_owned()),
+        ("e-plain/compose.yml", "services: {}\n".to_owned()),
     ];
     let files: Vec<(&str, &str)> = files.iter().map(|(p, c)| (*p, c.as_str())).collect();
     let root = fx.stack("main", &files);
@@ -1312,10 +1309,10 @@ fn check_lists_template_files() {
         rows,
         [
             vec!["holo", VERSION, "up to date"],
-            vec!["main/core/a-old", "dockflare 0", to.as_str()],
-            vec!["main/core/b-equal", equal.as_str(), "up to date"],
-            vec!["main/core/c-edited", "dockflare 0", "edited"],
-            vec!["main/core/d-unknown", "traefik 0", "unknown template"],
+            vec!["main/a-old", "dockflare 0", to.as_str()],
+            vec!["main/b-equal", equal.as_str(), "up to date"],
+            vec!["main/c-edited", "dockflare 0", "edited"],
+            vec!["main/d-unknown", "traefik 0", "unknown template"],
         ],
         "{stdout}"
     );
@@ -1332,18 +1329,15 @@ fn check_lists_template_files() {
 fn check_shows_an_edited_file_without_failing() {
     let fx = Fixture::new();
     fx.current_holo();
-    fx.stack(
-        "main",
-        &[("core/dockflare/compose.yml", &edited("dockflare"))],
-    );
-    let width = "main/core/dockflare".len() + 2;
+    fx.stack("main", &[("dockflare/compose.yml", &edited("dockflare"))]);
+    let width = "main/dockflare".len() + 2;
     fx.holo()
         .args(["update", "--check"])
         .assert()
         .success()
         .stdout(format!(
             "{:<width$}{VERSION:<13}up to date\n{:<width$}dockflare 0  edited\n",
-            "holo", "main/core/dockflare"
+            "holo", "main/dockflare"
         ));
 }
 
@@ -1352,18 +1346,18 @@ fn check_fails_for_a_malformed_header() {
     let fx = Fixture::new();
     fx.current_holo();
     let broken = format!("{}\nservices: {{}}\n", template_header(0, "a$b", "x"));
-    fx.stack("main", &[("core/dockflare/compose.yml", &broken)]);
+    fx.stack("main", &[("dockflare/compose.yml", &broken)]);
     fx.holo()
         .args(["update", "--check"])
         .assert()
         .code(1)
-        .stdout(predicate::str::ends_with("main/core/dockflare  failed\n"))
+        .stdout(predicate::str::ends_with("main/dockflare  failed\n"))
         .stderr(predicate::str::contains("malformed holo-template header"))
         .stderr(predicate::str::contains("a$b").not());
     // Without --check, and even with --force, it is an error too.
     fx.holo().args(["update", "--force"]).assert().code(1);
     assert_eq!(
-        fs::read_to_string(fx.tmp.path().join("stacks/main/core/dockflare/compose.yml")).unwrap(),
+        fs::read_to_string(fx.tmp.path().join("stacks/main/dockflare/compose.yml")).unwrap(),
         broken
     );
 }
@@ -1386,16 +1380,16 @@ fn one_stack_failing_leaves_the_others_updated() {
 
     let fx = Fixture::new();
     fx.current_holo();
-    let gone = fx.stack("alpha", &[("core/gone/compose.yml", &old("gone"))]);
+    let gone = fx.stack("alpha", &[("gone/compose.yml", &old("gone"))]);
     fs::remove_dir_all(&gone).unwrap();
-    let bad = fx.stack("beta", &[("core/fine/compose.yml", &old("fine"))]);
-    fs::create_dir(bad.join("core").join(OsStr::from_bytes(b"bad\xff"))).unwrap();
+    let bad = fx.stack("beta", &[("fine/compose.yml", &old("fine"))]);
+    fs::create_dir(bad.join(OsStr::from_bytes(b"bad\xff"))).unwrap();
     let plain = "services: {}\n";
     let good = fx.stack(
         "gamma",
         &[
-            ("core/plain/compose.yml", plain),
-            ("core/tunnel/compose.yml", &old("tunnel")),
+            ("plain/compose.yml", plain),
+            ("tunnel/compose.yml", &old("tunnel")),
         ],
     );
     fx.holo()
@@ -1409,14 +1403,14 @@ fn one_stack_failing_leaves_the_others_updated() {
         .stderr(predicate::str::contains("holo docker up beta").not())
         .stderr(predicate::str::contains("holo docker up gamma"));
     assert_eq!(
-        header_of(&bad.join("core/fine/compose.yml")),
+        header_of(&bad.join("fine/compose.yml")),
         header_of_old("fine")
     );
     assert_eq!(
-        fs::read_to_string(good.join("core/plain/compose.yml")).unwrap(),
+        fs::read_to_string(good.join("plain/compose.yml")).unwrap(),
         plain
     );
-    assert!(is_current(&good.join("core/tunnel/compose.yml"), "tunnel"));
+    assert!(is_current(&good.join("tunnel/compose.yml"), "tunnel"));
     fx.no_docker_calls();
 }
 
@@ -1453,7 +1447,7 @@ fn a_self_update_hands_off_to_the_new_binary() {
 #[test]
 fn a_resumed_update_skips_holo_and_updates_templates() {
     let fx = Fixture::new();
-    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    let root = fx.stack("main", &[("dockflare/compose.yml", &old("dockflare"))]);
     let holo = copy("resumed");
     fx.holo_at(&holo)
         .arg("update")
@@ -1464,17 +1458,14 @@ fn a_resumed_update_skips_holo_and_updates_templates() {
             "holo {VERSION} is installed; finishing the update"
         )));
     assert_eq!(fx.github.api.paths(), Vec::<String>::new());
-    assert!(is_current(
-        &root.join("core/dockflare/compose.yml"),
-        "dockflare"
-    ));
+    assert!(is_current(&root.join("dockflare/compose.yml"), "dockflare"));
     assert_eq!(fs::read(&holo).unwrap(), original());
 }
 
 #[test]
 fn a_hand_off_to_the_wrong_version_fails() {
     let fx = Fixture::new();
-    let root = fx.stack("main", &[("core/dockflare/compose.yml", &old("dockflare"))]);
+    let root = fx.stack("main", &[("dockflare/compose.yml", &old("dockflare"))]);
     fx.holo()
         .arg("update")
         .env("HOLO_UPDATE_HANDOFF", "99.0.0")
@@ -1494,7 +1485,7 @@ fn a_hand_off_to_the_wrong_version_fails() {
         .stderr(predicate::str::contains("v1$x").not());
     assert_eq!(fx.github.api.paths(), Vec::<String>::new());
     assert_eq!(
-        fs::read_to_string(root.join("core/dockflare/compose.yml")).unwrap(),
+        fs::read_to_string(root.join("dockflare/compose.yml")).unwrap(),
         old("dockflare")
     );
 }
@@ -1536,17 +1527,17 @@ fn only_managed_files_behind_links_fail() {
         fs::create_dir_all(elsewhere.join(dir)).unwrap();
         fs::write(elsewhere.join(dir).join("compose.yml"), contents).unwrap();
     }
-    let root = fx.stack("main", &[("core/real/compose.yml", "services: {}\n")]);
-    symlink(elsewhere.join("plain"), root.join("core/plain")).unwrap();
+    let root = fx.stack("main", &[("real/compose.yml", "services: {}\n")]);
+    symlink(elsewhere.join("plain"), root.join("plain")).unwrap();
     fx.holo().args(["update", "--check"]).assert().success();
     fx.holo().arg("update").assert().success();
 
-    symlink(elsewhere.join("managed"), root.join("core/managed")).unwrap();
+    symlink(elsewhere.join("managed"), root.join("managed")).unwrap();
     fx.holo()
         .args(["update", "--check"])
         .assert()
         .code(1)
-        .stdout(predicate::str::ends_with("main/core/managed  failed\n"));
+        .stdout(predicate::str::ends_with("main/managed  failed\n"));
     fx.holo()
         .args(["update", "--force"])
         .assert()
@@ -1564,18 +1555,15 @@ fn check_shows_a_stack_it_cannot_scan() {
     fx.current_holo();
     let root = fx.stack(
         "main",
-        &[
-            ("core/locked/compose.yml", &old("locked")),
-            ("core/README.md/x", ""),
-        ],
+        &[("locked/compose.yml", &old("locked")), ("README.md/x", "")],
     );
-    // A stray file in a group is no service, and no error.
-    fs::remove_dir_all(root.join("core/README.md")).unwrap();
-    fs::write(root.join("core/README.md"), "notes\n").unwrap();
+    // A stray file in the root is no service, and no error.
+    fs::remove_dir_all(root.join("README.md")).unwrap();
+    fs::write(root.join("README.md"), "notes\n").unwrap();
     fx.holo().args(["update", "--check"]).assert().success();
 
     // A service directory holo may not enter could hold a managed file.
-    let locked = root.join("core/locked");
+    let locked = root.join("locked");
     fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::metadata(locked.join("compose.yml")).is_ok() {
         // Root enters it anyway, so there is nothing to check.
