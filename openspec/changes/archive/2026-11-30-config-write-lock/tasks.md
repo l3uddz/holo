@@ -62,8 +62,8 @@ Verify: `grep -n "config.toml.tmp" README.md AGENTS.md` finds nothing.
 
 ## 4. Specs and checks — `docs(openspec): archive config-write-lock`
 
-- [ ] 4.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
-- [ ] 4.2 `mise run ci` passes.
+- [x] 4.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
+- [x] 4.2 `mise run ci` passes.
 
 ## Workflow follow-up
 
