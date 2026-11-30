@@ -25,7 +25,8 @@ This change delivers GitHub issue #83.
 - A service id is `<name>`. With several stacks, it is `<stack>/<name>`. `holo docker ls` and `holo update --check` print `<stack>/<name>` where they printed `<stack>/<group>/<name>`.
 - A service address is `<name>` or `<stack>/<name>`. The forms with a group go.
 - `holo docker new [<stack>/]<name>` creates `<stack>/<name>/compose.yml`. The `--core` option goes.
-- `holo stack new <name>` creates the stack folder with an empty marker file `.holo-stack` and no subfolders. The marker tells a new, empty stack apart from an empty mount point. Today the empty `core/` and `app/` folders do that.
+- An empty marker file `.holo-stack` in the stack root tells an empty stack apart from an empty mount point. Today the empty `core/` and `app/` folders do that. `holo stack new` creates the stack folder with the marker and no subfolders. `holo stack add` and `holo docker up` write the marker into a stack that has a service or a base `compose.yml` but no marker. holo skips `lost+found` in the stack root.
+- `holo docker new` refuses the service names `core` and `app`.
 - The stack names `core` and `app` are no longer reserved.
 - holo refuses a stack that still has a `core/` or `app/` folder without a `compose.yml` of its own. The error says to move each service folder up one level and remove the old folders. holo does not read the old layout.
 
@@ -78,9 +79,9 @@ None.
 
 Existing stacks no longer deploy until they move to the flat layout. holo has no users besides the test host, so the change is not marked breaking. The README gets a migration note:
 
-1. Run `holo docker down <stack>` for each stack that holds a Dockflare, Caddy or autoheal service.
-2. Move each service folder up one level, from `<stack>/core/<name>` or `<stack>/app/<name>` to `<stack>/<name>`. Then remove the empty `core/` and `app/` folders.
-3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal folders into it.
+1. Move each service folder up one level, from `<stack>/core/<name>` or `<stack>/app/<name>` to `<stack>/<name>`. Then remove the empty `core/` and `app/` folders. The new holo refuses every command on the old layout, but flattening keeps the Compose project.
+2. Run `holo docker down <stack>` for each stack that holds a Dockflare, Caddy or autoheal service.
+3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal folders into it. Unregister a stack that is now empty with `holo stack rm`.
 4. Run `holo update`, which rewrites the template comments, and then `holo docker up`, which starts `infra` first.
 
 Data in `data_dir`, `compose.local.yml` overrides, container names, the template networks and the shared networks stay the same. A stack that only flattens keeps its Compose project. Compose may recreate a container whose configuration names a path relative to its folder, because that path moved. A service that moves into `infra` changes its Compose project, so step 1 stops it first. Docker keeps the old anonymous volume of the Dockflare Redis container, which holds only a cache. The README says how to remove it.

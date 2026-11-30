@@ -18,7 +18,7 @@ A visible directory in the root of a stack SHALL count as a service directory fo
 
 ### Requirement: Stacks that cannot be read
 
-When the stack, or another registered stack, has no visible directory, no base `compose.yml`, and no `.holo-stack` marker, or cannot be read, holo SHALL delete no record for the stack. A link in the stack root whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with the marker and no service SHALL count as a stack without services, not as one that cannot be read.
+When the stack, or another registered stack, has no service, no base `compose.yml`, and no `.holo-stack` marker, or cannot be read, holo SHALL delete no record for the stack. A link in the stack root whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with the marker and no service SHALL count as a stack without services, not as one that cannot be read.
 
 #### Scenario: Unreadable stack directory
 

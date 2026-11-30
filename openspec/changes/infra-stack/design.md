@@ -51,24 +51,34 @@ Files in the root are never services:
 
 A folder in the root without `compose.yml` is no service. Where holo today counts a `core`/`app` folder without `compose.yml` (the strict reads for DNS), it now counts any visible folder in the root without `compose.yml`. The DNS rules then keep their meaning. A folder the user keeps for other reasons, such as `backup/`, at worst keeps a DNS record with that name, which is the safe side.
 
+holo skips hidden folders and `lost+found` in the root, as it skips hidden folders today. `lost+found` is the folder that a filesystem keeps in its root, readable only by root. A stack that is a filesystem root would otherwise fail every strict read. Any other folder that holo may not enter makes the stack one that cannot be read, as a group folder holo may not enter does today.
+
 **What a stack is.** Today a `core/` or `app/` folder tells a new, empty stack apart from an empty mount point. The direct-DNS rules and `up` rely on that difference:
 
 - an empty mount point deletes no record;
 - a new stack counts as a stack without services.
 
-The flat layout needs another sign. `holo stack new` writes an empty file `.holo-stack` in the stack root. `Stack::is_stack()` is true when the root has `.holo-stack`, a base `compose.yml`, or a visible folder. Today it is true for a group folder or a base file. So:
+The flat layout needs another sign: an empty file `.holo-stack` in the stack root. The sign must live inside the folder, so that it is hidden along with the folder's contents when a mount is not up. `Stack::is_stack()` is the one test for "is a stack". It is true when the root has `.holo-stack`, a base `compose.yml`, or at least one service. Today it is true for a group folder or a base file.
+
+holo writes the marker in these cases, and never removes it:
+
+- `holo stack new` creates the stack with it.
+- `holo stack add` writes it once the directory has passed `is_stack`.
+- `holo docker up` writes it before it deploys a stack that lacks it and has a service or a base `compose.yml`. This covers stacks that an older holo registered.
+
+holo never writes the marker into a directory that has no service, no base file and no marker, such as an empty mount point. So:
 
 - an empty directory stays "no stack", as it is today;
-- a new stack from `holo stack new` is an empty stack;
-- a stack from an older holo is a stack through its service folders or its base file.
+- a new stack is an empty stack;
+- a stack keeps counting as a stack after its last service is removed, as the empty group folders made it count today.
 
-The marker is hidden and needs no upkeep. holo never removes it. `holo stack add` keeps refusing a directory that is no stack, and its error names `holo stack new`.
+`holo stack add` keeps refusing a directory that is no stack, and its error names `holo stack new`. Because a single folder without `compose.yml` no longer counts, `holo stack add /srv` of an unrelated folder fails too.
 
 **Old layout.** `Stack::open` fails when the root has a `core` or `app` folder without a `compose.yml` of its own. The error is:
 
 > <path> uses the old core/ and app/ folders; move each service folder in them up one level into <path>, then remove core/ and app/
 
-A service named `core` or `app` holds its `compose.yml`, so it does not trigger the error. Every command that opens the stack fails with this error:
+A hand-made service named `core` or `app` holds its `compose.yml`, so it does not trigger the error. `holo docker new` refuses the names `core` and `app`, so that a half-made service folder never looks like the old layout. Every command that opens the stack fails with this error:
 
 - `up`, `down`, `config` and `ls`;
 - `new` and `stack add`;
@@ -78,7 +88,7 @@ A service named `core` or `app` holds its `compose.yml`, so it does not trigger 
 
 **Addresses (`address.rs`).** An address is `<name>` or `<stack>/<name>`. Any other form fails with "use <name> or <stack>/<name>". `Found::id` is `<stack>/<name>`. Ambiguity is now possible only across stacks.
 
-**Stack names (`stacks.rs`).** `check_reserved` goes, because an address no longer has a group. `enclosing_stack` changes: a directory that holds a `compose.yml`, and whose parent is a stack with services, is a service folder of that stack. The error stays "register that stack instead".
+**Stack names (`stacks.rs`).** `check_reserved` goes, because an address no longer has a group. `enclosing_stack` changes: a directory is a service folder when it holds a `compose.yml` and its parent is a registered stack (compared by canonical path) or holds `.holo-stack`. Any parent with services would not work here. Under that rule, `~/holo/infra/compose.yml`, a base file, makes `~/holo` look like a stack with the service `infra`, and `holo stack add infra` would fail. The error stays "register that stack instead". `remove_created`, the rollback of `holo stack new`, removes the marker file before the folder.
 
 **Scaffold (`scaffold.rs`).** `create(stack, name, source)` writes `<root>/<name>/compose.yml` and refuses an existing folder of that name. The `--image` template's first comment line becomes `# <name>: created by holo docker new`. That file is not managed, so no version changes.
 
@@ -182,6 +192,9 @@ The infra commits then do the following:
 
 - They give the fixtures a stack registered as `infra` where they create or hold a template service. These are `cli.rs`, `access.rs` and `update.rs`'s `probe`.
 - They set `HOME` or `stacks_dir` where `new --template` may create `infra`.
+- They change the pinned next-step lines to `holo docker up infra` in the commit that moves the templates to `infra`.
+
+clippy denies dead code, so each new function arrives in the commit of its first caller.
 
 ### Secrets
 
@@ -197,20 +210,20 @@ Nothing new handles a secret. The errors and logs name stacks, service ids, temp
   - Redis gets a new anonymous volume, and the old one stays dangling. It holds only Dockflare's cache, because Dockflare keeps its state in `data_dir`.
   - `down` must come before the move. Otherwise the containers with fixed names and the template networks still belong to the old project, and `up` in the new one conflicts with them.
 - **Folder move.** Compose recreates a container when a path in its configuration changes. This is the case for a bind mount relative to the service folder, which moved one level up.
-- **Hidden duplicates.** `existing` skips stacks and services it cannot read, so a second copy can hide behind them. The skip matches the other cross-stack checks and is logged at debug level.
-- **Marker removed.** A user may delete `.holo-stack` from an empty stack. That stack then counts as no stack, which is the safe side: DNS deletes no record for it, and `up` runs as for an empty directory today.
+- **Hidden duplicates.** `existing` skips stacks and services it cannot read, so a second copy can hide behind them. This includes a stack that still has the old layout on a half-migrated host. The skip matches the other cross-stack checks and is logged at debug level.
+- **Marker removed.** A user may delete `.holo-stack` from an empty stack. That stack then counts as no stack, which is the safe side: DNS deletes no record for it, and `up` runs as for an empty directory today. The next `up` with a service writes the marker again.
 
 ## Migration Plan
 
-README, as a migration note for any host:
+README, as a migration note for any host. The new holo refuses every command on a stack with the old layout, `down` included. So the user flattens the stacks first. Flattening keeps the Compose project, so `down` after it stops the same containers.
 
-1. Run `holo docker down <stack>` for each stack that holds a Dockflare, Caddy or autoheal service. Do this before moving anything.
-2. In each stack, move every service folder from `core/<name>` or `app/<name>` to `<name>`, then remove `core/` and `app/`.
-3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal folders into `<stacks_dir>/infra/`.
-4. Run `holo update`, then `holo docker up`.
+1. In each stack, move every service folder from `core/<name>` or `app/<name>` to `<name>`, then remove `core/` and `app/`.
+2. Run `holo docker down <stack>` for each stack that holds a Dockflare, Caddy or autoheal service. Do this before moving those folders.
+3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal folders into `<stacks_dir>/infra/`. Run `holo stack rm <stack>` for a stack that is now empty and no longer needed.
+4. Run `holo update`, which rewrites the template comments, then `holo docker up`. It starts `infra` first and writes `.holo-stack` into the stacks that lack it.
 5. Optional: list dangling volumes with `docker volume ls -f dangling=true`. Find the one that the old Redis container used, and remove only that one with `docker volume rm <id>`. The list can hold volumes of other programs.
 
-**Test host.** Run this only after asking, because it stops the tunnel and `ss` for a short time. holo 0.9 refuses to register a folder without `core/`, `app/` or `compose.yml`, so the registry changes run with the new release.
+**Test host.** Run this only after asking, because it stops the tunnel and `ss` for a short time. holo 0.9 still reads the old layout, so `down` runs with it before anything moves.
 
 1. Read only:
    - list the volumes and networks of project `base` with `docker volume ls --filter label=com.docker.compose.project=base` and `docker network ls --filter label=com.docker.compose.project=base`;
@@ -220,5 +233,5 @@ README, as a migration note for any host:
 3. Move `~/holo/base/app/ss` to `~/holo/media/ss`, with the values that `ss` reads from `base/.env` copied to `media/.env`.
 4. Move `~/holo/base/core/dockflare` and `core/autoheal` to `~/holo/base/`. Remove `core/` and `app/`, and rename `~/holo/base` to `~/holo/infra`.
 5. Run `holo stack rm base`, then `holo update` to the release. The template step finds no registered stack.
-6. Create `~/holo/media/.holo-stack` only if `media` would otherwise be empty. It is not, because it holds `ss`. Run `holo stack add infra` and `holo stack add media`. Then run `holo update` again to rewrite the template comments, and `holo docker up`.
+6. Run `holo stack add infra` and `holo stack add media`, which write `.holo-stack`. Then run `holo update` again to rewrite the template comments, and `holo docker up`.
 7. Check the containers, cloudflared, the routes and `ss`. Remove the dangling Redis volume after asking.

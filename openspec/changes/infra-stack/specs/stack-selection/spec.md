@@ -2,13 +2,19 @@
 
 ### Requirement: Stack layout
 
-A stack SHALL be a directory whose services live in `<name>/compose.yml` in the stack root, with an optional base `compose.yml` in the root. A service directory SHALL count only when it holds a `compose.yml`, and holo SHALL skip hidden directories. A service directory name that is not UTF-8 SHALL be an error. A service's id SHALL be its name, such as `plex`, and `<stack>/<name>` across stacks, such as `media/plex`.
+A stack SHALL be a directory whose services live in `<name>/compose.yml` in the stack root, with an optional base `compose.yml` in the root. A service directory SHALL count only when it holds a `compose.yml`, and holo SHALL skip hidden directories and `lost+found`. A service directory name that is not UTF-8 SHALL be an error. A service's id SHALL be its name, such as `plex`, and `<stack>/<name>` across stacks, such as `media/plex`.
 
 #### Scenario: Directory without a compose file
 
 - **GIVEN** `notes/` holds no `compose.yml`, and `.cache/` holds one
 - **WHEN** holo lists the services
 - **THEN** neither `notes` nor `.cache` is a service
+
+#### Scenario: Filesystem root as a stack
+
+- **GIVEN** the registered stack `media` is the root of a filesystem, with `lost+found/` that holo may not enter, and `plex/compose.yml`
+- **WHEN** the user runs `holo docker ls media`
+- **THEN** stdout is `enabled   plex`
 
 #### Scenario: Flat service
 
@@ -61,7 +67,7 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 ### Requirement: Register a stack
 
-`holo stack add <name-or-path> [--name <name>]` SHALL register a stack under the given name, or else under the stack's directory name. A word without `/` that is not `.` or `..` SHALL name the folder inside `stacks_dir`. Any other argument SHALL be an absolute path, and holo SHALL refuse a relative path. holo SHALL accept a directory that has a visible folder, a base `compose.yml`, or the marker `.holo-stack`, and refuse a service directory of an enclosing stack.
+`holo stack add <name-or-path> [--name <name>]` SHALL register a stack under the given name, or else under the stack's directory name. A word without `/` that is not `.` or `..` SHALL name the folder inside `stacks_dir`. Any other argument SHALL be an absolute path, and holo SHALL refuse a relative path. holo SHALL accept a directory with a service, a base `compose.yml`, or `.holo-stack`, write the marker if missing, and refuse a service directory of a registered or marked stack.
 
 #### Scenario: Register and list
 
@@ -92,9 +98,15 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 #### Scenario: Service directory
 
-- **GIVEN** `/srv/stack` has the services `plex` and `web`
+- **GIVEN** the registered stack `/srv/stack` has the services `plex` and `web`
 - **WHEN** the user runs `holo stack add /srv/stack/plex`
 - **THEN** holo refuses it and says to register the stack at `/srv/stack`
+
+#### Scenario: Stack with a base file in the stacks home
+
+- **GIVEN** `stacks_dir` is `/home/alice/holo`, which is no stack, and `/home/alice/holo/infra` has a base `compose.yml` and the service `caddy`
+- **WHEN** the user runs `holo stack add infra`
+- **THEN** holo registers `infra` and writes `/home/alice/holo/infra/.holo-stack`
 
 #### Scenario: Empty stack
 
@@ -104,19 +116,31 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 #### Scenario: Not a stack
 
-- **GIVEN** a directory `/srv/notes` with no folder, no `compose.yml`, and no `.holo-stack`
+- **GIVEN** a directory `/srv/notes` with only the folder `drafts/`, which holds no `compose.yml`, no base `compose.yml`, and no `.holo-stack`
 - **WHEN** the user runs `holo stack add /srv/notes`
 - **THEN** holo refuses it with an error that names `holo stack new`, and registers nothing
 
 ### Requirement: Empty stack
 
-A directory with the marker `.holo-stack` and no service SHALL be an empty stack. `holo docker ls` SHALL list no service for it, and `holo update` SHALL find no template in it. An empty stack SHALL become a stack with services when its first service gets its `compose.yml`. holo SHALL never remove the marker.
+A directory with the marker `.holo-stack` and no service SHALL be an empty stack. `holo docker ls` SHALL list no service for it, and `holo update` SHALL find no template in it. `holo docker up` SHALL write the marker into a stack that has a service or a base `compose.yml` and lacks it, and never into one without. holo SHALL never remove the marker.
 
 #### Scenario: List an empty stack
 
 - **GIVEN** the registered stack `media` holds only `.holo-stack`
 - **WHEN** the user runs `holo docker ls media`
 - **THEN** holo prints no service and exits with success
+
+#### Scenario: Last service removed
+
+- **GIVEN** the registered stack `media` has `plex` and no `.holo-stack`
+- **WHEN** the user runs `holo docker up media`, then removes `plex`
+- **THEN** `media` has `.holo-stack`, so it is an empty stack and not an empty mount point
+
+#### Scenario: Up never marks an empty directory
+
+- **GIVEN** the registered stack `media` is an empty directory because its mount is not up
+- **WHEN** the user runs `holo docker up media`
+- **THEN** holo writes no `.holo-stack` into it
 
 ### Requirement: Create a stack
 

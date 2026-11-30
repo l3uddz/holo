@@ -6,7 +6,7 @@ Before `up`, `down`, and `config`, holo SHALL write `compose.auto.yml` in the st
 
 #### Scenario: Two core services
 
-- **GIVEN** the enabled services `redis` and `proxy`, and the default `docker_network`
+- **GIVEN** the stack `infra` with the enabled core services `redis` and `proxy`, and the default `docker_network`
 - **WHEN** the user runs `holo docker config`
 - **THEN** `compose.auto.yml` holds, after the header:
 
