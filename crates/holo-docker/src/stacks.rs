@@ -238,7 +238,7 @@ fn new_stack(config: &mut Config, name: &str) -> Result<()> {
         "created and registered stack `{name}` at {}",
         path.display()
     );
-    note!("add a service with `holo docker new app <service> --image <image> --stack {name}`");
+    note!("add a service with `holo docker new {name}/<service> --image <image>`");
     Ok(())
 }
 

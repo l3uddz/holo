@@ -13,14 +13,14 @@ Each numbered group is one commit, and each commit must pass `mise run ci` on it
 
 ## 3. Short `holo docker new`
 
-- [ ] 3.1 Change `new` to `[<stack>/]<name> (--image | --template) [--core] [--public <port> | --private <port> | --direct <port>]`: remove the positional group and `--port`, default the group to `app`, put templates in `core`, refuse a 3-part target and a `core/`/`app/` prefix with the `--core` hint, and pick the stack given or the only registered one, without `--dir`, `--stack` or the current folder, else fail with ``choose a stack`` and the registered names. Keep the name checks and the cross-stack uniqueness check. Remove `single` and `changes_one_stack`.
-- [ ] 3.2 Name the stack in the next steps after `new` with the Dockflare and Caddy templates and after `enable` and `disable` (``holo docker up <stack>``), make the autoheal step ``holo docker up``, and change the Caddy hint for services to the new `new` form. Move the `new` calls in `access.rs` and `update.rs` off `--dir`. Update the `new` tests and add tests for the stack choice, `--core`, each route option with its port, and the refused targets. Commit: `feat(docker): shorten holo docker new to stack/name and route ports`.
+- [x] 3.1 Change `new` to `[<stack>/]<name> (--image | --template) [--core] [--public <port> | --private <port> | --direct <port>]`: remove the positional group and `--port`, default the group to `app`, put templates in `core`, refuse a 3-part target and a `core/`/`app/` prefix with the `--core` hint, and pick the stack given or the only registered one, without `--dir`, `--stack` or the current folder, else fail with ``choose a stack`` and the registered names. Keep the name checks and the cross-stack uniqueness check. Remove `single` and `changes_one_stack`.
+- [x] 3.2 Name the stack in the next steps after `new` with the Dockflare and Caddy templates and after `enable` and `disable` (``holo docker up <stack>``), make the autoheal step ``holo docker up``, and change the Caddy hint for services and the hint after `holo stack new` (``holo docker new <stack>/<service> --image <image>``) to the new `new` form. Move the `new` calls in `access.rs` and `update.rs` off `--dir`. Update the `new` tests and add tests for the stack choice, `--core`, each route option with its port, and the refused targets. Commit: `feat(docker): shorten holo docker new to stack/name and route ports`.
 
 ## 4. Registering stacks
 
 - [ ] 4.1 Make `holo stack add <target>` take a required stack name in `stacks_dir` or an absolute path, and refuse a relative path with ``give a stack name in stacks_dir or an absolute path, such as /srv/media``. `add_target` no longer calls `logical_cwd`. Move every bare `holo stack add` in the tests to a name or an absolute path.
 - [ ] 4.2 Refuse the stack names `core` and `app` in `holo stack new` and `holo stack add`, also when the name comes from the directory. Keep loading a config file that already holds them.
-- [ ] 4.3 Make `NO_STACKS_DIR` suggest an absolute path such as `/srv/base`, and the hint after `holo stack new` ``holo docker new <stack>/<service> --image <image>``. Add tests for a name, an absolute path, a relative path, `.` and both reserved names. Commit: `feat(stack): register stacks by name or absolute path only`.
+- [ ] 4.3 Make `NO_STACKS_DIR` suggest an absolute path such as `/srv/base`. Add tests for a name, an absolute path, a relative path, `.` and both reserved names. Commit: `feat(stack): register stacks by name or absolute path only`.
 
 ## 5. Stacks through the registry
 

@@ -419,14 +419,7 @@ impl Fixture {
             .assert()
             .success();
         fx.holo()
-            .args([
-                "docker",
-                "new",
-                "core",
-                "dockflare",
-                "--template",
-                "dockflare",
-            ])
+            .args(["docker", "new", "dockflare", "--template", "dockflare"])
             .assert()
             .success();
         // Never the host's own data directory, where a real Dockflare may

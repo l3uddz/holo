@@ -75,11 +75,6 @@ impl Target {
         };
         Ok(vec![Selected::Found(stack)])
     }
-
-    /// Whether every registered stack was selected.
-    pub(crate) fn is_all(&self) -> bool {
-        self.all
-    }
 }
 
 fn all_registered(config: &Config) -> Result<Vec<Selected>> {

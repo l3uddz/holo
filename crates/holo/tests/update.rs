@@ -1098,17 +1098,23 @@ fn current() -> u32 {
         // Writes the shared executables first, so this spawn can't race them.
         bins();
         let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("probe");
+        fs::create_dir_all(root.join("core")).unwrap();
+        let config = tmp.path().join("config.toml");
+        fs::write(
+            &config,
+            format!("[stacks]\nprobe = \"{}\"\n", root.display()),
+        )
+        .unwrap();
         Command::new(assert_cmd::cargo::cargo_bin!("holo"))
             .env_clear()
             .env("PATH", "/usr/bin:/bin")
-            .env("HOLO_CONFIG", tmp.path().join("config.toml"))
+            .env("HOLO_CONFIG", &config)
             .env("HOLO_PUBLIC_DOMAIN", "example.com")
-            .args(["docker", "new", "--dir"])
-            .arg(tmp.path())
-            .args(["core", "probe", "--template", "dockflare"])
+            .args(["docker", "new", "probe", "--template", "dockflare"])
             .assert()
             .success();
-        let text = fs::read_to_string(tmp.path().join("core/probe/compose.yml")).unwrap();
+        let text = fs::read_to_string(root.join("core/probe/compose.yml")).unwrap();
         let version = text
             .split_once(" version=")
             .and_then(|(_, rest)| rest.split_once(' '))
