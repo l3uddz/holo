@@ -408,6 +408,7 @@ version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
+ "holo-log",
  "rpassword",
  "rustix",
  "tempfile",
@@ -424,6 +425,7 @@ dependencies = [
  "dotenvy",
  "holo-cloudflare",
  "holo-config",
+ "holo-log",
  "rustix",
  "serde_json",
  "sha2",
@@ -460,6 +462,7 @@ dependencies = [
  "holo-config",
  "holo-docker",
  "holo-http",
+ "holo-log",
  "serde_json",
  "sha2",
  "tar",

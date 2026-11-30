@@ -14,8 +14,9 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_log::{done, note, step};
 use serde_json::Value;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::exec::Cmd;
 
@@ -44,7 +45,7 @@ impl Keep {
     fn log(&self) {
         match self {
             Self::Warn(why) => warn!("not removing replaced images: {why}"),
-            Self::Info(why) => info!("keeping the replaced images: {why}"),
+            Self::Info(why) => note!("keeping the replaced images: {why}"),
         }
     }
 }
@@ -167,7 +168,7 @@ pub(crate) fn before(docker: &Docker<'_>, project: &str) -> Option<Before> {
 /// After `up -d`: removes the images the stack replaced. `config` is the
 /// resolved configuration that `up` read.
 pub(crate) fn remove_replaced(docker: &Docker<'_>, project: &str, before: &Before, config: &Value) {
-    info!("removing images the stack replaced");
+    step!("removing images the stack replaced");
     match choose(docker, project, before, config) {
         Ok(chosen) => remove(docker, &chosen),
         Err(keep) => keep.log(),
@@ -325,7 +326,7 @@ fn image_tags(
 fn remove(docker: &Docker<'_>, chosen: &[String]) {
     for id in chosen {
         match docker.output(&["image", "rm", "--no-prune", id]) {
-            Ok(_) => info!("removed image {}", short(id)),
+            Ok(_) => done!("removed image {}", short(id)),
             Err(err) => debug!(
                 "could not confirm the removal of image {}: {err:#}",
                 short(id)

@@ -237,7 +237,7 @@ mod tests {
         done!("stack is up");
         note!("skipping {}", "login");
         detail!("1. run `holo docker up`");
-        tracing::info!("no kind");
+        tracing::event!(Level::INFO, "no kind");
         warn!("keeping the images");
         error!("`docker compose up -d` failed");
     }

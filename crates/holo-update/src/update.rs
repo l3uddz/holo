@@ -9,7 +9,8 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
-use tracing::{debug, error, info, warn};
+use holo_log::{done, note, step};
+use tracing::{debug, error, warn};
 
 use crate::github::{Client, RateLimited};
 use crate::install::{self, EXECUTABLE, Exe, FileId};
@@ -117,7 +118,7 @@ fn holo_step(client: &Client, installed: Version, check: bool) -> Result<Vec<Str
 /// Replaces this process with the new holo at `exe`, run with the same
 /// arguments. Returns only when that fails.
 fn hand_off(exe: &Path, version: Version) -> anyhow::Error {
-    info!("running the new holo {version} to finish the update");
+    step!("running the new holo {version} to finish the update");
     let err = Command::new(exe)
         .args(std::env::args_os().skip(1))
         .env(HANDOFF, version.to_string())
@@ -140,7 +141,7 @@ fn resume(installed: Version, expected: &OsStr) -> Result<()> {
         "holo {expected} was installed, but its binary reports version {installed}; the \
          release is broken, so no plugin or template was updated"
     );
-    info!("holo {installed} is installed; finishing the update");
+    note!("holo {installed} is installed; finishing the update");
     Ok(())
 }
 
@@ -230,7 +231,7 @@ fn step(
     let mut updated = None;
     let status = match decide(&release, installed) {
         Outcome::Current => {
-            info!("{name} {installed} is up to date");
+            note!("{name} {installed} is up to date");
             "up to date".to_owned()
         }
         Outcome::Invalid => {
@@ -243,7 +244,7 @@ fn step(
         Outcome::Newer(latest) if check => format!("-> {latest}"),
         Outcome::Newer(latest) => {
             install(client, target, &release, latest)?;
-            info!("updated {name} from {installed} to {latest}");
+            done!("updated {name} from {installed} to {latest}");
             updated = Some(latest);
             format!("-> {latest}")
         }

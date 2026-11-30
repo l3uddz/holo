@@ -499,8 +499,12 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .assert()
         .success()
         .stdout("")
-        .stderr(predicate::str::contains("skipping GHCR login"))
-        .stderr(predicate::str::contains("Pulled"));
+        .stderr(predicate::str::contains(
+            "\n· GHCR_TOKEN not set; skipping GHCR login\n",
+        ))
+        .stderr(predicate::str::contains("\n→ pulling images\n"))
+        .stderr(predicate::str::contains("Pulled"))
+        .stderr(predicate::str::ends_with("\n✓ stack is up\n"));
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
@@ -869,7 +873,7 @@ fn verbosity_flags_adjust_logging() {
     let output = fx.holo().args(["docker", "config"]).output().unwrap();
     assert!(output.status.success());
     let stderr = String::from_utf8(output.stderr).unwrap();
-    assert!(stderr.contains("configuration is valid"), "{stderr}");
+    assert!(stderr.ends_with("\n✓ configuration is valid\n"), "{stderr}");
     assert!(!stderr.contains("running `docker"), "{stderr}");
     // No level names and no colour codes at the default level.
     assert!(!stderr.contains('\x1b'), "{stderr}");
@@ -1658,6 +1662,11 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .args(["docker", "new", "core", "caddy", "--template", "caddy"])
         .assert()
         .success()
+        // The numbered next steps are details of the line before them.
+        .stderr(predicate::str::contains(
+            "\n· next steps for caddy:\n    1. allow TCP 80",
+        ))
+        .stderr(predicate::str::contains("\n    4. run `holo docker up`\n"))
         .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
         .stderr(predicate::str::contains(
             "install -d -o <uid> -g <gid> <data_dir>/caddy",

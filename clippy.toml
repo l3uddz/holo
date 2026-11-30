@@ -4,3 +4,8 @@ cognitive-complexity-threshold = 9
 allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
+
+# Every user-visible message picks its kind, which holo-log shows as an icon.
+disallowed-macros = [
+    { path = "tracing::info", reason = "use holo_log::step!, done!, note! or detail!" },
+]

@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_cloudflare::{Backstop, Client, Policy, Probe, Prober, Provider, Scope, Zone};
 use holo_config::{Config, Key};
+use holo_log::{done, note, step};
 use serde_json::Value;
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::access_plan::{
     self, Covered, Policies, Scan, Target, check_group, check_group_id, check_local_labels,
@@ -140,7 +141,7 @@ fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Re
     let client = Client::new(config)?;
     let zone = find_zone(&client, &target.hostname, public_domain)?;
     client.verify(&zone.account_id)?;
-    info!("the Cloudflare API token is active");
+    done!("the Cloudflare API token is active");
     let org = client.organization(&zone.account_id)?;
     target.org_warp = org.warp;
     let all = client.providers(&zone.account_id)?;
@@ -222,9 +223,11 @@ fn find_zone(client: &Client, hostname: &str, public_domain: &str) -> Result<Zon
         "the zone {} does not hold {public_domain}",
         zone.name
     );
-    info!(
+    note!(
         "zone {} (zone ID {}) of the account {}",
-        zone.name, zone.id, zone.account_id
+        zone.name,
+        zone.id,
+        zone.account_id
     );
     Ok(zone)
 }
@@ -271,14 +274,14 @@ fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
         .iter()
         .map(|p| mask_emails(p.label()))
         .collect();
-    info!(
+    note!(
         "the route {} admits {} through {}",
         run.target.hostname,
         emails.join(", "),
         logins.join(", ")
     );
     if let Some(group) = &run.group {
-        info!(
+        note!(
             "the route takes its policy from the Dockflare group `{}`",
             group.id
         );
@@ -286,15 +289,15 @@ fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
     plan_apps(run);
     let differ = overrides::labels_differ(&run.service, labels)?;
     if differ {
-        info!(
+        note!(
             "plan: set the route's labels in {}/compose.local.yml",
             run.service.id()
         );
     }
     if check && !differ && in_place(&run.scan) {
-        info!("plan: nothing to change");
+        note!("plan: nothing to change");
     } else {
-        info!("plan: deploy the stack, then check the route");
+        note!("plan: deploy the stack, then check the route");
     }
     Ok(())
 }
@@ -312,19 +315,19 @@ fn plan_apps(run: &Run<'_>) {
             run.target.wildcard
         );
     } else {
-        info!(
+        note!(
             "plan: create a wildcard Access application for {}",
             run.target.wildcard
         );
     }
     if run.scan.pending {
-        info!(
+        note!(
             "Dockflare's Access application for {} does not match yet; Dockflare replaces its \
              policies after the deployment",
             run.target.hostname
         );
     } else if run.scan.exact.is_some() {
-        info!(
+        note!(
             "the existing Access application for {} already matches",
             run.target.hostname
         );
@@ -335,11 +338,11 @@ fn plan_apps(run: &Run<'_>) {
 
 fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
     if !route_on(&overrides::local_labels(&run.service)?)? {
-        info!("not verified: the route is off");
+        note!("not verified: the route is off");
         return Ok(());
     }
     if overrides::labels_differ(&run.service, labels)? {
-        info!("not verified: the route does not use these Access labels yet");
+        note!("not verified: the route does not use these Access labels yet");
         return Ok(());
     }
     let before = run.scan.clone();
@@ -350,7 +353,7 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
             run.service.name()
         )
     })?;
-    info!(
+    done!(
         "verified: {} asks for the Cloudflare Access login",
         run.target.hostname
     );
@@ -451,7 +454,7 @@ fn ensure_backstop(run: &mut Run<'_>, answers: &mut Answers) -> Result<bool> {
         .client
         .create_backstop(&run.zone.account_id, &backstop)
         .context("the wildcard Access application may exist now; check the Access applications")?;
-    info!(
+    done!(
         "created the wildcard Access application {id} for {}",
         run.target.wildcard
     );
@@ -489,7 +492,7 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
         .and_then(|()| verify(run, &before));
     match result {
         Ok(()) => {
-            info!(
+            done!(
                 "verified: {} asks for the Cloudflare Access login",
                 run.target.hostname
             );
@@ -602,11 +605,11 @@ fn await_login(
             }
             Probe::Retry(reason) => reason,
         };
-        info!("waiting for {hostname}: {reason}");
+        step!("waiting for {hostname}: {reason}");
         Ok(None)
     })?;
     login.with_context(|| format!("{hostname} did not ask for the Access login in time"))?;
-    info!("{hostname} redirects to the Cloudflare Access login");
+    done!("{hostname} redirects to the Cloudflare Access login");
     Ok(())
 }
 
@@ -641,7 +644,7 @@ fn await_app(
             target.hostname
         )
     })?;
-    info!(
+    done!(
         "the Access application for {} admits only the given emails",
         target.hostname
     );

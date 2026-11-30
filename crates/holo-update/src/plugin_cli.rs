@@ -6,7 +6,7 @@ use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
-use tracing::info;
+use holo_log::{done, note};
 
 use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
@@ -44,7 +44,7 @@ pub(crate) fn add(
         version,
     };
     place(&dir, name, &binary, &installed)?;
-    info!("installed plugin `{name}` {version} from {repo}");
+    done!("installed plugin `{name}` {version} from {repo}");
     Ok(())
 }
 
@@ -87,7 +87,7 @@ fn place(dir: &Path, name: &str, binary: &[u8], installed: &Installed) -> Result
 pub(crate) fn ls() -> Result<()> {
     let plugins = plugins::list(&plugins::require_dir()?)?;
     if plugins.is_empty() {
-        info!("no plugins are installed; add one with `holo plugin add <name> <owner/repo>`");
+        note!("no plugins are installed; add one with `holo plugin add <name> <owner/repo>`");
         return Ok(());
     }
     let rows: Vec<Vec<String>> = plugins
@@ -126,7 +126,7 @@ pub(crate) fn rm(name: &str) -> Result<()> {
             .with_context(|| format!("failed to remove {}", target.display()))?;
     }
     install::sync_dir(&dir)?;
-    info!("removed plugin `{name}`");
+    done!("removed plugin `{name}`");
     Ok(())
 }
 

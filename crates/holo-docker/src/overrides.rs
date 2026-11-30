@@ -13,9 +13,10 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
+use holo_log::{done, note, step};
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, warn};
 
 use crate::deploy::Deployment;
 use crate::files::{self, Dir, Published, Version};
@@ -202,9 +203,10 @@ impl Override<'_> {
     fn validated(&self) -> Result<()> {
         self.warn_if_disabled();
         Deployment::new(self.stack, self.config).config()?;
-        info!(
+        note!(
             "run `holo docker {}up` to apply the override of {}",
-            self.option, self.id
+            self.option,
+            self.id
         );
         Ok(())
     }
@@ -242,7 +244,7 @@ impl Override<'_> {
             })?;
         self.log(edits, &applied);
         if new == text {
-            info!("no change to {}", self.path().display());
+            note!("no change to {}", self.path().display());
             return Ok(());
         }
         let published = match &old {
@@ -256,7 +258,7 @@ impl Override<'_> {
         let restored = self.restore(&dir, old.as_ref(), &written);
         // Checking again writes the generated files for the file as it is
         // now, and tells whether the change caused the failure.
-        info!("checking the stack again without the change");
+        step!("checking the stack again without the change");
         let clean = Deployment::new(self.stack, self.config).config().is_ok();
         Err(err.context(self.rolled_back(restored, clean)))
     }
@@ -267,10 +269,10 @@ impl Override<'_> {
             let (map, key) = map_key(*edit);
             let (kind, id) = (kind(map, false), &self.id);
             match applied {
-                Applied::Set => info!("set {kind} {key} of {id}"),
-                Applied::Same => info!("{kind} {key} of {id} already has that value"),
-                Applied::Removed => info!("removed {kind} {key} of {id}"),
-                Applied::NotSet => info!("{kind} {key} is not set in {id}/{LOCAL_FILE}"),
+                Applied::Set => done!("set {kind} {key} of {id}"),
+                Applied::Same => note!("{kind} {key} of {id} already has that value"),
+                Applied::Removed => done!("removed {kind} {key} of {id}"),
+                Applied::NotSet => note!("{kind} {key} is not set in {id}/{LOCAL_FILE}"),
             }
         }
     }
@@ -372,7 +374,7 @@ impl Override<'_> {
             after
         };
         if after == before {
-            info!("no change to {}", path.display());
+            note!("no change to {}", path.display());
             return Ok(());
         }
         self.validated().with_context(|| {
@@ -474,7 +476,7 @@ pub(crate) fn write_labels(service: &Service, labels: &[(String, String)]) -> Re
         new,
     } = prepare(service, labels)?;
     let Some(new) = new else {
-        info!("the route's labels are already set in {}", path.display());
+        note!("the route's labels are already set in {}", path.display());
         return Ok(LabelWrite {
             dir,
             old,
@@ -492,7 +494,7 @@ pub(crate) fn write_labels(service: &Service, labels: &[(String, String)]) -> Re
             path.display()
         );
     }
-    info!("set the route's labels in {}", path.display());
+    done!("set the route's labels in {}", path.display());
     Ok(LabelWrite {
         dir,
         old,

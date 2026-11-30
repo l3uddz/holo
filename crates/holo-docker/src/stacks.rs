@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{Result, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
-use tracing::{debug, info};
+use holo_log::done;
+use tracing::debug;
 
 use crate::stack::{Group, SERVICE_FILE, Stack, clean, logical_cwd};
 
@@ -229,7 +230,7 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
         None => stack.name()?,
     };
     config.add_stack(&name, &path)?;
-    info!("registered stack `{name}` at {}", path.display());
+    done!("registered stack `{name}` at {}", path.display());
     Ok(())
 }
 
@@ -260,7 +261,7 @@ fn remove(config: &mut Config, name: &str) -> Result<()> {
         config.remove_stack(name)?,
         "no stack named `{name}` is registered"
     );
-    info!("unregistered stack `{name}`; its files were left alone");
+    done!("unregistered stack `{name}`; its files were left alone");
     Ok(())
 }
 

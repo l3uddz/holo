@@ -26,7 +26,10 @@ const DOCKFLARE_FIX: &str = "restart it or start a reconciliation in Dockflare";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Level {
     Debug,
-    Info,
+    /// Information, such as a record that holo keeps.
+    Note,
+    /// A finished change, such as a deleted record.
+    Done,
     Warn,
 }
 
@@ -45,9 +48,16 @@ impl Line {
         }
     }
 
-    pub(crate) fn info(text: String) -> Self {
+    pub(crate) fn note(text: String) -> Self {
         Self {
-            level: Level::Info,
+            level: Level::Note,
+            text,
+        }
+    }
+
+    pub(crate) fn done(text: String) -> Self {
+        Self {
+            level: Level::Done,
             text,
         }
     }
@@ -330,7 +340,7 @@ fn unneeded<'r>(
                 record.name
             )));
         } else if unfinished(&service, ownership) {
-            lines.push(Line::info(format!(
+            lines.push(Line::note(format!(
                 "keeping DNS record {} of {service}: its service directory has no compose.yml",
                 record.name
             )));
@@ -391,7 +401,7 @@ fn pick(
         .ok()
         .and_then(|names| names.get(&service));
     if let Some(other) = other {
-        lines.push(Line::info(format!(
+        lines.push(Line::note(format!(
             "keeping DNS record {} of {service}: the registered stack {other} has a service \
              directory {service}; delete the record by hand if it is not a direct route there",
             record.name
@@ -431,7 +441,7 @@ pub(crate) enum Outcome {
     Failed(String),
 }
 
-/// The `info` line for a deleted record.
+/// The line for a deleted record.
 pub(crate) fn deleted_line(candidate: &Candidate) -> Line {
     let mut text = format!(
         "deleted DNS record {} of {}, which is no longer a direct route",
@@ -444,7 +454,7 @@ pub(crate) fn deleted_line(candidate: &Candidate) -> Line {
             candidate.service
         );
     }
-    Line::info(text)
+    Line::done(text)
 }
 
 /// The lines for the outcomes of one phase, and the blocked-tunnel warnings
@@ -480,7 +490,7 @@ fn outcome_line(candidate: &Candidate, outcome: &Outcome, blocked: &BTreeSet<&st
     match outcome {
         Outcome::Deleted => deleted_line(candidate),
         Outcome::Gone => Line::debug(format!("DNS record {name} of {service} is already gone")),
-        Outcome::Changed(_) => Line::info(format!(
+        Outcome::Changed(_) => Line::note(format!(
             "keeping DNS record {name} of {service}: it changed since holo listed it"
         )),
         Outcome::Failed(err) => {
@@ -801,7 +811,7 @@ mod tests {
         own.elsewhere = BTreeMap::from([("plex".to_owned(), "tools".to_owned())]);
         let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
         assert_eq!(picked, Vec::new());
-        assert!(texts(&lines, Level::Info)[0].contains("registered stack tools"));
+        assert!(texts(&lines, Level::Note)[0].contains("registered stack tools"));
     }
 
     #[test]
@@ -863,7 +873,7 @@ mod tests {
         own.unfinished = set(&["plex"]);
         let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
         assert_eq!(picked, Vec::new());
-        assert!(texts(&lines, Level::Info)[0].contains("has no compose.yml"));
+        assert!(texts(&lines, Level::Note)[0].contains("has no compose.yml"));
     }
 
     #[test]

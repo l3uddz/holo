@@ -23,9 +23,9 @@ Verify: `cargo test -p holo-log` and `cargo test -p holo`.
 
 ## 2. Kinds — `feat(cli): give every message a kind`
 
-- [ ] 2.1 Replace every `info!` in the production code of `holo-config`, `holo-docker` and `holo-update` with `step!`, `done!`, `note!` or `detail!`, following design §5. Drop the leading spaces of the numbered next steps of `holo docker new`, which become `detail!`. In `dns_plan.rs`, rename the `Info` level to `Note` and add `Done` for a deleted record, and map them in `dns.rs`. Update the unit tests of `dns_plan.rs` that use `Level::Info`.
-- [ ] 2.2 Add the `disallowed-macros` entry for `tracing::info` to `clippy.toml`.
-- [ ] 2.3 Update the end-to-end tests whose expected stderr changes, and add tests for the scenarios:
+- [x] 2.1 Replace every `info!` in the production code of `holo-config`, `holo-docker` and `holo-update` with `step!`, `done!`, `note!` or `detail!`, following design §5. Drop the leading spaces of the numbered next steps of `holo docker new`, which become `detail!`. In `dns_plan.rs`, rename the `Info` level to `Note` and add `Done` for a deleted record, and map them in `dns.rs`. Update the unit tests of `dns_plan.rs` that use `Level::Info`.
+- [x] 2.2 Add the `disallowed-macros` entry for `tracing::info` to `clippy.toml`.
+- [x] 2.3 Update the end-to-end tests whose expected stderr changes, and add tests for the scenarios:
   - "Steps, results and notes": `· GHCR_TOKEN not set; skipping GHCR login`, `→ pulling images`, `✓ stack is up`;
   - "Default level": `✓ configuration is valid`;
   - "Numbered next steps": the caddy template's next steps as indented details.

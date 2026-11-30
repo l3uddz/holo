@@ -4,7 +4,8 @@ use std::io::{self, Write as _};
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
-use tracing::{info, warn};
+use holo_log::{done, note};
+use tracing::warn;
 
 use crate::{Config, Key, Source};
 
@@ -42,7 +43,7 @@ enum ConfigCommand {
 
 fn set(config: &mut Config, key: Key, value: &str) -> Result<()> {
     config.set(key, value)?;
-    info!(
+    done!(
         "set {} = {value} in {}",
         key.name(),
         config.path().display()
@@ -53,9 +54,9 @@ fn set(config: &mut Config, key: Key, value: &str) -> Result<()> {
 
 fn unset(config: &mut Config, key: Key) -> Result<()> {
     if config.unset(key)? {
-        info!("unset {} in {}", key.name(), config.path().display());
+        done!("unset {} in {}", key.name(), config.path().display());
     } else {
-        info!("{} was not set in {}", key.name(), config.path().display());
+        note!("{} was not set in {}", key.name(), config.path().display());
     }
     warn_if_overridden(config, key);
     Ok(())

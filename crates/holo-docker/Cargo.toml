@@ -20,6 +20,7 @@ clap.workspace = true
 dotenvy.workspace = true
 holo-cloudflare.workspace = true
 holo-config.workspace = true
+holo-log.workspace = true
 rustix.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

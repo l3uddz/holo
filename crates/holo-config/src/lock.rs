@@ -11,8 +11,8 @@ use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use holo_log::note;
 use rustix::fs::{Mode, OFlags};
-use tracing::info;
 
 use crate::save;
 
@@ -66,7 +66,7 @@ fn open(path: &Path) -> Result<File> {
 fn acquire(file: &File, path: &Path, changing: &Path) -> Result<()> {
     match file.try_lock() {
         Ok(()) => return Ok(()),
-        Err(TryLockError::WouldBlock) => info!(
+        Err(TryLockError::WouldBlock) => note!(
             "waiting for another holo command to finish changing {}",
             changing.display()
         ),

@@ -38,7 +38,8 @@ use std::io::{self, Write as _};
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use holo_config::{Config, Key};
-use tracing::{debug, info};
+use holo_log::{detail, done, note, step};
+use tracing::debug;
 
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
@@ -294,7 +295,7 @@ fn new_service(
         );
     }
     let path = scaffold::create(stack, group, name, source)?;
-    info!(
+    done!(
         "created {}; review it, then run `holo docker up`",
         path.display()
     );
@@ -309,22 +310,22 @@ fn new_service(
 
 /// What the user does after creating a Caddy service.
 fn caddy_next_steps(name: &str) {
-    info!("next steps for {name}:");
-    info!(
-        "  1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port forwarding"
+    note!("next steps for {name}:");
+    detail!(
+        "1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port forwarding"
     );
-    info!(
-        "  2. create the data folder owned by your uid and gid before the first deploy: \
+    detail!(
+        "2. create the data folder owned by your uid and gid before the first deploy: \
          `install -d -o <uid> -g <gid> <data_dir>/{name}`"
     );
-    info!(
-        "  3. set `holo config set public_ip <address>` and give CLOUDFLARE_API_TOKEN \
+    detail!(
+        "3. set `holo config set public_ip <address>` and give CLOUDFLARE_API_TOKEN \
          Zone: DNS: Edit, so that `holo docker up` creates the DNS-only (not proxied) record \
          of each direct service; otherwise create these records by hand"
     );
-    info!("  4. run `holo docker up`");
-    info!(
-        "  5. give a service the labels holo.ingress: direct and holo.port, or create one with \
+    detail!("4. run `holo docker up`");
+    detail!(
+        "5. give a service the labels holo.ingress: direct and holo.port, or create one with \
          `holo docker new app <name> --image <image> --direct --port <port>`"
     );
 }
@@ -332,18 +333,18 @@ fn caddy_next_steps(name: &str) {
 /// What the user does after creating a Dockflare service. Names commands,
 /// variables and the UI's address only, never a secret.
 fn dockflare_next_steps(name: &str, domain: &str) {
-    info!("next steps for {name}:");
-    info!("  1. create a tunnel in the Cloudflare dashboard and keep its token and ID");
-    info!("  2. run `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`");
-    info!("  3. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
-    info!("  4. run `holo docker up`");
-    info!(
-        "  5. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
+    note!("next steps for {name}:");
+    detail!("1. create a tunnel in the Cloudflare dashboard and keep its token and ID");
+    detail!("2. run `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`");
+    detail!("3. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
+    detail!("4. run `holo docker up`");
+    detail!(
+        "5. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
          through `ssh -L 5000:127.0.0.1:5000 <host>`"
     );
-    info!("  6. then use the UI at https://{name}.{domain}: public, behind Dockflare's own login");
-    info!(
-        "  7. optional: to put the UI behind Cloudflare Access, run \
+    detail!("6. then use the UI at https://{name}.{domain}: public, behind Dockflare's own login");
+    detail!(
+        "7. optional: to put the UI behind Cloudflare Access, run \
          `holo docker access {name} --email <you>`, with `--group <id>` to use a Dockflare \
          access group"
     );
@@ -380,7 +381,7 @@ fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<
         let (name, stack) = stack.open()?;
         debug!("stack {name} root: {}", stack.root().display());
         if several {
-            info!("stack {name}");
+            step!("stack {name}");
         }
         step(&stack).with_context(|| format!("stack {name}"))?;
     }
@@ -411,9 +412,9 @@ fn set_enabled(stack: &Stack, query: &str, enabled: bool) -> Result<()> {
     let state = state(enabled);
 
     if service.set_enabled(enabled)? {
-        info!("{} {state}; run `holo docker up` to apply", service.id());
+        done!("{} {state}; run `holo docker up` to apply", service.id());
     } else {
-        info!("{} is already {state}", service.id());
+        note!("{} is already {state}", service.id());
     }
     Ok(())
 }
