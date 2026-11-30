@@ -39,7 +39,7 @@ None.
 ## Impact
 
 - Code: a new module `crates/holo-docker/src/images.rs`, the last step of `up` in `crates/holo-docker/src/deploy.rs`, `project_name` moved to `compose.rs`, and the help text of `up`.
-- Tests: the fake `docker` scripts and the expected command lists in `crates/holo/tests/cli.rs`, `access.rs` and `dns.rs`, and new end-to-end tests for the removal.
+- Tests: the fake `docker` scripts and the expected command lists in `crates/holo/tests/cli.rs` and `access.rs`, and new end-to-end tests in `crates/holo/tests/images.rs` for the removal.
 - README: the command table and any text about the prune.
 - Existing stacks deploy the same way. The only difference is which images `up` removes afterwards. Images that another stack or the operator kept, and that the old prune removed, now stay. An operator who wants the old behaviour runs `docker image prune -a` by hand. The README says so; no migration is needed.
 - Verification before merge: the removal rules against real Docker, in the classic and the containerd image store.

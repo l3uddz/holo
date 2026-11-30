@@ -82,7 +82,7 @@ Right before `up -d`, holo SHALL note the image ID and reference of each service
 
 - **GIVEN** `holo env` stores a variable
 - **WHEN** the user runs `holo docker up`
-- **THEN** every `docker ps`, `docker container inspect`, `docker image inspect` and `docker image rm` of this step gets that variable and the `HOLO_*` variables, as `docker compose` does
+- **THEN** every `docker ps`, `docker container inspect`, `docker image ls`, `docker image inspect` and `docker image rm` of this step gets that variable and the `HOLO_*` variables, as `docker compose` does
 
 #### Scenario: Project of another directory
 

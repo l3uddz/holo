@@ -22,7 +22,8 @@ use tempfile::TempDir;
 /// `inspect-after`, and `$HOLO_TEST_DIR/in-use` with `in-use-after`.
 ///
 /// In `$HOLO_TEST_DIR`: `host-containers` and `host-mounts` answer the host
-/// listing, whose inspect fails once with `host-inspect-fails-once`; `tags`
+/// listing, whose inspect fails once with `host-inspect-fails-once`, which
+/// then replaces `host-containers`, as when a container exits; `tags`
 /// answers the tags of images; `images` lists the image IDs on the host
 /// (by default those of `tags`); `resolve` holds `<reference> <id>` lines
 /// for lookups; `image rm` fails for an ID listed in `in-use`, and records
@@ -60,7 +61,7 @@ case "$*" in
   ps*) echo controller ;;
   *"{{range .Mounts}}"*)
     if [ -e "$HOLO_TEST_DIR/host-inspect-fails-once" ]; then
-      rm "$HOLO_TEST_DIR/host-inspect-fails-once"; exit 1
+      mv "$HOLO_TEST_DIR/host-inspect-fails-once" "$HOLO_TEST_DIR/host-containers"; exit 1
     fi
     cat "$HOLO_TEST_DIR/host-mounts" 2>/dev/null; true ;;
   "container inspect"*) cat .test-inspect 2>/dev/null; true ;;
@@ -404,15 +405,71 @@ fn down_removes_no_image() {
 #[test]
 fn a_service_scaled_to_zero_keeps_its_image() {
     let fx = Fixture::new();
-    fx.resolve("stack", "stack", r#"{"worker":{"image":"local/worker:1"}}"#);
+    let worker = |replicas: u8| {
+        format!(
+            r#"{{"worker":{{"image":"local/worker:1","pull_policy":"never","deploy":{{"replicas":{replicas}}}}}}}"#
+        )
+    };
+    fx.resolve("stack", "stack", &worker(0));
     fx.containers(&[fx.row("c1", &id('1'), false, "local/worker:1")], &[]);
     fx.tags(&[(&id('1'), r#"["local/worker:1"]"#)]);
     fx.lookups(&[("local/worker:1", &id('1'))]);
     fx.up();
     assert_eq!(fx.removed(), NONE);
 
-    // Scaled back up, it still finds the image; nothing is replaced.
+    // Scaled back up, it still finds the image (the fake refuses to start a
+    // removed one); nothing is replaced.
+    fx.resolve("stack", "stack", &worker(1));
     fx.containers(&[], &[fx.row("c2", &id('1'), false, "local/worker:1")]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+}
+
+#[test]
+fn a_declared_tag_that_moved_keeps_no_image() {
+    // Two services used one image as `app:blue` and `app:green`. `blue`
+    // moved to a new image and its service scaled to zero; the other service
+    // switched to `app:3`. Only `green` still names the old image.
+    let fx = Fixture::new();
+    fx.resolve(
+        "stack",
+        "stack",
+        r#"{"a":{"image":"example/app:blue","deploy":{"replicas":0}},"b":{"image":"example/app:3"}}"#,
+    );
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:blue"),
+            fx.row("c2", &id('1'), false, "example/app:green"),
+        ],
+        &[fx.row("c3", &id('3'), false, "example/app:3")],
+    );
+    fx.tags(&[(&id('1'), r#"["example/app:green"]"#)]);
+    fx.lookups(&[
+        ("example/app:blue", &id('2')),
+        ("example/app:green", &id('1')),
+    ]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+
+    // While the declared tag still names it, it stays.
+    let fx = Fixture::new();
+    fx.resolve(
+        "stack",
+        "stack",
+        r#"{"a":{"image":"example/app:green","deploy":{"replicas":0}},"b":{"image":"example/app:3"}}"#,
+    );
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:blue"),
+            fx.row("c2", &id('1'), false, "example/app:green"),
+        ],
+        &[fx.row("c3", &id('3'), false, "example/app:3")],
+    );
+    fx.tags(&[(&id('1'), r#"["example/app:green"]"#)]);
+    fx.lookups(&[
+        ("example/app:blue", &id('2')),
+        ("example/app:green", &id('1')),
+    ]);
     fx.up();
     assert_eq!(fx.removed(), NONE);
 }
@@ -497,12 +554,21 @@ fn a_host_listing_that_fails_once_is_tried_again() {
     fx.tags(&[(&id('1'), "[]")]);
     // A listing that fails once, as when a container exits during it, is
     // tried again.
-    fx.write("host-mounts", "h1 bind\nh2 volume\n");
-    fx.write("host-inspect-fails-once", "");
+    fx.write("host-mounts", "h1 bind\n");
+    // `h2` exits during the first inspect.
+    fx.write("host-inspect-fails-once", "h1\n");
     let stderr = fx.up();
     assert_eq!(fx.removed(), vec![id('1')]);
     assert!(!stderr.contains("WARN"), "{stderr}");
-    assert!(!fx.path("host-inspect-fails-once").exists());
+    let log = fx.log();
+    let mounts: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("{{range .Mounts}}"))
+        .collect();
+    assert_eq!(mounts.len(), 2, "{log}");
+    assert!(mounts[0].ends_with(" h1 h2"), "{log}");
+    assert!(mounts[1].ends_with("{{end}} h1"), "{log}");
+    assert_eq!(log.matches(": ps -a -q --no-trunc\n").count(), 2, "{log}");
 }
 
 #[test]

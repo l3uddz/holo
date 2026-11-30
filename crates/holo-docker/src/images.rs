@@ -235,8 +235,8 @@ fn present(docker: &Docker<'_>, candidates: Vec<String>) -> Result<Vec<String>, 
         .collect())
 }
 
-/// The tagged candidates whose tag the stack used still names them, and
-/// that no service names by that tag.
+/// The tagged candidates that a tag the stack used still names, and that no
+/// service names by such a tag.
 fn owned_tags(
     docker: &Docker<'_>,
     tagged: Vec<(String, Vec<String>)>,
@@ -244,12 +244,10 @@ fn owned_tags(
 ) -> Result<Vec<String>, Keep> {
     let mut owned = Vec::new();
     for (id, references) in tagged {
-        if !resolves_to(docker, &references, &id)? {
+        let naming = naming(docker, &references, &id)?;
+        if naming.is_empty() {
             debug!("keeping image {}: its tag names another image", short(&id));
-        } else if references
-            .iter()
-            .any(|reference| declared.contains(reference))
-        {
+        } else if naming.iter().any(|reference| declared.contains(*reference)) {
             debug!(
                 "keeping image {}: a service of the stack names it",
                 short(&id)
@@ -261,19 +259,23 @@ fn owned_tags(
     Ok(owned)
 }
 
-/// Whether one of `references` resolves to `id`. A failed lookup keeps
-/// every image.
-fn resolves_to(docker: &Docker<'_>, references: &[String], id: &str) -> Result<bool, Keep> {
+/// The `references` that still resolve to `id`. A failed lookup keeps every
+/// image.
+fn naming<'r>(
+    docker: &Docker<'_>,
+    references: &'r [String],
+    id: &str,
+) -> Result<Vec<&'r String>, Keep> {
+    let mut naming = Vec::new();
     for reference in references {
-        if docker
+        let resolved = docker
             .resolve(reference)
-            .map_err(|err| lookup_failed(&err))?
-            == id
-        {
-            return Ok(true);
+            .map_err(|err| lookup_failed(&err))?;
+        if resolved == id {
+            naming.push(reference);
         }
     }
-    Ok(false)
+    Ok(naming)
 }
 
 fn lookup_failed(err: &anyhow::Error) -> Keep {

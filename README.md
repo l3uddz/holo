@@ -247,7 +247,8 @@ or `--stack <name>` / `--all` for registered stacks (see below).
   keeps it, also with no containers. Another tag keeps an image, so
   `docker tag` an image you want to keep. holo removes nothing while a
   container on the host has an `image` mount, or when a listing or lookup
-  fails, and this step never fails `up`. Docker cannot show some needs: a
+  fails (the listing of the host's containers gets one retry), and this
+  step never fails `up`. Docker cannot show some needs: a
   stack that is down and has no containers, or a service in an inactive
   profile or a Dockerfile that names a local image. holo guards only
   against what this host's own stacks do. Before this release, `up` ran
