@@ -2519,6 +2519,84 @@ fn docker_new_refuses_a_second_service_of_an_infra_template() {
     new("caddy", "caddy").success();
 }
 
+/// The fixture's `stack` with a Caddy service from the template, made in
+/// `infra` at `srv/infra` and moved into `stack` by hand.
+fn with_caddy_outside_infra(fx: &Fixture) {
+    with_infra_at(fx, "srv/infra");
+    fx.holo()
+        .args(["docker", "new", "caddy", "--template", "caddy"])
+        .assert()
+        .success();
+    fs::rename(fx.path("srv/infra/caddy"), fx.path("stack/caddy")).unwrap();
+}
+
+#[test]
+fn up_refuses_an_infra_template_service_outside_infra() {
+    let fx = Fixture::new();
+    with_caddy_outside_infra(&fx);
+    let moved = "stack stack holds stack/caddy from the caddy template, which runs only in the \
+                 infra stack; to move it, run `holo docker down stack`, run `holo stack new \
+                 infra` unless infra is registered, move";
+    fx.holo()
+        .args(["docker", "up", "stack"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(moved));
+    // Not even the socket detection ran.
+    assert!(!fx.path("docker.log").exists());
+    // With every stack, infra runs first (here empty), then `stack` stops
+    // the run.
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("stack infra\n"))
+        .stderr(predicate::str::contains("the stack has no services"))
+        .stderr(predicate::str::contains(moved));
+    assert!(!fx.path("docker.log").exists());
+    // An edited file still comes from the template.
+    let compose = fx.read("stack/caddy/compose.yml");
+    fx.write("stack/caddy/compose.yml", &format!("{compose}# mine\n"));
+    fx.holo()
+        .args(["docker", "up", "stack"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(moved));
+}
+
+#[test]
+fn config_warns_and_down_works_with_an_infra_template_outside_infra() {
+    let fx = Fixture::new();
+    with_caddy_outside_infra(&fx);
+    fx.holo()
+        .args(["docker", "config", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "stack stack holds stack/caddy from the caddy template",
+        ));
+    assert!(fx.read("docker.log").contains(" config"));
+    fx.holo()
+        .args(["docker", "down", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("caddy template").not());
+    assert!(fx.read("docker.log").contains(" down"));
+}
+
+#[test]
+fn up_deploys_a_disabled_or_unreadable_template_service_outside_infra() {
+    let fx = Fixture::new();
+    with_caddy_outside_infra(&fx);
+    fx.write("stack/caddy/.disabled", "");
+    fx.write(
+        "stack/broken/compose.yml",
+        "# holo-template: template=caddy\nservices: {}\n",
+    );
+    fx.holo().args(["docker", "up", "stack"]).assert().success();
+    assert!(fx.read("docker.log").contains(" up -d"));
+}
+
 #[test]
 fn docker_new_with_an_image_leaves_infra_out() {
     let fx = Fixture::unregistered();

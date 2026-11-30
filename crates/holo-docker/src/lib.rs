@@ -42,7 +42,7 @@ use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
 use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
-use tracing::debug;
+use tracing::{debug, warn};
 
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
@@ -243,6 +243,11 @@ pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
         }),
         DockerCommand::Config { stacks } => {
             each(&config, stacks, Order::InfraFirst, |name, stack| {
+                // `config` still validates, so the user can see the stack
+                // before moving the service.
+                if let Err(err) = infra::check(name, stack) {
+                    warn!("{err:#}");
+                }
                 Deployment::new(name, stack, &config).config()
             })
         }
@@ -447,6 +452,7 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
 /// A stack with a service or a base file gets the marker, so it stays a
 /// stack once its last service is gone.
 fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
+    infra::check(name, stack)?;
     if stack.has_base_file() || !stack.services()?.is_empty() {
         if stack.mark()? {
             debug!("wrote the stack marker of {name}");

@@ -74,6 +74,60 @@ pub(crate) fn check_unique(config: &Config, template: Template) -> Result<()> {
     Ok(())
 }
 
+/// The enabled services of `stack` that come from an infra template, with
+/// that template. A disabled one does not count, because `up` does not
+/// deploy it.
+fn misplaced(stack: &Stack) -> Result<Vec<(Service, Template)>> {
+    Ok(stack
+        .services()?
+        .into_iter()
+        .filter(Service::is_enabled)
+        .filter_map(|service| {
+            let template = template_of(&service).filter(|template| template.is_infra())?;
+            Some((service, template))
+        })
+        .collect())
+}
+
+/// Refuses the stack `stack`, registered as `name`, when it is not `infra`
+/// and holds an enabled service from an infra template. The error names
+/// each one and how to move it.
+pub(crate) fn check(name: &str, stack: &Stack) -> Result<()> {
+    if name == NAME {
+        return Ok(());
+    }
+    let found = misplaced(stack)?;
+    if found.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<String> = found
+        .iter()
+        .map(|(service, template)| {
+            format!(
+                "{name}/{} from the {} template",
+                service.name(),
+                template.name()
+            )
+        })
+        .collect();
+    let dirs: Vec<String> = found
+        .iter()
+        .map(|(service, _)| service.dir().display().to_string())
+        .collect();
+    let (runs, it) = if found.len() == 1 {
+        ("runs", "it")
+    } else {
+        ("run", "them")
+    };
+    bail!(
+        "stack {name} holds {}, which {runs} only in the infra stack; to move {it}, run `holo \
+         docker down {name}`, run `holo stack new infra` unless infra is registered, move {} into \
+         the infra stack's folder, then run `holo docker up`",
+        ids.join(" and "),
+        dirs.join(" and ")
+    )
+}
+
 /// The registered infra stack. When `infra` is not registered, creates
 /// `<stacks_dir>/infra` as `holo stack new infra` does and registers it.
 pub(crate) fn ensure(config: &mut Config) -> Result<Stack> {
@@ -141,6 +195,32 @@ mod tests {
             err.to_string(),
             "this host already has a dockflare service: media/tunnel; a host runs one"
         );
+    }
+
+    #[test]
+    fn refuses_an_enabled_infra_template_service_outside_infra() {
+        let tmp = TempDir::new().unwrap();
+        config_with(&tmp, &["base", "infra"]);
+        let base = Stack::open(&tmp.path().join("base")).unwrap();
+        assert!(check("base", &base).is_ok());
+        let path = from_template(&tmp, "base", "dockflare", Template::Dockflare);
+        let err = check("base", &base).unwrap_err().to_string();
+        assert!(
+            err.starts_with(
+                "stack base holds base/dockflare from the dockflare template, which runs only in \
+                 the infra stack; to move it, run `holo docker down base`"
+            ),
+            "{err}"
+        );
+        assert!(
+            err.contains(&path.parent().unwrap().display().to_string()),
+            "{err}"
+        );
+        // Registered as `infra`, the same stack passes.
+        assert!(check("infra", &base).is_ok());
+        // A disabled one is not deployed.
+        fs::write(path.parent().unwrap().join(".disabled"), "").unwrap();
+        assert!(check("base", &base).is_ok());
     }
 
     #[test]

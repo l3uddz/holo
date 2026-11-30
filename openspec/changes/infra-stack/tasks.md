@@ -98,10 +98,10 @@ Commit: `feat(docker): run the infra stack first on up and last on down`
 
 Commit: `feat(docker): refuse up of infra template services outside infra`
 
-- [ ] 5.0 Add `misplaced(stack)` to `infra.rs`: enabled services only, with a unit test that a disabled one does not count.
-- [ ] 5.1 Add `infra::check(name, stack)` with the error and the move steps. Call it in `lib.rs::up` before `Deployment::new` and before the empty-stack note, and in `access::checks` right after the service is found.
-- [ ] 5.2 In `lib.rs`, make `holo docker config` log the same facts as a warning before it validates. `down` does not check.
-- [ ] 5.3 End-to-end tests:
+- [x] 5.0 Add `misplaced(stack)` to `infra.rs`: enabled services only, with a unit test that a disabled one does not count.
+- [x] 5.1 Add `infra::check(name, stack)` with the error and the move steps. Call it in `lib.rs::up` before `Deployment::new` and before the empty-stack note, and in `access::checks` right after the service is found.
+- [x] 5.2 In `lib.rs`, make `holo docker config` log the same facts as a warning before it validates. `down` does not check.
+- [x] 5.3 End-to-end tests:
   - `up base` is refused with no `docker` command, not even `docker context inspect`;
   - a bare `up` deploys `infra`, then fails at `base`;
   - a disabled template service deploys;

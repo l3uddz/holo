@@ -1223,6 +1223,25 @@ fn checks_a_custom_route_against_a_group_without_waiting() {
 }
 
 #[test]
+fn refuses_dockflare_outside_the_infra_stack_before_any_request() {
+    let fx = Fixture::new();
+    fx.holo().args(["stack", "rm", "infra"]).assert().success();
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("stack"))
+        .args(["--name", "base"])
+        .assert()
+        .success();
+    let err = fails(&mut fx.access(&["--yes"]));
+    assert!(
+        err.contains("stack base holds base/dockflare from the dockflare template"),
+        "{err}"
+    );
+    assert_eq!(fx.server.requests().len(), 0);
+    assert_eq!(fx.local(), None);
+}
+
+#[test]
 fn refuses_a_group_option_before_any_request() {
     let fx = group_fixture();
     for (extra, part) in [
