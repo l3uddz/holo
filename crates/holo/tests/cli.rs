@@ -14,9 +14,11 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
-/// `login` stdin, remembers created networks, and answers `compose config --format json` with a resolved
-/// secret, a diagnostic quoting it, and one bind mount inside and one outside
-/// the data directory.
+/// `login` stdin, remembers created networks, prints `Pulled` on `pull`,
+/// lists no containers of the project, and answers
+/// `compose config --format json` with the project `stack`, a resolved
+/// secret, a diagnostic quoting it, and one bind mount inside and one
+/// outside the data directory.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -25,10 +27,11 @@ case "$*" in
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
-  "image prune"*) echo "Total reclaimed space: 0B" ;;
+  "ps -a -q --no-trunc"*) true ;;
+  *" pull") echo Pulled ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *"config --format json"*)
-    printf '{"services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
+    printf '{"name":"stack","services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
 esac
 "#;
@@ -45,11 +48,13 @@ esac
 
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
-/// `ps` prints the test's `controllers`, or fails when `ps-fails` exists.
+/// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
+/// it lists no containers of the project.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
   "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
+  "ps -a -q --no-trunc"*) true ;;
   ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
@@ -372,7 +377,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .success()
         .stdout("")
         .stderr(predicate::str::contains("skipping GHCR login"))
-        .stderr(predicate::str::contains("Total reclaimed space: 0B"));
+        .stderr(predicate::str::contains("Pulled"));
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
@@ -381,8 +386,8 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml pull\n\
-         compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans\n\
-         image prune -a -f\n"
+         ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans\n"
     );
 
     // A second run finds the network and does not create it again.
@@ -1118,7 +1123,10 @@ fn a_bad_dir_is_reported_without_registry_hints() {
 /// with `public_domain` set and the `holo` network present.
 fn ingress_fixture(services: &str) -> Fixture {
     let fx = Fixture::new().with_bin("ingress");
-    fx.write("resolved.json", &format!("{{\"services\":{services}}}"));
+    fx.write(
+        "resolved.json",
+        &format!("{{\"name\":\"stack\",\"services\":{services}}}"),
+    );
     fx.write("networks", "holo\n");
     fx.set("public_domain", "example.com");
     fx
@@ -1178,9 +1186,9 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_tunnel\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
+         ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
-         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n\
-         image prune -a -f\n"
+         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n"
     );
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(fx.read("docker.log").matches("network create").count(), 1);
@@ -1219,7 +1227,7 @@ fn docker_up_only_warns_when_the_controller_check_fails() {
             "could not check for a tunnel controller",
         ))
         .stderr(predicate::str::contains(NO_CONTROLLER).not());
-    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+    assert!(fx.read("docker.log").ends_with("--format {{.ID}}\n"));
 }
 
 const DIRECT_MEDIA: &str = r#"{"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
@@ -1279,9 +1287,9 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_direct\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
+         ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml up -d --remove-orphans\n\
-         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n\
-         image prune -a -f\n"
+         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n"
     );
 }
 
@@ -1298,7 +1306,7 @@ fn docker_up_only_warns_when_the_direct_controller_check_fails() {
              holo.ingress.controller=direct",
         ))
         .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER).not());
-    assert!(fx.read("docker.log").ends_with("image prune -a -f\n"));
+    assert!(fx.read("docker.log").ends_with("--format {{.ID}}\n"));
 }
 
 #[test]
@@ -1345,7 +1353,7 @@ fn docker_up_attaches_caddy_and_creates_the_direct_network() {
     );
     let log = fx.read("docker.log");
     assert!(log.contains("network create --label holo.managed=true holo_direct\n"));
-    assert!(!log.contains("\nps "), "{log}");
+    assert!(!log.contains("\nps --filter"), "{log}");
 
     fx.holo().args(["docker", "down"]).assert().success();
     assert_eq!(fx.read("docker.log").matches("network").count(), 2);
@@ -1363,7 +1371,10 @@ fn docker_up_checks_for_a_controller_only_when_it_wires_routes() {
             .assert()
             .success()
             .stderr(predicate::str::contains(NO_CONTROLLER).not());
-        assert!(!fx.read("docker.log").contains("\nps "), "{services}");
+        assert!(
+            !fx.read("docker.log").contains("\nps --filter"),
+            "{services}"
+        );
     }
 }
 

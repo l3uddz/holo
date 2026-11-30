@@ -1,0 +1,664 @@
+//! End-to-end tests of the image step of `holo docker up`: holo removes only
+//! the images the stack replaced, against a fake `docker` that keeps a
+//! small model of containers, tags and lookups.
+#![cfg(unix)]
+// Test helpers outside #[test] functions also unwrap.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+use assert_cmd::Command;
+use tempfile::TempDir;
+
+/// Fake `docker`. It logs each call as `<stack>: <args>`, and the values of
+/// `EXAMPLE_ENDPOINT` and `HOLO_DATA_DIR` for each call in `docker-env.log`.
+///
+/// Per stack directory (`.test-*`): `resolved.json` answers
+/// `config --format json`; `containers` and `inspect` answer the project
+/// listing, and `up -d` replaces them with `containers-after` and
+/// `inspect-after`, and `$HOLO_TEST_DIR/in-use` with `in-use-after`.
+///
+/// In `$HOLO_TEST_DIR`: `host-containers` and `host-mounts` answer the host
+/// listing; `tags` answers the tags of images; `resolve` holds
+/// `<reference> <id>` lines for lookups; `image rm` fails for an ID listed
+/// in `in-use`. `up-fails`, `ps-fails`, `host-ps-fails` and `config-fails`
+/// make a step fail.
+const DOCKER: &str = r#"#!/bin/sh
+echo "$(basename "$PWD"): $*" >> "$HOLO_TEST_DIR/docker.log"
+echo "${EXAMPLE_ENDPOINT:-none} ${HOLO_DATA_DIR:-none} $*" >> "$HOLO_TEST_DIR/docker-env.log"
+case "$*" in
+  "context inspect"*) true ;;
+  "network ls"*) echo holo ;;
+  *"config --services"*) printf 'app\n' ;;
+  *"config --format json"*)
+    [ -e "$HOLO_TEST_DIR/config-fails" ] && exit 1
+    cat .test-resolved.json ;;
+  *" pull") echo Pulled ;;
+  *" up -d"*)
+    [ -e "$HOLO_TEST_DIR/up-fails" ] && exit 1
+    for f in containers inspect; do
+      [ -e ".test-$f-after" ] && mv ".test-$f-after" ".test-$f"
+    done
+    [ -e .test-in-use-after ] && mv .test-in-use-after "$HOLO_TEST_DIR/in-use"
+    true ;;
+  *" down"*) true ;;
+  "ps -a -q --no-trunc --filter"*)
+    [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1
+    cat .test-containers 2>/dev/null; true ;;
+  "ps -a -q --no-trunc")
+    [ -e "$HOLO_TEST_DIR/host-ps-fails" ] && exit 1
+    cat "$HOLO_TEST_DIR/host-containers" 2>/dev/null; true ;;
+  ps*) echo controller ;;
+  *"{{range .Mounts}}"*) cat "$HOLO_TEST_DIR/host-mounts" 2>/dev/null; true ;;
+  "container inspect"*) cat .test-inspect 2>/dev/null; true ;;
+  *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/tags" ;;
+  "image inspect --format {{.Id}} "*)
+    ref="${*##* }"
+    id=$(awk -v r="$ref" '$1 == r { print $2; exit }' "$HOLO_TEST_DIR/resolve" 2>/dev/null)
+    [ -n "$id" ] || exit 1
+    echo "$id" ;;
+  "image rm"*)
+    id="${*##* }"
+    grep -qx "$id" "$HOLO_TEST_DIR/in-use" 2>/dev/null && exit 1
+    echo "Deleted: $id" ;;
+esac
+"#;
+
+fn bins() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("holo-images-bins-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let docker = dir.join("docker");
+        fs::write(&docker, DOCKER).unwrap();
+        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        dir
+    })
+}
+
+/// One `<a> <b>` line for each pair.
+fn lines(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(a, b)| [*a, " ", *b, "\n"].concat())
+        .collect()
+}
+
+/// What [`Fixture::removed`] gives when holo removed nothing.
+const NONE: Vec<String> = Vec::new();
+
+/// An image ID made of one repeated hex digit.
+fn id(digit: char) -> String {
+    format!("sha256:{}", digit.to_string().repeat(64))
+}
+
+fn short(digit: char) -> String {
+    digit.to_string().repeat(12)
+}
+
+struct Fixture {
+    tmp: TempDir,
+}
+
+impl Fixture {
+    /// The stack `stack` with the service `app`, whose resolved
+    /// configuration names the project `stack` and uses `example/app:2`.
+    fn new() -> Self {
+        let fx = Self {
+            tmp: TempDir::new().unwrap(),
+        };
+        fx.stack("stack");
+        fx.resolve("stack", "stack", r#"{"app":{"image":"example/app:2"}}"#);
+        fx.holo()
+            .args(["config", "set", "data_dir"])
+            .arg(fx.path("appdata"))
+            .assert()
+            .success();
+        fx
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.tmp.path().join(relative)
+    }
+
+    fn write(&self, relative: &str, contents: &str) {
+        let path = self.path(relative);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, contents).unwrap();
+    }
+
+    fn read(&self, relative: &str) -> String {
+        fs::read_to_string(self.path(relative)).unwrap_or_default()
+    }
+
+    fn stack(&self, name: &str) {
+        self.write(&format!("{name}/app/app/compose.yml"), "services: {}\n");
+    }
+
+    fn resolve(&self, stack: &str, project: &str, services: &str) {
+        self.write(
+            &format!("{stack}/.test-resolved.json"),
+            &format!("{{\"name\":\"{project}\",\"services\":{services}}}"),
+        );
+    }
+
+    /// A container line of the project listing, in the stack's directory
+    /// unless `dir` says otherwise.
+    fn row(&self, container: &str, image: &str, oneoff: bool, reference: &str) -> String {
+        let dir = self.path("stack");
+        let oneoff = if oneoff { "True" } else { "False" };
+        format!(
+            "{container} {image} {oneoff} {reference} {}\n",
+            dir.display()
+        )
+    }
+
+    /// The project's containers before `up -d` and after it.
+    fn containers(&self, before: &[String], after: &[String]) {
+        let ids = |rows: &[String]| -> String {
+            rows.iter()
+                .map(|row| [row.split(' ').next().unwrap(), "\n"].concat())
+                .collect()
+        };
+        self.write("stack/.test-containers", &ids(before));
+        self.write("stack/.test-inspect", &before.concat());
+        self.write("stack/.test-containers-after", &ids(after));
+        self.write("stack/.test-inspect-after", &after.concat());
+    }
+
+    /// `<id> <tags json>` lines for `docker image inspect`.
+    fn tags(&self, tags: &[(&str, &str)]) {
+        self.write("tags", &lines(tags));
+    }
+
+    /// `<reference> <id>` lines for the lookups.
+    fn lookups(&self, lookups: &[(&str, &str)]) {
+        self.write("resolve", &lines(lookups));
+    }
+
+    fn holo(&self) -> Command {
+        self.holo_in("stack")
+    }
+
+    fn holo_in(&self, stack: &str) -> Command {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
+        cmd.current_dir(self.path(stack))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
+            .env("HOLO_TEST_DIR", self.tmp.path())
+            .env("HOLO_CONFIG", self.path("config.toml"))
+            .env("XDG_DATA_HOME", self.path("data"));
+        cmd
+    }
+
+    /// Runs `holo docker up` and returns its stderr; `up` must succeed.
+    fn up(&self) -> String {
+        let out = self.holo().args(["docker", "up"]).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "");
+        stderr
+    }
+
+    fn log(&self) -> String {
+        self.read("docker.log")
+    }
+
+    /// The image IDs that `image rm` was called with.
+    fn removed(&self) -> Vec<String> {
+        self.log()
+            .lines()
+            .filter_map(|line| line.split_once(": image rm --no-prune "))
+            .map(|(_, id)| id.to_owned())
+            .collect()
+    }
+
+    fn lookups_run(&self) -> usize {
+        self.log()
+            .matches("image inspect --format {{.Id}} ")
+            .count()
+            - self.log().matches("{{json .RepoTags}}").count()
+    }
+}
+
+/// The stack replaced `old` with `new` for the container `app`, which used
+/// `old` by `reference`.
+fn replaced(fx: &Fixture, old: &str, new: &str, reference: &str) {
+    fx.containers(
+        &[fx.row("c1", old, false, reference)],
+        &[fx.row("c2", new, false, "example/app:2")],
+    );
+}
+
+#[test]
+fn an_update_by_pull_removes_the_old_image_without_a_lookup() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert_eq!(fx.lookups_run(), 0);
+    assert!(
+        stderr.contains(&format!("removed image {}", short('1'))),
+        "{stderr}"
+    );
+    assert!(stderr.contains("Pulled"), "{stderr}");
+    assert!(!stderr.contains("Deleted:"), "{stderr}");
+    let log = fx.log();
+    assert!(!log.contains("image prune"));
+    // The project listing runs right before `up -d`, and again after it.
+    let before = log
+        .find("stack: ps -a -q --no-trunc --filter label=com.docker.compose.project=stack")
+        .unwrap();
+    let up = log.find("up -d --remove-orphans").unwrap();
+    assert!(before < up);
+    assert_eq!(
+        log.matches("ps -a -q --no-trunc --filter label=com.docker.compose.project=stack")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_new_tag_in_the_compose_file_removes_the_old_image() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "docker.io/example/app:1");
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#)]);
+    fx.lookups(&[
+        ("docker.io/example/app:1", &id('1')),
+        ("example/app:2", &id('2')),
+    ]);
+    let out = fx.holo().args(["-vv", "docker", "up"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert!(
+        fx.log()
+            .contains("image inspect --format {{.Id}} docker.io/example/app:1")
+    );
+    // The debug log shows the lookups with the reference masked.
+    assert!(
+        stderr.contains("image inspect --format {{.Id}} "),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("example/app"), "{stderr}");
+}
+
+#[test]
+fn an_old_tag_that_names_another_image_keeps_it() {
+    let fx = Fixture::new();
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:1"),
+            fx.row("c3", &id('3'), false, "example/db:1"),
+        ],
+        &[fx.row("c2", &id('2'), false, "example/app:2")],
+    );
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#), (&id('3'), "[]")]);
+    fx.lookups(&[("example/app:1", &id('9')), ("example/app:2", &id('2'))]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('3')]);
+}
+
+#[test]
+fn a_failed_lookup_keeps_every_image() {
+    let fx = Fixture::new();
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:1"),
+            fx.row("c3", &id('3'), false, "example/db:1"),
+        ],
+        &[fx.row("c2", &id('2'), false, "example/app:2")],
+    );
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#), (&id('3'), "[]")]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("keeping the replaced images"), "{stderr}");
+}
+
+#[test]
+fn an_image_used_by_its_id_gives_no_tag() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "01234567");
+    fx.tags(&[(&id('1'), r#"["example/app:rollback"]"#)]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert_eq!(fx.lookups_run(), 0);
+
+    // Without a tag, it goes.
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "0123");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+}
+
+#[test]
+fn another_tag_or_a_digest_pin_keeps_the_image() {
+    for (reference, tags) in [
+        ("example/app:1", r#"["example/app:1","example/app:stable"]"#),
+        ("example/app:1@sha256:aaaa", r#"["example/app:1"]"#),
+        ("example/app:1", r#"["example/app@sha256:aaaa"]"#),
+    ] {
+        let fx = Fixture::new();
+        replaced(&fx, &id('1'), &id('2'), reference);
+        fx.tags(&[(&id('1'), tags)]);
+        fx.lookups(&[("example/app:1", &id('1')), ("example/app:2", &id('2'))]);
+        fx.up();
+        assert_eq!(fx.removed(), NONE, "{reference} {tags}");
+    }
+}
+
+#[test]
+fn down_removes_no_image() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.holo().args(["docker", "down"]).assert().success();
+    let log = fx.log();
+    assert!(!log.contains("image rm"));
+    assert!(!log.contains("image prune"));
+}
+
+#[test]
+fn a_service_scaled_to_zero_keeps_its_image() {
+    let fx = Fixture::new();
+    fx.resolve("stack", "stack", r#"{"worker":{"image":"local/worker:1"}}"#);
+    fx.containers(&[fx.row("c1", &id('1'), false, "local/worker:1")], &[]);
+    fx.tags(&[(&id('1'), r#"["local/worker:1"]"#)]);
+    fx.lookups(&[("local/worker:1", &id('1'))]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+
+    // Scaled back up, it still finds the image; nothing is replaced.
+    fx.containers(&[], &[fx.row("c2", &id('1'), false, "local/worker:1")]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+}
+
+#[test]
+fn a_declared_image_that_cannot_be_looked_up_keeps_every_image() {
+    let fx = Fixture::new();
+    fx.resolve("stack", "stack", r#"{"app":{"image":"example/other:1"}}"#);
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#)]);
+    fx.lookups(&[("example/app:1", &id('1'))]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("keeping the replaced images"), "{stderr}");
+}
+
+#[test]
+fn an_image_mount_on_the_host_keeps_every_image() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.write("host-containers", "h1\nh2\n");
+    fx.write("host-mounts", "h1 bind\nh2 volume image\n");
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(
+        stderr.contains("keeping the replaced images: a container on the host has an image mount"),
+        "{stderr}"
+    );
+
+    // A failing or incomplete host listing warns and keeps them too.
+    fx.write("host-ps-fails", "");
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("not removing replaced images"), "{stderr}");
+    fs::remove_file(fx.path("host-ps-fails")).unwrap();
+    fx.write("host-mounts", "h1 bind\n");
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("not removing replaced images"), "{stderr}");
+}
+
+#[test]
+fn a_refused_removal_only_logs() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.write("in-use", &format!("{}\n", id('1')));
+    let out = fx.holo().args(["-v", "docker", "up"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert!(!stderr.contains("removed image"), "{stderr}");
+    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(
+        stderr.contains(&format!(
+            "could not confirm the removal of image {}",
+            short('1')
+        )),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn every_command_of_the_step_gets_the_environment_of_compose() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["env", "set", "EXAMPLE_ENDPOINT"])
+        .write_stdin("stored")
+        .assert()
+        .success();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+    let expected = format!("stored {} ", fx.path("appdata").display());
+    let env = fx.read("docker-env.log");
+    let step: Vec<&str> = env
+        .lines()
+        .filter(|line| {
+            line.contains(" ps -a -q --no-trunc")
+                || line.contains(" container inspect")
+                || line.contains(" image inspect")
+                || line.contains(" image rm")
+        })
+        .collect();
+    assert!(step.len() >= 5, "{env}");
+    for line in step {
+        assert!(line.starts_with(&expected), "{line}");
+    }
+    let compose = env.lines().find(|line| line.contains(" up -d")).unwrap();
+    assert!(compose.starts_with(&expected), "{compose}");
+}
+
+#[test]
+fn a_container_of_another_directory_keeps_every_image() {
+    let fx = Fixture::new();
+    let other = fx.path("elsewhere");
+    fs::create_dir_all(&other).unwrap();
+    let gone = fx.path("gone");
+    for dir in [
+        other.display().to_string(),
+        String::new(),
+        gone.display().to_string(),
+    ] {
+        let foreign = format!("c9 {} False example/tool:1 {dir}\n", id('9'));
+        fx.containers(
+            &[fx.row("c1", &id('1'), false, "example/app:1"), foreign],
+            &[fx.row("c2", &id('2'), false, "example/app:2")],
+        );
+        fx.tags(&[(&id('1'), "[]")]);
+        let stderr = fx.up();
+        assert_eq!(fx.removed(), NONE, "{dir}");
+        assert!(stderr.contains("not removing replaced images"), "{stderr}");
+    }
+}
+
+#[test]
+fn a_one_off_container_is_not_replaced() {
+    let fx = Fixture::new();
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:2"),
+            fx.row("c3", &id('3'), true, "example/job:1"),
+        ],
+        &[fx.row("c1", &id('1'), false, "example/app:2")],
+    );
+    fx.tags(&[]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(!fx.log().contains("{{json .RepoTags}}"));
+}
+
+#[test]
+fn an_incomplete_listing_keeps_every_image() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    // The listing after `up -d` lacks its line.
+    fx.write("stack/.test-inspect-after", "");
+    fx.tags(&[(&id('1'), "[]")]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("not removing replaced images"), "{stderr}");
+
+    // So does a malformed line after `up -d`.
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.write(
+        "stack/.test-inspect-after",
+        "c2 not-an-id False example/app:2\n",
+    );
+    fx.tags(&[(&id('1'), "[]")]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("not removing replaced images"), "{stderr}");
+
+    // A failing `docker ps` does too.
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.write("ps-fails", "");
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("not removing replaced images"), "{stderr}");
+}
+
+#[test]
+fn a_first_deploy_lists_the_containers_once() {
+    let fx = Fixture::new();
+    fx.up();
+    let log = fx.log();
+    assert_eq!(log.matches("ps -a -q --no-trunc").count(), 1);
+    assert!(!log.contains("container inspect"));
+    assert!(!log.contains("image rm"));
+}
+
+#[test]
+fn a_failed_start_removes_nothing() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.write("up-fails", "");
+    fx.holo().args(["docker", "up"]).assert().failure();
+    let log = fx.log();
+    assert_eq!(log.matches("ps -a -q --no-trunc").count(), 1);
+    assert!(!log.contains("image rm"));
+}
+
+#[test]
+fn an_unreadable_configuration_removes_nothing() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.write("config-fails", "");
+    fx.up();
+    let log = fx.log();
+    assert!(log.contains(" pull"));
+    assert!(log.contains(" up -d"));
+    assert!(!log.contains("ps -a -q --no-trunc"));
+    assert!(!log.contains("image rm"));
+}
+
+#[test]
+fn the_project_filter_uses_the_resolved_name() {
+    // As `name: edge` in `compose.yml` or `COMPOSE_PROJECT_NAME` in `.env`
+    // resolves it.
+    for (file, text) in [
+        ("stack/compose.yml", "name: edge\n"),
+        ("stack/.env", "COMPOSE_PROJECT_NAME=edge\n"),
+    ] {
+        let fx = Fixture::new();
+        fx.write(file, text);
+        fx.resolve("stack", "edge", r#"{"app":{"image":"example/app:2"}}"#);
+        fx.up();
+        assert!(
+            fx.log()
+                .contains("ps -a -q --no-trunc --filter label=com.docker.compose.project=edge"),
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn up_all_removes_a_shared_image_once_no_stack_uses_it() {
+    let fx = Fixture::new();
+    fx.stack("other");
+    fx.resolve("other", "other", r#"{"app":{"image":"example/app:2"}}"#);
+    for name in ["stack", "other"] {
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path(name))
+            .assert()
+            .success();
+    }
+    // Both stacks used the old image; `other` moves first, while `stack`
+    // still uses it, so Docker refuses; `stack` then moves, and removes it.
+    let row = |stack: &str, container: &str, image: &str| {
+        format!(
+            "{container} {image} False example/app:1 {}\n",
+            fx.path(stack).display()
+        )
+    };
+    fx.write("in-use", &format!("{}\n", id('1')));
+    for (stack, before, after) in [("stack", "s1", "s2"), ("other", "o1", "o2")] {
+        fx.write(&format!("{stack}/.test-containers"), &format!("{before}\n"));
+        fx.write(
+            &format!("{stack}/.test-inspect"),
+            &row(stack, before, &id('1')),
+        );
+        fx.write(
+            &format!("{stack}/.test-containers-after"),
+            &format!("{after}\n"),
+        );
+        fx.write(
+            &format!("{stack}/.test-inspect-after"),
+            &row(stack, after, &id('2')),
+        );
+    }
+    fx.write("stack/.test-in-use-after", "");
+    fx.tags(&[(&id('1'), "[]")]);
+    let out = fx
+        .holo_in("stack")
+        .args(["docker", "up", "--all"])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let log = fx.log();
+    let removals: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("image rm"))
+        .map(|line| line.split(':').next().unwrap())
+        .collect();
+    assert_eq!(removals, vec!["other", "stack"]);
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        stderr
+            .matches(&format!("removed image {}", short('1')))
+            .count(),
+        1
+    );
+}

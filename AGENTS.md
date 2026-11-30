@@ -19,7 +19,8 @@ Cargo workspace; run commands from the repository root.
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `ghcr.rs` handles GHCR login, `labels.rs` writes the
+  bind-mount paths, `images.rs` removes the images that `up` replaced,
+  `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` labels override, `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` labels), attaches containers
   labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
@@ -172,7 +173,9 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
   which run `holo docker access` against a local fake of the Cloudflare
-  API, in `crates/holo/tests/dns.rs`, which run the DNS records of
+  API, in `crates/holo/tests/images.rs`, which run the image step of
+  `holo docker up` against a fake `docker` that models containers and
+  tags, in `crates/holo/tests/dns.rs`, which run the DNS records of
   `holo docker up` and `down` against the same kind of fake, and in
   `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
   against local servers in place of the GitHub API.

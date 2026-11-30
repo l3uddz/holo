@@ -51,7 +51,7 @@ impl Cmd {
 
     /// Runs with inherited stderr, and stdout sent to holo's stderr: holo's
     /// stdout holds only command results, and `docker`'s output, such as
-    /// that of `image prune`, is not one.
+    /// that of `pull`, is not one.
     pub(crate) fn run(&self, dir: &Path) -> Result<()> {
         let mut command = self.command(dir);
         command.stdout(io::stderr());

@@ -184,7 +184,7 @@ stack/
 
 | Command | What it does |
 | --- | --- |
-| `holo docker up` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, prune unused images |
+| `holo docker up` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, remove the images the stack replaced (see below) |
 | `holo docker down` | Generate the Compose file and `down --remove-orphans` (the network is kept) |
 | `holo docker config` | Generate the Compose file and validate with `docker compose config --quiet` |
 | `holo docker ls` | List services and whether they are enabled |
@@ -238,6 +238,20 @@ or `--stack <name>` / `--all` for registered stacks (see below).
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
   as a file mount, so only its parent directory is created.
+- **Replaced images.** After `up -d`, holo removes the images that the
+  stack's containers used before it and that none of its containers use
+  now, one at a time with `docker image rm --no-prune`. Docker refuses an
+  image that any container still uses. holo removes an image only when it
+  has no tag, or when its one tag is the plain tag the stack used and no
+  service of the stack still names it. Another tag keeps an image, so
+  `docker tag` an image you want to keep. holo removes nothing while a
+  container on the host has an `image` mount, or when a listing or lookup
+  fails, and this step never fails `up`. Docker cannot show some needs: a
+  stack that is down and has no containers, or a service in an inactive
+  profile or a Dockerfile that names a local image. holo guards only
+  against what this host's own stacks do. Before this release, `up` ran
+  `docker image prune -a -f` for the whole host. To remove the images it
+  leaves now, run `docker image prune -a` by hand when nothing needs them.
 - **GHCR login.** When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io`
   as `GHCR_USER` (default: the current user), passing the token on stdin and
   showing the user masked. Each of the two names takes the first non-empty
