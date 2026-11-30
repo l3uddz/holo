@@ -34,7 +34,7 @@
 
 ### Requirement: Host checks are optional on up
 
-When `up` cannot read the resolved configuration, holo SHALL warn, skip the network check, the bind-mount paths, and the DNS records, and continue with the GHCR login. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.
+When `up` cannot read the resolved configuration, holo SHALL warn, skip the network check, the bind-mount paths, and the DNS records, and continue with the network. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.
 
 #### Scenario: Configuration cannot be read
 

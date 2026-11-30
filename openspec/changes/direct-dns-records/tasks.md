@@ -18,7 +18,7 @@
   - add `has_token(config)`, sharing the lookup with `Client::new`;
   - update the tests that list the permissions.
 
-## 2. Direct services in the plan — `feat(docker): list the direct services of a stack`
+## 2. Direct services and other stacks — `feat(docker): list the direct services of a stack`
 
 - [ ] 2.1 `ingress.rs`:
   - add a pass of its own that returns the services labelled `holo.ingress: direct` from a configuration;
@@ -29,6 +29,7 @@
   - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
   - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
   - `{}` and `{"services": {}}`.
+- [ ] 2.2 `stacks.rs`: a strict read of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether the current stack is registered, by canonical path. Add unit tests, including a stack registered under another name, a missing directory, and an empty directory.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
@@ -47,10 +48,11 @@
   - the gate, and a 10-second deadline per phase;
   - the client calls in the order of the design, and the read again before each delete;
   - a warning for every error, except a 401 or 403 in the zone lookup or a list request for a stack without direct services, which logs at `debug`;
-  - the deployment keeps a failed read of the active configuration apart from one without routes.
+  - a second pure step for the blocked-tunnel warnings from the outcomes of phase 2.
 - [ ] 4.2 `deploy.rs`:
   - a DNS mode that only the `up` and `down` commands set, so `holo docker access` deploys without DNS changes;
   - the `--profile *` read of the kept set;
+  - keep a failed read of the active configuration apart from one without routes (`prepare_host` returns `Wired::default()` for both today);
   - on `up`: create, and list the tunnel routes' names, after the networks; delete the candidates in the active configuration after `pull`; delete the rest after `up -d`;
   - on `down`: read the kept set without planning routes, and delete after `docker compose down`.
 - [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
@@ -74,6 +76,8 @@
   - a failed `--profile *` read with and without marked records;
   - a registered stack whose directory is missing;
   - a stack registered under a name other than its directory name;
+  - no zone for the domain, a create that another run won, `holo docker disable`, and a marker over 100 characters;
+  - a service with a direct route in this run is never deleted;
   - a stack that is not registered and shares its directory name with a registered stack, chosen with `--dir` and from the current directory;
   - a 403 at `debug` for a stack with tunnel routes only;
   - an inactive profile that keeps its record;
@@ -89,10 +93,11 @@
 - [ ] 6.1 README:
   - a "DNS records" part of the direct routes section: when holo manages records, the marker, the delete rule, switching to and from the tunnel, `--all`, the limits, and the non-goals;
   - the token permissions, with a note on which one is for DNS records;
+  - after a switch to the tunnel, run `holo docker up` before `holo docker access`;
   - a note that existing tokens need `Zone: DNS: Edit`;
   - the DNS line removed from the roadmap.
 - [ ] 6.2 AGENTS.md:
-  - the new modules in the layout;
+  - the new modules in the layout, and `direct-dns` in the list of capabilities;
   - a Dockflare image change must also recheck how Dockflare creates, overwrites, and deletes its `CNAME`, and when it reconciles.
 
 ## 7. Specs and checks — `docs(openspec): archive direct-dns-records`

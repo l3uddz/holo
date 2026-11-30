@@ -20,7 +20,7 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
   - the record is a DNS-only `A` or `AAAA` record named `<service>.<public_domain>`;
   - it points at `public_ip`.
 
-  holo reads each record again right before it deletes it. `up` deletes the records of services still in the stack right before it starts the containers, so Dockflare can create its `CNAME`, and the rest after the containers start; `down` deletes after the containers stop. A failed login or pull deletes nothing. A service that is disabled when its stack goes down loses its record; the records of services that are still direct stay.
+  holo reads each record again right before it deletes it. `up` deletes the records of services in the active configuration right before it starts the containers, so Dockflare can create its `CNAME`, and the rest after the containers start; `down` deletes after the containers stop. A failed login or pull deletes nothing. A service that is disabled when its stack goes down loses its record; the records of services that are still direct stay.
 - **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. A service that moved to another stack on this host keeps its record, marked by the old stack, when its directory is named after the service. A name that points elsewhere gives a warning, because the route cannot reach this host.
 - **DNS problems never fail a command.** Every Cloudflare error is a warning, except a 401 or 403 in a lookup or list for a stack without direct services, which logs at `debug`. `up` and `down` go on.
 - **When holo manages records.** Only the `holo docker up` and `holo docker down` commands manage records, and only when all of these hold:
@@ -47,7 +47,7 @@ Commands, options, and preferences: none added or removed. `up` and `down` use t
 
 ## Compatibility
 
-Existing stacks deploy the same way. When holo does not manage DNS records, it runs the same `docker` commands as before. When it does, `up` and `down` also run `docker compose … --profile * config --format json`. A host with a token, `public_ip`, and `public_domain` now sends a few Cloudflare requests on each `up` and `down`, also for a stack without direct routes, so it can delete the records of a stack that has lost its last direct service. For such a stack, a 401 or 403 is logged at `debug` only.
+Existing stacks deploy the same way. When holo does not manage DNS records, it runs the same `docker` commands as before. When it does, `up` and `down` also run `docker compose … --profile * config --format json`. A host with a token, `public_ip`, and `public_domain` now sends a few Cloudflare requests on each `up` and `down`, also for a stack without direct routes, so it can delete the records of a stack that has lost its last direct service. For such a stack, a 401 or 403 in the zone lookup or a list request is logged at `debug` only.
 
 Existing tokens lack `Zone: DNS: Edit`. Then `up` warns for each stack with direct services that it could not manage the records, and deploys as before. The README gets a note to add the permission.
 

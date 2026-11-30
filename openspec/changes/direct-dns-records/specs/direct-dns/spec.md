@@ -137,7 +137,7 @@ A service SHALL count as direct when its label `holo.ingress` is `direct` in `do
 
 ### Requirement: Delete records that are no longer needed
 
-holo SHALL delete a record only when its comment is this stack's marker for a service that is not direct and that no other registered stack has, it is an `A` or `AAAA` record that is not proxied, its name is `<service>.<public_domain>`, and it points at `public_ip`. It SHALL log `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`, and never delete or change any other record.
+holo SHALL delete a record only when its comment is this stack's marker for a service that is not direct, has no direct route in this run, and has no service directory of that name in another registered stack, it is an `A` or `AAAA` record that is not proxied, its name is `<service>.<public_domain>`, and it points at `public_ip`. It SHALL log `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`. It SHALL never delete or change any other record.
 
 #### Scenario: Removed service
 
@@ -200,6 +200,22 @@ When the service of a record that holo would delete is in the active configurati
 - **GIVEN** holo deleted the record of `plex` before `docker compose up -d`
 - **WHEN** `docker compose up -d` fails
 - **THEN** holo deletes no further record, exits with a failure code, and a later successful `holo docker up` starts `plex`, which lets Dockflare create its record
+
+### Requirement: Restart hint after a switch to the tunnel
+
+When holo deletes a record before `docker compose up -d` and the service has a tunnel route or its own `dockflare.*` labels, the `deleted DNS record` line SHALL add: `if <service> is not recreated, restart it or start a reconciliation in Dockflare`.
+
+#### Scenario: Hint for a tunnel route
+
+- **GIVEN** `plex` changed from `holo.ingress: direct` to `holo.ingress: public`, with its record marked by this stack
+- **WHEN** the user runs `holo docker up`
+- **THEN** the `deleted DNS record` line for `plex` holds the restart hint
+
+#### Scenario: No hint without a tunnel
+
+- **GIVEN** `plex` changed from `holo.ingress: direct` to `holo.ingress: none`
+- **WHEN** the user runs `holo docker up`
+- **THEN** the `deleted DNS record` line for `plex` holds no restart hint
 
 ### Requirement: Tunnel routes blocked by an address record
 
@@ -303,10 +319,16 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 
 ### Requirement: A stack that shares a registered name
 
-When the stack holo resolved, with `--dir` or from the current directory, is not registered and has the directory name of a registered stack, holo SHALL warn and create and delete no record for it.
+When the stack holo resolved, with `--dir` or from the current directory, is not registered and has the directory name of a registered stack, holo SHALL warn once and send no Cloudflare request for it. When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack.
 
 #### Scenario: Two stacks with one directory name
 
 - **GIVEN** the registered stack `/srv/one/media`, and a record with the marker of `media` for a removed service
 - **WHEN** the user runs `holo docker up --dir /srv/two/media`, a stack that is not registered
 - **THEN** holo warns that another stack has the name `media`, and creates and deletes no record
+
+#### Scenario: Empty mount point
+
+- **GIVEN** the registered stack `b` is an empty directory because its mount is not up, and a record with this stack's marker for a removed service `plex`, while `b` normally has `plex`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes no record
