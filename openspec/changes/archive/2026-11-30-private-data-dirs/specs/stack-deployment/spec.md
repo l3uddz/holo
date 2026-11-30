@@ -2,7 +2,7 @@
 
 ### Requirement: Private data directories
 
-When holo creates a missing bind-mount directory inside `data_dir`, it SHALL create that directory, and each parent directory it has to make, with mode `0750`. The umask and a default ACL on the parent may only narrow that mode. A setgid bit on the parent SHALL pass to the new directory as usual. holo SHALL not change the mode of a path that already exists.
+When holo creates a missing bind-mount directory inside `data_dir`, it SHALL create that directory, and each parent directory it has to make, with mode `0750`. The umask may only narrow that mode. A default ACL on the parent still applies, but grants named users and groups no more than read and enter. A setgid bit on the parent SHALL pass to the new directory as usual. holo SHALL not change the mode of a path that already exists.
 
 #### Scenario: New directories are private
 
