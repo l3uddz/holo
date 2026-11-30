@@ -435,7 +435,7 @@ fn marked(id: &str, stack: &str, service: &str) -> Value {
 fn warnings(stderr: &str) -> Vec<&str> {
     stderr
         .lines()
-        .filter(|line| line.contains("WARN"))
+        .filter(|line| line.starts_with("! "))
         .collect()
 }
 

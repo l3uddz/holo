@@ -608,12 +608,21 @@ fn docker_works_in_a_stack_without_services() {
 #[test]
 fn docker_up_stops_when_a_command_fails() {
     let fx = Fixture::new().with_bin("failing-pull");
-    fx.holo()
-        .args(["docker", "up"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("skipping host checks"))
-        .stderr(predicate::str::contains("pull` failed"));
+    let output = fx.holo().args(["docker", "up"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // The warning and the error carry their icons.
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("! ") && line.contains("skipping host checks")),
+        "{stderr}"
+    );
+    let last = stderr.lines().last().unwrap();
+    assert!(
+        last.starts_with("✗ ") && last.contains("pull` failed"),
+        "{stderr}"
+    );
     assert!(!fx.read("docker.log").contains(" up -d"));
 }
 
@@ -857,17 +866,26 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
 #[test]
 fn verbosity_flags_adjust_logging() {
     let fx = Fixture::new();
-    fx.holo()
-        .args(["docker", "config"])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("configuration is valid"))
-        .stderr(predicate::str::contains("running `docker").not());
+    let output = fx.holo().args(["docker", "config"]).output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("configuration is valid"), "{stderr}");
+    assert!(!stderr.contains("running `docker"), "{stderr}");
+    // No level names and no colour codes at the default level.
+    assert!(!stderr.contains('\x1b'), "{stderr}");
+    for line in stderr.lines() {
+        let level = ["INFO", "WARN", "ERROR"]
+            .iter()
+            .any(|level| line.trim_start().starts_with(level));
+        assert!(!level, "{stderr}");
+    }
     fx.holo()
         .args(["-v", "docker", "config"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("running `docker compose"));
+        .stderr(predicate::str::contains("running `docker compose"))
+        .stderr(predicate::str::contains(" INFO "))
+        .stderr(predicate::str::contains("DEBUG "));
     fx.holo()
         .args(["-vv", "docker", "config"])
         .assert()

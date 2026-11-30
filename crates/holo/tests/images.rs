@@ -567,7 +567,10 @@ fn an_image_that_is_already_gone_is_skipped() {
     fx.tags(&[(&id('3'), "[]")]);
     let stderr = fx.up();
     assert_eq!(fx.removed(), vec![id('3')]);
-    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("! ")),
+        "{stderr}"
+    );
     let log = fx.log();
     let tags = log
         .lines()
@@ -604,7 +607,10 @@ fn a_host_listing_that_fails_once_is_tried_again() {
     fx.write("host-inspect-fails-once", "h1\n");
     let stderr = fx.up();
     assert_eq!(fx.removed(), vec![id('1')]);
-    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("! ")),
+        "{stderr}"
+    );
     let log = fx.log();
     let mounts: Vec<&str> = log
         .lines()
@@ -645,7 +651,10 @@ fn a_refused_removal_only_logs() {
     assert!(out.status.success(), "{stderr}");
     assert_eq!(fx.removed(), vec![id('1')]);
     assert!(!stderr.contains("removed image"), "{stderr}");
-    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(
+        !stderr.lines().any(|line| line.starts_with("! ")),
+        "{stderr}"
+    );
     assert!(
         stderr.contains(&format!(
             "could not confirm the removal of image {}",

@@ -2,19 +2,19 @@
 
 ## 1. The format — `feat(cli): start each message with an icon for its kind`
 
-- [ ] 1.1 Add the crate `crates/holo-log` (design §1–§3):
+- [x] 1.1 Add the crate `crates/holo-log` (design §1–§3):
   - `init(level)`;
   - the event formatter for the default level and `-q`;
   - the colour rule;
   - the macros `step!`, `done!`, `note!` and `detail!`, with `tracing` re-exported in a hidden module.
 
   Add it to the workspace members and dependencies, and keep its manifest like the other crates (`publish = false`, workspace lints).
-- [ ] 1.2 Make `crates/holo/src/main.rs` call `holo_log::init` and remove `init_logging`.
-- [ ] 1.3 Unit tests in `holo-log`:
+- [x] 1.2 Make `crates/holo/src/main.rs` call `holo_log::init` and remove `init_logging`.
+- [x] 1.3 Unit tests in `holo-log`:
   - each level and kind gives its line, with and without colour;
   - extra fields follow the message;
   - all four cases of the colour rule.
-- [ ] 1.4 Update the end-to-end tests that look for `WARN` (`crates/holo/tests/images.rs`, `crates/holo/tests/dns.rs`) to look for lines that start with `! `. Add tests in `crates/holo/tests/cli.rs`:
+- [x] 1.4 Update the end-to-end tests that look for `WARN` (`crates/holo/tests/images.rs`, `crates/holo/tests/dns.rs`) to look for lines that start with `! `. Add tests in `crates/holo/tests/cli.rs`:
   - a warning line starts with `! ` and an error line with `✗ `;
   - no line starts with `INFO`, `WARN` or `ERROR` at the default level;
   - `-v` still shows level names.

@@ -379,6 +379,7 @@ dependencies = [
  "flate2",
  "holo-config",
  "holo-docker",
+ "holo-log",
  "holo-update",
  "predicates",
  "serde_json",
@@ -386,7 +387,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -440,6 +440,14 @@ dependencies = [
  "rustls-native-certs",
  "tracing",
  "ureq",
+]
+
+[[package]]
+name = "holo-log"
+version = "0.5.2"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]
