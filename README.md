@@ -5,9 +5,9 @@ An extensible server management CLI, written in Rust.
 ```sh
 holo config set public_domain example.com   # host preferences
 holo env set TUNNEL_TOKEN                   # a key setting, asked for without echo
-holo docker new app whoami --image traefik/whoami:v1.10   # add a service
-holo docker up                              # deploy the stack you are in
-holo stack add ~/stacks/media               # register a stack by name
+holo stack new media                        # create ~/holo/media and register it
+holo docker new app whoami --image traefik/whoami:v1.10 --stack media   # add a service
+holo docker up --stack media                # deploy one stack
 holo docker up --all                        # deploy every registered stack
 holo update                                 # update holo, its plugins and templates
 holo plugin add backup example/holo-backup  # install a plugin from its releases
@@ -1235,11 +1235,18 @@ Each stack is its own directory and Compose project. Register stacks to use
 them by name from anywhere:
 
 ```sh
+holo stack new media                # creates <stacks_dir>/media and registers it
+holo stack add base                 # registers <stacks_dir>/base, which exists
+holo stack add ./media --name media # a path: anything with a /, or .
 holo stack add                      # the stack in the current directory
-holo stack add ~/stacks/media --name media
 holo stack ls
 holo stack rm media                 # unregisters; files are left alone
 ```
+
+`stacks_dir` defaults to `~/holo`. `holo stack new` creates the stack with
+empty `core/` and `app/` folders. Its name uses lowercase letters, digits,
+`-` and `_`, because it is also the Compose project name. Until the stack
+has a service, `holo docker up` skips it with a note.
 
 | Option | Applies to |
 | --- | --- |
