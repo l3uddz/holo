@@ -27,7 +27,7 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
   - `public_domain` and `public_ip` are set;
   - a Cloudflare API token is available (`CLOUDFLARE_API_TOKEN` in holo's environment, else stored with `holo env`);
   - the stack directory name is plain ASCII;
-  - the stack is registered, or no registered stack has its directory name.
+  - no other registered stack has the stack's directory name.
 
   Otherwise holo sends no request. `holo docker config` and the deploy inside `holo docker access` never send a request to the DNS records.
 - **The token needs one more permission.** The permission list that holo names in errors gains `Zone: DNS: Edit`. The same token serves `holo docker access` and DNS records.

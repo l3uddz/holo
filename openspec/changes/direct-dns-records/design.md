@@ -40,7 +40,7 @@ A command manages records when all of these hold:
 2. `public_ip` is set;
 3. a token is available: `CLOUDFLARE_API_TOKEN` in holo's environment when non-empty, else stored with `holo env`;
 4. the stack directory name uses only ASCII letters, digits, `.`, `_`, and `-`;
-5. the stack is registered, or no registered stack has its directory name. The registry is always readable here: holo refuses to start with a configuration file it cannot parse, and `check_unique` already refuses two registered stacks with one directory name. Holo compares the name that goes into the marker, and decides "registered" by the canonical path. Otherwise holo warns once that another stack has this name, and sends no request.
+5. no registered stack with another canonical path has the stack's marker name as its directory name. The marker name is the name of the path as given, so a symlink counts by its own name. The registry is always readable here: holo refuses to start with a configuration file it cannot parse. Holo checks this condition last. When it fails, holo warns once that another stack has this name, logs no `info` line, and sends no request.
 
 Otherwise it sends no request. On `up`, if the stack has direct routes, holo logs one `info` line that it does not manage their DNS records, and names what is missing. In every other case it logs at `debug`. The token check shares the token lookup with the client, but it does not use the client's "no token" error, so a missing token stays quiet.
 
@@ -108,14 +108,14 @@ Holo lists the records whose comment starts with `holo: stack=<stack> service=` 
 
 1. its comment is exactly this stack's marker, for a service name that is a DNS label;
 2. that service is not in the kept set, and holo wires no direct route for it in this run;
-3. no other registered stack has a service directory of that name, so that a service that moved to another stack on this host keeps its record. Holo reads each other registered stack strictly: its directory must exist, every entry must be readable, and it must have a service or a base `compose.yml`, as `holo stack add` requires. When one cannot be read, holo deletes nothing. It warns when the stack has candidates, else it logs at `debug`;
+3. no other registered stack has a service directory of that name, so that a service that moved to another stack on this host keeps its record. Holo reads each other registered stack strictly: its directory must exist, every entry must be readable, and it must have a service or a base `compose.yml`, as `holo stack add` requires. When one cannot be read, holo deletes nothing. It warns when the stack has records that pass every other rule, else it logs at `debug`;
 4. its type is `A` or `AAAA`, and it is not proxied;
 5. its name equals `<service>.<public_domain>`, ignoring ASCII case;
 6. its content is `public_ip`, compared as an IP address.
 
 Two more checks apply before any delete:
 
-- **The stack itself.** When the stack's own strict read fails, or it has no service and no base `compose.yml`, for example an empty mount point, holo deletes nothing.
+- **The stack itself.** When the stack's own strict read fails, or it has no service and no base `compose.yml`, for example an empty mount point, holo deletes nothing. It warns when the stack has records that pass every other rule, else it logs at `debug`.
 - **Read again before each delete.** Right before a delete, holo reads the record again by its ID (`GET …/dns_records/<id>`). The record must still have exactly the comment and the name it had in the list, and meet rules 4 and 6. A record that changed in the meantime stays, also one that now carries the marker of another service. Cloudflare has no conditional delete, so this narrows the race but cannot close it.
 
 After the delete, holo logs `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`.
@@ -175,6 +175,7 @@ Limits, which the README states:
 - A service that moved to an unregistered stack loses its record until that stack's next `up`.
 - The record of a moved service that is disabled in the new stack stays through `down`, because rule 3 protects it.
 - Two hosts behind one public address, with stacks of the same directory name, also see each other's records as their own on a switch to the tunnel.
+- A stack without a base `compose.yml` whose last service directory is removed counts as empty, so holo deletes nothing and its records stay.
 - A renamed stack directory, a changed `public_ip`, or a changed `public_domain` leaves the old records for the user to delete.
 - Dockflare overwrites any `CNAME` at the name of a tunnel route, including one that points at another host's tunnel.
 
@@ -212,13 +213,14 @@ Secrets:
 - `holo-docker`:
   - `ingress.rs`: a pass that returns the services labelled `holo.ingress: direct`, and `Plan` access to the tunnel routes and their hostnames.
   - New `dns_plan.rs`, pure. From these inputs:
-    - the marker, the routes, the kept set, the active services;
+    - the marker, the routes, the kept set, the active services, and the services with their own `dockflare.*` labels;
+    - whether the stack itself could be read;
     - for each other registered stack, the file name of its path and its service directory names, or that it could not be read;
     - `public_domain`, `public_ip`, and the listed records;
 
     it returns the records to create, the records to delete in phases 2 and 3, the tunnel routes to check, and the log lines. A second pure function takes the records listed at the tunnel routes' names and the outcomes of phase 2, and returns the blocked-tunnel warnings. All rules above live here and have unit tests.
   - New `dns.rs`: the gate, the deadline per phase, the client calls in the order above, and the logs. It turns every error into a warning.
-  - `stacks.rs`: a strict read of the other registered stacks that returns, for each, its directory name and service directory names, or that it cannot be read; and whether the current stack is registered, by canonical path.
+  - `stacks.rs`: a strict read of the stack itself and of the other registered stacks. It returns, for each, its directory name and service directory names, or that it cannot be read. It also returns whether another registered stack has the marker name as its directory name.
   - `deploy.rs`: a DNS mode that is off in `Deployment::new` and that only the `up` and `down` commands turn on, the `--profile *` read of the kept set, and the hooks described in "Order".
 - The Caddy template and `caddy_next_steps`: step 3 says that holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`, and how to create them by hand otherwise. The template goes to version 2, with a new pinned hash.
 

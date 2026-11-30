@@ -23,21 +23,22 @@
 - [ ] 2.1 `ingress.rs`:
   - add a pass of its own that returns the services labelled `holo.ingress: direct` from a configuration;
   - make it fail when `services` is missing or is not an object;
-  - give `Plan` access to its tunnel routes.
+  - give `Plan` access to its tunnel routes, and return the services with their own `dockflare.*` labels.
 
   Add unit tests for:
   - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
   - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
   - `{}` and `{"services": {}}`.
-- [ ] 2.2 `stacks.rs`: a strict read of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether the current stack is registered, by canonical path. Add unit tests, including a stack registered under another name, a missing directory, and an empty directory.
+- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, and a symlinked `--dir` whose link name is another registered stack's directory name.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
-- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, blocked tunnel routes from the outcome of phase 2, delete before and after `up -d`, rule 3 (another registered stack), duplicate stack names, and the IP comparison. Add unit tests for every rule of the design, including:
+- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, blocked tunnel routes from the outcome of phase 2, delete before and after `up -d`, rule 3 (another registered stack), the stack's own empty or unreadable state, the restart hint, and the IP comparison. Add unit tests for every rule of the design, including:
   - case, another stack, and another host;
   - a `.cfargotunnel.com` `CNAME`, another `CNAME`, and a `TXT`;
   - a moved service, a registered stack that cannot be read, and a moved service in a directory of another name;
-  - an unregistered stack that shares its directory name with a registered one, for creates and deletes;
+  - a service with a direct route in this run is never a candidate, also when the kept set misses it;
+  - the restart hint for `public` and for own `dockflare.*` labels, and none for `none`;
   - an IPv6 address, and the other address family;
   - a proxied record, and a marker over 100 characters;
   - a service part that is not a DNS label, and a stack name with other characters.
@@ -45,7 +46,7 @@
 ## 4. Records on up and down — `feat(docker): manage dns records of direct routes`
 
 - [ ] 4.1 New `dns.rs`:
-  - the gate, and a 10-second deadline per phase;
+  - the gate, including the name check of condition 5, and a 10-second deadline per phase;
   - the client calls in the order of the design, and the read again before each delete;
   - a warning for every error, except a 401 or 403 in the zone lookup or a list request for a stack without direct services, which logs at `debug`;
   - a second pure step for the blocked-tunnel warnings from the outcomes of phase 2.
@@ -78,8 +79,8 @@
   - a registered stack whose directory is missing;
   - a stack registered under a name other than its directory name;
   - no zone for the domain, a create that another run won, `holo docker disable`, and a marker over 100 characters;
-  - a service with a direct route in this run is never deleted;
-  - a stack that is not registered and shares its directory name with a registered stack, chosen with `--dir` and from the current directory;
+  - a stack that is not registered and shares its directory name with a registered stack, chosen with `--dir` and from the current directory: the fake API gets no request;
+  - `down` of a stack that is an empty directory deletes nothing;
   - a 403 at `debug` for a stack with tunnel routes only;
   - an inactive profile that keeps its record;
   - `up --all` with a service that moved between two stacks, in both orders;
