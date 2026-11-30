@@ -118,7 +118,7 @@ The DNS step of `holo docker up` and `down` logs lines that `dns_plan.rs` builds
 
 ## Risks / Trade-offs
 
-- [The fake `docker` cannot show how a real `docker compose` prints through a pipe] → Before the merge, with the maintainer's go-ahead, check by hand in a throwaway stack. After the release, check on the test server.
+- [The fake `docker` cannot show how a real `docker compose` prints through a pipe] → Before the merge, a read-only check with `docker compose --dry-run` through a pipe. After the release, a real `holo docker up` on the test server, with the maintainer's go-ahead.
 
 - [A grandchild that keeps a pipe open would make holo wait after the command ended] → `docker` and `docker compose` do not leave such processes. This is accepted.
 - [Users lose Docker's in-place progress display and its colours] → The user chose this. A later change can add `--ansi always` if it is missed.

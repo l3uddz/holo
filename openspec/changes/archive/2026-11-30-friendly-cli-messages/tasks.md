@@ -49,7 +49,7 @@ Verify: `mise run lint` passes, and fails on a plain `info!` added as a trial an
   - "Live output": a fake `docker` prints a line on `pull`, then waits for a file. The test sees the indented line on holo's stderr while `docker` runs, then creates the file. Every wait has a timeout.
   - `docker login`'s stdin still arrives (the existing GHCR test);
   - "Quiet": with `-q`, the fake `docker`'s `Pulled` still appears, indented, and no log line does.
-- [ ] 3.4 With the maintainer's go-ahead only, run a real `holo docker up` in a throwaway stack with one small image, and look at the indented plain output. Skip this task when the maintainer says no, and say so in the PR.
+- [x] 3.4 Read-only on the development machine, as the maintainer chose: in a throwaway directory with a unique project name, run `docker compose --dry-run pull` and `--dry-run up -d` through a pipe, and check that Docker prints plain lines without `\r` or colour codes. Run no `holo docker up` or `down` there.
 
 Verify: `cargo test -p holo-docker` and `cargo test -p holo --test cli`.
 
@@ -68,8 +68,8 @@ Verify: `grep -n "INFO" README.md` finds no claim that lines start with a level 
 
 ## 5. Specs and checks — `docs(openspec): archive friendly-cli-messages`
 
-- [ ] 5.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
-- [ ] 5.2 `mise run ci` passes, including the msrv and musl builds of the new crate.
+- [x] 5.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
+- [x] 5.2 `mise run ci` passes, including the msrv and musl builds of the new crate.
 
 ## Workflow follow-up
 
