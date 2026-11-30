@@ -18,9 +18,9 @@ Each numbered group is one commit, and each commit must pass `mise run ci` on it
 
 ## 4. Registering stacks
 
-- [ ] 4.1 Make `holo stack add <target>` take a required stack name in `stacks_dir` or an absolute path, and refuse a relative path with ``give a stack name in stacks_dir or an absolute path, such as /srv/media``. `add_target` no longer calls `logical_cwd`. Move every bare `holo stack add` in the tests to a name or an absolute path.
-- [ ] 4.2 Refuse the stack names `core` and `app` in `holo stack new` and `holo stack add`, also when the name comes from the directory. Keep loading a config file that already holds them.
-- [ ] 4.3 Make `NO_STACKS_DIR` suggest an absolute path such as `/srv/base`. Add tests for a name, an absolute path, a relative path, `.` and both reserved names. Commit: `feat(stack): register stacks by name or absolute path only`.
+- [x] 4.1 Make `holo stack add <target>` take a required stack name in `stacks_dir` or an absolute path, and refuse a relative path with ``give a stack name in stacks_dir or an absolute path, such as /srv/media``. `add_target` no longer calls `logical_cwd`. Move every bare `holo stack add` in the tests to a name or an absolute path.
+- [x] 4.2 Refuse the stack names `core` and `app` in `holo stack new` and `holo stack add`, also when the name comes from the directory. Keep loading a config file that already holds them.
+- [x] 4.3 Make `NO_STACKS_DIR` suggest an absolute path such as `/srv/base`. Add tests for a name, an absolute path, a relative path, `.` and both reserved names. Commit: `feat(stack): register stacks by name or absolute path only`.
 
 ## 5. Stacks through the registry
 

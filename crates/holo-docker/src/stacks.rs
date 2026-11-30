@@ -11,7 +11,7 @@ use holo_config::Config;
 use holo_log::{done, note};
 use tracing::debug;
 
-use crate::stack::{Group, SERVICE_FILE, Stack, clean, logical_cwd};
+use crate::stack::{Group, SERVICE_FILE, Stack, clean};
 
 /// Service directory names of every registered stack other than `stack`,
 /// each mapped to the registered name of the stack that has it. Stacks share
@@ -186,9 +186,10 @@ enum StackCommand {
     },
     /// Register a stack directory
     Add {
-        /// A stack's name in `stacks_dir`, or a path such as `./media`
-        #[arg(default_value = ".")]
-        dir: PathBuf,
+        /// A stack's name in `stacks_dir`, or an absolute path such as
+        /// /srv/media
+        #[arg(value_name = "NAME_OR_PATH")]
+        target: String,
         /// Name to register it as [default: the directory name]
         #[arg(long)]
         name: Option<String>,
@@ -211,7 +212,7 @@ enum StackCommand {
 pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
     match &args.command {
         StackCommand::New { name } => new_stack(&mut config, name),
-        StackCommand::Add { dir, name } => add(&mut config, dir, name.as_deref()),
+        StackCommand::Add { target, name } => add(&mut config, target, name.as_deref()),
         StackCommand::Ls => list(&config),
         StackCommand::Rm { name } => remove(&mut config, name),
     }
@@ -225,6 +226,7 @@ const NO_STACKS_DIR: &str = "stacks_dir has no value because HOME is not set; se
 /// directory behind when it fails.
 fn new_stack(config: &mut Config, name: &str) -> Result<()> {
     check_new_name(name)?;
+    check_reserved(name)?;
     let home = config.stacks_dir().context(NO_STACKS_DIR)?;
     check_free(config, name)?;
     let path = home.join(name);
@@ -252,6 +254,16 @@ fn check_new_name(name: &str) -> Result<()> {
         chars.next().is_some_and(allowed) && chars.all(|c| allowed(c) || matches!(c, '-' | '_')),
         "stack name `{name}` must start with a lowercase letter or digit and use only lowercase \
          letters, digits, '-' and '_'"
+    );
+    Ok(())
+}
+
+/// A stack may not be named after a group: the service address
+/// `core/<name>` or `app/<name>` names a group.
+fn check_reserved(name: &str) -> Result<()> {
+    ensure!(
+        Group::ALL.iter().all(|group| group.as_str() != name),
+        "the stack name `{name}` is reserved for the service group; choose another name"
     );
     Ok(())
 }
@@ -309,26 +321,34 @@ fn remove_created(created: &[PathBuf]) {
     }
 }
 
-/// The directory `holo stack add <dir>` means: a bare name, without `/`
-/// and not `.` or `..`, is a stack in `stacks_dir`, and anything else a
-/// path from the current directory.
-fn add_target(config: &Config, dir: &Path) -> Result<PathBuf> {
-    let Some(name) = bare_name(dir) else {
-        return Ok(clean(&logical_cwd()?.join(dir)));
-    };
-    let home = config
-        .stacks_dir()
-        .with_context(|| format!("{NO_STACKS_DIR}, or give a path such as `./{name}`"))?;
-    Ok(home.join(name))
+/// The directory `holo stack add <target>` means: a bare name, without
+/// `/` and not `.` or `..`, is a stack in `stacks_dir`, and anything else
+/// must be an absolute path. holo never reads the current folder.
+fn add_target(config: &Config, target: &str) -> Result<PathBuf> {
+    if let Some(name) = bare_name(target) {
+        let home = config.stacks_dir().with_context(|| {
+            format!("{NO_STACKS_DIR}, or give an absolute path such as /srv/{name}")
+        })?;
+        return Ok(home.join(name));
+    }
+    let path = Path::new(target);
+    ensure!(
+        path.is_absolute(),
+        "give a stack name in stacks_dir or an absolute path, such as /srv/media"
+    );
+    Ok(clean(path))
 }
 
-fn bare_name(dir: &Path) -> Option<&str> {
-    dir.to_str()
-        .filter(|dir| !dir.is_empty() && !dir.contains('/') && !matches!(*dir, "." | ".."))
+/// `target` when it is a stack name: no `/`, and not `.` or `..`.
+fn bare_name(target: &str) -> Option<&str> {
+    Some(target).filter(|target| {
+        !target.is_empty() && !target.contains('/') && !matches!(*target, "." | "..")
+    })
 }
 
-fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
-    let stack = Stack::locate(Some(&add_target(config, dir)?), dir)?;
+fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
+    let path = add_target(config, target)?;
+    let stack = Stack::locate(Some(&path), &path)?;
     ensure!(
         stack.is_stack(),
         "{} is not a stack: it has no core/ or app/ folder and no compose.yml",
@@ -347,6 +367,7 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
+    check_reserved(&name)?;
     config.add_stack(&name, &path)?;
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
@@ -548,10 +569,10 @@ mod tests {
     #[test]
     fn only_a_bare_name_is_read_from_stacks_dir() {
         for name in ["base", "media.old"] {
-            assert_eq!(bare_name(Path::new(name)), Some(name));
+            assert_eq!(bare_name(name), Some(name));
         }
         for path in [".", "..", "./base", "base/", "/srv/base", "../base", ""] {
-            assert_eq!(bare_name(Path::new(path)), None, "{path}");
+            assert_eq!(bare_name(path), None, "{path}");
         }
     }
 

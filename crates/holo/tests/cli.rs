@@ -1276,7 +1276,9 @@ fn network_names_are_not_treated_as_patterns() {
 fn with_two_registered_stacks(fx: &Fixture) {
     fx.write("other/core/web/compose.yml", "services: {}\n");
     fx.holo()
-        .args(["stack", "add", "../other", "--name", "second"])
+        .args(["stack", "add"])
+        .arg(fx.path("other"))
+        .args(["--name", "second"])
         .assert()
         .success();
 }
@@ -1299,21 +1301,33 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         ));
 
     fx.holo()
-        .args(["stack", "add", "."])
+        .args(["stack", "add"])
+        .arg(fx.path("stack"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("already registered as `stack`"));
     fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["stack", "add", "."])
+        .args(["stack", "add"])
+        .arg(fx.tmp.path())
         .assert()
         .failure()
         .stderr(predicate::str::contains("is not a stack"));
 
     // A new stack with only its group folders counts.
     fs::create_dir_all(fx.path("media/app")).unwrap();
+    for relative in [".", "..", "./media", "../media", "stack/../media"] {
+        fx.holo()
+            .args(["stack", "add", relative])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "give a stack name in stacks_dir or an absolute path, such as /srv/media",
+            ));
+    }
+    fx.holo().args(["stack", "add"]).assert().failure().code(2);
     fx.holo()
-        .args(["stack", "add", "../media"])
+        .args(["stack", "add"])
+        .arg(fx.path("media"))
         .assert()
         .success()
         .stderr(predicate::str::contains("registered stack `media`"));
@@ -1578,7 +1592,9 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
 
     // The fixture's stack, at stack/, is Compose project `stack`.
     fx.holo()
-        .args(["stack", "add", ".", "--name", "media"])
+        .args(["stack", "add"])
+        .arg(fx.path("stack"))
+        .args(["--name", "media"])
         .assert()
         .success();
     let refused = [
@@ -1617,7 +1633,9 @@ fn stack_add_reads_a_bare_name_from_stacks_dir() {
         .args(["stack", "add", "base"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("or give a path such as `./base`"));
+        .stderr(predicate::str::contains(
+            "or give an absolute path such as /srv/base",
+        ));
     holo_at_home(&fx)
         .args(["stack", "add", "base"])
         .assert()
@@ -1632,7 +1650,8 @@ fn stack_add_reads_a_bare_name_from_stacks_dir() {
         .assert()
         .success();
     holo_at_home(&fx)
-        .args(["stack", "add", "../base"])
+        .args(["stack", "add"])
+        .arg(fx.path("base"))
         .assert()
         .success();
     holo_at_home(&fx)
@@ -1649,7 +1668,8 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
         fs::create_dir_all(fx.path("media").join(group)).unwrap();
     }
     fx.holo()
-        .args(["stack", "add", "../media"])
+        .args(["stack", "add"])
+        .arg(fx.path("media"))
         .assert()
         .success();
     fx.holo()
@@ -1697,14 +1717,48 @@ fn up_still_runs_compose_when_every_service_is_disabled() {
 }
 
 #[test]
+fn stack_names_core_and_app_are_reserved() {
+    let fx = Fixture::unregistered();
+    fx.write("app/core/web/compose.yml", "services: {}\n");
+    let reserved = "is reserved for the service group; choose another name";
+    holo_at_home(&fx)
+        .args(["stack", "new", "core"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("`core` {reserved}")));
+    assert!(!fx.path("home/holo/core").exists());
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("app"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("`app` {reserved}")));
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("stack"))
+        .args(["--name", "core"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!("`core` {reserved}")));
+    assert!(!fx.path("config.toml").exists());
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("app"))
+        .args(["--name", "web"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn stacks_with_the_same_directory_name_cannot_both_register() {
     let fx = Fixture::new();
     fx.write("a/prod/core/web/compose.yml", "services: {}\n");
     fx.write("b/prod/core/web/compose.yml", "services: {}\n");
     let add = |dir: &str, name: &str| {
         let mut cmd = fx.holo();
-        cmd.current_dir(fx.tmp.path())
-            .args(["stack", "add", dir, "--name", name]);
+        cmd.args(["stack", "add"])
+            .arg(fx.path(dir))
+            .args(["--name", name]);
         cmd
     };
     add("a/prod", "alpha").assert().success();
@@ -1755,8 +1809,8 @@ fn stack_ls_marks_missing_directories_and_config_set_keeps_stacks() {
 fn a_service_directory_cannot_be_registered_as_a_stack() {
     let fx = Fixture::new();
     fx.holo()
-        .current_dir(fx.path("stack/core/redis"))
         .args(["stack", "add"])
+        .arg(fx.path("stack/core/redis"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("is a service of the stack at"));
@@ -2467,7 +2521,9 @@ fn duplicate_service_names_get_no_tunnel_route() {
     let fx = ingress_fixture(PUBLIC_REDIS);
     fx.write("other/app/redis/compose.yml", "services: {}\n");
     fx.holo()
-        .args(["stack", "add", "../other", "--name", "second"])
+        .args(["stack", "add"])
+        .arg(fx.path("other"))
+        .args(["--name", "second"])
         .assert()
         .success();
     fx.holo()
