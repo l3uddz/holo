@@ -7,17 +7,19 @@
 ## 2. Remove only the images the stack replaced — `fix(docker): remove only the images a stack replaced on up`
 
 - [ ] 2.1 Add `crates/holo-docker/src/images.rs` with the parsers and the pure choice (design 1–3). Verify with unit tests:
-  - parsing: a valid line; a `working_dir` with spaces; a missing, extra or duplicate line, an unknown container ID, and an image ID without `sha256:`, which all make the listing invalid;
-  - ownership: a container of another directory makes the listing unusable;
+  - parsing: a valid line; a `working_dir` with spaces; a missing, extra or duplicate line, an unknown container ID, and an image ID that is not `sha256:` and 64 lowercase hex characters, which all make the listing invalid;
+  - ownership: a container of another directory, one without the label, and one whose path does not resolve make the listing unusable; a symlinked stack root matches its target;
   - candidates: an updated image is a candidate, an image still used after is not, a one-off before is ignored, a one-off after counts as use, an empty before list gives none;
-  - normalizing: `nginx`, `nginx:1`, `docker.io/library/nginx:1`, `docker.io/example/app:1`, `ghcr.io/example/app:1`, `example/app:1@sha256:…`, `example/app@sha256:…`, and `localhost:5000/app` (a port is not a tag);
-  - choice: no tag left; only the stack's own tag with a digest; another tag; two tags; own tag without a digest; a digest-only reference with a tag left;
+  - classifying and normalizing: `nginx`, `nginx:1`, `docker.io/nginx:1`, `docker.io/library/nginx:1`, `index.docker.io/library/nginx:1`, `docker.io/example/app:1`, `ghcr.io/example/app:1`, `localhost/app`, `localhost:5000/app` (a port is not a tag), `example/app:1@sha256:…` and `example/app@sha256:…` (digest pins), and a raw `sha256:…` ID;
+  - choice: no tag left (removed); only the stack's own plain tag (removed); another tag (kept); two tags (kept); a digest pin with a tag left (kept); a digest reference in the tags (kept);
   - the image-mount check, and the short ID of 12 hex characters.
 - [ ] 2.2 Add the runner in `images.rs` (design 4) and call it from `up` in `deploy.rs` (design 5): list before `up -d`, the rest at the end; skip with a warning without a configuration, on another directory, or on an invalid listing; `info` when an image mount keeps the images; `docker image rm --no-prune <id>` one by one through `Cmd::output`. `down` stays as it is. Update the `Cmd::run` comment and the `up` help text in `lib.rs`. Verify: `mise run lint` passes with the complexity limit.
 - [ ] 2.3 Update the fake `docker` scripts and expected command lists in `crates/holo/tests/cli.rs`, `access.rs` and `dns.rs`: the fakes print a project `name` in the resolved configuration, answer `ps`, `container inspect`, `image inspect` and `image rm` from per-test files, and log every call; `pull` prints `Pulled`, which the deploy-sequence test expects on stderr. Verify: all existing end-to-end tests pass.
 - [ ] 2.4 Add end-to-end tests in `cli.rs`, one per scenario of the three new requirements, plus:
   - the project filter uses the `name` of the resolved configuration (a stack whose `compose.yml` sets `name: edge`, and one whose `.env` sets `COMPOSE_PROJECT_NAME`, both as the fake's resolved `name`);
-  - `holo docker up --all` with two stacks that used the same old image: each stack runs its own lists, and the second stack's `image rm` of the already removed image only logs;
+  - `holo docker up --all` with two stacks that used the same old image: the first stack's `image rm` is refused while the second stack's container still uses it, and the second stack removes it after replacing its container;
+  - an `image rm` of an image that is already gone only logs at `debug`;
+  - with `DOCKER_HOST` stored by `holo env`, every command of the step gets it, as `docker compose` does;
   - a malformed after-list keeps every image;
   - `image rm` output appears on neither stdout nor stderr, and no log line holds an image reference.
   Verify: the new tests pass.
@@ -26,8 +28,8 @@
 
 ## 3. Real Docker — no commit
 
-- [ ] 3.1 On the development machine (classic image store), with throwaway images and uniquely named containers only, never a Compose stack: check that `docker image rm --no-prune <id>` refuses an image used by a running and by a stopped container, refuses an image with two tags, removes a dangling image and an image with one tag, and keeps an untagged parent of a locally built image; and that the three inspect formats print what the parsers expect. Remove everything the check made. Record the results for the PR.
-- [ ] 3.2 Repeat 3.1 in a throwaway `docker:dind` container with the containerd image store turned on, and add a container with an `image` mount, to confirm that holo's mount check sees it. Remove the container and its images afterwards.
+- [ ] 3.1 On the development machine (classic image store), with throwaway images and uniquely named containers only, never a Compose stack: check that `docker image rm --no-prune <id>` refuses an image used by a running and by a stopped container, refuses an image with two tags, removes a dangling image and an image with one tag, and keeps an untagged parent of a locally built image. Run the two update cases end to end with plain `docker`: a same-tag pull that leaves the old image without a tag, and a changed tag that leaves the old image with only its old tag; check that holo's choice (run its parsers on the real inspect output) picks exactly the old image. Check that the inspect formats print what the parsers expect. Remove everything the check made. Record the results for the PR.
+- [ ] 3.2 Repeat 3.1 in a throwaway `docker:dind` container with the containerd image store turned on. Add: a locally built image with one tag (what `.RepoTags` shows, and that the choice removes it as the specs say); an image pulled by digest (whether `.RepoTags` lists a digest reference, which keeps it); and a container with an `image` mount, which the mount check must see. Remove the container and its images afterwards.
 
 ## 4. Specs and checks — `docs(openspec): archive stack-image-prune`
 

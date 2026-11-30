@@ -70,7 +70,7 @@ holo SHALL send the output of the `docker` commands whose output it shows, such 
 
 ### Requirement: The stack's images around up -d
 
-Right before `docker compose up -d`, `up` SHALL note the image ID and image reference of each service container of the stack's Compose project, as the resolved configuration names it, leaving out one-off containers. After `up -d` it SHALL note the image IDs of all containers of the project, one-off containers included. When any noted container belongs to another directory, or the listing is incomplete, holo SHALL warn and remove no image.
+Right before `docker compose up -d`, `up` SHALL note the image ID and image reference of each service container of the stack's Compose project, as the resolved configuration names it, leaving out one-off containers. After `up -d` it SHALL note the image IDs of all containers of the project, one-off containers included. When a noted container's directory is not the stack's, or the listing is incomplete, holo SHALL warn and remove no image.
 
 #### Scenario: Containers listed
 
@@ -78,9 +78,15 @@ Right before `docker compose up -d`, `up` SHALL note the image ID and image refe
 - **WHEN** the user runs `holo docker up`
 - **THEN** right before `docker compose … up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`, then `docker container inspect` with the IDs it printed
 
+#### Scenario: Docker host from holo env
+
+- **GIVEN** `holo env` stores `DOCKER_HOST`
+- **WHEN** the user runs `holo docker up`
+- **THEN** every `docker ps`, `docker container inspect`, `docker image inspect` and `docker image rm` of this step gets the same `DOCKER_HOST` as `docker compose`
+
 #### Scenario: Project of another directory
 
-- **GIVEN** a container of the project `stack` has the label `com.docker.compose.project.working_dir` of another directory
+- **GIVEN** a container of the project `stack` has the label `com.docker.compose.project.working_dir` of another directory, or none, or one that no longer resolves
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo warns that it does not remove replaced images, runs no `docker image rm`, and `up` succeeds
 
@@ -110,7 +116,7 @@ Right before `docker compose up -d`, `up` SHALL note the image ID and image refe
 
 ### Requirement: Which replaced images holo removes
 
-A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove a candidate only when each of its tags is the reference of a service container that used it before, and, if it has a tag, it also has a repository digest. When any container on the host has an image mount, holo SHALL remove no image. holo SHALL never remove any other image, and never run `docker image prune`.
+A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove a candidate only when it has no tag, or its only tag is the plain tag that a service container of the stack used it by, compared in Docker's familiar form. Any other tag, or a digest reference among its tags, SHALL keep it. When a container on the host has an image mount, holo SHALL remove no image. holo SHALL never remove any other image, nor run `docker image prune`.
 
 #### Scenario: Update by pull
 
@@ -120,9 +126,9 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 #### Scenario: New tag in the Compose file
 
-- **GIVEN** the Compose file changed `example/app:1` to `example/app:2`, and the old image has only the tag `example/app:1` and a repository digest
+- **GIVEN** the Compose file changed `docker.io/example/app:1` to `example/app:2`, and the old image's only tag is `example/app:1`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo removes the old image
+- **THEN** holo removes the old image, whether it was pulled or built on this host
 
 #### Scenario: Another tag on the old image
 
@@ -130,15 +136,15 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image
 
-#### Scenario: Locally built image
+#### Scenario: Image pinned by digest
 
-- **GIVEN** the old image has the tag `app:dev` and no repository digest
+- **GIVEN** the service used `example/app:1@sha256:aaaa…`, and the old image still has the tag `example/app:1`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo keeps the image, because it cannot be pulled again
+- **THEN** holo keeps the image, because the stack used the digest and not the tag
 
 #### Scenario: Image mount on the host
 
-- **GIVEN** a container of any project has a mount of type `image`
+- **GIVEN** a container of any project has a mount of type `image`, or the host's containers cannot all be listed and inspected
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes no image and logs at `info` that it keeps the replaced images
 

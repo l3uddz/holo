@@ -31,8 +31,9 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 
 - **Before** keeps the service containers (`oneoff` is `False`): their image ID and reference. A one-off container that exits and is removed between the two lists would otherwise look replaced.
 - **After** (same two commands, after `up -d`) keeps the image IDs of all containers of the project, one-offs and inactive-profile containers included. They count as use.
-- **Ownership.** Each listed container's `working_dir`, made canonical, must be the stack root. If one is not, another directory shares the project name, and `--remove-orphans` may have removed that directory's containers. holo then warns and removes nothing.
-- **Validation.** Each line must parse, its container ID must be one that `ps` printed, every printed ID must have exactly one line, and the image ID must start with `sha256:`. Otherwise holo warns and removes nothing. An incomplete second list must never make an image look unused.
+- **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory may share the project name, and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing. Limit: the label records the path Compose saw when it made the container. If that path was a symlink that now points elsewhere, the comparison uses today's target.
+- **Validation.** Each line must parse, its container ID must be one that `ps` printed, every printed ID must have exactly one line, and the image ID must be `sha256:` and 64 lowercase hex characters. Otherwise holo warns and removes nothing. An incomplete second list must never make an image look unused.
+- **Docker environment.** Every command of this step gets the same environment as `docker compose` (`HOLO_*` and the `holo env` values, such as `DOCKER_HOST`), so it talks to the daemon that Compose updated.
 - Orphans of this stack (service containers of services that are gone) are in the before list. `--remove-orphans` removes them, so their images are candidates. This is what "the stack replaced" means for a removed service.
 - Alternative: `docker compose ps` or `images`. Rejected: whether they include orphans depends on the Compose version, and holo supports Compose from v2.20.3.
 - Without the configuration (host checks skipped), holo has no project name and skips the step.
@@ -40,21 +41,29 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 
 ### 2. Choose the images to remove
 
-Candidates are the image IDs noted before and not after. For them, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}} {{json .RepoDigests}}' <ids>` and keeps a candidate unless:
+Candidates are the image IDs noted before and not after. For them, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <ids>`, validated as in §1, and keeps a candidate unless:
 
-- each of its tags equals, after normalizing, the reference of a before container that used it; and
-- if it has any tag left, it has a repository digest.
+- it has no tag; or
+- its only tag is the plain tag by which a before container of the stack used it.
 
-Normalizing turns a reference into Docker's familiar form: it drops `docker.io/library/` and `docker.io/`, drops a `@sha256:…` digest, and adds `:latest` when there is neither tag nor digest. A reference by digest only gives no tag, so its image qualifies only when it has no tag at all.
+holo classifies each before reference (`.Config.Image`) first:
 
-- The first rule keeps an image that another stack or the operator tagged (`example/app:stable`), and an image with several tags.
-- The second rule keeps a locally built image (`app:dev`, no digest), which cannot be pulled again if something still needs it.
+- **Plain tag** (`name:tag`, or `name` alone, which means `name:latest`): the own tag is `name:tag` in Docker's familiar form. holo follows the rules of Docker's reference library: a first component with `.` or `:`, or `localhost`, is a registry; `index.docker.io` is `docker.io`; `docker.io/` is dropped, and so is `library/` for a one-part name. So `docker.io/nginx:1` and `index.docker.io/library/nginx:1` both become `nginx:1`. A port (`localhost:5000/app`) is not a tag.
+- **Digest pin** (`name@sha256:…` or `name:tag@sha256:…`) and **raw ID** (`sha256:…`): no own tag. The stack used the digest, so a tag on the image belongs to someone else.
+
+A `.RepoTags` entry that holds `@` is a digest reference (the containerd store lists them there) and always keeps the image. Repository digests (`.RepoDigests`) are not read: they do not prove where an image came from, because the containerd store makes one from a local tag.
+
+Why this rule, and not more:
+
+- Another tag keeps the image, so the operator keeps any image by tagging it once more (`docker tag`). The README says so.
+- A locally built image whose only tag is the stack's old one is removed, as the old prune removed it. No metadata in both stores tells a local build from a pulled image. A stack that is down, has no containers, and needs that image is invisible to Docker; that limit is documented (see Risks).
 - A failed or incomplete `image inspect` keeps every candidate.
-- Repository digests themselves are pull records and do not keep an image.
 
 ### 3. Guard against image mounts
 
-Docker 28 added mounts of type `image`. In the containerd image store, a removal by ID checks the image a container runs, but not an image mounted into it (Sol's review of this plan, against Moby v28.5.2 `daemon/containerd/image_delete.go`). So, only when there are images to remove, holo runs `docker ps -a -q --no-trunc` and `docker container inspect --format '{{.Id}}{{range .Mounts}} {{.Type}}{{end}}' <ids>` for the whole host. If any mount has type `image`, or the listing fails, holo logs at `info` that it keeps the replaced images, and removes nothing. On a Docker without image mounts the type never appears.
+Docker 28 added mounts of type `image`. In the containerd image store, a removal by ID checks the image a container runs, but not an image mounted into it (Sol's review of this plan, against Moby v28.5.2 `daemon/containerd/image_delete.go`). So, only when there are images to remove, holo runs `docker ps -a -q --no-trunc` and `docker container inspect --format '{{.Id}}{{range .Mounts}} {{.Type}}{{end}}' <ids>` for the whole host, validated as in §1: one line for each listed container, and no other. If any mount has type `image`, or the listing fails or is incomplete, holo logs at `info` that it keeps the replaced images, and removes nothing. On a Docker without image mounts the type never appears.
+
+Limit: the check is a snapshot. A container with an image mount that someone creates between the check and the removal is not seen, and the containerd store does not check mounts when it deletes by ID. Making this airtight would need a lock in Docker. The window is a few hundred milliseconds during `holo docker up`.
 
 ### 4. Remove by ID, without force, without pruning parents
 
@@ -92,8 +101,9 @@ Each function stays below cognitive complexity 10 (`mise run lint`).
 
 ## Risks / Trade-offs
 
-- [An image with another tag, or a locally built one, is never removed] → holo keeps it on purpose. The README says to run `docker image prune -a` by hand when nothing on the host needs it.
-- [A stack that is down, has no containers, and relies on the old image] → Docker cannot show this. With a registry image, that stack pulls it again on its next `up`. The README states the limit.
+- [An image with another tag, a digest-pinned one, or one with a digest reference among its tags, is never removed] → holo keeps it on purpose. The README says to run `docker image prune -a` by hand when nothing on the host needs it.
+- [A stack that is down, has no containers, and relies on the old image, such as a local build with `pull_policy: never`] → Docker cannot show this, and the old prune removed such images too. A registry image is pulled again on that stack's next `up`. The README states the limit, and says to tag an image once more to keep it.
+- [An image mount created during the removal] → see §3.
 - [Old images from before this change, or from runs that skipped the step, stay] → The README says how to prune by hand once.
 - [Docker's containerd image store] → The containerd store uses different code to delete. The checks before merge run in both stores (see tasks).
 
