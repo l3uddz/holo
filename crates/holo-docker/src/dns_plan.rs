@@ -659,8 +659,18 @@ mod tests {
             "abc.CFARGOTUNNEL.com",
             None,
         );
-        let made = create(&facts(), "plex", "plex.example.com", &[tunnel]);
-        assert!(texts(&made.lines, Level::Warn)[0].contains("grace period"));
+        // The hint names the registered stack, not the directory.
+        let registered = Facts {
+            registered: "home",
+            ..facts()
+        };
+        let made = create(&registered, "plex", "plex.example.com", &[tunnel]);
+        let warned = texts(&made.lines, Level::Warn);
+        assert!(warned[0].contains("grace period"), "{warned:?}");
+        assert!(
+            warned[0].contains("then run `holo docker up home` again"),
+            "{warned:?}"
+        );
 
         let other = record("c", "CNAME", "plex.example.com", "other.example.net", None);
         let made = create(&facts(), "plex", "plex.example.com", &[other]);

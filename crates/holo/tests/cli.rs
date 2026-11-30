@@ -685,6 +685,20 @@ fn docker_up_stops_when_a_command_fails() {
 }
 
 #[test]
+fn deploy_hints_name_the_registered_stack() {
+    let fx = Fixture::new().with_bin("failing-pull");
+    with_two_registered_stacks(&fx);
+    // `second` lives in `other/`: the hint names the registered stack.
+    fx.holo()
+        .args(["docker", "up", "second"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "run `holo docker config second` for details",
+        ));
+}
+
+#[test]
 fn docker_output_streams_under_its_step() {
     let fx = Fixture::new().with_bin("slow-pull");
     let mut up = fx.spawn(&["docker", "up"], "");
@@ -1638,21 +1652,25 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
     for group in ["core", "app"] {
         fs::create_dir_all(fx.path("media").join(group)).unwrap();
     }
+    // Registered under another name than its directory's.
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("media"))
+        .args(["--name", "tools"])
         .assert()
         .success();
     fx.holo()
-        .args(["docker", "ls", "media"])
+        .args(["docker", "ls", "tools"])
         .assert()
         .success()
         .stdout("");
     fx.holo()
-        .args(["docker", "up", "media"])
+        .args(["docker", "up", "tools"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("the stack has no services"));
+        .stderr(predicate::str::contains(
+            "the stack has no services, so nothing starts; `holo docker down tools` stops",
+        ));
     assert!(!fx.path("docker.log").exists());
     assert!(!fx.path("media/compose.auto.yml").exists());
 
@@ -1661,7 +1679,7 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "the stack has no services, so nothing starts; `holo docker down media` stops",
+            "the stack has no services, so nothing starts; `holo docker down tools` stops",
         ));
     assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
 }

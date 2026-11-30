@@ -394,7 +394,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stack registered as `stack` with `core/redis` and `core/dockflare`
+    /// A stack registered as `home` with `core/redis` and `core/dockflare`
     /// from the template,
     /// `public_domain` set, the token stored, and a resolved configuration
     /// with the route's labels.
@@ -403,9 +403,12 @@ impl Fixture {
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
         fx.write("stack/core/redis/compose.yml", "services: {}\n");
+        // Registered under another name than its directory's, so hints
+        // show which one they use.
         fx.holo()
             .args(["stack", "add"])
             .arg(fx.path("stack"))
+            .args(["--name", "home"])
             .assert()
             .success();
         fx.holo()
@@ -803,6 +806,10 @@ fn stops_the_ui_when_the_route_answers_without_a_login() {
         "{err}"
     );
     assert!(err.contains("holo stopped the UI"), "{err}");
+    assert!(
+        err.contains("run `holo docker up home` once the cause is fixed"),
+        "{err}"
+    );
     let log = fx.docker_log();
     assert!(log.contains("ps -q --filter label=com.docker.compose.project=stack --filter label=com.docker.compose.service=dockflare"), "{log}");
     assert!(log.contains("stop abc123"), "{log}");
