@@ -69,7 +69,7 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
     let config = Config::load()?;
     match command {
         Command::Config(args) => holo_config::run(&args, config)?,
-        Command::Docker(args) => holo_docker::run(&args, &config)?,
+        Command::Docker(args) => holo_docker::run(&args, config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
         Command::Plugin(args) => {
             holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())?;

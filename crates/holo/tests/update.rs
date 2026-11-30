@@ -1103,7 +1103,7 @@ fn current() -> u32 {
         let config = tmp.path().join("config.toml");
         fs::write(
             &config,
-            format!("[stacks]\nprobe = \"{}\"\n", root.display()),
+            format!("[stacks]\ninfra = \"{}\"\n", root.display()),
         )
         .unwrap();
         Command::new(assert_cmd::cargo::cargo_bin!("holo"))

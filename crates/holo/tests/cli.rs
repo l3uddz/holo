@@ -2248,7 +2248,7 @@ fn docker_down_removes_the_ingress_file() {
 #[test]
 fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
     let fx = Fixture::new();
-    fx.holo()
+    holo_at_home(&fx)
         .args(["docker", "new", "caddy", "--template", "caddy"])
         .assert()
         .success()
@@ -2256,9 +2256,9 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains(
             "\n· next steps for caddy:\n    1. allow TCP 80",
         ))
-        .stderr(predicate::str::contains("\n    4. run `holo docker up stack`\n"))
+        .stderr(predicate::str::contains("\n    4. run `holo docker up infra`\n"))
         .stderr(predicate::str::contains(
-            "holo docker new stack/<name> --image <image> --direct <port>",
+            "holo docker new <stack>/<name> --image <image> --direct <port>",
         ))
         .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
         .stderr(predicate::str::contains(
@@ -2269,10 +2269,10 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("DNS-only"))
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
-    let compose = fx.read("stack/caddy/compose.yml");
+    let compose = fx.read("home/holo/infra/caddy/compose.yml");
     assert!(compose.starts_with("# holo-template: template=caddy version=4 service=caddy "));
     fx.holo()
-        .args(["docker", "ls"])
+        .args(["docker", "ls", "infra"])
         .assert()
         .success()
         .stdout(predicate::str::contains("enabled   caddy"));
@@ -2281,7 +2281,7 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
 #[test]
 fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
     let fx = Fixture::new();
-    fx.holo()
+    holo_at_home(&fx)
         .args(["docker", "new", "autoheal", "--template", "autoheal"])
         .assert()
         .success()
@@ -2298,7 +2298,7 @@ fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains(
             "\n    4. autoheal restarts only containers that have a healthcheck\n",
         ));
-    let compose = fx.read("stack/autoheal/compose.yml");
+    let compose = fx.read("home/holo/infra/autoheal/compose.yml");
     assert!(compose.starts_with("# holo-template: template=autoheal version=3 service=autoheal "));
     assert!(compose.contains("\n  \"autoheal-socket-proxy\":\n"));
 }
@@ -2349,6 +2349,127 @@ fn docker_new_picks_the_stack() {
         .failure()
         .stderr(predicate::str::contains("use <name> or <stack>/<name>"));
     assert!(!fx.path("other/cache").exists());
+}
+
+/// Registers the folder `relative` as the stack `infra`, with its marker.
+fn with_infra_at(fx: &Fixture, relative: &str) {
+    fx.write(&format!("{relative}/.holo-stack"), "");
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path(relative))
+        .args(["--name", "infra"])
+        .assert()
+        .success();
+}
+
+#[test]
+fn docker_new_makes_the_infra_stack_for_an_infra_template() {
+    let fx = Fixture::new();
+    let root = fx.path("home/holo/infra");
+    holo_at_home(&fx)
+        .args(["docker", "new", "caddy", "--template", "caddy"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "created and registered stack `infra` at {} for the host-wide services",
+            root.display()
+        )));
+    assert!(root.join(".holo-stack").is_file());
+    assert!(root.join("caddy/compose.yml").is_file());
+    assert!(fx.read("config.toml").contains("infra = "));
+    // Next time it uses the registered stack.
+    holo_at_home(&fx)
+        .args(["docker", "new", "autoheal", "--template", "autoheal"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("created and registered").not());
+    assert!(root.join("autoheal/compose.yml").is_file());
+}
+
+#[test]
+fn docker_new_makes_infra_also_without_stacks_or_when_named() {
+    for target in ["caddy", "infra/caddy"] {
+        let fx = Fixture::unregistered();
+        holo_at_home(&fx)
+            .args(["docker", "new", target, "--template", "caddy"])
+            .assert()
+            .success();
+        assert!(
+            fx.path("home/holo/infra/caddy/compose.yml").is_file(),
+            "{target}"
+        );
+    }
+}
+
+#[test]
+fn docker_new_makes_no_infra_when_a_check_fails() {
+    let fx = Fixture::new();
+    let new = |name: &str| {
+        let mut cmd = holo_at_home(&fx);
+        cmd.args(["docker", "new", name, "--template", "caddy"]);
+        cmd.assert()
+    };
+    new("Caddy")
+        .failure()
+        .stderr(predicate::str::contains("lowercase DNS label"));
+    new("redis").failure().stderr(predicate::str::contains(
+        "already exists in the registered stack stack",
+    ));
+    assert!(!fx.path("home/holo/infra").exists());
+    assert!(!fx.read("config.toml").contains("infra"));
+    // A folder that is already there is registered by hand, never taken.
+    fs::create_dir_all(fx.path("home/holo/infra")).unwrap();
+    new("caddy")
+        .failure()
+        .stderr(predicate::str::contains("holo stack add infra"));
+    assert!(!fx.path("home/holo/infra/caddy").exists());
+    assert!(!fx.read("config.toml").contains("infra"));
+}
+
+#[test]
+fn docker_new_puts_infra_templates_only_in_infra() {
+    let fx = Fixture::new();
+    with_infra_at(&fx, "srv/infra");
+    fx.holo()
+        .args(["docker", "new", "stack/caddy", "--template", "caddy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the caddy template runs once per host in the infra stack; leave out the stack: \
+             `holo docker new caddy --template caddy`",
+        ));
+    assert!(!fx.path("stack/caddy").exists());
+    // `infra` registered elsewhere than stacks_dir is used where it is.
+    fx.holo()
+        .args(["docker", "new", "caddy", "--template", "caddy"])
+        .assert()
+        .success();
+    assert!(fx.path("srv/infra/caddy/compose.yml").is_file());
+}
+
+#[test]
+fn docker_new_with_an_image_leaves_infra_out() {
+    let fx = Fixture::unregistered();
+    with_infra_at(&fx, "srv/infra");
+    new_at(&fx, "web", &[])
+        .failure()
+        .stderr(predicate::str::contains(
+            "create a stack for apps with `holo stack new <name>`, or name it: \
+             `holo docker new infra/web`",
+        ));
+    new_at(&fx, "infra/tool", &[]).success();
+    assert!(fx.path("srv/infra/tool/compose.yml").is_file());
+    fx.write("stack/redis/compose.yml", "services: {}\n");
+    fx.register("stack");
+    new_at(&fx, "web", &[])
+        .success()
+        .stderr(predicate::str::contains("run `holo docker up stack`"));
+    assert!(fx.path("stack/web/compose.yml").is_file());
+    fx.write("other/db/compose.yml", "services: {}\n");
+    fx.register("other");
+    new_at(&fx, "api", &[])
+        .failure()
+        .stderr(predicate::str::contains("(registered: other, stack)"));
 }
 
 #[test]
@@ -2441,7 +2562,7 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 fn docker_new_creates_a_service_from_the_dockflare_template() {
     let fx = Fixture::new();
     let new = || {
-        let mut cmd = fx.holo();
+        let mut cmd = holo_at_home(&fx);
         cmd.args(["docker", "new", "dockflare", "--template", "dockflare"]);
         cmd
     };
@@ -2449,7 +2570,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("holo config set public_domain"));
-    assert!(!fx.path("stack/dockflare").exists());
+    assert!(!fx.path("home/holo/infra").exists());
 
     fx.set("public_domain", "example.com");
     new()
@@ -2458,7 +2579,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .stderr(predicate::str::contains("created "))
         .stderr(predicate::str::contains("holo env set TUNNEL_TOKEN"))
         .stderr(predicate::str::contains("holo env set TUNNEL_ID"))
-        .stderr(predicate::str::contains("run `holo docker up stack`"))
+        .stderr(predicate::str::contains("run `holo docker up infra`"))
         .stderr(predicate::str::contains("127.0.0.1:5000"))
         .stderr(predicate::str::contains(
             "https://dockflare.example.com: public, behind Dockflare's own login",
@@ -2466,7 +2587,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .stderr(predicate::str::contains(
             "`holo docker access dockflare --email <you>`, with `--group <id>`",
         ));
-    let compose = fx.read("stack/dockflare/compose.yml");
+    let compose = fx.read("home/holo/infra/dockflare/compose.yml");
     assert!(
         compose.contains("\n  \"dockflare-cloudflared\":\n"),
         "{compose}"
@@ -2479,7 +2600,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
     assert!(version.parse::<u32>().is_ok(), "{header}");
     assert_eq!(hash.len(), 64, "{header}");
     fx.holo()
-        .args(["docker", "ls"])
+        .args(["docker", "ls", "infra"])
         .assert()
         .success()
         .stdout(predicate::str::contains("enabled   dockflare"));

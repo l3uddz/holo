@@ -13,12 +13,14 @@ use tracing::debug;
 
 use crate::stack::{MARKER, SERVICE_FILE, Stack, clean, is_skipped};
 
-/// Service directory names of every registered stack other than `stack`,
-/// each mapped to the registered name of the stack that has it. Stacks share
-/// `docker_network` and `tunnel_network`, so a service name must be unique
-/// across them. A registered stack that cannot be read is skipped.
-pub(crate) fn services_elsewhere(config: &Config, stack: &Stack) -> BTreeMap<String, String> {
-    let here = stack.root().canonicalize().ok();
+/// Service directory names of every registered stack other than the one at
+/// `here`, each mapped to the registered name of the stack that has it.
+/// Stacks share `docker_network` and `tunnel_network`, so a service name
+/// must be unique across them. A registered stack that cannot be read is
+/// skipped. Without `here`, such as for a stack not created yet, every
+/// registered stack counts.
+pub(crate) fn services_elsewhere(config: &Config, here: Option<&Path>) -> BTreeMap<String, String> {
+    let here = here.and_then(|path| path.canonicalize().ok());
     let mut names = BTreeMap::new();
     for (stack_name, path) in config.stacks() {
         if path.canonicalize().ok() == here && here.is_some() {
@@ -209,10 +211,22 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
 /// The error when `stacks_dir` has no value.
 const NO_STACKS_DIR: &str = "stacks_dir has no value because HOME is not set; set it with `holo config set stacks_dir <dir>`";
 
-/// Creates the stack `name` in `stacks_dir`, with its marker, and registers
-/// it. It never uses an existing path, and leaves no stack directory behind
-/// when it fails.
+/// `holo stack new`: creates and registers the stack `name`, and says how
+/// to add a service.
 fn new_stack(config: &mut Config, name: &str) -> Result<()> {
+    let path = create(config, name)?;
+    done!(
+        "created and registered stack `{name}` at {}",
+        path.display()
+    );
+    note!("add a service with `holo docker new {name}/<service> --image <image>`");
+    Ok(())
+}
+
+/// Creates the stack `name` in `stacks_dir`, with its marker, registers it
+/// and returns its path. It never uses an existing path, and leaves no
+/// stack directory behind when it fails.
+pub(crate) fn create(config: &mut Config, name: &str) -> Result<PathBuf> {
     check_new_name(name)?;
     let home = config.stacks_dir().context(NO_STACKS_DIR)?;
     check_free(config, name)?;
@@ -223,12 +237,7 @@ fn new_stack(config: &mut Config, name: &str) -> Result<()> {
         remove_created(&path);
         return Err(err);
     }
-    done!(
-        "created and registered stack `{name}` at {}",
-        path.display()
-    );
-    note!("add a service with `holo docker new {name}/<service> --image <image>`");
-    Ok(())
+    Ok(path)
 }
 
 /// A new stack's name is its directory name, and so its Compose project:
@@ -679,9 +688,7 @@ mod tests {
             .add_stack("there", &tmp.path().join("there"))
             .unwrap();
         config.add_stack("gone", &tmp.path().join("gone")).unwrap();
-        let here = Stack::open(&tmp.path().join("here")).unwrap();
-
-        let names = services_elsewhere(&config, &here);
+        let names = services_elsewhere(&config, Some(&tmp.path().join("here")));
 
         assert_eq!(
             names.into_iter().collect::<Vec<_>>(),

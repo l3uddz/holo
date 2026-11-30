@@ -46,17 +46,17 @@ Commit: `feat(docker): create infra template services in the infra stack`
 
 clippy denies dead code, so each piece of `infra.rs` arrives with its first caller. This commit brings `is_infra`, `NAME` and `ensure`.
 
-- [ ] 2.0 Add `Template::is_infra()` in `scaffold.rs`, matching each variant without a wildcard. All three return `true`. Add `crates/holo-docker/src/infra.rs` with `NAME` and `ensure`.
-- [ ] 2.1 Split the creating part of `stacks::new_stack` (checks, folder, marker, registration) from its log lines, and add `infra::ensure`. It logs that it created and registered `infra` for the host-wide services.
-- [ ] 2.2 Make `holo_docker::run` take `Config` by value, and update `main.rs`.
-- [ ] 2.3 In `new_service`, for an infra template:
+- [x] 2.0 Add `Template::is_infra()` in `scaffold.rs`, matching each variant without a wildcard. All three return `true`. Add `crates/holo-docker/src/infra.rs` with `NAME` and `ensure`.
+- [x] 2.1 Split the creating part of `stacks::new_stack` (checks, folder, marker, registration) from its log lines, and add `infra::ensure`. It logs that it created and registered `infra` for the host-wide services.
+- [x] 2.2 Make `holo_docker::run` take `Config` by value, and update `main.rs`.
+- [x] 2.3 In `new_service`, for an infra template:
   - choose the stack through `infra.rs`, without `target::unknown`, `ensure_registered` or `only_stack`;
   - refuse an address that names a stack other than `infra`;
   - run the `public_domain`, DNS-label and cross-stack name checks before `infra::ensure`;
   - let `stacks::services_elsewhere` take an optional root to leave out.
-- [ ] 2.4 Make `only_stack` leave `infra` out of the choice and of the names it lists. Add its error for `infra` as the only stack.
-- [ ] 2.5 Fixtures that run `new --template` get `HOME` or `stacks_dir`, or a stack registered as `infra`: `cli.rs`, `access.rs`, and `update.rs`'s `probe`. The pinned next-step lines change to `holo docker up infra` here.
-- [ ] 2.6 End-to-end tests in `cli.rs`:
+- [x] 2.4 Make `only_stack` leave `infra` out of the choice and of the names it lists. Add its error for `infra` as the only stack.
+- [x] 2.5 Fixtures that run `new --template` get `HOME` or `stacks_dir`, or a stack registered as `infra`: `cli.rs`, `access.rs`, and `update.rs`'s `probe`. The pinned next-step lines change to `holo docker up infra` here.
+- [x] 2.6 End-to-end tests in `cli.rs`:
   - the stack is made on demand;
   - no stack is registered;
   - `infra/caddy` with `infra` unregistered;
@@ -117,7 +117,7 @@ Commit: `feat(docker): name the infra stack in the template comments`
 
 - [ ] 6.1 Change the comments of `dockflare.yml`, `caddy.yml` and `autoheal.yml` as the design lists, and say once in each that holo keeps it in the infra stack.
 - [ ] 6.2 Raise the versions to Dockflare 7, Caddy 5 and autoheal 4. Pin the new hashes in `template_versions_match_their_text`, and the `version=` values in the end-to-end tests.
-- [ ] 6.3 Change Caddy's next step 5 to `holo docker new <stack>/<name> --image <image> --direct <port>`, and its test.
+- [x] 6.3 Change Caddy's next step 5 to `holo docker new <stack>/<name> --image <image> --direct <port>`, and its test. Done in commit 2, where the templates move to `infra`, so the step never names `infra/<name>`.
 - [ ] 6.4 Check that the resolved Compose configuration of each template is unchanged, apart from the managed header line. Use `docker compose config` in a temporary stack with a unique name.
 
 ## 7. Documentation

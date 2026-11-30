@@ -394,7 +394,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stack registered as `home` with `redis` and `dockflare`
+    /// A stack registered as `infra` with `redis` and `dockflare`
     /// from the template,
     /// `public_domain` set, the token stored, and a resolved configuration
     /// with the route's labels.
@@ -408,7 +408,7 @@ impl Fixture {
         fx.holo()
             .args(["stack", "add"])
             .arg(fx.path("stack"))
-            .args(["--name", "home"])
+            .args(["--name", "infra"])
             .assert()
             .success();
         fx.holo()
@@ -807,7 +807,7 @@ fn stops_the_ui_when_the_route_answers_without_a_login() {
     );
     assert!(err.contains("holo stopped the UI"), "{err}");
     assert!(
-        err.contains("run `holo docker up home` once the cause is fixed"),
+        err.contains("run `holo docker up infra` once the cause is fixed"),
         "{err}"
     );
     let log = fx.docker_log();

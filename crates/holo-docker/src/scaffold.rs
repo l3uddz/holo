@@ -33,6 +33,15 @@ impl Template {
     /// Every built-in template.
     pub(crate) const ALL: [Self; 3] = [Self::Dockflare, Self::Caddy, Self::Autoheal];
 
+    /// Whether the template makes a host-wide service, which runs once per
+    /// host in the infra stack. Every template states it, with no wildcard,
+    /// so a new one has to choose.
+    pub(crate) const fn is_infra(self) -> bool {
+        match self {
+            Self::Dockflare | Self::Caddy | Self::Autoheal => true,
+        }
+    }
+
     /// The name that `--template` and a managed file's header use.
     pub(crate) const fn name(self) -> &'static str {
         match self {

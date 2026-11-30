@@ -21,6 +21,7 @@ mod exec;
 mod files;
 mod ghcr;
 mod images;
+mod infra;
 mod ingress;
 mod labels;
 mod local_yaml;
@@ -35,6 +36,7 @@ mod target;
 mod upgrade;
 
 use std::io::{self, Write as _};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
@@ -186,10 +188,10 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 ///
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
-pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
+pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
     match &args.command {
-        DockerCommand::Enable { service } => set_enabled(config, service, true),
-        DockerCommand::Disable { service } => set_enabled(config, service, false),
+        DockerCommand::Enable { service } => set_enabled(&config, service, true),
+        DockerCommand::Disable { service } => set_enabled(&config, service, false),
         DockerCommand::Access {
             service,
             emails,
@@ -198,7 +200,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             check,
             yes,
         } => access::run(
-            config,
+            &config,
             &access::Options {
                 service,
                 emails,
@@ -211,8 +213,8 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
             overrides::check(&request)?;
-            let found = address::find(config, &Address::parse(request.service)?)?;
-            overrides::run(&found, config, &request)
+            let found = address::find(&config, &Address::parse(request.service)?)?;
+            overrides::run(&found, &config, &request)
         }
         DockerCommand::New {
             target,
@@ -231,16 +233,18 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                 // clap requires one of them.
                 (None, None) => bail!("holo docker new needs --image or --template"),
             };
-            new_service(config, target, source)
+            new_service(&mut config, target, source)
         }
-        DockerCommand::Up { stacks } => each(config, stacks, |name, stack| up(name, stack, config)),
-        DockerCommand::Down { stacks } => each(config, stacks, |name, stack| {
-            Deployment::new(name, stack, config).with_dns().down()
+        DockerCommand::Up { stacks } => {
+            each(&config, stacks, |name, stack| up(name, stack, &config))
+        }
+        DockerCommand::Down { stacks } => each(&config, stacks, |name, stack| {
+            Deployment::new(name, stack, &config).with_dns().down()
         }),
-        DockerCommand::Config { stacks } => each(config, stacks, |name, stack| {
-            Deployment::new(name, stack, config).config()
+        DockerCommand::Config { stacks } => each(&config, stacks, |name, stack| {
+            Deployment::new(name, stack, &config).config()
         }),
-        DockerCommand::Ls { stacks } => list(&target::select(config, stacks)?),
+        DockerCommand::Ls { stacks } => list(&target::select(&config, stacks)?),
     }
 }
 
@@ -284,65 +288,97 @@ fn ingress_option(
     .find_map(|(kind, port)| port.map(|port| Ingress { kind, port }))
 }
 
-/// The stack that `holo docker new <text>` creates the service in, by
-/// its registered name, and the service name. Without `<stack>/`, it is the
-/// only registered stack.
-fn new_target<'a>(config: &Config, text: &'a str) -> Result<(String, Stack, &'a str)> {
-    let address = Address::parse(text)?;
-    let name = address.name;
-    let stack_name = match address.stack {
-        Some(stack) if config.stacks().contains_key(stack) => stack.to_owned(),
-        Some(stack) => return Err(target::unknown(config, stack)),
-        None => only_stack(config, name)?,
-    };
-    let path = &config.stacks()[&stack_name];
-    let stack = Stack::open(path).with_context(|| format!("registered stack `{stack_name}`"))?;
-    Ok((stack_name, stack, name))
+/// The registered name of the stack that `holo docker new` creates the
+/// service in. An infra template always goes to `infra`, which may not be
+/// registered yet. Anything else goes to the stack in the address, or to
+/// the only registered stack other than `infra`.
+fn new_stack_name(config: &Config, address: &Address<'_>, source: Source<'_>) -> Result<String> {
+    if let Source::Template(template) = source
+        && template.is_infra()
+    {
+        return infra::target(address, template).map(str::to_owned);
+    }
+    match address.stack {
+        Some(stack) if config.stacks().contains_key(stack) => Ok(stack.to_owned()),
+        Some(stack) => Err(target::unknown(config, stack)),
+        None => only_stack(config, address.name),
+    }
 }
 
-/// The one registered stack, for a `new` target without a stack.
+/// The one registered stack other than `infra`, for a `new` target without
+/// a stack.
 fn only_stack(config: &Config, name: &str) -> Result<String> {
     target::ensure_registered(config)?;
-    let names: Vec<&str> = config.stacks().keys().map(String::as_str).collect();
-    if let [only] = names[..] {
-        return Ok(only.to_owned());
+    let names: Vec<&str> = config
+        .stacks()
+        .keys()
+        .map(String::as_str)
+        .filter(|stack| *stack != infra::NAME)
+        .collect();
+    match names[..] {
+        [only] => Ok(only.to_owned()),
+        [] => bail!(
+            "the infra stack holds the host-wide services; create a stack for apps with \
+             `holo stack new <name>`, or name it: `holo docker new infra/{name}`"
+        ),
+        _ => bail!(
+            "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
+            names.join(", ")
+        ),
     }
-    bail!(
-        "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
-        names.join(", ")
-    )
 }
 
-fn new_service(config: &Config, target: &str, source: Source<'_>) -> Result<()> {
-    let (stack_name, stack, name) = new_target(config, target)?;
-    if let Some(other) = stacks::services_elsewhere(config, &stack).get(name) {
-        bail!(
-            "service {name} already exists in the registered stack {other}; stacks share their \
-             networks, so service names must be unique"
-        );
-    }
-    let dockflare = matches!(source, Source::Template(Template::Dockflare));
-    let domain = config.get(Key::PublicDomain);
-    if dockflare && domain.is_none() {
-        bail!(
-            "the dockflare template publishes its UI at <name>.<public_domain>; set the domain \
-             first: `holo config set public_domain <domain>`"
-        );
-    }
+fn new_service(config: &mut Config, text: &str, source: Source<'_>) -> Result<()> {
+    let address = Address::parse(text)?;
+    let name = address.name;
+    let stack_name = new_stack_name(config, &address, source)?;
+    let domain = check_new(config, &stack_name, name, source)?;
+    let stack = match config.stacks().get(&stack_name) {
+        Some(path) => {
+            Stack::open(path).with_context(|| format!("registered stack `{stack_name}`"))?
+        }
+        None => infra::ensure(config)?,
+    };
     let path = scaffold::create(&stack, name, source)?;
     done!(
         "created {}; review it, then run `holo docker up {stack_name}`",
         path.display()
     );
-    if let (true, Some(domain)) = (dockflare, domain) {
-        dockflare_next_steps(name, &stack_name, domain);
-    }
-    match source {
-        Source::Template(Template::Caddy) => caddy_next_steps(name, &stack_name),
-        Source::Template(Template::Autoheal) => autoheal_next_steps(name),
+    match (source, domain) {
+        (Source::Template(Template::Dockflare), Some(domain)) => {
+            dockflare_next_steps(name, &stack_name, &domain);
+        }
+        (Source::Template(Template::Caddy), _) => caddy_next_steps(name, &stack_name),
+        (Source::Template(Template::Autoheal), _) => autoheal_next_steps(name),
         _ => {}
     }
     Ok(())
+}
+
+/// The checks of `holo docker new` that come before anything is created.
+/// Returns `public_domain`, which the next steps of Dockflare name.
+fn check_new(
+    config: &Config,
+    stack_name: &str,
+    name: &str,
+    source: Source<'_>,
+) -> Result<Option<String>> {
+    let domain = config.get(Key::PublicDomain).map(str::to_owned);
+    if matches!(source, Source::Template(Template::Dockflare)) && domain.is_none() {
+        bail!(
+            "the dockflare template publishes its UI at <name>.<public_domain>; set the domain \
+             first: `holo config set public_domain <domain>`"
+        );
+    }
+    scaffold::check_name(name)?;
+    let here = config.stacks().get(stack_name).map(PathBuf::as_path);
+    if let Some(other) = stacks::services_elsewhere(config, here).get(name) {
+        bail!(
+            "service {name} already exists in the registered stack {other}; stacks share their \
+             networks, so service names must be unique"
+        );
+    }
+    Ok(domain)
 }
 
 /// What the user does after creating an autoheal service.
@@ -375,7 +411,7 @@ fn caddy_next_steps(name: &str, stack: &str) {
     detail!("4. run `holo docker up {stack}`");
     detail!(
         "5. give a service the labels holo.ingress: direct and holo.port, or create one with \
-         `holo docker new {stack}/<name> --image <image> --direct <port>`"
+         `holo docker new <stack>/<name> --image <image> --direct <port>` in a stack for apps"
     );
 }
 
