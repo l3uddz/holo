@@ -99,6 +99,10 @@ enum DockerCommand {
         /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
         #[arg(long = "unset-env", value_name = "KEY", allow_hyphen_values = true)]
         unset_envs: Vec<String>,
+        /// Write the flags under this Compose service of the directory,
+        /// such as a template's helper service (default: the service's name)
+        #[arg(long = "compose-service", value_name = "NAME")]
+        compose_service: Option<String>,
         /// Taken here so that a stray argument, which may be a value, is
         /// never shown in clap's error
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -244,6 +248,7 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         envs,
         unset_labels,
         unset_envs,
+        compose_service,
         extra,
     } = &args.command
     else {
@@ -255,6 +260,7 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         envs,
         unset_labels,
         unset_envs,
+        compose_service: compose_service.as_deref(),
         option: args.target.hint(),
         extra: extra.len(),
     })

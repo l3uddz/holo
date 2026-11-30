@@ -41,7 +41,7 @@ None.
 - `service-management`:
   - "Template option" adds `autoheal`;
   - new requirements cover the autoheal template's services, its socket proxy and its next steps;
-  - "Set and remove labels and variables" names `--compose-service`, and a new requirement covers it.
+  - "Set and remove labels and variables" and "Hints that name the service" name `--compose-service`, and a new requirement covers it.
 
 ## Impact
 

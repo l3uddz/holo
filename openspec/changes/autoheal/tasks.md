@@ -16,8 +16,8 @@ Verify: `cargo test -p holo-docker labels` and `cargo test -p holo --test cli`.
 
 ## 3. Override option — `feat(docker): let override name a compose service`
 
-- [ ] 3.1 Add `--compose-service <name>` to `holo docker override` in `crates/holo-docker/src/lib.rs` and `overrides.rs` (design §4): refuse it without an edit flag and refuse an invalid name in `check`, write under that Compose service, name it in the log lines and in the error after a rollback.
-- [ ] 3.2 Unit tests in `overrides.rs`, and end-to-end tests in `crates/holo/tests/cli.rs`: "Helper service opts out", "Compose service without an edit flag", "Invalid Compose service name" and "Compose service the stack does not define".
+- [x] 3.1 Add `--compose-service <name>` to `holo docker override` in `crates/holo-docker/src/lib.rs` and `overrides.rs` (design §4): refuse it without an edit flag and refuse an invalid name in `check`, write under that Compose service, name it in the log lines and in the error after a rollback.
+- [x] 3.2 Unit tests in `overrides.rs`, and end-to-end tests in `crates/holo/tests/cli.rs`: "Helper service opts out", "Compose service without an edit flag", "Invalid Compose service name" and "Compose service the stack does not define".
 
 Verify: `cargo test -p holo-docker overrides` and `cargo test -p holo --test cli override`.
 

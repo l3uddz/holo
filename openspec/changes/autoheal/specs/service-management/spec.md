@@ -52,6 +52,16 @@
 - **WHEN** the user runs `holo docker override web --label a=1 --env TZ=UTC --unset-label b`
 - **THEN** holo sets the label `a` and the variable `TZ`, removes the label `b`, and writes the file once
 
+### Requirement: Hints that name the service
+
+Every hint of `override` SHALL name the service by its `group/name` id, with the stack option the user gave (`--stack <name>` or `--dir <path>`, quoted for the shell when needed), so the user can copy the command. When only the change breaks the stack, the hint SHALL also name the Compose service the flags wrote under, and say to give the right name with `--compose-service` or to use the editor form.
+
+#### Scenario: Different Compose service name
+
+- **GIVEN** `app/media/compose.yml` defines the Compose service `plex`, and no service `media`
+- **WHEN** the user runs `holo docker --stack home override media --label a=1`
+- **THEN** validation fails, holo removes the file it created, and its error names the Compose service `media`, `--compose-service`, and `holo docker --stack home override app/media`
+
 ## ADDED Requirements
 
 ### Requirement: Autoheal template services

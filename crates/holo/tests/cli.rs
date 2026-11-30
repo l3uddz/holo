@@ -2848,6 +2848,12 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
             "the change makes the stack's configuration invalid",
         ))
         .stderr(predicate::str::contains(
+            "the flags wrote under the Compose service redis",
+        ))
+        .stderr(predicate::str::contains(
+            "give that name with --compose-service",
+        ))
+        .stderr(predicate::str::contains(
             "holo docker --dir . override core/redis",
         ));
     assert!(!fx.path(REDIS_LOCAL).exists());
@@ -2872,6 +2878,86 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
     assert_eq!(generated(&fx), before);
+}
+
+#[test]
+fn override_writes_under_a_named_compose_service() {
+    let fx = override_fixture();
+    let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, local);
+    fx.holo()
+        .args([
+            "docker",
+            "override",
+            "redis",
+            "--compose-service",
+            "redis-sentinel",
+            "--label",
+            "autoheal=false",
+            "--unset-label",
+            "b",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "set label autoheal of redis-sentinel in core/redis",
+        ))
+        .stderr(predicate::str::contains(
+            "label b is not set for redis-sentinel in core/redis/compose.local.yml",
+        ));
+    assert_eq!(
+        fx.read(REDIS_LOCAL),
+        format!("{local}  \"redis-sentinel\":\n    labels:\n      \"autoheal\": \"false\"\n")
+    );
+}
+
+#[test]
+fn override_refuses_a_compose_service_without_an_edit_flag_or_a_valid_name() {
+    let fx = override_fixture();
+    for (args, error) in [
+        (
+            &["--compose-service", "redis-sentinel"][..],
+            "--compose-service needs --label, --env, --unset-label or --unset-env",
+        ),
+        (
+            &["--compose-service", "a b", "--label", "a=1"][..],
+            "--compose-service needs a Compose service name",
+        ),
+    ] {
+        fx.holo()
+            .args(["docker", "override", "redis"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_restores_the_file_for_a_compose_service_the_stack_lacks() {
+    let fx = override_fixture();
+    let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, local);
+    fail_quiet(&fx, "1\n");
+    fx.holo()
+        .args([
+            "docker",
+            "override",
+            "redis",
+            "--compose-service",
+            "sentinel",
+            "--label",
+            "a=1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the flags wrote under the Compose service sentinel",
+        ))
+        .stderr(predicate::str::contains("--compose-service"));
+    assert_eq!(fx.read(REDIS_LOCAL), local);
 }
 
 #[test]

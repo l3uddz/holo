@@ -33,6 +33,8 @@ pub(crate) struct Request<'a> {
     pub(crate) envs: &'a [String],
     pub(crate) unset_labels: &'a [String],
     pub(crate) unset_envs: &'a [String],
+    /// `--compose-service`: the Compose service the flags write under.
+    pub(crate) compose_service: Option<&'a str>,
     /// The stack option to repeat in hints, such as `--stack home `.
     pub(crate) option: String,
     /// How many arguments followed the service.
@@ -48,7 +50,19 @@ pub(crate) fn check(request: &Request<'_>) -> Result<()> {
         request.extra == 0,
         "holo docker override takes one service; give each value as KEY=VALUE"
     );
-    edits(request).map(drop)
+    let edits = edits(request)?;
+    if let Some(name) = request.compose_service {
+        ensure!(
+            !edits.is_empty(),
+            "--compose-service needs --label, --env, --unset-label or --unset-env"
+        );
+        ensure!(
+            is_compose_name(name),
+            "--compose-service needs a Compose service name: start with a letter or digit, \
+             then use letters, digits, '_', '.' and '-'"
+        );
+    }
+    Ok(())
 }
 
 /// Runs `holo docker override` on `stack`.
@@ -61,6 +75,7 @@ pub(crate) fn run(stack: &Stack, config: &Config, request: &Request<'_>) -> Resu
         config,
         id: service.id(),
         option: &request.option,
+        compose: request.compose_service.unwrap_or(service.name()),
         service: &service,
     };
     if edits.is_empty() {
@@ -166,6 +181,14 @@ fn is_label_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
 }
 
+/// Compose service names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+fn is_compose_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 fn is_variable_name(key: &str) -> bool {
     key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -178,6 +201,8 @@ struct Override<'a> {
     service: &'a Service,
     id: String,
     option: &'a str,
+    /// The Compose service the flags write under.
+    compose: &'a str,
 }
 
 impl Override<'_> {
@@ -234,14 +259,13 @@ impl Override<'_> {
             })?,
             None => "",
         };
-        let (new, applied) =
-            local_yaml::apply(text, self.service.name(), edits).map_err(|refused| {
-                anyhow!(
-                    "cannot edit {} line by line ({refused}); edit it with `{}`",
-                    self.path().display(),
-                    self.editor_hint()
-                )
-            })?;
+        let (new, applied) = local_yaml::apply(text, self.compose, edits).map_err(|refused| {
+            anyhow!(
+                "cannot edit {} line by line ({refused}); edit it with `{}`",
+                self.path().display(),
+                self.editor_hint()
+            )
+        })?;
         self.log(edits, &applied);
         if new == text {
             note!("no change to {}", self.path().display());
@@ -265,14 +289,19 @@ impl Override<'_> {
 
     /// Logs what each edit did, naming keys only.
     fn log(&self, edits: &[Edit<'_>], applied: &[Applied]) {
+        let id = &self.id;
+        // The Compose service, when it is not the one of the directory's name.
+        let other = (self.compose != self.service.name()).then_some(self.compose);
+        let of = other.map_or_else(|| id.clone(), |compose| format!("{compose} in {id}"));
+        let at = other.map_or_else(String::new, |compose| format!(" for {compose}"));
         for (edit, applied) in edits.iter().zip(applied) {
             let (map, key) = map_key(*edit);
-            let (kind, id) = (kind(map, false), &self.id);
+            let kind = kind(map, false);
             match applied {
-                Applied::Set => done!("set {kind} {key} of {id}"),
-                Applied::Same => note!("{kind} {key} of {id} already has that value"),
-                Applied::Removed => done!("removed {kind} {key} of {id}"),
-                Applied::NotSet => note!("{kind} {key} is not set in {id}/{LOCAL_FILE}"),
+                Applied::Set => done!("set {kind} {key} of {of}"),
+                Applied::Same => note!("{kind} {key} of {of} already has that value"),
+                Applied::Removed => done!("removed {kind} {key} of {of}"),
+                Applied::NotSet => note!("{kind} {key} is not set{at} in {id}/{LOCAL_FILE}"),
             }
         }
     }
@@ -311,10 +340,11 @@ impl Override<'_> {
         match (restored, clean) {
             (true, true) => format!(
                 "the change makes the stack's configuration invalid, so holo left {} as it \
-                 was; the flags write under the Compose service {}, so if {}/compose.yml \
-                 names its service differently, edit the file with `{}`",
+                 was; the flags wrote under the Compose service {}, so if {}/compose.yml \
+                 names its service differently, give that name with --compose-service, or \
+                 edit the file with `{}`",
                 path.display(),
-                self.service.name(),
+                self.compose,
                 self.id,
                 self.editor_hint()
             ),
@@ -590,6 +620,7 @@ mod tests {
             envs,
             unset_labels: unset,
             unset_envs: &[],
+            compose_service: None,
             option: String::new(),
             extra: 0,
         }
@@ -635,5 +666,31 @@ mod tests {
     #[test]
     fn a_label_and_a_variable_may_share_a_key() {
         assert!(edits(&request(&strings(&["A=1"]), &strings(&["A=1"]), &[])).is_ok());
+    }
+
+    #[test]
+    fn compose_service_needs_an_edit_flag_and_a_valid_name() {
+        let labels = strings(&["a=1"]);
+        let mut alone = request(&[], &[], &[]);
+        alone.compose_service = Some("dockflare-redis");
+        let err = check(&alone).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "--compose-service needs --label, --env, --unset-label or --unset-env"
+        );
+        let mut named = request(&labels, &[], &[]);
+        for valid in ["dockflare-redis", "web_1.x", "0"] {
+            named.compose_service = Some(valid);
+            assert!(check(&named).is_ok(), "{valid}");
+        }
+        for invalid in ["", "a b", "-x", "a:b", ".x"] {
+            named.compose_service = Some(invalid);
+            let err = check(&named).unwrap_err();
+            assert!(
+                err.to_string()
+                    .starts_with("--compose-service needs a Compose service name"),
+                "{invalid}: {err}"
+            );
+        }
     }
 }
