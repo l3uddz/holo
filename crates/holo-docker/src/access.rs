@@ -24,6 +24,7 @@ use crate::access_plan::{
     expected_labels, group_applied, mask_email, mask_emails, policy_rules, route_labels, scan,
     select_providers,
 };
+use crate::address::{self, Address, Found};
 use crate::compose;
 use crate::deploy::Deployment;
 use crate::dockflare_state;
@@ -62,7 +63,9 @@ impl Timing {
 
 /// The run's state once the read-only checks passed.
 struct Run<'a> {
-    stack: &'a Stack,
+    /// The stack's registered name.
+    stack_name: String,
+    stack: Stack,
     config: &'a Config,
     service: Service,
     client: Client,
@@ -90,9 +93,9 @@ impl Group {
     }
 }
 
-/// Runs `holo docker access` on `stack`.
-pub(crate) fn run(stack: &Stack, config: &Config, options: &Options<'_>) -> Result<()> {
-    let mut run = checks(stack, config, options)?;
+/// Runs `holo docker access` on the service that `options` names.
+pub(crate) fn run(config: &Config, options: &Options<'_>) -> Result<()> {
+    let mut run = checks(config, options)?;
     let policies = match &run.group {
         Some(group) => Policies::Group(&group.id),
         None => Policies::Custom(&run.providers),
@@ -111,7 +114,7 @@ pub(crate) fn run(stack: &Stack, config: &Config, options: &Options<'_>) -> Resu
         input: Box::new(io::stdin().lock()),
     };
     let created = ensure_backstop(&mut run, &mut answers)?;
-    ask_deploy(&mut answers, stack.root(), created)?;
+    ask_deploy(&mut answers, run.stack.root(), created)?;
     deploy(&mut run, &labels, created)
 }
 
@@ -126,12 +129,16 @@ fn changed(created: bool) -> &'static str {
 
 // Read-only checks.
 
-fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
+fn checks<'a>(config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
     let emails = access_plan::emails(options.emails)?;
     if let Some(id) = options.group {
         check_group_id(id)?;
     }
-    let service = stack.find(options.service)?;
+    let Found {
+        stack_name,
+        stack,
+        service,
+    } = address::find(config, &Address::parse(options.service)?)?;
     check_service(&service)?;
     let public_domain = config
         .get(Key::PublicDomain)
@@ -164,6 +171,7 @@ fn checks<'a>(stack: &'a Stack, config: &'a Config, options: &Options<'_>) -> Re
     target.every_provider = all.iter().all(|p| target.providers.contains(&p.id));
     let (group, rule) = group.unzip();
     let mut run = Run {
+        stack_name,
         stack,
         config,
         service,
@@ -472,7 +480,7 @@ fn ensure_backstop(run: &mut Run<'_>, answers: &mut Answers) -> Result<bool> {
 /// verifies. From the deployment on, a failure stops the UI.
 fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Result<()> {
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
-    let deployment = Deployment::new(run.stack, run.config);
+    let deployment = Deployment::new(&run.stack_name, &run.stack, run.config);
     let expected = expected_labels(run.service.name(), &run.target, labels);
     let checked = deployment.resolved().and_then(|config| {
         check_resolved(&config, run.service.name(), &expected)?;
@@ -539,7 +547,8 @@ fn fail_closed(
     err: anyhow::Error,
 ) -> anyhow::Error {
     let name = run.service.name();
-    let stopped = Deployment::new(run.stack, run.config).stop_service(project, name);
+    let stopped =
+        Deployment::new(&run.stack_name, &run.stack, run.config).stop_service(project, name);
     let stop = match &stopped {
         Ok(()) => format!("holo stopped the UI ({name})"),
         Err(stop) => {
@@ -557,7 +566,8 @@ fn fail_closed(
     };
     err.context(format!(
         "{stop}, and {restore}; see the README's steps for stopping the route at once, and run \
-         `holo docker up` once the cause is fixed"
+         `holo docker up {}` once the cause is fixed",
+        run.stack_name
     ))
 }
 

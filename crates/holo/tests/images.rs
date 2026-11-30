@@ -122,7 +122,8 @@ struct Fixture {
 
 impl Fixture {
     /// The stack `stack` with the service `app`, whose resolved
-    /// configuration names the project `stack` and uses `example/app:2`.
+    /// configuration names the project `stack` and uses `example/app:2`,
+    /// registered as `stack`.
     fn new() -> Self {
         let fx = Self {
             tmp: TempDir::new().unwrap(),
@@ -132,6 +133,11 @@ impl Fixture {
         fx.holo()
             .args(["config", "set", "data_dir"])
             .arg(fx.path("appdata"))
+            .assert()
+            .success();
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path("stack"))
             .assert()
             .success();
         fx
@@ -196,13 +202,10 @@ impl Fixture {
         self.write("resolve", &lines(lookups));
     }
 
+    /// `holo` run outside every stack.
     fn holo(&self) -> Command {
-        self.holo_in("stack")
-    }
-
-    fn holo_in(&self, stack: &str) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.path(stack))
+        cmd.current_dir(self.tmp.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
             .env("HOLO_TEST_DIR", self.tmp.path())
@@ -910,13 +913,11 @@ fn up_all_removes_a_shared_image_once_no_stack_uses_it() {
     let fx = Fixture::new();
     fx.stack("other");
     fx.resolve("other", "other", r#"{"app":{"image":"example/app:2"}}"#);
-    for name in ["stack", "other"] {
-        fx.holo()
-            .args(["stack", "add"])
-            .arg(fx.path(name))
-            .assert()
-            .success();
-    }
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("other"))
+        .assert()
+        .success();
     // Both stacks used the old image; `other` moves first, while `stack`
     // still uses it, so Docker refuses; `stack` then moves, and removes it.
     let row = |stack: &str, container: &str, image: &str| {
@@ -943,11 +944,7 @@ fn up_all_removes_a_shared_image_once_no_stack_uses_it() {
     }
     fx.write("stack/.test-in-use-after", "");
     fx.tags(&[(&id('1'), "[]")]);
-    let out = fx
-        .holo_in("stack")
-        .args(["docker", "up", "--all"])
-        .output()
-        .unwrap();
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
     assert!(
         out.status.success(),
         "{}",

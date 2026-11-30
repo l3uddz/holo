@@ -277,8 +277,16 @@ struct Fixture {
 
 impl Fixture {
     /// The stack `media` with `app/plex` and `app/web`, `public_domain`,
-    /// `public_ip` and the token set, and `plex` a direct route.
+    /// `public_ip` and the token set, and `plex` a direct route, registered
+    /// as `media`.
     fn new() -> Self {
+        let fx = Self::unregistered();
+        fx.register("media");
+        fx
+    }
+
+    /// [`Fixture::new`] without registering `media`.
+    fn unregistered() -> Self {
         let tmp = TempDir::new().unwrap();
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
@@ -345,31 +353,23 @@ impl Fixture {
             .success();
     }
 
+    /// `holo` run outside every stack.
     fn holo(&self) -> Command {
-        self.holo_in("media")
-    }
-
-    fn holo_in(&self, stack: &str) -> Command {
-        let dir = self.path(stack);
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(if dir.is_dir() {
-            dir
-        } else {
-            self.tmp.path().to_path_buf()
-        })
-        .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
-        .env("HOLO_TEST_DIR", self.tmp.path())
-        .env("HOLO_CONFIG", self.path("config.toml"))
-        .env("XDG_DATA_HOME", self.path("data"))
-        .env(
-            "HOLO_CLOUDFLARE_API",
-            format!("http://{}", self.server.addr),
-        )
-        .env(
-            "HOLO_CLOUDFLARE_PROBE",
-            format!("http://{}", self.server.addr),
-        );
+        cmd.current_dir(self.tmp.path())
+            .env_clear()
+            .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
+            .env("HOLO_TEST_DIR", self.tmp.path())
+            .env("HOLO_CONFIG", self.path("config.toml"))
+            .env("XDG_DATA_HOME", self.path("data"))
+            .env(
+                "HOLO_CLOUDFLARE_API",
+                format!("http://{}", self.server.addr),
+            )
+            .env(
+                "HOLO_CLOUDFLARE_PROBE",
+                format!("http://{}", self.server.addr),
+            );
         cmd
     }
 
@@ -403,12 +403,23 @@ impl Fixture {
         self.server.state.lock().unwrap().refused = methods.to_vec();
     }
 
+    /// `holo docker up media`.
     fn up(&self) -> (bool, String) {
-        run(self.holo().args(["docker", "up"]))
+        run(self.holo().args(["docker", "up", "media"]))
     }
 
+    /// `holo docker down media`.
     fn down(&self) -> (bool, String) {
-        run(self.holo().args(["docker", "down"]))
+        run(self.holo().args(["docker", "down", "media"]))
+    }
+
+    /// Registers the stack directory `dir`, under its directory name.
+    fn register(&self, dir: &str) {
+        self.holo()
+            .args(["stack", "add"])
+            .arg(self.path(dir))
+            .assert()
+            .success();
     }
 
     fn docker_log(&self) -> String {
@@ -539,7 +550,10 @@ fn up_sends_no_request_without_public_ip_or_token() {
 #[test]
 fn config_and_disable_send_no_dns_request() {
     let fx = Fixture::new();
-    fx.holo().args(["docker", "config"]).assert().success();
+    fx.holo()
+        .args(["docker", "config", "media"])
+        .assert()
+        .success();
     fx.holo()
         .args(["docker", "disable", "plex"])
         .assert()
@@ -817,7 +831,7 @@ fn down_deletes_the_record_of_a_disabled_service_after_the_stop() {
 
 #[test]
 fn down_all_deletes_the_disabled_records_of_each_stack() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.stack("tools", &["sonarr", "radarr"]);
     fx.resolve("tools", &[("radarr", PLEX)]);
     fx.write("tools/app/sonarr/.disabled", "");
@@ -827,13 +841,9 @@ fn down_all_deletes_the_disabled_records_of_each_stack() {
     fx.record(marked("r2", "tools", "sonarr"));
     fx.record(marked("r3", "tools", "radarr"));
     for name in ["media", "tools"] {
-        fx.holo()
-            .args(["stack", "add"])
-            .arg(fx.path(name))
-            .assert()
-            .success();
+        fx.register(name);
     }
-    let (ok, stderr) = run(fx.holo().args(["docker", "down", "--all"]));
+    let (ok, stderr) = run(fx.holo().args(["docker", "down"]));
     assert!(ok, "{stderr}");
     let mut deleted: Vec<String> = fx
         .dns_requests("DELETE")
@@ -989,60 +999,44 @@ fn a_moved_service_keeps_its_record_in_either_order() {
     let fx = Fixture::new();
     fx.stack("tools", &["plex"]);
     fx.resolve("tools", &[("plex", PLEX)]);
+    fx.register("tools");
     fs::remove_dir_all(fx.path("media/app/plex")).unwrap();
     fx.resolve("media", &[("web", WEB)]);
     fx.record(marked("r1", "media", "plex"));
-    // `--all` runs the stacks in the order of their registered names.
-    up_all_in_order(&fx, "media", "tools");
-    up_all_in_order(&fx, "tools", "media");
-    for name in ["media", "tools"] {
-        fx.holo()
-            .args(["stack", "add"])
-            .arg(fx.path(name))
-            .assert()
-            .success();
-    }
+    up_in_order(&fx, "media", "tools");
+    up_in_order(&fx, "tools", "media");
     // Then switched to the tunnel in its new stack: kept, with a warning.
     fx.resolve("tools", &[("plex", PUBLIC)]);
-    let (ok, stderr) = run(fx.holo_in("tools").args(["docker", "up"]));
+    let (ok, stderr) = run(fx.holo().args(["docker", "up", "tools"]));
     assert!(ok, "{stderr}");
     assert!(stderr.contains("blocks Dockflare's CNAME"), "{stderr}");
     assert!(fx.dns_requests("DELETE").is_empty());
 }
 
-/// Registers `first` and `second` so that `--all` runs them in that order,
-/// runs `holo docker up --all`, and unregisters them.
-fn up_all_in_order(fx: &Fixture, first: &str, second: &str) {
-    let names = [format!("a-{first}"), format!("b-{second}")];
-    for (name, dir) in names.iter().zip([first, second]) {
-        fx.holo()
-            .args(["stack", "add", "--name", name])
-            .arg(fx.path(dir))
-            .assert()
-            .success();
-    }
-    let (ok, stderr) = run(fx.holo().args(["docker", "up", "--all"]));
+/// Runs `holo docker up <first> <second>`, which keeps the record of the
+/// moved service.
+fn up_in_order(fx: &Fixture, first: &str, second: &str) {
+    let (ok, stderr) = run(fx.holo().args(["docker", "up", first, second]));
     assert!(ok, "{stderr}");
+    assert!(
+        stderr.find(&format!("stack {first}")) < stderr.find(&format!("stack {second}")),
+        "{stderr}"
+    );
     assert!(
         stderr.contains("the registered stack tools has a service directory plex"),
         "{stderr}"
     );
     assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
     assert!(fx.dns_requests("POST").is_empty(), "{stderr}");
-    for name in &names {
-        fx.holo().args(["stack", "rm", name]).assert().success();
-    }
 }
 
 #[test]
-fn an_unregistered_stack_with_a_registered_name_sends_no_request() {
+fn a_registered_link_named_after_the_stack_sends_no_request() {
     let fx = Fixture::new();
-    fx.stack("one/media", &["a"]);
-    fx.holo()
-        .args(["stack", "add"])
-        .arg(fx.path("one/media"))
-        .assert()
-        .success();
+    fx.stack("data/media", &["a"]);
+    fs::create_dir_all(fx.path("links")).unwrap();
+    std::os::unix::fs::symlink(fx.path("data/media"), fx.path("links/link")).unwrap();
+    fx.register("links/link");
     let (ok, stderr) = fx.up();
     assert!(ok, "{stderr}");
     assert!(
@@ -1053,23 +1047,15 @@ fn an_unregistered_stack_with_a_registered_name_sends_no_request() {
 }
 
 #[test]
-fn a_symlinked_stack_named_after_another_sends_no_request() {
-    let fx = Fixture::new();
-    fx.stack("tools", &["x"]);
-    fx.holo()
-        .args(["stack", "add"])
-        .arg(fx.path("tools"))
-        .assert()
-        .success();
+fn a_stack_registered_through_its_link_sends_its_requests() {
+    let fx = Fixture::unregistered();
     fs::create_dir_all(fx.path("links")).unwrap();
-    std::os::unix::fs::symlink(fx.path("media"), fx.path("links/tools")).unwrap();
-    let (ok, stderr) = run(fx
-        .holo()
-        .args(["docker", "up", "--dir"])
-        .arg(fx.path("links/tools")));
+    std::os::unix::fs::symlink(fx.path("media"), fx.path("links/link")).unwrap();
+    fx.register("links/link");
+    let (ok, stderr) = run(fx.holo().args(["docker", "up", "link"]));
     assert!(ok, "{stderr}");
-    assert!(stderr.contains("directory name tools"), "{stderr}");
-    assert!(fx.requests().is_empty());
+    assert!(!stderr.contains("directory name"), "{stderr}");
+    assert!(!fx.requests().is_empty(), "{stderr}");
 }
 
 #[test]
@@ -1078,10 +1064,7 @@ fn down_of_an_empty_stack_deletes_nothing() {
     fx.record(marked("r1", "media", "plex"));
     fs::remove_dir_all(fx.path("media/app")).unwrap();
     fx.resolve("media", &[]);
-    let (ok, stderr) = run(fx
-        .holo_in("nowhere")
-        .args(["docker", "down", "--dir"])
-        .arg(fx.path("media")));
+    let (ok, stderr) = fx.down();
     assert!(ok, "{stderr}");
     assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
     assert!(
@@ -1098,10 +1081,7 @@ fn down_of_a_stack_without_services_deletes_its_stale_records() {
         fs::remove_dir_all(fx.path("media/app").join(service)).unwrap();
     }
     fx.resolve("media", &[]);
-    let (ok, stderr) = run(fx
-        .holo_in("nowhere")
-        .args(["docker", "down", "--dir"])
-        .arg(fx.path("media")));
+    let (ok, stderr) = fx.down();
     assert!(ok, "{stderr}");
     assert!(
         stderr.contains("deleted DNS record plex.example.com of plex"),
@@ -1112,11 +1092,12 @@ fn down_of_a_stack_without_services_deletes_its_stale_records() {
 
 #[test]
 fn a_long_marker_creates_no_record() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     let long = "m".repeat(90);
     fx.stack(&long, &["plex"]);
     fx.resolve(&long, &[("plex", PLEX)]);
-    let (ok, stderr) = run(fx.holo_in(&long).args(["docker", "up"]));
+    fx.register(&long);
+    let (ok, stderr) = run(fx.holo().args(["docker", "up", &long]));
     assert!(ok, "{stderr}");
     assert!(stderr.contains("longer than 100 characters"), "{stderr}");
     assert!(fx.dns_requests("POST").is_empty());

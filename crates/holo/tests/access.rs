@@ -394,7 +394,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stack with `core/redis` and `core/dockflare` from the template,
+    /// A stack registered as `home` with `core/redis` and `core/dockflare`
+    /// from the template,
     /// `public_domain` set, the token stored, and a resolved configuration
     /// with the route's labels.
     fn new() -> Self {
@@ -402,6 +403,14 @@ impl Fixture {
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
         fx.write("stack/core/redis/compose.yml", "services: {}\n");
+        // Registered under another name than its directory's, so hints
+        // show which one they use.
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path("stack"))
+            .args(["--name", "home"])
+            .assert()
+            .success();
         fx.holo()
             .args(["config", "set", "public_domain", "example.com"])
             .assert()
@@ -413,14 +422,7 @@ impl Fixture {
             .assert()
             .success();
         fx.holo()
-            .args([
-                "docker",
-                "new",
-                "core",
-                "dockflare",
-                "--template",
-                "dockflare",
-            ])
+            .args(["docker", "new", "dockflare", "--template", "dockflare"])
             .assert()
             .success();
         // Never the host's own data directory, where a real Dockflare may
@@ -509,9 +511,10 @@ impl Fixture {
         );
     }
 
+    /// `holo` run outside every stack.
     fn holo(&self) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.path("stack"))
+        cmd.current_dir(self.tmp.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
             .env("HOLO_TEST_DIR", self.tmp.path())
@@ -570,13 +573,8 @@ fn needs_a_token_and_names_its_permissions() {
 }
 
 #[test]
-fn refuses_all_stacks_a_plain_service_and_extra_labels() {
+fn refuses_a_plain_service_and_extra_labels() {
     let fx = Fixture::new();
-    let err = fails(
-        fx.holo()
-            .args(["docker", "--all", "access", "dockflare", "--email", EMAIL]),
-    );
-    assert!(err.contains("changes one stack"), "{err}");
     let err = fails(
         fx.holo()
             .args(["docker", "access", "redis", "--email", EMAIL]),
@@ -808,6 +806,10 @@ fn stops_the_ui_when_the_route_answers_without_a_login() {
         "{err}"
     );
     assert!(err.contains("holo stopped the UI"), "{err}");
+    assert!(
+        err.contains("run `holo docker up home` once the cause is fixed"),
+        "{err}"
+    );
     let log = fx.docker_log();
     assert!(log.contains("ps -q --filter label=com.docker.compose.project=stack --filter label=com.docker.compose.service=dockflare"), "{log}");
     assert!(log.contains("stop abc123"), "{log}");

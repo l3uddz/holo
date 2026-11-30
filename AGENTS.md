@@ -17,12 +17,14 @@ Cargo workspace; run commands from the repository root.
   the lock that makes changes to both files run one at a time, and
   `src/save.rs` saves either file through a new temporary file.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
-  the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
+  the registered stacks a command acts on (named as words, or every one),
+  `address.rs` finds a service by its address (`name`, `group/name`,
+  `stack/name`, `stack/group/name`) across registered stacks, `stacks.rs` is
   the `holo stack` registry command (`new` creates a stack in `stacks_dir`), `scaffold.rs` is `holo docker new`, with its built-in templates (`dockflare`, `caddy` and `autoheal`) in `templates/`,
   `managed.rs` reads and checks the managed files those
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
-  `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
+  `stack.rs` opens a stack and finds its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `images.rs` removes the images that `up` replaced,
   `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` and autoheal labels override, `ingress.rs` plans tunnel routes (Dockflare

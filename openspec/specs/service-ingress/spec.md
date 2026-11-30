@@ -270,8 +270,8 @@ When `holo docker up` wired at least one tunnel route, holo SHALL, after the con
 
 #### Scenario: Controller in another stack
 
-- **GIVEN** the service `web` gets a public route, and a running container of another stack has the controller label
-- **WHEN** the user runs `holo docker up`
+- **GIVEN** the service `web` of the stack `home` gets a public route, and a running container of another stack has the controller label
+- **WHEN** the user runs `holo docker up home`
 - **THEN** holo logs no controller warning
 
 #### Scenario: Stack without routes

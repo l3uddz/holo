@@ -56,7 +56,7 @@ Each record that holo creates SHALL have the comment `holo: stack=<stack> servic
 #### Scenario: Comment in another case
 
 - **GIVEN** a record with the comment `HOLO: stack=media service=plex`, pointing at `public_ip`, and `plex` is no longer direct
-- **WHEN** the user runs `holo docker up` for the stack `media`
+- **WHEN** the user runs `holo docker up media`
 - **THEN** holo keeps the record
 
 #### Scenario: Marker too long
@@ -164,7 +164,7 @@ A directory in `core` or `app` of a stack SHALL count as a service directory for
 #### Scenario: Directory in another stack being restored
 
 - **GIVEN** a record with this stack's marker for `plex`, which this stack no longer has, and the registered stack `b` has `app/plex` without its `compose.yml`
-- **WHEN** the user runs `holo docker up`
+- **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo keeps the record
 
 ### Requirement: Delete records that are no longer needed
@@ -186,7 +186,7 @@ holo SHALL delete a record only when its comment is this stack's marker for a se
 #### Scenario: Record of another stack
 
 - **GIVEN** a record with the marker of the stack `other`
-- **WHEN** the user runs `holo docker up` for the stack `media`
+- **WHEN** the user runs `holo docker up media`
 - **THEN** holo keeps the record
 
 #### Scenario: Pull fails
@@ -365,12 +365,12 @@ A failed Cloudflare request SHALL give a warning that names the step, and holo S
 
 ### Requirement: DNS records of several stacks
 
-holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service for which another registered stack has a service directory of the same name SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
+holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service for which another registered stack has a service directory of the same name SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. `holo docker up` and `down` across several stacks SHALL handle each stack's records on their own.
 
 #### Scenario: Service moved to another stack
 
 - **GIVEN** a record with the marker of the stack `a` for `plex`, pointing at `public_ip`, and the directory `plex` moved to the registered stack `b`
-- **WHEN** the user runs `holo docker up --all`, in either order of the stacks
+- **WHEN** the user runs `holo docker up`, in either order of the stacks
 - **THEN** holo keeps the record, and creates no second record
 
 #### Scenario: Moved service switched to the tunnel
@@ -385,28 +385,6 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 - **WHEN** the user runs `holo docker up` on this host
 - **THEN** holo keeps the record
 
-### Requirement: A stack that shares a registered name
-
-When a registered stack's directory name, as stored or after canonicalization, equals the directory name of the stack holo resolved (as given with `--dir`, found from the current directory, or through a symlink), and the two paths do not both canonicalize to the same directory, holo SHALL warn once, log no `info` line, and send no Cloudflare request for it.
-
-#### Scenario: Two stacks with one directory name
-
-- **GIVEN** the registered stack `/srv/one/media`, and a record with the marker of `media` for a removed service
-- **WHEN** the user runs `holo docker up --dir /srv/two/media`, a stack that is not registered
-- **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request
-
-#### Scenario: Registered link whose target has the name
-
-- **GIVEN** the registered stack `/srv/link`, a symlink to `/data/media`, and an unregistered stack `/other/media`
-- **WHEN** the user runs `holo docker up --dir /other/media`
-- **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request
-
-#### Scenario: Registered entry with a missing directory
-
-- **GIVEN** the registered stack `media` whose directory is missing, and an unregistered stack `/srv/two/media`
-- **WHEN** the user runs `holo docker up --dir /srv/two/media`
-- **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request
-
 ### Requirement: Stacks that cannot be read
 
 When the stack, or another registered stack, has no service, no base `compose.yml`, and no `core/` or `app/` folder, or cannot be read, holo SHALL delete no record for the stack. A link in `core` or `app` whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with a `core/` or `app/` folder and no service SHALL count as a stack without services, not as one that cannot be read.
@@ -414,7 +392,7 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 #### Scenario: Unreadable stack directory
 
 - **GIVEN** the registered stack `b` has a service directory that holo may not enter, and a record with this stack's marker for a removed service
-- **WHEN** the user runs `holo docker up`
+- **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo deletes no record
 
 #### Scenario: Link to a mount that is down
@@ -426,7 +404,7 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 #### Scenario: Empty mount point
 
 - **GIVEN** the registered stack `b` is an empty directory because its mount is not up, and a record with this stack's marker for a removed service `plex`, while `b` normally has `plex`
-- **WHEN** the user runs `holo docker up`
+- **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo deletes no record
 
 #### Scenario: Own stack is an empty mount point
@@ -444,5 +422,21 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 #### Scenario: Another stack is new and empty
 
 - **GIVEN** the registered stack `b` has only empty `core/` and `app/` folders, and a record with this stack's marker for a removed service `plex` points at `public_ip`
-- **WHEN** the user runs `holo docker up`
+- **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo deletes the record of `plex`
+
+### Requirement: A registered link that shares the name
+
+When another registered stack's directory name, as stored or after canonicalization, equals the directory name of the stack that runs, and the two paths do not both canonicalize to the same directory, holo SHALL warn once, log no `info` line, and send no Cloudflare request for it.
+
+#### Scenario: Registered link whose target has the name
+
+- **GIVEN** the registered stack `link` at `/srv/link`, a symlink to `/data/media`, and the registered stack `media` at `/other/media`
+- **WHEN** the user runs `holo docker up media`
+- **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request for `media`
+
+#### Scenario: Same stack through its link
+
+- **GIVEN** the registered stack `link` at `/srv/link`, a symlink to `/data/media`, and no other stack named `media`
+- **WHEN** the user runs `holo docker up link`
+- **THEN** holo sends its Cloudflare requests as usual

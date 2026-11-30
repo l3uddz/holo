@@ -5,11 +5,12 @@
 //! include per enabled service, layered over an optional hand-written
 //! `compose.yml`, and labels every service and the network it creates with
 //! `holo.*` labels. `docker` runs with the host preferences from `holo config`
-//! exported as `HOLO_*` variables. Stacks can be registered by name, so one
-//! command can target a stack from anywhere, or every stack at once.
+//! exported as `HOLO_*` variables. Commands act on registered stacks, named
+//! on the command line, or on every one; they never read the current folder.
 
 mod access;
 mod access_plan;
+mod address;
 mod compose;
 mod deploy;
 mod dns;
@@ -44,18 +45,16 @@ use tracing::debug;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 
+use crate::address::Address;
 use crate::deploy::Deployment;
 use crate::ingress::Kind;
 use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::{Group, Stack};
-use crate::target::{Selected, Target};
+use crate::target::Selected;
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
 pub struct DockerArgs {
-    #[command(flatten)]
-    target: Target,
-
     #[command(subcommand)]
     command: DockerCommand,
 }
@@ -64,28 +63,44 @@ pub struct DockerArgs {
 enum DockerCommand {
     /// Generate the Compose files, create the network and bind-mount paths,
     /// log in to GHCR, pull, start, and remove the images the stack replaced
-    Up,
+    Up {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Generate the Compose files and stop and remove the stack's containers
-    Down,
+    Down {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Generate the Compose files and validate the combined configuration
-    Config,
+    Config {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// List services and whether they are enabled
-    Ls,
+    Ls {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Enable a service (takes effect on the next `up`)
     Enable {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
     },
     /// Disable a service (takes effect on the next `up`)
     Disable {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
     },
     /// Change a service's compose.local.yml: set or remove labels and
     /// variables with the flags, or edit it in $VISUAL or $EDITOR; then
     /// validate the stack
     Override {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
         /// Set a label in compose.local.yml (repeatable)
         #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
@@ -111,7 +126,8 @@ enum DockerCommand {
     /// Put the Dockflare UI route behind Cloudflare Access through the
     /// Cloudflare API: check first, ask before each change, then verify
     Access {
-        /// Service name or `group/name` of a service from the Dockflare template
+        /// Service from the Dockflare template: `name`, `group/name`,
+        /// `stack/name` or `stack/group/name`
         service: String,
         /// Email address that may log in (repeatable, required)
         #[arg(long = "email", value_name = "ADDRESS", required = true)]
@@ -135,29 +151,37 @@ enum DockerCommand {
     /// Create a service from holo's template or a built-in one
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
-        /// Group to create it in
-        group: Group,
-        /// Service name: a lowercase DNS label (letters, digits and '-')
-        name: String,
+        /// `[<stack>/]<name>`: the stack, needed when more than one is
+        /// registered, and the service name, a lowercase DNS label
+        /// (letters, digits and '-')
+        #[arg(value_name = "[STACK/]NAME")]
+        target: String,
         /// Container image, such as nginx:1.27
         #[arg(long)]
         image: Option<String>,
-        /// Create it from a built-in template instead of an image
-        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "direct", "port"])]
+        /// Create it from a built-in template, in the core group
+        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "direct"])]
         template: Option<Template>,
-        /// Route it publicly through the Cloudflare tunnel (needs --port)
-        #[arg(long, conflicts_with_all = ["private", "direct"], requires = "port")]
-        public: bool,
-        /// Route it through the tunnel behind the private Access group (needs --port)
-        #[arg(long, conflicts_with = "direct", requires = "port")]
-        private: bool,
-        /// Route it directly through Caddy, outside Cloudflare (needs --port)
-        #[arg(long, requires = "port")]
-        direct: bool,
-        /// Container port of the route
-        #[arg(long, value_parser = clap::value_parser!(u16).range(1..))]
-        port: Option<u16>,
+        /// Create it in the core group instead of app
+        #[arg(long)]
+        core: bool,
+        /// Route this container port publicly through the Cloudflare tunnel
+        #[arg(long, value_name = "PORT", conflicts_with_all = ["private", "direct"], value_parser = port())]
+        public: Option<u16>,
+        /// Route this container port through the tunnel behind the private
+        /// Access group
+        #[arg(long, value_name = "PORT", conflicts_with = "direct", value_parser = port())]
+        private: Option<u16>,
+        /// Route this container port directly through Caddy, outside
+        /// Cloudflare
+        #[arg(long, value_name = "PORT", value_parser = port())]
+        direct: Option<u16>,
     },
+}
+
+/// A container port: 1 to 65535.
+fn port() -> clap::builder::RangedI64ValueParser<u16> {
+    clap::value_parser!(u16).range(1..)
 }
 
 /// Runs a `holo docker` subcommand.
@@ -167,24 +191,9 @@ enum DockerCommand {
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
-    if args.command.changes_one_stack() && args.target.is_all() {
-        bail!("this command changes one stack; choose it with --stack <name> or --dir");
-    }
-    if let Some(request) = override_request(args) {
-        overrides::check(&request)?;
-    }
-    let cwd = stack::logical_cwd()?;
-    let selected = args.target.resolve(config, &cwd)?;
-
     match &args.command {
-        DockerCommand::Up => each(selected, |stack| up(stack, config)),
-        DockerCommand::Down => each(selected, |stack| {
-            Deployment::new(stack, config).with_dns().down()
-        }),
-        DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
-        DockerCommand::Ls => list(selected),
-        DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
-        DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
+        DockerCommand::Enable { service } => set_enabled(config, service, true),
+        DockerCommand::Disable { service } => set_enabled(config, service, false),
         DockerCommand::Access {
             service,
             emails,
@@ -192,49 +201,56 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             group,
             check,
             yes,
-        } => {
-            let options = access::Options {
+        } => access::run(
+            config,
+            &access::Options {
                 service,
                 emails,
                 logins,
                 group: group.as_deref(),
                 check: *check,
                 yes: *yes,
-            };
-            access::run(&single(selected)?, config, &options)
-        }
+            },
+        ),
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
-            overrides::run(&single(selected)?, config, &request)
+            overrides::check(&request)?;
+            let found = address::find(config, &Address::parse(request.service)?)?;
+            overrides::run(&found, config, &request)
         }
         DockerCommand::New {
-            group,
-            name,
+            target,
             image,
             template,
+            core,
             public,
             private,
             direct,
-            port,
         } => {
             let source = match (image, template) {
                 (Some(image), _) => Source::Image {
                     image,
-                    ingress: ingress_option(*public, *private, *direct, *port)?,
+                    ingress: ingress_option(*public, *private, *direct),
                 },
                 (None, Some(template)) => Source::Template(*template),
                 // clap requires one of them.
                 (None, None) => bail!("holo docker new needs --image or --template"),
             };
-            let stack = single(selected)?;
-            if let Some(other) = stacks::services_elsewhere(config, &stack).get(name.as_str()) {
-                bail!(
-                    "service {name} already exists in the registered stack {other}; stacks \
-                     share their networks, so service names must be unique"
-                );
-            }
-            new_service(&stack, config, *group, name, source)
+            let group = if *core || template.is_some() {
+                Group::Core
+            } else {
+                Group::App
+            };
+            new_service(config, target, group, source)
         }
+        DockerCommand::Up { stacks } => each(config, stacks, |name, stack| up(name, stack, config)),
+        DockerCommand::Down { stacks } => each(config, stacks, |name, stack| {
+            Deployment::new(name, stack, config).with_dns().down()
+        }),
+        DockerCommand::Config { stacks } => each(config, stacks, |name, stack| {
+            Deployment::new(name, stack, config).config()
+        }),
+        DockerCommand::Ls { stacks } => list(&target::select(config, stacks)?),
     }
 }
 
@@ -259,37 +275,65 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         unset_labels,
         unset_envs,
         compose_service: compose_service.as_deref(),
-        option: args.target.hint(),
         extra: extra.len(),
     })
 }
 
-/// The route `holo docker new` asks for. `--port` alone means nothing, so
-/// it is an error.
+/// The route `holo docker new` asks for; clap allows at most one.
 fn ingress_option(
-    public: bool,
-    private: bool,
-    direct: bool,
-    port: Option<u16>,
-) -> Result<Option<Ingress>> {
-    let kind = match (public, private, direct) {
-        (true, _, _) => Kind::Public,
-        (_, true, _) => Kind::Private,
-        (_, _, true) => Kind::Direct,
-        _ if port.is_some() => bail!("--port needs --public, --private or --direct"),
-        _ => return Ok(None),
-    };
-    // clap makes each of them require --port.
-    Ok(port.map(|port| Ingress { kind, port }))
+    public: Option<u16>,
+    private: Option<u16>,
+    direct: Option<u16>,
+) -> Option<Ingress> {
+    [
+        (Kind::Public, public),
+        (Kind::Private, private),
+        (Kind::Direct, direct),
+    ]
+    .into_iter()
+    .find_map(|(kind, port)| port.map(|port| Ingress { kind, port }))
 }
 
-fn new_service(
-    stack: &Stack,
-    config: &Config,
-    group: Group,
-    name: &str,
-    source: Source<'_>,
-) -> Result<()> {
+/// The stack that `holo docker new <text>` creates the service in, by
+/// its registered name, and the service name. Without `<stack>/`, it is the
+/// only registered stack.
+fn new_target<'a>(config: &Config, text: &'a str) -> Result<(String, Stack, &'a str)> {
+    let address = Address::parse(text)?;
+    if address.group.is_some() {
+        bail!("`{text}` names a group; give `[<stack>/]<name>`, and add --core for the core group");
+    }
+    let name = address.name;
+    let stack_name = match address.stack {
+        Some(stack) if config.stacks().contains_key(stack) => stack.to_owned(),
+        Some(stack) => return Err(target::unknown(config, stack)),
+        None => only_stack(config, name)?,
+    };
+    let path = &config.stacks()[&stack_name];
+    let stack = Stack::open(path).with_context(|| format!("registered stack `{stack_name}`"))?;
+    Ok((stack_name, stack, name))
+}
+
+/// The one registered stack, for a `new` target without a stack.
+fn only_stack(config: &Config, name: &str) -> Result<String> {
+    target::ensure_registered(config)?;
+    let names: Vec<&str> = config.stacks().keys().map(String::as_str).collect();
+    if let [only] = names[..] {
+        return Ok(only.to_owned());
+    }
+    bail!(
+        "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
+        names.join(", ")
+    )
+}
+
+fn new_service(config: &Config, target: &str, group: Group, source: Source<'_>) -> Result<()> {
+    let (stack_name, stack, name) = new_target(config, target)?;
+    if let Some(other) = stacks::services_elsewhere(config, &stack).get(name) {
+        bail!(
+            "service {name} already exists in the registered stack {other}; stacks share their \
+             networks, so service names must be unique"
+        );
+    }
     let dockflare = matches!(source, Source::Template(Template::Dockflare));
     let domain = config.get(Key::PublicDomain);
     if dockflare && domain.is_none() {
@@ -298,16 +342,16 @@ fn new_service(
              first: `holo config set public_domain <domain>`"
         );
     }
-    let path = scaffold::create(stack, group, name, source)?;
+    let path = scaffold::create(&stack, group, name, source)?;
     done!(
-        "created {}; review it, then run `holo docker up`",
+        "created {}; review it, then run `holo docker up {stack_name}`",
         path.display()
     );
     if let (true, Some(domain)) = (dockflare, domain) {
-        dockflare_next_steps(name, domain);
+        dockflare_next_steps(name, &stack_name, domain);
     }
     match source {
-        Source::Template(Template::Caddy) => caddy_next_steps(name),
+        Source::Template(Template::Caddy) => caddy_next_steps(name, &stack_name),
         Source::Template(Template::Autoheal) => autoheal_next_steps(name),
         _ => {}
     }
@@ -318,10 +362,7 @@ fn new_service(
 fn autoheal_next_steps(name: &str) {
     note!("next steps for {name}:");
     detail!("1. run `holo config set autoheal_label autoheal`");
-    detail!(
-        "2. run `holo docker up` for each stack: it recreates the stack's containers with the \
-         label"
-    );
+    detail!("2. run `holo docker up`: it recreates the containers of every stack with the label");
     detail!(
         "3. to keep a service out, run `holo docker override <service> --label autoheal=false`, \
          with `--compose-service <name>` for a template's helper service"
@@ -330,7 +371,7 @@ fn autoheal_next_steps(name: &str) {
 }
 
 /// What the user does after creating a Caddy service.
-fn caddy_next_steps(name: &str) {
+fn caddy_next_steps(name: &str, stack: &str) {
     note!("next steps for {name}:");
     detail!(
         "1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port forwarding"
@@ -344,21 +385,21 @@ fn caddy_next_steps(name: &str) {
          Zone: DNS: Edit, so that `holo docker up` creates the DNS-only (not proxied) record \
          of each direct service; otherwise create these records by hand"
     );
-    detail!("4. run `holo docker up`");
+    detail!("4. run `holo docker up {stack}`");
     detail!(
         "5. give a service the labels holo.ingress: direct and holo.port, or create one with \
-         `holo docker new app <name> --image <image> --direct --port <port>`"
+         `holo docker new {stack}/<name> --image <image> --direct <port>`"
     );
 }
 
 /// What the user does after creating a Dockflare service. Names commands,
 /// variables and the UI's address only, never a secret.
-fn dockflare_next_steps(name: &str, domain: &str) {
+fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
     note!("next steps for {name}:");
     detail!("1. create a tunnel in the Cloudflare dashboard and keep its token and ID");
     detail!("2. run `holo env set TUNNEL_TOKEN` and `holo env set TUNNEL_ID`");
     detail!("3. make ${{HOLO_DATA_DIR}}/{name} writable by your uid and gid");
-    detail!("4. run `holo docker up`");
+    detail!("4. run `holo docker up {stack}`");
     detail!(
         "5. finish the setup wizard at http://127.0.0.1:5000 on this host, for example \
          through `ssh -L 5000:127.0.0.1:5000 <host>`"
@@ -371,71 +412,54 @@ fn dockflare_next_steps(name: &str, domain: &str) {
     );
 }
 
-impl DockerCommand {
-    /// Commands that change one stack's files and so reject `--all`.
-    fn changes_one_stack(&self) -> bool {
-        matches!(
-            self,
-            Self::Enable { .. }
-                | Self::Disable { .. }
-                | Self::New { .. }
-                | Self::Override { .. }
-                | Self::Access { .. }
-        )
-    }
-}
-
-/// The one stack a command that changes files works on.
-fn single(selected: Vec<Selected>) -> Result<Stack> {
-    let mut selected = selected.into_iter();
-    match (selected.next(), selected.next()) {
-        (Some(stack), None) => Ok(stack.open()?.1),
-        _ => bail!("this command changes one stack; choose it with --stack <name> or --dir"),
-    }
-}
-
-/// Runs `step` for each stack in turn, opening each when its turn comes and
-/// stopping at the first failure.
-/// Deploys `stack`. A stack with no services yet, such as a new one, has
-/// nothing to start: Compose would refuse it, and `--all` would stop there.
-/// An empty directory, such as a mount point that is down, is no such
-/// stack, so `up` still fails there.
-fn up(stack: &Stack, config: &Config) -> Result<()> {
+/// Deploys `stack`, registered as `name`. A stack with no services yet,
+/// such as a new one, has nothing to start: Compose would refuse it, and a
+/// run over every stack would stop there. An empty directory, such as a
+/// mount point that is down, is no such stack, so `up` still fails there.
+fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
     if stack.has_group_dir() && !stack.has_base_file() && stack.services()?.is_empty() {
         note!(
-            "the stack has no services, so nothing starts; `holo docker down` stops the \
+            "the stack has no services, so nothing starts; `holo docker down {name}` stops the \
              containers of removed services"
         );
         return Ok(());
     }
-    Deployment::new(stack, config).with_dns().up()
+    Deployment::new(name, stack, config).with_dns().up()
 }
 
-fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
+/// Runs `step` for each stack that `names` selects, in turn, opening each
+/// when its turn comes and stopping at the first failure.
+fn each(
+    config: &Config,
+    names: &[String],
+    step: impl Fn(&str, &Stack) -> Result<()>,
+) -> Result<()> {
+    let selected = target::select(config, names)?;
     let several = selected.len() > 1;
     for stack in selected {
-        let (name, stack) = stack.open()?;
-        debug!("stack {name} root: {}", stack.root().display());
+        let name = &stack.name;
+        let opened = stack.open()?;
+        debug!("stack {name} root: {}", opened.root().display());
         if several {
             step!("stack {name}");
         }
-        step(&stack).with_context(|| format!("stack {name}"))?;
+        step(name, &opened).with_context(|| format!("stack {name}"))?;
     }
     Ok(())
 }
 
-/// Lists services; with several stacks each id is prefixed by its stack.
-fn list(selected: Vec<Selected>) -> Result<()> {
+/// Lists services; with several stacks each id starts with its stack, so
+/// that a line is an address.
+fn list(selected: &[Selected]) -> Result<()> {
     let several = selected.len() > 1;
     let mut out = io::stdout().lock();
     for stack in selected {
-        let (name, stack) = stack.open()?;
         let prefix = if several {
-            format!("{name}:")
+            format!("{}/", stack.name)
         } else {
             String::new()
         };
-        for service in stack.services()? {
+        for service in stack.open()?.services()? {
             let state = state(service.is_enabled());
             writeln!(out, "{state:<9} {prefix}{}", service.id())?;
         }
@@ -443,14 +467,18 @@ fn list(selected: Vec<Selected>) -> Result<()> {
     Ok(())
 }
 
-fn set_enabled(stack: &Stack, query: &str, enabled: bool) -> Result<()> {
-    let service = stack.find(query)?;
+fn set_enabled(config: &Config, address: &str, enabled: bool) -> Result<()> {
+    let found = address::find(config, &Address::parse(address)?)?;
     let state = state(enabled);
 
-    if service.set_enabled(enabled)? {
-        done!("{} {state}; run `holo docker up` to apply", service.id());
+    if found.service.set_enabled(enabled)? {
+        done!(
+            "{} {state}; run `holo docker up {}` to apply",
+            found.id(),
+            found.stack_name
+        );
     } else {
-        note!("{} is already {state}", service.id());
+        note!("{} is already {state}", found.id());
     }
     Ok(())
 }

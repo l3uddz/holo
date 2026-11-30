@@ -25,6 +25,8 @@ use crate::stacks;
 
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
+    /// The stack's registered name, for hints.
+    name: &'a str,
     stack: &'a Stack,
     config: &'a Config,
     /// Whether `up` and `down` manage the DNS records of direct routes.
@@ -93,7 +95,8 @@ impl IngressPrefs {
 }
 
 impl<'a> Deployment<'a> {
-    pub(crate) fn new(stack: &'a Stack, config: &'a Config) -> Self {
+    /// The deployment of `stack`, registered as `name`.
+    pub(crate) fn new(name: &'a str, stack: &'a Stack, config: &'a Config) -> Self {
         let mut env = config.exports();
         // The preference, or its environment override, wins over detection.
         if config.get(Key::DockerGid).is_none() {
@@ -103,6 +106,7 @@ impl<'a> Deployment<'a> {
             );
         }
         Self {
+            name,
             stack,
             config,
             dns: false,
@@ -407,7 +411,10 @@ impl<'a> Deployment<'a> {
         let config = match self.inspect() {
             Ok(config) => config,
             Err(err) => {
-                warn!("skipping host checks: {err:#}; run `holo docker config` for details");
+                warn!(
+                    "skipping host checks: {err:#}; run `holo docker config {}` for details",
+                    self.name
+                );
                 return Ok(Prepared {
                     wired: Wired::default(),
                     inspected: None,
@@ -485,7 +492,12 @@ impl<'a> Deployment<'a> {
                 return None;
             }
         };
-        let ready = dns::gate(self.config, self.stack, plan.routes_on(Net::Direct))?;
+        let ready = dns::gate(
+            self.config,
+            self.stack,
+            self.name,
+            plan.routes_on(Net::Direct),
+        )?;
         Session::start(Start {
             config: self.config,
             stack: self.stack,
@@ -503,7 +515,7 @@ impl<'a> Deployment<'a> {
         if !self.dns {
             return None;
         }
-        let ready = dns::gate(self.config, self.stack, false)?;
+        let ready = dns::gate(self.config, self.stack, self.name, false)?;
         Session::start(Start {
             config: self.config,
             stack: self.stack,
