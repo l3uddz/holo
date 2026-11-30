@@ -35,7 +35,7 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 
 ### Requirement: Register a stack
 
-`holo stack add [dir] [--name <name>]` SHALL register the stack at `dir`, by default the current directory, under the given name or else the stack's directory name. A `dir` without a `/` that is not `.` or `..` SHALL name the folder `dir` inside `stacks_dir`. Any other `dir` SHALL be a path from the current directory. It SHALL accept a directory that has a service, a base `compose.yml`, or a `core/` or `app/` folder, and SHALL refuse any other directory. It SHALL refuse a service directory of an enclosing stack, and name that stack.
+`holo stack add [dir] [--name <name>]` SHALL register the stack at `dir`, by default the current directory, under the given name or else the stack's directory name. It SHALL accept a directory that has a service, a base `compose.yml`, or a `core/` or `app/` folder, and SHALL refuse any other directory. It SHALL refuse a service directory of an enclosing stack, and name that stack.
 
 #### Scenario: Register and list
 
@@ -59,6 +59,12 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 - **WHEN** the user runs `holo stack add ./notes`
 - **THEN** holo refuses it and registers nothing
 
+## ADDED Requirements
+
+### Requirement: Register a stack by name
+
+In `holo stack add <dir>`, a `dir` without a `/` that is not `.` or `..` SHALL name the folder `dir` inside `stacks_dir`. Any other `dir` SHALL be a path from the current directory.
+
 #### Scenario: Bare name in the stacks home
 
 - **GIVEN** `stacks_dir` is `/home/alice/holo`, and `/home/alice/holo/base` has the service `core/dockflare`
@@ -70,8 +76,6 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 - **GIVEN** `HOME` is unset and `stacks_dir` is not set
 - **WHEN** the user runs `holo stack add base`
 - **THEN** holo fails with an error that says to run `holo config set stacks_dir <dir>` or to give a path such as `./base`
-
-## ADDED Requirements
 
 ### Requirement: Registered stacks in the search
 
