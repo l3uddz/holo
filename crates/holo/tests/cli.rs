@@ -1377,12 +1377,88 @@ fn docker_up_all_deploys_each_registered_stack() {
     assert!(fx.path("stack/compose.auto.yml").is_file());
 }
 
+/// `holo docker <command> <address>` run outside every stack.
+fn at_address(fx: &Fixture, command: &str, address: &str) -> assert_cmd::assert::Assert {
+    fx.holo()
+        .current_dir(fx.tmp.path())
+        .args(["docker", command, address])
+        .assert()
+}
+
+#[test]
+fn a_service_is_found_by_name_in_any_registered_stack() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    at_address(&fx, "disable", "web")
+        .success()
+        .stderr(predicate::str::contains(
+            "second/core/web disabled; run `holo docker up second` to apply",
+        ));
+    assert!(fx.path("other/core/web/.disabled").is_file());
+    for address in ["core/web", "second/web", "second/core/web"] {
+        at_address(&fx, "enable", address)
+            .success()
+            .stderr(predicate::str::contains("second/core/web enabled"));
+        at_address(&fx, "disable", address).success();
+    }
+    for address in ["app/web", "second/app/web", "stack/web"] {
+        at_address(&fx, "enable", address)
+            .failure()
+            .stderr(predicate::str::contains("no service named"));
+    }
+}
+
+#[test]
+fn an_address_must_name_one_service_of_a_known_stack() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.write("other/core/redis/compose.yml", "services: {}\n");
+    at_address(&fx, "disable", "redis")
+        .failure()
+        .stderr(predicate::str::contains(
+            "`redis` is ambiguous: use one of second/core/redis, stack/core/redis",
+        ));
+    at_address(&fx, "disable", "nosuch/redis")
+        .failure()
+        .stderr(predicate::str::contains(
+            "no stack named `nosuch` is registered (registered: second, stack)",
+        ));
+    at_address(&fx, "disable", "a/lib/redis")
+        .failure()
+        .stderr(predicate::str::contains("<stack>/<group>/<name>"));
+    assert!(!fx.path("stack/core/redis/.disabled").exists());
+    at_address(&fx, "disable", "stack/redis").success();
+    assert!(fx.path("stack/core/redis/.disabled").is_file());
+}
+
+#[test]
+fn a_stack_that_cannot_be_read_is_named_when_nothing_is_found() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fs::remove_dir_all(fx.path("other")).unwrap();
+    at_address(&fx, "disable", "web")
+        .failure()
+        .stderr(predicate::str::contains(
+            "no service named `web` in the registered stacks, and holo could not read the \
+             stack second",
+        ));
+    at_address(&fx, "disable", "redis").success();
+}
+
 #[test]
 fn file_changing_commands_need_a_single_stack() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
     fx.holo()
-        .args(["docker", "disable", "redis", "--all"])
+        .args([
+            "docker",
+            "new",
+            "app",
+            "x",
+            "--image",
+            "nginx:1.27",
+            "--all",
+        ])
         .assert()
         .failure()
         .stderr(predicate::str::contains("changes one stack"));
@@ -1673,10 +1749,10 @@ fn all_without_registered_stacks_explains_how_to_add_one() {
              with `holo stack add <dir>`",
         ));
     fx.holo()
-        .args(["docker", "--all", "disable", "redis"])
+        .args(["docker", "disable", "redis"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("changes one stack"));
+        .stderr(predicate::str::contains("no stacks are registered"));
 }
 
 #[test]
@@ -2929,10 +3005,12 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "set label holo.ingress of core/redis",
+            "set label holo.ingress of stack/core/redis",
         ))
         .stderr(predicate::str::contains("configuration is valid"))
-        .stderr(predicate::str::contains("run `holo docker up` to apply"));
+        .stderr(predicate::str::contains(
+            "run `holo docker up stack` to apply",
+        ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
         "services:\n  \"redis\":\n    labels:\n      \"holo.ingress\": \"private\"\n"
@@ -2951,7 +3029,9 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         .args(["--env", "TZ=UTC"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("set variable TZ of core/redis"));
+        .stderr(predicate::str::contains(
+            "set variable TZ of stack/core/redis",
+        ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
         "# mine\nservices:\n  \"redis\":\n    labels:\n      \"holo.ingress\": \"private\" # why\n      \
@@ -2968,7 +3048,7 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "removed label holo.ingress of core/redis",
+            "removed label holo.ingress of stack/core/redis",
         ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
@@ -2995,10 +3075,10 @@ fn override_without_a_change_writes_nothing_and_runs_no_docker() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "label a of core/redis already has that value",
+            "label a of stack/core/redis already has that value",
         ))
         .stderr(predicate::str::contains(
-            "variable TZ is not set in core/redis/compose.local.yml",
+            "variable TZ is not set in stack/core/redis/compose.local.yml",
         ))
         .stderr(predicate::str::contains("no change to"));
     assert_eq!(fx.read(REDIS_LOCAL), local);
@@ -3032,7 +3112,9 @@ fn override_removes_a_file_left_empty() {
         .stderr(predicate::str::contains(
             "core/redis/compose.local.yml: nothing was left in it",
         ))
-        .stderr(predicate::str::contains("run `holo docker up` to apply"));
+        .stderr(predicate::str::contains(
+            "run `holo docker up stack` to apply",
+        ));
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert!(
         !fx.read("stack/compose.auto.yml")
@@ -3130,7 +3212,7 @@ fn override_refuses_files_and_links_it_cannot_edit() {
         .failure()
         .stderr(predicate::str::contains("line 4: a list instead of a map"))
         .stderr(predicate::str::contains(
-            "edit it with `holo docker override core/redis`",
+            "edit it with `holo docker override stack/core/redis`",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), list);
 
@@ -3193,9 +3275,7 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
     // The edit fails its check, and the check without it passes.
     fail_quiet(&fx, "1\n");
     fx.holo()
-        .args([
-            "docker", "--dir", ".", "override", "redis", "--label", "a=1",
-        ])
+        .args(["docker", "override", "redis", "--label", "a=1"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("invalid compose project"))
@@ -3212,7 +3292,7 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
             "give that name with --compose-service",
         ))
         .stderr(predicate::str::contains(
-            "holo docker --dir . override core/redis",
+            "holo docker override stack/core/redis",
         ));
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert_eq!(generated(&fx), before);
@@ -3225,13 +3305,11 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
     let before = generated(&fx);
     fail_quiet(&fx, "1\n");
     fx.holo()
-        .args([
-            "docker", "override", "redis", "--label", "a=2", "--stack", "stack",
-        ])
+        .args(["docker", "override", "redis", "--label", "a=2"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "holo docker --stack stack override core/redis",
+            "holo docker override stack/core/redis",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
     assert_eq!(generated(&fx), before);
@@ -3257,10 +3335,10 @@ fn override_writes_under_a_named_compose_service() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "set label autoheal of redis-sentinel in core/redis",
+            "set label autoheal of redis-sentinel in stack/core/redis",
         ))
         .stderr(predicate::str::contains(
-            "label b is not set for redis-sentinel in core/redis/compose.local.yml",
+            "label b is not set for redis-sentinel in stack/core/redis/compose.local.yml",
         ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
@@ -3341,7 +3419,7 @@ fn override_says_when_the_stack_fails_without_the_change_too() {
         .failure()
         .stderr(predicate::str::contains("also without the change"))
         .stderr(predicate::str::contains(
-            "run `holo docker config` to see why",
+            "run `holo docker config stack` to see why",
         ))
         .stderr(predicate::str::contains("names its service differently").not());
     assert!(!fx.path(REDIS_LOCAL).exists());
@@ -3385,7 +3463,7 @@ fn override_keeps_a_file_that_changed_during_validation() {
         .failure()
         .stderr(predicate::str::contains("could not restore"))
         .stderr(predicate::str::contains("compose.local.yml"))
-        .stderr(predicate::str::contains("run `holo docker config`"));
+        .stderr(predicate::str::contains("run `holo docker config stack`"));
     assert_eq!(fx.read(REDIS_LOCAL), "theirs\n");
 }
 
@@ -3411,11 +3489,6 @@ fn override_never_logs_a_value() {
 fn override_needs_one_known_service_and_warns_for_a_disabled_one() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
-    fx.holo()
-        .args(["docker", "--all", "override", "redis", "--label", "a=b"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("changes one stack"));
     fx.holo()
         .args(["docker", "override", "nosuch", "--label", "a=b"])
         .assert()
@@ -3570,7 +3643,7 @@ fn override_keeps_an_invalid_editor_save() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "with `holo docker override core/redis`, or remove it",
+            "with `holo docker override stack/core/redis`, or remove it",
         ));
     assert!(fx.read(REDIS_LOCAL).ends_with("    image: [\n"));
 }

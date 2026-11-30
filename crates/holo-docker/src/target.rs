@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use clap::Args;
 use holo_config::Config;
 
@@ -76,16 +76,6 @@ impl Target {
         Ok(vec![Selected::Found(stack)])
     }
 
-    /// The option that chose the stack, with a trailing space, to repeat in
-    /// a hint: `--stack <name> `, `--dir <path> `, or nothing.
-    pub(crate) fn hint(&self) -> String {
-        match (&self.stack, &self.dir) {
-            (Some(name), _) => option("--stack", name),
-            (_, Some(dir)) => option("--dir", &dir.to_string_lossy()),
-            _ => String::new(),
-        }
-    }
-
     /// Whether every registered stack was selected.
     pub(crate) fn is_all(&self) -> bool {
         self.all
@@ -93,12 +83,7 @@ impl Target {
 }
 
 fn all_registered(config: &Config) -> Result<Vec<Selected>> {
-    if config.stacks().is_empty() {
-        bail!(
-            "no stacks are registered; create one with `holo stack new <name>` or register one \
-             with `holo stack add <dir>`"
-        );
-    }
+    ensure_registered(config)?;
     config
         .stacks()
         .keys()
@@ -108,15 +93,34 @@ fn all_registered(config: &Config) -> Result<Vec<Selected>> {
 
 fn registered(config: &Config, name: &str) -> Result<Selected> {
     let Some(path) = config.stacks().get(name) else {
-        bail!(
-            "no stack named `{name}` is registered; {}",
-            registered_hint(config)
-        );
+        return Err(unknown(config, name));
     };
     Ok(Selected::Registered {
         name: name.to_owned(),
         path: path.clone(),
     })
+}
+
+/// Fails when no stack is registered, with how to add one.
+pub(crate) fn ensure_registered(config: &Config) -> Result<()> {
+    ensure!(
+        !config.stacks().is_empty(),
+        "no stacks are registered; create one with `holo stack new <name>` or register one with \
+         `holo stack add <dir>`"
+    );
+    Ok(())
+}
+
+/// The error for the stack name `name`, which is not registered.
+pub(crate) fn unknown(config: &Config, name: &str) -> anyhow::Error {
+    if let Err(err) = ensure_registered(config) {
+        return err;
+    }
+    let names: Vec<&str> = config.stacks().keys().map(String::as_str).collect();
+    anyhow!(
+        "no stack named `{name}` is registered (registered: {})",
+        names.join(", ")
+    )
 }
 
 fn registered_hint(config: &Config) -> String {
@@ -129,45 +133,5 @@ fn registered_hint(config: &Config) -> String {
             "use --stack <name> or --all (registered: {})",
             names.join(", ")
         )
-    }
-}
-
-/// `flag` with `value`, for a hint: joined with `=` when the value starts
-/// with `-`, so clap doesn't read it as a flag.
-fn option(flag: &str, value: &str) -> String {
-    let word = shell_word(value);
-    if value.starts_with('-') {
-        format!("{flag}={word} ")
-    } else {
-        format!("{flag} {word} ")
-    }
-}
-
-/// `word` as one shell word: as it is when it holds only safe characters,
-/// else in single quotes.
-fn shell_word(word: &str) -> String {
-    let safe = !word.is_empty()
-        && word.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'/' | b'-' | b'_' | b':' | b'@')
-        });
-    if safe {
-        word.to_owned()
-    } else {
-        format!("'{}'", word.replace('\'', "'\\''"))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quotes_a_word_for_the_shell_only_when_it_needs_it() {
-        assert_eq!(shell_word("../stacks/home"), "../stacks/home");
-        assert_eq!(shell_word("my stack"), "'my stack'");
-        assert_eq!(shell_word("it's"), "'it'\\''s'");
-        assert_eq!(shell_word(""), "''");
-        assert_eq!(option("--dir", "-stack"), "--dir=-stack ");
-        assert_eq!(option("--dir", "my stack"), "--dir 'my stack' ");
     }
 }

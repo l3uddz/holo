@@ -576,13 +576,8 @@ fn needs_a_token_and_names_its_permissions() {
 }
 
 #[test]
-fn refuses_all_stacks_a_plain_service_and_extra_labels() {
+fn refuses_a_plain_service_and_extra_labels() {
     let fx = Fixture::new();
-    let err = fails(
-        fx.holo()
-            .args(["docker", "--all", "access", "dockflare", "--email", EMAIL]),
-    );
-    assert!(err.contains("changes one stack"), "{err}");
     let err = fails(
         fx.holo()
             .args(["docker", "access", "redis", "--email", EMAIL]),

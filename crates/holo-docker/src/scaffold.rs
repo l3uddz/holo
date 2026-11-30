@@ -269,7 +269,10 @@ mod tests {
             assert!(text.contains(expected), "{expected}");
         }
         assert!(!tmp.path().join("app/whoami/compose.local.yml").exists());
-        assert_eq!(stack.find("whoami").unwrap().id(), "app/whoami");
+        assert_eq!(
+            stack.matching("whoami", None).unwrap()[0].id(),
+            "app/whoami"
+        );
     }
 
     #[test]

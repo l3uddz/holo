@@ -46,6 +46,7 @@ pub(crate) const LOCAL_FILE: &str = "compose.local.yml";
 const DISABLED_MARKER: &str = ".disabled";
 
 /// A located stack root.
+#[derive(Clone)]
 pub(crate) struct Stack {
     root: PathBuf,
 }
@@ -146,22 +147,13 @@ impl Stack {
         Ok(services)
     }
 
-    /// Finds a service by `name` or `group/name`.
-    pub(crate) fn find(&self, query: &str) -> Result<Service> {
-        let mut matches: Vec<Service> = self
+    /// The services named `name`, in `group` when given.
+    pub(crate) fn matching(&self, name: &str, group: Option<Group>) -> Result<Vec<Service>> {
+        Ok(self
             .services()?
             .into_iter()
-            .filter(|service| service.id() == query || service.name == query)
-            .collect();
-
-        match matches.len() {
-            0 => bail!("no service named `{query}`; see `holo docker ls`"),
-            1 => Ok(matches.remove(0)),
-            _ => {
-                let ids: Vec<String> = matches.iter().map(Service::id).collect();
-                bail!("`{query}` is ambiguous: use one of {}", ids.join(", "))
-            }
-        }
+            .filter(|service| service.name == name && group.is_none_or(|g| service.group == g))
+            .collect())
     }
 
     fn group_services(&self, group: Group, lookup: Lookup) -> Result<Vec<Service>> {
@@ -516,22 +508,33 @@ mod tests {
         assert!(Stack::locate(Some(&tmp.path().join("missing")), tmp.path()).is_err());
     }
 
+    /// The one service named `name` in `stack`.
+    fn one(stack: &Stack, name: &str) -> Service {
+        let mut found = stack.matching(name, None).unwrap();
+        assert_eq!(found.len(), 1, "{name}");
+        found.remove(0)
+    }
+
     #[test]
-    fn find_by_name_or_id_and_reports_ambiguity() {
+    fn matching_finds_every_service_of_a_name_or_only_its_group() {
         let tmp = stack(&["core/redis", "core/db", "app/db"]);
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
-        assert_eq!(stack.find("redis").unwrap().id(), "core/redis");
-        assert_eq!(stack.find("app/db").unwrap().id(), "app/db");
-        let err = stack.find("db").err().unwrap().to_string();
-        assert!(err.contains("ambiguous"), "{err}");
-        assert!(stack.find("nope").is_err());
+        let ids = |name: &str, group: Option<Group>| -> Vec<String> {
+            let found = stack.matching(name, group).unwrap();
+            found.iter().map(Service::id).collect()
+        };
+        assert_eq!(ids("redis", None), ["core/redis"]);
+        assert_eq!(ids("db", None), ["core/db", "app/db"]);
+        assert_eq!(ids("db", Some(Group::App)), ["app/db"]);
+        assert_eq!(ids("redis", Some(Group::App)), Vec::<String>::new());
+        assert_eq!(ids("nope", None), Vec::<String>::new());
     }
 
     #[test]
     fn set_enabled_toggles_marker() {
         let tmp = stack(&["app/plex"]);
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
-        let plex = stack.find("plex").unwrap();
+        let plex = one(&stack, "plex");
         assert!(plex.is_enabled());
         assert!(plex.set_enabled(false).unwrap());
         assert!(!plex.is_enabled());
@@ -546,7 +549,7 @@ mod tests {
         fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
         fs::create_dir(tmp.path().join("app/odd").join(LOCAL_FILE)).unwrap();
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
-        let local = |name: &str| stack.find(name).unwrap().local_path();
+        let local = |name: &str| one(&stack, name).local_path();
 
         assert_eq!(local("web").as_deref(), Some("app/web/compose.local.yml"));
         assert_eq!(local("plain"), None);
@@ -566,8 +569,8 @@ mod tests {
         link("app/dangling", "missing.yml");
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
 
-        assert!(stack.find("web").unwrap().local_path().is_some());
-        assert_eq!(stack.find("dangling").unwrap().local_path(), None);
+        assert!(one(&stack, "web").local_path().is_some());
+        assert_eq!(one(&stack, "dangling").local_path(), None);
     }
 
     #[test]
@@ -585,6 +588,6 @@ mod tests {
         let tmp = stack(&["app/plex"]);
         fs::create_dir(tmp.path().join("app/plex/.disabled")).unwrap();
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
-        assert!(stack.find("plex").unwrap().is_enabled());
+        assert!(one(&stack, "plex").is_enabled());
     }
 }

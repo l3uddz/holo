@@ -18,6 +18,7 @@ use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
 use tracing::{debug, error, warn};
 
+use crate::address::Found;
 use crate::deploy::Deployment;
 use crate::files::{self, Dir, Published, Version};
 use crate::local_yaml::{self, Applied, Edit, Map};
@@ -25,7 +26,7 @@ use crate::stack::{LOCAL_FILE, Service, Stack};
 
 /// What the user asked `override` to do.
 pub(crate) struct Request<'a> {
-    /// The service name or `group/name` id.
+    /// The service's address, such as `web` or `home/app/web`.
     pub(crate) service: &'a str,
     /// `--label KEY=VALUE`, as given.
     pub(crate) labels: &'a [String],
@@ -35,8 +36,6 @@ pub(crate) struct Request<'a> {
     pub(crate) unset_envs: &'a [String],
     /// `--compose-service`: the Compose service the flags write under.
     pub(crate) compose_service: Option<&'a str>,
-    /// The stack option to repeat in hints, such as `--stack home `.
-    pub(crate) option: String,
     /// How many arguments followed the service.
     pub(crate) extra: usize,
 }
@@ -65,18 +64,18 @@ pub(crate) fn check(request: &Request<'_>) -> Result<()> {
     Ok(())
 }
 
-/// Runs `holo docker override` on `stack`.
-pub(crate) fn run(stack: &Stack, config: &Config, request: &Request<'_>) -> Result<()> {
+/// Runs `holo docker override` on the service that `request` names,
+/// `found` in a registered stack.
+pub(crate) fn run(found: &Found, config: &Config, request: &Request<'_>) -> Result<()> {
     check(request)?;
     let edits = edits(request)?;
-    let service = stack.find(request.service)?;
     let target = Override {
-        stack,
+        stack: &found.stack,
         config,
-        id: service.id(),
-        option: &request.option,
-        compose: request.compose_service.unwrap_or(service.name()),
-        service: &service,
+        id: found.id(),
+        stack_name: &found.stack_name,
+        compose: request.compose_service.unwrap_or(found.service.name()),
+        service: &found.service,
     };
     if edits.is_empty() {
         target.edit_in_editor()
@@ -199,8 +198,10 @@ struct Override<'a> {
     stack: &'a Stack,
     config: &'a Config,
     service: &'a Service,
+    /// The service's full id, `<stack>/<group>/<name>`.
     id: String,
-    option: &'a str,
+    /// The stack's registered name.
+    stack_name: &'a str,
     /// The Compose service the flags write under.
     compose: &'a str,
 }
@@ -212,7 +213,7 @@ impl Override<'_> {
 
     /// The command that edits the file in the editor, for hints.
     fn editor_hint(&self) -> String {
-        format!("holo docker {}override {}", self.option, self.id)
+        format!("holo docker override {}", self.id)
     }
 
     fn warn_if_disabled(&self) {
@@ -229,8 +230,8 @@ impl Override<'_> {
         self.warn_if_disabled();
         Deployment::new(self.stack, self.config).config()?;
         note!(
-            "run `holo docker {}up` to apply the override of {}",
-            self.option,
+            "run `holo docker up {}` to apply the override of {}",
+            self.stack_name,
             self.id
         );
         Ok(())
@@ -353,7 +354,7 @@ impl Override<'_> {
     /// change.
     fn rolled_back(&self, restored: bool, clean: bool) -> String {
         let path = self.path();
-        let config = format!("holo docker {}config", self.option);
+        let config = format!("holo docker config {}", self.stack_name);
         match (restored, clean) {
             (true, true) => format!(
                 "the change makes the stack's configuration invalid, so holo left {} as it \
@@ -362,7 +363,7 @@ impl Override<'_> {
                  edit the file with `{}`",
                 path.display(),
                 self.compose,
-                self.id,
+                self.service.id(),
                 self.editor_hint()
             ),
             (true, false) => format!(
@@ -638,7 +639,6 @@ mod tests {
             unset_labels: unset,
             unset_envs: &[],
             compose_service: None,
-            option: String::new(),
             extra: 0,
         }
     }

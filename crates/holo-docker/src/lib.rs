@@ -10,6 +10,7 @@
 
 mod access;
 mod access_plan;
+mod address;
 mod compose;
 mod deploy;
 mod dns;
@@ -44,6 +45,7 @@ use tracing::debug;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 
+use crate::address::Address;
 use crate::deploy::Deployment;
 use crate::ingress::Kind;
 use crate::scaffold::{Ingress, Source, Template};
@@ -73,19 +75,19 @@ enum DockerCommand {
     Ls,
     /// Enable a service (takes effect on the next `up`)
     Enable {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
     },
     /// Disable a service (takes effect on the next `up`)
     Disable {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
     },
     /// Change a service's compose.local.yml: set or remove labels and
     /// variables with the flags, or edit it in $VISUAL or $EDITOR; then
     /// validate the stack
     Override {
-        /// Service name or `group/name`
+        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
         service: String,
         /// Set a label in compose.local.yml (repeatable)
         #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
@@ -111,7 +113,8 @@ enum DockerCommand {
     /// Put the Dockflare UI route behind Cloudflare Access through the
     /// Cloudflare API: check first, ask before each change, then verify
     Access {
-        /// Service name or `group/name` of a service from the Dockflare template
+        /// Service from the Dockflare template: `name`, `group/name`,
+        /// `stack/name` or `stack/group/name`
         service: String,
         /// Email address that may log in (repeatable, required)
         #[arg(long = "email", value_name = "ADDRESS", required = true)]
@@ -167,11 +170,41 @@ enum DockerCommand {
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
-    if args.command.changes_one_stack() && args.target.is_all() {
-        bail!("this command changes one stack; choose it with --stack <name> or --dir");
+    match &args.command {
+        DockerCommand::Enable { service } => set_enabled(config, service, true),
+        DockerCommand::Disable { service } => set_enabled(config, service, false),
+        DockerCommand::Access {
+            service,
+            emails,
+            logins,
+            group,
+            check,
+            yes,
+        } => access::run(
+            config,
+            &access::Options {
+                service,
+                emails,
+                logins,
+                group: group.as_deref(),
+                check: *check,
+                yes: *yes,
+            },
+        ),
+        DockerCommand::Override { .. } => {
+            let request = override_request(args).context("not an override")?;
+            overrides::check(&request)?;
+            let found = address::find(config, &Address::parse(request.service)?)?;
+            overrides::run(&found, config, &request)
+        }
+        _ => run_on_stacks(args, config),
     }
-    if let Some(request) = override_request(args) {
-        overrides::check(&request)?;
+}
+
+/// Runs a command that acts on the selected stacks.
+fn run_on_stacks(args: &DockerArgs, config: &Config) -> Result<()> {
+    if matches!(args.command, DockerCommand::New { .. }) && args.target.is_all() {
+        bail!("this command changes one stack; choose it with --stack <name> or --dir");
     }
     let cwd = stack::logical_cwd()?;
     let selected = args.target.resolve(config, &cwd)?;
@@ -183,30 +216,6 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
         }),
         DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
         DockerCommand::Ls => list(selected),
-        DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
-        DockerCommand::Disable { service } => set_enabled(&single(selected)?, service, false),
-        DockerCommand::Access {
-            service,
-            emails,
-            logins,
-            group,
-            check,
-            yes,
-        } => {
-            let options = access::Options {
-                service,
-                emails,
-                logins,
-                group: group.as_deref(),
-                check: *check,
-                yes: *yes,
-            };
-            access::run(&single(selected)?, config, &options)
-        }
-        DockerCommand::Override { .. } => {
-            let request = override_request(args).context("not an override")?;
-            overrides::run(&single(selected)?, config, &request)
-        }
         DockerCommand::New {
             group,
             name,
@@ -235,6 +244,11 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             }
             new_service(&stack, config, *group, name, source)
         }
+        // Handled by `run`.
+        DockerCommand::Enable { .. }
+        | DockerCommand::Disable { .. }
+        | DockerCommand::Access { .. }
+        | DockerCommand::Override { .. } => Ok(()),
     }
 }
 
@@ -259,7 +273,6 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         unset_labels,
         unset_envs,
         compose_service: compose_service.as_deref(),
-        option: args.target.hint(),
         extra: extra.len(),
     })
 }
@@ -371,20 +384,6 @@ fn dockflare_next_steps(name: &str, domain: &str) {
     );
 }
 
-impl DockerCommand {
-    /// Commands that change one stack's files and so reject `--all`.
-    fn changes_one_stack(&self) -> bool {
-        matches!(
-            self,
-            Self::Enable { .. }
-                | Self::Disable { .. }
-                | Self::New { .. }
-                | Self::Override { .. }
-                | Self::Access { .. }
-        )
-    }
-}
-
 /// The one stack a command that changes files works on.
 fn single(selected: Vec<Selected>) -> Result<Stack> {
     let mut selected = selected.into_iter();
@@ -443,14 +442,18 @@ fn list(selected: Vec<Selected>) -> Result<()> {
     Ok(())
 }
 
-fn set_enabled(stack: &Stack, query: &str, enabled: bool) -> Result<()> {
-    let service = stack.find(query)?;
+fn set_enabled(config: &Config, address: &str, enabled: bool) -> Result<()> {
+    let found = address::find(config, &Address::parse(address)?)?;
     let state = state(enabled);
 
-    if service.set_enabled(enabled)? {
-        done!("{} {state}; run `holo docker up` to apply", service.id());
+    if found.service.set_enabled(enabled)? {
+        done!(
+            "{} {state}; run `holo docker up {}` to apply",
+            found.id(),
+            found.stack_name
+        );
     } else {
-        note!("{} is already {state}", service.id());
+        note!("{} is already {state}", found.id());
     }
     Ok(())
 }

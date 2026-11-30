@@ -48,7 +48,7 @@ The result decides what happens:
 - **No match:** ``no service named `<text>` in the registered stacks; see `holo docker ls` ``.
 - **Several matches:** ``"`<text>` is ambiguous: use one of a/app/web, b/core/web"``.
 
-A registered stack that `stacks::readable_services` cannot read (a missing directory, a directory that is not a stack such as an empty mount point, or a read error) is skipped with a `debug!` line. When nothing is found and a stack was skipped, the error names it, so a missing service never hides behind an unreadable stack.
+A registered stack whose directory is missing, is no stack (`Stack::is_stack`, such as an empty mount point), or cannot be read is skipped with a `debug!` line. When nothing is found and a stack was skipped, the error names it, so a missing service never hides behind an unreadable stack.
 
 `enable`, `disable`, `override` and `access` call it, and logs name the service by its full id `<stack>/<group>/<name>`. `override` and `access` resolve the address only after their own argument checks (the email and group of `access`, the flags of `override`), so those errors come first as today. They receive the resolved stack name, `Stack` and `Service` instead of a query.
 
