@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write as _};
 use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
@@ -112,11 +113,19 @@ impl Manifest {
     }
 
     fn validate(&self) -> Result<()> {
+        let mut names = BTreeSet::new();
         for archive in &self.archives {
             ensure!(
                 holo_docker::is_dns_label(&archive.name),
                 "invalid archive name"
             );
+            if archive.kind == Kind::App {
+                ensure!(
+                    names.insert(&archive.name),
+                    "duplicate app archive {}",
+                    archive.name
+                );
+            }
         }
         for stack in &self.stacks {
             ensure!(

@@ -3,9 +3,11 @@
 mod apps;
 mod archive;
 mod config_archive;
+mod extract;
 mod helper;
 mod manifest;
 mod proc;
+mod restore;
 mod rules;
 mod run;
 mod signals;
@@ -20,6 +22,9 @@ use std::process::ExitCode;
 use anyhow::Result;
 use clap::{Args, Subcommand};
 use holo_config::Config;
+
+use crate::extract::{Owner, Remap};
+pub use crate::restore::RestoreArgs;
 
 /// Arguments for `holo backup`.
 #[derive(Debug, Args)]
@@ -70,6 +75,21 @@ enum HelperCommand {
         #[arg(long)]
         exclude: Vec<String>,
     },
+    Extract {
+        dest: PathBuf,
+        from_uid: u32,
+        from_gid: u32,
+        to_uid: u32,
+        to_gid: u32,
+    },
+    Exchange {
+        stage: PathBuf,
+        live: PathBuf,
+        old: PathBuf,
+    },
+    Remove {
+        path: PathBuf,
+    },
 }
 
 /// Runs a backup command.
@@ -88,6 +108,15 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
         BackupCommand::Ls => verify::ls(config),
         BackupCommand::Verify { run } => verify::verify(config, run),
     }
+}
+
+/// Restores app data from a backup run.
+///
+/// # Errors
+///
+/// Returns an error when the run, its archives, or a restore operation fails.
+pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
+    restore::run(args, config)
 }
 
 /// Runs an operation in the backup helper without loading host preferences.
@@ -114,6 +143,27 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
                 serde_json::to_string(&stats)?
             );
         }
+        HelperCommand::Extract {
+            dest,
+            from_uid,
+            from_gid,
+            to_uid,
+            to_gid,
+        } => {
+            let remap = Remap {
+                from: Owner {
+                    uid: from_uid,
+                    gid: from_gid,
+                },
+                to: Owner {
+                    uid: to_uid,
+                    gid: to_gid,
+                },
+            };
+            extract::unpack(std::io::stdin().lock(), &dest, remap)?;
+        }
+        HelperCommand::Exchange { stage, live, old } => extract::exchange(&stage, &live, &old)?,
+        HelperCommand::Remove { path } => extract::remove(&path)?,
     }
     Ok(ExitCode::SUCCESS)
 }

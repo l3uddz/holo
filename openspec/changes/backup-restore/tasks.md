@@ -213,14 +213,14 @@ Commit: `feat(backup): list, verify and plan backup runs`
 
 Commit: `feat(restore): restore apps from a run`
 
-- [ ] 10.1 `extract.rs`:
+- [x] 10.1 `extract.rs`:
   - refuse absolute and `..` members before the `tar` crate sees them;
   - `unpack_in` for contents, with ownership and permissions off;
   - then owner, mode, extended attributes and exact times with rustix, deepest paths first, the `./` member onto the new folder;
   - the owner remap of D9: the recorded UID and GID to the target ones, root and all other owners unchanged;
   - `exchange` with `renameat_with` and `RENAME_EXCHANGE`, then the rename aside, or a plain rename when nothing exists;
   - `remove`.
-- [ ] 10.2 `restore.rs`:
+- [x] 10.2 `restore.rs`:
   - `restore` with `<run>`, addresses, `--apps`, `--discard-old` and `--dry-run`;
   - the checks before any change, including a failed app and a mount point or subvolume root;
   - the stop with namespace dependents, regardless of the label;

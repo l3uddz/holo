@@ -48,13 +48,17 @@ case "$1" in
         if [ "$1" = --name ]; then name=$2; fi
         shift
     done
-    if [ "$FAKE_HANG" = 1 ]; then
+    exe=$2
+    shift 3
+    if [ "$FAKE_HANG" = 1 ] || [ "$FAKE_HANG_OP" = "$2" ]; then
         printf '%s\n' "$$" > "$FAKE_ROOT/$name.pid"
         touch "$FAKE_ROOT/ready"
         exec sleep 60
     fi
-    exe=$2
-    shift 3
+    if [ "$FAKE_EXTRACT_ERROR" = 1 ] && [ "$2" = extract ]; then
+        echo 'test unpack failure' >&2
+        exit 1
+    fi
     if [ -n "$FAKE_FAILED_APP" ] && [ "${3##*/}" = "$FAKE_FAILED_APP" ]; then
         echo 'test archive failure' >&2
         exit 1
@@ -745,4 +749,267 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         assert!(!fx.path("backups").exists());
         assert!(!fx.path("btrfs.log").exists());
     }
+}
+
+fn backed_up() -> Fixture {
+    let fx = stop_fixture();
+    fx.create().assert().success();
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx
+}
+
+fn restore(fx: &Fixture) -> Command {
+    let mut cmd = fx.holo();
+    cmd.args(["restore", "latest"]);
+    cmd
+}
+
+#[test]
+fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "changed after backup");
+    restore(&fx)
+        .arg("media/alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("old data is in"))
+        .stderr(predicate::str::contains("holo docker up"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+    let old = replaced(&fx);
+    assert_eq!(
+        fs::read_to_string(old.join("data")).unwrap(),
+        "changed after backup"
+    );
+    let log = fx.log();
+    assert!(log.find("__helper extract").unwrap() < log.find("stop cc").unwrap());
+    assert!(log.find("stop aa").unwrap() < log.find("__helper exchange").unwrap());
+    assert!(log.find("__helper exchange").unwrap() < log.find("start aa").unwrap());
+    assert!(log.find("start aa").unwrap() < log.find("start bb").unwrap());
+}
+
+fn replaced(fx: &Fixture) -> PathBuf {
+    fs::read_dir(fx.path("data"))
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".alpha.replaced-")
+        })
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn restore_can_discard_old_data_or_handle_a_missing_folder() {
+    for missing in [false, true] {
+        let fx = backed_up();
+        if missing {
+            fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+        }
+        restore(&fx)
+            .args(["--apps", "--discard-old"])
+            .assert()
+            .success();
+        assert_eq!(
+            fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+            "app data\n"
+        );
+        assert_eq!(fs::read_dir(fx.path("data")).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn restore_checks_every_archive_before_writing() {
+    let fx = backed_up();
+    fs::write(fx.run().join("apps/alpha.tar.zst"), "damaged").unwrap();
+    fx.write("data/alpha/data", "keep");
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("SHA-256 or size mismatch"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "keep"
+    );
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn restore_refuses_unknown_apps_without_calling_docker() {
+    let fx = backed_up();
+    restore(&fx)
+        .arg("unknown")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app `unknown` was not in run"));
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn restore_refuses_an_app_that_failed_in_the_run() {
+    let fx = stop_fixture();
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("archive failed in this run"));
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn restore_refuses_when_the_data_dir_has_too_little_space() {
+    let fx = backed_up();
+    let path = fx.run().join("manifest.toml");
+    let mut input = fs::read_to_string(&path).unwrap();
+    let start = input.rfind("bytes_read = ").unwrap() + "bytes_read = ".len();
+    let end = start + input[start..].find('\n').unwrap();
+    input.replace_range(start..end, "9223372036854775807");
+    fs::write(path, input).unwrap();
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not enough free space"));
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn a_failed_unpack_keeps_the_live_app() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "keep");
+    restore(&fx)
+        .arg("alpha")
+        .env("FAKE_EXTRACT_ERROR", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("extract alpha"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "keep"
+    );
+    assert!(!fx.log().contains("stop aa"));
+}
+
+#[test]
+fn restore_dry_run_prints_what_would_change_without_a_helper() {
+    let fx = backed_up();
+    fx.write("data/.alpha.restore-20260301T000000Z/file", "stale");
+    restore(&fx)
+        .args(["--apps", "--dry-run"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("existing restore folder"))
+        .stderr(predicate::str::contains("move the old app folder"))
+        .stderr(predicate::str::contains("stop container aa"));
+    assert!(!fx.log().contains("__helper"));
+    assert!(!fx.log().contains("stop aa"));
+}
+
+#[test]
+fn restore_passes_the_target_owner_to_the_helper() {
+    let fx = backed_up();
+    restore(&fx)
+        .arg("alpha")
+        .env("HOLO_UID", "60001")
+        .env("HOLO_GID", "60002")
+        .env("FAKE_EXTRACT_ERROR", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("remap UID"))
+        .stderr(predicate::str::contains("to 60001"));
+    assert!(
+        fx.log()
+            .lines()
+            .any(|line| line.contains("__helper extract") && line.ends_with("60001 60002"))
+    );
+}
+
+#[test]
+fn restore_refuses_an_app_mount_point() {
+    let mounts = fs::read_to_string("/proc/self/mountinfo").unwrap();
+    if !mounts
+        .lines()
+        .any(|line| line.split_whitespace().nth(4) == Some("/sys/fs/cgroup"))
+    {
+        return;
+    }
+    let fx = Fixture::new();
+    fx.app("cgroup");
+    fx.create().assert().success();
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    restore(&fx)
+        .env("HOLO_DATA_DIR", "/sys/fs")
+        .arg("cgroup")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "is a mount point or subvolume root",
+        ));
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn a_killed_restore_keeps_a_journal_and_reports_the_unfinished_folder() {
+    let fx = backed_up();
+    let mut child = restore(&fx)
+        .arg("alpha")
+        .env("FAKE_HANG_OP", "exchange")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    child.kill().unwrap();
+    child.wait().unwrap();
+    recover_interrupted_restore(&fx);
+}
+
+fn recover_interrupted_restore(fx: &Fixture) {
+    let data = fx.path("data");
+    let staging = fs::read_dir(&data)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".alpha.restore-")
+        })
+        .unwrap()
+        .path();
+    fs::rename(staging, data.join(".alpha.restore-20260201T000000Z")).unwrap();
+    let logs = fx.log();
+    let helper = logs
+        .lines()
+        .find(|line| line.contains("__helper exchange"))
+        .unwrap()
+        .split_whitespace()
+        .find(|arg| arg.starts_with("holo-helper-"))
+        .unwrap();
+    let pid = fs::read_to_string(fx.path(&format!("{helper}.pid"))).unwrap();
+    assert!(
+        Command::new("kill")
+            .args(["-KILL", pid.trim()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(fx.path("config/backup-stopped").is_file());
+    fx.write("existing", "aa\nbb\ncc\n");
+    restore(fx)
+        .arg("alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("existing restore folder"))
+        .stderr(predicate::str::contains("recovering containers for alpha"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert!(data.join(".alpha.restore-20260201T000000Z").is_dir());
 }

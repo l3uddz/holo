@@ -1,4 +1,5 @@
 use std::ffi::OsString;
+use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -9,6 +10,8 @@ use holo_log::detail;
 use sha2::{Digest as _, Sha256};
 
 use crate::archive::Stats;
+use crate::extract::Remap;
+use crate::restore::Paths;
 use crate::signals::Interrupt;
 use crate::{manifest, proc};
 
@@ -69,7 +72,13 @@ impl<'a> Helper<'a> {
         Ok(())
     }
 
-    fn command(&self, source: &Path, name: &str) -> Result<Command> {
+    fn command(
+        &self,
+        source: &Path,
+        name: &str,
+        caps: &[&str],
+        read_only: bool,
+    ) -> Result<Command> {
         let mut command = proc::docker(self.config);
         command
             .args([
@@ -93,11 +102,13 @@ impl<'a> Helper<'a> {
                 "holo.helper=1",
                 "--name",
             ])
-            .arg(name)
-            .arg("--cap-add")
-            .arg("DAC_READ_SEARCH")
+            .arg(name);
+        for cap in caps {
+            command.args(["--cap-add", cap]);
+        }
+        command
             .arg("-v")
-            .arg(mount(source, true)?)
+            .arg(mount(source, read_only)?)
             .arg("-v")
             .arg(mount(&self.exe, true)?)
             .arg("--entrypoint")
@@ -116,7 +127,7 @@ impl<'a> Helper<'a> {
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
         let name = format!("holo-helper-{}-{index}", std::process::id());
-        let mut command = self.command(source, &name)?;
+        let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
         command
             .arg("archive")
             .arg(source)
@@ -154,6 +165,59 @@ impl<'a> Helper<'a> {
         self.interrupt.check()?;
         let stats = result(&output, bytes)?;
         Ok(Archived { sha256, stats })
+    }
+
+    pub(crate) fn extract(
+        &self,
+        data: &Path,
+        dest: &Path,
+        file: File,
+        remap: Remap,
+        index: usize,
+    ) -> Result<()> {
+        let name = format!("holo-helper-{}-{index}", std::process::id());
+        let mut command = self.command(
+            data,
+            &name,
+            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
+            false,
+        )?;
+        command
+            .arg("extract")
+            .arg(dest)
+            .args([
+                remap.from.uid.to_string(),
+                remap.from.gid.to_string(),
+                remap.to.uid.to_string(),
+                remap.to.gid.to_string(),
+            ])
+            .stdin(Stdio::from(file));
+        self.run_restore_helper(&name, &mut command, "extract app archive")
+    }
+
+    pub(crate) fn exchange(&self, data: &Path, paths: &Paths, index: usize) -> Result<()> {
+        let name = format!("holo-helper-{}-{index}", std::process::id());
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command
+            .arg("exchange")
+            .args([&paths.stage, &paths.live, &paths.old])
+            .stdin(Stdio::null());
+        self.run_restore_helper(&name, &mut command, "exchange app folders")
+    }
+
+    pub(crate) fn remove(&self, data: &Path, path: &Path, index: usize) -> Result<()> {
+        let name = format!("holo-helper-{}-{index}", std::process::id());
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command.arg("remove").arg(path).stdin(Stdio::null());
+        self.run_restore_helper(&name, &mut command, "remove the old app folder")
+    }
+
+    fn run_restore_helper(&self, name: &str, command: &mut Command, operation: &str) -> Result<()> {
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let (child, _ticket) = self.interrupt.spawn(name, command)?;
+        let output = child.wait_with_output()?;
+        self.interrupt.check()?;
+        require_success(&output, operation)
     }
 }
 

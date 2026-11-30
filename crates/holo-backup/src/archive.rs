@@ -327,7 +327,11 @@ fn write_pax(tar: &mut Builder<impl Write>, path: &Path, meta: &Metadata) -> Res
         let count = rustix::fs::llistxattr(path, names.as_mut_slice())?;
         names.truncate(count);
     }
-    let mut attrs = vec![("mtime".to_owned(), mtime.into_bytes())];
+    let atime = precise_time(meta.atime(), meta.atime_nsec());
+    let mut attrs = vec![
+        ("mtime".to_owned(), mtime.into_bytes()),
+        ("atime".to_owned(), atime.into_bytes()),
+    ];
     for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
         let text = std::str::from_utf8(name).context("invalid attribute name")?;
         let size = rustix::fs::lgetxattr_query(path, text)?;
