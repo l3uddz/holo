@@ -70,6 +70,10 @@ Only when there are candidates left after §2, holo runs `docker ps -a -q --no-t
 
 The listing is a snapshot, taken after `up -d` and before the removals; a container created after it is outside the scope of the guards.
 
+### 3a. Declared services
+
+A service can need an image while it has no container: `deploy.replicas: 0`, for example. Compose then removes its container, and its image would look replaced. So, together with §3, holo resolves the `image` of each service in the resolved configuration that `up` read (the active services), with the same masked lookup, and keeps each candidate one resolves to. A failed or invalid lookup removes no image, as in §3. A service without `image` (built only) gets the name Compose gives it; holo does not compute that name, so such an image follows the tag rules of §2, and Compose builds it again when the service scales up.
+
 ### 4. Remove by ID, without force, without pruning parents
 
 For each chosen ID, holo runs `docker image rm --no-prune <full ID>` through `Cmd::output`, which captures stdout and discards stderr, so Docker's output is never shown.

@@ -216,6 +216,22 @@ When there are images to remove, holo SHALL list and inspect all the host's cont
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps `sha256:4444…`, because that container's reference resolves to it
 
+### Requirement: Declared services keep their images
+
+holo SHALL keep each candidate that the `image` of a service in the resolved configuration, the one `up` read, resolves to, even when the service has no container, such as a service scaled to zero replicas. When resolving such an image fails, or prints no valid ID, holo SHALL remove no image.
+
+#### Scenario: Service scaled to zero
+
+- **GIVEN** the service `worker` uses `local/worker:1` with `pull_policy: never`, and its `deploy.replicas` changed to `0`, so `up -d` removed its only container
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/worker:1`, and scaling `worker` back to one later finds it
+
+#### Scenario: Declared image cannot be resolved
+
+- **GIVEN** `docker image inspect --format {{.Id}}` fails for the `image` of a declared service
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image, logs at `info` that it keeps the replaced images, and `up` succeeds
+
 ### Requirement: How holo removes an image
 
 holo SHALL remove each chosen image with `docker image rm --no-prune <image ID>`, without force, so that Docker keeps the image's parent images and refuses an image that a container uses. On success it SHALL log `removed image <short ID>` at `info`, with the first 12 hex characters of the ID and never the image reference. A failed removal SHALL log at `debug` that holo could not confirm it, and SHALL never fail `up`.
