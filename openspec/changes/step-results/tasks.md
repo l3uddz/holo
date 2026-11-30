@@ -2,9 +2,9 @@
 
 ## 1. Bind-mount step — `feat(docker): list bind-mount paths under their step`
 
-- [ ] 1.1 In `crates/holo-docker/src/mounts.rs`, make `ensure` decide the paths before creating any, log `created <path>` or `exists  <path>` with `detail!`, and return the counts (design §1). In `crates/holo-docker/src/deploy.rs`, make `prepare_host` log the step only when there are bind sources, else the note, and close the step with `done!`.
-- [ ] 1.2 Unit tests in `mounts.rs` for the report (design §3). Keep the tests of #25.
-- [ ] 1.3 End-to-end tests in `crates/holo/tests/cli.rs`: "Created and existing paths" and "No bind mounts in the data directory". Update the test that looked for `creating`.
+- [x] 1.1 In `crates/holo-docker/src/mounts.rs`, make `ensure` decide the paths before creating any, log `created <path>` or `exists  <path>` with `detail!`, and return the counts (design §1). In `crates/holo-docker/src/deploy.rs`, make `prepare_host` log the step only when there are bind sources, else the note, and close the step with `done!`.
+- [x] 1.2 Unit tests in `mounts.rs` for the report (design §3). Keep the tests of #25.
+- [x] 1.3 End-to-end tests in `crates/holo/tests/cli.rs`: "Created and existing paths" and "No bind mounts in the data directory". Update the test that looked for `creating`.
 
 Verify: `cargo test -p holo-docker mounts` and `cargo test -p holo --test cli`.
 

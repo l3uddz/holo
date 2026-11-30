@@ -409,15 +409,30 @@ impl<'a> Deployment<'a> {
                 .collect(),
         };
 
-        step!(
-            "ensuring bind-mount paths under {} exist",
-            self.data_dir.display()
-        );
-        mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))?;
+        self.bind_mounts(&config)?;
         Ok(Prepared {
             wired,
             inspected: Some((config, plan)),
         })
+    }
+
+    /// Creates the missing bind-mount paths inside the data directory,
+    /// under a step that lists each path and closes with the counts.
+    fn bind_mounts(&self, config: &Value) -> Result<()> {
+        let data_dir = self.data_dir.display();
+        let sources = mounts::bind_sources(config, &self.data_dir);
+        if sources.is_empty() {
+            note!("no bind-mount paths under {data_dir}");
+            return Ok(());
+        }
+        step!("ensuring bind-mount paths under {data_dir} exist");
+        let report = mounts::ensure(&sources)?;
+        done!(
+            "bind-mount paths ready: {} created, {} existed",
+            report.created,
+            report.existed
+        );
+        Ok(())
     }
 
     /// Notes the images of the stack's service containers right before

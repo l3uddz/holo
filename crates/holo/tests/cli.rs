@@ -918,13 +918,40 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
     let fx = Fixture::new();
     let data = fx.path("data");
     fx.set("data_dir", data.to_str().unwrap());
+    // The step lists the path it created, then closes with the counts.
     fx.holo()
         .args(["docker", "up"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("creating"));
+        .stderr(predicate::str::contains(format!(
+            "\n→ ensuring bind-mount paths under {0} exist\n    created {0}/a\n\
+             ✓ bind-mount paths ready: 1 created, 0 existed\n",
+            data.display()
+        )));
     assert!(data.join("a").is_dir());
     assert!(!fx.path("outside").exists());
+    // The next run finds it.
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "\n    exists  {}/a\n✓ bind-mount paths ready: 0 created, 1 existed\n",
+            data.display()
+        )));
+}
+
+#[test]
+fn docker_up_notes_a_stack_without_bind_mounts_in_the_data_dir() {
+    let fx = ingress_fixture("{}");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "\n· no bind-mount paths under /opt\n",
+        ))
+        .stderr(predicate::str::contains("ensuring bind-mount paths").not());
 }
 
 #[test]
