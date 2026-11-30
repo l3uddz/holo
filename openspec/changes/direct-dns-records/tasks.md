@@ -72,7 +72,8 @@
   - a slow fake `pull` that does not use up a phase's deadline;
   - `up -d` that fails after a delete in phase 2;
   - a delete in phase 2 that fails, with the Dockflare warning;
-  - a record that changes before the read again, including one given the marker and name of a kept service, and one deleted (404) before the read again;
+  - a record that changes before the read again, including one given the marker and name of a kept service, one renamed, one of another type, and one deleted (404) before the read again;
+  - a refused delete for a service switched to `holo.ingress: none`, with no Dockflare text;
   - a failed `--profile *` read with and without marked records;
   - a registered stack whose directory is missing;
   - a stack registered under a name other than its directory name;

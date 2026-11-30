@@ -181,7 +181,7 @@ Right before it deletes a record, holo SHALL read that record again by its ID. I
 
 ### Requirement: Switch from a direct route to a tunnel route
 
-When the service of a record that holo would delete is in the active configuration, `holo docker up` SHALL delete that record after `docker compose pull` and before `docker compose up -d`, so that Dockflare can create its `CNAME` when the container starts. When that delete fails, holo SHALL warn that the record blocks Dockflare, and say to delete it, then restart the service or start a reconciliation in Dockflare.
+When the service of a record that holo would delete is in the active configuration, `holo docker up` SHALL delete that record after `docker compose pull` and before `docker compose up -d`, so that Dockflare can create its `CNAME` when the container starts.
 
 #### Scenario: Service moved from Caddy to Dockflare
 
@@ -217,9 +217,35 @@ When holo deletes a record before `docker compose up -d` and the service has a t
 - **WHEN** the user runs `holo docker up`
 - **THEN** the `deleted DNS record` line for `plex` holds no restart hint
 
+### Requirement: Failed delete before the start
+
+When a delete before `docker compose up -d` fails, holo SHALL warn that it could not delete the record. When the service has its own `dockflare.*` labels, the warning SHALL add the Dockflare fix. For a tunnel route that holo wires, the blocked-tunnel warning SHALL give that fix instead, once. A service without a tunnel SHALL get no Dockflare text.
+
+#### Scenario: Delete refused for a service without a tunnel
+
+- **GIVEN** `plex` changed from `holo.ingress: direct` to `holo.ingress: none`, and the token may not delete records
+- **WHEN** holo deletes the record before `docker compose up -d`
+- **THEN** holo warns that it could not delete the record, without naming Dockflare
+
+### Requirement: Latest look at a blocking record
+
+holo SHALL judge whether a record still blocks a tunnel route by its latest look at it. A record that a read again showed gone, at another name, or of another type SHALL get no blocked-tunnel warning.
+
+#### Scenario: Record renamed between the phases
+
+- **GIVEN** a record of `plex` that holo would delete, which the user renames to `old-plex.example.com` after holo listed it, and `plex` now has `holo.ingress: public`
+- **WHEN** holo reads the record again before the delete
+- **THEN** holo keeps the record, and gives no blocked-tunnel warning for `plex.example.com`
+
+#### Scenario: Record removed between the phases
+
+- **GIVEN** a record of `plex` that holo would delete, which the user deletes after holo listed it, and `plex` now has `holo.ingress: public`
+- **WHEN** holo reads the record again and gets a 404
+- **THEN** holo gives no warning about the record
+
 ### Requirement: Tunnel routes blocked by an address record
 
-For each tunnel route that holo wires, `holo docker up` SHALL list the records at its hostname before the GHCR login. After the deletes before `docker compose up -d`, holo SHALL warn about each `A` or `AAAA` record there that it did not delete, whatever the reason. The warning SHALL say that the record blocks Dockflare's `CNAME`, name the service and the hostname, and say to delete the record, then restart the service or start a reconciliation in Dockflare.
+For each tunnel route that holo wires, `holo docker up` SHALL list the records at its hostname before the GHCR login. After the deletes before `docker compose up -d`, holo SHALL warn about each `A` or `AAAA` record there that may still hold the name, judged by holo's latest look at it. The warning SHALL say that the record blocks Dockflare's `CNAME`, name the service and the hostname, and say to delete the record, then restart the service or start a reconciliation in Dockflare.
 
 #### Scenario: Record made by hand
 
@@ -232,12 +258,6 @@ For each tunnel route that holo wires, `holo docker up` SHALL list the records a
 - **GIVEN** a record of `plex` with this stack's marker that holo would delete, which the user makes proxied after holo listed it, and `plex` now has `holo.ingress: public`
 - **WHEN** holo reads the record again before the delete
 - **THEN** holo keeps the record and warns that it blocks Dockflare's `CNAME`
-
-#### Scenario: Record removed between the phases
-
-- **GIVEN** a record of `plex` that holo would delete, which the user deletes after holo listed it, and `plex` now has `holo.ingress: public`
-- **WHEN** holo reads the record again and gets a 404
-- **THEN** holo gives no warning about the record
 
 ### Requirement: DNS records on down
 

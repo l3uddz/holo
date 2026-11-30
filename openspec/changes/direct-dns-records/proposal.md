@@ -15,7 +15,7 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
   - A tunnel route whose name still holds an `A` or `AAAA` record that holo will not delete, such as one made by hand, gets a warning: Dockflare cannot create its `CNAME` until that record goes.
 - **`holo docker up` and `down` delete records they no longer need.** A record is deleted only when all of these hold:
   - its comment is exactly this stack's marker;
-  - the service is not labelled `holo.ingress: direct` in the configuration with every profile;
+  - the service is not labelled `holo.ingress: direct` in the configuration with every profile, and holo wires no direct route for it in this run;
   - no other registered stack has a service directory of that name;
   - the record is a DNS-only `A` or `AAAA` record named `<service>.<public_domain>`;
   - it points at `public_ip`.
@@ -26,7 +26,8 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
 - **When holo manages records.** Only the `holo docker up` and `holo docker down` commands manage records, and only when all of these hold:
   - `public_domain` and `public_ip` are set;
   - a Cloudflare API token is available (`CLOUDFLARE_API_TOKEN` in holo's environment, else stored with `holo env`);
-  - the stack directory name is plain ASCII.
+  - the stack directory name is plain ASCII;
+  - the stack is registered, or no registered stack has its directory name.
 
   Otherwise holo sends no request. `holo docker config` and the deploy inside `holo docker access` never send a request to the DNS records.
 - **The token needs one more permission.** The permission list that holo names in errors gains `Zone: DNS: Edit`. The same token serves `holo docker access` and DNS records.
