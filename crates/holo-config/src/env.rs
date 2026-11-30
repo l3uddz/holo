@@ -131,6 +131,17 @@ impl Store {
     /// Returns an error when the file cannot be read, is not TOML, or holds
     /// an invalid name, a value that is not a string, or a NUL character.
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
+        warn_if_readable(&path);
+        Self::read(path)
+    }
+
+    /// Loads the store at `path` as [`Store::load`] does, without the
+    /// warning about its permissions, which `load` already gave.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::load`].
+    pub(crate) fn read(path: PathBuf) -> Result<Self> {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -138,7 +149,6 @@ impl Store {
                 return Err(err).with_context(|| format!("failed to read {}", path.display()));
             }
         };
-        warn_if_readable(&path);
         let values = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
         debug!(
             "loaded {} variable(s) from {}",
@@ -172,12 +182,7 @@ impl Store {
     /// Returns an error for an invalid name, an empty value, or a value with
     /// a NUL character.
     pub(crate) fn set(&mut self, name: &str, value: &str) -> Result<()> {
-        check_name(name)?;
-        ensure!(
-            !value.is_empty(),
-            "the value is empty; use `holo env unset {name}` to remove a variable"
-        );
-        check_value(name, value)?;
+        check_variable(name, value)?;
         self.values.insert(name.to_owned(), value.to_owned());
         Ok(())
     }
@@ -197,6 +202,21 @@ impl Store {
         let text = toml::to_string(&self.values).context("failed to render the variables")?;
         save::replace(&self.path, &text, save::Mode::Private)
     }
+}
+
+/// Checks a name and a value to store: a valid name, and a value that is not
+/// empty and holds no NUL character. Errors never contain the value.
+///
+/// # Errors
+///
+/// Returns an error that names the broken rule.
+pub(crate) fn check_variable(name: &str, value: &str) -> Result<()> {
+    check_name(name)?;
+    ensure!(
+        !value.is_empty(),
+        "the value is empty; use `holo env unset {name}` to remove a variable"
+    );
+    check_value(name, value)
 }
 
 /// Parses the file's text. Errors never quote the text, which holds secrets.

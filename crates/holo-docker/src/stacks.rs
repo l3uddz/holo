@@ -229,7 +229,6 @@ fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
         None => stack.name()?,
     };
     config.add_stack(&name, &path)?;
-    config.save()?;
     info!("registered stack `{name}` at {}", path.display());
     Ok(())
 }
@@ -258,10 +257,9 @@ fn list(config: &Config) -> Result<()> {
 
 fn remove(config: &mut Config, name: &str) -> Result<()> {
     ensure!(
-        config.remove_stack(name),
+        config.remove_stack(name)?,
         "no stack named `{name}` is registered"
     );
-    config.save()?;
     info!("unregistered stack `{name}`; its files were left alone");
     Ok(())
 }

@@ -55,7 +55,7 @@ Each method works in three steps:
    - `change_variables(change)` does the same for `env.toml`. It re-reads the file with a new `env::Store::read`, which does not repeat the permission warning that `Store::load` already gave at start-up.
 3. `change` returns whether it changed anything. Only then does the helper save. Either way it keeps the fresh values in `Config` and releases the lock.
 
-So a `holo config unset` of a key that is not set writes nothing, as today. Checks against other entries run on the fresh file under the lock. For example, `add_stack` checks that the name is free first, then the clash of directory names. This fixes two concurrent `holo stack add --name media`.
+So a `holo config unset` of a key that is not set writes nothing, as today. Checks against other entries run on the fresh file under the lock. For example, `add_stack` checks the path, the clash of directory names and the name against the fresh file, in today's order. This fixes two concurrent `holo stack add --name media` for directories with different names.
 
 Work that may take long stays outside the lock:
 - reading the value of `holo env set`, from the terminal or stdin;

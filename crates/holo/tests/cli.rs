@@ -5,9 +5,12 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
+use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::process::{Child, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
 use predicates::prelude::*;
@@ -237,7 +240,12 @@ impl Fixture {
     /// `holo` run from the stack root in a clean environment: the fake
     /// programs and system directories on `PATH`, and a fixture config file.
     fn holo(&self) -> Command {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
+        Command::from_std(self.std_holo())
+    }
+
+    /// [`Fixture::holo`] as a standard command, which can be spawned.
+    fn std_holo(&self) -> std::process::Command {
+        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("holo"));
         cmd.current_dir(self.path("stack"))
             .env_clear()
             .env("PATH", path_with(&bins().join(self.bin)))
@@ -245,6 +253,60 @@ impl Fixture {
             .env("HOLO_CONFIG", self.path("config.toml"))
             .env("XDG_DATA_HOME", self.path("data"));
         cmd
+    }
+
+    /// Starts `holo` with `args` and `stdin`, its stderr in a file.
+    fn spawn(&self, args: &[&str], stdin: &str) -> Running {
+        let stderr = self.path(&format!("stderr-{}", args.join("-").replace('/', "_")));
+        let mut child = self
+            .std_holo()
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr).unwrap())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        Running { child, stderr }
+    }
+
+    /// Holds the lock of the config file, as another holo command would,
+    /// until the returned file is dropped.
+    fn hold_lock(&self) -> fs::File {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.path(".config.toml.lock"))
+            .unwrap();
+        file.lock().unwrap();
+        file
+    }
+
+    /// Runs `commands` (arguments and stdin) at the same time: starts them
+    /// all while holding the lock, waits until each says that it waits for
+    /// it, then releases it. Returns whether each succeeded, and its stderr.
+    fn run_together(&self, commands: &[(&[&str], &str)]) -> Vec<(bool, String)> {
+        let lock = self.hold_lock();
+        let mut running: Vec<Running> = commands
+            .iter()
+            .map(|(args, stdin)| self.spawn(args, stdin))
+            .collect();
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        for command in &running {
+            command.wait_for(WAITING, deadline);
+        }
+        drop(lock);
+        running
+            .iter_mut()
+            .map(|command| command.finish(deadline))
+            .collect()
     }
 
     /// Stores `value` as `name` with `holo env set`, the value on stdin.
@@ -261,6 +323,67 @@ impl Fixture {
             .args(["config", "set", key, value])
             .assert()
             .success();
+    }
+}
+
+/// How long a test waits for a holo command it started.
+const CHILD_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The line of a holo command that waits for the lock.
+const WAITING: &str = "waiting for another holo command to finish changing";
+
+/// A started holo command, killed when dropped, so a failed test never
+/// leaves it running.
+struct Running {
+    child: Child,
+    stderr: PathBuf,
+}
+
+impl Running {
+    fn stderr(&self) -> String {
+        fs::read_to_string(&self.stderr).unwrap_or_default()
+    }
+
+    /// Waits until the command's stderr contains `text`.
+    fn wait_for(&self, text: &str, deadline: Instant) {
+        while !self.stderr().contains(text) {
+            assert!(
+                Instant::now() < deadline,
+                "holo never logged `{text}`: {}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the command ends; returns whether it succeeded, and its
+    /// stderr.
+    fn finish(&mut self, deadline: Instant) -> (bool, String) {
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                return (status.success(), self.stderr());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "holo did not finish: {}",
+                self.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// Fails unless every command succeeded.
+fn assert_all_succeeded(results: &[(bool, String)]) {
+    for (success, stderr) in results {
+        assert!(success, "{stderr}");
     }
 }
 
@@ -1828,6 +1951,228 @@ fn env_set_get_list_unset_and_path() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("`PIN` is not stored"));
+}
+
+/// Ten preferences with valid values.
+const TEN_PREFERENCES: [(&str, &str); 10] = [
+    ("data_dir", "/srv"),
+    ("docker_network", "holo"),
+    ("public_domain", "example.com"),
+    ("public_ip", "192.0.2.1"),
+    ("lan_ip", "192.0.2.2"),
+    ("hostname", "server-1"),
+    ("timezone", "Europe/London"),
+    ("uid", "1000"),
+    ("gid", "1000"),
+    ("docker_gid", "999"),
+];
+
+#[test]
+fn concurrent_config_sets_keep_every_value() {
+    let fx = Fixture::new();
+    let args: Vec<[&str; 4]> = TEN_PREFERENCES
+        .iter()
+        .map(|(key, value)| ["config", "set", key, value])
+        .collect();
+    let commands: Vec<(&[&str], &str)> = args.iter().map(|a| (&a[..], "")).collect();
+    assert_all_succeeded(&fx.run_together(&commands));
+    for (key, value) in TEN_PREFERENCES {
+        fx.holo()
+            .args(["config", "get", key])
+            .assert()
+            .success()
+            .stdout(format!("{value}\n"));
+    }
+}
+
+#[test]
+fn concurrent_env_sets_keep_every_variable() {
+    let fx = Fixture::new();
+    let names: Vec<String> = (0..10).map(|n| format!("VAR_{n}")).collect();
+    let values: Vec<String> = (0..10).map(|n| format!("value-{n}")).collect();
+    let args: Vec<[&str; 3]> = names.iter().map(|name| ["env", "set", name]).collect();
+    let commands: Vec<(&[&str], &str)> = args
+        .iter()
+        .zip(&values)
+        .map(|(a, value)| (&a[..], value.as_str()))
+        .collect();
+    assert_all_succeeded(&fx.run_together(&commands));
+    for (name, value) in names.iter().zip(&values) {
+        fx.holo()
+            .args(["env", "get", name])
+            .assert()
+            .success()
+            .stdout(format!("{value}\n"));
+    }
+    let mode = fs::metadata(fx.path("env.toml"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+}
+
+#[test]
+fn env_set_and_config_set_at_the_same_time_keep_both() {
+    let fx = Fixture::new();
+    let results = fx.run_together(&[
+        (&["env", "set", "TUNNEL_TOKEN"], "abc123xyz"),
+        (&["config", "set", "hostname", "server-1"], ""),
+    ]);
+    assert_all_succeeded(&results);
+    // Each waits naming the file it changes.
+    assert!(
+        results[0]
+            .1
+            .contains(&format!("{WAITING} {}", fx.path("env.toml").display())),
+        "{}",
+        results[0].1
+    );
+    assert!(
+        results[1]
+            .1
+            .contains(&format!("{WAITING} {}", fx.path("config.toml").display())),
+        "{}",
+        results[1].1
+    );
+    assert_eq!(fx.read("config.toml"), "hostname = \"server-1\"\n");
+    fx.holo()
+        .args(["env", "get", "TUNNEL_TOKEN"])
+        .assert()
+        .success()
+        .stdout("abc123xyz\n");
+}
+
+#[test]
+fn concurrent_stack_adds_register_every_stack() {
+    let fx = Fixture::new();
+    let dirs: Vec<String> = (0..10)
+        .map(|n| {
+            fx.write(&format!("s{n}/core/web/compose.yml"), "services: {}\n");
+            fx.path(&format!("s{n}")).display().to_string()
+        })
+        .collect();
+    let args: Vec<[&str; 3]> = dirs.iter().map(|dir| ["stack", "add", dir]).collect();
+    let commands: Vec<(&[&str], &str)> = args.iter().map(|a| (&a[..], "")).collect();
+    assert_all_succeeded(&fx.run_together(&commands));
+    let expected: Vec<String> = dirs
+        .iter()
+        .enumerate()
+        .map(|(n, dir)| format!("s{n}  {dir}\n"))
+        .collect();
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(expected.concat());
+}
+
+#[test]
+fn only_one_of_two_stacks_with_the_same_name_registers() {
+    let fx = Fixture::new();
+    for dir in ["media-a", "media-b"] {
+        fx.write(&format!("{dir}/core/web/compose.yml"), "services: {}\n");
+    }
+    let (a, b) = (
+        fx.path("media-a").display().to_string(),
+        fx.path("media-b").display().to_string(),
+    );
+    let results = fx.run_together(&[
+        (&["stack", "add", &a, "--name", "media"], ""),
+        (&["stack", "add", &b, "--name", "media"], ""),
+    ]);
+    let failed: Vec<&String> = results
+        .iter()
+        .filter(|(success, _)| !success)
+        .map(|(_, stderr)| stderr)
+        .collect();
+    assert_eq!(failed.len(), 1, "{results:?}");
+    assert!(
+        failed[0].contains("a stack named `media` is already registered"),
+        "{}",
+        failed[0]
+    );
+    assert_eq!(fx.read("config.toml").matches("media = ").count(), 1);
+}
+
+#[test]
+fn the_lock_file_is_private_and_stays() {
+    let fx = Fixture::new();
+    fx.set("hostname", "server-1");
+    let meta = fs::symlink_metadata(fx.path(".config.toml.lock")).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+}
+
+#[test]
+fn a_link_at_the_lock_path_stops_the_change() {
+    let fx = Fixture::new();
+    std::os::unix::fs::symlink(fx.path("target"), fx.path(".config.toml.lock")).unwrap();
+    fx.holo()
+        .args(["config", "set", "hostname", "server-1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(".config.toml.lock"));
+    assert!(!fx.path("config.toml").exists());
+    assert!(!fx.path("target").exists());
+}
+
+#[test]
+fn a_waiting_change_keeps_what_another_command_saved() {
+    let fx = Fixture::new();
+    let lock = fx.hold_lock();
+    let mut command = fx.spawn(&["config", "set", "hostname", "server-1"], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    command.wait_for(WAITING, deadline);
+    // Another command saves a preference while this one waits.
+    fx.write("config.toml", "timezone = \"Europe/London\"\n");
+    drop(lock);
+    let (success, stderr) = command.finish(deadline);
+    assert!(success, "{stderr}");
+    assert!(
+        stderr.contains(&format!("{WAITING} {}", fx.path("config.toml").display())),
+        "{stderr}"
+    );
+    assert_eq!(
+        fx.read("config.toml"),
+        "hostname = \"server-1\"\ntimezone = \"Europe/London\"\n"
+    );
+}
+
+#[test]
+fn readers_do_not_wait_for_the_lock() {
+    let fx = Fixture::new();
+    let _lock = fx.hold_lock();
+    for args in [
+        &["config", "get", "data_dir"][..],
+        &["env"],
+        &["stack", "ls"],
+    ] {
+        fx.holo()
+            .args(args)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .success();
+    }
+}
+
+#[test]
+fn env_set_warns_about_a_readable_file_once() {
+    let fx = Fixture::new();
+    fx.write("env.toml", "A = \"1\"\n");
+    fs::set_permissions(fx.path("env.toml"), fs::Permissions::from_mode(0o644)).unwrap();
+    let output = fx
+        .holo()
+        .args(["env", "set", "B"])
+        .write_stdin("2")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert_eq!(
+        stderr.matches("other users can read").count(),
+        1,
+        "{stderr}"
+    );
 }
 
 #[test]

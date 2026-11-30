@@ -15,21 +15,21 @@ Verify: `cargo test -p holo-config` and `cargo test -p holo --test cli`.
 
 ## 2. Lock and change under it — `fix(config): change the config files only under a lock`
 
-- [ ] 2.1 Add `crates/holo-config/src/lock.rs` (design §1):
+- [x] 2.1 Add `crates/holo-config/src/lock.rs` (design §1):
   - the lock file path from the config path;
   - open it with `rustix` (`OFlags::NOFOLLOW`, mode 0600), creating a non-empty parent directory first;
   - `try_lock`, then the `info` line naming the file being changed, then `lock`;
   - a guard that releases the lock on drop.
   Add `rustix.workspace = true` to `crates/holo-config/Cargo.toml`.
-- [ ] 2.2 In `lib.rs`, make the changing methods save under the lock through private `change_file` and `change_variables` (design §2):
+- [x] 2.2 In `lib.rs`, make the changing methods save under the lock through private `change_file` and `change_variables` (design §2):
   - remove `save` and `save_variables`;
   - `unset`, `remove_stack` and `unset_variable` return `Result<bool>`;
   - check input before the lock;
   - save only when something changed;
   - add `env::Store::read`;
-  - in `add_stack`, check the name before the directory-name clash.
+  - in `add_stack`, run today's checks of the path, the directory name and the name against the file read under the lock.
   Update `cli.rs` (with `set` and `unset` helpers), `env_cli.rs` and `holo-docker/src/stacks.rs`. Keep the value prompt of `holo env set` and the stack checks of `holo stack add` outside the lock. Update the unit tests that called `save` or count the files in the config directory.
-- [ ] 2.3 Unit tests:
+- [x] 2.3 Unit tests:
   - a second lock waits until the first is released;
   - a link at the lock path fails with an error that names it;
   - the lock file has mode 0600 and stays;
@@ -37,7 +37,7 @@ Verify: `cargo test -p holo-config` and `cargo test -p holo --test cli`.
   - an invalid input creates no lock file and writes nothing;
   - a change that changes nothing writes no file ("Nothing to change");
   - re-reading `env.toml` under the lock warns about its permissions only once per command.
-- [ ] 2.4 End-to-end tests in `crates/holo/tests/cli.rs`:
+- [x] 2.4 End-to-end tests in `crates/holo/tests/cli.rs`:
   - "Concurrent preference changes": ten `holo config set` processes with ten keys;
   - "Concurrent stores": ten `holo env set` with values on stdin, and mode 0600;
   - "Store and preference at the same time";
