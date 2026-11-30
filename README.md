@@ -129,6 +129,7 @@ holo config path
 | Key | Variable | Default | Meaning |
 | --- | --- | --- | --- |
 | `data_dir` | `HOLO_DATA_DIR` | `/opt` | Host directory for persistent app data |
+| `stacks_dir` | `HOLO_STACKS_DIR` | `$HOME/holo` | Directory in which `holo stack new` creates stacks |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |

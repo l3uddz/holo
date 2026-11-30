@@ -922,6 +922,43 @@ fn docker_receives_preferences_and_environment_overrides_them() {
 }
 
 #[test]
+fn stacks_dir_defaults_to_holo_in_the_home_folder() {
+    let fx = Fixture::new();
+    let home = fx.path("home");
+    let default = format!("{}/holo", home.display());
+    fx.holo()
+        .env("HOME", &home)
+        .arg("config")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "stacks_dir               HOLO_STACKS_DIR               {default} (default)"
+        )));
+    fx.holo()
+        .env("HOME", &home)
+        .args(["docker", "config"])
+        .assert()
+        .success();
+    assert!(
+        fx.read("docker.env")
+            .contains(&format!("HOLO_STACKS_DIR={default}\n"))
+    );
+    // Without HOME it has no value, and nothing fails.
+    fx.holo()
+        .args(["config", "get", "stacks_dir"])
+        .assert()
+        .failure();
+    fx.holo()
+        .env("HOME", &home)
+        .args(["config", "set", "stacks_dir", "stacks"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "stacks_dir must be an absolute path",
+        ));
+}
+
+#[test]
 fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
     let fx = Fixture::new();
     let data = fx.path("data");

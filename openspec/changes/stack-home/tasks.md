@@ -2,8 +2,8 @@
 
 ## 1. `stacks_dir` preference
 
-- [ ] 1.1 Add `Key::StacksDir` (`stacks_dir`, `HOLO_STACKS_DIR`) after `DataDir`, with the `data_dir` path checks moved into a shared helper. Compute the `$HOME/holo` default in `Config::load_from`, return it from `Config::lookup` as `Source::Default`, and add `Config::stacks_dir()`. Add unit tests in `key.rs` and `lib.rs` for: the default from `HOME`, no default without `HOME` or with a relative `HOME` or one with whitespace, file and environment overriding the default, and a relative value refused. Commit: `feat(config): add the stacks_dir preference`.
-- [ ] 1.2 Update the end-to-end tests in `crates/holo/tests/cli.rs` that list exported variables or `holo config list` output. Add the `stacks_dir` row to the README preferences table. Verify with `cargo test -p holo`. Same commit as 1.1.
+- [x] 1.1 Add `Key::StacksDir` (`stacks_dir`, `HOLO_STACKS_DIR`) after `DataDir`, with the `data_dir` path checks moved into a shared helper. Compute the `$HOME/holo` default in `Config::load_from`, return it from `Config::lookup` as `Source::Default`, and add `Config::stacks_dir()`. Add unit tests in `key.rs` and `lib.rs` for: the default from `HOME`, no default without `HOME` or with a relative `HOME` or one with whitespace, file and environment overriding the default, and a relative value refused. Commit: `feat(config): add the stacks_dir preference`.
+- [x] 1.2 Update the end-to-end tests in `crates/holo/tests/cli.rs` that list exported variables or `holo config list` output. Add the `stacks_dir` row to the README preferences table. Verify with `cargo test -p holo`. Same commit as 1.1.
 
 ## 2. Empty stacks
 
