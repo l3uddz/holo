@@ -40,7 +40,7 @@
   - a service with a direct route in this run is never a candidate, also when the kept set misses it;
   - the restart hint for `public` and for own `dockflare.*` labels, and none for `none`;
   - the stack itself empty or unreadable, with and without matching records;
-  - a failed read again for a service with own `dockflare.*` labels, and a failed tunnel-name list, both with the Dockflare fix in the delete warning;
+  - a failed read again for a service with a tunnel route or own `dockflare.*` labels: the fix in the delete warning; a blocker confirmed by the list or the read again: the fix in the blocked-tunnel warning, once;
   - an IPv6 address, and the other address family;
   - a proxied record, and a marker over 100 characters;
   - a service part that is not a DNS label, and a stack name with other characters.
