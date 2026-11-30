@@ -16,13 +16,13 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
 - **`holo docker up` and `down` delete records they no longer need.** A record is deleted only when all of these hold:
   - its comment is exactly this stack's marker;
   - the service is not labelled `holo.ingress: direct` in the configuration with every profile;
-  - no other registered stack has the service;
+  - no other registered stack has a service directory of that name;
   - the record is a DNS-only `A` or `AAAA` record named `<service>.<public_domain>`;
   - it points at `public_ip`.
 
   holo reads each record again right before it deletes it. `up` deletes the records of services still in the stack right before it starts the containers, so Dockflare can create its `CNAME`, and the rest after the containers start; `down` deletes after the containers stop. A failed login or pull deletes nothing. A service that is disabled when its stack goes down loses its record; the records of services that are still direct stay.
-- **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. A service that moved to another stack on this host keeps its record, marked by the old stack. A name that points elsewhere gives a warning, because the route cannot reach this host.
-- **DNS problems never fail a command.** Every Cloudflare error is a warning, and `up` and `down` go on.
+- **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. A service that moved to another stack on this host keeps its record, marked by the old stack, when its directory is named after the service. A name that points elsewhere gives a warning, because the route cannot reach this host.
+- **DNS problems never fail a command.** Every Cloudflare error is a warning, except a 401 or 403 in a lookup or list for a stack without direct services, which logs at `debug`. `up` and `down` go on.
 - **When holo manages records.** Only the `holo docker up` and `holo docker down` commands manage records, and only when all of these hold:
   - `public_domain` and `public_ip` are set;
   - a Cloudflare API token is available (`CLOUDFLARE_API_TOKEN` in holo's environment, else stored with `holo env`);

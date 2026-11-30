@@ -70,11 +70,11 @@
   - a slow fake `pull` that does not use up a phase's deadline;
   - `up -d` that fails after a delete in phase 2;
   - a delete in phase 2 that fails, with the Dockflare warning;
-  - a record that changes before the read again;
+  - a record that changes before the read again, including one given the marker and name of a kept service, and one deleted (404) before the read again;
   - a failed `--profile *` read with and without marked records;
   - a registered stack whose directory is missing;
   - a stack registered under a name other than its directory name;
-  - a stack run with `--dir` that shares its directory name with a registered stack;
+  - a stack that is not registered and shares its directory name with a registered stack, chosen with `--dir` and from the current directory;
   - a 403 at `debug` for a stack with tunnel routes only;
   - an inactive profile that keeps its record;
   - `up --all` with a service that moved between two stacks, in both orders;

@@ -114,8 +114,8 @@ Holo lists the records whose comment starts with `holo: stack=<stack> service=` 
 
 Two more checks apply before any delete:
 
-- **Duplicate stack names.** The registry refuses two stacks with one directory name, but a stack run with `--dir` that is not registered can share its directory name with a registered one. Then holo cannot tell their records apart. It creates and deletes nothing for the unregistered stack, and warns once.
-- **Read again before each delete.** Right before a delete, holo reads the record again by its ID (`GET …/dns_records/<id>`) and checks rules 1, 4, 5, and 6 once more. A record that changed in the meantime stays. Cloudflare has no conditional delete, so this narrows the race but cannot close it.
+- **Duplicate stack names.** The registry refuses two stacks with one directory name, but a stack that is not registered, chosen with `--dir` or found from the current directory, can share its directory name with a registered one. The check applies to the stack holo resolved, however it was chosen. Then holo cannot tell their records apart. It creates and deletes nothing for the unregistered stack, and warns once.
+- **Read again before each delete.** Right before a delete, holo reads the record again by its ID (`GET …/dns_records/<id>`). The record must still have exactly the comment and the name it had in the list, and meet rules 4 and 6. A record that changed in the meantime stays, also one that now carries the marker of another service. Cloudflare has no conditional delete, so this narrows the race but cannot close it.
 
 After the delete, holo logs `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`.
 
@@ -140,7 +140,7 @@ When `b` later switches the service to a tunnel route, `a`'s record blocks Dockf
   - If the delete fails, holo warns that Dockflare cannot create its record while this one exists, and tells the user to delete it, then restart `<service>` or start a reconciliation in Dockflare.
   - If `up -d` fails after the delete, the next successful `up` starts the new container, and Dockflare creates its record then.
 - **Tunnel to direct.** The service now has `holo.ingress: direct`. Its name may still hold Dockflare's `CNAME`. Holo never changes that record: it may belong to a rule that holo cannot see, such as one added by hand in Dockflare, a path rule, or another host on the same tunnel. Holo warns with the hint described under "Creating", and creates its record on the first `up` after the `CNAME` is gone. A direct route has no Cloudflare Access, and the README says so.
-- **Tunnel routes blocked by an address record.** In phase 1, for each tunnel route holo wires, holo lists the records at its hostname. After phase 2, holo warns about each `A` or `AAAA` record there that it did not delete, whatever the reason. The warning says that the record blocks Dockflare's `CNAME`, and tells the user to delete it, then restart `<service>` or start a reconciliation in Dockflare. This covers:
+- **Tunnel routes blocked by an address record.** In phase 1, for each tunnel route holo wires, holo lists the records at its hostname. After phase 2, holo warns about each `A` or `AAAA` record there that may still hold the name: one it kept, one it read again and found changed but still at the name, and one whose read again or delete failed or ran out of time. A record that the read again shows gone (404), or at another name, gets no warning. The warning says that the record blocks Dockflare's `CNAME`, and tells the user to delete it, then restart `<service>` or start a reconciliation in Dockflare. This covers:
   - records made by hand, as the Caddy template asked for until now;
   - another stack's record;
   - a record that changed between the phases;

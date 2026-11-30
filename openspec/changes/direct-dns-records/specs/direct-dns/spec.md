@@ -165,11 +165,17 @@ holo SHALL delete a record only when its comment is this stack's marker for a se
 
 ### Requirement: Check again before a delete
 
-Right before it deletes a record, holo SHALL read that record again by its ID, and keep it when it no longer meets the rule for a delete.
+Right before it deletes a record, holo SHALL read that record again by its ID. It SHALL keep the record unless it still has exactly the comment and the name it had in the list, is an `A` or `AAAA` record that is not proxied, and points at `public_ip`.
 
 #### Scenario: Record changed after the list
 
 - **GIVEN** a record that holo would delete, which the user makes proxied after holo listed it
+- **WHEN** holo reads the record again before the delete
+- **THEN** holo keeps the record
+
+#### Scenario: Record given to another service
+
+- **GIVEN** a record that holo would delete for the removed service `old`, whose comment and name the user changes to those of the direct service `plex` after holo listed it
 - **WHEN** holo reads the record again before the delete
 - **THEN** holo keeps the record
 
@@ -211,9 +217,15 @@ For each tunnel route that holo wires, `holo docker up` SHALL list the records a
 - **WHEN** holo reads the record again before the delete
 - **THEN** holo keeps the record and warns that it blocks Dockflare's `CNAME`
 
+#### Scenario: Record removed between the phases
+
+- **GIVEN** a record of `plex` that holo would delete, which the user deletes after holo listed it, and `plex` now has `holo.ingress: public`
+- **WHEN** holo reads the record again and gets a 404
+- **THEN** holo gives no warning about the record
+
 ### Requirement: DNS records on down
 
-When it manages DNS records, `holo docker down` SHALL read which services are direct after it generates the files, stop the stack, and then delete the records that are no longer needed. It SHALL keep the records of direct services and create none. When the read fails, or the stack does not stop, holo SHALL delete nothing; a failed read SHALL warn and still stop the stack.
+When it manages DNS records, `holo docker down` SHALL read which services are direct after it generates the files, stop the stack, and then delete the records that are no longer needed. It SHALL keep the records of direct services and create none. When the read fails, or the stack does not stop, holo SHALL delete nothing; a failed read SHALL still stop the stack, and warn when the stack has marked records.
 
 #### Scenario: Disabled service
 
@@ -269,11 +281,11 @@ A failed Cloudflare request SHALL give a warning that names the step, and holo S
 
 ### Requirement: DNS records of several stacks
 
-holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service that another registered stack has SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
+holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service for which another registered stack has a service directory of the same name SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
 
 #### Scenario: Service moved to another stack
 
-- **GIVEN** a record with the marker of the stack `a` for `plex`, pointing at `public_ip`, and `plex` moved to the registered stack `b`
+- **GIVEN** a record with the marker of the stack `a` for `plex`, pointing at `public_ip`, and the directory `plex` moved to the registered stack `b`
 - **WHEN** the user runs `holo docker up --all`, in either order of the stacks
 - **THEN** holo keeps the record, and creates no second record
 
@@ -291,7 +303,7 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 
 ### Requirement: A stack that shares a registered name
 
-When a stack that is not registered has the directory name of a registered stack, holo SHALL warn and create and delete no record for it.
+When the stack holo resolved, with `--dir` or from the current directory, is not registered and has the directory name of a registered stack, holo SHALL warn and create and delete no record for it.
 
 #### Scenario: Two stacks with one directory name
 
