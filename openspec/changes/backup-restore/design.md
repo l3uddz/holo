@@ -86,7 +86,7 @@ Bind { source, read_only }
 
 ### D2. Apps and their data
 
-- An app is one holo service, and its data is `<data_dir>/<name>`.
+- An app is one holo service, and its data is `<data_dir>/<name>`. The app folder itself must be a real directory, so the helper cannot escape the data tree through a link at its root.
 - Each archive's first member is `./`, the app folder itself, with its owner, mode, times and extended attributes. All other member paths are relative to it, so `zstd -d < plex.tar.zst | tar -x -C /opt/plex` works without holo.
 - An app without a folder gets a note and no archive, and disabled services are backed up.
 - The coverage warnings come from the view, once per run: each named volume, and each bind source under `data_dir` outside every app folder. A note lists the visible folders in `data_dir` that belong to no service. Paths are compared after `canonicalize`.
@@ -145,17 +145,17 @@ Bind { source, read_only }
   - `archive` writes the compressed stream to stdout. holo hashes it with SHA-256 on its own thread, while it writes the 0600 file as the user.
   - `extract` reads from stdin.
   - The helper never mounts `backup_dir`.
-- **The result line.** The helper's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and shows all other lines as details.
+- **The result line.** The archive operation's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and shows all other lines as details.
 - **Starting it.** `holo __helper` is dispatched before the config loads.
 - **A binary that can't run.** Exit 255 with `exec <exe>: no such file or directory` on stderr, which task 1 measured, maps to "the backup helper could not run holo; use the static release binary". Any other failure shows Docker's own error.
 - **Leftovers.** Each backup and restore first kills containers labelled `holo.helper=1` that an earlier run left behind.
 
 ### D5. Format and speed
 
-- **Format.** GNU tar headers, with PAX records for extended attributes and the exact `mtime`, written with the `tar` crate. Sparse files use the GNU sparse format, as `append_file` writes it. zstd compresses at level 3, with a frame checksum. GNU tar and `zstd` read the result; a test runs them on it.
+- **Format.** GNU tar headers, with PAX records for extended attributes and exact access and modification times, written with the `tar` crate. Sparse files use the GNU sparse format, as `append_file` writes it. zstd compresses at level 3, with a frame checksum. GNU tar and `zstd` read the result; a test runs them on it.
 - **Workers.** With `h` helpers running at once:
   - `h` is 3 for snapshot and live runs on hosts with 4 CPUs or more, and 1 otherwise;
-  - each helper uses `max(1, available_parallelism / h)` walk threads and zstd workers.
+  - each helper uses `max(1, available_parallelism / h)` walk threads and zstd workers, capped at 64 so the read-ahead budget can cover every walk thread.
 - **Walking.** `walk.rs` uses `ignore::WalkBuilder`:
   - with `standard_filters(false)` and no symlinks followed;
   - not with `same_file_system`, because btrfs subvolumes differ in `st_dev`;
@@ -293,8 +293,8 @@ Steps 2 to 4 sit under the guard and the journal. The order is the config first,
   - Each task lists its cases.
 - **Real checks,** each after asking the maintainer:
   - task 1, on Docker before the archive code;
-  - before task 12, the btrfs sequence on the test server;
-  - task 17.2, a release-build round trip with throughput.
+  - before task 8, the btrfs sequence on the test server;
+  - task 13.2, a release-build round trip with throughput.
 
 ## Risks / Trade-offs
 

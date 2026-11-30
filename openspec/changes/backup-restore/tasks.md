@@ -248,7 +248,7 @@ Commit: `feat(restore): restore apps from a run`
 
 Commit: `feat(restore): rebuild the config and stacks on a new host`
 
-- [ ] 11.1 `config_archive.rs`:
+- [x] 11.1 `config_archive.rs`:
   - parse the archived config;
   - write `config.toml` and `env.toml` (0600);
   - map stacks by their path relative to the default `stacks_dir`;

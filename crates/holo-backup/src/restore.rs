@@ -9,6 +9,7 @@ use clap::Args;
 use holo_config::{BackupLock, Config};
 use holo_log::{detail, done, note, step};
 
+use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest};
@@ -23,17 +24,29 @@ pub struct RestoreArgs {
     /// Run name, run folder, or latest.
     run: String,
     /// Apps as name or stack/name. Defaults to every app in the run.
-    #[arg(value_name = "ADDRESS", conflicts_with = "apps")]
+    #[arg(value_name = "ADDRESS", conflicts_with_all = ["apps", "config"])]
     addresses: Vec<String>,
-    /// Restore app data only.
-    #[arg(long)]
-    apps: bool,
+    #[command(flatten)]
+    scope: Scope,
+    /// Keep existing different config files and stacks under replacement names.
+    #[arg(long, conflicts_with_all = ["apps", "addresses"])]
+    overwrite_config: bool,
     /// Delete the old app folder after its containers restart.
     #[arg(long)]
     discard_old: bool,
     /// Check the run and show the changes without making them.
     #[arg(long)]
     dry_run: bool,
+}
+
+#[derive(Debug, Args)]
+struct Scope {
+    /// Restore app data only.
+    #[arg(long)]
+    apps: bool,
+    /// Restore host preferences, stored variables and stacks only.
+    #[arg(long, conflicts_with = "apps")]
+    config: bool,
 }
 
 struct AppRestore {
@@ -74,17 +87,21 @@ impl Paths {
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     let dir = verify::run_dir(config, &args.run)?;
     let manifest = Manifest::read(&dir)?;
-    let selected = select(&manifest, &args.addresses)?;
-    let data = manifest::existing_prefix(&config.data_dir())?;
-    let (apps, remap) = plan(config, &manifest, &dir, &data, selected)?;
-    leftovers(&data)?;
+    let remap = Remap {
+        from: Owner {
+            uid: manifest.uid,
+            gid: manifest.gid,
+        },
+        to: Owner::current(config),
+    };
     if args.dry_run {
-        dry_run(config, &apps, &data, args.discard_old)?;
+        let plan = Plan::build(args, config, &dir, &manifest, remap)?;
+        plan.preview(config, args.discard_old)?;
         return Ok(ExitCode::SUCCESS);
     }
     let _lock = BackupLock::take(config.path())?;
     let interrupt = Interrupt::new(config)?;
-    let result = execute(config, &data, apps, remap, args.discard_old, &interrupt);
+    let result = restore(args, config, &dir, &manifest, remap, &interrupt);
     if interrupt.cancelled() {
         note!("restore interrupted");
         return Ok(ExitCode::from(130));
@@ -92,6 +109,88 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     result?;
     note!("run `holo docker up` when ready to deploy the restored stacks");
     Ok(ExitCode::SUCCESS)
+}
+
+fn restore(
+    args: &RestoreArgs,
+    config: &Config,
+    dir: &Path,
+    manifest: &Manifest,
+    remap: Remap,
+    interrupt: &Interrupt,
+) -> Result<()> {
+    let plan = Plan::build(args, config, dir, manifest, remap)?;
+    interrupt.check()?;
+    stops::recover(config)?;
+    helper::sweep(config)?;
+    if let Some(staged) = plan.config {
+        staged.apply(interrupt)?;
+        let restored =
+            Config::load().map_err(|_| anyhow::anyhow!("could not read the restored config"))?;
+        config_archive::report_preferences(&restored);
+    }
+    execute(
+        config,
+        &plan.data,
+        plan.apps,
+        remap,
+        args.discard_old,
+        interrupt,
+    )
+}
+
+struct Plan {
+    config: Option<ConfigPlan>,
+    data: PathBuf,
+    apps: Vec<AppRestore>,
+}
+
+impl Plan {
+    fn build(
+        args: &RestoreArgs,
+        current: &Config,
+        dir: &Path,
+        manifest: &Manifest,
+        remap: Remap,
+    ) -> Result<Self> {
+        let with_config = args.scope.config || (!args.scope.apps && args.addresses.is_empty());
+        let config = with_config
+            .then(|| ConfigPlan::build(current, dir, manifest, remap.to, args.overwrite_config))
+            .transpose()?;
+        let data = config.as_ref().map_or_else(
+            || manifest::existing_prefix(&current.data_dir()),
+            |cfg| Ok(cfg.data.clone()),
+        )?;
+        let apps = if args.scope.config {
+            Vec::new()
+        } else {
+            let names = config
+                .as_ref()
+                .map_or_else(|| registered(current), |cfg| Ok(cfg.services.clone()))?;
+            plan_apps(dir, &data, &names, select(manifest, &args.addresses)?)?
+        };
+        leftovers(&data)?;
+        if remap.from != remap.to {
+            note!(
+                "remap UID {} to {}, GID {} to {}",
+                remap.from.uid,
+                remap.to.uid,
+                remap.from.gid,
+                remap.to.gid
+            );
+        }
+        Ok(Self { config, data, apps })
+    }
+
+    fn preview(&self, current: &Config, discard: bool) -> Result<()> {
+        if let Some(config) = &self.config {
+            config.report();
+        }
+        if self.apps.is_empty() {
+            return Ok(());
+        }
+        dry_run(current, &self.apps, &self.data, discard)
+    }
 }
 
 fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<Vec<&'a Archive>> {
@@ -132,46 +231,28 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
-fn plan(
-    config: &Config,
-    manifest: &Manifest,
+fn plan_apps(
     dir: &Path,
     data: &Path,
+    names: &BTreeSet<String>,
     selected: Vec<&Archive>,
-) -> Result<(Vec<AppRestore>, Remap)> {
-    let names = registered(config)?;
+) -> Result<Vec<AppRestore>> {
     let host = Host::read(data)?;
     let time = manifest::now()?;
-    let mut apps = Vec::new();
     let needed = selected
         .iter()
         .map(|archive| archive.bytes_read)
         .fold(0_u64, u64::saturating_add);
-    for archive in selected {
-        apps.push(plan_app(archive, &names, &host, dir, data, &time)?);
-    }
+    let apps = selected
+        .into_iter()
+        .map(|archive| plan_app(archive, names, &host, dir, data, &time))
+        .collect::<Result<_>>()?;
     ensure!(
         verify::free_space(data)? >= needed,
         "not enough free space in data_dir {}: need {needed} bytes",
         data.display()
     );
-    let remap = Remap {
-        from: Owner {
-            uid: manifest.uid,
-            gid: manifest.gid,
-        },
-        to: Owner::current(config),
-    };
-    if remap.from != remap.to {
-        note!(
-            "remap UID {} to {}, GID {} to {}",
-            remap.from.uid,
-            remap.to.uid,
-            remap.from.gid,
-            remap.to.gid
-        );
-    }
-    Ok((apps, remap))
+    Ok(apps)
 }
 
 fn plan_app(
@@ -222,16 +303,14 @@ fn execute(
     discard: bool,
     interrupt: &Interrupt,
 ) -> Result<()> {
-    stops::recover(config)?;
-    helper::sweep(config)?;
     if apps.is_empty() {
         return Ok(());
     }
     prepare_data(data)?;
     let helper = Helper::prepare(config, interrupt)?;
-    for (index, app) in apps.into_iter().enumerate() {
+    for app in apps {
         interrupt.check()?;
-        restore_app(config, &helper, data, app, remap, discard, index)?;
+        restore_app(config, &helper, data, app, remap, discard)?;
     }
     Ok(())
 }
@@ -252,20 +331,19 @@ fn restore_app(
     app: AppRestore,
     remap: Remap,
     discard: bool,
-    index: usize,
 ) -> Result<()> {
     let paths = app.paths;
     step!("extracting {}", app.name);
-    if let Err(err) = helper.extract(data, &paths.stage, app.file, remap, index) {
+    if let Err(err) = helper.extract(data, &paths.stage, app.file, remap) {
         return Err(err).with_context(|| format!("extract {}", app.name));
     }
     let ids = Containers::read(config)?.for_app(&paths.live, data, true)?;
     let mut stopped = Stopped::stop(config, &app.name, ids)?;
-    let exchanged = helper.exchange(data, &paths, index);
+    let exchanged = helper.exchange(data, &paths);
     stopped.start()?;
     exchanged?;
     if discard {
-        helper.remove(data, &paths.old, index)?;
+        helper.remove(data, &paths.old)?;
     } else if paths.old.is_dir() {
         note!("old data is in {}", paths.old.display());
     }

@@ -3,6 +3,7 @@ use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
@@ -22,6 +23,7 @@ pub(crate) struct Helper<'a> {
     config: &'a Config,
     exe: PathBuf,
     interrupt: &'a Interrupt,
+    next_id: AtomicUsize,
 }
 
 pub(crate) struct Archived {
@@ -38,9 +40,16 @@ impl<'a> Helper<'a> {
             config,
             exe,
             interrupt,
+            next_id: AtomicUsize::new(0),
         };
         helper.ensure_image()?;
         Ok(helper)
+    }
+
+    fn next_name(&self) -> String {
+        // Docker can remove a previous --rm container after its client exits.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("holo-helper-{}-{id}", std::process::id())
     }
 
     fn ensure_image(&self) -> Result<()> {
@@ -122,11 +131,10 @@ impl<'a> Helper<'a> {
         source: &Path,
         path: &Path,
         workers: u32,
-        index: usize,
         rules: &[manifest::Rule],
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
-        let name = format!("holo-helper-{}-{index}", std::process::id());
+        let name = self.next_name();
         let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
         command
             .arg("archive")
@@ -167,15 +175,8 @@ impl<'a> Helper<'a> {
         Ok(Archived { sha256, stats })
     }
 
-    pub(crate) fn extract(
-        &self,
-        data: &Path,
-        dest: &Path,
-        file: File,
-        remap: Remap,
-        index: usize,
-    ) -> Result<()> {
-        let name = format!("holo-helper-{}-{index}", std::process::id());
+    pub(crate) fn extract(&self, data: &Path, dest: &Path, file: File, remap: Remap) -> Result<()> {
+        let name = self.next_name();
         let mut command = self.command(
             data,
             &name,
@@ -195,8 +196,8 @@ impl<'a> Helper<'a> {
         self.run_restore_helper(&name, &mut command, "extract app archive")
     }
 
-    pub(crate) fn exchange(&self, data: &Path, paths: &Paths, index: usize) -> Result<()> {
-        let name = format!("holo-helper-{}-{index}", std::process::id());
+    pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
+        let name = self.next_name();
         let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
         command
             .arg("exchange")
@@ -205,8 +206,8 @@ impl<'a> Helper<'a> {
         self.run_restore_helper(&name, &mut command, "exchange app folders")
     }
 
-    pub(crate) fn remove(&self, data: &Path, path: &Path, index: usize) -> Result<()> {
-        let name = format!("holo-helper-{}-{index}", std::process::id());
+    pub(crate) fn remove(&self, data: &Path, path: &Path) -> Result<()> {
+        let name = self.next_name();
         let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
         command.arg("remove").arg(path).stdin(Stdio::null());
         self.run_restore_helper(&name, &mut command, "remove the old app folder")
@@ -256,12 +257,6 @@ pub(crate) fn hash_copy(
 
 fn result(output: &Output, bytes: u64) -> Result<Stats> {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if output.status.code() == Some(255)
-        && stderr.contains("exec ")
-        && stderr.contains("no such file or directory")
-    {
-        bail!("the backup helper could not run holo; use the static release binary");
-    }
     require_success(output, "the backup helper")?;
     let mut lines = stderr.lines();
     let result = lines
@@ -281,11 +276,18 @@ fn result(output: &Output, bytes: u64) -> Result<Stats> {
 }
 
 fn require_success(output: &Output, operation: &str) -> Result<()> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(255)
+        && stderr.contains("exec ")
+        && stderr.contains("no such file or directory")
+    {
+        bail!("the backup helper could not run holo; use the static release binary");
+    }
     ensure!(
         output.status.success(),
         "{operation} failed ({}): {}",
         output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
+        stderr.trim()
     );
     Ok(())
 }

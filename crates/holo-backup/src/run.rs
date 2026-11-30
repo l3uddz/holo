@@ -128,8 +128,7 @@ impl Backup<'_> {
         let helper = Helper::prepare(self.config, self.interrupt)?;
         let jobs: Vec<_> = apps
             .iter()
-            .enumerate()
-            .map(|(index, app)| {
+            .map(|app| {
                 let mode = if live {
                     "live"
                 } else {
@@ -139,12 +138,7 @@ impl Backup<'_> {
                     || app.source.clone(),
                     |snapshot| snapshot.app_source(&app.name),
                 );
-                Ok::<_, anyhow::Error>(Job {
-                    index,
-                    app,
-                    mode,
-                    source,
-                })
+                Ok::<_, anyhow::Error>(Job { app, mode, source })
             })
             .collect::<Result<_>>()?;
         let threads = cpu_count();
@@ -229,7 +223,6 @@ impl Backup<'_> {
 }
 
 struct Job<'a> {
-    index: usize,
     app: &'a App,
     mode: &'static str,
     source: PathBuf,
@@ -241,15 +234,7 @@ impl Job<'_> {
     }
 
     fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
-        archive(
-            helper,
-            dir,
-            self.app,
-            &self.source,
-            self.index,
-            self.mode,
-            workers,
-        )
+        archive(helper, dir, self.app, &self.source, self.mode, workers)
     }
 }
 
@@ -346,7 +331,6 @@ fn archive(
     dir: &Path,
     app: &App,
     source: &Path,
-    index: usize,
     mode: &str,
     workers: u32,
 ) -> Result<Archive> {
@@ -354,7 +338,7 @@ fn archive(
     let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
     let mut archive = Archive::new(Kind::App, app.name.clone(), Some(app.stack.clone()), mode);
     archive.rules.clone_from(&app.rules.exclude);
-    match helper.archive(source, &path, workers, index, &app.rules.exclude) {
+    match helper.archive(source, &path, workers, &app.rules.exclude) {
         Ok(result) => {
             archive.sha256 = Some(result.sha256);
             archive.size = result.stats.bytes;
@@ -392,6 +376,18 @@ fn storage_full(err: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
 
+    struct FullDisk;
+
+    impl std::io::Write for FullDisk {
+        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn storage_full_stops_the_run_with_its_partial_folder() {
         let dir = tempfile::tempdir().unwrap();
@@ -405,8 +401,8 @@ mod tests {
             Some("media".to_owned()),
             "stopped",
         );
-        let err = std::io::Error::from(ErrorKind::StorageFull);
-        let err = app_failed(name, &path, &mut archive, err.into()).unwrap_err();
+        let err = helper::hash_copy(b"data".as_slice(), FullDisk).unwrap_err();
+        let err = app_failed(name, &path, &mut archive, err).unwrap_err();
         assert!(err.to_string().contains("backup disk is full"));
         assert!(path.exists());
         assert!(!dir.path().join("20260301T000000Z").exists());

@@ -1013,3 +1013,164 @@ fn recover_interrupted_restore(fx: &Fixture) {
     assert!(!fx.path("config/backup-stopped").exists());
     assert!(data.join(".alpha.restore-20260201T000000Z").is_dir());
 }
+
+fn default_home_backup() -> Fixture {
+    let fx = Fixture::new();
+    let root = fx.0.path().display();
+    fx.app("alpha");
+    let stack = fx.path("source-home/holo/media");
+    fs::create_dir_all(stack.parent().unwrap()).unwrap();
+    fs::rename(fx.path("stack"), stack).unwrap();
+    fx.write(
+        "config/config.toml",
+        &format!(
+            "data_dir = \"{root}/data\"\nbackup_dir = \"{root}/backups\"\nuid = 55000\ngid = 55010\n[stacks]\nmedia = \"{root}/source-home/holo/media\"\n"
+        ),
+    );
+    fs::set_permissions(
+        fx.path("config/config.toml"),
+        fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    fx.create()
+        .env("HOME", fx.path("source-home"))
+        .assert()
+        .success();
+    fx
+}
+
+#[test]
+fn new_host_restore_maps_default_stack_paths_and_writes_target_ids() {
+    let fx = default_home_backup();
+    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+    let home = fx.path("target-home");
+    let path = fx.path("target/config.toml");
+    fx.holo()
+        .arg("restore")
+        .arg(fx.run())
+        .env("HOLO_CONFIG", &path)
+        .env("HOME", &home)
+        .env("HOLO_UID", "55001")
+        .env("HOLO_GID", "55011")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "remap UID 55000 to 55001, GID 55010 to 55011",
+        ))
+        .stderr(predicate::str::contains("check these restored preferences"))
+        .stderr(predicate::str::contains("sample-secret-value").not());
+    let config = fs::read_to_string(&path).unwrap();
+    let target = home.join("holo/media");
+    assert!(config.contains(&target.display().to_string()));
+    assert!(config.contains("uid = \"55001\""));
+    assert!(config.contains("gid = \"55011\""));
+    assert!(target.join("alpha/compose.yml").is_file());
+    assert!(!target.join("compose.auto.yml").exists());
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&path.with_file_name("env.toml")), 0o600);
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn config_only_skips_identical_files_and_leaves_app_data() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let path = fx.path("config/config.toml");
+    let config = fs::read(&path).unwrap();
+    fx.create().assert().success();
+    fx.write("data/alpha/data", "changed");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skip identical"));
+    assert_eq!(fs::read(path).unwrap(), config);
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "changed"
+    );
+    assert!(!fx.log().contains("__helper"));
+}
+
+#[test]
+fn different_config_is_refused_then_kept_aside_on_request() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().assert().success();
+    let config_path = fx.path("config/config.toml");
+    let archived = fs::read_to_string(&config_path).unwrap();
+    let changed = format!("hostname = \"new-host\"\n{archived}");
+    fs::write(&config_path, &changed).unwrap();
+    fx.write("stack/alpha/compose.yml", "services: {}\n# local edit\n");
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("differs; use --overwrite-config"));
+    assert_eq!(fs::read_to_string(&config_path).unwrap(), changed);
+    restore(&fx)
+        .args(["--config", "--overwrite-config"])
+        .assert()
+        .success();
+    assert!(
+        !fs::read_to_string(&config_path)
+            .unwrap()
+            .contains("new-host")
+    );
+    let old = replaced_path(&fx.path("config"), "config.toml");
+    assert_eq!(fs::read_to_string(old).unwrap(), changed);
+    let old_stack = replaced_path(fx.0.path(), "stack");
+    assert!(
+        fs::read_to_string(old_stack.join("alpha/compose.yml"))
+            .unwrap()
+            .contains("# local edit")
+    );
+}
+
+fn replaced_path(dir: &Path, name: &str) -> PathBuf {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(&format!("{name}.replaced-"))
+        })
+        .unwrap()
+        .path()
+}
+
+#[test]
+fn backup_without_home_requires_a_backup_dir() {
+    let fx = Fixture::new();
+    fx.write("config/config.toml", "");
+    fx.create()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("set backup_dir"));
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn a_config_dry_run_does_not_write_to_the_target() {
+    let fx = default_home_backup();
+    let path = fx.path("target/config.toml");
+    fx.holo()
+        .arg("restore")
+        .arg(fx.run())
+        .args(["--config", "--dry-run"])
+        .env("HOLO_CONFIG", &path)
+        .env("HOME", fx.path("target-home"))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("write"))
+        .stderr(predicate::str::contains("sample-secret-value").not());
+    assert!(!path.exists());
+    assert!(!fx.path("target-home").exists());
+}

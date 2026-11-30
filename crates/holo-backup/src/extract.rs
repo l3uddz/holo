@@ -423,6 +423,64 @@ mod tests {
     }
 
     #[test]
+    fn a_root_owned_file_and_a_posix_acl_survive_extraction() {
+        if rustix::process::geteuid().as_raw() != 0 {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let private = src.join("private");
+        fs::write(&private, "root data").unwrap();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(src.join("acl"), "shared data").unwrap();
+        let acl = sample_acl();
+        at::lsetxattr(
+            src.join("acl"),
+            "system.posix_acl_access",
+            &acl,
+            XattrFlags::empty(),
+        )
+        .unwrap();
+
+        let mut stream = Vec::new();
+        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut stream)
+            .unwrap();
+        let dest = dir.path().join("dest");
+        unpack(stream.as_slice(), &dest, identity()).unwrap();
+        let meta = fs::metadata(dest.join("private")).unwrap();
+        assert_eq!(meta.uid(), 0);
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        let mut restored_acl = vec![0; acl.len()];
+        let len = at::lgetxattr(
+            dest.join("acl"),
+            "system.posix_acl_access",
+            restored_acl.as_mut_slice(),
+        )
+        .unwrap();
+        assert_eq!(&restored_acl[..len], acl);
+    }
+
+    fn sample_acl() -> Vec<u8> {
+        // Linux's POSIX ACL xattr format starts with version 2. Each entry
+        // then holds a tag, permissions, and a UID or GID when applicable.
+        let mut bytes = 2_u32.to_le_bytes().to_vec();
+        let unset = u32::MAX;
+        for (tag, permissions, id) in [
+            (1_u16, 6_u16, unset),
+            (2, 4, 4242),
+            (4, 0, unset),
+            (16, 4, unset),
+            (32, 0, unset),
+        ] {
+            bytes.extend(tag.to_le_bytes());
+            bytes.extend(permissions.to_le_bytes());
+            bytes.extend(id.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
     fn a_symlink_cannot_be_used_as_an_unpack_parent() {
         let dir = tempfile::tempdir().unwrap();
         let mut tar = tar::Builder::new(Vec::new());

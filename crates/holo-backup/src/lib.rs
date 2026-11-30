@@ -110,7 +110,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
     }
 }
 
-/// Restores app data from a backup run.
+/// Restores host settings, stacks or app data from a backup run.
 ///
 /// # Errors
 ///
