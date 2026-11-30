@@ -6,6 +6,7 @@ mod config_archive;
 mod helper;
 mod manifest;
 mod proc;
+mod rules;
 mod run;
 mod walk;
 
@@ -26,7 +27,14 @@ pub struct BackupArgs {
 #[derive(Debug, Subcommand)]
 enum BackupCommand {
     /// Back up the config, stacks and app folders.
-    Create,
+    Create {
+        /// Services to back up, as name or stack/name. Defaults to every service.
+        #[arg(value_name = "ADDRESS")]
+        addresses: Vec<String>,
+        /// Exclude a path using a gitignore pattern. Repeat for more patterns.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+    },
 }
 
 /// Arguments for holo's internal container entry point.
@@ -38,7 +46,12 @@ pub struct HelperArgs {
 
 #[derive(Debug, Subcommand)]
 enum HelperCommand {
-    Archive { source: PathBuf, workers: u32 },
+    Archive {
+        source: PathBuf,
+        workers: u32,
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
 }
 
 /// Runs a backup command.
@@ -47,8 +60,10 @@ enum HelperCommand {
 ///
 /// Returns an error when the requested operation cannot finish.
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
-    match args.command {
-        BackupCommand::Create => run::create(config, version),
+    match &args.command {
+        BackupCommand::Create { addresses, exclude } => {
+            run::create(config, version, addresses, exclude)
+        }
     }
 }
 
@@ -59,8 +74,17 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
 /// Returns an error when the helper cannot finish its operation.
 pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
     match args.command {
-        HelperCommand::Archive { source, workers } => {
-            let stats = archive::write(&source, workers, std::io::stdout().lock())?;
+        HelperCommand::Archive {
+            source,
+            workers,
+            exclude,
+        } => {
+            let stats = archive::write(
+                &source,
+                workers,
+                &rules::matcher(exclude.iter().map(String::as_str))?,
+                std::io::stdout().lock(),
+            )?;
             eprintln!(
                 "{}{}",
                 helper::RESULT_PREFIX,

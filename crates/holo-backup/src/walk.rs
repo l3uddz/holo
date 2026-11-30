@@ -8,6 +8,7 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_log::note;
+use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 
 const READ_AHEAD: u64 = 1024 * 1024;
@@ -22,12 +23,13 @@ pub(crate) struct Entry {
 pub(crate) fn read(
     source: &Path,
     workers: usize,
+    exclude: &Gitignore,
     consume: impl FnOnce(Receiver<Result<Entry>>) -> Result<()>,
 ) -> Result<()> {
     let mounts = mount_points(&fs::read_to_string("/proc/self/mountinfo")?);
     std::thread::scope(|scope| {
         let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
-        let thread = scope.spawn(move || walk(source, workers, &mounts, &send));
+        let thread = scope.spawn(move || walk(source, workers, exclude, &mounts, &send));
         let result = consume(recv);
         thread
             .join()
@@ -39,6 +41,7 @@ pub(crate) fn read(
 fn walk(
     source: &Path,
     workers: usize,
+    exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
 ) {
@@ -48,7 +51,7 @@ fn walk(
         .build_parallel()
         .run(|| {
             Box::new(|item| match item {
-                Ok(entry) => visit(entry, mounts, send),
+                Ok(entry) => visit(entry, source, exclude, mounts, send),
                 Err(err) => {
                     let _ = send.send(Err(err.into()));
                     WalkState::Quit
@@ -59,6 +62,8 @@ fn walk(
 
 fn visit(
     entry: DirEntry,
+    source: &Path,
+    exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
 ) -> WalkState {
@@ -69,10 +74,18 @@ fn visit(
         note!("skip mount point {}", entry.path().display());
         return WalkState::Skip;
     }
+    let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
+    let is_dir = entry.file_type().is_some_and(|ty| ty.is_dir());
+    let ignored = exclude.matched(relative, is_dir).is_ignore();
+    if ignored && !is_dir {
+        return WalkState::Skip;
+    }
     let result = record(entry.into_path());
     let failed = result.is_err();
     if send.send(result).is_err() || failed {
         WalkState::Quit
+    } else if ignored {
+        WalkState::Skip
     } else {
         WalkState::Continue
     }

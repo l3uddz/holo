@@ -49,7 +49,7 @@ pub(crate) struct Archive {
     pub error: Option<String>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Rule {
     pub pattern: String,
     pub source: String,
@@ -186,10 +186,8 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    pub(crate) fn start(base: &Path) -> Result<(Self, String)> {
-        let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
-        let time = timestamp(seconds);
-        let final_path = base.join(&time);
+    pub(crate) fn start(base: &Path, time: &str) -> Result<Self> {
+        let final_path = base.join(time);
         let partial = base.join(format!("{time}.partial"));
         ensure!(
             !final_path.try_exists()?,
@@ -197,13 +195,10 @@ impl Run {
         );
         private_dir(&partial)?;
         private_dir(&partial.join("apps"))?;
-        Ok((
-            Self {
-                partial,
-                final_path,
-            },
-            time,
-        ))
+        Ok(Self {
+            partial,
+            final_path,
+        })
     }
 
     pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
@@ -309,6 +304,12 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .mode(0o700)
         .create(path)
         .with_context(|| format!("create backup_dir {}", path.display()))
+}
+
+pub(crate) fn now() -> Result<String> {
+    Ok(timestamp(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    ))
 }
 
 pub(crate) fn timestamp(seconds: u64) -> String {

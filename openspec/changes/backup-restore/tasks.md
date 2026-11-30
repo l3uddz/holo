@@ -114,9 +114,9 @@ Commit: `feat(backup): back up the config and app data`
 
 Commit: `feat(backup): exclude and skip by backup.toml, labels and options`
 
-- [ ] 6.1 `holo-docker/src/view.rs`: the public `backup_view` of D1. It resolves quietly, logging only at debug, keeps only `holo.backup.*` labels, binds and volume names, and returns a per-stack `Err` for a stack that doesn't resolve.
-- [ ] 6.2 `apps.rs`: the coverage warnings and the note about folders without a service.
-- [ ] 6.3 `rules.rs`:
+- [x] 6.1 `holo-docker/src/view.rs`: the public `backup_view` of D1. It resolves quietly, logging only at debug, keeps only `holo.backup.*` labels, binds and volume names, and returns a per-stack `Err` for a stack that doesn't resolve.
+- [x] 6.2 `apps.rs`: the coverage warnings and the note about folders without a service.
+- [x] 6.3 `rules.rs`:
   - the strict `backup.toml`;
   - labels attributed by bind, with the error for none or several;
   - `--exclude`;
@@ -124,7 +124,7 @@ Commit: `feat(backup): exclude and skip by backup.toml, labels and options`
   - excluded folders kept as empty members;
   - the stack that doesn't resolve: a warning, `backup.toml` only, and the manifest flag;
   - all patterns checked before any change.
-- [ ] 6.4 Addresses for `create`: `name` or `stack/name`, with an unknown address failing before any change.
+- [x] 6.4 Addresses for `create`: `name` or `stack/name`, with an unknown address failing before any change.
 
   Verify:
   - unit tests of the merge, the attribution, the strict file, and the gitignore cases: no `/`, a leading and a trailing `/`, `**`, `!`;

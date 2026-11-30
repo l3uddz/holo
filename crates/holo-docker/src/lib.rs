@@ -34,6 +34,7 @@ mod stack;
 mod stacks;
 mod target;
 mod upgrade;
+pub mod view;
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -527,17 +528,4 @@ fn set_enabled(config: &Config, address: &str, enabled: bool) -> Result<()> {
 
 fn state(enabled: bool) -> &'static str {
     if enabled { "enabled" } else { "disabled" }
-}
-
-/// Lists the registered stack's app names, including disabled services.
-///
-/// # Errors
-///
-/// Returns an error when the stack or its services cannot be read.
-pub fn backup_services(root: &std::path::Path) -> Result<Vec<String>> {
-    Ok(Stack::open(root)?
-        .services()?
-        .iter()
-        .map(|service| service.name().to_owned())
-        .collect())
 }

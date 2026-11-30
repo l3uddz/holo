@@ -1,29 +1,103 @@
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
+use holo_docker::view::{self, ComposeService};
 use holo_log::note;
+use tracing::warn;
+
+use crate::manifest::{Manifest, existing_prefix};
+use crate::rules::{self, Rules};
 
 pub(crate) struct App {
     pub name: String,
     pub stack: String,
     pub source: PathBuf,
+    pub rules: Rules,
+    explicit: bool,
 }
 
-pub(crate) fn collect(config: &Config) -> Result<Vec<App>> {
+pub(crate) struct Plan {
+    pub data: PathBuf,
+    apps: Vec<App>,
+    cli: Rules,
+    addressed: bool,
+}
+
+impl Plan {
+    pub(crate) fn load(config: &Config, addresses: &[String], exclude: &[String]) -> Result<Self> {
+        let data = existing_prefix(&config.data_dir())?;
+        let mut apps = registered(config, &data)?;
+        select(&mut apps, addresses)?;
+        let mut cli = Rules::default();
+        cli.add(exclude.iter().cloned(), "--exclude")?;
+        Ok(Self {
+            data,
+            apps: apps.into_values().collect(),
+            cli,
+            addressed: !addresses.is_empty(),
+        })
+    }
+
+    pub(crate) fn resolve(mut self, config: &Config, manifest: &mut Manifest) -> Result<Vec<App>> {
+        coverage(config, &self.data, &mut self.apps, manifest)?;
+        let mut planned = Vec::new();
+        for mut app in self.apps {
+            if !eligible(&app, self.addressed) {
+                continue;
+            }
+            app.rules.exclude.extend_from_slice(&self.cli.exclude);
+            planned.push(app);
+        }
+        Ok(planned)
+    }
+}
+
+fn eligible(app: &App, addressed: bool) -> bool {
+    if addressed && !app.explicit {
+        return false;
+    }
+    if !app.source.is_dir() {
+        note!("{} has no data folder", app.name);
+        return false;
+    }
+    if !app.rules.skip {
+        return true;
+    }
+    if app.explicit {
+        note!("address overrides skip for {}", app.name);
+        true
+    } else {
+        note!("skip app {}", app.name);
+        false
+    }
+}
+
+fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
     let mut apps = BTreeMap::new();
     for (stack, root) in config.stacks() {
-        for name in holo_docker::backup_services(root)? {
+        for service in view::backup_services(root)? {
+            let name = service.name;
             ensure!(
                 holo_docker::is_dns_label(&name),
                 "invalid app name `{name}`"
             );
-            let source = config.data_dir().join(&name);
+            let source = existing_prefix(&data.join(&name))?;
+            ensure!(
+                source == data.join(&name),
+                "app folder {} is a link",
+                data.join(&name).display()
+            );
+            let rules = Rules::read(&service.dir)?;
             let app = App {
                 name: name.clone(),
                 stack: stack.clone(),
                 source,
+                rules,
+                explicit: false,
             };
             ensure!(
                 apps.insert(name.clone(), app).is_none(),
@@ -31,15 +105,106 @@ pub(crate) fn collect(config: &Config) -> Result<Vec<App>> {
             );
         }
     }
-    Ok(apps
-        .into_values()
-        .filter(|app| {
-            if app.source.is_dir() {
-                true
-            } else {
-                note!("{} has no data folder", app.name);
-                false
+    Ok(apps)
+}
+
+fn select(apps: &mut BTreeMap<String, App>, addresses: &[String]) -> Result<()> {
+    for address in addresses {
+        let (stack, name) = address
+            .split_once('/')
+            .map_or((None, address.as_str()), |(stack, name)| {
+                (Some(stack), name)
+            });
+        let app = apps
+            .get_mut(name)
+            .filter(|app| stack.is_none_or(|stack| app.stack == stack))
+            .with_context(|| format!("unknown app address `{address}`"))?;
+        app.explicit = true;
+    }
+    Ok(())
+}
+
+fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manifest) -> Result<()> {
+    let mut warnings = Coverage::default();
+    for stack in view::backup_view(config)? {
+        for service in stack.services.iter().filter(|service| !service.enabled) {
+            note!(
+                "disabled service {}: labels aren't read; use backup.toml",
+                service.name
+            );
+        }
+        match stack.compose {
+            Ok(services) => {
+                for service in &services {
+                    rules::apply_labels(service, apps)?;
+                    warnings.inspect(service, data, apps)?;
+                }
             }
-        })
-        .collect())
+            Err(err) => {
+                warn!(
+                    "could not resolve stack {}: {err:#}; only backup.toml rules apply",
+                    stack.name
+                );
+                if let Some(record) = manifest
+                    .stacks
+                    .iter_mut()
+                    .find(|entry| entry.name == stack.name)
+                {
+                    record.labels_unread = true;
+                }
+            }
+        }
+    }
+    warnings.report();
+    unregistered(data, apps)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Coverage {
+    binds: BTreeSet<PathBuf>,
+    volumes: BTreeSet<String>,
+}
+
+impl Coverage {
+    fn inspect(&mut self, service: &ComposeService, data: &Path, apps: &[App]) -> Result<()> {
+        self.volumes.extend(service.volumes.iter().cloned());
+        for bind in rules::bind_sources(service)? {
+            if bind.starts_with(data) && !apps.iter().any(|app| bind.starts_with(&app.source)) {
+                self.binds.insert(bind);
+            }
+        }
+        Ok(())
+    }
+
+    fn report(self) {
+        for volume in self.volumes {
+            warn!("named volume {volume} is not backed up");
+        }
+        for bind in self.binds {
+            warn!("bind source {} is outside every app folder", bind.display());
+        }
+    }
+}
+
+fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
+    let entries = match fs::read_dir(data) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", data.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir()
+            && !name.as_encoded_bytes().starts_with(b".")
+            && !apps.iter().any(|app| name == app.name.as_str())
+        {
+            note!(
+                "data folder {} has no registered service",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
 }

@@ -46,7 +46,12 @@ struct Writer<W: Write> {
     stats: Stats,
 }
 
-pub(crate) fn write(source: &Path, workers: u32, output: impl Write) -> Result<Stats> {
+pub(crate) fn write(
+    source: &Path,
+    workers: u32,
+    exclude: &ignore::gitignore::Gitignore,
+    output: impl Write,
+) -> Result<Stats> {
     let source = source
         .canonicalize()
         .with_context(|| format!("open app folder {}", source.display()))?;
@@ -75,7 +80,7 @@ pub(crate) fn write(source: &Path, workers: u32, output: impl Write) -> Result<S
             contents: None,
         },
     )?;
-    walk::read(&source, workers as usize, |entries| {
+    walk::read(&source, workers as usize, exclude, |entries| {
         for entry in entries {
             let entry = entry?;
             let relative = entry.path.strip_prefix(&source)?.to_path_buf();
@@ -401,7 +406,13 @@ mod tests {
         fixture(dir.path());
         let _socket = UnixListener::bind(dir.path().join("socket")).unwrap();
         let mut bytes = Vec::new();
-        let stats = write(dir.path(), 2, &mut bytes).unwrap();
+        let stats = write(
+            dir.path(),
+            2,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         assert_eq!(stats.skipped_specials, 2);
         assert_eq!(stats.warnings, 1);
         assert_eq!(stats.bytes, bytes.len() as u64);
@@ -515,7 +526,13 @@ mod tests {
         fs::create_dir(&app).unwrap();
         fixture(&app);
         let archive = dir.path().join("app.tar.zst");
-        write(&app, 2, File::create(&archive).unwrap()).unwrap();
+        write(
+            &app,
+            2,
+            &ignore::gitignore::Gitignore::empty(),
+            File::create(&archive).unwrap(),
+        )
+        .unwrap();
         let out = std::process::Command::new("tar")
             .args(["--zstd", "-tf"])
             .arg(archive)

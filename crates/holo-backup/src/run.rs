@@ -8,18 +8,24 @@ use holo_config::{BackupLock, Config};
 use holo_log::{done, step};
 use tracing::warn;
 
-use crate::apps::{self, App};
+use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::Helper;
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
 
-pub(crate) fn create(config: &Config, version: &str) -> Result<ExitCode> {
+pub(crate) fn create(
+    config: &Config,
+    version: &str,
+    addresses: &[String],
+    exclude: &[String],
+) -> Result<ExitCode> {
     let base = manifest::backup_dir(config)?;
+    let mut manifest = Manifest::new(config, version, manifest::now()?);
+    let plan = Plan::load(config, addresses, exclude)?;
     let _lock = BackupLock::take(config.path())?;
-    let apps = apps::collect(config)?;
+    let apps = plan.resolve(config, &mut manifest)?;
     manifest::create_backup_dir(&base)?;
-    let (run, time) = Run::start(&base)?;
-    let mut manifest = Manifest::new(config, version, time);
+    let run = Run::start(&base, &manifest.time)?;
     step!("archiving the config and stacks");
     manifest
         .archives
@@ -52,7 +58,14 @@ fn archive(helper: &Helper<'_>, dir: &Path, app: &App, index: usize) -> Result<A
         .map_or(1, std::num::NonZero::get)
         .min(64);
     let mut archive = Archive::new(Kind::App, app.name.clone(), Some(app.stack.clone()), "live");
-    match helper.archive(&app.source, &path, u32::try_from(workers)?, index) {
+    archive.rules.clone_from(&app.rules.exclude);
+    match helper.archive(
+        &app.source,
+        &path,
+        u32::try_from(workers)?,
+        index,
+        &app.rules.exclude,
+    ) {
         Ok(result) => {
             archive.sha256 = Some(result.sha256);
             archive.size = result.stats.bytes;

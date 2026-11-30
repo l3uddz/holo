@@ -17,6 +17,14 @@ use tempfile::TempDir;
 const DOCKER: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$DOCKER_LOG"
 case "$1" in
+  compose)
+    if [ "$FAKE_COMPOSE_FAILURE" = 1 ]; then exit 1; fi
+    case "$*" in
+      *--format*json*) if [ -f resolved.json ]; then cat resolved.json; else echo '{}'; fi ;;
+      *--services*) : ;;
+      *) : ;;
+    esac
+    ;;
   image) test -f "$FAKE_ROOT/image" ;;
   import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
   run)
@@ -278,4 +286,114 @@ fn backup_is_built_in_and_the_helper_is_hidden() {
             .failure()
             .stderr(predicate::str::contains("built-in command"));
     }
+}
+
+#[test]
+fn backup_merges_rules_keeps_empty_folders_and_warns_about_uncovered_mounts() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("stack/alpha/backup.toml", "exclude = [\"file-rule\"]\n");
+    for path in ["file-rule", "label-rule/large", "option-rule", "kept"] {
+        fx.write(&format!("data/alpha/{path}"), "data");
+    }
+    let data = fx.path("data");
+    fx.write("stack/resolved.json", &format!(
+        r#"{{"services":{{"web":{{"labels":{{"holo.backup.exclude":"label-rule/"}},"environment":{{"TOKEN":"sample-secret-value"}},"volumes":[{{"type":"bind","source":"{}/alpha"}},{{"type":"bind","source":"{}/uncovered"}},{{"type":"volume","source":"cache"}}]}}}}}}"#,
+        data.display(), data.display()
+    ));
+    fx.create()
+        .args(["--exclude", "option-rule"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("volume cache is not backed up"))
+        .stderr(predicate::str::contains("is outside every app folder"))
+        .stderr(predicate::str::contains("generated compose").not())
+        .stderr(predicate::str::contains("sample-secret-value").not());
+    let archive = fx.run().join("apps/alpha.tar.zst");
+    let mut paths = members(&archive);
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["./", "data", "kept", "label-rule"].map(PathBuf::from)
+    );
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    for source in ["backup.toml", "holo.backup.exclude on web", "--exclude"] {
+        assert!(manifest.contains(source), "{manifest}");
+    }
+}
+
+#[test]
+fn explicit_addresses_override_skip() {
+    for explicit in [false, true] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.write("stack/alpha/backup.toml", "skip = true\n");
+        let mut command = fx.create();
+        if explicit {
+            command.arg("media/alpha");
+        }
+        command
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(if explicit {
+                "address overrides skip for alpha"
+            } else {
+                "skip app alpha"
+            }));
+        assert_eq!(fx.run().join("apps/alpha.tar.zst").exists(), explicit);
+    }
+}
+
+#[test]
+fn unknown_address_is_rejected_before_compose_or_backup_writes() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create()
+        .arg("unregistered/alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "unknown app address `unregistered/alpha`",
+        ));
+    assert!(!fx.path("backups").exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn an_unattributable_label_names_the_compose_service() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "stack/resolved.json",
+        r#"{"services":{"web":{"labels":{"holo.backup.skip":"true"}}}}"#,
+    );
+    fx.create()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Compose service `web` must bind exactly one app folder",
+        ));
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn a_stack_that_does_not_resolve_uses_its_settings_file() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("stack/alpha/backup.toml", "exclude = [\"data\"]");
+    fx.create()
+        .env("FAKE_COMPOSE_FAILURE", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("could not resolve stack media"));
+    assert_eq!(
+        members(&fx.run().join("apps/alpha.tar.zst")),
+        [PathBuf::from("./")]
+    );
+    assert!(
+        fs::read_to_string(fx.run().join("manifest.toml"))
+            .unwrap()
+            .contains("labels_unread = true")
+    );
 }

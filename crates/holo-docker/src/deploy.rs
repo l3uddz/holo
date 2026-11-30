@@ -32,6 +32,7 @@ pub(crate) struct Deployment<'a> {
     /// Whether `up` and `down` manage the DNS records of direct routes.
     /// Only the `up` and `down` commands turn it on.
     dns: bool,
+    quiet: bool,
     env: Vec<(String, String)>,
     data_dir: PathBuf,
     network: String,
@@ -110,6 +111,7 @@ impl<'a> Deployment<'a> {
             stack,
             config,
             dns: false,
+            quiet: false,
             env,
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
@@ -122,6 +124,11 @@ impl<'a> Deployment<'a> {
     /// Makes `up` and `down` manage the DNS records of direct routes.
     pub(crate) const fn with_dns(mut self) -> Self {
         self.dns = true;
+        self
+    }
+
+    pub(crate) const fn quiet(mut self) -> Self {
+        self.quiet = true;
         self
     }
 
@@ -296,12 +303,17 @@ impl<'a> Deployment<'a> {
         // A stale ingress file would feed holo's own labels back to it.
         ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
-        done!(
+        let summary = format!(
             "generated {} for network {} with {} service(s)",
             compose::AUTO_FILE,
             self.network,
             included.len()
         );
+        if self.quiet {
+            debug!("{summary}");
+        } else {
+            done!("{summary}");
+        }
         for service in included {
             let local = if service.local_path().is_some() {
                 format!(" (+ {LOCAL_FILE})")
@@ -322,7 +334,11 @@ impl<'a> Deployment<'a> {
         let targets = match self.label_targets() {
             Ok(targets) => targets,
             Err(err) => {
-                warn!("not labelling containers: {err:#}");
+                if self.quiet {
+                    debug!("not labelling containers: {err:#}");
+                } else {
+                    warn!("not labelling containers: {err:#}");
+                }
                 return Ok(());
             }
         };
@@ -583,7 +599,9 @@ impl<'a> Deployment<'a> {
             taken: &taken,
         };
         let plan = ingress::plan(config, &settings);
-        report(&plan);
+        if !self.quiet {
+            report(&plan);
+        }
         ingress::write(self.stack, &plan, &settings)?;
         Ok(plan)
     }

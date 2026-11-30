@@ -106,6 +106,7 @@ impl<'a> Helper<'a> {
         path: &Path,
         workers: u32,
         index: usize,
+        rules: &[manifest::Rule],
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
         let mut child = self
@@ -113,6 +114,11 @@ impl<'a> Helper<'a> {
             .arg("archive")
             .arg(source)
             .arg(workers.to_string())
+            .args(
+                rules
+                    .iter()
+                    .map(|rule| format!("--exclude={}", rule.pattern)),
+            )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
