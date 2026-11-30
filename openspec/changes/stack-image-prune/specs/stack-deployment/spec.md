@@ -218,7 +218,7 @@ When there are images to remove, holo SHALL list and inspect all the host's cont
 
 ### Requirement: Declared services keep their images
 
-When there are candidates, holo SHALL read the configuration with every profile (`docker compose … --profile * config --format json`) and keep each candidate that the `image`, or the `source` of a `type: image` volume, of any service there resolves to, even one without containers. When that read or a lookup fails, or prints no valid ID, holo SHALL remove no image.
+When there are candidates, holo SHALL read the configuration with every profile (`docker compose … --profile * config --format json`) and keep each candidate that any image reference anywhere in it resolves to: every `image` value, every `source` beside `type: image`, and every `docker-image://` value, in services, `pre_start` steps, jobs or elsewhere. When that read or a lookup fails, or prints no valid ID, holo SHALL remove no image.
 
 #### Scenario: Service scaled to zero
 
@@ -237,6 +237,12 @@ When there are candidates, holo SHALL read the configuration with every profile 
 - **GIVEN** the service `worker` is in the profile `maintenance`, which is not active, has no container, and mounts `local/assets:1` as a volume of `type: image`, and the removed service `assets` used that image
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image of `local/assets:1`
+
+#### Scenario: Init container and job
+
+- **GIVEN** the removed service `assets` used `local/init:1`, which a service's `pre_start` step, or a top-level job, still names as its `image`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/init:1`
 
 #### Scenario: Configuration with every profile cannot be read
 
