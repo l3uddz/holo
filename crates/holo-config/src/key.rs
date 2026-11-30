@@ -41,11 +41,13 @@ pub enum Key {
     DockflarePublicGroup,
     /// Dockflare Access group for private tunnel routes.
     DockflarePrivateGroup,
+    /// Label that holo adds for autoheal; unset turns the label off.
+    AutohealLabel,
 }
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::DataDir,
         Self::DockerNetwork,
         Self::PublicDomain,
@@ -61,6 +63,7 @@ impl Key {
         Self::DirectNetwork,
         Self::DockflarePublicGroup,
         Self::DockflarePrivateGroup,
+        Self::AutohealLabel,
     ];
 
     /// Name in the config file and on the command line.
@@ -82,6 +85,7 @@ impl Key {
             Self::DirectNetwork => "direct_network",
             Self::DockflarePublicGroup => "dockflare_public_group",
             Self::DockflarePrivateGroup => "dockflare_private_group",
+            Self::AutohealLabel => "autoheal_label",
         }
     }
 
@@ -102,6 +106,7 @@ impl Key {
             Self::DirectNetwork => "Docker network that direct services and Caddy share",
             Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
             Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
+            Self::AutohealLabel => "Label that holo adds to each service for autoheal",
         }
     }
 
@@ -156,6 +161,18 @@ impl Key {
                     path.components()
                         .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
                     "{name} cannot contain `..`"
+                );
+            }
+            Self::AutohealLabel => {
+                ensure!(
+                    is_simple_name(value),
+                    "{name} must start with a letter or digit and contain only letters, \
+                     digits, '_', '.' and '-'"
+                );
+                // autoheal reads `all` as "watch every container".
+                ensure!(
+                    value != "all",
+                    "{name} cannot be `all`, which autoheal reads as every container"
                 );
             }
             Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => ensure!(
@@ -226,6 +243,8 @@ mod tests {
             Key::DockflarePrivateGroup.env_var(),
             "HOLO_DOCKFLARE_PRIVATE_GROUP"
         );
+        assert_eq!(Key::AutohealLabel.env_var(), "HOLO_AUTOHEAL_LABEL");
+        assert_eq!(Key::AutohealLabel.default_value(), None);
         assert_eq!(Key::from_name("nope"), None);
     }
 
@@ -244,6 +263,8 @@ mod tests {
             (Key::TunnelNetwork, "holo_tunnel"),
             (Key::DirectNetwork, "holo_direct"),
             (Key::DockflarePrivateGroup, "authenticated-sso"),
+            (Key::AutohealLabel, "autoheal"),
+            (Key::AutohealLabel, "com.example.autoheal"),
         ];
         for (key, value) in valid {
             assert!(key.validate(value).is_ok(), "{key:?}={value}");
@@ -266,6 +287,10 @@ mod tests {
             (Key::TunnelNetwork, "-tunnel"),
             (Key::DirectNetwork, "direct net"),
             (Key::DockflarePublicGroup, "a b"),
+            (Key::AutohealLabel, "all"),
+            (Key::AutohealLabel, "autoheal=true"),
+            (Key::AutohealLabel, "a b"),
+            (Key::AutohealLabel, "-autoheal"),
         ];
         for (key, value) in invalid {
             assert!(key.validate(value).is_err(), "{key:?}={value}");

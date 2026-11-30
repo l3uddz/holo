@@ -25,17 +25,20 @@ pub(crate) enum Template {
     Dockflare,
     /// caddy-docker-proxy for direct routes, and a Docker socket proxy
     Caddy,
+    /// autoheal, which restarts unhealthy containers, and a Docker socket proxy
+    Autoheal,
 }
 
 impl Template {
     /// Every built-in template.
-    pub(crate) const ALL: [Self; 2] = [Self::Dockflare, Self::Caddy];
+    pub(crate) const ALL: [Self; 3] = [Self::Dockflare, Self::Caddy, Self::Autoheal];
 
     /// The name that `--template` and a managed file's header use.
     pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Dockflare => "dockflare",
             Self::Caddy => "caddy",
+            Self::Autoheal => "autoheal",
         }
     }
 
@@ -52,6 +55,7 @@ impl Template {
         match self {
             Self::Dockflare => 4,
             Self::Caddy => 2,
+            Self::Autoheal => 1,
         }
     }
 
@@ -60,6 +64,7 @@ impl Template {
         match self {
             Self::Dockflare => DOCKFLARE.replace(NAME, name),
             Self::Caddy => CADDY.replace(NAME, name),
+            Self::Autoheal => AUTOHEAL.replace(NAME, name),
         }
     }
 }
@@ -72,6 +77,9 @@ const DOCKFLARE: &str = include_str!("templates/dockflare.yml");
 
 /// The Caddy template. Its only placeholder is [`NAME`].
 const CADDY: &str = include_str!("templates/caddy.yml");
+
+/// The autoheal template. Its only placeholder is [`NAME`].
+const AUTOHEAL: &str = include_str!("templates/autoheal.yml");
 
 /// What a new service is made from.
 #[derive(Debug, Clone, Copy)]
@@ -391,6 +399,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn autoheal_template_reaches_docker_only_through_its_proxy() {
+        for name in ["autoheal", "heal"] {
+            let text = from_template(Template::Autoheal, name);
+            let lines = [
+                format!("\n  \"{name}\":\n"),
+                format!("    container_name: \"{name}\"\n"),
+                "    image: \"willfarrell/autoheal:latest@sha256:\
+                 068de6f13cd02e010ca8f06b0d34ef81db2b4ec392475e16433a9bcde6603884\"\n"
+                    .to_owned(),
+                "    user: \"65534:65534\"\n    read_only: true\n    cap_drop: [\"ALL\"]\n    \
+                 security_opt: [\"no-new-privileges:true\"]\n"
+                    .to_owned(),
+                "      AUTOHEAL_CONTAINER_LABEL: \"${HOLO_AUTOHEAL_LABEL:?run holo config set \
+                 autoheal_label autoheal}\"\n"
+                    .to_owned(),
+                format!("      DOCKER_SOCK: \"tcp://{name}-socket-proxy:2375\"\n"),
+                format!("\n  \"{name}-socket-proxy\":\n"),
+                "    user: \"65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}\"\n"
+                    .to_owned(),
+                format!("      - \"-allowfrom={name}\"\n"),
+                "      - \"-allowGET=(/v1\\\\.[0-9]+)?/containers/json\"\n".to_owned(),
+                "      - \"-allowPOST=(/v1\\\\.[0-9]+)?/containers/[a-zA-Z0-9]+/restart\"\n"
+                    .to_owned(),
+                format!("\n  \"{name}_internal\":\n    internal: true\n"),
+            ];
+            let missing: Vec<&str> = lines
+                .iter()
+                .map(String::as_str)
+                .filter(|line| !text.contains(line))
+                .collect();
+            assert_eq!(missing, Vec::<&str>::new(), "{name}");
+            assert!(!text.contains(NAME), "{name}");
+            // Only the proxy has a bind mount, and nothing publishes a port.
+            assert_eq!(text.matches("type: \"bind\"").count(), 1, "{name}");
+            assert!(!text.contains("ports:") && !text.contains("-allowHEAD"));
+            assert_eq!(text.matches("-allow").count(), 3, "{name}");
+            assert_managed(Template::Autoheal, name, &text);
+        }
+    }
+
     fn assert_managed(template: Template, name: &str, text: &str) {
         let (header, body) = text.split_once('\n').unwrap();
         assert_eq!(
@@ -434,6 +483,17 @@ mod tests {
                 "9a7088aaf106f6a4ff0c144b902e4b48773239799215987fd462def114c695af"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
+        );
+        assert_eq!(
+            (
+                Template::Autoheal.version(),
+                managed::sha256(AUTOHEAL.as_bytes()).as_str()
+            ),
+            (
+                1,
+                "8187c937c063fae9cdc270660f758cce51f2879ae52e847d1a5dd56642b2fb3f"
+            ),
+            "autoheal.yml changed: raise Template::Autoheal's version and update this hash"
         );
     }
 

@@ -811,12 +811,20 @@ fn config_set_get_list_unset_and_path() {
         ))
         .stdout(predicate::str::contains(
             "docker_gid               HOLO_DOCKER_GID               (unset)",
+        ))
+        .stdout(predicate::str::contains(
+            "autoheal_label           HOLO_AUTOHEAL_LABEL           (unset)",
         ));
     fx.holo()
         .args(["config", "set", "docker_gid", "docker"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("docker_gid must be a number"));
+    fx.holo()
+        .args(["config", "set", "autoheal_label", "all"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("autoheal_label cannot be `all`"));
     assert_eq!(fx.read("config.toml"), "public_domain = \"example.com\"\n");
     fx.holo()
         .args(["config", "unset", "public_domain"])
@@ -1113,6 +1121,67 @@ fn docker_labels_every_service_with_the_stack_name() {
         2,
         "{labels}"
     );
+}
+
+/// A fixture whose fake `docker` resolves `services`, with `autoheal_label`
+/// set to `autoheal`.
+fn autoheal_fixture(services: &str) -> Fixture {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write(
+        "resolved.json",
+        &format!("{{\"name\":\"stack\",\"services\":{services}}}"),
+    );
+    fx.set("autoheal_label", "autoheal");
+    fx
+}
+
+#[test]
+fn docker_labels_every_service_for_autoheal() {
+    let fx = autoheal_fixture(r#"{"redis":{"labels":{"other":"x"}},"web":{}}"#);
+    fx.holo().args(["docker", "config"]).assert().success();
+    let labels = fx.read("stack/compose.auto.labels.yml");
+    assert_eq!(
+        labels.matches("\"autoheal\": \"true\"").count(),
+        2,
+        "{labels}"
+    );
+    assert_eq!(labels.matches("holo.managed").count(), 2, "{labels}");
+    let log = fx.read("docker.log");
+    assert!(
+        log.contains("compose -f compose.auto.yml --profile * config --format json\n"),
+        "{log}"
+    );
+    assert!(!log.contains("config --services"), "{log}");
+}
+
+#[test]
+fn docker_never_shows_the_listing_for_autoheal() {
+    // The fake prints a resolved secret and a diagnostic quoting it.
+    let fx = Fixture::new();
+    fx.set("autoheal_label", "autoheal");
+    for args in [&["docker", "config"][..], &["-vv", "docker", "config"]] {
+        let out = fx.holo().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("json-s3cret"), "{stderr}");
+    }
+    assert!(
+        fx.read("stack/compose.auto.labels.yml")
+            .contains("\"autoheal\": \"true\"")
+    );
+}
+
+#[test]
+fn docker_leaves_autoheal_off_for_a_service_that_sets_the_label() {
+    let fx = autoheal_fixture(
+        r#"{"redis":{"labels":{"autoheal":"false"}},"web":{"labels":{"holo.port":"80"}}}"#,
+    );
+    fx.holo().args(["docker", "config"]).assert().success();
+    let labels = fx.read("stack/compose.auto.labels.yml");
+    let redis = labels.split("\"web\":").next().unwrap();
+    assert!(!redis.contains("autoheal"), "{labels}");
+    assert_eq!(labels.matches("\"autoheal\":").count(), 1, "{labels}");
+    assert!(labels.ends_with("    \"autoheal\": \"true\"\n"), "{labels}");
 }
 
 #[test]
@@ -1795,6 +1864,36 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
 }
 
 #[test]
+fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "autoheal",
+            "--template",
+            "autoheal",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "\n· next steps for autoheal:\n    1. run `holo config set autoheal_label autoheal`\n",
+        ))
+        .stderr(predicate::str::contains("recreates the stack's containers"))
+        .stderr(predicate::str::contains(
+            "holo docker override <service> --label autoheal=false",
+        ))
+        .stderr(predicate::str::contains("--compose-service <name>"))
+        .stderr(predicate::str::contains(
+            "\n    4. autoheal restarts only containers that have a healthcheck\n",
+        ));
+    let compose = fx.read("stack/core/autoheal/compose.yml");
+    assert!(compose.starts_with("# holo-template: template=autoheal version=1 service=autoheal "));
+    assert!(compose.contains("\n  \"autoheal-socket-proxy\":\n"));
+}
+
+#[test]
 fn docker_new_writes_ingress_labels_and_checks_the_options() {
     let fx = Fixture::new();
     let new = |extra: &[&str]| {
@@ -1964,7 +2063,10 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
             &["--template", "dockflare", "--port", "5000"],
             &["--template", "--port"],
         ),
-        (&["--template", "traefik"], &["dockflare", "caddy"]),
+        (
+            &["--template", "traefik"],
+            &["dockflare", "caddy", "autoheal"],
+        ),
         (
             &["--template", "caddy", "--direct", "--port", "80"],
             &["--template", "--direct"],
@@ -2796,6 +2898,12 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
             "the change makes the stack's configuration invalid",
         ))
         .stderr(predicate::str::contains(
+            "the flags wrote under the Compose service redis",
+        ))
+        .stderr(predicate::str::contains(
+            "give that name with --compose-service",
+        ))
+        .stderr(predicate::str::contains(
             "holo docker --dir . override core/redis",
         ));
     assert!(!fx.path(REDIS_LOCAL).exists());
@@ -2820,6 +2928,86 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
     assert_eq!(generated(&fx), before);
+}
+
+#[test]
+fn override_writes_under_a_named_compose_service() {
+    let fx = override_fixture();
+    let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, local);
+    fx.holo()
+        .args([
+            "docker",
+            "override",
+            "redis",
+            "--compose-service",
+            "redis-sentinel",
+            "--label",
+            "autoheal=false",
+            "--unset-label",
+            "b",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "set label autoheal of redis-sentinel in core/redis",
+        ))
+        .stderr(predicate::str::contains(
+            "label b is not set for redis-sentinel in core/redis/compose.local.yml",
+        ));
+    assert_eq!(
+        fx.read(REDIS_LOCAL),
+        format!("{local}  \"redis-sentinel\":\n    labels:\n      \"autoheal\": \"false\"\n")
+    );
+}
+
+#[test]
+fn override_refuses_a_compose_service_without_an_edit_flag_or_a_valid_name() {
+    let fx = override_fixture();
+    for (args, error) in [
+        (
+            &["--compose-service", "redis-sentinel"][..],
+            "--compose-service needs --label, --env, --unset-label or --unset-env",
+        ),
+        (
+            &["--compose-service", "a b", "--label", "a=1"][..],
+            "--compose-service needs a Compose service name",
+        ),
+    ] {
+        fx.holo()
+            .args(["docker", "override", "redis"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+    }
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_restores_the_file_for_a_compose_service_the_stack_lacks() {
+    let fx = override_fixture();
+    let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, local);
+    fail_quiet(&fx, "1\n");
+    fx.holo()
+        .args([
+            "docker",
+            "override",
+            "redis",
+            "--compose-service",
+            "sentinel",
+            "--label",
+            "a=1",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the flags wrote under the Compose service sentinel",
+        ))
+        .stderr(predicate::str::contains("--compose-service"));
+    assert_eq!(fx.read(REDIS_LOCAL), local);
 }
 
 #[test]

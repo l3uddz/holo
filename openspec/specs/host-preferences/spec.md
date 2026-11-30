@@ -24,7 +24,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, and `dockflare_private_group`. It SHALL export each key as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. `data_dir` SHALL default to `/opt` and `docker_network` to `holo`. The other keys SHALL have no default, except the ingress preferences.
+holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, and `autoheal_label`, and SHALL export each as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. Only `data_dir` (`/opt`), `docker_network` (`holo`) and the ingress preferences SHALL have defaults.
 
 #### Scenario: Defaults
 
@@ -235,3 +235,17 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 - **GIVEN** `.config.toml.lock` is a link
 - **WHEN** the user runs `holo config set hostname server-1`
 - **THEN** holo fails with an error that names the lock file, and changes neither the config file nor the link's target
+
+### Requirement: Autoheal preference
+
+`autoheal_label` SHALL name the label that holo adds for autoheal, with no default. Its value SHALL start with a letter or digit and hold only letters, digits, `_`, `.` and `-`. holo SHALL refuse the value `all`, which autoheal reads as "every container".
+
+#### Scenario: Set the label name
+
+- **WHEN** the user runs `holo config set autoheal_label autoheal`
+- **THEN** `holo config get autoheal_label` prints `autoheal`, and `docker` gets `HOLO_AUTOHEAL_LABEL=autoheal`
+
+#### Scenario: Refused values
+
+- **WHEN** the user runs `holo config set autoheal_label all`, or a value with `=` or a space
+- **THEN** holo fails with an error that names `autoheal_label`, and saves nothing

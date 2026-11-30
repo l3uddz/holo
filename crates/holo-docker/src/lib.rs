@@ -99,6 +99,10 @@ enum DockerCommand {
         /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
         #[arg(long = "unset-env", value_name = "KEY", allow_hyphen_values = true)]
         unset_envs: Vec<String>,
+        /// Write the flags under this Compose service of the directory,
+        /// such as a template's helper service (default: the service's name)
+        #[arg(long = "compose-service", value_name = "NAME")]
+        compose_service: Option<String>,
         /// Taken here so that a stray argument, which may be a value, is
         /// never shown in clap's error
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
@@ -244,6 +248,7 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         envs,
         unset_labels,
         unset_envs,
+        compose_service,
         extra,
     } = &args.command
     else {
@@ -255,6 +260,7 @@ fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
         envs,
         unset_labels,
         unset_envs,
+        compose_service: compose_service.as_deref(),
         option: args.target.hint(),
         extra: extra.len(),
     })
@@ -302,10 +308,27 @@ fn new_service(
     if let (true, Some(domain)) = (dockflare, domain) {
         dockflare_next_steps(name, domain);
     }
-    if matches!(source, Source::Template(Template::Caddy)) {
-        caddy_next_steps(name);
+    match source {
+        Source::Template(Template::Caddy) => caddy_next_steps(name),
+        Source::Template(Template::Autoheal) => autoheal_next_steps(name),
+        _ => {}
     }
     Ok(())
+}
+
+/// What the user does after creating an autoheal service.
+fn autoheal_next_steps(name: &str) {
+    note!("next steps for {name}:");
+    detail!("1. run `holo config set autoheal_label autoheal`");
+    detail!(
+        "2. run `holo docker up` for each stack: it recreates the stack's containers with the \
+         label"
+    );
+    detail!(
+        "3. to keep a service out, run `holo docker override <service> --label autoheal=false`, \
+         with `--compose-service <name>` for a template's helper service"
+    );
+    detail!("4. autoheal restarts only containers that have a healthcheck");
 }
 
 /// What the user does after creating a Caddy service.
