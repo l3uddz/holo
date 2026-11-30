@@ -2,13 +2,12 @@
 
 ## 1. Cloudflare DNS records — `feat(cloudflare): read, create and delete dns records`
 
-- [ ] 1.1 `client.rs`: a `Method` enum for `send`, with `delete` and `patch`, sent through `request` like GET and POST, with the same origin check and no redirects. Add unit tests with the local test server.
+- [ ] 1.1 `client.rs`: a `Method` enum for `send`, with `delete`, sent through `request` like GET and POST, with the same origin check and no redirects. Add unit tests with the local test server.
 - [ ] 1.2 New `dns.rs`: `Record` (with `proxied`), with these methods:
   - list by exact name;
   - list by comment prefix, with one filter per request;
   - read by ID;
   - create;
-  - change the comment;
   - delete.
 
   Query values are percent-encoded. Add unit tests for:
@@ -33,10 +32,11 @@
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
-- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, takeover, blocked tunnel routes, delete before and after `up -d`, rule 3 (another registered stack), duplicate stack names, and the IP comparison. Add unit tests for every rule of the design, including:
+- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, blocked tunnel routes from the outcome of phase 2, delete before and after `up -d`, rule 3 (another registered stack), duplicate stack names, and the IP comparison. Add unit tests for every rule of the design, including:
   - case, another stack, and another host;
   - a `.cfargotunnel.com` `CNAME`, another `CNAME`, and a `TXT`;
-  - a takeover, a takeover refused for an unregistered or duplicate stack, and a moved service in a directory of another name;
+  - a moved service, a registered stack that cannot be read, and a moved service in a directory of another name;
+  - duplicate stack names, for creates and deletes;
   - an IPv6 address, and the other address family;
   - a proxied record, and a marker over 100 characters;
   - a service part that is not a DNS label, and a stack name with other characters.
@@ -46,11 +46,12 @@
 - [ ] 4.1 New `dns.rs`:
   - the gate, and a 10-second deadline per phase;
   - the client calls in the order of the design, and the read again before each delete;
-  - a warning for every error, except a 401 or 403 for a stack without direct services, which logs at `debug`.
+  - a warning for every error, except a 401 or 403 in the zone lookup or a list request for a stack without direct services, which logs at `debug`;
+  - the deployment keeps a failed read of the active configuration apart from one without routes.
 - [ ] 4.2 `deploy.rs`:
   - a DNS mode that only the `up` and `down` commands set, so `holo docker access` deploys without DNS changes;
   - the `--profile *` read of the kept set;
-  - on `up`: create, take over, and check tunnel routes after the networks; delete the candidates in the active configuration after `pull`; delete the rest after `up -d`;
+  - on `up`: create, and list the tunnel routes' names, after the networks; delete the candidates in the active configuration after `pull`; delete the rest after `up -d`;
   - on `down`: read the kept set without planning routes, and delete after `docker compose down`.
 - [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
   - create, and keep;
@@ -58,7 +59,9 @@
   - switch direct to tunnel, with the delete before `up -d`;
   - switch tunnel to direct: a warning with the Dockflare hint, then a create once the `CNAME` is gone;
   - a tunnel route blocked by an unmarked `A` record;
-  - a takeover after a move, then a switch to the tunnel;
+  - a moved service switched to the tunnel, which warns and keeps the record;
+  - a candidate made proxied between the phases;
+  - a DELETE refused with 403 after the last direct service switches;
   - delete on `down` for a disabled service;
   - a warning for another `CNAME`;
   - a 403 that warns and exits with 0;

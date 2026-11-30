@@ -21,7 +21,7 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
   - it points at `public_ip`.
 
   holo reads each record again right before it deletes it. `up` deletes the records of services still in the stack right before it starts the containers, so Dockflare can create its `CNAME`, and the rest after the containers start; `down` deletes after the containers stop. A failed login or pull deletes nothing. A service that is disabled when its stack goes down loses its record; the records of services that are still direct stay.
-- **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. The only exception: a stack takes over the record of a service that moved to it from another stack on this host, by changing the comment. A name that points elsewhere gives a warning, because the route cannot reach this host.
+- **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. A service that moved to another stack on this host keeps its record, marked by the old stack. A name that points elsewhere gives a warning, because the route cannot reach this host.
 - **DNS problems never fail a command.** Every Cloudflare error is a warning, and `up` and `down` go on.
 - **When holo manages records.** Only the `holo docker up` and `holo docker down` commands manage records, and only when all of these hold:
   - `public_domain` and `public_ip` are set;
