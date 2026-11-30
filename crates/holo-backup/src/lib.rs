@@ -11,6 +11,7 @@ mod run;
 mod signals;
 mod snapshot;
 mod stops;
+mod verify;
 mod walk;
 
 use std::path::PathBuf;
@@ -37,9 +38,20 @@ enum BackupCommand {
         /// Read live data without stopping containers or taking a snapshot.
         #[arg(long)]
         live: bool,
+        /// Plan a backup without making a run or stopping containers.
+        #[arg(long)]
+        dry_run: bool,
         /// Exclude a path using a gitignore pattern. Repeat for more patterns.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
+    },
+    /// List backup runs, newest first.
+    Ls,
+    /// Check the hashes and compressed archives of a run.
+    Verify {
+        /// Run name, run folder, or latest.
+        #[arg(default_value = "latest")]
+        run: String,
     },
 }
 
@@ -71,7 +83,10 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
             addresses,
             exclude,
             live,
-        } => run::create(config, version, addresses, exclude, *live),
+            dry_run,
+        } => run::create(config, version, addresses, exclude, *live, *dry_run),
+        BackupCommand::Ls => verify::ls(config),
+        BackupCommand::Verify { run } => verify::verify(config, run),
     }
 }
 

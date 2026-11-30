@@ -127,7 +127,7 @@ impl Manifest {
         Ok(())
     }
 
-    fn read(dir: &Path) -> Result<Self> {
+    pub(crate) fn read(dir: &Path) -> Result<Self> {
         #[derive(Deserialize)]
         struct Format {
             format: u32,

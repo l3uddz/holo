@@ -625,3 +625,124 @@ fn failed_snapshot_delete_leaves_a_finished_run_and_prints_both_commands() {
     assert!(path.join("manifest.toml").is_file());
     assert!(!path.to_string_lossy().ends_with(".partial"));
 }
+
+#[test]
+fn live_parallel_helpers_preserve_the_same_app_contents_as_serial_stops() {
+    let stopped = Fixture::new();
+    let live = Fixture::new();
+    for app in ["alpha", "beta", "gamma", "delta"] {
+        stopped.app(app);
+        live.app(app);
+    }
+    stopped.create().assert().success();
+    live.create().arg("--live").assert().success();
+    for app in ["alpha", "beta", "gamma", "delta"] {
+        let path = format!("apps/{app}.tar.zst");
+        assert_eq!(
+            regular_members(&stopped.run().join(&path)),
+            regular_members(&live.run().join(&path))
+        );
+    }
+}
+
+fn regular_members(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    use std::io::Read as _;
+    let file = fs::File::open(path).unwrap();
+    let data = zstd::Decoder::new(file).unwrap();
+    let mut archive = tar::Archive::new(data);
+    let mut entries: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.header().entry_type().is_file())
+        .map(|mut entry| {
+            let path = entry.path().unwrap().into_owned();
+            let mut data = Vec::new();
+            entry.read_to_end(&mut data).unwrap();
+            (path, data)
+        })
+        .collect();
+    entries.sort();
+    entries
+}
+
+#[test]
+fn ls_lists_finished_and_partial_runs_newest_first() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    fs::rename(fx.run(), fx.path("backups/20260101T000000Z")).unwrap();
+    fx.create().assert().success();
+    let complete = fs::read_dir(fx.path("backups"))
+        .unwrap()
+        .map(Result::unwrap)
+        .find(|entry| entry.file_name() != "20260101T000000Z")
+        .unwrap()
+        .path();
+    fs::rename(complete, fx.path("backups/20260102T000000Z")).unwrap();
+    fs::create_dir(fx.path("backups/20260103T000000Z.partial")).unwrap();
+    let output = fx.holo().args(["backup", "ls"]).output().unwrap();
+    output.clone().assert().success();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3);
+    for (line, expected) in lines.iter().zip([
+        "20260103T000000Z.partial  incomplete",
+        "20260102T000000Z  complete  1 apps",
+        "20260101T000000Z  failed: 1  1 apps",
+    ]) {
+        assert!(line.starts_with(expected), "{line}");
+    }
+}
+
+#[test]
+fn verify_reports_damage_and_refuses_a_newer_format() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().assert().success();
+    fx.holo()
+        .args(["backup", "verify"])
+        .assert()
+        .success()
+        .stdout("");
+    let run = fx.run();
+    fs::write(run.join("apps/alpha.tar.zst"), b"damaged").unwrap();
+    fx.holo()
+        .args(["backup", "verify"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("alpha.tar.zst").and(predicate::str::contains("SHA-256")));
+    fs::write(run.join("manifest.toml"), "format = 2\n").unwrap();
+    fx.holo()
+        .args(["backup", "verify"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("a newer holo wrote this run"));
+}
+
+#[test]
+fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
+    for snapshot in [false, true] {
+        let fx = stop_fixture();
+        let mut cmd = fx.create();
+        cmd.args(["--dry-run", "--exclude", "cache"])
+            .env("HOLO_TEST_SNAPSHOT", if snapshot { "1" } else { "0" });
+        cmd.assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains("bytes free"))
+            .stderr(predicate::str::contains("exclude cache from --exclude"))
+            .stderr(predicate::str::contains(if snapshot {
+                "would take one read-only btrfs snapshot"
+            } else {
+                "stop container aa"
+            }));
+        let log = fx.log();
+        assert!(
+            !log.lines()
+                .any(|line| line.starts_with("stop ") || line.starts_with("run "))
+        );
+        assert!(!fx.path("backups").exists());
+        assert!(!fx.path("btrfs.log").exists());
+    }
+}

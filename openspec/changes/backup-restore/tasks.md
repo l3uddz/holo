@@ -199,9 +199,9 @@ Before this task, the coordinator runs the btrfs sequence on the test server, wi
 
 Commit: `feat(backup): list, verify and plan backup runs`
 
-- [ ] 9.1 Up to 3 helpers at once for snapshot and live runs on hosts with 4 CPUs or more, with the worker split of D5. Step lines name the app.
-- [ ] 9.2 `verify.rs`: `holo backup ls` on stdout, newest first, with the states; `holo backup verify [<run>]` resolves `latest`, checks hashes and decodes to the end as the user.
-- [ ] 9.3 `--dry-run` of D3 and D6, with the free space: no snapshot, no stop, no run folder.
+- [x] 9.1 Up to 3 helpers at once for snapshot and live runs on hosts with 4 CPUs or more, with the worker split of D5. Step lines name the app.
+- [x] 9.2 `verify.rs`: `holo backup ls` on stdout, newest first, with the states; `holo backup verify [<run>]` resolves `latest`, checks hashes and decodes to the end as the user.
+- [x] 9.3 `--dry-run` of D3 and D6, with the free space: no snapshot, no stop, no run folder.
 
   Verify with e2e tests:
   - a parallel live run gives the same archives as a serial one;

@@ -21,6 +21,7 @@ pub(crate) struct Interrupt {
 #[derive(Default)]
 struct State {
     cancelled: AtomicBool,
+    aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
 }
 
@@ -51,7 +52,16 @@ impl Interrupt {
 
     pub(crate) fn check(&self) -> Result<()> {
         ensure!(!self.cancelled(), "backup or restore interrupted");
+        ensure!(
+            !self.state.aborted.load(Ordering::Acquire),
+            "backup stopped after an archive write failed"
+        );
         Ok(())
+    }
+
+    pub(crate) fn abort_helpers(&self, config: &Config) {
+        self.state.aborted.store(true, Ordering::Release);
+        cancel_helpers(&config.exports(), &self.state);
     }
 
     pub(crate) fn spawn<'a>(
