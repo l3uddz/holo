@@ -179,6 +179,9 @@ networks:
   # No route outside the host: only Dockflare reaches Redis and the proxy.
   "__NAME___internal":
     internal: true
+    # holo_ and the service name, whatever the stack is called.
+    name: "holo___NAME___internal"
   # Dockflare's way to the Cloudflare API, shared only with cloudflared so
   # that it reaches the UI.
-  "__NAME___egress": {}
+  "__NAME___egress":
+    name: "holo___NAME___egress"

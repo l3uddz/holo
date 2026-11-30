@@ -53,9 +53,9 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 5,
-            Self::Caddy => 3,
-            Self::Autoheal => 2,
+            Self::Dockflare => 6,
+            Self::Caddy => 4,
+            Self::Autoheal => 3,
         }
     }
 
@@ -332,7 +332,7 @@ mod tests {
                     "{name}{service}"
                 );
             }
-            assert!(text.contains(&format!("\n  \"{name}_internal\":\n    internal: true\n")));
+            assert!(text.contains(&format!("\n  \"{name}_internal\":\n    internal: true\n    # holo_ and the service name, whatever the stack is called.\n    name: \"holo_{name}_internal\"\n")));
             assert!(text.contains(&format!("      - \"-allowfrom={name}\"\n")));
             assert_managed(Template::Dockflare, name, &text);
         }
@@ -376,7 +376,9 @@ mod tests {
             format!("    networks:\n      \"{name}_internal\": {{}}\n    depends_on:\n"),
             format!("        source: \"${{HOLO_DATA_DIR}}/{name}\"\n        target: \"/data\"\n"),
             format!("      - \"-allowfrom={name}\"\n"),
-            format!("\n  \"{name}_internal\":\n    internal: true\n"),
+            format!(
+                "\n  \"{name}_internal\":\n    internal: true\n    # holo_ and the service name, whatever the stack is called.\n    name: \"holo_{name}_internal\"\n"
+            ),
         ]
     }
 
@@ -423,7 +425,9 @@ mod tests {
                 "      - \"-allowGET=(/v1\\\\.[0-9]+)?/containers/json\"\n".to_owned(),
                 "      - \"-allowPOST=(/v1\\\\.[0-9]+)?/containers/[a-zA-Z0-9]+/restart\"\n"
                     .to_owned(),
-                format!("\n  \"{name}_internal\":\n    internal: true\n"),
+                format!(
+                    "\n  \"{name}_internal\":\n    internal: true\n    # holo_ and the service name, whatever the stack is called.\n    name: \"holo_{name}_internal\"\n"
+                ),
             ];
             let missing: Vec<&str> = lines
                 .iter()
@@ -523,8 +527,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                5,
-                "f9d7fad6b556896eb7bf0014f6bcae3ebc993dd7d4d462ac48f4b0a963e1549f"
+                6,
+                "d9bf290f1a16e641868eecbc05686e62ed479d89292b85643fe0e975cf07b470"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -534,8 +538,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                3,
-                "29573c124d3f3ce652a565b34de0f607093f5ee0c37568d55d5bc1e8af34b4bd"
+                4,
+                "cd7ea1599c5b0d3c20d702f4923011edb2b443cbe28721a43a31b8ae00617b35"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
@@ -545,8 +549,8 @@ mod tests {
                 managed::sha256(AUTOHEAL.as_bytes()).as_str()
             ),
             (
-                2,
-                "a7833bd428026e719ce580c7765e2a319dd3ef282f9e5d5bdc582c4b13d952df"
+                3,
+                "f4ad9020b372b62c1376ff553eff5a6001ca3a0a35c9875699d3a99884b2a5ab"
             ),
             "autoheal.yml changed: raise Template::Autoheal's version and update this hash"
         );
@@ -690,6 +694,7 @@ mod tests {
             networks("dockflare-cloudflared"),
             ["default: {}", "\"dockflare_egress\": {}"]
         );
+        assert!(text.contains("\n  \"dockflare_egress\":\n    name: \"holo_dockflare_egress\"\n"));
         assert_eq!(text.matches("\n    networks:\n").count(), 4, "{text}");
         assert_eq!(text.matches("network_mode").count(), 0, "{text}");
     }
