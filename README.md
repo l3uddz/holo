@@ -98,7 +98,9 @@ indented by four spaces, as plain lines:
 
 ```text
 → pulling images
-    redis Pulled
+     Image redis:alpine Pulled
+→ starting containers
+     Container stack-redis-1 Started
 ✓ stack is up
 ```
 
