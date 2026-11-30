@@ -15,7 +15,6 @@ This change delivers GitHub issue #16.
   - `holo stack add` accepts such a directory.
   - The DNS ownership check reads it as a stack with no services. It does not treat it as a stack that cannot be read, so other stacks still delete their stale records.
 - `holo docker up` on a stack with no service directory and no base `compose.yml` logs a note and runs no `docker` command, instead of failing with Compose's `no service selected`. So `holo docker up --all` keeps working while a new stack is still empty. `down`, `config` and `ls` stay as they are.
-- Without `--dir`, `--stack` or `--all`, when the search finds no stack with services, holo uses the registered stack at the current directory or the nearest of its parents. So `holo docker new` works inside a new empty stack.
 - The hints that say `holo stack add <dir>` when no stack is registered now also name `holo stack new <name>`.
 
 No generated file changes. No `holo docker` option changes.
@@ -24,6 +23,7 @@ No generated file changes. No `holo docker` option changes.
 
 - Moving existing stacks. A registered stack outside `stacks_dir` keeps working, and `stacks_dir` affects only `holo stack new`.
 - Git setup of the stacks home.
+- Finding a new, empty stack from the current folder. The search from the current folder stays as it is, and #75 plans to remove it, so that holo acts only on registered stacks wherever it runs. Until then, `holo docker new … --stack <name>` adds the first service.
 - Changing `up` for a stack whose services are all disabled. It still fails as it does today.
 
 ## Capabilities
@@ -35,14 +35,14 @@ None.
 ### Modified Capabilities
 
 - `host-preferences`: the supported keys gain `stacks_dir` with its `$HOME/holo` default and its validation.
-- `stack-selection`: the new `holo stack new` command, `holo stack add` with a bare name, the definition of an empty stack, `holo stack add` accepting one, the fallback to a registered stack at the current directory, and the new hints.
+- `stack-selection`: the new `holo stack new` command, `holo stack add` with a bare name, the definition of an empty stack, `holo stack add` accepting one, and the new hints.
 - `stack-deployment`: `up` on a stack with no services notes it and runs nothing.
 - `direct-dns`: a registered stack with a `core/` or `app/` folder and no services is readable, not a stack that cannot be read.
 
 ## Impact
 
 - `crates/holo-config`: `key.rs` (new key), `lib.rs` (the computed default).
-- `crates/holo-docker`: `stacks.rs` (`holo stack new`, the empty-stack check in `add` and the DNS registry), `stack.rs` (the empty-stack predicate), `target.rs` (fallback and hints), `deploy.rs` (`up` on an empty stack).
+- `crates/holo-docker`: `stacks.rs` (`holo stack new`, the empty-stack check in `add` and the DNS registry), `stack.rs` (the empty-stack predicate), `target.rs` (hints), `lib.rs` (`up` on an empty stack).
 - Tests: unit tests in those modules, and the end-to-end tests in `crates/holo/tests/cli.rs` and `crates/holo/tests/dns.rs`.
 - README: the preferences table and the "Several stacks" section.
 - Existing stacks deploy the same way. No migration note is needed: registered stacks keep their paths, and only a new `holo stack add <bare name>` reads `stacks_dir`. The new key has a default but changes nothing until `holo stack new` runs. A stack with services behaves as before.

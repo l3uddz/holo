@@ -77,22 +77,6 @@ In `holo stack add <dir>`, a `dir` without a `/` that is not `.` or `..` SHALL n
 - **WHEN** the user runs `holo stack add base`
 - **THEN** holo fails with an error that says to run `holo config set stacks_dir <dir>` or to give a path such as `./base`
 
-### Requirement: Registered stacks in the search
-
-The search from the current directory SHALL also take a directory that is a registered stack, compared after resolving links. The first of the current directory and its parents that has a service or is a registered stack SHALL win. holo SHALL use a registered stack found this way under its registered name.
-
-#### Scenario: Inside a new empty stack
-
-- **GIVEN** the registered stack `media` has empty `core/` and `app/` folders
-- **WHEN** the user runs `holo docker new app plex --image example/plex` in the folder of `media`, or in its `app/` folder
-- **THEN** holo creates `app/plex/compose.yml` in `media`
-
-#### Scenario: Empty stack inside a stack with services
-
-- **GIVEN** `/srv/home` has the service `app/web`, and the registered stack `media` at `/srv/home/media` has empty `core/` and `app/` folders
-- **WHEN** the user runs `holo docker ls` in `/srv/home/media`
-- **THEN** holo uses `media`, not the stack at `/srv/home`
-
 ### Requirement: Empty stack
 
 A directory with a `core/` or `app/` folder and no service SHALL be an empty stack. `holo docker ls` SHALL list no service for it, and `holo update` SHALL find no template in it. An empty stack SHALL become a stack with services when its first service gets its `compose.yml`.

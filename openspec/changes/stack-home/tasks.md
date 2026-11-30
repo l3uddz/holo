@@ -18,9 +18,9 @@
 - [ ] 3.3 Make `holo stack add <dir>` read a bare name (no `/`, not `.` or `..`) as `<stacks_dir>/<dir>`, with the hint to set `stacks_dir` or give `./<dir>` when it has no value. Add a unit test for the argument rule, and end-to-end tests in `cli.rs` for `holo stack add base` from another directory, `holo stack add ./base`, and a bare name without `stacks_dir`. Commit: `feat(stack): find a bare stack name in stacks_dir`.
 - [ ] 3.4 Document `holo stack new`, `holo stack add <name>` and `stacks_dir` in the README's "Several stacks" section and its quick-start line, kept short. Update AGENTS.md's `stacks.rs` line to mention `holo stack new`. Commit: `docs(stack): describe holo stack new and stacks_dir`.
 
-## 4. Find a new stack from inside it
+## 4. Hints
 
-- [ ] 4.1 In `Target::resolve`, walk up from the current directory once: the nearest directory that has a service or is a registered stack (canonical paths) wins, then the existing base-`compose.yml` fallback. Change the two `holo stack add <dir>` hints to also name `holo stack new <name>`. Add unit tests for the walk, and end-to-end tests in `cli.rs` for: `holo docker new` in an empty registered stack and in its `app/`, an empty registered stack inside a stack with services, the unchanged error outside every stack, and the new hint text when nothing is registered. Commit: `feat(docker): find a registered stack from inside it`.
+- [ ] 4.1 Change the two `holo stack add <dir>` hints in `target.rs` to also name `holo stack new <name>`. Update the end-to-end tests in `cli.rs` that check the hint when nothing is registered. Commit: `feat(docker): suggest holo stack new when no stack is registered`.
 
 ## 5. Integration
 

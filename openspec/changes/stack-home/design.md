@@ -8,14 +8,14 @@ See proposal.md for the motivation. The current code has these limits:
 - `holo stack add` refuses a directory with no service and no base `compose.yml`.
 - The DNS registry check (`stacks::registry`, `stacks::unfinished_services`) reads such a directory as "cannot be read". This guards against an empty mount point. But a new, empty stack would then stop every other stack from deleting its stale records.
 - `holo docker up` on a stack with no services fails, because `docker compose up -d` says `no service selected`. A dry run with Compose v5.8.1 confirmed this. `pull` and `down` succeed on such a project. A debug build of holo ran `holo docker config` and `ls` on a scratch stack with empty `core/` and `app/`, and both succeeded, so only `up` needs a change.
-- The search from the current directory needs a service. It does not find a new, empty stack, and it would find an enclosing stack with services instead.
+- The search from the current directory needs a service, so it does not find a new, empty stack. This change leaves the search alone: #75 removes it.
 - Compose takes the project name from the directory name and normalizes it (lowercase, only `a-z`, `0-9`, `-`, `_`).
 
 ## Goals / Non-Goals
 
 **Goals:**
 
-- `holo stack new <name>` is the one command that creates a stack. After it, `holo docker new … --stack <name>` works, and so do `holo docker new` inside the stack and `holo docker up --all`.
+- `holo stack new <name>` is the one command that creates a stack. After it, `holo docker new … --stack <name>` and `holo docker up --all` work.
 - One definition of an empty stack, used by `holo stack add` and the DNS check.
 
 **Non-Goals:**
@@ -42,7 +42,7 @@ A `Config::stacks_dir() -> Option<PathBuf>` accessor serves `holo stack new`.
 
 An empty mount point at the stack root has no group directory, so that guard holds. A mount point at `core/` or `app/` that is down now reads as "no services". This is accepted: holo's own layout never mounts a group directory. See Risks.
 
-### `up` on a stack with no services (holo-docker `deploy.rs`)
+### `up` on a stack with no services (holo-docker `lib.rs`)
 
 `Deployment::new` runs the Docker socket GID check (`docker context inspect`), so the skip goes before it, in the `Up` arm of `holo_docker::run` in `lib.rs`. When `services()` is empty and there is no base file, it logs `note!("the stack has no services, so nothing starts; `holo docker down` stops the containers of removed services")` and goes on to the next stack. Nothing is generated and no `docker` command runs. A stack whose services are all disabled still has services, so it still runs `up` and fails as it does today. That case is out of scope.
 
@@ -66,14 +66,6 @@ A small function turns the `dir` argument into a path. An argument that has no `
 
 *Alternative:* try `./<dir>` first and fall back to `stacks_dir` when it is missing. This was rejected, because the same command would then register different stacks depending on the current directory.
 
-### Registered stacks in the search (holo-docker `target.rs`)
-
-The search walks up from `cwd` once. At each directory it first checks for a service (as today), then whether the directory, after `canonicalize`, equals the canonical path of a registered stack. The nearest hit wins. A registered hit becomes `Selected::Registered { name, path }`, so it opens and is named like `--stack <name>`. When nothing matches, the current fallback to a `cwd` with a base `compose.yml` and the current error stay.
-
-*Alternative:* try registered stacks only after the search fails. This was rejected: a new empty stack inside a folder that is itself a stack with services (for example a `stacks_dir` that is a stack root) would lose to the outer stack, and `holo docker new` would write into the wrong stack.
-
-This changes no existing setup. A registered stack with services is found at the same directory either way, and `holo stack add` refused stacks without services or a base file until now. The walk lives in `target.rs`, because `Stack::locate` does not know the registry. `target.rs` calls a small `stack.rs` helper that checks one directory for services.
-
 ### Hints (holo-docker `target.rs`)
 
 `all_registered` and `registered_hint` name both commands: `create one with `holo stack new <name>` or register one with `holo stack add <dir>``.
@@ -87,7 +79,6 @@ No secret is involved. The new log lines name only the stack name and its path.
 - [The own-stack side of the DNS check changes too. A stack whose service directories were all removed, with `core/` or `app/` left, now deletes the records with its marker for those services on `up` or `down`. Before, it deleted none.] → This is the rule for any stack with services, so it is intended. The guard for an empty stack root stays.
 
 - [A `core/` or `app/` mount point that is down now reads as an empty stack, so another stack's `up` may delete a record that this stack's service needs.] → holo never mounts a group directory, and the review scope covers the host's own stacks and tools only. When the mount comes back, `holo docker up` of that stack creates the record again.
-- [The fallback compares canonical paths, so a registered link and its target are the same stack.] → This matches how `registry` already compares stacks.
 - [`HOLO_STACKS_DIR` now reaches every `docker` and plugin run.] → It is a `HOLO_*` variable, which holo may always add. The end-to-end test that lists the exported variables is updated.
 
 ## Migration Plan
