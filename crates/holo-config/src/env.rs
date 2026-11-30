@@ -7,12 +7,12 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use tracing::{debug, warn};
+
+use crate::save;
 
 /// File name of the store, in the config file's directory.
 pub(crate) const FILE_NAME: &str = "env.toml";
@@ -28,9 +28,6 @@ const RESERVED_NAMES: [&str; 11] = [
 
 /// What a masked value shows in place of its middle.
 const STARS: &str = "********";
-
-/// Counter that keeps temporary file names unique within one process.
-static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// The path of `env.toml` for the config file at `config_path`: the same
 /// directory, as given, without resolving symlinks.
@@ -134,6 +131,17 @@ impl Store {
     /// Returns an error when the file cannot be read, is not TOML, or holds
     /// an invalid name, a value that is not a string, or a NUL character.
     pub(crate) fn load(path: PathBuf) -> Result<Self> {
+        warn_if_readable(&path);
+        Self::read(path)
+    }
+
+    /// Loads the store at `path` as [`Store::load`] does, without the
+    /// warning about its permissions, which `load` already gave.
+    ///
+    /// # Errors
+    ///
+    /// As [`Store::load`].
+    pub(crate) fn read(path: PathBuf) -> Result<Self> {
         let text = match fs::read_to_string(&path) {
             Ok(text) => text,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -141,7 +149,6 @@ impl Store {
                 return Err(err).with_context(|| format!("failed to read {}", path.display()));
             }
         };
-        warn_if_readable(&path);
         let values = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
         debug!(
             "loaded {} variable(s) from {}",
@@ -175,12 +182,7 @@ impl Store {
     /// Returns an error for an invalid name, an empty value, or a value with
     /// a NUL character.
     pub(crate) fn set(&mut self, name: &str, value: &str) -> Result<()> {
-        check_name(name)?;
-        ensure!(
-            !value.is_empty(),
-            "the value is empty; use `holo env unset {name}` to remove a variable"
-        );
-        check_value(name, value)?;
+        check_variable(name, value)?;
         self.values.insert(name.to_owned(), value.to_owned());
         Ok(())
     }
@@ -198,8 +200,23 @@ impl Store {
     /// Returns an error when the file or its directory cannot be written.
     pub(crate) fn save(&self) -> Result<()> {
         let text = toml::to_string(&self.values).context("failed to render the variables")?;
-        write_private(&self.path, &text)
+        save::replace(&self.path, &text, save::Mode::Private)
     }
+}
+
+/// Checks a name and a value to store: a valid name, and a value that is not
+/// empty and holds no NUL character. Errors never contain the value.
+///
+/// # Errors
+///
+/// Returns an error that names the broken rule.
+pub(crate) fn check_variable(name: &str, value: &str) -> Result<()> {
+    check_name(name)?;
+    ensure!(
+        !value.is_empty(),
+        "the value is empty; use `holo env unset {name}` to remove a variable"
+    );
+    check_value(name, value)
 }
 
 /// Parses the file's text. Errors never quote the text, which holds secrets.
@@ -236,76 +253,6 @@ fn check_value(name: &str, value: &str) -> Result<()> {
         !value.contains('\0'),
         "the value of `{name}` holds a NUL character"
     );
-    Ok(())
-}
-
-/// Writes `text` to `path` through a new temporary file in the same
-/// directory, created with mode 0600, then renames it over `path`.
-/// `create_new` never opens an existing file or follows a symlink.
-fn write_private(path: &Path, text: &str) -> Result<()> {
-    let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty());
-    if let Some(dir) = dir {
-        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    let (tmp, file) = create_temp(path)?;
-    let written = write_new(file, &tmp, text).and_then(|()| {
-        fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
-    });
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    written
-}
-
-/// Creates a new `.env.toml.<pid>.<n>.tmp` next to `path`, skipping names
-/// that a stale file already holds.
-fn create_temp(path: &Path) -> Result<(PathBuf, fs::File)> {
-    const ATTEMPTS: u32 = 100;
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    private_mode(&mut options);
-    for _ in 0..ATTEMPTS {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = path.with_file_name(format!(".{FILE_NAME}.{}.{n}.tmp", std::process::id()));
-        match options.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to create {}", tmp.display()));
-            }
-        }
-    }
-    bail!(
-        "failed to create a temporary file next to {}",
-        path.display()
-    )
-}
-
-fn write_new(mut file: fs::File, tmp: &Path, text: &str) -> Result<()> {
-    restrict(&file).with_context(|| format!("failed to restrict {}", tmp.display()))?;
-    file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write {}", tmp.display()))
-}
-
-#[cfg(unix)]
-fn private_mode(options: &mut fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    options.mode(0o600);
-}
-
-#[cfg(not(unix))]
-fn private_mode(_options: &mut fs::OpenOptions) {}
-
-/// Sets mode 0600 explicitly, so the umask cannot matter.
-#[cfg(unix)]
-fn restrict(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-    file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_file: &fs::File) -> std::io::Result<()> {
     Ok(())
 }
 
@@ -433,7 +380,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(FILE_NAME);
         // A stale temporary file with the next name and a wide mode.
-        let next = TEMP_COUNTER.load(Ordering::Relaxed);
+        let next = save::TEMP_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
         let stale = tmp
             .path()
             .join(format!(".{FILE_NAME}.{}.{next}.tmp", std::process::id()));

@@ -15,6 +15,8 @@ mod env;
 mod env_cli;
 mod file;
 mod key;
+mod lock;
+mod save;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -136,34 +138,49 @@ impl Config {
         key.default_value().map(|value| (value, Source::Default))
     }
 
-    /// Sets `key` in the file after validating `value`.
+    /// Sets `key` in the file after validating `value`, and saves the file
+    /// under the lock.
     ///
     /// # Errors
     ///
-    /// Returns an error when the value is invalid for the key.
+    /// Returns an error when the value is invalid for the key, or the file
+    /// cannot be locked, read or saved.
     pub fn set(&mut self, key: Key, value: &str) -> Result<()> {
         key.validate(value)?;
-        self.values.insert(key, value.to_owned());
+        self.change_file(|file| {
+            let old = file.values.insert(key, value.to_owned());
+            Ok(old.as_deref() != Some(value))
+        })?;
         Ok(())
     }
 
-    /// Removes `key` from the file. Returns whether it was set there.
-    pub fn unset(&mut self, key: Key) -> bool {
-        self.values.remove(&key).is_some()
-    }
-
-    /// Writes the file's values and stacks (not overrides) to
-    /// [`Config::path`], atomically.
+    /// Removes `key` from the file, under the lock. Returns whether it was
+    /// set there; when it was not, holo writes nothing.
     ///
     /// # Errors
     ///
-    /// Returns an error when the file or its directory cannot be written.
-    pub fn save(&self) -> Result<()> {
-        let contents = file::Contents {
-            values: self.values.clone(),
-            stacks: self.stacks.clone(),
-        };
-        file::write(&self.path, &contents)
+    /// Returns an error when the file cannot be locked, read or saved.
+    pub fn unset(&mut self, key: Key) -> Result<bool> {
+        self.change_file(|file| Ok(file.values.remove(&key).is_some()))
+    }
+
+    /// Applies `change` to the config file as it is now: under the lock, it
+    /// reads the file again, applies `change`, and saves the file when
+    /// `change` says that it changed something. Keeps the file's new values
+    /// and stacks either way.
+    fn change_file(
+        &mut self,
+        change: impl FnOnce(&mut file::Contents) -> Result<bool>,
+    ) -> Result<bool> {
+        let _lock = lock::Lock::take(&self.path, &self.path)?;
+        let mut contents = file::read(&self.path)?;
+        let changed = change(&mut contents)?;
+        if changed {
+            file::write(&self.path, &contents)?;
+        }
+        self.values = contents.values;
+        self.stacks = contents.stacks;
+        Ok(changed)
     }
 
     /// Registered Docker stacks by name.
@@ -172,27 +189,37 @@ impl Config {
         &self.stacks
     }
 
-    /// Registers stack `name` at `path` (absolute).
+    /// Registers stack `name` at `path` (absolute), and saves the file under
+    /// the lock. The name and path are checked against the file as it is
+    /// under the lock.
     ///
     /// # Errors
     ///
     /// Returns an error when the name is invalid or taken, the path is not
     /// clean, absolute UTF-8, or the path or its directory name is already
-    /// registered.
+    /// registered, or the file cannot be locked, read or saved.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
         file::validate_stack(name, path)?;
-        file::check_unique(&self.stacks, name, path)?;
-        ensure!(
-            !self.stacks.contains_key(name),
-            "a stack named `{name}` is already registered"
-        );
-        self.stacks.insert(name.to_owned(), path.to_path_buf());
+        self.change_file(|file| {
+            file::check_unique(&file.stacks, name, path)?;
+            ensure!(
+                !file.stacks.contains_key(name),
+                "a stack named `{name}` is already registered"
+            );
+            file.stacks.insert(name.to_owned(), path.to_path_buf());
+            Ok(true)
+        })?;
         Ok(())
     }
 
-    /// Unregisters stack `name`. Returns whether it was registered.
-    pub fn remove_stack(&mut self, name: &str) -> bool {
-        self.stacks.remove(name).is_some()
+    /// Unregisters stack `name`, under the lock. Returns whether it was
+    /// registered; when it was not, holo writes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the file cannot be locked, read or saved.
+    pub fn remove_stack(&mut self, name: &str) -> Result<bool> {
+        self.change_file(|file| Ok(file.stacks.remove(name).is_some()))
     }
 
     /// Host directory for persistent app data.
@@ -246,28 +273,48 @@ impl Config {
         self.variables.iter().map(|(name, _)| name)
     }
 
-    /// Stores `value` as `name` after checking both.
+    /// Stores `value` as `name` after checking both, and saves `env.toml`
+    /// with mode 0600 under the lock.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid name, an empty value, or a value with
-    /// a NUL character. The error never contains the value.
+    /// a NUL character, or when the file cannot be locked, read or saved.
+    /// The error never contains the value.
     pub fn set_variable(&mut self, name: &str, value: &str) -> Result<()> {
-        self.variables.set(name, value)
+        env::check_variable(name, value)?;
+        self.change_variables(|store| {
+            let old = store.get(name).map(str::to_owned);
+            store.set(name, value)?;
+            Ok(old.as_deref() != Some(value))
+        })?;
+        Ok(())
     }
 
-    /// Removes the stored variable `name`. Returns whether it was stored.
-    pub fn unset_variable(&mut self, name: &str) -> bool {
-        self.variables.unset(name)
-    }
-
-    /// Writes the stored variables to [`Config::env_path`] with mode 0600.
+    /// Removes the stored variable `name`, under the lock. Returns whether it
+    /// was stored; when it was not, holo writes nothing.
     ///
     /// # Errors
     ///
-    /// Returns an error when the file or its directory cannot be written.
-    pub fn save_variables(&self) -> Result<()> {
-        self.variables.save()
+    /// Returns an error when the file cannot be locked, read or saved.
+    pub fn unset_variable(&mut self, name: &str) -> Result<bool> {
+        self.change_variables(|store| Ok(store.unset(name)))
+    }
+
+    /// Applies `change` to `env.toml` as it is now, as
+    /// [`Config::change_file`] does for the config file.
+    fn change_variables(
+        &mut self,
+        change: impl FnOnce(&mut env::Store) -> Result<bool>,
+    ) -> Result<bool> {
+        let _lock = lock::Lock::take(&self.path, self.variables.path())?;
+        let mut store = env::Store::read(self.variables.path().to_path_buf())?;
+        let changed = change(&mut store)?;
+        if changed {
+            store.save()?;
+        }
+        self.variables = store;
+        Ok(changed)
     }
 }
 
@@ -308,7 +355,6 @@ mod tests {
         config.set(Key::PublicDomain, "example.com").unwrap();
         config.set(Key::DataDir, "/srv").unwrap();
         assert!(config.set(Key::PublicIp, "nope").is_err());
-        config.save().unwrap();
 
         let reloaded = Config::load_from(path.clone(), no_env).unwrap();
         assert_eq!(reloaded.get(Key::PublicDomain), Some("example.com"));
@@ -417,12 +463,11 @@ mod tests {
         assert!(config.add_stack("rel", Path::new("relative")).is_err());
         assert!(config.add_stack("same", Path::new("/srv/edge")).is_err());
         assert!(config.add_stack("clash", Path::new("/other/edge")).is_err());
-        config.save().unwrap();
 
         let mut reloaded = Config::load_from(path, no_env).unwrap();
         assert_eq!(reloaded.stacks()["edge"], PathBuf::from("/srv/edge"));
-        assert!(reloaded.remove_stack("edge"));
-        assert!(!reloaded.remove_stack("edge"));
+        assert!(reloaded.remove_stack("edge").unwrap());
+        assert!(!reloaded.remove_stack("edge").unwrap());
     }
 
     #[test]
@@ -432,8 +477,66 @@ mod tests {
         let env = |name: &str| (name == "HOLO_HOSTNAME").then(|| "env-host".to_owned());
         let mut config = Config::load_from(path.clone(), env).unwrap();
         config.set(Key::Uid, "1000").unwrap();
-        config.save().unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "uid = \"1000\"\n");
-        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+        assert_eq!(names(tmp.path()), [".c.toml.lock", "c.toml"]);
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn keeps_changes_saved_after_it_loaded() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let mut first = Config::load_from(path.clone(), no_env).unwrap();
+        let mut second = Config::load_from(path.clone(), no_env).unwrap();
+        second.set(Key::Timezone, "Europe/London").unwrap();
+        second.set_variable("B", "2").unwrap();
+        first.set(Key::Hostname, "server-1").unwrap();
+        first.set_variable("A", "1").unwrap();
+        first.add_stack("edge", Path::new("/srv/edge")).unwrap();
+
+        let reloaded = Config::load_from(path, no_env).unwrap();
+        assert_eq!(reloaded.get(Key::Timezone), Some("Europe/London"));
+        assert_eq!(reloaded.get(Key::Hostname), Some("server-1"));
+        assert_eq!(reloaded.variable_names().collect::<Vec<_>>(), ["A", "B"]);
+        // The first copy now holds what it read under the lock.
+        assert_eq!(first.get(Key::Timezone), Some("Europe/London"));
+        assert_eq!(first.variable("B").map(|(value, _)| value), Some("2"));
+    }
+
+    #[test]
+    fn invalid_input_takes_no_lock() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("holo/c.toml");
+        let mut config = Config::load_from(path, no_env).unwrap();
+        assert!(config.set(Key::PublicIp, "nope").is_err());
+        assert!(config.set_variable("A", "").is_err());
+        assert!(config.set_variable("bad", "1").is_err());
+        assert!(config.add_stack("rel", Path::new("relative")).is_err());
+        assert!(!tmp.path().join("holo").exists());
+    }
+
+    #[test]
+    fn nothing_to_change_writes_no_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let mut config = Config::load_from(path.clone(), no_env).unwrap();
+        assert!(!config.unset(Key::Hostname).unwrap());
+        assert!(!config.unset_variable("A").unwrap());
+        assert!(!config.remove_stack("edge").unwrap());
+        assert_eq!(names(tmp.path()), [".c.toml.lock"]);
+
+        // Setting a value that is already stored writes nothing either.
+        fs::write(&path, "uid = 1000\n").unwrap();
+        let mut config = Config::load_from(path.clone(), no_env).unwrap();
+        config.set(Key::Uid, "1000").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "uid = 1000\n");
     }
 }

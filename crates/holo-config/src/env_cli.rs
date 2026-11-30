@@ -95,7 +95,6 @@ fn set(config: &mut Config, name: &str, value: Option<&str>) -> Result<()> {
         None => read_value(name)?,
     };
     config.set_variable(name, &value)?;
-    config.save_variables()?;
     info!("stored {name} in {}", config.env_path().display());
     warn_if_overridden(name);
     Ok(())
@@ -103,8 +102,7 @@ fn set(config: &mut Config, name: &str, value: Option<&str>) -> Result<()> {
 
 fn unset(config: &mut Config, name: &str) -> Result<()> {
     check_name(name)?;
-    if config.unset_variable(name) {
-        config.save_variables()?;
+    if config.unset_variable(name)? {
         info!("removed {name} from {}", config.env_path().display());
     } else {
         info!("{name} was not stored in {}", config.env_path().display());

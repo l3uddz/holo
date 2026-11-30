@@ -409,6 +409,7 @@ dependencies = [
  "anyhow",
  "clap",
  "rpassword",
+ "rustix",
  "tempfile",
  "toml",
  "tracing",

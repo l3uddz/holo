@@ -40,6 +40,27 @@ enum ConfigCommand {
     Path,
 }
 
+fn set(config: &mut Config, key: Key, value: &str) -> Result<()> {
+    config.set(key, value)?;
+    info!(
+        "set {} = {value} in {}",
+        key.name(),
+        config.path().display()
+    );
+    warn_if_overridden(config, key);
+    Ok(())
+}
+
+fn unset(config: &mut Config, key: Key) -> Result<()> {
+    if config.unset(key)? {
+        info!("unset {} in {}", key.name(), config.path().display());
+    } else {
+        info!("{} was not set in {}", key.name(), config.path().display());
+    }
+    warn_if_overridden(config, key);
+    Ok(())
+}
+
 /// Runs a `holo config` subcommand against `config`.
 ///
 /// # Errors
@@ -55,25 +76,8 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
                 .with_context(|| format!("`{}` is not set", key.name()))?;
             writeln!(out, "{value}")?;
         }
-        ConfigCommand::Set { key, value } => {
-            config.set(*key, value)?;
-            config.save()?;
-            info!(
-                "set {} = {value} in {}",
-                key.name(),
-                config.path().display()
-            );
-            warn_if_overridden(&config, *key);
-        }
-        ConfigCommand::Unset { key } => {
-            if config.unset(*key) {
-                config.save()?;
-                info!("unset {} in {}", key.name(), config.path().display());
-            } else {
-                info!("{} was not set in {}", key.name(), config.path().display());
-            }
-            warn_if_overridden(&config, *key);
-        }
+        ConfigCommand::Set { key, value } => set(&mut config, *key, value)?,
+        ConfigCommand::Unset { key } => unset(&mut config, *key)?,
         ConfigCommand::Path => writeln!(out, "{}", config.path().display())?,
     }
     Ok(())

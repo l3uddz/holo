@@ -128,6 +128,10 @@ already set in the environment overrides the file everywhere, including holo's
 own use of `data_dir`, so `HOLO_PUBLIC_DOMAIN=test.example holo docker config`
 works for one-off runs. `holo config` shows such values as `(from HOLO_...)`.
 
+Commands that change `config.toml`, `env.toml` or the stack registry run one
+at a time. They take a lock on the file `.config.toml.lock` next to the config
+file, and a command that has to wait for another one says so.
+
 **`docker_gid` is detected.** While it is unset, `holo docker up`, `config` and `down` run `docker context inspect` to find the socket that `docker` uses. If that is the root-owned `/var/run/docker.sock` with group read and write, holo passes the socket's GID to `docker` as `HOLO_DOCKER_GID`. This is the usual rootful setup. A container such as the Dockflare socket proxy can then open the socket through that group without running as root. With rootless Docker, user-namespace remapping, Docker Desktop, a remote daemon, or another socket path, holo detects nothing. In those setups, set `docker_gid` to the GID that the container sees on the mounted socket. holo does not support them automatically. Only holo's own `docker` commands get the detected value; plugins see `HOLO_DOCKER_GID` only when `docker_gid` is set.
 
 ## Key settings: `holo env`
