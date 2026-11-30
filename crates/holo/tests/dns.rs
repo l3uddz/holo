@@ -69,12 +69,13 @@ fn bins() -> &'static Path {
 
 // ------------------------------------------------------------ fake Cloudflare
 
-/// A request the fake saw: method, target, and whether `docker compose up
-/// -d` or `down` had run by then.
+/// A request the fake saw: method, target, whether `docker compose pull`
+/// had run by then, and whether `up -d` or `down` had.
 #[derive(Debug, Clone)]
 struct Request {
     method: String,
     target: String,
+    pulled: bool,
     started: bool,
 }
 
@@ -85,6 +86,9 @@ struct Cloudflare {
     next: u32,
     /// Methods that get a 403 on DNS records.
     refused: Vec<&'static str>,
+    /// What a record becomes right before it is read by its ID, as if the
+    /// user changed it after the list.
+    changes: Vec<Value>,
     requests: Vec<Request>,
 }
 
@@ -107,11 +111,17 @@ impl Cloudflare {
         }
         match (method, records.strip_prefix('/')) {
             ("GET", None) => self.list(query),
-            ("GET", Some(id)) => self
-                .records
-                .iter()
-                .find(|record| record["id"] == id)
-                .map_or_else(|| error(404), |record| ok(record.clone())),
+            ("GET", Some(id)) => {
+                if let Some(at) = self.changes.iter().position(|change| change["id"] == id) {
+                    let change = self.changes.remove(at);
+                    self.records.retain(|record| record["id"] != id);
+                    self.records.push(change);
+                }
+                self.records
+                    .iter()
+                    .find(|record| record["id"] == id)
+                    .map_or_else(|| error(404), |record| ok(record.clone()))
+            }
             ("POST", None) => self.create(body),
             ("DELETE", Some(id)) => {
                 self.records.retain(|record| record["id"] != id);
@@ -198,6 +208,7 @@ impl Server {
             records: Vec::new(),
             next: 0,
             refused: Vec::new(),
+            changes: Vec::new(),
             requests: Vec::new(),
         }));
         let shared = Arc::clone(&state);
@@ -238,11 +249,11 @@ fn serve(stream: TcpStream, state: &Mutex<Cloudflare>) {
     let (status, value) = {
         let mut state = state.lock().unwrap();
         let log = fs::read_to_string(state.dir.join("docker.log")).unwrap_or_default();
-        let started = log.contains(" up -d") || log.contains(" down");
         state.requests.push(Request {
             method: method.clone(),
             target: target.clone(),
-            started,
+            pulled: log.contains(" pull"),
+            started: log.contains(" up -d") || log.contains(" down"),
         });
         state.answer(&method, &target, &String::from_utf8(body).unwrap())
     };
@@ -364,6 +375,12 @@ impl Fixture {
         state.records.push(record);
     }
 
+    /// Makes the record with the ID of `change` become `change` when holo
+    /// reads it again.
+    fn change_on_read(&self, change: Value) {
+        self.server.state.lock().unwrap().changes.push(change);
+    }
+
     fn records(&self) -> Vec<Value> {
         self.server.state.lock().unwrap().records.clone()
     }
@@ -443,7 +460,7 @@ fn up_creates_a_marked_record_once() {
 fn up_creates_before_the_start_and_only_once() {
     let fx = Fixture::new();
     assert!(fx.up().0);
-    assert!(!fx.dns_requests("POST")[0].started);
+    assert!(!fx.dns_requests("POST")[0].pulled);
     // The profile read follows the networks.
     let log = fx.docker_log();
     assert!(
@@ -571,6 +588,45 @@ fn a_switch_to_no_route_deletes_without_a_dockflare_hint() {
 }
 
 #[test]
+fn a_switch_to_own_dockflare_labels_deletes_before_the_start() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    let own = r#"{"labels":{"dockflare.enable":"true","dockflare.hostname":"plex.example.com"},"networks":{"default":null}}"#;
+    fx.resolve("media", &[("plex", own), ("web", WEB)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    let deletes = fx.dns_requests("DELETE");
+    assert_eq!(deletes.len(), 1, "{stderr}");
+    assert!(!deletes[0].started, "deleted after the start");
+    assert!(
+        stderr.contains("if plex is not recreated, restart it or start a reconciliation"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_record_changed_after_the_list_is_kept() {
+    for change in [
+        json!({"proxied": true}),
+        json!({"comment": "holo: stack=media service=web", "name": "web.example.com"}),
+        json!({"comment": "mine now"}),
+    ] {
+        let fx = Fixture::new();
+        fx.record(marked("r1", "media", "plex"));
+        let mut changed = marked("r1", "media", "plex");
+        for (key, value) in change.as_object().unwrap() {
+            changed[key] = value.clone();
+        }
+        fx.change_on_read(changed.clone());
+        fx.resolve("media", &[("plex", NONE), ("web", WEB)]);
+        let (ok, stderr) = fx.up();
+        assert!(ok, "{stderr}");
+        assert!(fx.dns_requests("DELETE").is_empty(), "{change}: {stderr}");
+        assert_eq!(fx.records(), [changed], "{change}");
+    }
+}
+
+#[test]
 fn a_refused_delete_without_a_tunnel_names_no_dockflare() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "plex"));
@@ -653,6 +709,36 @@ fn down_deletes_the_record_of_a_disabled_service_after_the_stop() {
     assert!(deletes[0].started);
     assert_eq!(fx.records().len(), 1);
     assert!(fx.dns_requests("POST").is_empty());
+}
+
+#[test]
+fn down_all_deletes_the_disabled_records_of_each_stack() {
+    let fx = Fixture::new();
+    fx.stack("tools", &["sonarr", "radarr"]);
+    fx.resolve("tools", &[("radarr", PLEX)]);
+    fx.write("tools/app/sonarr/.disabled", "");
+    fx.write("media/app/plex/.disabled", "");
+    fx.resolve("media", &[("web", WEB)]);
+    fx.record(marked("r1", "media", "plex"));
+    fx.record(marked("r2", "tools", "sonarr"));
+    fx.record(marked("r3", "tools", "radarr"));
+    for name in ["media", "tools"] {
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path(name))
+            .assert()
+            .success();
+    }
+    let (ok, stderr) = run(fx.holo().args(["docker", "down", "--all"]));
+    assert!(ok, "{stderr}");
+    let mut deleted: Vec<String> = fx
+        .dns_requests("DELETE")
+        .into_iter()
+        .map(|request| request.target.rsplit('/').next().unwrap().to_owned())
+        .collect();
+    deleted.sort();
+    assert_eq!(deleted, ["r1", "r2"], "{stderr}");
+    assert_eq!(fx.records(), [marked("r3", "tools", "radarr")]);
 }
 
 #[test]
