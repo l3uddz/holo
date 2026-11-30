@@ -1155,6 +1155,23 @@ fn docker_labels_every_service_for_autoheal() {
 }
 
 #[test]
+fn docker_never_shows_the_listing_for_autoheal() {
+    // The fake prints a resolved secret and a diagnostic quoting it.
+    let fx = Fixture::new();
+    fx.set("autoheal_label", "autoheal");
+    for args in [&["docker", "config"][..], &["-vv", "docker", "config"]] {
+        let out = fx.holo().args(args).output().unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{stderr}");
+        assert!(!stderr.contains("json-s3cret"), "{stderr}");
+    }
+    assert!(
+        fx.read("stack/compose.auto.labels.yml")
+            .contains("\"autoheal\": \"true\"")
+    );
+}
+
+#[test]
 fn docker_leaves_autoheal_off_for_a_service_that_sets_the_label() {
     let fx = autoheal_fixture(
         r#"{"redis":{"labels":{"autoheal":"false"}},"web":{"labels":{"holo.port":"80"}}}"#,
