@@ -218,7 +218,7 @@ When there are images to remove, holo SHALL list and inspect all the host's cont
 
 ### Requirement: Declared services keep their images
 
-holo SHALL keep each candidate that the `image`, or the `source` of a volume of `type: image`, of a service in the resolved configuration that `up` read resolves to, even when the service has no container, such as a service scaled to zero replicas. When resolving such an image fails, or prints no valid ID, holo SHALL remove no image.
+When there are candidates, holo SHALL read the configuration with every profile (`docker compose … --profile * config --format json`) and keep each candidate that the `image`, or the `source` of a `type: image` volume, of any service there resolves to, even one without containers. When that read or a lookup fails, or prints no valid ID, holo SHALL remove no image.
 
 #### Scenario: Service scaled to zero
 
@@ -231,6 +231,18 @@ holo SHALL keep each candidate that the `image`, or the `source` of a volume of 
 - **GIVEN** the removed service `assets` used `local/assets:1`, and the service `worker`, scaled to zero, declares a volume of `type: image` with `source: local/assets:1`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image of `local/assets:1`, and scaling `worker` up later finds it
+
+#### Scenario: Service in an inactive profile
+
+- **GIVEN** the service `worker` is in the profile `maintenance`, which is not active, has no container, and mounts `local/assets:1` as a volume of `type: image`, and the removed service `assets` used that image
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/assets:1`
+
+#### Scenario: Configuration with every profile cannot be read
+
+- **GIVEN** there are candidates, and `docker compose … --profile * config --format json` fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image, logs at `info` that it keeps the replaced images, and `up` succeeds
 
 #### Scenario: Declared image cannot be resolved
 
