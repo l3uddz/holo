@@ -90,7 +90,7 @@ Cargo workspace; run commands from the repository root.
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access` and `direct-dns`.
+  `cloudflare-access`, `direct-dns`, `backup` and `restore`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
