@@ -1,274 +1,305 @@
 # Tasks
 
-Every commit must pass `mise run ci` on its own, because merge commits keep each one in the history of `main`. Each task names its commit. Tests go into the same commit as the behaviour they cover.
+Every commit must pass `mise run ci` on its own, because merge commits keep each one in the history of `main`. So the work is built in working slices:
+- each commit adds a command that works, and uses every module and dependency it adds;
+- tests go into the same commit as the behaviour they cover;
+- no `docker` or `btrfs` command that changes state runs on a real host without asking the maintainer first.
 
 ## 1. Check the helper on real Docker first
 
-No commit. Ask the maintainer before running anything here.
+No commit. The maintainer's coordinator runs this after asking. It must be done before task 5.
 
-- [ ] 1.1 Prove the helper idea on real Docker. This needs a static musl build of a small test program that writes a tar stream to stdout and reads a root-owned file, and a throwaway image name. Check that:
-  - `docker import` of an empty tar gives an image that runs the bind-mounted static binary with `--read-only --network none --log-driver none --cap-drop ALL --cap-add DAC_READ_SEARCH --security-opt no-new-privileges --user 0:0`;
-  - binary stdout arrives intact through `docker run` without `-t`;
-  - AppArmor allows the read.
+- [ ] 1.1 Build a throwaway static musl test program. It writes a tar and zstd stream of a folder to stdout, reads a stream from stdin into a folder with owners, modes and extended attributes, and exits.
 
-  Record the Docker version and the result in the PR. If the empty image doesn't run, switch D4 to a digest-pinned `busybox` image before building on it, and update the design.
+  Run it the way D4 describes, with throwaway names, and record each of these in the PR:
+  - `docker import` of an empty tar gives a runnable image;
+  - the bind-mounted static binary runs with the flags of D4;
+  - stdout and stdin arrive intact through `docker run -i` without `-t`, and their throughput on a 2 GiB file;
+  - the archive and extract capability sets suffice under AppArmor, including a root-owned 0600 file and an ACL;
+  - `docker kill` by name ends a `--rm` helper and its stream;
+  - the exit code when the binary is dynamically linked;
+  - what `docker start` does when a bind source is missing;
+  - the Docker version and image store.
+
+  If the empty image or the stream fails, update D4 before task 5.
 
 ## 2. Leftovers of the flat layout
 
 Commit: `fix(cli): describe holo docker without core and app folders`
 
-- [ ] 2.1 Fix the help line of `holo docker` in `crates/holo/src/main.rs`, and the core/app sentence of the project context in `openspec/config.yaml`.
+- [ ] 2.1 Fix the help line of `holo docker` in `crates/holo/src/main.rs`, and the `core/*` sentence in `openspec/config.yaml`.
 
-  Verify: `holo --help` no longer says `core/*`, and `grep` finds no `core/*` outside the archive and the old-layout refusal.
+  Verify: `holo --help` doesn't say `core/*`.
 
 ## 3. The backup_dir preference
 
 Commit: `feat(config): add the backup_dir preference`
 
-- [ ] 3.1 Add `backup_dir` to `holo-config/src/key.rs` with its description. Compute its default `$HOME/holo-backups` in `lib.rs`, as `stacks_dir` does, and add an accessor.
+- [ ] 3.1 Add `backup_dir` to `holo-config/src/key.rs` with its description and default `$HOME/holo-backups`, computed in `lib.rs` like `stacks_dir`, plus an accessor.
 
-  Verify with unit tests: the default from `HOME`, no default without `HOME`, and `HOLO_BACKUP_DIR` in the exports. Also update the cli.rs test for the default exports.
+  Verify: unit tests for the default, no default without `HOME`, and `HOLO_BACKUP_DIR`. Update the cli.rs test of the default exports.
 
 ## 4. The backup lock, and holo update
 
 Commit: `feat(update): refuse to update while a backup or restore runs`
 
-- [ ] 4.1 `holo-config`: add the public `backup_lock_path`, and a small public guard that takes `backup.lock` with an exclusive non-blocking `flock` through rustix. It fails with "a backup or restore is running".
-- [ ] 4.2 `holo-update`: `holo update` takes the guard for its whole run; `--check` doesn't take it.
+- [ ] 4.1 `holo-config`: a public guard over `backup.lock` next to the config file, with `File::try_lock` and `O_CLOEXEC`. It fails with "a backup or restore is running".
+- [ ] 4.2 `holo-update`: `holo update` takes it for its whole run, and so does the hand-off binary. `--check` doesn't take it.
 
-  Verify with an `update.rs` test that holds the lock from the test process: `holo update` fails and installs nothing, and `--check` still works.
+  Verify: `update.rs` tests that hold the lock: `holo update` fails and installs nothing, `--check` works, and a hand-off while the update holds the lock still finishes.
 
-## 5. Dependencies
+## 5. First slice: holo backup create --live
 
-These go into the commit of task 6, because an unused dependency fails clippy's cargo group.
+Commit: `feat(backup): back up the config and app data`
 
-- [ ] 5.1 Add these to `[workspace.dependencies]`:
-  - `zstd` with `zstdmt`;
-  - `ignore`;
-  - `signal-hook`;
-  - the `tar` crate's `xattr` feature for the new crate only.
+- [ ] 5.1 Add the workspace dependencies `zstd` (feature `zstdmt`), `ignore`, and `signal-hook` without default features. Allow `BSD-2-Clause` in `deny.toml`.
+- [ ] 5.2 Create `crates/holo-backup` with `lib.rs` and `proc.rs`. Wire them into `main.rs`:
+  - `backup`, with `create` only for now;
+  - the hidden `__helper`, dispatched before `Config::load`.
 
-  Allow `BSD-2-Clause` in `deny.toml`.
+  Move the example plugin named `backup` in `crates/holo/tests/update.rs` and in the README to another name.
+- [ ] 5.3 `walk.rs` and `archive.rs`, as D5 describes:
+  - the `./` member first;
+  - GNU headers with PAX `mtime` and extended attributes;
+  - parallel walk threads with a read-ahead queue bounded at 64 MiB;
+  - one writer;
+  - hard links and sparse files;
+  - the size check for a changed file;
+  - sockets, FIFOs and devices;
+  - mount points from the helper's `mountinfo`;
+  - the inode-2 check;
+  - zstd level 3 with a checksum and the worker split;
+  - the result line.
+- [ ] 5.4 `helper.rs`:
+  - make the image;
+  - the run flags and capabilities of D4;
+  - a stdout hasher thread, writing the 0600 file;
+  - the byte check;
+  - details from stderr;
+  - the exit code from task 1.
+- [ ] 5.5 `manifest.rs`: format 1 with all D7 fields, the UTC time stamp, `.partial` and the final rename with syncs, `latest`, and the checks on read.
+- [ ] 5.6 `config_archive.rs`: write `holo.tar.zst` as the user. Leave out the generated `compose.auto*.yml`, skip unreadable files with a warning, and list them in the manifest.
+- [ ] 5.7 `run.rs` and `apps.rs`, minimal:
+  - take the lock;
+  - check `backup_dir`;
+  - the config archive, then every app with a folder, one at a time, read live;
+  - the manifest and the rename;
+  - a failed app is deleted, recorded, and gives exit 1.
 
-  Verify: `mise run deny`, `mise run msrv` and `mise run build-musl` pass.
+  This slice always reads live. Task 7 makes the stop the default and adds `--live`.
 
-## 6. The holo-backup crate and the commands
+  Verify:
+  - unit tests:
+    - archive members and metadata, read back with the `tar` crate: `./` first, modes, exact times, a user extended attribute on a file and a folder, a hard link, a sparse file, a changed size, a socket, a FIFO;
+    - the walker's inode-2 and mount-point checks;
+    - manifest round trip, a newer format, an invalid name;
+    - the time stamp;
+    - config archive members;
+    - the refused `backup_dir`;
+    - when GNU `tar` and `zstd` are installed, they read an archive.
+  - e2e tests in a new `crates/holo/tests/backup.rs`, with a fake `docker` that runs the helper for `run` and models `import` and `image inspect`:
+    - the exact `docker run` arguments;
+    - one `docker import` on the first run;
+    - the files and modes of a run;
+    - an unreadable stack file skipped;
+    - a failed app giving exit 1;
+    - the second-run lock error;
+    - the static-binary error;
+    - `holo --help` lists `backup` and not `__helper`;
+    - `holo plugin add backup …` and `restore` are refused;
+    - a `holo-backup` on `PATH` is not run;
+    - no token value in output.
 
-Commit: `feat(backup): add the backup and restore commands`
+## 6. Rules
 
-- [ ] 6.1 Create `crates/holo-backup` with:
-  - `BackupArgs` (`create`, `ls`, `verify`), `RestoreArgs` and `HelperArgs`;
-  - `run_backup`, `run_restore` and `run_helper`;
-  - workspace lints.
+Commit: `feat(backup): exclude and skip by backup.toml, labels and options`
 
-  Wire them into `crates/holo/src/main.rs`. `__helper` is hidden and dispatched before `Config::load`.
-- [ ] 6.2 Move the example plugin named `backup` in `crates/holo/tests/update.rs` and in the README to another name.
-
-  Verify with cli.rs tests: `holo --help` lists `backup` and `restore` but not `__helper`; `holo plugin add backup …` is refused as a built-in; and a `holo-backup` on `PATH` is not run.
-
-## 7. Archive and unpack in the helper
-
-Commit: `feat(backup): write and unpack app archives`
-
-- [ ] 7.1 `archive.rs`:
-  - a parallel walk with `ignore` (standard filters off, same filesystem, no links followed), with the gitignore matcher as entry filter;
-  - files up to 1 MiB read ahead into a bounded queue of 256 entries, and one writer thread;
-  - tar with PAX headers;
-  - extended attributes as `SCHILY.xattr.*`, a hard-link map, and sparse files;
-  - sockets skipped and counted, FIFOs and devices skipped with a warning, mount points not crossed;
-  - an empty subvolume folder (inode 2 on btrfs) fails the app;
-  - zstd level 3 with `available_parallelism` workers, to stdout;
-  - the `holo-helper-result` line on stderr.
-- [ ] 7.2 `extract.rs`:
-  - unpack from stdin into a new folder with `unpack_in`;
-  - refuse absolute and `..` members and never follow links;
-  - restore owners, modes, times and extended attributes;
-  - the `swap` and `remove` operations.
-
-  Verify with unit tests in a temporary folder:
-  - a round trip of files, folders, links, hard links, a sparse file, modes, times and a user extended attribute;
-  - exclude patterns with and without `/`, a trailing `/`, a leading `/`, `**` and `!`;
-  - a refused traversal member;
-  - a skipped socket.
-
-  Ownership is checked only when the tests run as root.
-
-## 8. Helper container
-
-Commit: `feat(backup): run the archive work in a helper container`
-
-- [ ] 8.1 `helper.rs`:
-  - make `holo-helper:empty` with `docker image inspect`, else `docker import -` fed an empty tar on stdin;
-  - the base flags of D4 and the capabilities per operation;
-  - same-path mounts of the binary and the folders, and a unique `--name`;
-  - stdout streamed through a SHA-256 hasher into the 0600 file;
-  - stderr lines shown as details, except the parsed result line;
-  - exit codes 125 to 127 map to the static-binary error.
-- [ ] 8.2 Add `crates/holo/tests/backup.rs`. Its fake `docker` models containers, mounts, labels, `ps`, `inspect`, `stop`, `start`, `kill`, `import` and `image inspect`, and runs the helper for `run`.
-
-  Verify: a test that checks the exact `docker run` arguments, the single `docker import` on the first run, and the static-binary error.
-
-## 9. Apps and rules
-
-Commit: `feat(backup): choose apps and their exclude rules`
-
-- [ ] 9.1 `holo-docker/src/view.rs`: the public `backup_view` with stacks, services (with `enabled`) and each stack's resolved configuration.
-- [ ] 9.2 `apps.rs`:
-  - each app's folder;
-  - a note for an app without a data folder;
-  - disabled services included;
-  - warnings for named volumes and for binds under `data_dir` outside every app;
-  - a note for folders without a service.
-- [ ] 9.3 `rules.rs`:
-  - parse `backup.toml` strictly;
-  - attribute `holo.backup.skip` and `holo.backup.exclude` by bind, and fail on a label that binds no app or several;
-  - merge in `--exclude`;
+- [ ] 6.1 `holo-docker/src/view.rs`: the public `backup_view` of D1. It resolves quietly, logging only at debug, keeps only `holo.backup.*` labels, binds and volume names, and returns a per-stack `Err` for a stack that doesn't resolve.
+- [ ] 6.2 `apps.rs`: the coverage warnings and the note about folders without a service.
+- [ ] 6.3 `rules.rs`:
+  - the strict `backup.toml`;
+  - labels attributed by bind, with the error for none or several;
+  - `--exclude`;
   - `skip`, overridden by an address;
-  - check every pattern before any change.
+  - excluded folders kept as empty members;
+  - the stack that doesn't resolve: a warning, `backup.toml` only, and the manifest flag;
+  - all patterns checked before any change.
+- [ ] 6.4 Addresses for `create`: `name` or `stack/name`, with an unknown address failing before any change.
 
-  Verify with unit tests of the merge, the attribution and the strict file.
+  Verify:
+  - unit tests of the merge, the attribution, the strict file, and the gitignore cases: no `/`, a leading and a trailing `/`, `**`, `!`;
+  - e2e tests:
+    - excludes from all three places;
+    - an excluded folder kept empty;
+    - a skipped app, and an address that overrides the skip;
+    - an unattributable label;
+    - a stack that doesn't resolve;
+    - an unknown address;
+    - the named-volume and outside-bind warnings.
 
-## 10. Runs, manifest and the config archive
-
-Commit: `feat(backup): write runs with a manifest and the config archive`
-
-- [ ] 10.1 `manifest.rs`:
-  - format 1 and its fields;
-  - the refusal of a newer format;
-  - the UTC civil time stamp;
-  - `.partial` and the final rename with folder syncs;
-  - `latest`.
-- [ ] 10.2 `config_archive.rs`: write `holo.tar.zst` as the user, with the config file, `env.toml` and each stack's files under `stacks/<index>/`. Leave out `compose.auto*.yml`, and fail on an unreadable file.
-- [ ] 10.3 `backup_dir` checks: create it with mode 0700, and refuse it inside `data_dir`, a stack or the config folder.
-
-  Verify with unit tests for the manifest round trip, the time stamp, the refused `backup_dir` and the members of the config archive. Add e2e tests: a full `--live` run writes the expected files with modes 0700 and 0600, and an unreadable stack file fails before any `docker` call. Also add the e2e tests of task 9: exclusions from all three places, a skipped app, a named override, an unattributable label, and the coverage warnings.
-
-## 11. Stop per app
+## 7. Stop per app, and cleanup
 
 Commit: `feat(backup): stop the containers that write into an app`
 
-- [ ] 11.1 `stops.rs`:
-  - find writable binds into the folder from `docker ps -q` and `docker inspect --format`, which prints ID, mounts and the stop label, never `Env`;
-  - honour `holo.backup.stop: "false"`;
-  - warn about mounts of all of `data_dir`;
-  - stop, then start the same IDs;
-  - the `backup-stopped` journal, and its recovery at the start of each backup and restore.
-- [ ] 11.2 `run.rs`: the guard, and the signal flag through `signal-hook`. On a signal, `docker kill` the helpers by name, start the containers, keep `.partial` and exit 130.
+- [ ] 7.1 `stops.rs`:
+  - the `docker ps` and `docker inspect` format of D3;
+  - writable binds, the `stop` label and namespace dependents;
+  - mounts of all of `data_dir`;
+  - stop, then start, providers first;
+  - the journal with the app name, and its recovery that skips missing IDs.
+- [ ] 7.2 `run.rs`:
+  - the stop per app as the default, one app at a time, and `--live`;
+  - the guard;
+  - the `signal_hook::iterator` thread that kills the helpers;
+  - process groups;
+  - exit 130;
+  - the sweep of `holo.helper=1` containers;
+  - ENOSPC ends the run with `.partial`.
 
   Verify with e2e tests:
   - the order stop, archive, start;
-  - a container labelled `stop: "false"` that isn't stopped;
-  - containers started after a helper failure and after SIGINT, with exit 130;
-  - journal recovery on the next run.
+  - a container labelled `stop: "false"`;
+  - a namespace dependent stopped before and started after its provider;
+  - a mount of all of `data_dir` warned about and not stopped;
+  - containers started after a helper failure, after SIGINT and after SIGTERM, with exit 130;
+  - journal recovery, including a removed ID;
+  - the helper sweep;
+  - `--live` stops nothing;
+  - ENOSPC from a fake writer keeps `.partial`.
 
-## 12. Snapshots
+## 8. Snapshots
 
 Commit: `feat(backup): read apps from one btrfs snapshot`
 
-- [ ] 12.1 `snapshot.rs`:
-  - the checks of D3, with the parsing of `/proc/self/mountinfo` in a pure function;
-  - the `btrfs` commands as the user;
-  - deletion in the guard;
-  - the sweep of stale `.holo-snapshot-*`;
-  - the printed commands when a delete fails.
+Before this task, the coordinator runs the btrfs sequence on the test server, with a throwaway subvolume, after asking the maintainer.
 
-  Apps on their own subvolume or mount fall back to a stop. Debug builds read `HOLO_TEST_SNAPSHOT=1`, which skips the filesystem checks.
+- [ ] 8.1 `snapshot.rs`:
+  - the checks of D3, with `mountinfo` parsing in a pure function;
+  - the snapshot, and the fallback with a note when its command fails;
+  - the delete in the guard, with the expected warning shown;
+  - the stale sweep;
+  - the printed commands when the delete fails;
+  - apps on their own subvolume or mount use the stop per app.
 
-  Verify with unit tests of the `mountinfo` parsing and the checks. Add e2e tests with a fake `btrfs`:
-  - a snapshot run stops nothing and deletes the snapshot;
-  - a stale snapshot is swept;
-  - a failing app still deletes the snapshot;
-  - a missing mount option falls back to a stop, with the note.
+  Debug builds read `HOLO_TEST_SNAPSHOT=1`.
 
-## 13. Parallel apps, failures, ls, verify and dry run
+  Verify:
+  - unit tests of the `mountinfo` parsing and each check;
+  - e2e tests with a fake `btrfs`:
+    - a snapshot run stops nothing and deletes the snapshot;
+    - a failing app still deletes it;
+    - a stale snapshot swept;
+    - a failed snapshot command falls back;
+    - a failed delete exits 1 with the commands;
+    - a missing mount option, with its note;
+    - an app on its own subvolume is stopped;
+    - an inode-2 placeholder fails the app.
+
+## 9. Parallel apps, ls, verify and dry run
 
 Commit: `feat(backup): list, verify and plan backup runs`
 
-- [ ] 13.1 Run up to 3 helpers at once, or one at a time with fewer than 4 CPUs. A failed app doesn't stop the others; the manifest records it and holo exits 1.
-- [ ] 13.2 `verify.rs`:
-  - `holo backup ls` on stdout, newest first, with the states;
-  - `holo backup verify [<run>]`, which checks each hash and decodes each archive to its end as the user.
-- [ ] 13.3 `--dry-run` prints the plan of D3 and D6 and the free space, and changes nothing.
+- [ ] 9.1 Up to 3 helpers at once for snapshot and live runs on hosts with 4 CPUs or more, with the worker split of D5. Step lines name the app.
+- [ ] 9.2 `verify.rs`: `holo backup ls` on stdout, newest first, with the states; `holo backup verify [<run>]` checks hashes and decodes to the end as the user.
+- [ ] 9.3 `--dry-run` of D3 and D6, with the free space: no snapshot, no stop, no run folder.
 
   Verify with e2e tests:
-  - one failing app gives exit 1 and a manifest entry;
-  - `ls` shows complete, failed and incomplete runs;
-  - `verify` names a damaged archive;
-  - `--dry-run` runs no `stop` and no `btrfs`, and writes no folder;
-  - a second run fails on the lock.
+  - a parallel live run gives the same archives as a serial one;
+  - `ls` with complete, failed and incomplete runs;
+  - `verify` names a damaged archive and refuses a newer format;
+  - `--dry-run` runs no `stop` and no `btrfs`, and writes no run folder.
 
-## 14. Restore apps
+## 10. Restore apps
 
 Commit: `feat(restore): restore apps from a run`
 
-- [ ] 14.1 `restore.rs`:
-  - resolve `<run>`, refusing `.partial`;
-  - check hashes, free space and addresses before any change;
-  - extract into `.<name>.restore-<time>` through the helper;
-  - stop every container that binds the folder;
-  - `swap`, then start;
-  - `--discard-old` through `remove`;
-  - refuse a mount point;
-  - `--dry-run`.
+- [ ] 10.1 `extract.rs`:
+  - refuse absolute and `..` members before the `tar` crate sees them;
+  - `unpack_in` for contents, with ownership and permissions off;
+  - then owner, mode, extended attributes and exact times with rustix, deepest paths first, the `./` member onto the new folder;
+  - the owner remap of D9: the recorded UID and GID to the target ones, root and all other owners unchanged;
+  - `exchange` with `renameat_with` and `RENAME_EXCHANGE`, then the rename aside, or a plain rename when nothing exists;
+  - `remove`.
+- [ ] 10.2 `restore.rs`:
+  - `restore` with `<run>`, addresses, `--apps`, `--discard-old` and `--dry-run`;
+  - the checks before any change, including a failed app and a mount point or subvolume root;
+  - the stop with namespace dependents, regardless of the label;
+  - the journal and guard;
+  - the report of stale `.restore-*` and `.replaced-*` folders.
 
-  Verify with e2e tests:
-  - a swap with the old folder kept;
-  - `--discard-old`;
-  - no folder yet;
-  - a damaged archive, too little space and an unknown address, each changing nothing;
-  - a failed unpack leaves the live folder;
-  - a traversal member is refused.
+  Verify:
+  - unit tests:
+    - a round trip in a temporary folder: contents, the top folder's mode, exact times on files and folders, a user extended attribute on a folder, a symbolic link, a hard link and a sparse file; ownership and ACLs only as root;
+    - refused absolute and `..` members, with nothing written outside;
+    - `exchange` and the plain rename;
+    - the owner remap on a parsed member list.
+  - e2e tests:
+    - one app with the old folder kept;
+    - `--discard-old`;
+    - no folder yet;
+    - `--apps`;
+    - a damaged archive, too little space, an unknown app, a failed app, a mount point: each changing nothing;
+    - a failed unpack leaving the live folder;
+    - a killed restore recovered with its folders reported;
+    - the remap note when the target owner differs, with the target given to the helper;
+    - `--dry-run`.
 
-## 15. Restore the config and stacks
+## 11. Restore the config and stacks
 
 Commit: `feat(restore): rebuild the config and stacks on a new host`
 
-- [ ] 15.1 `config_archive.rs`:
+- [ ] 11.1 `config_archive.rs`:
   - parse the archived config;
-  - write `config.toml` and `env.toml` (0600) to the current path;
-  - map stacks under the default `stacks_dir` to the new home folder and rewrite `[stacks]`;
+  - write `config.toml` and `env.toml` (0600);
+  - map stacks by their path relative to the default `stacks_dir`;
+  - rewrite `[stacks]`;
   - skip identical files;
-  - refuse different ones unless `--overwrite-config`, which renames them to `.replaced-<time>`;
-  - list the host preferences to review;
-  - the hint to run `holo docker up`.
+  - refuse different ones unless `--overwrite-config` renames them aside;
+  - list the host preferences;
+  - the `holo docker up` hint;
+  - `--config`;
+  - the checks use the restored `data_dir`;
+  - the target `uid` and `gid` written into the restored config.
 
   Verify with e2e tests:
-  - a restore into an empty `HOLO_CONFIG` with another `HOME`;
-  - the refusal over a different config;
-  - `--overwrite-config`;
+  - a restore into an empty `HOLO_CONFIG` with another `HOME`, whose config gets the target `uid` and `gid`;
+  - `--config`;
+  - the refusal over a different config, and `--overwrite-config`;
   - an unchanged config on the same host;
-  - no token value in any output.
+  - `holo backup create` without `HOME` and without `backup_dir`;
+  - no token value in output.
 
-## 16. Documentation
+## 12. Documentation
 
 Commit: `docs(readme): describe holo backup and holo restore`
 
-- [ ] 16.1 README:
-  - a section on backup and restore, with the run layout, the modes, `backup.toml`, the labels, `--exclude` and the `.gitignore` syntax;
-  - the snapshot host setup: a subvolume owned by the user, `user_subvol_rm_allowed` and `btrfs-progs`;
-  - the snapshot state after a power cut, and the stop fallback;
+- [ ] 12.1 README:
+  - a backup and restore section: run layout, modes, `backup.toml`, labels, `--exclude`, `.gitignore` syntax and the `!` limit;
+  - the snapshot host setup, and that a snapshot holds the state after a power cut;
+  - the stop per app and network namespaces;
   - the new-host restore;
-  - pruning old runs by hand;
+  - pruning old runs;
   - `backup_dir` in the preference list;
-  - the roadmap: remove backup and restore, and keep upload, scheduling, retention and encryption.
+  - the roadmap keeps upload, scheduling, retention and encryption.
 
 Commit: `docs(agents): describe the holo-backup crate`
 
-- [ ] 16.2 AGENTS.md: the `holo-backup` crate and its modules, `view.rs`, the test file `crates/holo/tests/backup.rs`, and the rule that the helper runs only holo's own static binary.
+- [ ] 12.2 AGENTS.md: the crate, its modules, `view.rs`, `crates/holo/tests/backup.rs`, `HOLO_TEST_SNAPSHOT`, and the rule that the helper runs only holo's own static binary.
 
-  Verify: `typos` and `mise run check` pass.
+  Verify: `mise run check` passes.
 
-## 17. Checks
+## 13. Checks
 
-- [ ] 17.1 Run `mise run ci`, and `openspec validate --all --strict`.
-- [ ] 17.2 After asking the maintainer, run real checks with the release musl build:
-  - on Docker, throwaway names: a stop-per-app round trip of a throwaway app, including a root-owned 0600 file and an ACL;
-  - on a btrfs host with `user_subvol_rm_allowed`: a snapshot run, and that the snapshot is gone afterwards;
-  - throughput on a large folder.
+- [ ] 13.1 `mise run ci` and `openspec validate --all --strict` pass.
+- [ ] 13.2 After asking the maintainer, run release-build checks on the test server with a throwaway app:
+  - a stop-per-app round trip with a root-owned 0600 file and an ACL;
+  - a namespace dependent;
+  - a snapshot run when the mount option is set;
+  - backup and restore throughput on a large folder.
 
-  Record the results in the PR, apart from the local checks.
+  Record them in the PR, apart from local checks.
 
 ## Workflow follow-up
 
-- Sync the delta specs into `openspec/specs/` and archive the change in the same PR (`openspec archive backup-restore --yes`). Set the Purpose of the new `backup` and `restore` specs.
+- Sync the delta specs and archive the change in the same PR (`openspec archive backup-restore --yes`). Set the Purpose of the new `backup` and `restore` specs.
 - Open the PR into `main` with `Closes #17`.

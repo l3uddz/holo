@@ -31,7 +31,7 @@ holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and wr
 
 ### Requirement: Manifest
 
-`manifest.toml` SHALL hold the format version 1, the holo version, the run time, the host name, `data_dir`, each stack with its path, and for each archive its kind, name, stack, mode (`snapshot`, `stopped` or `live`), SHA-256, size, number of files, exclude patterns with their sources, and status. holo SHALL refuse to read a manifest with a newer format version.
+`manifest.toml` SHALL hold the format version 1, the holo version, the run time, the host, `data_dir`, `stacks_dir`, each stack's path, and per archive its kind, name, stack, mode (`snapshot`, `stopped` or `live`), SHA-256, size, bytes read, files, patterns with sources, skipped stack files, status and error. holo SHALL refuse a manifest with a newer format version or a name that isn't a DNS label.
 
 #### Scenario: Newer format
 
@@ -67,17 +67,17 @@ An app SHALL be one service, and its data the folder `<data_dir>/<name>`. Each a
 
 ### Requirement: Config archive
 
-`holo.tar.zst` SHALL hold the config file, `env.toml` when it exists, and the files of every registered stack, including `.env`, `.holo-stack`, `.disabled` and `compose.local.yml` files, but not `compose.auto.yml` and `compose.auto.ingress.yml`. holo SHALL write it first, as the user. A stack file that the user can't read SHALL fail the run, naming the file, before any snapshot or stop.
+`holo.tar.zst` SHALL hold the config file, `env.toml` when it exists, and the files of every registered stack, including `.env`, `.holo-stack`, `.disabled` and `compose.local.yml`, but not the `compose.auto*.yml` files that holo generates. holo SHALL write it first, as the user. holo SHALL skip a stack file that the user can't read with a warning that names it, and list it in the manifest.
 
 #### Scenario: Unreadable stack file
 
 - **GIVEN** a file in a stack folder that the user can't read
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo fails, names the file, and stops no container and makes no snapshot
+- **THEN** holo warns and names the file, leaves it out of `holo.tar.zst`, lists it in the manifest, and finishes the run
 
 ### Requirement: Snapshot
 
-When `data_dir` is the root of a btrfs subvolume that the user owns, `btrfs` is on `PATH`, and the filesystem is mounted with `user_subvol_rm_allowed`, holo SHALL run `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user and read every app from it. When one condition fails, holo SHALL note which one and stop per app instead.
+When `data_dir` is the root of a btrfs subvolume that the user owns, `btrfs` is on `PATH`, and the filesystem is mounted with `user_subvol_rm_allowed`, holo SHALL run `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user and read every app from it. When a condition fails or the snapshot command fails, holo SHALL note why and stop per app instead.
 
 #### Scenario: Snapshot run
 
@@ -113,13 +113,19 @@ When an app's folder is a mount point or a subvolume root of its own, holo SHALL
 
 ### Requirement: Stop per app
 
-Without a snapshot, for each app, holo SHALL stop every running container that has a writable bind of the app's folder or a path in it, except a container labelled `holo.backup.stop: "false"`. It SHALL archive the app, then start the same containers with `docker start`. A container that binds all of `data_dir` or a parent SHALL get a warning and not stop.
+Without a snapshot, holo SHALL back up one app at a time: stop every running container with a writable bind of the app's folder or a path in it, except one labelled `holo.backup.stop: "false"`, and the containers that use its network namespace; archive the app; then start the same containers with `docker start`, providers first. A container that binds all of `data_dir` or a parent SHALL get a warning and not stop.
 
 #### Scenario: Stop and start
 
 - **GIVEN** no usable snapshot and the running container `plex` binds `/opt/plex/config`
 - **WHEN** the user runs `holo backup create plex`
 - **THEN** holo runs `docker stop` for `plex`, writes `apps/plex.tar.zst`, runs `docker start` for `plex`, and records the mode `stopped`
+
+#### Scenario: Shared network namespace
+
+- **GIVEN** the container `vpn` binds `/opt/vpn` and the container `client` uses `network_mode: service:vpn`
+- **WHEN** holo backs up `vpn` without a snapshot
+- **THEN** holo stops `client`, then `vpn`, and after the archive starts `vpn`, then `client`
 
 #### Scenario: Container that never stops
 
@@ -154,13 +160,13 @@ holo SHALL start every container it stopped, also after a failed archive and aft
 
 ### Requirement: Exclusions
 
-holo SHALL leave out of an app's archive the paths that match the union of the `exclude` list in `<stack>/<name>/backup.toml`, the lines of the label `holo.backup.exclude`, and each `--exclude`. Patterns SHALL use `.gitignore` syntax relative to the app's folder. holo SHALL reject an invalid pattern before any snapshot or stop, and record each pattern with its source in the manifest.
+holo SHALL leave out of an app's archive the paths that match the union of the `exclude` list in `<stack>/<name>/backup.toml`, the lines of the label `holo.backup.exclude`, and each `--exclude`. Patterns SHALL use `.gitignore` syntax relative to the app's folder. An excluded folder SHALL stay in the archive as an empty folder. holo SHALL reject an invalid pattern before any snapshot or stop, and record each pattern with its source in the manifest.
 
 #### Scenario: Patterns from three places
 
 - **GIVEN** `media/plex/backup.toml` with `exclude = ["Cache/"]`, the label `holo.backup.exclude: "*.log"` on the `plex` service, and `--exclude Transcode/`
 - **WHEN** the user runs `holo backup create plex --exclude Transcode/`
-- **THEN** `apps/plex.tar.zst` holds no `Cache/` folder at any depth, no `.log` file, and no `Transcode/` folder
+- **THEN** `apps/plex.tar.zst` holds the `Cache/` and `Transcode/` folders empty, and no `.log` file
 
 #### Scenario: Pattern without a slash
 
@@ -203,6 +209,16 @@ The labels `holo.backup.skip` and `holo.backup.exclude` on a Compose service SHA
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails and names `proxy`
 
+### Requirement: Reading the stacks
+
+holo SHALL resolve each registered stack as `holo docker config` does, which rewrites the stack's generated Compose files, and log that only at debug level. When a stack doesn't resolve, holo SHALL warn with the stack and the error, back up its apps with only their `backup.toml` rules, and record in the manifest that its labels weren't read.
+
+#### Scenario: Stack that doesn't resolve
+
+- **GIVEN** the stack `media` fails `docker compose config`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo warns and names `media`, still backs up its apps, and exits with 0 when they were written
+
 ### Requirement: Helper container
 
 holo SHALL archive and unpack app data in a container that runs holo's own binary as root: `docker run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges` with only the capabilities the step needs, from a local image that holo makes with `docker import` from an empty archive when it is missing.
@@ -213,6 +229,12 @@ holo SHALL archive and unpack app data in a container that runs holo's own binar
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo runs `docker import` once to make it, and pulls no image
 
+#### Scenario: Helper left by a killed run
+
+- **GIVEN** a running container labelled `holo.helper=1`
+- **WHEN** the user runs `holo backup create` or `holo restore`
+- **THEN** holo kills it with a note before it starts
+
 #### Scenario: Binary that can't run in the helper
 
 - **GIVEN** a holo binary that needs shared libraries
@@ -221,7 +243,7 @@ holo SHALL archive and unpack app data in a container that runs holo's own binar
 
 ### Requirement: Archive contents
 
-An app archive SHALL be a tar archive with PAX headers compressed with zstd. It SHALL keep each file's numeric owner and group, mode, times, extended attributes and ACLs, hard links, symbolic links and sparse files. holo SHALL skip sockets, skip FIFOs and device files with a warning, and not cross into other mounts, warning about each.
+An app archive SHALL be a zstd-compressed tar archive, readable by GNU tar, whose first member is the app folder itself. It SHALL keep numeric owners, modes, exact times, extended attributes and ACLs of files, folders and links, hard links and sparse files. holo SHALL skip sockets, skip FIFOs and devices with a warning, not cross other mounts, and warn about a file that changed while read.
 
 #### Scenario: Readable without holo
 
@@ -236,7 +258,7 @@ An app archive SHALL be a tar archive with PAX headers compressed with zstd. It 
 
 ### Requirement: Failed apps
 
-When one app fails, holo SHALL go on with the others, record the failed app and its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app.
+When one app fails, holo SHALL delete its partial archive, go on with the others, record the app as failed with its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app. When the disk of `backup_dir` is full, holo SHALL end the run at once, clean up, keep the folder `.partial`, and exit with 1.
 
 #### Scenario: One app fails
 
@@ -256,7 +278,7 @@ When one app fails, holo SHALL go on with the others, record the failed app and 
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL make no snapshot, stop no container, and write nothing.
+With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL make no snapshot, stop no container, and write no run folder.
 
 #### Scenario: Plan only
 

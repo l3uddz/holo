@@ -2,7 +2,7 @@
 
 ### Requirement: Restore a run
 
-`holo restore <run> [<address>…]` SHALL restore from a run, where `<run>` is `latest`, the name of a run in `backup_dir`, or the path of a run folder. Without an address, holo SHALL restore the config and stacks, then every app of the run in name order. With addresses, it SHALL restore only those apps. With `--config`, it SHALL restore only the config and stacks. It SHALL never run `up`, and SHALL end with a hint to run `holo docker up`.
+`holo restore <run> [<address>…]` SHALL restore from a run, where `<run>` is `latest`, the name of a run in `backup_dir`, or the path of a run folder. Without an address, holo SHALL restore the config and stacks, then every app of the run in name order. With `--apps`, it SHALL restore every app and not the config. With addresses, only those apps. With `--config`, only the config and stacks. It SHALL never run `up`, and SHALL end with a hint to run `holo docker up`.
 
 #### Scenario: One app
 
@@ -16,7 +16,7 @@
 
 ### Requirement: Checks before any change
 
-Before it changes anything, holo SHALL check the SHA-256 of every archive it needs against the manifest, check that `data_dir` has room for the apps, and check every address: the app must be in the run, and its service registered or in the run's stacks when the config is restored too. It SHALL refuse an incomplete run. On any failed check, holo SHALL change nothing.
+Before it changes anything, holo SHALL check the SHA-256 of every archive it needs against the manifest, check that `data_dir` has room for the apps, and check every address: the app must be in the run and not failed there, and its service registered or in the run's stacks when the config is restored too. It SHALL refuse an incomplete run, and an app folder that is a mount point or a subvolume root. On any failed check, holo SHALL change nothing.
 
 #### Scenario: Damaged archive
 
@@ -30,6 +30,12 @@ Before it changes anything, holo SHALL check the SHA-256 of every archive it nee
 - **WHEN** the user runs `holo restore latest`
 - **THEN** holo fails with the space needed and free, and changes nothing
 
+#### Scenario: App that failed in the run
+
+- **GIVEN** `plex` failed in the newest run
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo fails, names `plex` and the run, and changes nothing
+
 #### Scenario: App not in the run
 
 - **WHEN** the user runs `holo restore latest nope`
@@ -37,7 +43,7 @@ Before it changes anything, holo SHALL check the SHA-256 of every archive it nee
 
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs, keeping recorded owners, modes, times, extended attributes and ACLs. It SHALL then stop every running container that binds the app's folder or a path in it, rename the folder to `.<name>.replaced-<time>`, rename the new folder to `<name>`, and start the same containers. When the unpack fails, holo SHALL remove the new folder and change nothing else.
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs, with recorded owners, modes, exact times, extended attributes and ACLs, the app folder's own included. It SHALL then stop the containers that bind the folder or a path in it and their namespace dependents, swap both folders in one atomic exchange, keep the old one as `.<name>.replaced-<time>`, and start the containers. A failed unpack SHALL change nothing else.
 
 #### Scenario: App restored
 
@@ -53,9 +59,37 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 
 #### Scenario: App folder is a mount point
 
-- **GIVEN** `/opt/plex` is a mount point
+- **GIVEN** `/opt/plex` is a mount point or a btrfs subvolume root
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo fails before any change and says it can't swap a mount point
+- **THEN** holo fails before any change and says it can't swap that folder
+
+#### Scenario: Top folder keeps its owner
+
+- **GIVEN** `/opt/dockflare` was owned by uid 1000 with mode 2750 when backed up
+- **WHEN** the user restores `dockflare`
+- **THEN** `/opt/dockflare` is owned by uid 1000 with mode 2750
+
+#### Scenario: Killed during a restore
+
+- **GIVEN** holo was killed while it restored `plex`
+- **WHEN** the user next runs `holo backup create` or `holo restore`
+- **THEN** holo starts the containers it had stopped, and notes each `.plex.restore-*` and `.plex.replaced-*` folder without deleting it
+
+### Requirement: Owners on another host
+
+holo SHALL restore owners as recorded, except that when the target owner differs from the run's recorded owner, it SHALL give the target UID to files of the recorded UID and the target GID to files of the recorded GID, with a note. The target is the current config's `uid` and `gid`, else the restoring user's IDs. A config restored in the same command SHALL get the target `uid` and `gid`.
+
+#### Scenario: New host with another UID
+
+- **GIVEN** a run from a host with `uid` 1000 and `gid` 1000, and a new host where the restoring user is 1001:1001 and no config exists
+- **WHEN** the user runs `holo restore <run>`
+- **THEN** files owned by 1000:1000 belong to 1001:1001, root-owned files stay root's, and the restored config has `uid` 1001 and `gid` 1001
+
+#### Scenario: Same owner
+
+- **GIVEN** the target owner matches the run's owner
+- **WHEN** the user restores an app
+- **THEN** every file keeps its recorded owner and holo notes no mapping
 
 ### Requirement: Old data kept aside
 

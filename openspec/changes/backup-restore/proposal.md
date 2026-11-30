@@ -34,6 +34,8 @@ This change delivers #17.
   - It restores one app, several apps, or the whole run.
   - It unpacks an app next to its live folder, stops the containers that use the folder, swaps the folders, and starts those containers again.
   - It keeps the old folder as a hidden copy, or deletes it with `--discard-old`.
+  - It restores owners exactly, and on a host whose user has another UID or GID it maps the old host's IDs to the new ones.
+  - `--apps` restores every app without the config, and `--config` only the config and stacks.
   - On a new host it first restores the config, `env.toml` and the stacks. It refuses to replace an existing different config unless `--overwrite-config` is given, and then keeps the old files aside.
 - **New preference `backup_dir`** (`HOLO_BACKUP_DIR`). Its default is `holo-backups` in the home folder, computed like `stacks_dir`.
 - **`backup` and `restore` become built-in commands.** A plugin can no longer take these names.
@@ -84,6 +86,6 @@ This change delivers #17.
 
 - Upload to remote storage, scheduling, retention and encryption. The README roadmap keeps them.
 - Docker named volumes and bind mounts outside `<data_dir>/<name>`. holo names them in a warning but doesn't archive them.
-- Restoring an app under a new name, and mapping owners to other user IDs.
+- Restoring an app under a new name, and mapping owners other than the host's own `uid` and `gid`.
 - Snapshots on filesystems other than btrfs, and snapshots taken as root.
 - Rootless Docker, user-namespace remapping and remote Docker contexts.

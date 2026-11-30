@@ -4,305 +4,299 @@
 
 See proposal.md for the motivation. The current state that shapes the approach:
 
-- **Config files.** The config file lives at `$HOLO_CONFIG`, else at `$XDG_CONFIG_HOME/holo/config.toml`, else at `~/.config/holo/config.toml`. `env.toml` sits next to it with mode 0600. Changes to both files run one at a time under the lock in `holo-config/src/lock.rs`.
+- **Config.** The config file lives at `$HOLO_CONFIG`, else at `$XDG_CONFIG_HOME/holo/config.toml`, else at `~/.config/holo/config.toml`. `env.toml` sits next to it with mode 0600. Changes to both files run one at a time under `File::try_lock` in `holo-config/src/lock.rs`.
 - **Stacks.** A stack is a registered folder, and its services live at `<stack>/<name>/compose.yml`. Service names are DNS labels and unique across registered stacks.
-- **App data.** Every template and `holo docker new` put an app's data at `${HOLO_DATA_DIR}/<name>`, and containers usually run as `HOLO_UID:HOLO_GID`. Third-party images may still write files as root or other users. One example is a root-owned `config.toml` in an app folder.
-- **How holo runs today.** holo runs as a normal user in the `docker` group. It drives `docker` and `docker compose` as subprocesses (`exec.rs`) and never talks to the Docker API.
-- **The resolved Compose configuration.** `Deployment::resolved` reads it as JSON. It regenerates `compose.auto*.yml` as a side effect, as `holo docker config` does. `mounts::bind_sources` and `labels::autoheal_targets` already read binds and labels from it. Nothing in it links a Compose service to the holo service folder it came from.
-- **Dependencies.** The workspace has `tar` 0.4 (without default features), `flate2`, `rustix` with `fs`, and `sha2`. It has no time crate. `unsafe_code` is forbidden.
-- **The maintainer's host.** `data_dir` is the top-level subvolume of its own btrfs filesystem, owned by the user. The stacks live on ext4. `btrfs-progs` is installed. The mount lacks `user_subvol_rm_allowed`.
+- **App data.** Every template and `holo docker new` put an app's data at `${HOLO_DATA_DIR}/<name>`. holo creates such folders as the user with mode 0750 (`mounts.rs`). Containers usually run as `HOLO_UID:HOLO_GID`, but third-party images may write files as root or other users.
+- **Docker.** holo runs as a normal user in the `docker` group and drives `docker` as a subprocess. `exec.rs` is `pub(crate)` in `holo-docker`.
+- **The resolved Compose configuration.** `Deployment::resolved` regenerates `compose.auto.yml`, the labels file and the ingress file, and logs `done!` lines and route notes. Then it returns the resolved JSON, which can hold secrets. Nothing in it links a Compose service to the holo service folder it came from.
+- **Dependencies.** The workspace has `tar` 0.4.46, `rustix` 1.1 with `fs`, and `sha2`. It has no time crate. `unsafe_code` is forbidden.
+- **The `tar` crate's limits**, checked in its source:
+  - `unpack_in` skips the `.` member, so the destination keeps the unpacker's owner and mode;
+  - it sets extended attributes only on regular files;
+  - it sets times in whole seconds and ignores PAX `mtime`;
+  - it silently skips `..` members.
 
-The kernel rules that the snapshot design relies on are in `fs/btrfs/ioctl.c`:
-- **Creating a snapshot** needs the caller to own the source subvolume root, or to hold `CAP_FOWNER`.
-- **Deleting a subvolume** without `CAP_SYS_ADMIN` needs the mount option `user_subvol_rm_allowed`, plus write and search permission on the subvolume's root folder. A read-only subvolume refuses that write check with `EROFS`, so a user must clear the read-only flag first. The owner may do that.
+  Its builder writes sparse files only as GNU headers, and `append_file` copies to EOF after it sized the header from `fstat`.
+- **Kernel rules for btrfs,** checked in `fs/btrfs/ioctl.c`:
+  - The owner of a subvolume root may snapshot it, also into a folder inside itself, and may clear its read-only flag.
+  - Without `CAP_SYS_ADMIN`, a delete needs `user_subvol_rm_allowed` and write permission on the subvolume root. A read-only subvolume refuses that write, so a user clears the flag first.
+  - `btrfs subvolume delete` as a user needs no search ioctl. Some versions print a warning about the default subvolume.
+- **The maintainer's host.** `data_dir` is the top-level subvolume of its own btrfs filesystem and the user owns it. `btrfs-progs` is installed. The mount lacks `user_subvol_rm_allowed`.
 
 ## Goals / Non-Goals
 
 **Goals:**
-- One design that is consistent on btrfs, and still consistent, with a short stop per app, everywhere else.
-- No root and no `unsafe` in holo. Root is used only inside the helper container.
-- As fast as the disk allows on large files and on millions of small files.
-- Every failure path brings stopped containers back and deletes the snapshot.
+- Consistent archives everywhere: from one snapshot on a prepared btrfs host, otherwise with a short stop per app.
+- No root and no `unsafe` in holo. Root is used only in the helper container.
+- As fast as the disk allows, on large files and on millions of small ones, with bounded memory.
+- Every failure path brings stopped containers back, deletes the snapshot, and leaves no app without its folder.
 
-**Non-Goals:** see the proposal. Also, this design adds no `--jobs` or `--level` option. The defaults below are fixed until a host shows a need.
+**Non-Goals:** see the proposal. Also, no `--jobs` or `--level` option: the defaults below are fixed until a host shows a need.
 
 ## Decisions
 
-### D1. A new crate `holo-backup`, with a narrow view from `holo-docker`
+### D1. Crates and modules
 
-`holo backup` and `holo restore` are new built-in commands. They bring the heavy dependencies `zstd`, `ignore` and `signal-hook`. So they get their own crate, as AGENTS.md asks of a command.
-
-`holo-backup` has these modules:
+The commands `holo backup` and `holo restore` bring the heavy dependencies `zstd`, `ignore` and `signal-hook`. So they get a new crate, `holo-backup`:
 
 | Module | Job |
 |---|---|
 | `lib.rs` | `BackupArgs`, `RestoreArgs`, `HelperArgs`, `run_backup`, `run_restore`, `run_helper` |
-| `apps.rs` | builds the list of apps and the coverage warnings from the view |
-| `rules.rs` | reads `backup.toml`, the labels and `--exclude`, and merges them into the rules of each app |
-| `snapshot.rs` | checks whether a snapshot is usable, runs the `btrfs` commands, sweeps stale snapshots |
-| `stops.rs` | finds the containers that write into a folder, stops and starts them, and keeps the journal |
-| `helper.rs` | the `docker run` command line of the helper, and the local helper image |
-| `archive.rs` | runs inside the helper: the parallel walk, the tar and zstd writer, extended attributes and hard links |
-| `extract.rs` | runs inside the helper: safe unpacking, and the folder swap and removal |
-| `config_archive.rs` | writes and unpacks `holo.tar.zst` as the user, and maps stack paths on a new host |
-| `manifest.rs` | the manifest format, the run folders, `latest`, and the UTC time stamp |
-| `run.rs` | one backup run: the lock, the signal flag, the order of the steps, and the parallel apps |
-| `restore.rs` | one restore: checks, then the config, then the apps |
-| `verify.rs` | `holo backup ls` and `verify` |
+| `proc.rs` | its own small process runner: arguments, stdin and stdout pipes, its own process group, exit status |
+| `apps.rs` | the apps and the coverage warnings |
+| `rules.rs` | `backup.toml`, the labels and `--exclude`, merged per app |
+| `snapshot.rs` | the snapshot checks, the `btrfs` commands, the sweep |
+| `stops.rs` | containers that write into a folder and their namespace dependents; stop, start and the journal |
+| `helper.rs` | the helper image and `docker run`, the stream hashing, the helper sweep |
+| `walk.rs`, `archive.rs` | inside the helper: the parallel walk, and the tar and zstd writer |
+| `extract.rs` | inside the helper: unpacking, applying metadata, the exchange and the removal |
+| `config_archive.rs` | writes and unpacks `holo.tar.zst` as the user, and maps stack paths |
+| `manifest.rs` | the manifest, run folders, `latest`, the UTC time stamp |
+| `run.rs` | one backup run: lock, journal recovery, sweeps, order, parallelism, signals |
+| `restore.rs` | one restore: checks, config, apps |
+| `verify.rs` | `ls` and `verify` |
 
-`holo-docker` gets one new public module, `view.rs`. It is read-only and holds a single entry point:
+`holo-docker` gets one public, read-only module, `view.rs`. Its entry point is `pub fn backup_view(config: &Config) -> Result<Vec<StackView>>`:
 
 ```text
-pub fn backup_view(config: &Config) -> Result<Vec<StackView>>
-StackView { name, root, services: Vec<ServiceView>, resolved: Result<serde_json::Value> }
+StackView   { name, root, services: Vec<ServiceView>, compose: Result<Vec<ComposeService>> }
 ServiceView { name, dir, enabled }
+ComposeService { name, backup_labels: BTreeMap<String,String>, binds: Vec<Bind>, volumes: Vec<String> }
+Bind { source, read_only }
 ```
 
-It reuses `Stack::open`, `services_strictly` and `Deployment::resolved`. Disabled services are listed, but they're missing from `resolved`. Exposing `Stack` or `Deployment` themselves would widen the crate's API far more.
+- It resolves each stack as `holo docker config` does, but logs only at debug. It still regenerates the stack's generated Compose files, and the spec says so.
+- It keeps only `holo.backup.*` labels, binds and named-volume names. The resolved JSON, which may hold secrets, never leaves `holo-docker`.
+- A stack that doesn't resolve gives `Err` in `compose`; D6 says what happens then.
 
-**Alternative:** modules inside `holo-docker`, as `holo stack` lives there. Rejected: they would add three heavy dependencies to every user of `holo-docker` (`holo-update` depends on it), and that crate is already the largest.
+**Alternative:** put the modules in `holo-docker`. Rejected: that would add three heavy dependencies to `holo-update`, which uses `holo-docker`.
 
-**Locks.** `holo-config` gets `pub fn backup_lock_path(config: &Path)`, which gives `backup.lock` next to the config file. Backup and restore take an exclusive non-blocking `flock` on it through rustix, which is safe. `holo update` takes it too and holds it until it finishes, so the binary can't change under a running helper. When the lock is held, each fails at once with "a backup or restore is running".
+**The lock.** `holo-config` gets a public guard over `backup.lock` next to the config file, taken with `File::try_lock` as `lock.rs` does, opened `O_CLOEXEC`.
+- Backup and restore hold it for their whole run.
+- `holo update` holds it too, and the binary it hands off to takes it again.
+- When the lock is held, each fails at once with "a backup or restore is running". `--check` doesn't take it.
 
-### D2. What an app is, and its data
+### D2. Apps and their data
 
-- An app is one holo service, and its data is the folder `<data_dir>/<name>`. Each archive member's path is relative to that folder, so `zstd -d < plex.tar.zst | tar -x -C /opt/plex` works without holo.
-- An app without that folder gets a note and no archive. autoheal is one example.
-- Disabled services are backed up, because their data matters.
+- An app is one holo service, and its data is `<data_dir>/<name>`.
+- Each archive's first member is `./`, the app folder itself, with its owner, mode, times and extended attributes. All other member paths are relative to it, so `zstd -d < plex.tar.zst | tar -x -C /opt/plex` works without holo.
+- An app without a folder gets a note and no archive, and disabled services are backed up.
+- The coverage warnings come from the view, once per run: each named volume, and each bind source under `data_dir` outside every app folder. A note lists the visible folders in `data_dir` that belong to no service. Paths are compared after `canonicalize`.
 
-**Coverage warnings** come from the resolved configuration, once per run:
-- each named volume;
-- each bind source under `data_dir` that lies inside no app folder.
+### D3. Consistency: snapshot, else a stop per app, else `--live`
 
-A note lists the visible folders in `data_dir` that belong to no service, such as a `containerd` folder.
+**A snapshot is usable when all of these hold.** holo checks them as the user before any change, and the first check that fails is named in a note:
+- `statfs` gives the btrfs magic;
+- the inode of `data_dir` is 256;
+- the user owns `data_dir`;
+- `btrfs` is on `PATH`;
+- `/proc/self/mountinfo` shows `user_subvol_rm_allowed` for the longest mount point that is a prefix of the canonical `data_dir`.
 
-Paths are compared after `canonicalize`, because `bind_sources` compares the path text.
+**With a snapshot:**
+- holo runs `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user. If that fails, holo notes the error and falls back to the stop per app.
+- Each app is read from `<snapshot>/<name>`.
+- At the end holo runs `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`. A warning about the default subvolume ID is expected and shown as a detail.
+- The snapshot holds the state after a power cut, and the README says so.
+- **An app folder that is a mount point, or a subvolume root of its own** (inode 256, or `st_dev` different from `data_dir`), is empty in the snapshot. That app uses the stop per app, with a note.
+- **A deeper subvolume** shows up in the snapshot as an empty placeholder folder with inode 2. The walker checks that before anything else and fails the app, naming the path.
 
-**Alternative:** take an app's data from the bind sources of its Compose services. Rejected: the resolved configuration can't tell which holo service a Compose service came from.
+**Without a snapshot: the stop per app.**
+- **Which containers stop:** every running container with a writable bind of the app folder or a path in it.
+  - holo finds them with `docker ps -q` and `docker inspect --format` that prints only the ID, the name, `.Mounts`, `.HostConfig.NetworkMode` and the `holo.backup.stop` label, never `Env`.
+  - A container labelled `holo.backup.stop: "false"` isn't stopped.
+  - Containers whose network mode is `container:<id>` of a stopped container are stopped first and started after it, because they lose their network otherwise.
+  - A container that binds all of `data_dir` or a parent gets a warning and isn't stopped.
+- **Order:** stop, archive, then `docker start` on the same IDs, the providers before their dependents.
+- **One app at a time in this mode,** so a container shared by two apps is never started while another app still reads, and each app's downtime is as short as possible.
+- **The walker crosses btrfs subvolumes in the live tree,** but not mount points. It reads the mount points from the helper's own `/proc/self/mountinfo` and warns about each.
 
-### D3. Consistency: one snapshot, else a stop per app, else `--live`
-
-**The snapshot is usable when all of these hold.** holo checks them as the user, before anything changes, and the first one that fails is named in a note:
-
-1. `data_dir` is on btrfs: `statfs` returns the magic `0x9123683E`, through rustix's safe `statfs`.
-2. `data_dir` is a subvolume root: its inode number is 256.
-3. The current user owns `data_dir`.
-4. `btrfs` is on `PATH`.
-5. The mount options of the filesystem that holds `data_dir` include `user_subvol_rm_allowed`. holo finds them in `/proc/self/mountinfo`, at the longest mount point that is a prefix of the canonical `data_dir`.
-
-**With a snapshot.** These are the steps, all run as the user:
-
-1. `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>`.
-2. Each app is archived from `<snapshot>/<name>`.
-3. `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`.
-
-The snapshot captures every app at the same moment. That is the state after a power cut, which databases recover from with their journals. The README says so.
-
-**An app folder that is its own subvolume, or a separate mount** (its `st_dev` differs from `data_dir`'s, or its inode is 256), is empty in the snapshot. That app falls back to the stop per app described below, with a note. A subvolume deeper inside an app shows up in the snapshot as an empty folder with inode 2. The helper fails that app and names the path, so nothing is lost silently.
-
-**Without a snapshot, holo stops per app.**
-- **Which containers stop:** every running container that has a writable bind whose source is the app folder or a path inside it. holo finds them with `docker ps -q` and `docker inspect --format`, a format that prints only the ID, `.Mounts` and the one label it needs, never `Env`.
-- **Not stopped:** a container labelled `holo.backup.stop: "false"`. holo reads the label from the container.
-- **Mounts of all of `data_dir` or a parent:** holo warns and doesn't stop those containers.
-- **Order:** stop, archive, `docker start` with the same IDs. A start needs no valid Compose file and recreates nothing. Dockflare's tunnel container binds no app folder, so routes stay up.
-
-**`--live`** reads the live folders and stops nothing. The manifest records each app's mode as `snapshot`, `stopped` or `live`.
-
-**Alternatives:**
-- A tiny crate with the two ioctls and an `unsafe` exception.
-- The `btrfs-uapi` crate, which needs libclang to build and brings about 70 crates.
-- `sudo btrfs`.
-
-The maintainer chose the `btrfs` CLI as the user.
+**`--live`** makes no snapshot and stops nothing. The manifest records each app's mode: `snapshot`, `stopped` or `live`.
 
 ### D4. The helper container
 
-- **Image.** holo makes a local image from an empty tar, `docker import - holo-helper:empty`, with the tar fed on stdin, unless the image exists already. The image holds no files and pulls nothing. The holo binary is the only program in it, mounted read-only at its own canonical host path.
-- **Base flags** of every helper:
+- **Image.** If `holo-helper:empty` is missing, holo makes it once by feeding an empty tar to `docker import - holo-helper:empty`. Task 1 checks this first; if it fails, the design falls back to a digest-pinned `busybox` image with the same flags.
+- **Run flags:**
 
   ```text
   docker run --rm -i --pull never --log-driver none --network none --read-only
     --user 0:0 --cap-drop ALL --security-opt no-new-privileges
-    --name holo-helper-<pid>-<n> --entrypoint <exe> holo-helper:empty __helper <op> …
+    --label holo.helper=1 --name holo-helper-<pid>-<n>
+    -v <exe>:<exe>:ro --entrypoint <exe> holo-helper:empty __helper <op> …
   ```
 
-  `--log-driver none` matters. Without it, Docker would also store every byte of the archive stream in the container log under `/var/lib/docker`.
-- **Mounts** use the same path inside and outside, so the fake `docker` of the tests can run the helper directly.
-- **Capabilities** by operation:
+  - `--log-driver none` keeps Docker from also storing the archive stream in the container log.
+  - Mounts use the same path inside and outside, so the fake `docker` of the tests can run the helper directly.
+- **Capabilities:**
 
   | Operation | Mount | Capabilities added |
   |---|---|---|
-  | `archive` | the app folder, read-only | `DAC_READ_SEARCH` |
-  | `extract` | `data_dir`, writable | `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETFCAP` (no `MKNOD`: devices are never archived) |
-  | `swap` and `remove` | `data_dir`, writable | `DAC_OVERRIDE`, `FOWNER` |
-- **Data travels on stdio.** `archive` writes the compressed stream to stdout. holo reads it, hashes it with SHA-256, and writes it as the user into the 0600 file in the run folder. `extract` reads the stream from stdin. The helper never gets write access to `backup_dir`, and the archives are always owned by the user.
-- **The helper's result.** Its last stderr line is `holo-helper-result {json}`, with the file and byte counts, the skipped special files and the warnings. holo parses that line and shows every other stderr line as a detail of the app's step.
-- **Entry point.** The hidden subcommand `holo __helper` is dispatched before the config loads, because the container has no `HOME`.
-- **Failures.** If the helper can't start, `docker run` exits 125 to 127. That happens with a dynamically linked holo built from source. holo then fails with "the backup helper could not run holo; use the static release binary".
-
-**Alternatives:**
-- A GNU tar image: a pulled image, and the exclude rules would follow GNU tar.
-- Running holo with sudo: changes `HOME` and the config path.
+  | `archive` | the app folder, or its snapshot copy, read-only | `DAC_READ_SEARCH` |
+  | `extract` | `data_dir`, writable | `CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETFCAP` |
+  | `exchange`, `remove` | `data_dir`, writable | `DAC_OVERRIDE`, `FOWNER` |
+- **Data on stdio.**
+  - `archive` writes the compressed stream to stdout. holo hashes it with SHA-256 on its own thread, while it writes the 0600 file as the user.
+  - `extract` reads from stdin.
+  - The helper never mounts `backup_dir`.
+- **The result line.** The helper's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and shows all other lines as details.
+- **Starting it.** `holo __helper` is dispatched before the config loads.
+- **A binary that can't run.** The exit code that a dynamically linked binary gives is taken from task 1. Only that code maps to "the backup helper could not run holo; use the static release binary".
+- **Leftovers.** Each backup and restore first kills containers labelled `holo.helper=1` that an earlier run left behind.
 
 ### D5. Format and speed
 
-- **Format.** tar with PAX headers, written by the `tar` crate and compressed with the `zstd` crate's `zstdmt` feature, at level 3, with as many workers as `available_parallelism`. GNU tar and `zstd` can read the result.
-- **The walk.** `ignore::WalkBuilder` walks the folder:
-  - with `standard_filters(false)`, `same_file_system(true)` and `follow_links(false)`;
-  - in parallel, on as many threads as `available_parallelism`;
-  - with an entry filter that applies the app's exclude rules.
-
-  The walk threads read each regular file up to 1 MiB into memory. A bounded queue of 256 entries feeds a single writer thread. The writer streams larger files itself. This keeps the disk busy on trees of small files while the memory stays bounded.
-- **Metadata.**
-  - **Hard links:** the writer keeps a map from device and inode to the first member path, and writes later links as link entries.
-  - **Extended attributes and ACLs:** read with rustix's safe `listxattr`/`getxattr`, and written as `SCHILY.xattr.*` PAX records. ACLs are the `system.posix_acl_*` attributes.
-  - **Sparse files:** the `tar` crate's builder handles them, and that is on by default.
-  - **Sockets** are skipped and counted. **FIFOs and devices** are skipped with a warning.
-  - **Mount points** inside the folder aren't crossed. Each one gets a warning.
-- **Parallel apps.** holo runs up to 3 helpers at the same time, in app name order. On a host with fewer than 4 CPUs it runs one at a time. Step lines name the app, so interleaved output stays readable.
-- **Restore** unpacks with the `tar` crate. It turns on unpacking of ownership, permissions and extended attributes, which needs the `tar` crate's `xattr` feature. zstd decoding is fast on one thread.
+- **Format.** GNU tar headers, with PAX records for extended attributes and the exact `mtime`, written with the `tar` crate. Sparse files use the GNU sparse format, as `append_file` writes it. zstd compresses at level 3, with a frame checksum. GNU tar and `zstd` read the result; a test runs them on it.
+- **Workers.** With `h` helpers running at once:
+  - `h` is 3 for snapshot and live runs on hosts with 4 CPUs or more, and 1 otherwise;
+  - each helper uses `max(1, available_parallelism / h)` walk threads and zstd workers.
+- **Walking.** `walk.rs` uses `ignore::WalkBuilder`:
+  - with `standard_filters(false)` and no symlinks followed;
+  - not with `same_file_system`, because btrfs subvolumes differ in `st_dev`;
+  - an entry filter applies the app's rules, the mount-point skip and the inode-2 check.
+- **Reading ahead.** Walk threads read files of up to 1 MiB into memory. A queue bounded at 64 MiB of buffered content feeds one writer thread. The writer streams larger files itself.
+- **Files that change while read.** The writer writes exactly the size in the header: it pads with zeros or stops early, warns with the path, and counts it in the result. That matches GNU tar's "file changed as we read it".
+- **Other entries:**
+  - hard links: a device and inode map, with later links written as link entries;
+  - extended attributes and ACLs: read with rustix `llistxattr` and `lgetxattr` for files, folders and symbolic links;
+  - sockets are skipped and counted, and FIFOs and devices are skipped with a warning.
+- **Excluded folders** are written as empty folder members with their metadata, and only their contents are left out. A bind source inside them then still exists after a restore.
+- **A file of the stack** that the user can't read is skipped with a warning, and the manifest lists it. One container-written file then doesn't fail every run.
 
 **Alternatives:**
-- gzip through `flate2`: about one fifth of the speed on one thread.
-- Plain tar: fast, but archives two to three times larger.
-- No crate writes one tar from several threads, because the format is sequential. Compression is the CPU cost, and zstd spreads it over threads.
+- gzip: one thread, about one fifth of the speed.
+- Plain tar: two to three times larger.
+- No crate writes one tar on several threads, because the format is a single sequential stream.
 
-### D6. Rules: exclusions and opt-outs
+### D6. Rules
 
-- **`<stack>/<name>/backup.toml`** is optional. It holds `skip = true|false` and `exclude = ["pattern", …]`. An unknown key is an error.
-- **Labels in the resolved configuration:**
-  - `holo.backup.skip: "true"`;
-  - `holo.backup.exclude`, with one pattern per line;
-  - `holo.backup.stop: "false"`. This one is per container and read from the running container, as D3 says.
-- **Which app a label belongs to.** A Compose service's `skip` and `exclude` labels count for the app whose folder that service binds into. A labelled service that binds into no app folder, or into several, is an error that names it. Labels of disabled services are missing from the resolved configuration, so only `backup.toml` applies to them, and a note says so.
-- **`--exclude <pattern>`** applies to every app in this run.
-- **Merge.** The exclude patterns are the union from all three places. `skip` from either the file or the label skips the app. An address named on the command line still overrides `skip`, with a note.
-- **Syntax.** The patterns use `.gitignore` syntax relative to the app folder, through `ignore::gitignore::GitignoreBuilder`:
+- **`<stack>/<name>/backup.toml`** is optional, with `skip = <bool>` and `exclude = [<string>, …]`. Unknown keys and wrong types are errors.
+- **Labels**, from the view:
+  - `holo.backup.skip: "true"` and `holo.backup.exclude` (one pattern per line) count for the app whose folder the Compose service binds. A labelled service that binds no app folder, or several, fails the run before any change, naming the service.
+  - `holo.backup.stop: "false"` is per container and read from the container (D3).
+  - Labels of disabled services aren't in the view; a note says only `backup.toml` applies to them.
+- **A stack that doesn't resolve** gets a warning naming the stack and the error. Its apps are still backed up, with `backup.toml` rules only, and the manifest records that its labels weren't read.
+- **Merge.** Excludes are the union of the file, the labels and `--exclude`. `skip` from the file or a label skips the app, and an address on the command line overrides it, with a note.
+- **Syntax.** `.gitignore` syntax relative to the app folder, through `ignore::gitignore::GitignoreBuilder`:
   - a pattern without `/` matches at any depth;
-  - a leading `/` anchors it;
-  - a trailing `/` matches only folders;
-  - `**` works, and so does `!` to put a path back.
-
-  Patterns are checked before anything stops or any snapshot is made.
-- **The manifest records** each pattern with its source.
+  - a leading `/` anchors it, and a trailing `/` matches only folders;
+  - `**` works, and so does `!`, though not under an excluded folder (README);
+  - patterns are checked before any change, and the manifest records each with its source.
 
 ### D7. Run folder and manifest
 
-- **Name.** A run is named `YYYYMMDDTHHMMSSZ` in UTC, from a small civil-date function. While it is written, the folder is `<name>.partial`.
-- **Order of a run:**
-  1. `holo.tar.zst`;
-  2. the snapshot, if usable;
-  3. the apps;
-  4. the snapshot is deleted;
-  5. `manifest.toml` is synced;
-  6. the folder is renamed to its final name and the parent folder is synced.
-- **Failures.** A failed app doesn't stop the others. The manifest records it as failed, with the error, and holo exits 1. An interrupted run stays `.partial`. `ls` shows it as incomplete, `restore` refuses it, and holo never deletes it.
-- **Modes.** Folders are 0700 and files 0600. holo refuses a `backup_dir` that is inside `data_dir`, a registered stack, or the config folder.
-- **`latest`** is the newest run that has a final name.
+- **Name.** `YYYYMMDDTHHMMSSZ` in UTC, from a civil-date function. The folder is `<name>.partial` while it is written.
+- **Order:**
+  1. journal recovery and the sweeps of helpers and snapshots;
+  2. `holo.tar.zst`;
+  3. the snapshot;
+  4. the apps;
+  5. the snapshot delete;
+  6. `manifest.toml`;
+  7. rename and sync.
+- **A failed app.** Its partial archive is deleted, the manifest records `status = "failed"` with the error, the other apps go on, and holo exits 1.
+- **ENOSPC** ends the run at once: no further app, the guard cleans up, the folder stays `.partial`, and holo exits 1.
+- **Modes and checks.** Folders are 0700 and files 0600. holo refuses a `backup_dir` inside `data_dir`, a stack or the config folder. An interrupted run stays `.partial`, is listed as incomplete, is refused by restore, and is never deleted.
+- **`latest`** is the newest run with a final name. Restoring an app that failed in that run fails, naming the app and the run.
 - **The manifest** holds:
-  - `format = 1`, the holo version, the time, the host (the `hostname` preference, else the kernel's node name) and `data_dir`;
-  - the stacks, each with `path` and whether it was under `stacks_dir` at the time;
-  - for each archive: kind, name, stack, mode, sha256, compressed and read bytes, files, rules, status and error.
+  - `format = 1`, the holo version, the time, the host and `data_dir`;
+  - the backed-up host's `stacks_dir` and whether it was the default, and its owner `uid` and `gid`;
+  - each stack's name and path, and its path relative to `stacks_dir` when it was under it;
+  - each archive's kind, name, stack, mode, sha256, size, bytes read, files, rules with sources, skipped stack files, status and error.
 
-  A manifest with a newer `format` is refused.
+  Names are checked as DNS labels when read, and a newer `format` is refused.
 
 ### D8. Cleanup after errors, signals and kills
 
-- **One guard per run** owns the snapshot and the stopped container IDs. Every exit path deletes the snapshot and starts the containers.
-- **Signals.** `signal-hook` sets a flag on SIGINT, SIGTERM and SIGHUP. When the flag is set, holo:
-  1. runs `docker kill` on its running helpers by name, because PID 1 in a container ignores SIGINT;
-  2. lets the guard clean up;
-  3. exits 130.
-- **The journal.** `backup-stopped`, next to the config file with mode 0600, lists the IDs before holo stops them and is removed after they start again. Each backup and restore checks it after taking the lock. If it exists, holo starts the listed containers with a note before doing anything else. That covers SIGKILL and a reboot, which leave `unless-stopped` containers down.
-- **Stale snapshots.** Each backup also deletes `<data_dir>/.holo-snapshot-*` subvolumes left by an earlier run, with a note. The lock makes that safe.
-- **A failed snapshot delete** leaves the archives valid. holo exits 1 and prints the two `btrfs` commands to run.
+- **The guard** of a run owns the snapshot, the stopped container IDs and the running helpers. Every exit path:
+  1. kills the helpers;
+  2. deletes the snapshot;
+  3. starts the containers, providers first.
+- **Signals.** A `signal_hook::iterator` thread waits for SIGINT, SIGTERM and SIGHUP. On one, it runs `docker kill` on the running helpers by name, which ends their streams, and sets a flag. The main thread sees the broken stream and the flag, the guard cleans up, and holo exits 130. Every child process runs in its own process group, so a Ctrl-C at the terminal reaches only holo.
+- **The journal.** `backup-stopped`, next to the config file with mode 0600, lists the IDs before the stop and goes away after the start. Each backup and restore first starts the containers it lists, skipping IDs that no longer exist, with a note. During a restore it also records the app, so the recovery can report an unfinished exchange.
+- **Stale snapshots.** Each backup deletes `.holo-snapshot-*` subvolumes in `data_dir` with a note, safely under the lock.
+- **Stale restore folders.** `.<name>.restore-*` and `.<name>.replaced-*` folders are reported with a note and never deleted automatically.
+- **A failed snapshot delete** leaves the archives valid. holo exits 1 and prints both `btrfs` commands.
 
 ### D9. Restore
 
-**Which run.** `<run>` is `latest`, a run name in `backup_dir`, or a path to a run folder. Before any change, holo:
-1. checks every needed archive's SHA-256 against the manifest;
-2. checks the free space of `data_dir` (`statvfs`) against the read bytes of the apps;
-3. checks every address. An app must exist in the run, and its service must be registered, or be in the run's stacks when the config is restored in the same command.
+**Selection:**
+- `<run>` is `latest`, a run name in `backup_dir`, or a path.
+- With no address, holo restores the config and stacks, then every app.
+- `--apps` restores every app without the config.
+- Addresses restore only those apps.
+- `--config` restores only the config and stacks.
 
-**Config and stacks** are unpacked natively as the user. They are restored when no address is given, or with `--config`.
-- **`config.toml` and `env.toml`** go to the current config path. The archive copy is parsed as a config first.
-- **A stack** goes back to its recorded path. If it was under `stacks_dir`, and `stacks_dir` has no explicit value in the restored config, holo moves its path under the current default `stacks_dir`. `[stacks]` is rewritten to the new paths.
-- **What is already there:**
-  - An identical file or stack folder is skipped with a note.
-  - A different one is refused, unless `--overwrite-config` is given. Then the existing one is renamed to `<path>.replaced-<time>`.
-- **At the end** holo lists the preferences to check on a new host: `hostname`, `public_ip`, `lan_ip`, `uid`, `gid`, `docker_gid` and `data_dir`.
+**Checks before any change:**
+- every needed archive's SHA-256;
+- free space;
+- every address: it must be in the run, not failed there, and registered, or in the run's stacks when the config is restored in the same command;
+- an app folder that is a mount point or a subvolume root is refused.
 
-**An app** is restored in these steps:
-1. `extract` into `<data_dir>/.<name>.restore-<time>` while the app still runs. A failure there removes the new folder and changes nothing else.
-2. holo stops every running container that binds the app folder or a path inside it. That includes containers labelled `stop: "false"`, because a bind keeps pointing at the old folder until the container restarts.
-3. `swap` renames `<name>` to `.<name>.replaced-<time>` and the new folder to `<name>`.
-4. holo starts the same containers again.
+The `data_dir` of the checks is the restored config's when the config is restored in the same command, else the current one.
+
+**Config and stacks,** natively as the user:
+- **The config.** `config.toml` and `env.toml` (0600) go to the current config path. The archived copy is parsed first.
+- **Stack paths.** A stack recorded with a path relative to a default `stacks_dir` goes under the current default `stacks_dir`, unless the restored config sets `stacks_dir`. Other stacks keep their absolute path, and `[stacks]` is rewritten.
+- **What exists already.** Identical files and stack folders are skipped with a note. A different one is refused, unless `--overwrite-config` renames it to `<path>.replaced-<time>`.
+- **Afterwards,** holo lists `hostname`, `public_ip`, `lan_ip`, `uid`, `gid`, `docker_gid` and `data_dir` to check.
+
+**An app:**
+1. `extract` into `<data_dir>/.<name>.restore-<time>` while the app runs:
+   - it refuses absolute and `..` members itself, before the `tar` crate sees them;
+   - it writes contents with `unpack_in`, with ownership and permissions off;
+   - then it applies owner, mode, extended attributes and exact times itself with rustix (`chownat`, `chmodat`, `lsetxattr`, `utimensat` with `AT_SYMLINK_NOFOLLOW`), deepest paths first, and the `./` member onto the new folder.
+
+   A failure removes the new folder and changes nothing else.
+2. Stop every running container that binds the folder or a path in it, plus its namespace dependents, whatever their `stop` label. A bind keeps the old folder until the container restarts.
+3. `exchange` swaps the two folders in one `renameat2` with `RENAME_EXCHANGE`, through rustix's `renameat_with`. Then it renames `.<name>.restore-<time>`, which now holds the old data, to `.<name>.replaced-<time>`. With no live folder, it is a plain rename.
+4. Start the same containers.
 5. With `--discard-old`, `remove` deletes the old folder.
 
-Steps 2 to 4 sit under the same guard and journal as a backup. An app folder that is a mount point is refused before anything changes.
+Steps 2 to 4 sit under the guard and the journal. The order is the config first, then the apps in name order. Restore never runs `up`.
 
-**Order and limits.** The config is restored first, then the apps in name order. Restore never runs `up`; it ends with a hint to run `holo docker up`. Owners are restored as their recorded numbers.
+**Owners on another host.** Owners are restored as their recorded numbers, with one remap. The manifest records the backed-up host's owner: its `uid` and `gid` preferences, or the backing-up user's IDs where they are unset.
+- **The target owner** is the current config's `uid` and `gid` when it sets them before the restore, else the restoring user's IDs.
+- **When they differ,** `extract` maps every file owned by the old UID to the new UID, and the old GID to the new GID. Root and all other owners stay. holo notes the mapping.
+- **When the config is restored in the same command,** holo writes the target `uid` and `gid` into the restored config, with a note, so that `up` runs the containers as the new owner.
 
 ### D10. Secrets and safety
 
-- **What holo prints:** names, sizes and counts, never file contents. The config archive contains `env.toml`, so it is 0600 like every archive.
-- **The `docker inspect` format** of D3 prints no `Env`. The helper's command line carries only paths, patterns and IDs.
-- **Unpacking checks:**
-  - a member path that is absolute or contains `..` is refused;
-  - links are never followed;
-  - the `tar` crate's `unpack_in` checks parents and hard-link targets;
-  - config archive members must match `config/config.toml`, `config/env.toml` or `stacks/<index>/**`.
-- **Unreadable files.** A stack file that the user can't read fails the config archive and names the file. Nothing has stopped at that point, because `holo.tar.zst` comes first.
+- holo prints names, sizes and counts, never file contents.
+- The `docker inspect` format prints no `Env`, and the resolved JSON stays in `holo-docker`.
+- Archives are 0600. `holo.tar.zst` contains `env.toml`.
+- The helper mounts its source read-only for `archive`, and `data_dir` writable only for `extract`, `exchange` and `remove`.
+- Config archive members must match `config/config.toml`, `config/env.toml` or `stacks/<index>/**`.
 
 ### D11. Tests
 
 - **Unit tests:**
-  - rule merging and `.gitignore` matching;
-  - the snapshot checks on parsed `mountinfo` text;
-  - the manifest round trip and the refusal of a newer format;
-  - the civil date;
+  - rules and `.gitignore` matching;
+  - the snapshot checks on `mountinfo` text;
+  - the manifest round trip, a newer format and invalid names;
+  - the time stamp;
   - path mapping;
-  - unpacking: refused traversal, and a round trip of hard links, sparse files, modes and extended attributes in a temporary folder (ownership only when tests run as root);
-  - the refused `backup_dir`.
-- **End-to-end tests** in a new `crates/holo/tests/backup.rs`:
-  - a fake `docker` models containers, mounts, labels, `ps`, `inspect`, `stop`, `start`, `kill`, `import`, `image inspect` and `run`. For `run`, it executes the helper with the same arguments and stdio.
-  - a fake `btrfs` copies folders.
-  - debug builds read `HOLO_TEST_SNAPSHOT=1` to skip the `statfs`, inode, owner and mount-option checks, as the debug-only test origins of the HTTP crates do.
-  - The cases:
-    - a full run;
-    - one address;
-    - the fallback order of stop, archive and start;
-    - containers starting again after a helper failure and after SIGINT;
-    - journal recovery;
-    - a stale snapshot sweep;
-    - `--live`;
-    - `--dry-run` changing nothing;
-    - excludes from all three places;
-    - `skip`;
-    - an unattributable label;
-    - `ls` and `verify`;
-    - an app restore swap;
-    - a new-host restore into an empty `HOLO_CONFIG`;
-    - the refusal over a different config;
-    - `holo update` refused while the lock is held;
-    - the plugin names `backup` and `restore` refused;
-    - no secret in any output.
-- **Real checks** before the PR is ready, with a release build on throwaway names, after asking the maintainer: the empty imported image runs the static binary; the capabilities are enough under AppArmor; a root-owned 0600 file and an ACL survive a round trip; the snapshot is created and deleted as the user with `user_subvol_rm_allowed`; the stop fallback works; and throughput on a large folder.
+  - the walker's inode-2 and mount-point checks;
+  - a changed file size;
+  - a round trip in a temporary folder of files, folders, symbolic links, hard links, a sparse file, modes, exact times, a user extended attribute on a file and a folder, and the top folder's mode (ownership and ACLs only as root);
+  - refused absolute and `..` members;
+  - GNU `tar` and `zstd` reading an archive, when both are installed.
+- **End-to-end tests** in `crates/holo/tests/backup.rs`:
+  - The fake `docker` models containers, mounts, network modes, labels, `ps`, `inspect`, `stop`, `start`, `kill`, `import`, `image inspect` and `run`, which runs the helper with the same arguments and stdio. The fake `btrfs` copies folders.
+  - Debug builds read `HOLO_TEST_SNAPSHOT=1` to skip the filesystem checks.
+  - Each task lists its cases.
+- **Real checks,** each after asking the maintainer:
+  - task 1, on Docker before the archive code;
+  - before task 12, the btrfs sequence on the test server;
+  - task 17.2, a release-build round trip with throughput.
 
 ## Risks / Trade-offs
 
-- **[`docker import` of an empty tar may not give a runnable image on some Docker versions.]** → Check it first on real Docker (task 1). If it fails, fall back to a digest-pinned `busybox` image and keep the same flags.
-- **[The snapshot gives the state after a power cut, not a clean shutdown.]** → Databases recover through their journals, and the snapshot holds every app at the same moment. The README says so.
-- **[The walker and the unpacker are new code that handles data as root.]** → The unpacker uses the `tar` crate's checked `unpack_in` and refuses absolute and `..` paths. The archive helper mounts its source read-only. Round-trip tests cover the metadata.
-- **[Every run is a full copy, so `backup_dir` can fill up.]** → Retention is a non-goal. The README says to prune old runs. `--dry-run` prints the free space, and the run fails cleanly on ENOSPC, with the guard cleaning up.
-- **[Parallel helpers compete for CPU with zstd's workers.]** → At most 3 helpers run at once, and the throughput check on real hardware confirms it.
-- **[The label rule fails a run when a labelled service binds into several apps.]** → The error names the service. That is better than guessing which app a pattern belongs to.
+- **[`docker import` of an empty tar may not run.]** → Task 1 checks it first, with a `busybox` fallback.
+- **[A snapshot is the state after a power cut.]** → Databases recover through their journals, and every app shares the same moment. The README says so.
+- **[New code handles data as root.]** → Members are checked before unpacking, links are never followed, and the archive helper mounts read-only. Round-trip tests cover the metadata.
+- **[Every run is a full copy.]** → The README says to prune old runs. `--dry-run` shows the free space, and ENOSPC ends the run cleanly.
+- **[The stream through the docker CLI may cap throughput.]** → Task 1 measures it before the design builds on it.
+- **[A stack that doesn't resolve loses its label rules for that run.]** → A loud warning and a manifest flag. Rules that must always hold belong in `backup.toml`.
 
 ## Migration Plan
 
-Nothing to migrate: existing stacks deploy the same way. To use snapshots, the user:
-1. makes `data_dir` a btrfs subvolume that they own;
-2. adds `user_subvol_rm_allowed` to its mount options;
-3. installs `btrfs-progs`.
-
-The README shows these steps. Without them, backups use the stop per app.
+Nothing to migrate, because stacks deploy the same way. To use snapshots, the user makes `data_dir` a btrfs subvolume they own, adds `user_subvol_rm_allowed` to its mount options, and installs `btrfs-progs`. The README shows how.
