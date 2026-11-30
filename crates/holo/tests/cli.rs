@@ -219,8 +219,15 @@ struct Fixture {
 
 impl Fixture {
     /// A stack with `core/redis`, `core/cloudflared`, a disabled `app/plex`,
-    /// and no base `compose.yml`.
+    /// and no base `compose.yml`, registered as `stack`.
     fn new() -> Self {
+        let fixture = Self::unregistered();
+        fixture.register("stack");
+        fixture
+    }
+
+    /// [`Fixture::new`] without registering `stack`.
+    fn unregistered() -> Self {
         let tmp = TempDir::new().unwrap();
         let fixture = Self {
             tmp,
@@ -231,6 +238,18 @@ impl Fixture {
         }
         fixture.write("stack/app/plex/.disabled", "");
         fixture
+    }
+
+    /// Registers the directory `name` under the same name by writing the
+    /// config file, as `holo stack add` would.
+    fn register(&self, name: &str) {
+        let path = self.path(name);
+        let mut config = fs::read_to_string(self.path("config.toml")).unwrap_or_default();
+        if !config.contains("[stacks]") {
+            config.push_str("[stacks]\n");
+        }
+        let config = format!("{config}{name} = \"{}\"\n", path.display());
+        self.write("config.toml", &config);
     }
 
     /// Uses another directory of fake programs from [`BINS`].
@@ -704,7 +723,7 @@ fn docker_down_removes_orphans() {
 
 #[test]
 fn docker_finds_the_stack_from_a_service_dir_or_dir_flag() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.holo()
         .current_dir(fx.path("stack/core/redis"))
         .args(["docker", "ls"])
@@ -780,7 +799,7 @@ fn unknown_or_unsafe_plugin_names_fail() {
 
 #[test]
 fn config_set_get_list_unset_and_path() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.holo()
         .args(["config", "get", "data_dir"])
         .assert()
@@ -848,7 +867,7 @@ fn config_set_get_list_unset_and_path() {
 #[test]
 fn config_set_never_writes_through_a_link() {
     use std::os::unix::fs::symlink;
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.write("target.toml", "timezone = \"UTC\"\n");
     fx.write("other.toml", "kept\n");
     // The config file is a link, and so is the old fixed temporary path.
@@ -1252,10 +1271,10 @@ fn network_names_are_not_treated_as_patterns() {
     assert_eq!(fx.read("networks"), "neta1\nnet.1\n");
 }
 
-/// Registers the fixture's `stack` and a second stack, `other`, with one service.
+/// Registers a second stack, `other`, with one service, next to the
+/// fixture's `stack`.
 fn with_two_registered_stacks(fx: &Fixture) {
     fx.write("other/core/web/compose.yml", "services: {}\n");
-    fx.holo().args(["stack", "add"]).assert().success();
     fx.holo()
         .args(["stack", "add", "../other", "--name", "second"])
         .assert()
@@ -1450,7 +1469,7 @@ fn holo_at_home(fx: &Fixture) -> Command {
 
 #[test]
 fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     let root = fx.path("home/holo/media");
     holo_at_home(&fx)
         .args(["stack", "new", "media"])
@@ -1487,7 +1506,7 @@ fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
 
 #[test]
 fn stack_new_refuses_and_leaves_nothing_behind() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fs::create_dir_all(fx.path("home/holo/dir")).unwrap();
     fx.write("home/holo/file", "");
     std::os::unix::fs::symlink(fx.path("gone"), fx.path("home/holo/link")).unwrap();
@@ -1536,7 +1555,7 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
 
 #[test]
 fn stack_add_reads_a_bare_name_from_stacks_dir() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.write("home/holo/base/core/web/compose.yml", "services: {}\n");
     fx.write("stack/../base/app/db/compose.yml", "services: {}\n");
     fx.holo()
@@ -1574,9 +1593,10 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
     for group in ["core", "app"] {
         fs::create_dir_all(fx.path("media").join(group)).unwrap();
     }
-    for dir in ["../media", "."] {
-        fx.holo().args(["stack", "add", dir]).assert().success();
-    }
+    fx.holo()
+        .args(["stack", "add", "../media"])
+        .assert()
+        .success();
     fx.holo()
         .args(["docker", "ls", "--stack", "media"])
         .assert()
@@ -1643,7 +1663,7 @@ fn stacks_with_the_same_directory_name_cannot_both_register() {
 
 #[test]
 fn all_without_registered_stacks_explains_how_to_add_one() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.holo()
         .args(["docker", "up", "--all"])
         .assert()
@@ -1689,7 +1709,7 @@ fn a_service_directory_cannot_be_registered_as_a_stack() {
 
 #[test]
 fn a_bad_dir_is_reported_without_registry_hints() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.holo()
         .args(["docker", "--dir", "missing", "ls"])
         .assert()
@@ -2484,7 +2504,7 @@ fn concurrent_env_sets_keep_every_variable() {
 
 #[test]
 fn env_set_and_config_set_at_the_same_time_keep_both() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     let results = fx.run_together(&[
         (&["env", "set", "TUNNEL_TOKEN"], "abc123xyz"),
         (&["config", "set", "hostname", "server-1"], ""),
@@ -2515,7 +2535,7 @@ fn env_set_and_config_set_at_the_same_time_keep_both() {
 
 #[test]
 fn concurrent_stack_adds_register_every_stack() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     let dirs: Vec<String> = (0..10)
         .map(|n| {
             fx.write(&format!("s{n}/core/web/compose.yml"), "services: {}\n");
@@ -2576,7 +2596,7 @@ fn the_lock_file_is_private_and_stays() {
 
 #[test]
 fn a_link_at_the_lock_path_stops_the_change() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     std::os::unix::fs::symlink(fx.path("target"), fx.path(".config.toml.lock")).unwrap();
     fx.holo()
         .args(["config", "set", "hostname", "server-1"])
@@ -3203,7 +3223,6 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
     fs::remove_file(fx.path("fail-quiet")).unwrap();
     fx.holo().args(["docker", "config"]).assert().success();
     let before = generated(&fx);
-    fx.holo().args(["stack", "add"]).assert().success();
     fail_quiet(&fx, "1\n");
     fx.holo()
         .args([

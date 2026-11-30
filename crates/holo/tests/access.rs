@@ -394,7 +394,8 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stack with `core/redis` and `core/dockflare` from the template,
+    /// A stack registered as `stack` with `core/redis` and `core/dockflare`
+    /// from the template,
     /// `public_domain` set, the token stored, and a resolved configuration
     /// with the route's labels.
     fn new() -> Self {
@@ -402,6 +403,11 @@ impl Fixture {
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
         fx.write("stack/core/redis/compose.yml", "services: {}\n");
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path("stack"))
+            .assert()
+            .success();
         fx.holo()
             .args(["config", "set", "public_domain", "example.com"])
             .assert()

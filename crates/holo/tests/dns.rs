@@ -277,8 +277,20 @@ struct Fixture {
 
 impl Fixture {
     /// The stack `media` with `app/plex` and `app/web`, `public_domain`,
-    /// `public_ip` and the token set, and `plex` a direct route.
+    /// `public_ip` and the token set, and `plex` a direct route, registered
+    /// as `media`.
     fn new() -> Self {
+        let fx = Self::unregistered();
+        fx.holo()
+            .args(["stack", "add"])
+            .arg(fx.path("media"))
+            .assert()
+            .success();
+        fx
+    }
+
+    /// [`Fixture::new`] without registering `media`.
+    fn unregistered() -> Self {
         let tmp = TempDir::new().unwrap();
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
@@ -817,7 +829,7 @@ fn down_deletes_the_record_of_a_disabled_service_after_the_stop() {
 
 #[test]
 fn down_all_deletes_the_disabled_records_of_each_stack() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.stack("tools", &["sonarr", "radarr"]);
     fx.resolve("tools", &[("radarr", PLEX)]);
     fx.write("tools/app/sonarr/.disabled", "");
@@ -986,7 +998,7 @@ fn no_zone_warns_and_deploys() {
 
 #[test]
 fn a_moved_service_keeps_its_record_in_either_order() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.stack("tools", &["plex"]);
     fx.resolve("tools", &[("plex", PLEX)]);
     fs::remove_dir_all(fx.path("media/app/plex")).unwrap();
@@ -1036,7 +1048,7 @@ fn up_all_in_order(fx: &Fixture, first: &str, second: &str) {
 
 #[test]
 fn an_unregistered_stack_with_a_registered_name_sends_no_request() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     fx.stack("one/media", &["a"]);
     fx.holo()
         .args(["stack", "add"])
@@ -1112,7 +1124,7 @@ fn down_of_a_stack_without_services_deletes_its_stale_records() {
 
 #[test]
 fn a_long_marker_creates_no_record() {
-    let fx = Fixture::new();
+    let fx = Fixture::unregistered();
     let long = "m".repeat(90);
     fx.stack(&long, &["plex"]);
     fx.resolve(&long, &[("plex", PLEX)]);

@@ -4,7 +4,7 @@ Each numbered group is one commit, and each commit must pass `mise run ci` on it
 
 ## 1. Registered test fixtures
 
-- [ ] 1.1 Make the fixtures of `cli.rs`, `dns.rs`, `images.rs`, `access.rs` and `update.rs` register their stacks by absolute path in their config files, while the tests still run inside the stack (`current_dir` stays). Update what that changes: the expected `holo stack ls` output, the `stack add .` tests, the "no stacks are registered" tests and the `config.toml` assertions. No code change. Verify with `cargo test`. Commit: `test(docker): register the stacks of the test fixtures`.
+- [x] 1.1 Make the fixtures of `cli.rs`, `dns.rs`, `images.rs`, `access.rs` and `update.rs` register their stacks by absolute path in their config files, while the tests still run inside the stack (`current_dir` stays). Update what that changes: the expected `holo stack ls` output, the `stack add .` tests, the "no stacks are registered" tests and the `config.toml` assertions. No code change. Verify with `cargo test`. Commit: `test(docker): register the stacks of the test fixtures`.
 
 ## 2. Services by address
 
