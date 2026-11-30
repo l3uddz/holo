@@ -2312,7 +2312,7 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
     let compose = fx.read("home/holo/infra/caddy/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=caddy version=4 service=caddy "));
+    assert!(compose.starts_with("# holo-template: template=caddy version=5 service=caddy "));
     fx.holo()
         .args(["docker", "ls", "infra"])
         .assert()
@@ -2341,7 +2341,7 @@ fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
             "\n    4. autoheal restarts only containers that have a healthcheck\n",
         ));
     let compose = fx.read("home/holo/infra/autoheal/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=autoheal version=3 service=autoheal "));
+    assert!(compose.starts_with("# holo-template: template=autoheal version=4 service=autoheal "));
     assert!(compose.contains("\n  \"autoheal-socket-proxy\":\n"));
 }
 

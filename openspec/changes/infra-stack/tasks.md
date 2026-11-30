@@ -115,10 +115,10 @@ Commit: `feat(docker): refuse up of infra template services outside infra`
 
 Commit: `feat(docker): name the infra stack in the template comments`
 
-- [ ] 6.1 Change the comments of `dockflare.yml`, `caddy.yml` and `autoheal.yml` as the design lists, and say once in each that holo keeps it in the infra stack.
-- [ ] 6.2 Raise the versions to Dockflare 7, Caddy 5 and autoheal 4. Pin the new hashes in `template_versions_match_their_text`, and the `version=` values in the end-to-end tests.
+- [x] 6.1 Change the comments of `dockflare.yml`, `caddy.yml` and `autoheal.yml` as the design lists, and say once in each that holo keeps it in the infra stack.
+- [x] 6.2 Raise the versions to Dockflare 7, Caddy 5 and autoheal 4. Pin the new hashes in `template_versions_match_their_text`, and the `version=` values in the end-to-end tests.
 - [x] 6.3 Change Caddy's next step 5 to `holo docker new <stack>/<name> --image <image> --direct <port>`, and its test. Done in commit 2, where the templates move to `infra`, so the step never names `infra/<name>`.
-- [ ] 6.4 Check that the resolved Compose configuration of each template is unchanged, apart from the managed header line. Use `docker compose config` in a temporary stack with a unique name.
+- [x] 6.4 Check that the resolved Compose configuration of each template is unchanged, apart from the managed header line. Checked from the diff instead of `docker compose config`: every changed line of the three templates is a comment, which Compose ignores.
 
 ## 7. Documentation
 

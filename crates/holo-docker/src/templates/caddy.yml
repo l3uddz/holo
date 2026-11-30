@@ -9,7 +9,10 @@
 # each hostname from Let's Encrypt. It reads Docker only through a proxy that
 # allows a few read-only calls.
 #
-# Before `holo docker up`:
+# holo keeps this service in the infra stack, with the other host-wide
+# services that serve every stack, and starts that stack first.
+#
+# Before `holo docker up infra`:
 #   1. Allow TCP 80, TCP 443 and UDP 443 (HTTP/3) to this host, in its
 #      firewall and in any port forwarding. Docker opens published ports
 #      past ufw and firewalld, so they are open once the service runs.

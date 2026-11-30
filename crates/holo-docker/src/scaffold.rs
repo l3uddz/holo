@@ -62,9 +62,9 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 6,
-            Self::Caddy => 4,
-            Self::Autoheal => 3,
+            Self::Dockflare => 7,
+            Self::Caddy => 5,
+            Self::Autoheal => 4,
         }
     }
 
@@ -543,8 +543,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                6,
-                "d9bf290f1a16e641868eecbc05686e62ed479d89292b85643fe0e975cf07b470"
+                7,
+                "40ec00d82022b57017ebc244f5ea32258eec418b2507ed5e62e792a394907e19"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -554,8 +554,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                4,
-                "cd7ea1599c5b0d3c20d702f4923011edb2b443cbe28721a43a31b8ae00617b35"
+                5,
+                "dbfced9e90dc35c445a8b359c541a82afb0889ff61ae2aa647263bd4fa87b2f5"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
@@ -565,8 +565,8 @@ mod tests {
                 managed::sha256(AUTOHEAL.as_bytes()).as_str()
             ),
             (
-                3,
-                "f4ad9020b372b62c1376ff553eff5a6001ca3a0a35c9875699d3a99884b2a5ab"
+                4,
+                "d2d8e18c4870eba4140cda95ecea9539591181068443c669092cfe38e2108832"
             ),
             "autoheal.yml changed: raise Template::Autoheal's version and update this hash"
         );

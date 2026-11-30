@@ -7,21 +7,24 @@
 # no containers, and reads Docker only through a proxy that allows a few
 # read-only calls.
 #
-# Before `holo docker up`:
+# holo keeps this service in the infra stack, with the other host-wide
+# services that serve every stack, and starts that stack first.
+#
+# Before `holo docker up infra`:
 #   1. Create a tunnel in the Cloudflare dashboard (Zero Trust > Networks >
 #      Tunnels, connector type cloudflared). Keep its token and its ID.
 #   2. Store them; holo asks for each value without echoing it:
 #        holo env set TUNNEL_TOKEN
 #        holo env set TUNNEL_ID
-#      Until both are stored, `holo docker up`, `config` and `down` stop for
-#      this whole stack with that hint. After removing one, store any value
-#      again before `holo docker down`.
+#      Until both are stored, `holo docker up`, `config` and `down` stop at
+#      the infra stack with that hint. After removing one, store any value
+#      again before `holo docker down infra`.
 #   3. holo config set public_domain <domain>
 #      The UI's route below needs it, so without it `holo docker up`,
-#      `config` and `down` stop for this whole stack.
+#      `config` and `down` stop at the infra stack.
 #   4. Make ${HOLO_DATA_DIR}/__NAME__ writable by uid:gid, also after a
 #      restore: chown -R <uid>:<gid> <data_dir>/__NAME__
-# Then run `holo docker up` and finish the setup wizard right away at
+# Then run `holo docker up infra` and finish the setup wizard right away at
 # http://127.0.0.1:5000 on this host, for example through
 # `ssh -L 5000:127.0.0.1:5000 <host>`. Whoever reaches it first sets up
 # Dockflare, and you type your Cloudflare API token into it. Once it has the
@@ -49,7 +52,7 @@ services:
     # `holo docker access __NAME__ --email <you>`, or set these labels in
     # compose.local.yml. To turn the route off:
     #   holo docker override __NAME__ --label dockflare.enable=false
-    #   holo docker up
+    #   holo docker up infra
     # holo plans no route for it and never puts this service on the tunnel
     # network: Dockflare reads these labels itself, and cloudflared reaches
     # the UI over __NAME___egress.
