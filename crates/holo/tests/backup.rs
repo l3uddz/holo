@@ -898,7 +898,7 @@ fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
         .assert()
         .success()
         .stderr(predicate::str::contains("old data is in"))
-        .stderr(predicate::str::contains("holo docker up"));
+        .stderr(predicate::str::contains("holo docker up").not());
     assert_eq!(
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
         "app data\n"
@@ -1196,7 +1196,9 @@ fn new_host_restore_maps_stack_paths_and_reports_the_target_preferences() {
                 "remap UID 55000 to {uid}, GID 55010 to {gid}"
             )))
             .stderr(predicate::str::contains("sample-secret-value").not())
-            .stderr(predicate::str::contains("run `holo docker up`"))
+            .stderr(predicate::str::contains(
+                "run `holo docker up` when ready to deploy the restored stacks",
+            ))
             .stderr(predicate::str::contains("hostname = example-host"))
             .stderr(predicate::str::contains("public_ip = 192.0.2.10"))
             .stderr(predicate::str::contains("lan_ip = 192.0.2.20"))
@@ -1245,7 +1247,8 @@ fn config_only_skips_identical_files_and_leaves_app_data() {
         .arg("--config")
         .assert()
         .success()
-        .stderr(predicate::str::contains("skip identical"));
+        .stderr(predicate::str::contains("skip identical"))
+        .stderr(predicate::str::contains("holo docker up").not());
     assert_eq!(fs::read(path).unwrap(), config);
     assert_eq!(
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
@@ -1962,6 +1965,11 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
     fs::remove_dir_all(fx.path("data")).unwrap();
     let output = restore(&fx).assert().success();
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    // No container ran, so holo restarted none.
+    assert!(
+        stderr.contains("run `holo docker up` to start alpha, beta"),
+        "{stderr}"
+    );
     for path in ["config/config.toml", "config/env.toml", "stack"] {
         assert!(
             stderr.contains(&format!("skip identical {}", fx.path(path).display())),

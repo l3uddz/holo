@@ -407,6 +407,11 @@ impl<'a> Stopped<'a> {
         Ok(guard)
     }
 
+    /// Whether this guard stops any container.
+    pub(crate) fn any(&self) -> bool {
+        !self.journal.ids.is_empty()
+    }
+
     pub(crate) fn start(&mut self) -> Result<()> {
         if !self.active {
             return Ok(());
