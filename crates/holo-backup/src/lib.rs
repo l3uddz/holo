@@ -1,0 +1,171 @@
+//! Host backup and the container entry point that archives app data.
+
+mod apps;
+mod archive;
+mod config_archive;
+mod extract;
+mod helper;
+mod manifest;
+mod proc;
+mod restore;
+mod rules;
+mod run;
+mod signals;
+mod snapshot;
+mod stops;
+mod verify;
+mod walk;
+
+use std::io::Write as _;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use holo_config::Config;
+
+use crate::extract::{Owner, Remap};
+pub use crate::restore::RestoreArgs;
+
+/// Arguments for `holo backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    #[command(subcommand)]
+    command: BackupCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Back up the config, stacks and app folders.
+    Create {
+        /// Services to back up, as name or stack/name. Defaults to every service.
+        #[arg(value_name = "ADDRESS")]
+        addresses: Vec<String>,
+        /// Read live data without stopping containers or taking a snapshot.
+        #[arg(long)]
+        live: bool,
+        /// Plan a backup without making a run or stopping containers.
+        #[arg(long)]
+        dry_run: bool,
+        /// Exclude a path using a gitignore pattern. Repeat for more patterns.
+        #[arg(long, value_name = "PATTERN")]
+        exclude: Vec<String>,
+    },
+    /// List backup runs, newest first.
+    Ls,
+    /// Check the hashes and compressed archives of a run.
+    Verify {
+        /// Run name, run folder, or latest.
+        #[arg(default_value = "latest")]
+        run: String,
+    },
+}
+
+/// Arguments for holo's internal container entry point.
+#[derive(Debug, Args)]
+pub struct HelperArgs {
+    #[command(subcommand)]
+    command: HelperCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HelperCommand {
+    Archive {
+        source: PathBuf,
+        workers: u32,
+        #[arg(long)]
+        exclude: Vec<String>,
+    },
+    Extract {
+        dest: PathBuf,
+        from_uid: u32,
+        from_gid: u32,
+        to_uid: u32,
+        to_gid: u32,
+    },
+    Exchange {
+        stage: PathBuf,
+        live: PathBuf,
+        old: PathBuf,
+    },
+    Remove {
+        path: PathBuf,
+    },
+}
+
+/// Runs a backup command.
+///
+/// # Errors
+///
+/// Returns an error when the requested operation cannot finish.
+pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
+    match &args.command {
+        BackupCommand::Create {
+            addresses,
+            exclude,
+            live,
+            dry_run,
+        } => run::create(config, version, addresses, exclude, *live, *dry_run),
+        BackupCommand::Ls => verify::ls(config),
+        BackupCommand::Verify { run } => verify::verify(config, run),
+    }
+}
+
+/// Restores host settings, stacks or app data from a backup run.
+///
+/// # Errors
+///
+/// Returns an error when the run, its archives, or a restore operation fails.
+pub fn run_restore(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
+    restore::run(args, config)
+}
+
+/// Runs an operation in the backup helper without loading host preferences.
+///
+/// # Errors
+///
+/// Returns an error when the helper cannot finish its operation.
+pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
+    match args.command {
+        HelperCommand::Archive {
+            source,
+            workers,
+            exclude,
+        } => {
+            let stats = archive::write(
+                &source,
+                workers,
+                &rules::matcher(exclude.iter().map(String::as_str))?,
+                std::io::stdout().lock(),
+            )?;
+            writeln!(
+                std::io::stderr().lock(),
+                "{}{}",
+                helper::RESULT_PREFIX,
+                serde_json::to_string(&stats)?
+            )?;
+        }
+        HelperCommand::Extract {
+            dest,
+            from_uid,
+            from_gid,
+            to_uid,
+            to_gid,
+        } => {
+            let remap = Remap {
+                from: Owner {
+                    uid: from_uid,
+                    gid: from_gid,
+                },
+                to: Owner {
+                    uid: to_uid,
+                    gid: to_gid,
+                },
+            };
+            extract::unpack(std::io::stdin().lock(), &dest, remap)?;
+        }
+        HelperCommand::Exchange { stage, live, old } => extract::exchange(&stage, &live, &old)?,
+        HelperCommand::Remove { path } => extract::remove(&path)?,
+    }
+    Ok(ExitCode::SUCCESS)
+}

@@ -168,7 +168,8 @@ pub(crate) fn is_skipped(name: &str) -> bool {
 /// A lowercase DNS label: 1 to 63 lowercase letters, digits and `-`,
 /// starting and ending with a letter or digit, so `<name>.internal` and
 /// `<name>.<domain>` are valid hostnames.
-pub(crate) fn is_dns_label(name: &str) -> bool {
+#[must_use]
+pub fn is_dns_label(name: &str) -> bool {
     let alphanumeric = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
     (1..=63).contains(&name.len())
         && name.starts_with(alphanumeric)

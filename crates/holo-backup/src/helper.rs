@@ -1,0 +1,331 @@
+use std::ffi::OsString;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use holo_config::Config;
+use sha2::{Digest as _, Sha256};
+use tracing::warn;
+
+use crate::archive::Stats;
+use crate::extract::Remap;
+use crate::restore::Paths;
+use crate::signals::Interrupt;
+use crate::{manifest, proc};
+
+const IMAGE: &str = "holo-helper:empty";
+pub(crate) const RESULT_PREFIX: &str = "holo-helper-result ";
+
+pub(crate) struct Helper<'a> {
+    config: &'a Config,
+    exe: PathBuf,
+    interrupt: &'a Interrupt,
+    next_id: AtomicUsize,
+}
+
+pub(crate) struct Archived {
+    pub sha256: String,
+    pub stats: Stats,
+}
+
+impl<'a> Helper<'a> {
+    pub(crate) fn prepare(config: &'a Config, interrupt: &'a Interrupt) -> Result<Self> {
+        let exe = std::env::current_exe()?
+            .canonicalize()
+            .context("find the holo executable")?;
+        let helper = Self {
+            config,
+            exe,
+            interrupt,
+            next_id: AtomicUsize::new(0),
+        };
+        helper.ensure_image()?;
+        Ok(helper)
+    }
+
+    fn next_name(&self) -> String {
+        // Docker can remove a previous --rm container after its client exits.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        format!("holo-helper-{}-{id}", std::process::id())
+    }
+
+    fn ensure_image(&self) -> Result<()> {
+        if proc::docker(self.config)
+            .args(["image", "inspect", IMAGE])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .context("inspect the backup helper image")?
+            .success()
+        {
+            return Ok(());
+        }
+        let mut child = proc::docker(self.config)
+            .args(["import", "-", IMAGE])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .context("start docker import for the backup helper")?;
+        let written = child
+            .stdin
+            .take()
+            .context("docker import stdin is missing")?
+            .write_all(&[0; 10_240]);
+        let output = child.wait_with_output()?;
+        require_success(&output, "make the backup helper image")?;
+        written.context("send the empty tar to docker import")?;
+        Ok(())
+    }
+
+    fn command(
+        &self,
+        source: &Path,
+        name: &str,
+        caps: &[&str],
+        read_only: bool,
+    ) -> Result<Command> {
+        let mut command = proc::docker(self.config);
+        command
+            .args([
+                "run",
+                "--rm",
+                "-i",
+                "--pull",
+                "never",
+                "--log-driver",
+                "none",
+                "--network",
+                "none",
+                "--read-only",
+                "--user",
+                "0:0",
+                "--cap-drop",
+                "ALL",
+                "--security-opt",
+                "no-new-privileges",
+                "--label",
+                "holo.helper=1",
+                "--name",
+            ])
+            .arg(name);
+        for cap in caps {
+            command.args(["--cap-add", cap]);
+        }
+        command
+            .arg("-v")
+            .arg(mount(source, read_only)?)
+            .arg("-v")
+            .arg(mount(&self.exe, true)?)
+            .arg("--entrypoint")
+            .arg(&self.exe)
+            .args([IMAGE, "__helper"]);
+        Ok(command)
+    }
+
+    pub(crate) fn archive(
+        &self,
+        source: &Path,
+        path: &Path,
+        workers: u32,
+        rules: &[manifest::Rule],
+    ) -> Result<Archived> {
+        let file = manifest::private_file(path)?;
+        let name = self.next_name();
+        let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
+        command
+            .arg("archive")
+            .arg(source)
+            .arg(workers.to_string())
+            .args(
+                rules
+                    .iter()
+                    .map(|rule| format!("--exclude={}", rule.pattern)),
+            )
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, _ticket) = self.interrupt.spawn(&name, &mut command)?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("the backup helper stdout is missing")?;
+        let (output, (sha256, bytes)) = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                let result = save_stream(stdout, &file).and_then(|result| {
+                    file.sync_all()?;
+                    Ok(result)
+                });
+                if result.is_err() {
+                    let _ = proc::docker_output(self.config, ["kill", &name]);
+                }
+                result
+            });
+            let output = child.wait_with_output();
+            let received = writer
+                .join()
+                .map_err(|_| anyhow::anyhow!("archive writer failed"))??;
+            Ok::<_, anyhow::Error>((output?, received))
+        })?;
+        self.interrupt.check()?;
+        let stats = result(&output, bytes)?;
+        Ok(Archived { sha256, stats })
+    }
+
+    pub(crate) fn extract(&self, data: &Path, dest: &Path, file: File, remap: Remap) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.command(
+            data,
+            &name,
+            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
+            false,
+        )?;
+        command
+            .arg("extract")
+            .arg(dest)
+            .args([
+                remap.from.uid.to_string(),
+                remap.from.gid.to_string(),
+                remap.to.uid.to_string(),
+                remap.to.gid.to_string(),
+            ])
+            .stdin(Stdio::from(file));
+        self.run_restore_helper(&name, &mut command, "extract app archive")
+    }
+
+    pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command
+            .arg("exchange")
+            .args([&paths.stage, &paths.live, &paths.old])
+            .stdin(Stdio::null());
+        self.run_restore_helper(&name, &mut command, "exchange app folders")
+    }
+
+    pub(crate) fn remove(&self, data: &Path, path: &Path) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command.arg("remove").arg(path).stdin(Stdio::null());
+        self.run_restore_helper(&name, &mut command, "remove the old app folder")
+    }
+
+    fn run_restore_helper(&self, name: &str, command: &mut Command, operation: &str) -> Result<()> {
+        command.stdout(Stdio::null()).stderr(Stdio::piped());
+        let (child, _ticket) = self.interrupt.spawn(name, command)?;
+        let output = child.wait_with_output()?;
+        self.interrupt.check()?;
+        require_success(&output, operation)
+    }
+}
+
+fn mount(path: &Path, readonly: bool) -> Result<OsString> {
+    ensure!(
+        !path.as_os_str().as_encoded_bytes().contains(&b':'),
+        "cannot bind a path containing ':'"
+    );
+    let mut mount = path.as_os_str().to_owned();
+    mount.push(":");
+    mount.push(path);
+    if readonly {
+        mount.push(":ro");
+    }
+    Ok(mount)
+}
+
+fn save_stream(input: impl io::Read, file: &File) -> Result<(String, u64)> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HOLO_TEST_ARCHIVE_ENOSPC").is_some_and(|value| value == "1") {
+        return hash_copy(input, File::options().write(true).open("/dev/full")?);
+    }
+    hash_copy(input, file)
+}
+
+pub(crate) fn hash_copy(
+    mut input: impl io::Read,
+    mut file: impl io::Write,
+) -> Result<(String, u64)> {
+    let mut sha = Sha256::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut bytes = 0;
+    loop {
+        let read = input.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        sha.update(&buffer[..read]);
+        file.write_all(&buffer[..read])?;
+        bytes += read as u64;
+    }
+    Ok((hex(&sha.finalize()), bytes))
+}
+
+fn result(output: &Output, bytes: u64) -> Result<Stats> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    require_success(output, "the backup helper")?;
+    let mut lines = stderr.lines();
+    let result = lines
+        .next_back()
+        .and_then(|line| line.strip_prefix(RESULT_PREFIX))
+        .context("the backup helper did not report a result")?;
+    for line in lines {
+        warn!("{}", without_icon(line));
+    }
+    let stats: Stats = serde_json::from_str(result).context("invalid backup helper result")?;
+    ensure!(
+        stats.bytes == bytes,
+        "the backup helper reported {} bytes but sent {bytes}",
+        stats.bytes
+    );
+    Ok(stats)
+}
+
+/// The helper logs with holo's icons too; the host adds its own.
+fn without_icon(line: &str) -> &str {
+    ["! ", "· ", "→ ", "✓ ", "✗ "]
+        .iter()
+        .find_map(|icon| line.strip_prefix(icon))
+        .unwrap_or(line)
+}
+
+fn require_success(output: &Output, operation: &str) -> Result<()> {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(255)
+        && stderr.contains("exec ")
+        && stderr.contains("no such file or directory")
+    {
+        bail!("the backup helper could not run holo; use the static release binary");
+    }
+    ensure!(
+        output.status.success(),
+        "{operation} failed ({}): {}",
+        output.status,
+        stderr.trim()
+    );
+    Ok(())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let mut text = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(text, "{byte:02x}");
+    }
+    text
+}
+
+pub(crate) fn sweep(config: &Config) -> Result<()> {
+    let ids = proc::docker_output(config, ["ps", "-q", "--filter", "label=holo.helper=1"])?;
+    for id in ids.split_whitespace() {
+        ensure!(
+            id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid stale helper ID"
+        );
+        holo_log::note!("removing stale backup helper {id}");
+        proc::docker_output(config, ["kill", id])?;
+    }
+    Ok(())
+}

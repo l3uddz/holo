@@ -10,7 +10,7 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
-use crate::key::{Key, is_simple_name};
+use crate::key::Key;
 use crate::save;
 
 /// Table of registered stacks.
@@ -112,7 +112,7 @@ pub(crate) fn check_unique(
 /// Checks a stack registration: a simple name and an absolute UTF-8 path.
 pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
     ensure!(
-        is_simple_name(name),
+        crate::is_stack_name(name),
         "stack name `{name}` must start with a letter or digit and contain only letters, \
          digits, '_', '.' and '-'"
     );

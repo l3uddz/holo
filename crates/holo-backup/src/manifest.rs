@@ -1,0 +1,409 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write as _};
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::{Config, Key, Source};
+use serde::{Deserialize, Serialize};
+
+pub(crate) const CONFIG_ARCHIVE: &str = "holo.tar.zst";
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Manifest {
+    pub format: u32,
+    pub version: String,
+    pub time: String,
+    pub host: String,
+    pub data_dir: PathBuf,
+    pub stacks_dir: Option<PathBuf>,
+    pub default_stacks_dir: bool,
+    pub uid: u32,
+    pub gid: u32,
+    pub stacks: Vec<Stack>,
+    pub archives: Vec<Archive>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Stack {
+    pub name: String,
+    pub path: PathBuf,
+    pub relative: Option<PathBuf>,
+    pub labels_unread: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct Archive {
+    pub kind: Kind,
+    pub name: String,
+    pub stack: Option<String>,
+    pub mode: String,
+    pub sha256: Option<String>,
+    pub size: u64,
+    pub bytes_read: u64,
+    pub files: u64,
+    #[serde(default)]
+    pub warnings: u64,
+    pub rules: Vec<Rule>,
+    pub skipped: Vec<PathBuf>,
+    pub status: Status,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct Rule {
+    pub pattern: String,
+    pub source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Kind {
+    Config,
+    App,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Status {
+    Complete,
+    Failed,
+}
+
+impl Manifest {
+    pub(crate) fn new(config: &Config, version: &str, time: String) -> Self {
+        let stacks_dir = config.stacks_dir();
+        let stacks = config
+            .stacks()
+            .iter()
+            .map(|(name, path)| Stack {
+                name: name.clone(),
+                path: path.clone(),
+                relative: stacks_dir
+                    .as_ref()
+                    .and_then(|dir| path.strip_prefix(dir).ok())
+                    .map(Path::to_path_buf),
+                labels_unread: false,
+            })
+            .collect();
+        let host = config.get(Key::Hostname).map_or_else(
+            || {
+                fs::read_to_string("/proc/sys/kernel/hostname")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned()
+            },
+            str::to_owned,
+        );
+        let uid = owner(config, Key::Uid, rustix::process::geteuid().as_raw());
+        let gid = owner(config, Key::Gid, rustix::process::getegid().as_raw());
+        Self {
+            format: 1,
+            version: version.to_owned(),
+            time,
+            host,
+            data_dir: config.data_dir(),
+            stacks_dir,
+            default_stacks_dir: config.source(Key::StacksDir) == Some(Source::Default),
+            uid,
+            gid,
+            stacks,
+            archives: Vec::new(),
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut names = BTreeSet::new();
+        for archive in &self.archives {
+            ensure!(
+                holo_docker::is_dns_label(&archive.name),
+                "invalid archive name"
+            );
+            if archive.kind == Kind::App {
+                ensure!(
+                    names.insert(&archive.name),
+                    "duplicate app archive {}",
+                    archive.name
+                );
+            }
+        }
+        for stack in &self.stacks {
+            ensure!(
+                holo_config::is_stack_name(&stack.name),
+                "invalid stack name"
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn read(dir: &Path) -> Result<Self> {
+        #[derive(Deserialize)]
+        struct Format {
+            format: u32,
+        }
+        let path = dir.join("manifest.toml");
+        let input =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        let format: Format =
+            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+        ensure!(
+            format.format <= 1,
+            "a newer holo wrote this run (format {})",
+            format.format
+        );
+        ensure!(
+            format.format == 1,
+            "unsupported run format {}",
+            format.format
+        );
+        let manifest: Self =
+            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+}
+
+fn owner(config: &Config, key: Key, fallback: u32) -> u32 {
+    config
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(fallback)
+}
+
+impl Archive {
+    pub(crate) fn new(kind: Kind, name: String, stack: Option<String>, mode: &str) -> Self {
+        Self {
+            kind,
+            name,
+            stack,
+            mode: mode.to_owned(),
+            sha256: None,
+            size: 0,
+            bytes_read: 0,
+            files: 0,
+            warnings: 0,
+            rules: Vec::new(),
+            skipped: Vec::new(),
+            status: Status::Complete,
+            error: None,
+        }
+    }
+}
+
+pub(crate) struct Run {
+    pub partial: PathBuf,
+    final_path: PathBuf,
+}
+
+impl Run {
+    pub(crate) fn start(base: &Path, time: &str) -> Result<Self> {
+        let final_path = base.join(time);
+        let partial = base.join(format!("{time}.partial"));
+        ensure!(
+            !final_path.try_exists()?,
+            "backup run {time} already exists; try again in a second"
+        );
+        private_dir(&partial)?;
+        private_dir(&partial.join("apps"))?;
+        Ok(Self {
+            partial,
+            final_path,
+        })
+    }
+
+    pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
+        let mut file = private_file(&self.partial.join("manifest.toml"))?;
+        manifest.validate()?;
+        file.write_all(toml::to_string(manifest)?.as_bytes())?;
+        file.sync_all()?;
+        Manifest::read(&self.partial)?;
+        File::open(self.partial.join("apps"))?.sync_all()?;
+        File::open(&self.partial)?.sync_all()?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &self.partial,
+            rustix::fs::CWD,
+            &self.final_path,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )
+        .context("publish the backup run")?;
+        if let Some(parent) = self.final_path.parent() {
+            File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn private_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("create {}", path.display()))
+}
+
+pub(crate) fn private_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .mode(0o600)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))
+}
+
+pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
+    let path = config
+        .backup_dir()
+        .context("set backup_dir with `holo config set backup_dir <path>`")?;
+    let dir = existing_prefix(&path)?;
+    let config_dir = config
+        .path()
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let protected = [
+        ("data_dir", config.data_dir()),
+        ("the config folder", config_dir.to_path_buf()),
+    ]
+    .into_iter()
+    .chain(
+        config
+            .stacks()
+            .values()
+            .cloned()
+            .map(|root| ("a registered stack", root)),
+    );
+    for (name, root) in protected {
+        ensure!(
+            !dir.starts_with(existing_prefix(&root)?),
+            "backup_dir {} is inside {name} ({})",
+            dir.display(),
+            root.display()
+        );
+    }
+    Ok(dir)
+}
+
+/// Resolves existing ancestors too, so a folder that doesn't exist yet
+/// cannot bypass the containment check through a symlink at its parent.
+pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(real) => Ok(real),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            let parent = path
+                .parent()
+                .filter(|path| !path.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            let name = path
+                .file_name()
+                .with_context(|| format!("resolve {}", path.display()))?;
+            // A dangling link may become valid later, so refuse it.
+            ensure!(
+                !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()),
+                "{} is a dangling link",
+                path.display()
+            );
+            Ok(existing_prefix(parent)?.join(name))
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                "cannot resolve {}: {err}; using the original path",
+                path.display()
+            );
+            Ok(path.to_path_buf())
+        }
+        Err(err) => Err(err).with_context(|| format!("resolve {}", path.display())),
+    }
+}
+
+pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .with_context(|| format!("create backup_dir {}", path.display()))
+}
+
+pub(crate) fn is_timestamp(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit)
+}
+
+pub(crate) fn now() -> Result<String> {
+    Ok(timestamp(
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),
+    ))
+}
+
+pub(crate) fn timestamp(seconds: u64) -> String {
+    let (year, month, day) = civil_date(seconds / 86_400);
+    let hour = seconds / 3_600 % 24;
+    let minute = seconds / 60 % 60;
+    let second = seconds % 60;
+    format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
+}
+
+fn civil_date(days: u64) -> (u64, u64, u64) {
+    // Shift to a March-based Gregorian year, then work in 400-year eras.
+    let days = days + 719_468;
+    let era = days / 146_097;
+    let doe = days % 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (
+        era * 400 + yoe + u64::from(month <= 2),
+        month,
+        doy - (153 * mp + 2) / 5 + 1,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn formats_utc_dates_and_leap_days() {
+        assert_eq!(timestamp(0), "19700101T000000Z");
+        assert_eq!(timestamp(1_709_210_576), "20240229T124256Z");
+    }
+
+    #[test]
+    fn reads_its_own_manifest_and_refuses_future_and_unsafe_names() {
+        let dir = tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0));
+        let path = dir.path().join("manifest.toml");
+        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+        assert_eq!(Manifest::read(dir.path()).unwrap().time, manifest.time);
+        fs::write(&path, "format = 2\n").unwrap();
+        assert!(
+            Manifest::read(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("newer holo")
+        );
+        manifest.archives.push(Archive::new(
+            Kind::App,
+            "../invalid".to_owned(),
+            None,
+            "live",
+        ));
+        fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
+        assert!(
+            Manifest::read(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("invalid archive name")
+        );
+    }
+}

@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, ensure};
-use holo_config::Config;
+use holo_config::{BackupLock, Config};
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
 use tracing::{debug, error, warn};
@@ -63,6 +63,10 @@ fn decide(release: &Release, installed: Version) -> Outcome {
 /// rewrites edited template files. Returns 1 when any plugin or template
 /// file failed.
 pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> Result<ExitCode> {
+    // The lock closes on exec. The new binary takes it again before resuming.
+    let _lock = (!check)
+        .then(|| BackupLock::take(config.path()))
+        .transpose()?;
     release::check_target()?;
     let installed =
         Version::parse(version).with_context(|| format!("invalid holo version `{version}`"))?;

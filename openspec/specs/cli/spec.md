@@ -8,7 +8,7 @@ Define how the `holo` binary dispatches commands, reports progress, and runs ext
 
 ### Requirement: Built-in commands and plugins
 
-holo SHALL provide the built-in commands `config`, `docker`, `env`, `plugin`, `stack`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments: the managed plugin when one is installed with that name, else the program from `PATH`. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
+holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments: the managed plugin when one is installed with that name, else the program from `PATH`. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
 
 #### Scenario: Plugin receives its arguments
 
@@ -38,6 +38,12 @@ holo SHALL provide the built-in commands `config`, `docker`, `env`, `plugin`, `s
 - **GIVEN** an executable `holo-update` on `PATH`
 - **WHEN** the user runs `holo update --check`
 - **THEN** holo runs its built-in `update`, not `holo-update`
+
+#### Scenario: Built-in backup
+
+- **GIVEN** an executable `holo-backup` on `PATH`
+- **WHEN** the user runs `holo backup ls`
+- **THEN** holo runs its built-in `backup`, not `holo-backup`
 
 ### Requirement: Safe plugin names
 
@@ -170,3 +176,12 @@ When holo shows the output of a command it runs, such as `docker compose pull`, 
 
 - **WHEN** a command's output ends without a newline
 - **THEN** holo still writes that last line, indented, followed by a newline
+
+### Requirement: Hidden helper command
+
+holo SHALL keep the hidden command `__helper`, which only holo's backup helper container runs. It SHALL not appear in help, and SHALL run without reading the config file. A plugin SHALL not be able to take its name.
+
+#### Scenario: Not in help
+
+- **WHEN** the user runs `holo --help`
+- **THEN** the help lists `backup` and `restore`, and doesn't list `__helper`

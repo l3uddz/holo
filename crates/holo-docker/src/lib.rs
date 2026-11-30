@@ -34,6 +34,7 @@ mod stack;
 mod stacks;
 mod target;
 mod upgrade;
+pub mod view;
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -44,6 +45,7 @@ use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::{debug, warn};
 
+pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 

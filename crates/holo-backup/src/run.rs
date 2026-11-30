@@ -1,0 +1,469 @@
+use std::collections::BTreeSet;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context as _, Result};
+use holo_config::{BackupLock, Config};
+use holo_log::{detail, done, note, step};
+use tracing::warn;
+
+use crate::apps::{App, Plan};
+use crate::config_archive;
+use crate::helper::{self, Helper};
+use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
+use crate::signals::Interrupt;
+use crate::snapshot::{Host, Snapshot};
+use crate::stops::{self, Containers, Stopped};
+use crate::verify;
+
+pub(crate) fn create(
+    config: &Config,
+    version: &str,
+    addresses: &[String],
+    exclude: &[String],
+    live: bool,
+    dry_run: bool,
+) -> Result<ExitCode> {
+    let _lock = BackupLock::take(config.path())?;
+    let host = prepare(config, dry_run)?;
+    let base = manifest::backup_dir(config)?;
+    let plan = Plan::load(config, host.data(), addresses, exclude)?;
+    if dry_run {
+        return preview(config, version, &base, plan, &host, live);
+    }
+    let interrupt = Interrupt::new(config)?;
+    let result = execute(config, version, &base, plan, &host, live, &interrupt);
+    if interrupt.cancelled() {
+        note!("backup interrupted");
+        Ok(ExitCode::from(130))
+    } else {
+        result
+    }
+}
+
+pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
+    if !dry_run {
+        stops::recover(config)?;
+        helper::sweep(config)?;
+    }
+    let host = Host::read(&config.data_dir())?;
+    host.sweep(dry_run)?;
+    Ok(host)
+}
+
+fn execute(
+    config: &Config,
+    version: &str,
+    base: &Path,
+    plan: Plan,
+    host: &Host,
+    live: bool,
+    interrupt: &Interrupt,
+) -> Result<ExitCode> {
+    let mut manifest = Manifest::new(config, version, manifest::now()?);
+    let apps = plan.resolve(config, &mut manifest)?;
+    interrupt.check()?;
+    manifest::create_backup_dir(base)?;
+    let run = Run::start(base, &manifest.time)?;
+    step!("archiving the config and stacks");
+    manifest
+        .archives
+        .push(config_archive::write(config, &run.partial)?);
+    interrupt.check()?;
+    let mut snapshot = take_snapshot(host, live, apps.is_empty(), &manifest.time);
+    let backup = Backup {
+        config,
+        interrupt,
+        host,
+        run: &run,
+    };
+    backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
+    let delete_failed = snapshot.as_mut().is_some_and(|snapshot| {
+        if let Err(err) = snapshot.clean() {
+            warn!("{err:#}");
+            true
+        } else {
+            false
+        }
+    });
+    interrupt.check()?;
+    let failed = delete_failed
+        || manifest
+            .archives
+            .iter()
+            .any(|archive| archive.status == Status::Failed);
+    run.finish(&manifest)?;
+    if failed {
+        warn!("backup run {} finished with failures", manifest.time);
+        Ok(ExitCode::FAILURE)
+    } else {
+        done!("backup run {}", manifest.time);
+        Ok(ExitCode::SUCCESS)
+    }
+}
+
+fn take_snapshot(host: &Host, live: bool, no_apps: bool, time: &str) -> Option<Snapshot> {
+    if live || no_apps {
+        return None;
+    }
+    match host.eligible() {
+        Ok(()) => Snapshot::take(host.data(), time),
+        Err(reason) => {
+            note!("no snapshot: {reason}; stopping per app instead");
+            None
+        }
+    }
+}
+
+struct Backup<'a> {
+    config: &'a Config,
+    interrupt: &'a Interrupt,
+    host: &'a Host,
+    run: &'a Run,
+}
+
+impl Backup<'_> {
+    fn write_apps(
+        &self,
+        apps: &[App],
+        live: bool,
+        snapshot: Option<&Snapshot>,
+        manifest: &mut Manifest,
+    ) -> Result<()> {
+        if apps.is_empty() {
+            return Ok(());
+        }
+        let helper = Helper::prepare(self.config, self.interrupt)?;
+        let jobs: Vec<_> = apps
+            .iter()
+            .map(|app| {
+                let mode = if live {
+                    "live"
+                } else {
+                    mode_for(self.host, &app.source, snapshot.is_some())?
+                };
+                let source = snapshot.filter(|_| mode == "snapshot").map_or_else(
+                    || app.source.clone(),
+                    |snapshot| snapshot.app_source(&app.name),
+                );
+                Ok::<_, anyhow::Error>(Job { app, mode, source })
+            })
+            .collect::<Result<_>>()?;
+        let threads = cpu_count();
+        let width = if threads >= 4 { 3 } else { 1 };
+        let mut warned = BTreeSet::new();
+        for group in jobs.chunk_by(|a, b| a.stops() == b.stops()) {
+            if group.first().is_some_and(Job::stops) {
+                self.stopped(&helper, group, manifest, &mut warned)?;
+            } else {
+                self.parallel(&helper, group, width, manifest)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn stopped(
+        &self,
+        helper: &Helper<'_>,
+        jobs: &[Job<'_>],
+        manifest: &mut Manifest,
+        warned: &mut BTreeSet<String>,
+    ) -> Result<()> {
+        for job in jobs {
+            self.interrupt.check()?;
+            let stopped = self.stop(job, warned);
+            self.interrupt.check()?;
+            let archive = match stopped {
+                Ok(mut guard) => {
+                    let result = job.archive(helper, &self.run.partial, workers(1));
+                    guard.start()?;
+                    result?
+                }
+                // The guard restarted what it stopped. If that failed, its
+                // journal remains, and the run must end as it does above.
+                Err(err) if stops::pending(self.config) => {
+                    return Err(err)
+                        .context("containers stopped for this app could not all be started again");
+                }
+                Err(err) => {
+                    let mut archive = job.record();
+                    record_failure(&job.app.name, &mut archive, &err);
+                    archive
+                }
+            };
+            manifest.archives.push(archive);
+        }
+        Ok(())
+    }
+
+    fn stop(&self, job: &Job<'_>, warned: &mut BTreeSet<String>) -> Result<Stopped<'_>> {
+        let ids =
+            Containers::read(self.config)?.for_backup(&job.app.source, self.host.data(), warned)?;
+        Stopped::stop(self.config, &job.app.name, ids, self.interrupt)
+    }
+
+    fn parallel(
+        &self,
+        helper: &Helper<'_>,
+        jobs: &[Job<'_>],
+        width: usize,
+        manifest: &mut Manifest,
+    ) -> Result<()> {
+        for batch in jobs.chunks(width) {
+            self.interrupt.check()?;
+            let workers = workers(batch.len());
+            let results = std::thread::scope(|scope| {
+                batch
+                    .iter()
+                    .map(|job| {
+                        scope.spawn(move || {
+                            let result = job.archive(helper, &self.run.partial, workers);
+                            if result.as_ref().is_err_and(storage_full) {
+                                self.interrupt.abort_helpers(self.config);
+                            }
+                            result
+                        })
+                    })
+                    .collect::<Vec<_>>()
+                    .into_iter()
+                    .map(|job| {
+                        job.join()
+                            .map_err(|_| anyhow::anyhow!("archive worker failed"))?
+                    })
+                    .collect::<Vec<_>>()
+            });
+            // A worker cancelled by a full filesystem may finish before the
+            // writer that reported it. Keep the original cause.
+            let mut failure = None;
+            for result in results {
+                match result {
+                    Ok(archive) => manifest.archives.push(archive),
+                    Err(err) if storage_full(&err) => return Err(err),
+                    Err(err) => {
+                        failure.get_or_insert(err);
+                    }
+                }
+            }
+            if let Some(err) = failure {
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+}
+
+struct Job<'a> {
+    app: &'a App,
+    mode: &'static str,
+    source: PathBuf,
+}
+
+impl Job<'_> {
+    fn stops(&self) -> bool {
+        self.mode == "stopped"
+    }
+
+    fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
+        archive(helper, dir, self.app, &self.source, self.record(), workers)
+    }
+
+    fn record(&self) -> Archive {
+        let mut archive = Archive::new(
+            Kind::App,
+            self.app.name.clone(),
+            Some(self.app.stack.clone()),
+            self.mode,
+        );
+        archive.rules.clone_from(&self.app.rules.exclude);
+        archive
+    }
+}
+
+fn mode_for(host: &Host, path: &Path, snapshot: bool) -> Result<&'static str> {
+    if snapshot {
+        if !host.has_app_root(path)? {
+            return Ok("snapshot");
+        }
+        note!(
+            "{} has its own subvolume or mount; stopping the app",
+            path.display()
+        );
+    }
+    Ok("stopped")
+}
+
+fn cpu_count() -> usize {
+    std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+fn workers(helpers: usize) -> u32 {
+    u32::try_from((cpu_count() / helpers).clamp(1, 64)).unwrap_or(64)
+}
+
+fn preview(
+    config: &Config,
+    version: &str,
+    base: &Path,
+    plan: Plan,
+    host: &Host,
+    live: bool,
+) -> Result<ExitCode> {
+    let mut manifest = Manifest::new(config, version, manifest::now()?);
+    let apps = plan.resolve(config, &mut manifest)?;
+    let snapshot = preview_mode(host, live);
+    note!(
+        "{} bytes free at {}",
+        verify::free_space(base)?,
+        base.display()
+    );
+    let jobs = apps
+        .iter()
+        .map(|app| {
+            let mode = if live {
+                "live"
+            } else {
+                mode_for(host, &app.source, snapshot)?
+            };
+            Ok::<_, anyhow::Error>((app, mode))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let containers = jobs
+        .iter()
+        .any(|(_, mode)| *mode == "stopped")
+        .then(|| Containers::read(config))
+        .transpose()?;
+    let mut warned = BTreeSet::new();
+    for (app, mode) in jobs {
+        note!("{} ({mode}): {}", app.name, app.source.display());
+        for rule in &app.rules.exclude {
+            detail!("exclude {} from {}", rule.pattern, rule.source);
+        }
+        if let Some(containers) = containers.as_ref().filter(|_| mode == "stopped") {
+            for id in containers
+                .for_backup(&app.source, host.data(), &mut warned)?
+                .iter()
+                .rev()
+            {
+                detail!("stop container {id}");
+            }
+        }
+    }
+    Ok(preview_status(&manifest))
+}
+
+fn preview_status(manifest: &Manifest) -> ExitCode {
+    if manifest
+        .archives
+        .iter()
+        .any(|archive| archive.status == Status::Failed)
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+fn preview_mode(host: &Host, live: bool) -> bool {
+    if live {
+        note!("would read live data because --live was given");
+        return false;
+    }
+    match host.eligible() {
+        Ok(()) => {
+            note!("would take one read-only btrfs snapshot");
+            true
+        }
+        Err(reason) => {
+            note!("would stop containers per app: {reason}");
+            false
+        }
+    }
+}
+
+fn archive(
+    helper: &Helper<'_>,
+    dir: &Path,
+    app: &App,
+    source: &Path,
+    mut archive: Archive,
+    workers: u32,
+) -> Result<Archive> {
+    step!("archiving {} ({})", app.name, archive.mode);
+    let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
+    match helper.archive(source, &path, workers, &app.rules.exclude) {
+        Ok(result) => {
+            archive.sha256 = Some(result.sha256);
+            archive.size = result.stats.bytes;
+            archive.bytes_read = result.stats.bytes_read;
+            archive.files = result.stats.files;
+            archive.warnings = result.stats.warnings;
+            done!("archived {} ({} bytes)", app.name, archive.size);
+        }
+        Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
+    }
+    Ok(archive)
+}
+
+fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error) -> Result<()> {
+    if storage_full(&err) {
+        return Err(err).context("the backup disk is full");
+    }
+    if path.try_exists()? {
+        fs::remove_file(path)?;
+    }
+    record_failure(name, archive, &err);
+    Ok(())
+}
+
+fn record_failure(name: &str, archive: &mut Archive, err: &anyhow::Error) {
+    warn!("app {name} failed: {err:#}");
+    archive.status = Status::Failed;
+    archive.error = Some(format!("{err:#}"));
+}
+
+fn storage_full(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|err| err.kind() == ErrorKind::StorageFull)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FullDisk;
+
+    impl std::io::Write for FullDisk {
+        fn write(&mut self, _buffer: &[u8]) -> std::io::Result<usize> {
+            Err(ErrorKind::StorageFull.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn storage_full_stops_the_run_with_its_partial_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = Run::start(dir.path(), "20260301T000000Z").unwrap();
+        let path = run.partial.join("apps/alpha.tar.zst");
+        fs::write(&path, "partial data").unwrap();
+        let name = "alpha";
+        let mut archive = Archive::new(
+            Kind::App,
+            name.to_owned(),
+            Some("media".to_owned()),
+            "stopped",
+        );
+        let err = helper::hash_copy(b"data".as_slice(), FullDisk).unwrap_err();
+        let err = app_failed(name, &path, &mut archive, err).unwrap_err();
+        assert!(err.to_string().contains("backup disk is full"));
+        assert!(path.exists());
+        assert!(!dir.path().join("20260301T000000Z").exists());
+    }
+}

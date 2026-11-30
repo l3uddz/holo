@@ -1,0 +1,161 @@
+## ADDED Requirements
+
+### Requirement: Restore a run
+
+`holo restore <run> [<address>…]` SHALL accept `latest`, a run name, or a run folder path. By default it SHALL restore config and stacks, then completed apps in name order. `--apps` SHALL restore only completed apps, `--config` only config and stacks, and addresses only the named apps. With no address, any failed app in scope SHALL produce a warning and exit status 1 after the rest restore. holo SHALL never run `up` and SHALL end with a `holo docker up` hint.
+
+#### Scenario: One app
+
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo restores only `/opt/plex` from the newest complete run and leaves the config and every other app alone
+
+#### Scenario: Whole run
+
+- **WHEN** the user runs `holo restore 20261130T193000Z`
+- **THEN** holo restores the config and stacks, then every app in that run, and ends with a hint to run `holo docker up`
+
+### Requirement: Checks before any change
+
+Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots, mount points, or contain mount points. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.
+
+#### Scenario: Damaged archive
+
+- **GIVEN** `apps/plex.tar.zst` doesn't match its SHA-256
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo fails, names the archive, and changes nothing
+
+#### Scenario: Not enough room
+
+- **GIVEN** `data_dir` has less free space than the apps hold
+- **WHEN** the user runs `holo restore latest`
+- **THEN** holo fails with the space needed and free, and changes nothing
+
+#### Scenario: App that failed in the run
+
+- **GIVEN** `plex` failed in the newest run
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo fails, names `plex` and the run, and changes nothing
+
+#### Scenario: Whole run with a failed app
+
+- **GIVEN** the run contains a completed archive for `caddy` and a failed archive for `plex`
+- **WHEN** the user runs `holo restore latest`
+- **THEN** holo restores the configuration, stacks and `caddy`, warns that it skipped `plex`, and exits with 1
+
+#### Scenario: App not in the run
+
+- **WHEN** the user runs `holo restore latest nope`
+- **THEN** holo fails, names `nope`, and changes nothing
+
+### Requirement: Restore an app
+
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs, with recorded owners, modes, exact times, extended attributes and ACLs, the app folder's own included. It SHALL skip the `security.selinux` attribute. It SHALL then stop the containers that bind the folder or a path in it and their namespace dependents, swap both folders in one atomic exchange, keep the old one as `.<name>.replaced-<time>`, and start the containers. A failed unpack SHALL change nothing else.
+
+#### Scenario: App restored
+
+- **GIVEN** the running container `plex` binds `/opt/plex/config`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** `/opt/plex` holds the archived files, the old folder is `/opt/.plex.replaced-<time>`, and `plex` runs again
+
+#### Scenario: No folder yet
+
+- **GIVEN** a new host without `/opt/plex`
+- **WHEN** the user restores `plex`
+- **THEN** holo moves the unpacked folder to `/opt/plex` and stops no container
+
+#### Scenario: App folder is a mount point
+
+- **GIVEN** `/opt/plex` is a mount point or a btrfs subvolume root
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo fails before any change and says it can't swap that folder
+
+#### Scenario: Top folder keeps its owner
+
+- **GIVEN** `/opt/dockflare` was owned by uid 1000 with mode 2750 when backed up
+- **WHEN** the user restores `dockflare`
+- **THEN** `/opt/dockflare` is owned by uid 1000 with mode 2750
+
+#### Scenario: Killed during a restore
+
+- **GIVEN** holo was killed while it restored `plex`
+- **WHEN** the user next runs `holo backup create` or `holo restore`
+- **THEN** holo starts the containers it had stopped, and notes each `.plex.restore-*` and `.plex.replaced-*` folder without deleting it
+
+### Requirement: Owners on another host
+
+holo SHALL restore owners as recorded, except that when the target owner differs from the run's recorded owner, it SHALL give the target UID to files of the recorded UID and the target GID to files of the recorded GID, with a note. The target is the current config's `uid` and `gid`, else the restoring user's IDs. A config restored in the same command SHALL get the target `uid` and `gid`.
+
+#### Scenario: New host with another UID
+
+- **GIVEN** a run from a host with `uid` 1000 and `gid` 1000, and a new host where the restoring user is 1001:1001 and no config exists
+- **WHEN** the user runs `holo restore <run>`
+- **THEN** files owned by 1000:1000 belong to 1001:1001, root-owned files stay root's, and the restored config has `uid` 1001 and `gid` 1001
+
+#### Scenario: Same owner
+
+- **GIVEN** the target owner matches the run's owner
+- **WHEN** the user restores an app
+- **THEN** every file keeps its recorded owner and holo notes no mapping
+
+### Requirement: Old data kept aside
+
+holo SHALL keep the replaced folder as `<data_dir>/.<name>.replaced-<time>` and name it in a note. With `--discard-old`, holo SHALL delete it after the containers run again.
+
+#### Scenario: Discard the old copy
+
+- **WHEN** the user runs `holo restore latest plex --discard-old`
+- **THEN** no `.plex.replaced-*` folder is left after the restore
+
+### Requirement: Restore the config and stacks
+
+holo SHALL write the archived config file to the current config path and `env.toml` next to it, mode 0600, after it parses them as a config. It SHALL write each stack's files to its recorded path and restore the archived folder modes. When a stack was under the default `stacks_dir` of the backed-up host and the restored config sets no `stacks_dir`, holo SHALL put it under the current default `stacks_dir` and register that path.
+
+#### Scenario: New host with another home folder
+
+- **GIVEN** a run from a host where `HOME=/home/alice`, with the stack `media` at `/home/alice/holo/media` and no `stacks_dir` set, and a new host with `HOME=/home/bob` and no config file
+- **WHEN** the user runs `holo restore <run>` on the new host
+- **THEN** holo writes the config, writes `media` to `/home/bob/holo/media`, and registers it there
+
+### Requirement: Existing config and stacks
+
+holo SHALL skip identical config files and stack folders, ignoring skipped archive entries and unreadable live entries in stack comparisons. To replace a different file or stack, holo SHALL require `--overwrite-config` and first rename the old copy to `<path>.replaced-<time>`. If an identical config file needs only new target owner IDs, holo SHALL keep the old file aside and write the IDs.
+
+#### Scenario: Different config
+
+- **GIVEN** a config file that differs from the archived one
+- **WHEN** the user runs `holo restore latest`
+- **THEN** holo fails before any change and names `--overwrite-config`
+
+#### Scenario: Same host after data loss
+
+- **GIVEN** the config and stacks match the run
+- **WHEN** the user runs `holo restore latest`
+- **THEN** holo notes that the config and stacks are unchanged, and restores the apps
+
+### Requirement: Review a new host
+
+After it restores the config, holo SHALL list the preferences that depend on the host, `hostname`, `public_ip`, `lan_ip`, `uid`, `gid`, `docker_gid` and `data_dir`, with their restored values, and say to check them with `holo config` before `holo docker up`.
+
+#### Scenario: Preferences listed
+
+- **WHEN** holo restores a config
+- **THEN** it lists each of those preferences with its value
+
+### Requirement: Safe unpacking
+
+holo SHALL refuse an archive member whose path is absolute or contains `..`, never follow a link while it unpacks, and write the config archive's members only to the config file, `env.toml` and the stack folders. A refused member SHALL fail the restore of that archive before its folder is swapped in.
+
+#### Scenario: Member outside the folder
+
+- **GIVEN** an app archive with the member `../etc/passwd`
+- **WHEN** the user restores that app
+- **THEN** holo fails, writes nothing outside the new folder, and keeps the live folder
+
+### Requirement: Restore dry run
+
+With `--dry-run`, `holo restore` SHALL run every check, then print what it would write, skip, refuse and move aside and the containers it would stop. It SHALL report stale snapshots and leave the config, app data, containers, and snapshots untouched.
+
+#### Scenario: Plan only
+
+- **WHEN** the user runs `holo restore latest --dry-run`
+- **THEN** holo prints the plan, stops no container, and writes no restored file

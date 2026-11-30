@@ -15,6 +15,8 @@ pub enum Key {
     DataDir,
     /// Directory in which `holo stack new` creates stacks.
     StacksDir,
+    /// Directory that holds backup runs.
+    BackupDir,
     /// Docker network that stack containers join.
     DockerNetwork,
     /// Public DNS domain for service hostnames.
@@ -49,9 +51,10 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::DataDir,
         Self::StacksDir,
+        Self::BackupDir,
         Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
@@ -75,6 +78,7 @@ impl Key {
         match self {
             Self::DataDir => "data_dir",
             Self::StacksDir => "stacks_dir",
+            Self::BackupDir => "backup_dir",
             Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
@@ -97,6 +101,7 @@ impl Key {
         match self {
             Self::DataDir => "Host directory for persistent app data",
             Self::StacksDir => "Directory in which holo stack new creates stacks",
+            Self::BackupDir => "Directory that holds backup runs",
             Self::DockerNetwork => "Docker network that stack containers join",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
@@ -155,7 +160,7 @@ impl Key {
             "{name} cannot contain whitespace"
         );
         match self {
-            Self::DataDir | Self::StacksDir => check_host_dir(name, value)?,
+            Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
             Self::AutohealLabel => {
                 ensure!(
                     is_simple_name(value),

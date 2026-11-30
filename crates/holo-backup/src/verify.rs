@@ -1,0 +1,196 @@
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Seek as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
+use holo_log::done;
+use tracing::warn;
+
+use crate::extract::{self, Owner, Remap};
+use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timestamp};
+use crate::{config_archive, helper, walk};
+
+pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
+    let base = configured_dir(config)?;
+    let mut stdout = io::stdout().lock();
+    for (name, dir) in runs(&base)? {
+        if is_partial(&dir) {
+            writeln!(stdout, "{name}  incomplete  0 apps  0 bytes  -")?;
+        } else {
+            let summary =
+                summarize(&Manifest::read(&dir).with_context(|| format!("read run {name}"))?);
+            writeln!(stdout, "{name}  {summary}")?;
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn summarize(manifest: &Manifest) -> String {
+    let apps: Vec<_> = manifest
+        .archives
+        .iter()
+        .filter(|archive| archive.kind == Kind::App)
+        .collect();
+    let failed = apps
+        .iter()
+        .filter(|archive| archive.status == Status::Failed)
+        .count();
+    let state = if failed > 0 {
+        format!("failed: {failed}")
+    } else {
+        "complete".to_owned()
+    };
+    let bytes = manifest
+        .archives
+        .iter()
+        .map(|archive| archive.size)
+        .fold(0_u64, u64::saturating_add);
+    let modes: BTreeSet<_> = apps.iter().map(|archive| archive.mode.as_str()).collect();
+    let modes = modes.into_iter().collect::<Vec<_>>().join(",");
+    let modes = if modes.is_empty() { "-" } else { &modes };
+    format!("{state}  {} apps  {bytes} bytes  {modes}", apps.len())
+}
+
+fn configured_dir(config: &Config) -> Result<PathBuf> {
+    config
+        .backup_dir()
+        .context("set backup_dir with `holo config set backup_dir <path>`")
+}
+
+fn runs(base: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let entries = match fs::read_dir(base) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", base.display())),
+    };
+    let mut runs = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let Some(name) = entry.file_name().into_string().ok() else {
+            continue;
+        };
+        if is_timestamp(name.strip_suffix(".partial").unwrap_or(&name))
+            && entry.file_type()?.is_dir()
+        {
+            runs.push((name, entry.path()));
+        }
+    }
+    runs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    Ok(runs)
+}
+
+pub(crate) fn run_dir(config: &Config, run: &str) -> Result<PathBuf> {
+    let path = if run == "latest" {
+        runs(&configured_dir(config)?)?
+            .into_iter()
+            .find(|(_, dir)| !is_partial(dir))
+            .map(|(_, path)| path)
+            .context("there are no finished backup runs")?
+    } else if is_timestamp(run.strip_suffix(".partial").unwrap_or(run)) {
+        configured_dir(config)?.join(run)
+    } else {
+        PathBuf::from(run)
+    };
+    ensure!(
+        !is_partial(&path),
+        "backup run {} is incomplete",
+        path.display()
+    );
+    let path = path
+        .canonicalize()
+        .with_context(|| format!("find backup run {}", path.display()))?;
+    ensure!(
+        !is_partial(&path),
+        "backup run {} is incomplete",
+        path.display()
+    );
+    Ok(path)
+}
+
+fn is_partial(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "partial")
+}
+
+pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
+    let dir = run_dir(config, run)?;
+    let manifest = Manifest::read(&dir)?;
+    let mut failed = false;
+    for archive in &manifest.archives {
+        let path = archive_path(&dir, archive);
+        if let Err(err) = verify_archive(archive, &path, &manifest) {
+            warn!("{}: {err:#}", path.display());
+            failed = true;
+        } else {
+            done!("verified {}", path.display());
+        }
+    }
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn verify_archive(archive: &Archive, path: &Path, manifest: &Manifest) -> Result<()> {
+    let file = checked_file(archive, path)?;
+    if archive.kind == Kind::Config {
+        return config_archive::verify(file, manifest.stacks.len());
+    }
+    let owner = Owner {
+        uid: manifest.uid,
+        gid: manifest.gid,
+    };
+    extract::verify(
+        file,
+        Remap {
+            from: owner,
+            to: owner,
+        },
+    )
+}
+
+pub(crate) fn archive_path(dir: &Path, archive: &Archive) -> PathBuf {
+    match archive.kind {
+        Kind::Config => dir.join(CONFIG_ARCHIVE),
+        Kind::App => dir.join("apps").join(format!("{}.tar.zst", archive.name)),
+    }
+}
+
+pub(crate) fn checked_file(archive: &Archive, path: &Path) -> Result<File> {
+    ensure!(
+        archive.status == Status::Complete,
+        "archive failed in this run"
+    );
+    let mut file = walk::open_file(path)?;
+    ensure!(
+        file.metadata()?.is_file(),
+        "{} is not a regular archive file",
+        path.display()
+    );
+    let (hash, size) = helper::hash_copy(&mut file, io::sink())?;
+    ensure!(
+        Some(&hash) == archive.sha256.as_ref() && size == archive.size,
+        "SHA-256 or size mismatch in {}",
+        path.display()
+    );
+    file.rewind()?;
+    Ok(file)
+}
+
+pub(crate) fn free_space(path: &Path) -> Result<u64> {
+    let mut dir = path;
+    loop {
+        match rustix::fs::statvfs(dir) {
+            Ok(stat) => return Ok(stat.f_bavail.saturating_mul(stat.f_frsize)),
+            Err(rustix::io::Errno::NOENT) => {
+                dir = dir.parent().context("no existing destination directory")?;
+            }
+            Err(err) => {
+                return Err(err).with_context(|| format!("read free space at {}", dir.display()));
+            }
+        }
+    }
+}

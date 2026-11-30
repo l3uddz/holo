@@ -9,8 +9,8 @@ Cargo workspace; run commands from the repository root.
   plugins (`src/plugin.rs`): a managed plugin first, else one from `PATH`.
 - `crates/holo-config`: host preferences (`holo config`), stored as TOML and
   exported to child processes as `HOLO_*` variables. `src/key.rs` is the single
-  list of keys, defaults and validation; add new preferences there. The one
-  default that depends on the host, `stacks_dir` from `HOME`, is computed in
+  list of keys, defaults and validation; add new preferences there. The two
+  defaults that depend on `HOME`, `stacks_dir` and `backup_dir`, come from
   `src/lib.rs` when the config loads. `src/env.rs`
   stores the variables of `holo env` in `env.toml` (mode 0600) and masks their
   values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` is
@@ -47,6 +47,23 @@ Cargo workspace; run commands from the repository root.
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
   decisions (marker, what to create, what to delete, the warnings), and
   `exec.rs` runs `docker` and shows its output indented under the step.
+  `view.rs` resolves Compose quietly for backups and exposes only backup
+  labels and mounts from the resolved configuration.
+- `crates/holo-backup`: `holo backup`, `holo restore` and the hidden
+  `__helper` entry point. `apps.rs` selects registered apps and reports
+  uncovered mounts. `rules.rs` combines backup files, Compose labels and
+  command-line exclusions. `run.rs` plans or writes one backup.
+  `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
+  `stops.rs` plans the order of container stops and starts and writes
+  the recovery journal. `signals.rs` tracks helpers during interruptions.
+  `proc.rs` runs Docker commands in their own process groups.
+  `helper.rs` runs only holo's own static binary in the helper container.
+  Keep the archive stream on stdout and away from container logs.
+  `walk.rs` reads entries ahead of the writer in `archive.rs`.
+  `extract.rs` unpacks app data and exchanges folders.
+  `config_archive.rs` saves and restores host preferences and stack files.
+  `manifest.rs` records archives and publishes finished runs.
+  `verify.rs` lists and verifies runs. `restore.rs` checks and applies a restore.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros.
@@ -73,7 +90,7 @@ Cargo workspace; run commands from the repository root.
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access` and `direct-dns`.
+  `cloudflare-access`, `direct-dns`, `backup` and `restore`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -204,7 +221,14 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   tags, in `crates/holo/tests/dns.rs`, which run the DNS records of
   `holo docker up` and `down` against the same kind of fake, and in
   `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
-  against local servers in place of the GitHub API.
+  against local servers in place of the GitHub API, and in
+  `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
+  helper with the same arguments and streams. A fake `btrfs` copies folders.
+  Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
+  btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
+  mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
+  one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
+  `/dev/full` and exercise disk-full cleanup.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.

@@ -24,7 +24,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support exactly the keys `data_dir`, `stacks_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, and `autoheal_label`, and SHALL export each as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. Only `data_dir` (`/opt`), `stacks_dir`, `docker_network` (`holo`) and the ingress preferences SHALL have defaults.
+holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, and `autoheal_label`, and export each as `HOLO_` plus the key in upper case (`HOLO_DATA_DIR`). Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `docker_network` (`holo`) and the ingress keys SHALL have defaults.
 
 #### Scenario: Defaults
 
@@ -159,7 +159,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 - **GIVEN** an empty config file and `HOME=/home/alice`
 - **WHEN** holo runs `docker`
-- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_STACKS_DIR=/home/alice/holo`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
+- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_STACKS_DIR=/home/alice/holo`, `HOLO_BACKUP_DIR=/home/alice/holo-backups`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
 
 #### Scenario: Nothing stored
 
@@ -270,3 +270,18 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 - **GIVEN** an empty config file, `HOLO_CONFIG` set, and `HOME` unset
 - **WHEN** the user runs `holo config get stacks_dir`
 - **THEN** holo fails because the key has no value
+
+### Requirement: Backup folder
+
+`backup_dir` SHALL name the folder in which `holo backup create` writes its runs and in which `holo restore` and `holo backup ls` look for them. Its default SHALL be `holo-backups` inside the home folder that `HOME` names when holo starts, as an absolute path. When `HOME` is unset or empty, `backup_dir` SHALL have no default, and `holo backup` SHALL fail and say to set it.
+
+#### Scenario: Default from HOME
+
+- **GIVEN** an empty config file and `HOME=/home/alice`
+- **WHEN** the user runs `holo config get backup_dir`
+- **THEN** stdout is `/home/alice/holo-backups`
+
+#### Scenario: Set by the user
+
+- **WHEN** the user runs `holo config set backup_dir /srv/backups`
+- **THEN** `holo backup create` writes its runs in `/srv/backups`

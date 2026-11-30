@@ -1,0 +1,292 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
+use holo_docker::view::{self, ComposeService};
+use holo_log::note;
+use tracing::warn;
+
+use crate::manifest::{Archive, Kind, Manifest, Status};
+use crate::rules::{self, Rules};
+
+pub(crate) struct App {
+    pub name: String,
+    pub stack: String,
+    pub source: PathBuf,
+    pub rules: Rules,
+    explicit: bool,
+}
+
+pub(crate) struct Plan {
+    pub data: PathBuf,
+    apps: Vec<App>,
+    cli: Rules,
+    addressed: bool,
+}
+
+impl Plan {
+    pub(crate) fn load(
+        config: &Config,
+        data: &Path,
+        addresses: &[String],
+        exclude: &[String],
+    ) -> Result<Self> {
+        let mut apps = registered(config, data)?;
+        select(&mut apps, addresses)?;
+        let mut cli = Rules::default();
+        cli.add(exclude.iter().cloned(), "--exclude")?;
+        Ok(Self {
+            data: data.to_path_buf(),
+            apps: apps.into_values().collect(),
+            cli,
+            addressed: !addresses.is_empty(),
+        })
+    }
+
+    pub(crate) fn resolve(mut self, config: &Config, manifest: &mut Manifest) -> Result<Vec<App>> {
+        coverage(config, &self.data, &mut self.apps, manifest)?;
+        let mut planned = Vec::new();
+        for mut app in self.apps {
+            if !selected(&app, self.addressed) || !has_data(&app, manifest) {
+                continue;
+            }
+            app.rules.exclude.extend_from_slice(&self.cli.exclude);
+            planned.push(app);
+        }
+        Ok(planned)
+    }
+}
+
+fn selected(app: &App, addressed: bool) -> bool {
+    if addressed && !app.explicit {
+        return false;
+    }
+    if !app.rules.skip {
+        return true;
+    }
+    if app.explicit {
+        note!("address overrides skip for {}", app.name);
+        true
+    } else {
+        note!("skip app {}", app.name);
+        false
+    }
+}
+
+fn has_data(app: &App, manifest: &mut Manifest) -> bool {
+    let path = &app.source;
+    let error = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => return true,
+        Ok(meta) if meta.is_symlink() => {
+            format!(
+                "{} is a link; holo backs up only real folders in data_dir",
+                path.display()
+            )
+        }
+        Ok(_) => format!("{} is not a data folder", path.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            note!("{} has no data folder", app.name);
+            return false;
+        }
+        Err(err) => format!("inspect {}: {err}", path.display()),
+    };
+    warn!("app {} failed: {error}", app.name);
+    let mut archive = Archive::new(
+        Kind::App,
+        app.name.clone(),
+        Some(app.stack.clone()),
+        "unavailable",
+    );
+    archive.status = Status::Failed;
+    archive.error = Some(error);
+    manifest.archives.push(archive);
+    false
+}
+
+fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
+    let mut apps = BTreeMap::new();
+    for (stack, root) in config.stacks() {
+        for service in view::backup_services(root)? {
+            let name = service.name;
+            ensure!(
+                holo_docker::is_dns_label(&name),
+                "invalid app name `{name}`"
+            );
+            let source = data.join(&name);
+            let rules = Rules::read(&service.dir)?;
+            let app = App {
+                name: name.clone(),
+                stack: stack.clone(),
+                source,
+                rules,
+                explicit: false,
+            };
+            ensure!(
+                apps.insert(name.clone(), app).is_none(),
+                "duplicate app `{name}`"
+            );
+        }
+    }
+    Ok(apps)
+}
+
+fn select(apps: &mut BTreeMap<String, App>, addresses: &[String]) -> Result<()> {
+    for address in addresses {
+        let (stack, name) = address
+            .split_once('/')
+            .map_or((None, address.as_str()), |(stack, name)| {
+                (Some(stack), name)
+            });
+        let app = apps
+            .get_mut(name)
+            .filter(|app| stack.is_none_or(|stack| app.stack == stack))
+            .with_context(|| format!("unknown app address `{address}`"))?;
+        app.explicit = true;
+    }
+    Ok(())
+}
+
+fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manifest) -> Result<()> {
+    let mut warnings = Coverage::default();
+    for stack in view::backup_view(config)? {
+        for service in stack.services.iter().filter(|service| !service.enabled) {
+            note!(
+                "disabled service {}: labels aren't read; use backup.toml",
+                service.name
+            );
+        }
+        match stack.compose {
+            Ok(services) => {
+                for service in &services {
+                    rules::apply_labels(service, data, apps)?;
+                    warnings.inspect(service, data, apps)?;
+                }
+            }
+            Err(err) => {
+                warn!(
+                    "could not resolve stack {}: {err:#}; only backup.toml rules apply",
+                    stack.name
+                );
+                if let Some(record) = manifest
+                    .stacks
+                    .iter_mut()
+                    .find(|entry| entry.name == stack.name)
+                {
+                    record.labels_unread = true;
+                }
+            }
+        }
+    }
+    warnings.report();
+    unregistered(data, apps)?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct Coverage {
+    binds: BTreeSet<PathBuf>,
+    volumes: BTreeSet<String>,
+}
+
+impl Coverage {
+    fn inspect(&mut self, service: &ComposeService, data: &Path, apps: &[App]) -> Result<()> {
+        self.volumes.extend(service.volumes.iter().cloned());
+        for bind in rules::bind_sources(service, data)? {
+            if bind.starts_with(data) && !apps.iter().any(|app| bind.starts_with(&app.source)) {
+                self.binds.insert(bind.into_owned());
+            }
+        }
+        Ok(())
+    }
+
+    fn report(self) {
+        for volume in self.volumes {
+            warn!("named volume {volume} is not backed up");
+        }
+        for bind in self.binds {
+            warn!("bind source {} is outside every app folder", bind.display());
+        }
+    }
+}
+
+fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
+    let entries = match fs::read_dir(data) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err).with_context(|| format!("read {}", data.display())),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        if entry.file_type()?.is_dir()
+            && !name.as_encoded_bytes().starts_with(b".")
+            && !apps.iter().any(|app| name == app.name.as_str())
+        {
+            note!(
+                "data folder {} has no registered service",
+                entry.path().display()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use holo_docker::view::Bind;
+
+    #[test]
+    fn labels_add_to_file_rules_only_for_the_bound_app() {
+        let root = Path::new("/data");
+        let mut apps = ["alpha", "beta"].map(|name| App {
+            name: name.to_owned(),
+            stack: "media".to_owned(),
+            source: root.join(name),
+            rules: Rules::default(),
+            explicit: false,
+        });
+        apps[0]
+            .rules
+            .add(["cache".to_owned()], "backup.toml")
+            .unwrap();
+        let mut service = ComposeService {
+            name: "worker".to_owned(),
+            backup_labels: BTreeMap::from([
+                ("holo.backup.skip".to_owned(), "true".to_owned()),
+                (
+                    "holo.backup.exclude".to_owned(),
+                    "logs\n!logs/current".to_owned(),
+                ),
+            ]),
+            binds: vec![Bind {
+                source: root.join("alpha/cache"),
+                read_only: false,
+            }],
+            volumes: Vec::new(),
+        };
+        rules::apply_labels(&service, root, &mut apps).unwrap();
+        assert_eq!(
+            apps[0]
+                .rules
+                .exclude
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect::<Vec<_>>(),
+            ["cache", "logs", "!logs/current"]
+        );
+        assert!(apps[0].rules.skip);
+        assert!(!apps[1].rules.skip);
+        assert_eq!(apps[1].rules.exclude.len(), 0);
+
+        service.binds.push(Bind {
+            source: root.join("beta"),
+            read_only: false,
+        });
+        let error = rules::apply_labels(&service, root, &mut apps).unwrap_err();
+        assert!(error.to_string().contains("worker"));
+    }
+}

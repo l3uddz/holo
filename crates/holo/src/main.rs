@@ -33,10 +33,16 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Back up host preferences, stacks and app data
+    Backup(holo_backup::BackupArgs),
+
+    #[command(name = "__helper", hide = true)]
+    Helper(holo_backup::HelperArgs),
+
     /// Show or change host preferences exported as HOLO_* variables
     Config(holo_config::ConfigArgs),
 
-    /// Manage a Docker Compose stack of core/* and app/* services
+    /// Manage Docker Compose services in registered stacks
     Docker(holo_docker::DockerArgs),
 
     /// Store key settings for stacks, such as tokens, passed on as variables
@@ -44,6 +50,9 @@ enum Command {
 
     /// Install, list and remove plugins from GitHub releases
     Plugin(holo_update::PluginArgs),
+
+    /// Restore data from a backup run
+    Restore(holo_backup::RestoreArgs),
 
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
@@ -66,14 +75,22 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
+    if let Command::Helper(args) = command {
+        return holo_backup::run_helper(args);
+    }
     let config = Config::load()?;
     match command {
+        Command::Backup(args) => {
+            return holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION"));
+        }
+        Command::Helper(_) => return Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config)?,
         Command::Docker(args) => holo_docker::run(&args, config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
         Command::Plugin(args) => {
             holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())?;
         }
+        Command::Restore(args) => return holo_backup::run_restore(&args, &config),
         Command::Stack(args) => holo_docker::run_stack(&args, config)?,
         Command::Update(args) => {
             return holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION"));

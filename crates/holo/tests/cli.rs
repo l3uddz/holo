@@ -975,10 +975,12 @@ fn stacks_dir_defaults_to_holo_in_the_home_folder() {
         .args(["docker", "config"])
         .assert()
         .success();
-    assert!(
-        fx.read("docker.env")
-            .contains(&format!("HOLO_STACKS_DIR={default}\n"))
-    );
+    let exports = fx.read("docker.env");
+    assert!(exports.contains(&format!("HOLO_STACKS_DIR={default}\n")));
+    assert!(exports.contains(&format!(
+        "HOLO_BACKUP_DIR={}/holo-backups\n",
+        home.display()
+    )));
     // Without HOME it has no value, and nothing fails.
     fx.holo()
         .args(["config", "get", "stacks_dir"])

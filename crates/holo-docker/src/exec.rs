@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
@@ -16,6 +17,7 @@ pub(crate) struct Cmd {
     stdin: Option<String>,
     /// Indexes of arguments that logs and errors show masked.
     secret_args: Vec<usize>,
+    own_group: bool,
 }
 
 impl Cmd {
@@ -30,11 +32,17 @@ impl Cmd {
             envs: Vec::new(),
             stdin: None,
             secret_args: Vec::new(),
+            own_group: false,
         }
     }
 
     pub(crate) fn envs(mut self, envs: &[(String, String)]) -> Self {
         self.envs.extend_from_slice(envs);
+        self
+    }
+
+    pub(crate) const fn own_group(mut self, enabled: bool) -> Self {
+        self.own_group = enabled;
         self
     }
 
@@ -116,6 +124,9 @@ impl Cmd {
 
     fn command(&self, dir: &Path) -> Command {
         let mut command = Command::new(self.program);
+        if self.own_group {
+            command.process_group(0);
+        }
         command
             .args(&self.args)
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
