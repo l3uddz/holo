@@ -15,8 +15,9 @@
   4. `docker network ls --format {{.Name}}`
   5. `docker network create --label holo.managed=true holo`
   6. `docker compose -f compose.auto.yml -f compose.auto.labels.yml pull`
-  7. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
-  8. `docker compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans`
+  7. `docker context inspect --format {{.Endpoints.docker.Host}}`, which prints `unix:///var/run/docker.sock`
+  8. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
+  9. `docker compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans`
 - **AND** holo logs `GHCR_TOKEN not set; skipping GHCR login`
 - **AND** holo never runs `docker image prune`
 - **AND** a second `holo docker up` does not create the network again
@@ -41,6 +42,62 @@ When `up` cannot read the resolved configuration, holo SHALL warn, skip the netw
 
 - **WHEN** `docker compose config --format json` fails during `up`
 - **THEN** holo warns that it skips the host checks, sends no Cloudflare request, still creates the network, pulls, and starts the stack, and runs no `docker image rm`
+
+### Requirement: Docker socket GID
+
+Before `up`, `down`, or `config` runs Compose for a stack, and only while `docker_gid` is unset, holo SHALL run `docker context inspect --format {{.Endpoints.docker.Host}}`. holo SHALL pass the socket's group ID as `HOLO_DOCKER_GID` to its `docker` commands for that stack only when four things hold:
+- the output is `unix://<path>`;
+- `<path>` is the same socket file as `/var/run/docker.sock`;
+- it is owned by uid 0;
+- its group may read and write it.
+
+#### Scenario: Default rootful socket
+
+- **GIVEN** `docker_gid` is unset, and the endpoint is `unix:///var/run/docker.sock`, a socket owned by `root:docker` with mode 660 and the GID 989
+- **WHEN** the user runs `holo docker config`
+- **THEN** `docker compose` runs with `HOLO_DOCKER_GID=989`
+
+#### Scenario: Same socket through another path
+
+- **GIVEN** `/var/run` is a link to `/run`, and the endpoint is `unix:///run/docker.sock`
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo treats it as `/var/run/docker.sock` and passes its GID
+
+#### Scenario: Other socket
+
+- **GIVEN** `docker_gid` is unset, and the endpoint is a root-owned socket at another path
+- **WHEN** the user runs `holo docker config`
+- **THEN** `docker compose` runs without `HOLO_DOCKER_GID`, because the template mounts `/var/run/docker.sock`
+
+#### Scenario: Preference or environment set
+
+- **GIVEN** `docker_gid` is `1001`, or `HOLO_DOCKER_GID` is `1001` in holo's environment
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs no `docker context inspect` to find the GID, so its only `docker context inspect` is the one right before it lists the stack's containers for the image step, and `docker` runs with `HOLO_DOCKER_GID=1001`
+
+#### Scenario: Remote endpoint
+
+- **GIVEN** `DOCKER_HOST` is `ssh://admin@192.0.2.1` and `docker_gid` is unset
+- **WHEN** the user runs `holo docker config -vv`
+- **THEN** `docker compose` runs without `HOLO_DOCKER_GID`, and no log line contains `admin` or `192.0.2.1`
+
+#### Scenario: Socket its group cannot use
+
+- **GIVEN** the endpoint is `/var/run/docker.sock`, owned by root with mode 600, or owned by the user who runs holo, as with rootless Docker
+- **WHEN** the user runs `holo docker config`
+- **THEN** `docker compose` runs without `HOLO_DOCKER_GID`
+
+#### Scenario: Inspect fails
+
+- **GIVEN** `docker_gid` is unset, `docker context inspect` fails, and no service uses `HOLO_DOCKER_GID`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo continues without `HOLO_DOCKER_GID`, and runs the later steps as before
+
+#### Scenario: Every stack is checked
+
+- **GIVEN** two registered stacks and `docker_gid` unset
+- **WHEN** the user runs `holo docker config --all`
+- **THEN** holo runs `docker context inspect` once for each stack
 
 ## REMOVED Requirements
 
@@ -116,7 +173,7 @@ Right before `docker compose up -d`, `up` SHALL note the image ID and image refe
 
 ### Requirement: Only on a local daemon
 
-holo SHALL remove no image unless `docker context inspect --format {{.Endpoints.docker.Host}}`, run with the same environment as `docker compose`, prints a `unix://` endpoint, and the stack's `.env` sets neither `DOCKER_HOST` nor `DOCKER_CONTEXT`. Otherwise it SHALL log at `info` that it keeps the replaced images. This makes sure the listings come from the daemon that Compose updated, and from containers of this host.
+Right before the first list, holo SHALL run `docker context inspect --format {{.Endpoints.docker.Host}}` with the same environment as `docker compose`, and go on only when it prints a `unix://` endpoint and neither the stack's `.env` text nor that environment mentions `DOCKER_HOST`, `DOCKER_CONTEXT` or `COMPOSE_ENV_FILES`. Otherwise it SHALL log at `info` that it keeps the replaced images. Every later command of the step SHALL run with `DOCKER_HOST` set to that endpoint.
 
 #### Scenario: Remote daemon
 
@@ -124,15 +181,21 @@ holo SHALL remove no image unless `docker context inspect --format {{.Endpoints.
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes no image, and logs that it keeps the replaced images
 
-#### Scenario: Daemon chosen in the stack's .env
+#### Scenario: Daemon chosen by the stack's files
 
-- **GIVEN** the stack's `.env` sets `DOCKER_HOST`
+- **GIVEN** the stack's `.env` has a line that mentions `DOCKER_HOST`, `DOCKER_CONTEXT` or `COMPOSE_ENV_FILES`, in any syntax that Compose accepts, such as `DOCKER_HOST: tcp://192.0.2.10:2376`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo lists no containers for images, removes no image, and logs that it keeps the replaced images
 
+#### Scenario: Endpoint pinned
+
+- **GIVEN** the endpoint check printed `unix:///var/run/docker.sock`
+- **WHEN** holo runs the later `docker ps`, `docker container inspect`, `docker image inspect` and `docker image rm` of the step
+- **THEN** each runs with `DOCKER_HOST=unix:///var/run/docker.sock`
+
 ### Requirement: Which replaced images holo removes
 
-A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove a candidate only when it has no tag, or it has one tag and the plain tag a service container of the stack used it by still resolves to its ID. Any other tag, or a digest reference among its tags, SHALL keep it. When the host's validated container listing shows an image mount, holo SHALL remove no image. holo SHALL never remove any other image, nor run `docker image prune`.
+A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove it only when it has no tag, or has one tag and the plain tag a service container of the stack used it by still resolves to its ID. A digest reference among its tags, any other tag, or an image ID or ID prefix used as the reference SHALL keep it. Right before each removal, holo SHALL check the tags again. holo SHALL never remove another image, nor run `docker image prune`.
 
 #### Scenario: Update by pull
 
@@ -144,11 +207,24 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 - **GIVEN** the Compose file changed `docker.io/example/app:1` to `example/app:2`, and the old image's only tag is `example/app:1`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo runs `docker image inspect --format {{.Id}} docker.io/example/app:1`, which prints the old image's ID, and removes the old image, whether it was pulled or built on this host
+- **THEN** holo runs `docker image inspect --format {{.Id}}` with that reference, which prints the old image's ID, and removes the old image, whether it was pulled or built on this host
+- **AND** the debug log shows that command with the reference masked
 
 #### Scenario: The old tag names another image
 
 - **GIVEN** the old image has one tag, and the reference the container used resolves to another image ID, or to none
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image
+
+#### Scenario: Image used by its ID
+
+- **GIVEN** the service used `image: 0123456789ab`, a prefix of the old image's ID, and the old image has the tag `example/app:rollback`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image
+
+#### Scenario: Tag added before the removal
+
+- **GIVEN** the old image had no tag when holo chose it, and has the tag `example/app:rollback` when holo checks it again right before the removal
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image
 
@@ -164,12 +240,6 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image, because the stack used the digest and not the tag
 
-#### Scenario: Image mount on the host
-
-- **GIVEN** the listing of all the host's containers, taken after `up -d`, shows a mount of type `image`, or the host's containers cannot all be listed and inspected
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo removes no image and logs at `info` that it keeps the replaced images
-
 #### Scenario: Images outside the stack
 
 - **GIVEN** the host has images that no service container of the stack used before `up -d`
@@ -180,6 +250,16 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo runs no `docker image rm` and no `docker image prune`
+
+### Requirement: Image mounts keep every image
+
+When there are images to remove, holo SHALL list and inspect all the host's containers once, after `up -d`, with the same validation as the stack's listing. When that listing shows a mount of type `image`, or is incomplete, holo SHALL remove no image. A mount that appears after this listing is not covered.
+
+#### Scenario: Image mount on the host
+
+- **GIVEN** the listing of all the host's containers, taken after `up -d`, shows a mount of type `image`, or the host's containers cannot all be listed and inspected
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image and logs at `info` that it keeps the replaced images
 
 ### Requirement: How holo removes an image
 

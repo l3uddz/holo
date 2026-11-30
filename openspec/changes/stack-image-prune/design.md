@@ -10,6 +10,15 @@ holo runs Compose from the stack root, so the project's working directory is the
 
 The requirements are in `specs/stack-deployment/spec.md`: "The stack's images around up -d", "Which replaced images holo removes" and "How holo removes an image".
 
+## Assumptions
+
+The rules below hold under these assumptions, which the README states:
+
+- One operator deploys the host's stacks with holo. No other client, such as Compose over SSH to the same socket, drives a project of the same name on the same daemon.
+- Nobody switches the Docker context, or tags an image that the step is about to remove, while `holo docker up` runs.
+
+Within them, holo checks what it can cheaply check (§1–§4). Outside them, the step can remove an image that it should keep; the old host-wide prune removed all such images anyway.
+
 ## Goals / Non-Goals
 
 **Goals:**
@@ -34,7 +43,8 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 - **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory may share the project name, and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing. Limit: the label records the path Compose saw when it made the container. If that path was a symlink that now points elsewhere, the comparison uses today's target.
 - **Validation.** Each line must parse, its container ID must be one that `ps` printed, every printed ID must have exactly one line, and the image ID must be `sha256:` and 64 lowercase hex characters. Otherwise holo warns and removes nothing. An incomplete second list must never make an image look unused.
 - **Docker environment.** Every command of this step gets the same environment as `docker compose` (`HOLO_*` and the `holo env` values, such as `DOCKER_HOST`).
-- **Local daemon only.** Compose also reads `DOCKER_HOST` and `DOCKER_CONTEXT` from the stack's `.env`, which holo's own `docker` commands do not see. And with a remote daemon, another client may run a checkout at the same path with the same project name, so the `working_dir` labels cannot tell their containers apart. So, before the first list, holo runs `docker context inspect --format {{.Endpoints.docker.Host}}` with the Compose environment, and goes on only when it prints a `unix://` endpoint and the stack's `.env` (which `up` already reads) sets neither variable. Otherwise it logs at `info` that it keeps the replaced images. On one host, two checkouts cannot share a path, so the label check is sound. Assumption, documented: a `unix://` socket is the local daemon, not a socket forwarded to another host.
+- **Local daemon only.** Compose also reads `DOCKER_HOST` and `DOCKER_CONTEXT` from the stack's `.env`, in syntaxes that holo's `.env` reader skips (such as `DOCKER_HOST: tcp://…`), and from files named in `COMPOSE_ENV_FILES`. holo's own `docker` commands see none of these. And with a remote daemon, another client may run a checkout at the same path with the same project name. So, right before the first list, holo runs `docker context inspect --format {{.Endpoints.docker.Host}}` with the Compose environment, and goes on only when it prints a `unix://` endpoint and none of `DOCKER_HOST`, `DOCKER_CONTEXT` and `COMPOSE_ENV_FILES` appears in the raw text of the stack's `.env` or in that environment. A plain text search needs no parser, so no syntax slips past it. Otherwise it logs at `info` that it keeps the replaced images. On one host, two checkouts cannot share a path, so the label check is sound under the assumptions.
+- **Pinned endpoint.** Every later command of the step runs with `DOCKER_HOST` set to the endpoint that passed, so a context switch during `up` cannot move the removals to another daemon.
 - Orphans of this stack (service containers of services that are gone) are in the before list. `--remove-orphans` removes them, so their images are candidates. This is what "the stack replaced" means for a removed service.
 - Alternative: `docker compose ps` or `images`. Rejected: whether they include orphans depends on the Compose version, and holo supports Compose from v2.20.3.
 - Without the configuration (host checks skipped), holo has no project name and skips the step.
@@ -47,7 +57,7 @@ Candidates are the image IDs noted before and not after. For them, holo runs `do
 - it has no tag; or
 - it has exactly one tag, no `.RepoTags` entry holds `@`, a before container of the stack used it by a plain tag, and that reference still resolves to the candidate: `docker image inspect --format {{.Id}} <reference>` prints the candidate's ID.
 
-holo classifies each before reference (`.Config.Image`) first. A **plain tag** is `name:tag` or `name` alone (Docker reads it as `name:latest`). A **digest pin** (`name@sha256:…`, `name:tag@sha256:…`) or a **raw ID** (`sha256:…`) gives no tag: the stack used the digest, so a tag on the image belongs to someone else. holo does not normalize names itself. Docker resolves the reference with its own rules, so `docker.io/example/app:1` and `example/app:1` both work, and a different name that Docker prints alike (`docker.io/localhost/app:1` as `localhost/app:1`) does not resolve to the candidate and keeps it.
+holo classifies each before reference (`.Config.Image`) first. A **plain tag** is `name:tag` or `name` alone (Docker reads it as `name:latest`). A **digest pin** (`name@sha256:…`, `name:tag@sha256:…`) or a **raw ID** (`sha256:…`, or 12 to 64 lowercase hex characters, which Docker may resolve as an ID prefix) gives no tag: the stack used the digest, so a tag on the image belongs to someone else. holo does not normalize names itself. Docker resolves the reference with its own rules, so `docker.io/example/app:1` and `example/app:1` both work, and a different name that Docker prints alike (`docker.io/localhost/app:1` as `localhost/app:1`) does not resolve to the candidate and keeps it.
 
 - Another tag keeps the image, so the operator keeps any image by tagging it once more (`docker tag`). The README says so.
 - A `.RepoTags` entry with `@` is a digest reference, which the containerd store lists there; it keeps the image.
@@ -55,6 +65,8 @@ holo classifies each before reference (`.Config.Image`) first. A **plain tag** i
 - A locally built image whose only tag is the stack's old one is removed, as the old prune removed it. No metadata in both stores tells a local build from a pulled image. A stack that is down, has no containers, and needs that image is invisible to Docker; that limit is documented (see Risks).
 - An image pulled by digest: on the classic store its digest is not in `.RepoTags`, so it has no tag and is removed; on the containerd store the digest reference is in `.RepoTags`, so it is kept.
 - A failed or incomplete `image inspect` keeps every candidate. A failed resolution keeps that candidate.
+- The resolution command logs at `debug` like every command. Its reference argument is masked (`Cmd::secret_arg`), because the reference can hold a value interpolated from `.env`.
+- **Recheck.** Right before each removal, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <id>` again, and removes only when the candidate still qualifies with the same tags. This narrows, but cannot close, the window in which someone tags the image; see Assumptions.
 
 ### 3. Guard against image mounts
 
@@ -82,7 +94,7 @@ For `holo docker access`, the step is part of `up`, so it runs before access che
 
 - New module `crates/holo-docker/src/images.rs`:
   - parsers of the three inspect formats, with validation;
-  - the pure choice: candidates, reference normalizing, and the tag and digest rules;
+  - the pure choice: candidates, reference classifying, and the tag rules;
   - the runner that lists, inspects, checks mounts and removes, through `Cmd::output`, and turns every error into the warning or log line of the specs.
 - `project_name` moves from `access.rs` to `compose.rs`, shared by `access.rs` and `deploy.rs`.
 - `deploy.rs` calls the module from `up` with the project name and the stack root.
@@ -93,7 +105,7 @@ Each function stays below cognitive complexity 10 (`mise run lint`).
 ### 7. Secrets
 
 - The inspect formats print only IDs, labels, mount types, tags and digests, never the environment.
-- `.Config.Image` can hold a value interpolated from `.env`. holo uses it only to compare, and never logs it: log lines hold only short image IDs.
+- `.Config.Image` can hold a value interpolated from `.env`. holo passes it only to the resolution command, as a masked argument, and never logs it: log lines hold only short image IDs.
 - `Cmd::output` never logs a command's output or stderr. Debug logs show the commands, which hold only IDs and the project name.
 
 ## Risks / Trade-offs
