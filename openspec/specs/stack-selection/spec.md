@@ -154,5 +154,5 @@ holo SHALL store registered stacks in the `[stacks]` table of the config file, a
 
 #### Scenario: Same name at the same time
 
-- **WHEN** two `holo stack add --name media` commands for two different stacks run at the same time
+- **WHEN** two `holo stack add --name media` commands for two different stacks with different directory names run at the same time
 - **THEN** one succeeds, the other fails with an error that a stack named `media` is already registered, and the config file holds one `media` entry
