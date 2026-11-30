@@ -1,0 +1,83 @@
+# __NAME__: managed by holo from the autoheal template. The line above
+# decides how holo renders this file, and `holo update` rewrites it when the
+# template changes. Put your own changes in compose.local.yml next to it.
+#
+# autoheal restarts containers whose healthcheck reports unhealthy, which
+# Docker never does on its own. It acts only on containers that have a
+# healthcheck and the label from `holo config get autoheal_label` set to
+# true. While that preference is set, holo adds the label to every service
+# that does not set it itself.
+#
+# Before `holo docker up`:
+#   1. Run `holo config set autoheal_label autoheal`. Then `holo docker up`
+#      of each stack recreates its containers with the label. Unsetting or
+#      renaming the label recreates them again.
+#   2. To keep a service out, set its label to false:
+#      holo docker override <service> --label autoheal=false
+#      For a template's helper service, such as dockflare-redis, add
+#      --compose-service <name>.
+#
+# autoheal reads Docker only through a proxy that allows two calls: the
+# list of containers, and a restart. So it can restart any container on
+# this host by its ID, but read nothing else and change nothing else.
+#
+# At deploy time holo adds the holo.managed and holo.stack labels. To change
+# this service, such as to add a WEBHOOK_URL, put the changes in
+# compose.local.yml next to this file; holo merges it over this one and
+# never changes it.
+services:
+  "__NAME__":
+    # autoheal publishes no versioned image: its repository rebuilds latest
+    # from main every night. The digest fixes the exact image.
+    image: "willfarrell/autoheal:latest@sha256:068de6f13cd02e010ca8f06b0d34ef81db2b4ec392475e16433a9bcde6603884"
+    container_name: "__NAME__"
+    restart: "unless-stopped"
+    # No root, no capabilities, no writable files, and no Docker socket.
+    user: "65534:65534"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: "${HOLO_AUTOHEAL_LABEL:?run holo config set autoheal_label autoheal}"
+      DOCKER_SOCK: "tcp://__NAME__-socket-proxy:2375"
+    networks:
+      "__NAME___internal": {}
+    depends_on:
+      - "__NAME__-socket-proxy"
+
+  "__NAME__-socket-proxy":
+    image: "wollomatic/socket-proxy:1.14.0"
+    container_name: "__NAME__-socket-proxy"
+    restart: "unless-stopped"
+    # Not root: the proxy opens the socket through its group. holo detects
+    # the group of a root-owned /var/run/docker.sock; elsewhere, such as with
+    # rootless Docker, run `holo config set docker_gid <gid>` with the GID
+    # that this container sees on the socket.
+    user: "65534:${HOLO_DOCKER_GID:?run holo config set docker_gid <gid>}"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    # Only autoheal may connect, and only to list containers and to restart
+    # one. Everything else is refused, including inspect data, logs, events,
+    # file archives and every other POST.
+    command:
+      - "-listenip=0.0.0.0"
+      - "-allowfrom=__NAME__"
+      - "-allowGET=(/v1\\.[0-9]+)?/containers/json"
+      - "-allowPOST=(/v1\\.[0-9]+)?/containers/[a-zA-Z0-9]+/restart"
+      - "-watchdoginterval=3600"
+      - "-stoponwatchdog"
+      - "-shutdowngracetime=5"
+    volumes:
+      - type: "bind"
+        source: "/var/run/docker.sock"
+        target: "/var/run/docker.sock"
+        read_only: true
+    networks:
+      "__NAME___internal": {}
+
+networks:
+  # No route outside the host: autoheal needs none, and only it reaches the
+  # proxy.
+  "__NAME___internal":
+    internal: true

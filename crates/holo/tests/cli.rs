@@ -1847,6 +1847,36 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
 }
 
 #[test]
+fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args([
+            "docker",
+            "new",
+            "core",
+            "autoheal",
+            "--template",
+            "autoheal",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "\n· next steps for autoheal:\n    1. run `holo config set autoheal_label autoheal`\n",
+        ))
+        .stderr(predicate::str::contains("recreates the stack's containers"))
+        .stderr(predicate::str::contains(
+            "holo docker override <service> --label autoheal=false",
+        ))
+        .stderr(predicate::str::contains("--compose-service <name>"))
+        .stderr(predicate::str::contains(
+            "\n    4. autoheal restarts only containers that have a healthcheck\n",
+        ));
+    let compose = fx.read("stack/core/autoheal/compose.yml");
+    assert!(compose.starts_with("# holo-template: template=autoheal version=1 service=autoheal "));
+    assert!(compose.contains("\n  \"autoheal-socket-proxy\":\n"));
+}
+
+#[test]
 fn docker_new_writes_ingress_labels_and_checks_the_options() {
     let fx = Fixture::new();
     let new = |extra: &[&str]| {
@@ -2016,7 +2046,10 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
             &["--template", "dockflare", "--port", "5000"],
             &["--template", "--port"],
         ),
-        (&["--template", "traefik"], &["dockflare", "caddy"]),
+        (
+            &["--template", "traefik"],
+            &["dockflare", "caddy", "autoheal"],
+        ),
         (
             &["--template", "caddy", "--direct", "--port", "80"],
             &["--template", "--direct"],

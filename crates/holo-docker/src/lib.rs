@@ -308,10 +308,27 @@ fn new_service(
     if let (true, Some(domain)) = (dockflare, domain) {
         dockflare_next_steps(name, domain);
     }
-    if matches!(source, Source::Template(Template::Caddy)) {
-        caddy_next_steps(name);
+    match source {
+        Source::Template(Template::Caddy) => caddy_next_steps(name),
+        Source::Template(Template::Autoheal) => autoheal_next_steps(name),
+        _ => {}
     }
     Ok(())
+}
+
+/// What the user does after creating an autoheal service.
+fn autoheal_next_steps(name: &str) {
+    note!("next steps for {name}:");
+    detail!("1. run `holo config set autoheal_label autoheal`");
+    detail!(
+        "2. run `holo docker up` for each stack: it recreates the stack's containers with the \
+         label"
+    );
+    detail!(
+        "3. to keep a service out, run `holo docker override <service> --label autoheal=false`, \
+         with `--compose-service <name>` for a template's helper service"
+    );
+    detail!("4. autoheal restarts only containers that have a healthcheck");
 }
 
 /// What the user does after creating a Caddy service.

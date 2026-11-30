@@ -438,6 +438,42 @@ fn another_tag_or_a_digest_pin_keeps_the_image() {
 }
 
 #[test]
+fn a_moved_digest_pin_removes_the_old_untagged_image() {
+    // As the autoheal template pins `repo:tag@sha256:…`, and an update
+    // moves the digest; Docker gives an image pulled by digest no tag.
+    let (old, new) = ("example/app:2@sha256:aaaa", "example/app:2@sha256:bbbb");
+    let fx = Fixture::new();
+    fx.resolve(
+        "stack",
+        "stack",
+        &format!(r#"{{"app":{{"image":"{new}"}}}}"#),
+    );
+    fx.containers(
+        &[fx.row("c1", &id('1'), false, old)],
+        &[fx.row("c2", &id('2'), false, new)],
+    );
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert_eq!(fx.lookups_run(), 0);
+
+    // The same pin after `up` keeps its image.
+    let fx = Fixture::new();
+    fx.resolve(
+        "stack",
+        "stack",
+        &format!(r#"{{"app":{{"image":"{new}"}}}}"#),
+    );
+    fx.containers(
+        &[fx.row("c1", &id('2'), false, new)],
+        &[fx.row("c2", &id('2'), false, new)],
+    );
+    fx.tags(&[(&id('2'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+}
+
+#[test]
 fn down_removes_no_image() {
     let fx = Fixture::new();
     replaced(&fx, &id('1'), &id('2'), "example/app:1");

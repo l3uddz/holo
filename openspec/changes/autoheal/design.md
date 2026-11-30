@@ -98,7 +98,7 @@ Alternative: let `holo docker override dockflare-redis` find the helper by its C
 - **`overrides.rs` and end-to-end in `cli.rs`:** a helper service's label beside the main service's entries, the refusal without an edit flag and of an invalid name, and the rollback for a name the stack does not define.
 - **`scaffold.rs`:** the version and hash pin, rendering with a name, and `holo docker new … --template autoheal` end to end, with its next steps.
 - **A real `docker compose config`** of the rendered template in a throwaway directory, with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set and unset. Also a `config --format json` of a service that writes `labels` as a list (`- autoheal=false`), to confirm that Compose resolves the list to a map that holds only the user's keys. This is read-only.
-- **`crates/holo/tests/images.rs`:** a service image declared as `repo:tag@sha256:…`, as the template's is, passes through the step that removes replaced images like other images.
+- **`crates/holo/tests/images.rs`:** a service image declared as `repo:tag@sha256:…`, as the template's is. When an update moves the digest, the step removes the old image, which Docker pulled by digest without a tag. An old image that still has a tag stays, as the "Image pinned by digest" scenario says.
 
 No secret is involved. The JSON listing may hold resolved secrets and goes through `Cmd::output` only, like `inspect`.
 

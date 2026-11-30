@@ -23,18 +23,18 @@ Verify: `cargo test -p holo-docker overrides` and `cargo test -p holo --test cli
 
 ## 4. Template — `feat(docker): add the autoheal template`
 
-- [ ] 4.1 Add `crates/holo-docker/src/templates/autoheal.yml` and `Template::Autoheal`, version 1, with the hash pinned in `template_versions_match_their_text` (design §3). Add the next steps in `crates/holo-docker/src/lib.rs`.
-- [ ] 4.2 Tests:
+- [x] 4.1 Add `crates/holo-docker/src/templates/autoheal.yml` and `Template::Autoheal`, version 1, with the hash pinned in `template_versions_match_their_text` (design §3). Add the next steps in `crates/holo-docker/src/lib.rs`.
+- [x] 4.2 Tests:
   - the template's rendering and pin in `scaffold.rs`;
   - `holo docker new core autoheal --template autoheal` and its next steps in `cli.rs`;
   - the unknown-template error, which names `autoheal`.
-- [ ] 4.3 A read-only check with a real `docker compose config` in a throwaway directory with a unique name:
+- [x] 4.3 A read-only check with a real `docker compose config` in a throwaway directory with a unique name:
   - the rendered template with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set;
   - again with `HOLO_AUTOHEAL_LABEL` unset (expect the hint);
   - `config --format json` of a service with `labels` as a list (`- autoheal=false`), which must resolve to a map of the user's keys only.
 
   Run nothing else.
-- [ ] 4.4 A test in `crates/holo/tests/images.rs` that a service image declared as `repo:tag@sha256:…` is handled by the replaced-image step.
+- [x] 4.4 A test in `crates/holo/tests/images.rs` that a service image declared as `repo:tag@sha256:…` is handled by the replaced-image step.
 
 Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`.
 
