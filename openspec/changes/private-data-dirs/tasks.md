@@ -13,7 +13,7 @@ Verify: `cargo test -p holo-docker mounts` and `cargo test -p holo --test cli`.
 
 ## 2. Documentation — `docs(docker): say that new data directories are private`
 
-- [ ] 2.1 README:
+- [x] 2.1 README:
   - in "Bind mounts", say that new directories get mode `0750`;
   - say that a default ACL on `data_dir` is limited by that mode;
   - say how to tighten an existing one: `chmod 750 <data_dir>/<name>`.
