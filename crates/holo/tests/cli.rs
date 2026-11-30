@@ -1439,6 +1439,59 @@ fn up_all_stops_at_a_moved_stack_after_earlier_stacks() {
 }
 
 #[test]
+fn up_skips_a_stack_with_no_services_and_all_goes_on() {
+    let fx = Fixture::new();
+    for group in ["core", "app"] {
+        fs::create_dir_all(fx.path("media").join(group)).unwrap();
+    }
+    for dir in ["../media", "."] {
+        fx.holo().args(["stack", "add", dir]).assert().success();
+    }
+    fx.holo()
+        .args(["docker", "ls", "--stack", "media"])
+        .assert()
+        .success()
+        .stdout("");
+    fx.holo()
+        .args(["docker", "up", "--stack", "media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("the stack has no services"));
+    assert!(!fx.path("docker.log").exists());
+    assert!(!fx.path("media/compose.auto.yml").exists());
+
+    fx.holo()
+        .args(["docker", "up", "--all"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("the stack has no services"));
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
+#[test]
+fn up_does_not_skip_an_empty_directory() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("empty")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "--dir", "../empty"])
+        .assert()
+        .stderr(predicate::str::contains("the stack has no services").not());
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
+#[test]
+fn up_still_runs_compose_when_every_service_is_disabled() {
+    let fx = Fixture::new();
+    fx.write("off/app/web/compose.yml", "services: {}\n");
+    fx.write("off/app/web/.disabled", "");
+    fx.holo()
+        .args(["docker", "up", "--dir", "../off"])
+        .assert()
+        .success();
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
+#[test]
 fn stacks_with_the_same_directory_name_cannot_both_register() {
     let fx = Fixture::new();
     fx.write("a/prod/core/web/compose.yml", "services: {}\n");
