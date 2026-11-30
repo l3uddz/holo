@@ -218,13 +218,19 @@ When there are images to remove, holo SHALL list and inspect all the host's cont
 
 ### Requirement: Declared services keep their images
 
-holo SHALL keep each candidate that the `image` of a service in the resolved configuration, the one `up` read, resolves to, even when the service has no container, such as a service scaled to zero replicas. When resolving such an image fails, or prints no valid ID, holo SHALL remove no image.
+holo SHALL keep each candidate that the `image`, or the `source` of a volume of `type: image`, of a service in the resolved configuration that `up` read resolves to, even when the service has no container, such as a service scaled to zero replicas. When resolving such an image fails, or prints no valid ID, holo SHALL remove no image.
 
 #### Scenario: Service scaled to zero
 
 - **GIVEN** the service `worker` uses `local/worker:1` with `pull_policy: never`, and its `deploy.replicas` changed to `0`, so `up -d` removed its only container
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image of `local/worker:1`, and scaling `worker` back to one later finds it
+
+#### Scenario: Image mount of a service without containers
+
+- **GIVEN** the removed service `assets` used `local/assets:1`, and the service `worker`, scaled to zero, declares a volume of `type: image` with `source: local/assets:1`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/assets:1`, and scaling `worker` up later finds it
 
 #### Scenario: Declared image cannot be resolved
 
