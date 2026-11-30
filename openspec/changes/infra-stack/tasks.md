@@ -6,29 +6,29 @@ Every commit passes `mise run ci` on its own, because merge commits keep each on
 
 Commit: `feat(docker): move services to a flat stack layout`
 
-- [ ] 1.1 `stack.rs`:
+- [x] 1.1 `stack.rs`:
   - remove `Group`;
   - make services the visible folders in the root that hold `compose.yml`, sorted by `<name>/compose.yml`, with the id `<name>`;
   - skip hidden folders and `lost+found`;
   - make `is_stack` the one test: `.holo-stack`, a base `compose.yml`, or at least one service;
   - make `Stack::open` refuse a root with a `core` or `app` folder that has no `compose.yml` of its own, with the move hint.
-- [ ] 1.2 `compose.rs`: include `./<name>/compose.yml`, and the `path` list with `compose.local.yml`.
-- [ ] 1.3 `address.rs`: accept only `<name>` and `<stack>/<name>`, and make `Found::id` `<stack>/<name>`.
-- [ ] 1.4 `stacks.rs`:
+- [x] 1.2 `compose.rs`: include `./<name>/compose.yml`, and the `path` list with `compose.local.yml`.
+- [x] 1.3 `address.rs`: accept only `<name>` and `<stack>/<name>`, and make `Found::id` `<stack>/<name>`.
+- [x] 1.4 `stacks.rs`:
   - `holo stack new` writes `.holo-stack` and no folders, and its rollback removes the marker before the folder;
   - `holo stack add` writes `.holo-stack` once the directory has passed `is_stack`;
   - remove `check_reserved`;
   - `enclosing_stack` refuses a directory with `compose.yml` whose parent is a registered stack (canonical path) or holds `.holo-stack`;
   - the strict reads and `unfinished_services` use the visible folders in the root;
   - the "not a stack" error names `holo stack new`.
-- [ ] 1.5 `scaffold.rs` and `lib.rs`:
+- [x] 1.5 `scaffold.rs` and `lib.rs`:
   - `create(stack, name, source)` writes `<name>/compose.yml`;
   - the `--image` header line drops the group;
   - remove `--core`;
   - refuse the service names `core` and `app`;
   - `lib.rs::up` writes `.holo-stack` into a stack that lacks it and has a service or a base `compose.yml`.
-- [ ] 1.6 Follow the ids in `upgrade.rs`, `overrides.rs`, `access.rs`, `dns.rs` and `deploy.rs`, and in their messages.
-- [ ] 1.7 Tests:
+- [x] 1.6 Follow the ids in `upgrade.rs`, `overrides.rs`, `access.rs`, `dns.rs` and `deploy.rs`, and in their messages.
+- [x] 1.7 Tests:
   - move every unit and end-to-end fixture to the flat layout (`cli.rs`, `access.rs`, `dns.rs`, `images.rs`, `update.rs`);
   - add tests for:
     - the old-layout refusal (`up`, `ls`, `stack add`, and an empty `app/`);

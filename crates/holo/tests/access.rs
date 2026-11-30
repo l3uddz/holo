@@ -51,7 +51,7 @@ case "$*" in
   *"config --services"*) printf 'dockflare\n' ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
   *" up -d"*)
-    [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/core/dockflare/compose.local.yml"
+    [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/dockflare/compose.local.yml"
     [ -e "$HOLO_TEST_DIR/resolved-later.json" ] && mv "$HOLO_TEST_DIR/resolved-later.json" "$HOLO_TEST_DIR/resolved.json"
     [ -e "$HOLO_TEST_DIR/state-later.json" ] && mv "$HOLO_TEST_DIR/state-later.json" "$HOLO_TEST_DIR/appdata/dockflare/state.json"
     for f in image-containers image-inspect; do
@@ -394,7 +394,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// A stack registered as `home` with `core/redis` and `core/dockflare`
+    /// A stack registered as `home` with `redis` and `dockflare`
     /// from the template,
     /// `public_domain` set, the token stored, and a resolved configuration
     /// with the route's labels.
@@ -402,7 +402,7 @@ impl Fixture {
         let tmp = TempDir::new().unwrap();
         let server = Server::start(tmp.path());
         let fx = Self { tmp, server };
-        fx.write("stack/core/redis/compose.yml", "services: {}\n");
+        fx.write("stack/redis/compose.yml", "services: {}\n");
         // Registered under another name than its directory's, so hints
         // show which one they use.
         fx.holo()
@@ -453,7 +453,7 @@ impl Fixture {
     }
 
     fn local(&self) -> Option<String> {
-        fs::read_to_string(self.path("stack/core/dockflare/compose.local.yml")).ok()
+        fs::read_to_string(self.path("stack/dockflare/compose.local.yml")).ok()
     }
 
     fn docker_log(&self) -> String {
@@ -584,7 +584,7 @@ fn refuses_a_plain_service_and_extra_labels() {
         "{err}"
     );
     fx.write(
-        "stack/core/dockflare/compose.local.yml",
+        "stack/dockflare/compose.local.yml",
         "services:\n  dockflare:\n    labels:\n      dockflare.0.hostname: \"admin.example.com\"\n",
     );
     let err = fails(&mut fx.access(&["--check"]));
@@ -610,7 +610,7 @@ fn refuses_an_edited_service_and_a_zone_for_the_hostname() {
     let err = fails(&mut fx.access(&["--check"]));
     assert!(err.contains("is a Cloudflare zone of its own"), "{err}");
 
-    let compose = fx.path("stack/core/dockflare/compose.yml");
+    let compose = fx.path("stack/dockflare/compose.yml");
     let mut text = fs::read_to_string(&compose).unwrap();
     text.push_str("# mine\n");
     fs::write(&compose, text).unwrap();
@@ -777,7 +777,7 @@ fn sets_up_the_route_then_reruns_and_checks() {
 fn checks_only_a_literal_route_switch() {
     let fx = Fixture::new();
     fx.write(
-        "stack/core/dockflare/compose.local.yml",
+        "stack/dockflare/compose.local.yml",
         "services:\n  dockflare:\n    labels:\n      dockflare.enable: \"${ENABLE_UI}\"\n",
     );
     let err = fails(&mut fx.access(&["--check"]));
@@ -788,7 +788,7 @@ fn checks_only_a_literal_route_switch() {
 fn checks_nothing_while_the_route_is_turned_off() {
     let fx = Fixture::new();
     fx.write(
-        "stack/core/dockflare/compose.local.yml",
+        "stack/dockflare/compose.local.yml",
         "services:\n  dockflare:\n    labels:\n      dockflare.enable: \"false\"\n",
     );
     let err = succeeds(&mut fx.access(&["--check"]));

@@ -234,10 +234,10 @@ impl Fixture {
             bin: "default",
         };
         fs::create_dir_all(fixture.path("elsewhere")).unwrap();
-        for service in ["core/redis", "core/cloudflared", "app/plex"] {
+        for service in ["redis", "cloudflared", "plex"] {
             fixture.write(&format!("stack/{service}/compose.yml"), "services: {}\n");
         }
-        fixture.write("stack/app/plex/.disabled", "");
+        fixture.write("stack/plex/.disabled", "");
         fixture
     }
 
@@ -457,13 +457,13 @@ fn help_lists_docker_and_plugins() {
 }
 
 #[test]
-fn docker_ls_shows_state_in_deploy_order() {
+fn docker_ls_shows_state_in_path_order() {
     Fixture::new()
         .holo()
         .args(["docker", "ls"])
         .assert()
         .success()
-        .stdout("enabled   core/cloudflared\nenabled   core/redis\ndisabled  app/plex\n");
+        .stdout("enabled   cloudflared\ndisabled  plex\nenabled   redis\n");
 }
 
 #[test]
@@ -473,12 +473,12 @@ fn docker_enable_and_disable_toggle_the_marker() {
         .args(["docker", "enable", "plex"])
         .assert()
         .success();
-    assert!(!fx.path("stack/app/plex/.disabled").exists());
+    assert!(!fx.path("stack/plex/.disabled").exists());
     fx.holo()
-        .args(["docker", "disable", "core/redis"])
+        .args(["docker", "disable", "redis"])
         .assert()
         .success();
-    assert!(fx.path("stack/core/redis/.disabled").is_file());
+    assert!(fx.path("stack/redis/.disabled").is_file());
     fx.holo()
         .args(["docker", "enable", "nope"])
         .assert()
@@ -494,7 +494,7 @@ fn docker_config_generates_includes_and_validates() {
         fx.read("stack/compose.auto.yml"),
         format!(
             "{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
-             include:\n  - ./core/cloudflared/compose.yml\n  - ./core/redis/compose.yml\n"
+             include:\n  - ./cloudflared/compose.yml\n  - ./redis/compose.yml\n"
         )
     );
     assert_eq!(
@@ -509,21 +509,21 @@ fn docker_config_generates_includes_and_validates() {
 #[test]
 fn docker_config_includes_a_local_override_after_the_service_file() {
     let fx = Fixture::new();
-    fx.write("stack/core/redis/compose.local.yml", "services: {}\n");
+    fx.write("stack/redis/compose.local.yml", "services: {}\n");
     fx.holo()
         .args(["-v", "docker", "config"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "include core/redis (+ compose.local.yml)",
+            "include redis (+ compose.local.yml)",
         ))
-        .stderr(predicate::str::contains("include core/cloudflared\n"));
+        .stderr(predicate::str::contains("include cloudflared\n"));
     assert_eq!(
         fx.read("stack/compose.auto.yml"),
         format!(
             "{AUTO_HEADER}networks:\n  default:\n    name: \"holo\"\n    external: true\n\
-             include:\n  - ./core/cloudflared/compose.yml\n  \
-             - path:\n      - \"./core/redis/compose.yml\"\n      - \"./core/redis/compose.local.yml\"\n"
+             include:\n  - ./cloudflared/compose.yml\n  \
+             - path:\n      - \"./redis/compose.yml\"\n      - \"./redis/compose.local.yml\"\n"
         )
     );
 }
@@ -741,7 +741,7 @@ fn docker_down_removes_orphans() {
 fn docker_never_reads_the_current_folder() {
     let fx = Fixture::unregistered();
     fx.holo()
-        .current_dir(fx.path("stack/core/redis"))
+        .current_dir(fx.path("stack/redis"))
         .args(["docker", "ls"])
         .assert()
         .failure()
@@ -1288,7 +1288,7 @@ fn network_names_are_not_treated_as_patterns() {
 /// Registers a second stack, `other`, with one service, next to the
 /// fixture's `stack`.
 fn with_two_registered_stacks(fx: &Fixture) {
-    fx.write("other/core/web/compose.yml", "services: {}\n");
+    fx.write("other/web/compose.yml", "services: {}\n");
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("other"))
@@ -1327,8 +1327,17 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .failure()
         .stderr(predicate::str::contains("is not a stack"));
 
-    // A new stack with only its group folders counts.
-    fs::create_dir_all(fx.path("media/app")).unwrap();
+    // An unrelated folder whose subfolder holds no compose.yml is no stack.
+    fs::create_dir_all(fx.path("notes/drafts")).unwrap();
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("notes"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holo stack new <name>"));
+    // A new stack with only its marker counts.
+    fs::create_dir_all(fx.path("media")).unwrap();
+    fs::write(fx.path("media/.holo-stack"), "").unwrap();
     for relative in [".", "..", "./media", "../media", "stack/../media"] {
         fx.holo()
             .args(["stack", "add", relative])
@@ -1352,7 +1361,7 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("no stack named `second`"));
-    assert!(fx.path("other/core/web/compose.yml").is_file());
+    assert!(fx.path("other/web/compose.yml").is_file());
 }
 
 #[test]
@@ -1364,17 +1373,17 @@ fn docker_takes_registered_stacks_as_words() {
         cmd.args(["docker", "ls"]).args(stacks);
         cmd.assert()
     };
-    ls(&["second"]).success().stdout("enabled   core/web\n");
+    ls(&["second"]).success().stdout("enabled   web\n");
     ls(&["second", "second"])
         .success()
-        .stdout("enabled   core/web\n");
+        .stdout("enabled   web\n");
     ls(&[]).success().stdout(
-        "enabled   second/core/web\nenabled   stack/core/cloudflared\n\
-         enabled   stack/core/redis\ndisabled  stack/app/plex\n",
+        "enabled   second/web\nenabled   stack/cloudflared\n\
+         disabled  stack/plex\nenabled   stack/redis\n",
     );
     ls(&["stack", "second"]).success().stdout(
-        "enabled   stack/core/cloudflared\nenabled   stack/core/redis\n\
-         disabled  stack/app/plex\nenabled   second/core/web\n",
+        "enabled   stack/cloudflared\ndisabled  stack/plex\n\
+         enabled   stack/redis\nenabled   second/web\n",
     );
     ls(&["second", "nosuch"])
         .failure()
@@ -1416,31 +1425,32 @@ fn a_service_is_found_by_name_in_any_registered_stack() {
     at_address(&fx, "disable", "web")
         .success()
         .stderr(predicate::str::contains(
-            "second/core/web disabled; run `holo docker up second` to apply",
+            "second/web disabled; run `holo docker up second` to apply",
         ));
-    assert!(fx.path("other/core/web/.disabled").is_file());
-    for address in ["core/web", "second/web", "second/core/web"] {
+    assert!(fx.path("other/web/.disabled").is_file());
+    for address in ["web", "second/web"] {
         at_address(&fx, "enable", address)
             .success()
-            .stderr(predicate::str::contains("second/core/web enabled"));
+            .stderr(predicate::str::contains("second/web enabled"));
         at_address(&fx, "disable", address).success();
     }
-    for address in ["app/web", "second/app/web", "stack/web"] {
-        at_address(&fx, "enable", address)
-            .failure()
-            .stderr(predicate::str::contains("no service named"));
-    }
+    at_address(&fx, "enable", "stack/web")
+        .failure()
+        .stderr(predicate::str::contains("no service named"));
+    at_address(&fx, "enable", "second/app/web")
+        .failure()
+        .stderr(predicate::str::contains("use <name> or <stack>/<name>"));
 }
 
 #[test]
 fn an_address_must_name_one_service_of_a_known_stack() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
-    fx.write("other/core/redis/compose.yml", "services: {}\n");
+    fx.write("other/redis/compose.yml", "services: {}\n");
     at_address(&fx, "disable", "redis")
         .failure()
         .stderr(predicate::str::contains(
-            "`redis` is ambiguous: use one of second/core/redis, stack/core/redis",
+            "`redis` is ambiguous: use one of second/redis, stack/redis",
         ));
     at_address(&fx, "disable", "nosuch/redis")
         .failure()
@@ -1449,10 +1459,10 @@ fn an_address_must_name_one_service_of_a_known_stack() {
         ));
     at_address(&fx, "disable", "a/lib/redis")
         .failure()
-        .stderr(predicate::str::contains("<stack>/<group>/<name>"));
-    assert!(!fx.path("stack/core/redis/.disabled").exists());
+        .stderr(predicate::str::contains("<name> or <stack>/<name>"));
+    assert!(!fx.path("stack/redis/.disabled").exists());
     at_address(&fx, "disable", "stack/redis").success();
-    assert!(fx.path("stack/core/redis/.disabled").is_file());
+    assert!(fx.path("stack/redis/.disabled").is_file());
 }
 
 #[test]
@@ -1477,7 +1487,7 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
         .assert()
         .success()
         .stderr(predicate::str::contains("created"));
-    let compose = fx.read("stack/app/whoami/compose.yml");
+    let compose = fx.read("stack/whoami/compose.yml");
     assert!(
         compose.contains("image: \"traefik/whoami:v1.10\""),
         "{compose}"
@@ -1487,7 +1497,7 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
         .args(["docker", "ls"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("enabled   app/whoami\n"));
+        .stdout(predicate::str::contains("enabled   whoami\n"));
     fx.holo()
         .args(["docker", "new", "whoami", "--image", "nginx"])
         .assert()
@@ -1498,7 +1508,7 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("must be a lowercase DNS label"));
-    assert!(!fx.path("stack/app/web_ui").exists());
+    assert!(!fx.path("stack/web_ui").exists());
 }
 
 #[test]
@@ -1537,7 +1547,11 @@ fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
         .stderr(predicate::str::contains(
             "holo docker new media/<service> --image <image>",
         ));
-    assert!(root.join("core").is_dir() && root.join("app").is_dir());
+    let entries: Vec<_> = fs::read_dir(&root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(entries, [".holo-stack"]);
     holo_at_home(&fx)
         .args(["stack", "ls"])
         .assert()
@@ -1547,7 +1561,7 @@ fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
         .args(["docker", "new", "media/web", "--image", "example/web"])
         .assert()
         .success();
-    assert!(root.join("app/web/compose.yml").is_file());
+    assert!(root.join("web/compose.yml").is_file());
 
     // An explicit stacks_dir wins over HOME.
     fx.set("stacks_dir", &fx.path("srv").display().to_string());
@@ -1555,7 +1569,7 @@ fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
         .args(["stack", "new", "edge"])
         .assert()
         .success();
-    assert!(fx.path("srv/edge/app").is_dir());
+    assert!(fx.path("srv/edge/.holo-stack").is_file());
 }
 
 #[test]
@@ -1573,7 +1587,7 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
             .stderr(predicate::str::contains(format!("holo stack add {name}")));
     }
     assert!(!fx.path("gone").exists());
-    assert!(!fx.path("home/holo/dir/core").exists());
+    assert!(!fx.path("home/holo/dir/.holo-stack").exists());
 
     // The fixture's stack, at stack/, is Compose project `stack`.
     fx.holo()
@@ -1612,8 +1626,8 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
 #[test]
 fn stack_add_reads_a_bare_name_from_stacks_dir() {
     let fx = Fixture::unregistered();
-    fx.write("home/holo/base/core/web/compose.yml", "services: {}\n");
-    fx.write("stack/../base/app/db/compose.yml", "services: {}\n");
+    fx.write("home/holo/base/web/compose.yml", "services: {}\n");
+    fx.write("stack/../base/db/compose.yml", "services: {}\n");
     fx.holo()
         .args(["stack", "add", "base"])
         .assert()
@@ -1649,9 +1663,8 @@ fn stack_add_reads_a_bare_name_from_stacks_dir() {
 #[test]
 fn up_skips_a_stack_with_no_services_and_all_goes_on() {
     let fx = Fixture::new();
-    for group in ["core", "app"] {
-        fs::create_dir_all(fx.path("media").join(group)).unwrap();
-    }
+    fs::create_dir_all(fx.path("media")).unwrap();
+    fs::write(fx.path("media/.holo-stack"), "").unwrap();
     // Registered under another name than its directory's.
     fx.holo()
         .args(["stack", "add"])
@@ -1697,53 +1710,119 @@ fn up_does_not_skip_an_empty_directory() {
 }
 
 #[test]
+fn up_marks_a_stack_with_services_and_never_an_empty_directory() {
+    let fx = Fixture::new();
+    assert!(!fx.path("stack/.holo-stack").exists());
+    fx.holo().args(["docker", "up", "stack"]).assert().success();
+    assert!(fx.path("stack/.holo-stack").is_file());
+    // The last service gone, the stack stays an empty stack.
+    for service in ["redis", "cloudflared", "plex"] {
+        fs::remove_dir_all(fx.path("stack").join(service)).unwrap();
+    }
+    fx.holo()
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("the stack has no services"));
+
+    fs::create_dir_all(fx.path("empty")).unwrap();
+    fx.register("empty");
+    fx.holo()
+        .args(["docker", "up", "empty"])
+        .assert()
+        .stderr(predicate::str::contains("the stack has no services").not());
+    assert!(!fx.path("empty/.holo-stack").exists());
+}
+
+#[test]
 fn up_still_runs_compose_when_every_service_is_disabled() {
     let fx = Fixture::new();
-    fx.write("off/app/web/compose.yml", "services: {}\n");
-    fx.write("off/app/web/.disabled", "");
+    fx.write("off/web/compose.yml", "services: {}\n");
+    fx.write("off/web/.disabled", "");
     fx.register("off");
     fx.holo().args(["docker", "up", "off"]).assert().success();
     assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
 }
 
 #[test]
-fn stack_names_core_and_app_are_reserved() {
+fn stack_names_core_and_app_are_free() {
     let fx = Fixture::unregistered();
-    fx.write("app/core/web/compose.yml", "services: {}\n");
-    let reserved = "is reserved for the service group; choose another name";
+    fx.write("app/web/compose.yml", "services: {}\n");
     holo_at_home(&fx)
         .args(["stack", "new", "core"])
         .assert()
-        .failure()
-        .stderr(predicate::str::contains(format!("`core` {reserved}")));
-    assert!(!fx.path("home/holo/core").exists());
+        .success();
+    assert!(fx.path("home/holo/core/.holo-stack").is_file());
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("app"))
         .assert()
-        .failure()
-        .stderr(predicate::str::contains(format!("`app` {reserved}")));
+        .success()
+        .stderr(predicate::str::contains("registered stack `app`"));
+}
+
+#[test]
+fn the_old_layout_is_refused_with_the_move() {
+    let fx = Fixture::new();
+    fx.write("stack/app/plex/compose.yml", "services: {}\n");
+    let moved =
+        "uses the old core/ and app/ folders; move each service folder in them up one level";
+    for args in [&["docker", "up", "stack"][..], &["docker", "ls", "stack"]] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(moved));
+    }
+    assert!(!fx.path("docker.log").exists());
+    fx.write("old/core/dockflare/compose.yml", "services: {}\n");
     fx.holo()
         .args(["stack", "add"])
-        .arg(fx.path("stack"))
-        .args(["--name", "core"])
+        .arg(fx.path("old"))
         .assert()
         .failure()
-        .stderr(predicate::str::contains(format!("`core` {reserved}")));
-    assert!(!fx.path("config.toml").exists());
+        .stderr(predicate::str::contains(moved));
+    // An empty old folder too.
+    fs::remove_dir_all(fx.path("stack/app/plex")).unwrap();
+    fx.holo()
+        .args(["docker", "ls", "stack"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(moved));
+    // A service named `app` is no old folder.
+    fs::remove_dir(fx.path("stack/app")).unwrap();
+    fx.write("stack/app/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["docker", "ls", "stack"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   app\n"));
+}
+
+#[test]
+fn stack_add_refuses_a_service_folder_only_of_a_stack() {
+    let fx = Fixture::new();
     fx.holo()
         .args(["stack", "add"])
-        .arg(fx.path("app"))
-        .args(["--name", "web"])
+        .arg(fx.path("stack/redis"))
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("register that stack instead"));
+    // A stack with a base file, in a folder that is no stack.
+    fx.write("home/holo/infra/compose.yml", "services: {}\n");
+    fx.write("home/holo/infra/caddy/compose.yml", "services: {}\n");
+    holo_at_home(&fx)
+        .args(["stack", "add", "infra"])
         .assert()
         .success();
+    assert!(fx.path("home/holo/infra/.holo-stack").is_file());
 }
 
 #[test]
 fn stacks_with_the_same_directory_name_cannot_both_register() {
     let fx = Fixture::new();
-    fx.write("a/prod/core/web/compose.yml", "services: {}\n");
-    fx.write("b/prod/core/web/compose.yml", "services: {}\n");
+    fx.write("a/prod/web/compose.yml", "services: {}\n");
+    fx.write("b/prod/web/compose.yml", "services: {}\n");
     let add = |dir: &str, name: &str| {
         let mut cmd = fx.holo();
         cmd.args(["stack", "add"])
@@ -1800,7 +1879,7 @@ fn a_service_directory_cannot_be_registered_as_a_stack() {
     let fx = Fixture::new();
     fx.holo()
         .args(["stack", "add"])
-        .arg(fx.path("stack/core/redis"))
+        .arg(fx.path("stack/redis"))
         .assert()
         .failure()
         .stderr(predicate::str::contains("is a service of the stack at"));
@@ -2190,13 +2269,13 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("DNS-only"))
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
-    let compose = fx.read("stack/core/caddy/compose.yml");
+    let compose = fx.read("stack/caddy/compose.yml");
     assert!(compose.starts_with("# holo-template: template=caddy version=4 service=caddy "));
     fx.holo()
         .args(["docker", "ls"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("enabled   core/caddy"));
+        .stdout(predicate::str::contains("enabled   caddy"));
 }
 
 #[test]
@@ -2219,7 +2298,7 @@ fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains(
             "\n    4. autoheal restarts only containers that have a healthcheck\n",
         ));
-    let compose = fx.read("stack/core/autoheal/compose.yml");
+    let compose = fx.read("stack/autoheal/compose.yml");
     assert!(compose.starts_with("# holo-template: template=autoheal version=3 service=autoheal "));
     assert!(compose.contains("\n  \"autoheal-socket-proxy\":\n"));
 }
@@ -2234,14 +2313,22 @@ fn new_at(fx: &Fixture, target: &str, extra: &[&str]) -> assert_cmd::assert::Ass
 }
 
 #[test]
-fn docker_new_picks_the_stack_and_the_group() {
+fn docker_new_picks_the_stack() {
     let fx = Fixture::new();
     new_at(&fx, "web", &[])
         .success()
         .stderr(predicate::str::contains("run `holo docker up stack`"));
-    assert!(fx.path("stack/app/web/compose.yml").is_file());
-    new_at(&fx, "db", &["--core"]).success();
-    assert!(fx.path("stack/core/db/compose.yml").is_file());
+    assert!(fx.path("stack/web/compose.yml").is_file());
+    new_at(&fx, "db", &["--core"])
+        .failure()
+        .code(2)
+        .stderr(predicate::str::contains("--core"));
+    assert!(!fx.path("stack/db").exists());
+    for name in ["core", "app"] {
+        new_at(&fx, name, &[])
+            .failure()
+            .stderr(predicate::str::contains("is reserved"));
+    }
 
     with_two_registered_stacks(&fx);
     new_at(&fx, "api", &[])
@@ -2252,18 +2339,16 @@ fn docker_new_picks_the_stack_and_the_group() {
     new_at(&fx, "second/api", &[])
         .success()
         .stderr(predicate::str::contains("run `holo docker up second`"));
-    assert!(fx.path("other/app/api/compose.yml").is_file());
+    assert!(fx.path("other/api/compose.yml").is_file());
     new_at(&fx, "nosuch/api", &[])
         .failure()
         .stderr(predicate::str::contains(
             "no stack named `nosuch` is registered",
         ));
-    for target in ["core/cache", "second/core/cache"] {
-        new_at(&fx, target, &[])
-            .failure()
-            .stderr(predicate::str::contains("add --core for the core group"));
-    }
-    assert!(!fx.path("other/core/cache").exists());
+    new_at(&fx, "second/app/cache", &[])
+        .failure()
+        .stderr(predicate::str::contains("use <name> or <stack>/<name>"));
+    assert!(!fx.path("other/cache").exists());
 }
 
 #[test]
@@ -2272,7 +2357,7 @@ fn docker_new_needs_a_registered_stack() {
     new_at(&fx, "web", &[])
         .failure()
         .stderr(predicate::str::contains("no stacks are registered"));
-    assert!(!fx.path("stack/app/web").exists());
+    assert!(!fx.path("stack/web").exists());
 }
 
 #[test]
@@ -2308,11 +2393,11 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
             .failure()
             .code(2)
             .stderr(predicate::str::contains(error));
-        assert!(!fx.path("stack/app/web").exists(), "{extra:?}");
+        assert!(!fx.path("stack/web").exists(), "{extra:?}");
     }
 
     new(&["--private", "8080"]).assert().success();
-    let compose = fx.read("stack/app/web/compose.yml");
+    let compose = fx.read("stack/web/compose.yml");
     assert!(
         compose.contains("      holo.ingress: \"private\"\n      holo.port: \"8080\"\n"),
         "{compose}"
@@ -2329,7 +2414,7 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
         .args(["--direct", "32400"])
         .assert()
         .success();
-    let compose = fx.read("stack/app/media/compose.yml");
+    let compose = fx.read("stack/media/compose.yml");
     assert!(
         compose.contains(
             "      # Direct route through Caddy; see the README. To turn it off on one\n"
@@ -2364,7 +2449,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("holo config set public_domain"));
-    assert!(!fx.path("stack/core/dockflare").exists());
+    assert!(!fx.path("stack/dockflare").exists());
 
     fx.set("public_domain", "example.com");
     new()
@@ -2381,7 +2466,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .stderr(predicate::str::contains(
             "`holo docker access dockflare --email <you>`, with `--group <id>`",
         ));
-    let compose = fx.read("stack/core/dockflare/compose.yml");
+    let compose = fx.read("stack/dockflare/compose.yml");
     assert!(
         compose.contains("\n  \"dockflare-cloudflared\":\n"),
         "{compose}"
@@ -2397,7 +2482,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .args(["docker", "ls"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("enabled   core/dockflare"));
+        .stdout(predicate::str::contains("enabled   dockflare"));
 
     // The name checks still apply.
     new()
@@ -2442,7 +2527,7 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
         for name in names {
             assert = assert.stderr(predicate::str::contains(*name));
         }
-        assert!(!fx.path("stack/core/proxy").exists(), "{extra:?}");
+        assert!(!fx.path("stack/proxy").exists(), "{extra:?}");
     }
 }
 
@@ -2450,7 +2535,7 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
 fn service_names_must_be_unique_across_registered_stacks() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
-    fx.write("other/app/redis/compose.yml", "services: {}\n");
+    fx.write("other/redis/compose.yml", "services: {}\n");
 
     fx.holo()
         .args(["docker", "config", "stack"])
@@ -2476,7 +2561,7 @@ fn service_names_must_be_unique_across_registered_stacks() {
         .stderr(predicate::str::contains(
             "service web already exists in the registered stack second",
         ));
-    assert!(!fx.path("stack/app/web").exists());
+    assert!(!fx.path("stack/web").exists());
 
     // A registered stack that cannot be read is skipped.
     fs::remove_dir_all(fx.path("other")).unwrap();
@@ -2489,7 +2574,7 @@ fn service_names_must_be_unique_across_registered_stacks() {
 #[test]
 fn duplicate_service_names_get_no_tunnel_route() {
     let fx = ingress_fixture(PUBLIC_REDIS);
-    fx.write("other/app/redis/compose.yml", "services: {}\n");
+    fx.write("other/redis/compose.yml", "services: {}\n");
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("other"))
@@ -2647,7 +2732,7 @@ fn concurrent_stack_adds_register_every_stack() {
     let fx = Fixture::unregistered();
     let dirs: Vec<String> = (0..10)
         .map(|n| {
-            fx.write(&format!("s{n}/core/web/compose.yml"), "services: {}\n");
+            fx.write(&format!("s{n}/web/compose.yml"), "services: {}\n");
             fx.path(&format!("s{n}")).display().to_string()
         })
         .collect();
@@ -2670,7 +2755,7 @@ fn concurrent_stack_adds_register_every_stack() {
 fn only_one_of_two_stacks_with_the_same_name_registers() {
     let fx = Fixture::new();
     for dir in ["media-a", "media-b"] {
-        fx.write(&format!("{dir}/core/web/compose.yml"), "services: {}\n");
+        fx.write(&format!("{dir}/web/compose.yml"), "services: {}\n");
     }
     let (a, b) = (
         fx.path("media-a").display().to_string(),
@@ -2995,7 +3080,7 @@ fn every_stack_is_checked_for_the_docker_gid() {
     assert_eq!(fx.read("docker.log").matches(INSPECT).count(), 2);
 }
 
-const REDIS_LOCAL: &str = "stack/core/redis/compose.local.yml";
+const REDIS_LOCAL: &str = "stack/redis/compose.local.yml";
 
 /// A fixture whose `docker` can fail validation on request, and whose
 /// editors are on `PATH`.
@@ -3034,7 +3119,7 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "set label holo.ingress of stack/core/redis",
+            "set label holo.ingress of stack/redis",
         ))
         .stderr(predicate::str::contains("configuration is valid"))
         .stderr(predicate::str::contains(
@@ -3046,7 +3131,7 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
     );
     assert!(
         fx.read("stack/compose.auto.yml")
-            .contains("      - \"./core/redis/compose.local.yml\"\n")
+            .contains("      - \"./redis/compose.local.yml\"\n")
     );
 
     fx.write(
@@ -3054,13 +3139,11 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         "# mine\nservices:\n  \"redis\":\n    labels:\n      \"holo.ingress\": \"private\" # why\n",
     );
     fx.holo()
-        .args(["docker", "override", "core/redis", "--label", "b=2"])
+        .args(["docker", "override", "redis", "--label", "b=2"])
         .args(["--env", "TZ=UTC"])
         .assert()
         .success()
-        .stderr(predicate::str::contains(
-            "set variable TZ of stack/core/redis",
-        ));
+        .stderr(predicate::str::contains("set variable TZ of stack/redis"));
     assert_eq!(
         fx.read(REDIS_LOCAL),
         "# mine\nservices:\n  \"redis\":\n    labels:\n      \"holo.ingress\": \"private\" # why\n      \
@@ -3077,7 +3160,7 @@ fn override_sets_labels_and_variables_and_keeps_comments() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "removed label holo.ingress of stack/core/redis",
+            "removed label holo.ingress of stack/redis",
         ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
@@ -3104,10 +3187,10 @@ fn override_without_a_change_writes_nothing_and_runs_no_docker() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "label a of stack/core/redis already has that value",
+            "label a of stack/redis already has that value",
         ))
         .stderr(predicate::str::contains(
-            "variable TZ is not set in stack/core/redis/compose.local.yml",
+            "variable TZ is not set in stack/redis/compose.local.yml",
         ))
         .stderr(predicate::str::contains("no change to"));
     assert_eq!(fx.read(REDIS_LOCAL), local);
@@ -3139,7 +3222,7 @@ fn override_removes_a_file_left_empty() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "core/redis/compose.local.yml: nothing was left in it",
+            "redis/compose.local.yml: nothing was left in it",
         ))
         .stderr(predicate::str::contains(
             "run `holo docker up stack` to apply",
@@ -3241,7 +3324,7 @@ fn override_refuses_files_and_links_it_cannot_edit() {
         .failure()
         .stderr(predicate::str::contains("line 4: a list instead of a map"))
         .stderr(predicate::str::contains(
-            "edit it with `holo docker override stack/core/redis`",
+            "edit it with `holo docker override stack/redis`",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), list);
 
@@ -3255,17 +3338,13 @@ fn override_refuses_files_and_links_it_cannot_edit() {
         .stderr(predicate::str::contains("is a link"));
     assert_eq!(fx.read("elsewhere.yml"), "services: {}\n");
 
-    std::os::unix::fs::symlink(
-        fx.path("stack/core/cloudflared"),
-        fx.path("stack/app/linked"),
-    )
-    .unwrap();
+    std::os::unix::fs::symlink(fx.path("stack/cloudflared"), fx.path("stack/linked")).unwrap();
     fx.holo()
         .args(["docker", "override", "linked", "--label", "b=2"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("behind a link"));
-    assert!(!fx.path("stack/core/cloudflared/compose.local.yml").exists());
+    assert!(!fx.path("stack/cloudflared/compose.local.yml").exists());
     assert!(!fx.path("docker.log").exists());
 }
 
@@ -3320,9 +3399,7 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
         .stderr(predicate::str::contains(
             "give that name with --compose-service",
         ))
-        .stderr(predicate::str::contains(
-            "holo docker override stack/core/redis",
-        ));
+        .stderr(predicate::str::contains("holo docker override stack/redis"));
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert_eq!(generated(&fx), before);
 
@@ -3337,9 +3414,7 @@ fn override_rolls_back_a_change_that_breaks_the_stack() {
         .args(["docker", "override", "redis", "--label", "a=2"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains(
-            "holo docker override stack/core/redis",
-        ));
+        .stderr(predicate::str::contains("holo docker override stack/redis"));
     assert_eq!(fx.read(REDIS_LOCAL), local);
     assert_eq!(generated(&fx), before);
 }
@@ -3364,10 +3439,10 @@ fn override_writes_under_a_named_compose_service() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "set label autoheal of redis-sentinel in stack/core/redis",
+            "set label autoheal of redis-sentinel in stack/redis",
         ))
         .stderr(predicate::str::contains(
-            "label b is not set for redis-sentinel in stack/core/redis/compose.local.yml",
+            "label b is not set for redis-sentinel in stack/redis/compose.local.yml",
         ));
     assert_eq!(
         fx.read(REDIS_LOCAL),
@@ -3528,9 +3603,9 @@ fn override_needs_one_known_service_and_warns_for_a_disabled_one() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "app/plex is disabled, so Compose does not load its override",
+            "plex is disabled, so Compose does not load its override",
         ));
-    assert!(fx.path("stack/app/plex/compose.local.yml").is_file());
+    assert!(fx.path("stack/plex/compose.local.yml").is_file());
 }
 
 fn editor_mode(fx: &Fixture, mode: &str, text: &str) {
@@ -3632,7 +3707,7 @@ fn override_validates_the_file_a_retargeted_link_leads_to() {
         "elsewhere/compose.local.yml",
         "services:\n  linked:\n    image: [\n",
     );
-    std::os::unix::fs::symlink(fx.path("first"), fx.path("stack/app/linked")).unwrap();
+    std::os::unix::fs::symlink(fx.path("first"), fx.path("stack/linked")).unwrap();
     fx.write("fail-config", "");
     editor_mode(&fx, "retarget", "");
     fx.holo()
@@ -3648,7 +3723,7 @@ fn override_validates_the_file_a_retargeted_link_leads_to() {
 fn override_opens_an_existing_file_in_a_directory_it_cannot_list() {
     let fx = override_fixture();
     fx.write(REDIS_LOCAL, "services:\n  redis: {}\n");
-    let dir = fx.path("stack/core/redis");
+    let dir = fx.path("stack/redis");
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
     let result = fx
         .holo()
@@ -3672,7 +3747,7 @@ fn override_keeps_an_invalid_editor_save() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "with `holo docker override stack/core/redis`, or remove it",
+            "with `holo docker override stack/redis`, or remove it",
         ));
     assert!(fx.read(REDIS_LOCAL).ends_with("    image: [\n"));
 }

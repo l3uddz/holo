@@ -1,38 +1,16 @@
-//! Stack layout: discovery of the stack root and its services.
+//! Stack layout: the stack root and its services.
 //!
-//! A stack root holds service directories under the groups `core/` and
-//! `app/`, each with a `compose.yml`, and optionally a hand-written base
-//! `compose.yml`. A regular `.disabled` file in a service directory excludes
-//! that service, and a regular `compose.local.yml` overrides its
-//! `compose.yml` on this host.
+//! A stack root holds one directory per service, each with a `compose.yml`,
+//! and optionally a hand-written base `compose.yml`. A regular `.disabled`
+//! file in a service directory excludes that service, and a regular
+//! `compose.local.yml` overrides its `compose.yml` on this host. The empty
+//! file `.holo-stack` marks the root as a stack while it has no service.
 
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-
-/// A service group. Groups deploy in the order of [`Group::ALL`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Group {
-    /// Infrastructure services, deployed first.
-    Core,
-    /// Application services.
-    App,
-}
-
-impl Group {
-    /// Every group, in deployment order.
-    pub(crate) const ALL: [Self; 2] = [Self::Core, Self::App];
-
-    /// Directory name of the group.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Core => "core",
-            Self::App => "app",
-        }
-    }
-}
 
 /// Optional hand-written base file in the stack root.
 pub(crate) const BASE_FILE: &str = "compose.yml";
@@ -43,6 +21,17 @@ pub(crate) const SERVICE_FILE: &str = "compose.yml";
 /// Optional per-service override, merged after [`SERVICE_FILE`].
 pub(crate) const LOCAL_FILE: &str = "compose.local.yml";
 
+/// Empty file that marks a directory as a stack, also with no service, so
+/// that an empty stack differs from an empty mount point.
+pub(crate) const MARKER: &str = ".holo-stack";
+
+/// The folders that held the services before the flat layout. A service
+/// may not take these names, so a half-made one never looks like them.
+pub(crate) const OLD_GROUPS: [&str; 2] = ["core", "app"];
+
+/// The folder a filesystem keeps in its root, which only root may enter.
+const LOST_FOUND: &str = "lost+found";
+
 const DISABLED_MARKER: &str = ".disabled";
 
 /// A located stack root.
@@ -52,12 +41,13 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    /// The stack at `root`, which must be a directory. holo opens only
-    /// registered stacks, by their registered path.
+    /// The stack at `root`, which must be a directory in the flat layout.
+    /// holo opens only registered stacks, by their registered path.
     pub(crate) fn open(root: &Path) -> Result<Self> {
         if !root.is_dir() {
             bail!("{} is not a directory", root.display());
         }
+        check_layout(root)?;
         Ok(Self { root: root.into() })
     }
 
@@ -92,23 +82,32 @@ impl Stack {
         self.root.join(BASE_FILE).is_file()
     }
 
-    /// Whether the root has a `core/` or `app/` directory, following links.
-    /// A new stack has them before it has any service.
-    pub(crate) fn has_group_dir(&self) -> bool {
-        Group::ALL
-            .iter()
-            .any(|group| self.root.join(group.as_str()).is_dir())
+    /// Whether the root holds the [`MARKER`] file.
+    pub(crate) fn has_marker(&self) -> bool {
+        self.root.join(MARKER).is_file()
     }
 
-    /// Whether the root is a stack: it has a group directory, which every
-    /// service lives in, or a base `compose.yml`. An empty directory, such
-    /// as a mount point whose mount is not up, is not.
+    /// Whether the root is a stack: it has the marker, a base `compose.yml`
+    /// or a service. An empty directory, such as a mount point whose mount
+    /// is not up, is not.
     pub(crate) fn is_stack(&self) -> bool {
-        self.has_group_dir() || self.has_base_file()
+        self.has_marker()
+            || self.has_base_file()
+            || self.services().is_ok_and(|services| !services.is_empty())
     }
 
-    /// All services: `core` before `app`, each sorted by the byte order of
-    /// their Compose path.
+    /// Writes the [`MARKER`] file when it is missing. Returns whether it
+    /// wrote one.
+    pub(crate) fn mark(&self) -> Result<bool> {
+        let marker = self.root.join(MARKER);
+        if marker.is_file() {
+            return Ok(false);
+        }
+        fs::write(&marker, "").with_context(|| format!("failed to create {}", marker.display()))?;
+        Ok(true)
+    }
+
+    /// All services, sorted by the byte order of their Compose path.
     pub(crate) fn services(&self) -> Result<Vec<Service>> {
         self.services_with(Lookup::Lenient)
     }
@@ -121,45 +120,49 @@ impl Stack {
     }
 
     fn services_with(&self, lookup: Lookup) -> Result<Vec<Service>> {
+        let read_error = || format!("failed to read {}", self.root.display());
         let mut services = Vec::new();
-        for group in Group::ALL {
-            let mut found = self.group_services(group, lookup)?;
-            found.sort_by_cached_key(Service::compose_path);
-            services.extend(found);
-        }
-        Ok(services)
-    }
-
-    /// The services named `name`, in `group` when given.
-    pub(crate) fn matching(&self, name: &str, group: Option<Group>) -> Result<Vec<Service>> {
-        Ok(self
-            .services()?
-            .into_iter()
-            .filter(|service| service.name == name && group.is_none_or(|g| service.group == g))
-            .collect())
-    }
-
-    fn group_services(&self, group: Group, lookup: Lookup) -> Result<Vec<Service>> {
-        let group_dir = self.root.join(group.as_str());
-        let read_error = || format!("failed to read {}", group_dir.display());
-
-        let entries = match fs::read_dir(&group_dir) {
-            Ok(entries) => entries,
-            Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
-                return Ok(Vec::new());
-            }
-            Err(err) => return Err(err).with_context(read_error),
-        };
-
-        let mut services = Vec::new();
-        for entry in entries {
+        for entry in fs::read_dir(&self.root).with_context(read_error)? {
             let entry = entry.with_context(read_error)?;
-            if let Some(service) = Service::from_entry(group, &entry, lookup)? {
+            if let Some(service) = Service::from_entry(&entry, lookup)? {
                 services.push(service);
             }
         }
+        services.sort_by_cached_key(Service::compose_path);
         Ok(services)
     }
+
+    /// The services named `name`: none or one.
+    pub(crate) fn matching(&self, name: &str) -> Result<Vec<Service>> {
+        Ok(self
+            .services()?
+            .into_iter()
+            .filter(|service| service.name == name)
+            .collect())
+    }
+}
+
+/// Refuses the layout of older holo versions: a `core` or `app` folder in
+/// the root that is no service of its own.
+fn check_layout(root: &Path) -> Result<()> {
+    let old = OLD_GROUPS.iter().any(|group| {
+        let dir = root.join(group);
+        dir.is_dir() && !dir.join(SERVICE_FILE).exists()
+    });
+    if old {
+        bail!(
+            "{root} uses the old core/ and app/ folders; move each service folder in them up one \
+             level into {root}, then remove core/ and app/",
+            root = root.display()
+        );
+    }
+    Ok(())
+}
+
+/// Whether a root entry named `name` is skipped: hidden entries and the
+/// filesystem's `lost+found`.
+pub(crate) fn is_skipped(name: &str) -> bool {
+    name.starts_with('.') || name == LOST_FOUND
 }
 
 /// A lowercase DNS label: 1 to 63 lowercase letters, digits and `-`,
@@ -228,7 +231,6 @@ impl Lookup {
 
 /// A service directory with a `compose.yml`.
 pub(crate) struct Service {
-    group: Group,
     name: String,
     dir: PathBuf,
     /// Whether a regular `compose.local.yml` was found when the service was
@@ -237,9 +239,9 @@ pub(crate) struct Service {
 }
 
 impl Service {
-    /// A service for a group directory entry, or `None` for hidden entries
-    /// and entries without a `compose.yml`.
-    fn from_entry(group: Group, entry: &DirEntry, lookup: Lookup) -> Result<Option<Self>> {
+    /// A service for a root entry, or `None` for skipped entries, files and
+    /// directories without a `compose.yml`.
+    fn from_entry(entry: &DirEntry, lookup: Lookup) -> Result<Option<Self>> {
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else {
             bail!(
@@ -249,13 +251,12 @@ impl Service {
         };
 
         let dir = entry.path();
-        if name.starts_with('.') || !lookup.exists(&dir.join(SERVICE_FILE))? {
+        if is_skipped(name) || !lookup.exists(&dir.join(SERVICE_FILE))? {
             return Ok(None);
         }
 
         let local = dir.join(LOCAL_FILE).is_file();
         Ok(Some(Self {
-            group,
             name: name.to_owned(),
             dir,
             local,
@@ -272,20 +273,20 @@ impl Service {
         &self.name
     }
 
-    /// `group/name`.
+    /// The service's id within its stack: its name.
     pub(crate) fn id(&self) -> String {
-        format!("{}/{}", self.group.as_str(), self.name)
+        self.name.clone()
     }
 
     /// Compose file path relative to the stack root.
     pub(crate) fn compose_path(&self) -> String {
-        format!("{}/{SERVICE_FILE}", self.id())
+        format!("{}/{SERVICE_FILE}", self.name)
     }
 
     /// Path of the service's local override relative to the stack root, when
     /// it is a regular file or a symlink to one.
     pub(crate) fn local_path(&self) -> Option<String> {
-        self.local.then(|| format!("{}/{LOCAL_FILE}", self.id()))
+        self.local.then(|| format!("{}/{LOCAL_FILE}", self.name))
     }
 
     pub(crate) fn is_enabled(&self) -> bool {
@@ -332,30 +333,80 @@ mod tests {
     }
 
     #[test]
-    fn orders_core_before_app_and_sorts_by_path_bytes() {
-        let tmp = stack(&["app/b", "app/a", "core/z", "core/a-b", "core/a"]);
+    fn sorts_services_by_path_bytes() {
+        let tmp = stack(&["b", "a", "z", "a-b"]);
         let stack = Stack::open(tmp.path()).unwrap();
         // "a-b/" sorts before "a/" because '-' (0x2d) < '/' (0x2f).
-        assert_eq!(
-            ids(&stack),
-            ["core/a-b", "core/a", "core/z", "app/a", "app/b"]
+        assert_eq!(ids(&stack), ["a-b", "a", "b", "z"]);
+    }
+
+    #[test]
+    fn skips_hidden_dirs_files_and_dirs_without_compose_file() {
+        let tmp = stack(&[".hidden", "real", "lost+found"]);
+        fs::create_dir_all(tmp.path().join("empty")).unwrap();
+        fs::write(tmp.path().join(BASE_FILE), "").unwrap();
+        fs::write(tmp.path().join(MARKER), "").unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
+        assert_eq!(ids(&stack), ["real"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn strict_reads_skip_a_lost_found_they_may_not_enter() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = stack(&["plex"]);
+        let lost = tmp.path().join(LOST_FOUND);
+        fs::create_dir(&lost).unwrap();
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o000)).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
+        let ids: Vec<String> = stack
+            .services_strictly()
+            .unwrap()
+            .iter()
+            .map(Service::id)
+            .collect();
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(ids, ["plex"]);
+    }
+
+    #[test]
+    fn refuses_the_old_layout() {
+        for old in ["app/plex", "core/dockflare"] {
+            let tmp = stack(&[old]);
+            let err = Stack::open(tmp.path()).err().unwrap().to_string();
+            assert!(err.contains("old core/ and app/ folders"), "{err}");
+        }
+        let tmp = stack(&["plex"]);
+        fs::create_dir(tmp.path().join("app")).unwrap();
+        assert!(Stack::open(tmp.path()).is_err(), "an empty app/ is old too");
+    }
+
+    #[test]
+    fn a_service_named_app_is_no_old_layout() {
+        let tmp = stack(&["app"]);
+        let stack = Stack::open(tmp.path()).unwrap();
+        assert_eq!(ids(&stack), ["app"]);
+    }
+
+    #[test]
+    fn a_stack_has_a_marker_a_base_file_or_a_service() {
+        let is_stack = |tmp: &TempDir| Stack::open(tmp.path()).unwrap().is_stack();
+        let empty = stack(&[]);
+        assert!(!is_stack(&empty));
+        fs::create_dir(empty.path().join("unfinished")).unwrap();
+        assert!(
+            !is_stack(&empty),
+            "a folder without compose.yml is no service"
         );
-    }
-
-    #[test]
-    fn skips_hidden_dirs_and_dirs_without_compose_file() {
-        let tmp = stack(&["core/.hidden", "core/real"]);
-        fs::create_dir_all(tmp.path().join("core/empty")).unwrap();
-        fs::write(tmp.path().join("core/file"), "").unwrap();
-        let stack = Stack::open(tmp.path()).unwrap();
-        assert_eq!(ids(&stack), ["core/real"]);
-    }
-
-    #[test]
-    fn missing_groups_are_empty() {
-        let tmp = stack(&["app/only"]);
-        let stack = Stack::open(tmp.path()).unwrap();
-        assert_eq!(ids(&stack), ["app/only"]);
+        assert!(is_stack(&stack(&["plex"])));
+        let base = stack(&[]);
+        fs::write(base.path().join(BASE_FILE), "").unwrap();
+        assert!(is_stack(&base));
+        let marked = stack(&[]);
+        let opened = Stack::open(marked.path()).unwrap();
+        assert!(opened.mark().unwrap());
+        assert!(!opened.mark().unwrap());
+        assert!(is_stack(&marked));
     }
 
     #[test]
@@ -370,7 +421,7 @@ mod tests {
 
     #[test]
     fn name_comes_from_the_root_as_given() {
-        let tmp = stack(&["app/svc"]);
+        let tmp = stack(&["svc"]);
         let named = |root: PathBuf| Stack { root }.name().unwrap();
         let dir_name = tmp.path().file_name().unwrap().to_str().unwrap().to_owned();
 
@@ -379,13 +430,13 @@ mod tests {
             named(PathBuf::from(format!("{}/", tmp.path().display()))),
             dir_name
         );
-        assert_eq!(named(tmp.path().join("app/..")), dir_name);
+        assert_eq!(named(tmp.path().join("svc/..")), dir_name);
     }
 
     #[cfg(unix)]
     #[test]
     fn name_keeps_a_symlinked_stack_name() {
-        let tmp = stack(&["app/svc"]);
+        let tmp = stack(&["svc"]);
         let link = tmp.path().join("prod");
         std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
         let stack = Stack::open(&link).unwrap();
@@ -425,29 +476,26 @@ mod tests {
 
     /// The one service named `name` in `stack`.
     fn one(stack: &Stack, name: &str) -> Service {
-        let mut found = stack.matching(name, None).unwrap();
+        let mut found = stack.matching(name).unwrap();
         assert_eq!(found.len(), 1, "{name}");
         found.remove(0)
     }
 
     #[test]
-    fn matching_finds_every_service_of_a_name_or_only_its_group() {
-        let tmp = stack(&["core/redis", "core/db", "app/db"]);
+    fn matching_finds_the_service_of_a_name() {
+        let tmp = stack(&["redis", "db"]);
         let stack = Stack::open(tmp.path()).unwrap();
-        let ids = |name: &str, group: Option<Group>| -> Vec<String> {
-            let found = stack.matching(name, group).unwrap();
+        let ids = |name: &str| -> Vec<String> {
+            let found = stack.matching(name).unwrap();
             found.iter().map(Service::id).collect()
         };
-        assert_eq!(ids("redis", None), ["core/redis"]);
-        assert_eq!(ids("db", None), ["core/db", "app/db"]);
-        assert_eq!(ids("db", Some(Group::App)), ["app/db"]);
-        assert_eq!(ids("redis", Some(Group::App)), Vec::<String>::new());
-        assert_eq!(ids("nope", None), Vec::<String>::new());
+        assert_eq!(ids("redis"), ["redis"]);
+        assert_eq!(ids("nope"), Vec::<String>::new());
     }
 
     #[test]
     fn set_enabled_toggles_marker() {
-        let tmp = stack(&["app/plex"]);
+        let tmp = stack(&["plex"]);
         let stack = Stack::open(tmp.path()).unwrap();
         let plex = one(&stack, "plex");
         assert!(plex.is_enabled());
@@ -460,13 +508,13 @@ mod tests {
 
     #[test]
     fn only_a_regular_local_file_overrides() {
-        let tmp = stack(&["app/web", "app/plain", "app/odd"]);
-        fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
-        fs::create_dir(tmp.path().join("app/odd").join(LOCAL_FILE)).unwrap();
+        let tmp = stack(&["web", "plain", "odd"]);
+        fs::write(tmp.path().join("web").join(LOCAL_FILE), "").unwrap();
+        fs::create_dir(tmp.path().join("odd").join(LOCAL_FILE)).unwrap();
         let stack = Stack::open(tmp.path()).unwrap();
         let local = |name: &str| one(&stack, name).local_path();
 
-        assert_eq!(local("web").as_deref(), Some("app/web/compose.local.yml"));
+        assert_eq!(local("web").as_deref(), Some("web/compose.local.yml"));
         assert_eq!(local("plain"), None);
         assert_eq!(local("odd"), None);
     }
@@ -474,14 +522,14 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_symlinked_local_file_overrides_like_its_target() {
-        let tmp = stack(&["app/web", "app/dangling"]);
+        let tmp = stack(&["web", "dangling"]);
         fs::write(tmp.path().join("web.local.yml"), "").unwrap();
         let link = |service: &str, target: &str| {
             let path = tmp.path().join(service).join(LOCAL_FILE);
             std::os::unix::fs::symlink(tmp.path().join(target), path).unwrap();
         };
-        link("app/web", "web.local.yml");
-        link("app/dangling", "missing.yml");
+        link("web", "web.local.yml");
+        link("dangling", "missing.yml");
         let stack = Stack::open(tmp.path()).unwrap();
 
         assert!(one(&stack, "web").local_path().is_some());
@@ -500,8 +548,8 @@ mod tests {
 
     #[test]
     fn only_a_regular_file_disables() {
-        let tmp = stack(&["app/plex"]);
-        fs::create_dir(tmp.path().join("app/plex/.disabled")).unwrap();
+        let tmp = stack(&["plex"]);
+        fs::create_dir(tmp.path().join("plex/.disabled")).unwrap();
         let stack = Stack::open(tmp.path()).unwrap();
         assert!(one(&stack, "plex").is_enabled());
     }

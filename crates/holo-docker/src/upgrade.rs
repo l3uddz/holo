@@ -28,7 +28,7 @@ pub struct TemplateReport {
 /// services couldn't be listed.
 #[derive(Debug)]
 pub struct TemplateService {
-    /// `<stack>/<group>/<name>`, or `<stack>` for a stack that failed.
+    /// `<stack>/<name>`, or `<stack>` for a stack that failed.
     pub id: String,
     /// The template and version its header records; `None` when it failed.
     pub current: Option<(String, u32)>,

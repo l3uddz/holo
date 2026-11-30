@@ -276,7 +276,7 @@ struct Fixture {
 }
 
 impl Fixture {
-    /// The stack `media` with `app/plex` and `app/web`, `public_domain`,
+    /// The stack `media` with `plex` and `web`, `public_domain`,
     /// `public_ip` and the token set, and `plex` a direct route, registered
     /// as `media`.
     fn new() -> Self {
@@ -319,10 +319,7 @@ impl Fixture {
 
     fn stack(&self, name: &str, services: &[&str]) {
         for service in services {
-            self.write(
-                &format!("{name}/app/{service}/compose.yml"),
-                "services: {}\n",
-            );
+            self.write(&format!("{name}/{service}/compose.yml"), "services: {}\n");
         }
     }
 
@@ -585,9 +582,8 @@ fn up_deletes_the_record_of_a_removed_service_after_the_start() {
 #[test]
 fn a_new_empty_stack_does_not_stop_the_delete_of_another_stacks_record() {
     let fx = Fixture::new();
-    for group in ["core", "app"] {
-        fs::create_dir_all(fx.path("tools").join(group)).unwrap();
-    }
+    fs::create_dir_all(fx.path("tools")).unwrap();
+    fs::write(fx.path("tools/.holo-stack"), "").unwrap();
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("tools"))
@@ -736,7 +732,7 @@ fn a_failed_profile_read_still_switches_active_services() {
 fn a_service_directory_without_its_file_keeps_its_record() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "plex"));
-    fs::remove_file(fx.path("media/app/plex/compose.yml")).unwrap();
+    fs::remove_file(fx.path("media/plex/compose.yml")).unwrap();
     fx.resolve("media", &[("web", WEB)]);
     let (ok, stderr) = fx.up();
     assert!(ok, "{stderr}");
@@ -816,7 +812,7 @@ fn down_deletes_the_record_of_a_disabled_service_after_the_stop() {
     fx.record(marked("r1", "media", "plex"));
     fx.record(marked("r2", "media", "jelly"));
     fx.stack("media", &["jelly"]);
-    fx.write("media/app/plex/.disabled", "");
+    fx.write("media/plex/.disabled", "");
     let jelly = PLEX;
     fx.resolve("media", &[("jelly", jelly), ("web", WEB)]);
     let (ok, stderr) = fx.down();
@@ -834,8 +830,8 @@ fn down_all_deletes_the_disabled_records_of_each_stack() {
     let fx = Fixture::unregistered();
     fx.stack("tools", &["sonarr", "radarr"]);
     fx.resolve("tools", &[("radarr", PLEX)]);
-    fx.write("tools/app/sonarr/.disabled", "");
-    fx.write("media/app/plex/.disabled", "");
+    fx.write("tools/sonarr/.disabled", "");
+    fx.write("media/plex/.disabled", "");
     fx.resolve("media", &[("web", WEB)]);
     fx.record(marked("r1", "media", "plex"));
     fx.record(marked("r2", "tools", "sonarr"));
@@ -859,7 +855,7 @@ fn down_all_deletes_the_disabled_records_of_each_stack() {
 fn a_failed_down_deletes_nothing() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "plex"));
-    fx.write("media/app/plex/.disabled", "");
+    fx.write("media/plex/.disabled", "");
     fx.resolve("media", &[("web", WEB)]);
     fx.write("down-fails", "");
     let (ok, stderr) = fx.down();
@@ -1000,7 +996,7 @@ fn a_moved_service_keeps_its_record_in_either_order() {
     fx.stack("tools", &["plex"]);
     fx.resolve("tools", &[("plex", PLEX)]);
     fx.register("tools");
-    fs::remove_dir_all(fx.path("media/app/plex")).unwrap();
+    fs::remove_dir_all(fx.path("media/plex")).unwrap();
     fx.resolve("media", &[("web", WEB)]);
     fx.record(marked("r1", "media", "plex"));
     up_in_order(&fx, "media", "tools");
@@ -1062,7 +1058,11 @@ fn a_stack_registered_through_its_link_sends_its_requests() {
 fn down_of_an_empty_stack_deletes_nothing() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "plex"));
-    fs::remove_dir_all(fx.path("media/app")).unwrap();
+    // An empty mount point: no service and no marker.
+    for entry in ["plex", "web"] {
+        fs::remove_dir_all(fx.path("media").join(entry)).unwrap();
+    }
+    fs::remove_file(fx.path("media/.holo-stack")).unwrap();
     fx.resolve("media", &[]);
     let (ok, stderr) = fx.down();
     assert!(ok, "{stderr}");
@@ -1077,8 +1077,9 @@ fn down_of_an_empty_stack_deletes_nothing() {
 fn down_of_a_stack_without_services_deletes_its_stale_records() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "plex"));
+    // `stack add` wrote the marker, so the stack stays one without services.
     for service in ["plex", "web"] {
-        fs::remove_dir_all(fx.path("media/app").join(service)).unwrap();
+        fs::remove_dir_all(fx.path("media").join(service)).unwrap();
     }
     fx.resolve("media", &[]);
     let (ok, stderr) = fx.down();

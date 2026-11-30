@@ -158,7 +158,7 @@ impl Fixture {
     }
 
     fn stack(&self, name: &str) {
-        self.write(&format!("{name}/app/app/compose.yml"), "services: {}\n");
+        self.write(&format!("{name}/app/compose.yml"), "services: {}\n");
     }
 
     fn resolve(&self, stack: &str, project: &str, services: &str) {

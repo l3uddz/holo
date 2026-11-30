@@ -1,5 +1,5 @@
-//! `holo docker` and `holo stack`: manage Docker Compose stacks laid out as
-//! `core/*` and `app/*` service directories.
+//! `holo docker` and `holo stack`: manage Docker Compose stacks, one
+//! directory per service in the stack root.
 //!
 //! holo generates `compose.auto.yml` with the configured Docker network and an
 //! include per enabled service, layered over an optional hand-written
@@ -49,7 +49,7 @@ use crate::address::Address;
 use crate::deploy::Deployment;
 use crate::ingress::Kind;
 use crate::scaffold::{Ingress, Source, Template};
-use crate::stack::{Group, Stack};
+use crate::stack::Stack;
 use crate::target::Selected;
 
 /// Arguments for `holo docker`.
@@ -88,19 +88,19 @@ enum DockerCommand {
     },
     /// Enable a service (takes effect on the next `up`)
     Enable {
-        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
+        /// Service: `name` or `stack/name`
         service: String,
     },
     /// Disable a service (takes effect on the next `up`)
     Disable {
-        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
+        /// Service: `name` or `stack/name`
         service: String,
     },
     /// Change a service's compose.local.yml: set or remove labels and
     /// variables with the flags, or edit it in $VISUAL or $EDITOR; then
     /// validate the stack
     Override {
-        /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
+        /// Service: `name` or `stack/name`
         service: String,
         /// Set a label in compose.local.yml (repeatable)
         #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
@@ -126,8 +126,7 @@ enum DockerCommand {
     /// Put the Dockflare UI route behind Cloudflare Access through the
     /// Cloudflare API: check first, ask before each change, then verify
     Access {
-        /// Service from the Dockflare template: `name`, `group/name`,
-        /// `stack/name` or `stack/group/name`
+        /// Service from the Dockflare template: `name` or `stack/name`
         service: String,
         /// Email address that may log in (repeatable, required)
         #[arg(long = "email", value_name = "ADDRESS", required = true)]
@@ -159,12 +158,9 @@ enum DockerCommand {
         /// Container image, such as nginx:1.27
         #[arg(long)]
         image: Option<String>,
-        /// Create it from a built-in template, in the core group
+        /// Create it from a built-in template
         #[arg(long, value_enum, conflicts_with_all = ["public", "private", "direct"])]
         template: Option<Template>,
-        /// Create it in the core group instead of app
-        #[arg(long)]
-        core: bool,
         /// Route this container port publicly through the Cloudflare tunnel
         #[arg(long, value_name = "PORT", conflicts_with_all = ["private", "direct"], value_parser = port())]
         public: Option<u16>,
@@ -222,7 +218,6 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             target,
             image,
             template,
-            core,
             public,
             private,
             direct,
@@ -236,12 +231,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
                 // clap requires one of them.
                 (None, None) => bail!("holo docker new needs --image or --template"),
             };
-            let group = if *core || template.is_some() {
-                Group::Core
-            } else {
-                Group::App
-            };
-            new_service(config, target, group, source)
+            new_service(config, target, source)
         }
         DockerCommand::Up { stacks } => each(config, stacks, |name, stack| up(name, stack, config)),
         DockerCommand::Down { stacks } => each(config, stacks, |name, stack| {
@@ -299,9 +289,6 @@ fn ingress_option(
 /// only registered stack.
 fn new_target<'a>(config: &Config, text: &'a str) -> Result<(String, Stack, &'a str)> {
     let address = Address::parse(text)?;
-    if address.group.is_some() {
-        bail!("`{text}` names a group; give `[<stack>/]<name>`, and add --core for the core group");
-    }
     let name = address.name;
     let stack_name = match address.stack {
         Some(stack) if config.stacks().contains_key(stack) => stack.to_owned(),
@@ -326,7 +313,7 @@ fn only_stack(config: &Config, name: &str) -> Result<String> {
     )
 }
 
-fn new_service(config: &Config, target: &str, group: Group, source: Source<'_>) -> Result<()> {
+fn new_service(config: &Config, target: &str, source: Source<'_>) -> Result<()> {
     let (stack_name, stack, name) = new_target(config, target)?;
     if let Some(other) = stacks::services_elsewhere(config, &stack).get(name) {
         bail!(
@@ -342,7 +329,7 @@ fn new_service(config: &Config, target: &str, group: Group, source: Source<'_>) 
              first: `holo config set public_domain <domain>`"
         );
     }
-    let path = scaffold::create(&stack, group, name, source)?;
+    let path = scaffold::create(&stack, name, source)?;
     done!(
         "created {}; review it, then run `holo docker up {stack_name}`",
         path.display()
@@ -415,9 +402,15 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
 /// Deploys `stack`, registered as `name`. A stack with no services yet,
 /// such as a new one, has nothing to start: Compose would refuse it, and a
 /// run over every stack would stop there. An empty directory, such as a
-/// mount point that is down, is no such stack, so `up` still fails there.
+/// mount point that is down, has no marker, so `up` still fails there.
+/// A stack with a service or a base file gets the marker, so it stays a
+/// stack once its last service is gone.
 fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
-    if stack.has_group_dir() && !stack.has_base_file() && stack.services()?.is_empty() {
+    if stack.has_base_file() || !stack.services()?.is_empty() {
+        if stack.mark()? {
+            debug!("wrote the stack marker of {name}");
+        }
+    } else if stack.has_marker() {
         note!(
             "the stack has no services, so nothing starts; `holo docker down {name}` stops the \
              containers of removed services"
