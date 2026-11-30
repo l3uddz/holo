@@ -23,7 +23,7 @@ Only the `holo docker up` and `holo docker down` commands SHALL manage the DNS r
 
 ### Requirement: Why holo skips DNS records
 
-When `holo docker up` does not manage DNS records and the stack has direct routes, holo SHALL log one `info` line that it does not manage their DNS records, naming what is missing: `public_ip`, `CLOUDFLARE_API_TOKEN`, or a stack directory name that holo can use. In every other case it SHALL log this at `debug`.
+When `holo docker up` does not manage DNS records and the stack has direct routes, holo SHALL log one `info` line that it does not manage their DNS records, naming what is missing: `public_ip`, `CLOUDFLARE_API_TOKEN`, or a stack directory name that holo can use. When another registered stack has the directory name, holo SHALL warn instead, as below. In every other case it SHALL log this at `debug`.
 
 #### Scenario: No public_ip
 
@@ -141,7 +141,7 @@ holo SHALL delete a record only when its comment is this stack's marker for a se
 
 #### Scenario: Removed service
 
-- **GIVEN** a record `plex.example.com` with the marker of this stack and service `plex`, pointing at `public_ip`, and the directory of `plex` was removed
+- **GIVEN** a record `plex.example.com` with the marker of this stack and service `plex`, pointing at `public_ip`, and the directory of `plex` was removed, while another service remains
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo deletes the record after `docker compose up -d` succeeds, and logs that `plex` is no longer a direct route
 
@@ -219,7 +219,7 @@ When holo deletes a record before `docker compose up -d` and the service has a t
 
 ### Requirement: Failed delete before the start
 
-When a delete before `docker compose up -d` fails, holo SHALL warn that it could not delete the record. When the service has its own `dockflare.*` labels, the warning SHALL add the Dockflare fix. For a tunnel route that holo wires, the blocked-tunnel warning SHALL give that fix instead, once. A service without a tunnel SHALL get no Dockflare text.
+When the read again or the delete before `docker compose up -d` fails or runs out of time, holo SHALL warn that it could not delete the record. The warning SHALL add the Dockflare fix when the service has its own `dockflare.*` labels, or when the list of its tunnel name failed. Otherwise, for a tunnel route that holo wires, the blocked-tunnel warning SHALL give that fix, once. A service without a tunnel SHALL get no Dockflare text.
 
 #### Scenario: Delete refused for a service without a tunnel
 
@@ -229,7 +229,7 @@ When a delete before `docker compose up -d` fails, holo SHALL warn that it could
 
 ### Requirement: Latest look at a blocking record
 
-holo SHALL judge whether a record still blocks a tunnel route by its latest look at it, from the list of the tunnel name and from a read again before a delete, joined by record ID. A record seen only through the read again SHALL count, and the Dockflare fix SHALL appear once per record. A record that a read again showed gone, at another name, or of another type SHALL get no blocked-tunnel warning.
+holo SHALL judge whether a record still blocks a tunnel route by its latest look at it, from the list of the tunnel name and from a read again before a delete, joined by record ID. A record seen only through the read again SHALL count, and the Dockflare fix SHALL appear once per record. A record that a read again showed gone, at another name, or of a type other than `A` or `AAAA` SHALL get no blocked-tunnel warning.
 
 #### Scenario: Record renamed between the phases
 

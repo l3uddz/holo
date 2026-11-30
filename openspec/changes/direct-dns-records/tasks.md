@@ -29,7 +29,7 @@
   - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
   - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
   - `{}` and `{"services": {}}`.
-- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, a symlinked `--dir` whose link name is another registered stack's directory name, and a registered entry with the same name whose directory is missing.
+- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, a symlinked `--dir` whose link name is another registered stack's directory name, a registered entry with the same name whose directory is missing, a stack registered through a link whose target has the marker name, two registered stacks whose paths differ but canonicalize to one directory name, and a link to this same registered stack, which must not block.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
@@ -39,6 +39,8 @@
   - a moved service, a registered stack that cannot be read, and a moved service in a directory of another name;
   - a service with a direct route in this run is never a candidate, also when the kept set misses it;
   - the restart hint for `public` and for own `dockflare.*` labels, and none for `none`;
+  - the stack itself empty or unreadable, with and without matching records;
+  - a failed read again for a service with own `dockflare.*` labels, and a failed tunnel-name list, both with the Dockflare fix in the delete warning;
   - an IPv6 address, and the other address family;
   - a proxied record, and a marker over 100 characters;
   - a service part that is not a DNS label, and a stack name with other characters.
@@ -58,7 +60,7 @@
   - on `down`: read the kept set without planning routes, and delete after `docker compose down`.
 - [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
   - create, and keep;
-  - delete after a service is removed;
+  - delete after a service is removed, while another service remains;
   - switch direct to tunnel, with the delete before `up -d`;
   - switch tunnel to direct: a warning with the Dockflare hint, then a create once the `CNAME` is gone;
   - a tunnel route blocked by an unmarked `A` record;
@@ -81,7 +83,8 @@
   - a stack registered under a name other than its directory name;
   - no zone for the domain, a create that another run won, `holo docker disable`, and a marker over 100 characters;
   - a stack that is not registered and shares its directory name with a registered stack, chosen with `--dir` and from the current directory: the fake API gets no request;
-  - `down` of a stack that is an empty directory deletes nothing;
+  - `down` of a stack that is an empty directory deletes nothing, chosen with `--dir`, with the fake `docker` answering `{"services": {}}` and records that pass every other rule;
+  - a symlinked `--dir` named after another registered stack sends no request;
   - a 403 at `debug` for a stack with tunnel routes only;
   - an inactive profile that keeps its record;
   - `up --all` with a service that moved between two stacks, in both orders;
