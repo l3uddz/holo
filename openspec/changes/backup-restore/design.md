@@ -21,6 +21,14 @@ See proposal.md for the motivation. The current state that shapes the approach:
   - The owner of a subvolume root may snapshot it, also into a folder inside itself, and may clear its read-only flag.
   - Without `CAP_SYS_ADMIN`, a delete needs `user_subvol_rm_allowed` and write permission on the subvolume root. A read-only subvolume refuses that write, so a user clears the flag first.
   - `btrfs subvolume delete` as a user needs no search ioctl. Some versions print a warning about the default subvolume.
+- **Task 1 results, on Docker 29.10.1 with overlay2 and AppArmor and seccomp on:**
+  - **The image.** `docker import` of a 10 KiB empty tar gives a runnable image of size 0. A bind-mounted static musl binary runs in it with every D4 flag.
+  - **Capabilities.** With only `DAC_READ_SEARCH`, root reads a file of another owner with mode 0600; without it, it can't. The extract capabilities set owner, mode, a user attribute and an ACL.
+  - **Streams.** 2 GiB through `docker run` stdout took 1.1 s, and through stdin into a file 1.6 s, start included. A start costs about 0.15 s.
+  - **Hashing.** The `sha2` crate hashes 2.3 GB/s. The stream and the hash aren't the bottleneck.
+  - **`docker kill`** by name ends a `--rm` helper (exit 137) and leaves no container.
+  - **A dynamically linked binary** makes `docker run` exit 255, with `exec <path>: no such file or directory` on stderr.
+  - **`docker start` with a missing `-v` bind source** succeeds; Docker creates the folder as root.
 - **The maintainer's host.** `data_dir` is the top-level subvolume of its own btrfs filesystem and the user owns it. `btrfs-progs` is installed. The mount lacks `user_subvol_rm_allowed`.
 
 ## Goals / Non-Goals
@@ -139,7 +147,7 @@ Bind { source, read_only }
   - The helper never mounts `backup_dir`.
 - **The result line.** The helper's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and shows all other lines as details.
 - **Starting it.** `holo __helper` is dispatched before the config loads.
-- **A binary that can't run.** The exit code that a dynamically linked binary gives is taken from task 1. Only that code maps to "the backup helper could not run holo; use the static release binary".
+- **A binary that can't run.** Exit 255 with `exec <exe>: no such file or directory` on stderr, which task 1 measured, maps to "the backup helper could not run holo; use the static release binary". Any other failure shows Docker's own error.
 - **Leftovers.** Each backup and restore first kills containers labelled `holo.helper=1` that an earlier run left behind.
 
 ### D5. Format and speed
@@ -290,11 +298,9 @@ Steps 2 to 4 sit under the guard and the journal. The order is the config first,
 
 ## Risks / Trade-offs
 
-- **[`docker import` of an empty tar may not run.]** → Task 1 checks it first, with a `busybox` fallback.
 - **[A snapshot is the state after a power cut.]** → Databases recover through their journals, and every app shares the same moment. The README says so.
 - **[New code handles data as root.]** → Members are checked before unpacking, links are never followed, and the archive helper mounts read-only. Round-trip tests cover the metadata.
 - **[Every run is a full copy.]** → The README says to prune old runs. `--dry-run` shows the free space, and ENOSPC ends the run cleanly.
-- **[The stream through the docker CLI may cap throughput.]** → Task 1 measures it before the design builds on it.
 - **[A stack that doesn't resolve loses its label rules for that run.]** → A loud warning and a manifest flag. Rules that must always hold belong in `backup.toml`.
 
 ## Migration Plan

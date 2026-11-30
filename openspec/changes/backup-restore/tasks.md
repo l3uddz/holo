@@ -9,7 +9,7 @@ Every commit must pass `mise run ci` on its own, because merge commits keep each
 
 No commit. The maintainer's coordinator runs this after asking. It must be done before task 5.
 
-- [ ] 1.1 Build a throwaway static musl test program. It writes a tar and zstd stream of a folder to stdout, reads a stream from stdin into a folder with owners, modes and extended attributes, and exits.
+- [x] 1.1 Build a throwaway static musl test program. It writes a tar and zstd stream of a folder to stdout, reads a stream from stdin into a folder with owners, modes and extended attributes, and exits.
 
   Run it the way D4 describes, with throwaway names, and record each of these in the PR:
   - `docker import` of an empty tar gives a runnable image;
@@ -21,7 +21,7 @@ No commit. The maintainer's coordinator runs this after asking. It must be done 
   - what `docker start` does when a bind source is missing;
   - the Docker version and image store.
 
-  If the empty image or the stream fails, update D4 before task 5.
+  Done on the maintainer's development host: the results are in the design's Context, and D4 stands.
 
 ## 2. Leftovers of the flat layout
 
