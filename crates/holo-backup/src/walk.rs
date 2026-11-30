@@ -1,0 +1,192 @@
+use std::collections::HashSet;
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read as _};
+use std::os::unix::ffi::OsStringExt as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+
+use anyhow::{Context as _, Result, ensure};
+use holo_log::note;
+use ignore::{DirEntry, WalkBuilder, WalkState};
+
+const READ_AHEAD: u64 = 1024 * 1024;
+const SLOTS: usize = 64;
+
+pub(crate) struct Entry {
+    pub path: PathBuf,
+    pub meta: Metadata,
+    pub contents: Option<Vec<u8>>,
+}
+
+pub(crate) fn read(
+    source: &Path,
+    workers: usize,
+    consume: impl FnOnce(Receiver<Result<Entry>>) -> Result<()>,
+) -> Result<()> {
+    let mounts = mount_points(&fs::read_to_string("/proc/self/mountinfo")?);
+    std::thread::scope(|scope| {
+        let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
+        let thread = scope.spawn(move || walk(source, workers, &mounts, &send));
+        let result = consume(recv);
+        thread
+            .join()
+            .map_err(|_| anyhow::anyhow!("archive walker failed"))?;
+        result
+    })
+}
+
+fn walk(
+    source: &Path,
+    workers: usize,
+    mounts: &HashSet<PathBuf>,
+    send: &SyncSender<Result<Entry>>,
+) {
+    WalkBuilder::new(source)
+        .standard_filters(false)
+        .threads(workers)
+        .build_parallel()
+        .run(|| {
+            Box::new(|item| match item {
+                Ok(entry) => visit(entry, mounts, send),
+                Err(err) => {
+                    let _ = send.send(Err(err.into()));
+                    WalkState::Quit
+                }
+            })
+        });
+}
+
+fn visit(
+    entry: DirEntry,
+    mounts: &HashSet<PathBuf>,
+    send: &SyncSender<Result<Entry>>,
+) -> WalkState {
+    if entry.depth() == 0 {
+        return WalkState::Continue;
+    }
+    if mounts.contains(entry.path()) {
+        note!("skip mount point {}", entry.path().display());
+        return WalkState::Skip;
+    }
+    let result = record(entry.into_path());
+    let failed = result.is_err();
+    if send.send(result).is_err() || failed {
+        WalkState::Quit
+    } else {
+        WalkState::Continue
+    }
+}
+
+fn record(path: PathBuf) -> Result<Entry> {
+    let meta =
+        fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
+    ensure!(
+        !meta.is_dir() || meta.ino() != 2,
+        "empty subvolume placeholder {}",
+        path.display()
+    );
+    let contents = if should_buffer(&meta) {
+        let mut bytes = Vec::new();
+        open_file(&path)?.take(meta.len()).read_to_end(&mut bytes)?;
+        Some(bytes)
+    } else {
+        None
+    };
+    Ok(Entry {
+        path,
+        meta,
+        contents,
+    })
+}
+
+fn should_buffer(meta: &Metadata) -> bool {
+    meta.is_file() && meta.len() <= READ_AHEAD && !sparse(meta)
+}
+
+pub(crate) fn sparse(meta: &Metadata) -> bool {
+    meta.blocks().saturating_mul(512) < meta.len()
+}
+
+pub(crate) fn open_file(path: &Path) -> Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK)
+                .bits()
+                .cast_signed(),
+        )
+        .open(path)
+        .with_context(|| format!("read {}", path.display()))
+}
+
+pub(crate) fn mount_points(input: &str) -> HashSet<PathBuf> {
+    input
+        .lines()
+        .filter_map(|line| {
+            let path = line.split_whitespace().nth(4)?;
+            Some(PathBuf::from(std::ffi::OsString::from_vec(unescape(
+                path.as_bytes(),
+            ))))
+        })
+        .collect()
+}
+
+fn unescape(mut input: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    while let Some((&first, rest)) = input.split_first() {
+        if let [
+            b'\\',
+            a @ b'0'..=b'3',
+            b @ b'0'..=b'7',
+            c @ b'0'..=b'7',
+            tail @ ..,
+        ] = input
+        {
+            bytes.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
+            input = tail;
+        } else {
+            bytes.push(first);
+            input = rest;
+        }
+    }
+    bytes
+}
+
+/// Supplies exactly the advertised number of bytes. A file that shrank
+/// contributes zeros for missing bytes, so the next header still lines up.
+pub(crate) struct Padded<R> {
+    pub reader: R,
+    pub left: u64,
+    pub read: u64,
+}
+
+impl<R: io::Read> io::Read for Padded<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let limit = buffer
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        let buffer = &mut buffer[..limit];
+        let n = self.reader.read(buffer)?;
+        self.read += n as u64;
+        let n = if n == 0 {
+            buffer.fill(0);
+            limit
+        } else {
+            n
+        };
+        self.left -= n as u64;
+        Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mount_paths_keep_escaped_characters() {
+        let mounts = mount_points("20 10 0:7 / /app/cache\\040files rw - tmpfs tmpfs rw\n");
+        assert_eq!(mounts, HashSet::from([PathBuf::from("/app/cache files")]));
+    }
+}

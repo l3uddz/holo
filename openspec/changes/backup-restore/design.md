@@ -210,7 +210,7 @@ Bind { source, read_only }
   - each stack's name and path, and its path relative to `stacks_dir` when it was under it;
   - each archive's kind, name, stack, mode, sha256, size, bytes read, files, rules with sources, skipped stack files, status and error.
 
-  Names are checked as DNS labels when read, and a newer `format` is refused.
+  App names are checked as DNS labels when read, and stack names follow the registry rules. A newer `format` is refused.
 
 ### D8. Cleanup after errors, signals and kills
 

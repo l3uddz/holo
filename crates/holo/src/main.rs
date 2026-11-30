@@ -33,6 +33,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Back up host preferences, stacks and app data
+    Backup(holo_backup::BackupArgs),
+
+    #[command(name = "__helper", hide = true)]
+    Helper(holo_backup::HelperArgs),
+
     /// Show or change host preferences exported as HOLO_* variables
     Config(holo_config::ConfigArgs),
 
@@ -66,8 +72,15 @@ fn main() -> ExitCode {
 }
 
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
+    if let Command::Helper(args) = command {
+        return holo_backup::run_helper(args);
+    }
     let config = Config::load()?;
     match command {
+        Command::Backup(args) => {
+            return holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION"));
+        }
+        Command::Helper(_) => return Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config)?,
         Command::Docker(args) => holo_docker::run(&args, config)?,
         Command::Env(args) => holo_config::run_env(&args, config)?,
@@ -91,5 +104,6 @@ fn builtins() -> Vec<String> {
     command
         .get_subcommands()
         .map(|subcommand| subcommand.get_name().to_owned())
+        .chain(std::iter::once("restore".to_owned()))
         .collect()
 }

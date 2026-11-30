@@ -31,6 +31,12 @@ pub use crate::file::default_path;
 pub use crate::key::Key;
 pub use crate::lock::BackupLock;
 
+/// Whether a name can identify a stack in the registry.
+#[must_use]
+pub fn is_stack_name(name: &str) -> bool {
+    key::is_simple_name(name)
+}
+
 /// Where a key's effective value comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {

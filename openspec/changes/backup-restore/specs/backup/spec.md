@@ -31,7 +31,7 @@ holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and wr
 
 ### Requirement: Manifest
 
-`manifest.toml` SHALL hold the format version 1, the holo version, the run time, the host, `data_dir`, `stacks_dir`, each stack's path, and per archive its kind, name, stack, mode (`snapshot`, `stopped` or `live`), SHA-256, size, bytes read, files, patterns with sources, skipped stack files, status and error. holo SHALL refuse a manifest with a newer format version or a name that isn't a DNS label.
+`manifest.toml` SHALL hold the format version 1, the holo version, the run time, the host, `data_dir`, `stacks_dir`, each stack's path, and per archive its kind, name, stack, mode (`snapshot`, `stopped` or `live`), SHA-256, size, bytes read, files, patterns with sources, skipped stack files, status and error. holo SHALL refuse a manifest with a newer format version or an app name that is not a DNS label, or a stack name that the registry does not allow.
 
 #### Scenario: Newer format
 

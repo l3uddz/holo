@@ -1,0 +1,72 @@
+//! Host backup and the container entry point that archives app data.
+
+mod apps;
+mod archive;
+mod config_archive;
+mod helper;
+mod manifest;
+mod proc;
+mod run;
+mod walk;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use holo_config::Config;
+
+/// Arguments for `holo backup`.
+#[derive(Debug, Args)]
+pub struct BackupArgs {
+    #[command(subcommand)]
+    command: BackupCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum BackupCommand {
+    /// Back up the config, stacks and app folders.
+    Create,
+}
+
+/// Arguments for holo's internal container entry point.
+#[derive(Debug, Args)]
+pub struct HelperArgs {
+    #[command(subcommand)]
+    command: HelperCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum HelperCommand {
+    Archive { source: PathBuf, workers: u32 },
+}
+
+/// Runs a backup command.
+///
+/// # Errors
+///
+/// Returns an error when the requested operation cannot finish.
+pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
+    match args.command {
+        BackupCommand::Create => run::create(config, version),
+    }
+}
+
+/// Runs an operation in the backup helper without loading host preferences.
+///
+/// # Errors
+///
+/// Returns an error when the helper cannot finish its operation.
+pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
+    match args.command {
+        HelperCommand::Archive { source, workers } => {
+            let stats = archive::write(&source, workers, std::io::stdout().lock())?;
+            eprintln!(
+                "{}{}",
+                helper::RESULT_PREFIX,
+                serde_json::to_string(&stats)?
+            );
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}

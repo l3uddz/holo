@@ -10,7 +10,7 @@ holo docker new whoami --image traefik/whoami:v1.10 --public 80   # add a servic
 holo docker up media                        # deploy one stack
 holo docker up                              # deploy every registered stack
 holo update                                 # update holo, its plugins and templates
-holo plugin add backup example/holo-backup  # install a plugin from its releases
+holo plugin add health example/holo-health  # install a plugin from its releases
 holo <name> ...                             # runs the holo-<name> plugin
 ```
 
@@ -1379,9 +1379,9 @@ letters, digits, `-` and `_`.
 ### Installing plugins: `holo plugin`
 
 ```sh
-holo plugin add backup example/holo-backup   # install the latest release
+holo plugin add health example/holo-health   # install the latest release
 holo plugin ls                               # name, repository and version
-holo plugin rm backup
+holo plugin rm health
 ```
 
 holo keeps installed plugins in `~/.local/share/holo/plugins` (`$XDG_DATA_HOME` is honoured). Each plugin is a directory that holds its binary and a `release.toml` with the repository and version it came from. `holo update` keeps these plugins current.

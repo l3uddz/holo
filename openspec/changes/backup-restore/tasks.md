@@ -52,13 +52,13 @@ Commit: `feat(update): refuse to update while a backup or restore runs`
 
 Commit: `feat(backup): back up the config and app data`
 
-- [ ] 5.1 Add the workspace dependencies `zstd` (feature `zstdmt`), `ignore`, and `signal-hook` without default features. Allow `BSD-2-Clause` in `deny.toml`.
-- [ ] 5.2 Create `crates/holo-backup` with `lib.rs` and `proc.rs`. Wire them into `main.rs`:
+- [x] 5.1 Add the workspace dependencies `zstd` (feature `zstdmt`) and `ignore`. Allow `BSD-2-Clause` in `deny.toml`.
+- [x] 5.2 Create `crates/holo-backup` with `lib.rs` and `proc.rs`. Wire them into `main.rs`:
   - `backup`, with `create` only for now;
   - the hidden `__helper`, dispatched before `Config::load`.
 
   Move the example plugin named `backup` in `crates/holo/tests/update.rs` and in the README to another name.
-- [ ] 5.3 `walk.rs` and `archive.rs`, as D5 describes:
+- [x] 5.3 `walk.rs` and `archive.rs`, as D5 describes:
   - the `./` member first;
   - GNU headers with PAX `mtime` and extended attributes;
   - parallel walk threads with a read-ahead queue bounded at 64 MiB;
@@ -70,16 +70,16 @@ Commit: `feat(backup): back up the config and app data`
   - the inode-2 check;
   - zstd level 3 with a checksum and the worker split;
   - the result line.
-- [ ] 5.4 `helper.rs`:
+- [x] 5.4 `helper.rs`:
   - make the image;
   - the run flags and capabilities of D4;
   - a stdout hasher thread, writing the 0600 file;
   - the byte check;
   - details from stderr;
   - the exit code from task 1.
-- [ ] 5.5 `manifest.rs`: format 1 with all D7 fields, the UTC time stamp, `.partial` and the final rename with syncs, `latest`, and the checks on read.
-- [ ] 5.6 `config_archive.rs`: write `holo.tar.zst` as the user. Leave out the generated `compose.auto*.yml`, skip unreadable files with a warning, and list them in the manifest.
-- [ ] 5.7 `run.rs` and `apps.rs`, minimal:
+- [x] 5.5 `manifest.rs`: format 1 with all D7 fields, the UTC time stamp, `.partial` and the final rename with syncs, and the checks on read.
+- [x] 5.6 `config_archive.rs`: write `holo.tar.zst` as the user. Leave out the generated `compose.auto*.yml`, skip unreadable files with a warning, and list them in the manifest.
+- [x] 5.7 `run.rs` and `apps.rs`, minimal:
   - take the lock;
   - check `backup_dir`;
   - the config archive, then every app with a folder, one at a time, read live;
@@ -147,7 +147,7 @@ Commit: `feat(backup): stop the containers that write into an app`
   - mounts of all of `data_dir`;
   - stop, then start, providers first;
   - the journal with the app name, and its recovery that skips missing IDs.
-- [ ] 7.2 `run.rs`:
+- [ ] 7.2 `run.rs` (add `signal-hook` without default features here):
   - the stop per app as the default, one app at a time, and `--live`;
   - the guard;
   - the `signal_hook::iterator` thread that kills the helpers;
@@ -200,7 +200,7 @@ Before this task, the coordinator runs the btrfs sequence on the test server, wi
 Commit: `feat(backup): list, verify and plan backup runs`
 
 - [ ] 9.1 Up to 3 helpers at once for snapshot and live runs on hosts with 4 CPUs or more, with the worker split of D5. Step lines name the app.
-- [ ] 9.2 `verify.rs`: `holo backup ls` on stdout, newest first, with the states; `holo backup verify [<run>]` checks hashes and decodes to the end as the user.
+- [ ] 9.2 `verify.rs`: `holo backup ls` on stdout, newest first, with the states; `holo backup verify [<run>]` resolves `latest`, checks hashes and decodes to the end as the user.
 - [ ] 9.3 `--dry-run` of D3 and D6, with the free space: no snapshot, no stop, no run folder.
 
   Verify with e2e tests:

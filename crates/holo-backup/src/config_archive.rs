@@ -1,0 +1,144 @@
+use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{self, ErrorKind, Write};
+use std::path::Path;
+
+use anyhow::{Context as _, Result};
+use holo_config::Config;
+use tar::{Builder, Header};
+use tracing::warn;
+
+use crate::manifest::{self, Archive, CONFIG_ARCHIVE, Kind};
+use crate::{helper, walk};
+
+pub(crate) fn write(config: &Config, base: &Path) -> Result<Archive> {
+    let file = manifest::private_file(&base.join(CONFIG_ARCHIVE))?;
+    let mut encoder = zstd::Encoder::new(file, 3)?;
+    encoder.include_checksum(true)?;
+    let mut tar = Builder::new(encoder);
+    let mut info = Archive::new(Kind::Config, "holo".to_owned(), None, "live");
+    append_config(&mut tar, config.path(), "config/config.toml", &mut info)?;
+    append_config(&mut tar, config.env_path(), "config/env.toml", &mut info)?;
+    for (i, root) in config.stacks().values().enumerate() {
+        write_stack(
+            &mut tar,
+            root,
+            Path::new("stacks").join(i.to_string()).as_path(),
+            &mut info,
+        )?;
+    }
+    let file = tar.into_inner()?.finish()?;
+    file.sync_all()?;
+    let (hash, size) = helper::hash_copy(File::open(base.join(CONFIG_ARCHIVE))?, io::sink())?;
+    info.sha256 = Some(hash);
+    info.size = size;
+    Ok(info)
+}
+
+fn append_config(
+    tar: &mut Builder<impl Write>,
+    src: &Path,
+    dst: &str,
+    archive: &mut Archive,
+) -> Result<()> {
+    match File::open(src) {
+        Ok(file) => append_file(tar, file, Path::new(dst), archive),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("read {}", src.display())),
+    }
+}
+
+fn write_stack(
+    tar: &mut Builder<impl Write>,
+    root: &Path,
+    prefix: &Path,
+    info: &mut Archive,
+) -> Result<()> {
+    let filter = |entry: &ignore::DirEntry| !generated(entry.file_name());
+    let walker = ignore::WalkBuilder::new(root)
+        .standard_filters(false)
+        .filter_entry(filter)
+        .sort_by_file_name(OsStr::cmp)
+        .build();
+    tar.follow_symlinks(false);
+    for item in walker {
+        match item {
+            Ok(entry) => {
+                let target = prefix.join(entry.path().strip_prefix(root)?);
+                write_stack_entry(tar, &entry, &target, info)?;
+            }
+            Err(err) => skip_walk_entry(&err, info)?,
+        }
+    }
+    Ok(())
+}
+
+fn generated(name: &OsStr) -> bool {
+    name.to_str().is_some_and(|name| {
+        name.starts_with("compose.auto")
+            && Path::new(name).extension().is_some_and(|ext| ext == "yml")
+    })
+}
+
+fn skip_walk_entry(err: &ignore::Error, info: &mut Archive) -> Result<()> {
+    if let ignore::Error::WithPath { path, err } = err
+        && err.is_io()
+    {
+        skipped(path, info);
+        return Ok(());
+    }
+    if let ignore::Error::WithDepth { err, .. } = err {
+        return skip_walk_entry(err, info);
+    }
+    anyhow::bail!("could not walk a registered stack: {err}");
+}
+
+fn write_stack_entry(
+    tar: &mut Builder<impl Write>,
+    entry: &ignore::DirEntry,
+    target: &Path,
+    info: &mut Archive,
+) -> Result<()> {
+    let src = entry.path();
+    let kind = entry.file_type().context("stack member type is missing")?;
+    if kind.is_file() {
+        match walk::open_file(src) {
+            Ok(file) => append_file(tar, file, target, info)?,
+            Err(_) => skipped(src, info),
+        }
+    } else if kind.is_dir() || kind.is_symlink() {
+        tar.append_path_with_name(src, target)?;
+        info.files += 1;
+    } else {
+        skipped(src, info);
+    }
+    Ok(())
+}
+
+fn skipped(path: &Path, info: &mut Archive) {
+    warn!(
+        "skip unreadable or unsupported stack member {}",
+        path.display()
+    );
+    info.skipped.push(path.to_path_buf());
+}
+
+fn append_file(
+    tar: &mut Builder<impl Write>,
+    file: File,
+    target: &Path,
+    info: &mut Archive,
+) -> Result<()> {
+    let mut header = Header::new_gnu();
+    let meta = file.metadata()?;
+    header.set_metadata(&meta);
+    let mut padded = walk::Padded {
+        reader: file,
+        left: meta.len(),
+        read: 0,
+    };
+    tar.append_data(&mut header, target, &mut padded)?;
+    info.files += 1;
+    info.bytes_read += padded.read;
+    Ok(())
+}

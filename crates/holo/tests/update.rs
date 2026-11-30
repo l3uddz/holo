@@ -813,13 +813,13 @@ fn update_is_built_in() {
 
 // ---------------------------------------------------------------- holo plugin
 
-/// Publishes `holo-backup` 1.2.0 from `example/holo-backup`.
-fn publish_backup(fx: &Fixture) {
+/// Publishes `holo-health` 1.2.0 from `example/holo-health`.
+fn publish_health(fx: &Fixture) {
     fx.github.publish(
-        "example/holo-backup",
+        "example/holo-health",
         "v1.2.0",
-        "holo-backup",
-        &[("holo-backup", b"#!/bin/sh\necho \"backup $*\"\n")],
+        "holo-health",
+        &[("holo-health", b"#!/bin/sh\necho \"health $*\"\n")],
         Sums::Good,
         false,
     );
@@ -839,30 +839,30 @@ fn entries(dir: &Path) -> Vec<String> {
 #[test]
 fn plugin_add_installs_a_runnable_plugin() {
     let fx = Fixture::new();
-    publish_backup(&fx);
+    publish_health(&fx);
     fx.holo()
-        .args(["plugin", "add", "backup", "example/holo-backup"])
+        .args(["plugin", "add", "health", "example/holo-health"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "installed plugin `backup` 1.2.0 from example/holo-backup",
+            "installed plugin `health` 1.2.0 from example/holo-health",
         ));
-    assert_eq!(entries(&fx.plugins()), ["backup"]);
+    assert_eq!(entries(&fx.plugins()), ["health"]);
     assert_eq!(
-        fx.record("backup"),
-        "repo = \"example/holo-backup\"\nversion = \"1.2.0\"\n"
+        fx.record("health"),
+        "repo = \"example/holo-health\"\nversion = \"1.2.0\"\n"
     );
     fx.holo()
-        .args(["backup", "now"])
+        .args(["health", "now"])
         .assert()
         .success()
-        .stdout("backup now\n");
+        .stdout("health now\n");
 }
 
 #[test]
 fn plugin_add_changes_nothing_when_it_fails() {
     let fx = Fixture::new();
-    publish_backup(&fx);
+    publish_health(&fx);
     fx.github.publish(
         "example/holo-odd",
         "release-7",
@@ -885,16 +885,16 @@ fn plugin_add_changes_nothing_when_it_fails() {
     );
     let cases: [(&[&str], &str); 7] = [
         (
-            &["docker", "example/holo-backup"],
+            &["docker", "example/holo-health"],
             "`docker` is a built-in command",
         ),
         (
-            &["help", "example/holo-backup"],
+            &["help", "example/holo-health"],
             "`help` is a built-in command",
         ),
-        (&["a.b", "example/holo-backup"], "invalid plugin name `a.b`"),
+        (&["a.b", "example/holo-health"], "invalid plugin name `a.b`"),
         (
-            &["backup", "nope"],
+            &["health", "nope"],
             "repository `nope` must be `owner/name`",
         ),
         (&["odd", "example/holo-odd"], "the tag `release-7`"),
@@ -913,15 +913,15 @@ fn plugin_add_changes_nothing_when_it_fails() {
             .stderr(predicate::str::contains(message));
         assert_eq!(entries(&fx.plugins()), Vec::<String>::new(), "{args:?}");
     }
-    fx.plugin("backup", "example/holo-backup", "1.0.0");
+    fx.plugin("health", "example/holo-health", "1.0.0");
     fx.holo()
-        .args(["plugin", "add", "backup", "other/repo"])
+        .args(["plugin", "add", "health", "other/repo"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "plugin `backup` is already installed",
+            "plugin `health` is already installed",
         ));
-    assert!(fx.record("backup").contains("1.0.0"));
+    assert!(fx.record("health").contains("1.0.0"));
 }
 
 #[test]
@@ -934,24 +934,24 @@ fn plugin_ls_lists_plugins_in_name_order() {
         .stdout("")
         .stderr(predicate::str::contains("no plugins are installed"));
     fx.plugin("dns", "example/holo-dns", "0.3.1");
-    fx.plugin("backup", "example/holo-backup", "1.2.0");
+    fx.plugin("health", "example/holo-health", "1.2.0");
     fs::create_dir_all(fx.plugins().join("gamma")).unwrap();
-    fs::create_dir_all(fx.plugins().join(".backup.add-x")).unwrap();
+    fs::create_dir_all(fx.plugins().join(".health.add-x")).unwrap();
     fx.holo().args(["plugin", "ls"]).assert().success().stdout(
-        "backup  example/holo-backup  1.2.0\ndns     example/holo-dns     0.3.1\ngamma   broken\n",
+        "dns     example/holo-dns     0.3.1\ngamma   broken\nhealth  example/holo-health  1.2.0\n",
     );
 }
 
 #[test]
 fn plugin_rm_removes_installed_and_broken_plugins() {
     let fx = Fixture::new();
-    publish_backup(&fx);
+    publish_health(&fx);
     fx.holo()
-        .args(["plugin", "add", "backup", "example/holo-backup"])
+        .args(["plugin", "add", "health", "example/holo-health"])
         .assert()
         .success();
     fs::create_dir_all(fx.plugins().join("gamma")).unwrap();
-    for name in ["backup", "gamma"] {
+    for name in ["health", "gamma"] {
         fx.holo()
             .args(["plugin", "rm", name])
             .assert()
@@ -960,16 +960,16 @@ fn plugin_rm_removes_installed_and_broken_plugins() {
     }
     assert_eq!(entries(&fx.plugins()), Vec::<String>::new());
     fx.holo()
-        .arg("backup")
+        .arg("health")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("unknown command `backup`"));
+        .stderr(predicate::str::contains("unknown command `health`"));
     fx.holo()
-        .args(["plugin", "rm", "backup"])
+        .args(["plugin", "rm", "health"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "plugin `backup` is not installed; see `holo plugin ls`",
+            "plugin `health` is not installed; see `holo plugin ls`",
         ));
 }
 
