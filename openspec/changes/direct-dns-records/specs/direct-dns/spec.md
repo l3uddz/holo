@@ -229,7 +229,7 @@ When a delete before `docker compose up -d` fails, holo SHALL warn that it could
 
 ### Requirement: Latest look at a blocking record
 
-holo SHALL judge whether a record still blocks a tunnel route by its latest look at it. A record that a read again showed gone, at another name, or of another type SHALL get no blocked-tunnel warning.
+holo SHALL judge whether a record still blocks a tunnel route by its latest look at it, from the list of the tunnel name and from a read again before a delete, joined by record ID. A record seen only through the read again SHALL count, and the Dockflare fix SHALL appear once per record. A record that a read again showed gone, at another name, or of another type SHALL get no blocked-tunnel warning.
 
 #### Scenario: Record renamed between the phases
 
@@ -242,6 +242,12 @@ holo SHALL judge whether a record still blocks a tunnel route by its latest look
 - **GIVEN** a record of `plex` that holo would delete, which the user deletes after holo listed it, and `plex` now has `holo.ingress: public`
 - **WHEN** holo reads the record again and gets a 404
 - **THEN** holo gives no warning about the record
+
+#### Scenario: Blocker seen only on the read again
+
+- **GIVEN** the list of the tunnel name `plex.example.com` fails, holo's marked record there reads back unchanged, and its delete is refused
+- **WHEN** holo finishes the deletes before `docker compose up -d`
+- **THEN** holo warns once that the record blocks Dockflare's `CNAME`, with the Dockflare fix
 
 ### Requirement: Tunnel routes blocked by an address record
 
@@ -339,12 +345,18 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 
 ### Requirement: A stack that shares a registered name
 
-When a registered stack with another canonical path has the directory name of the stack holo resolved, as given with `--dir`, found from the current directory, or through a symlink, holo SHALL warn once, log no `info` line, and send no Cloudflare request for it. When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack.
+When a registered stack has the directory name of the stack holo resolved, as given with `--dir`, found from the current directory, or through a symlink, and the two paths do not both canonicalize to the same directory, holo SHALL warn once, log no `info` line, and send no Cloudflare request for it. When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack.
 
 #### Scenario: Two stacks with one directory name
 
 - **GIVEN** the registered stack `/srv/one/media`, and a record with the marker of `media` for a removed service
 - **WHEN** the user runs `holo docker up --dir /srv/two/media`, a stack that is not registered
+- **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request
+
+#### Scenario: Registered entry with a missing directory
+
+- **GIVEN** the registered stack `media` whose directory is missing, and an unregistered stack `/srv/two/media`
+- **WHEN** the user runs `holo docker up --dir /srv/two/media`
 - **THEN** holo warns that another stack has the name `media`, and sends no Cloudflare request
 
 #### Scenario: Empty mount point

@@ -40,7 +40,7 @@ A command manages records when all of these hold:
 2. `public_ip` is set;
 3. a token is available: `CLOUDFLARE_API_TOKEN` in holo's environment when non-empty, else stored with `holo env`;
 4. the stack directory name uses only ASCII letters, digits, `.`, `_`, and `-`;
-5. no registered stack with another canonical path has the stack's marker name as its directory name. The marker name is the name of the path as given, so a symlink counts by its own name. The registry is always readable here: holo refuses to start with a configuration file it cannot parse. Holo checks this condition last. When it fails, holo warns once that another stack has this name, logs no `info` line, and sends no request.
+5. every registered stack whose directory name equals the stack's marker name is this stack: both paths canonicalize, to the same directory. An entry with that name whose path cannot be canonicalized, for example a missing directory, also fails the check. The marker name is the name of the path as given, so a symlink counts by its own name. The registry is always readable here: holo refuses to start with a configuration file it cannot parse. Holo checks this condition last. When it fails, holo warns once that another stack has this name, logs no `info` line, and sends no request.
 
 Otherwise it sends no request. On `up`, if the stack has direct routes, holo logs one `info` line that it does not manage their DNS records, and names what is missing. In every other case it logs at `debug`. The token check shares the token lookup with the client, but it does not use the client's "no token" error, so a missing token stays quiet.
 
@@ -218,7 +218,7 @@ Secrets:
     - for each other registered stack, the file name of its path and its service directory names, or that it could not be read;
     - `public_domain`, `public_ip`, and the listed records;
 
-    it returns the records to create, the records to delete in phases 2 and 3, the tunnel routes to check, and the log lines. A second pure function takes the records listed at the tunnel routes' names and the outcomes of phase 2, and returns the blocked-tunnel warnings. All rules above live here and have unit tests.
+    it returns the records to create, the records to delete in phases 2 and 3, the tunnel routes to check, and the log lines. A second pure function takes the records listed at the tunnel routes' names and the outcomes of phase 2, joins them by record ID with the latest look winning, and returns the blocked-tunnel warnings. A record seen only through a phase-2 read again, because the list of its tunnel name failed, counts too. All rules above live here and have unit tests.
   - New `dns.rs`: the gate, the deadline per phase, the client calls in the order above, and the logs. It turns every error into a warning.
   - `stacks.rs`: a strict read of the stack itself and of the other registered stacks. It returns, for each, its directory name and service directory names, or that it cannot be read. It also returns whether another registered stack has the marker name as its directory name.
   - `deploy.rs`: a DNS mode that is off in `Deployment::new` and that only the `up` and `down` commands turn on, the `--profile *` read of the kept set, and the hooks described in "Order".

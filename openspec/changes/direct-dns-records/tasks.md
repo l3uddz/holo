@@ -29,7 +29,7 @@
   - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
   - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
   - `{}` and `{"services": {}}`.
-- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, and a symlinked `--dir` whose link name is another registered stack's directory name.
+- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, a symlinked `--dir` whose link name is another registered stack's directory name, and a registered entry with the same name whose directory is missing.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
@@ -75,6 +75,7 @@
   - a delete in phase 2 that fails, with the Dockflare warning;
   - a record that changes before the read again, including one given the marker and name of a kept service, one renamed, one of another type, and one deleted (404) before the read again;
   - a refused delete for a service switched to `holo.ingress: none`, with no Dockflare text;
+  - a failed list of a tunnel name, then a blocker confirmed by the read again and a refused delete: one warning with the Dockflare fix;
   - a failed `--profile *` read with and without marked records;
   - a registered stack whose directory is missing;
   - a stack registered under a name other than its directory name;
