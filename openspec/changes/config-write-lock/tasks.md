@@ -53,10 +53,10 @@ Verify: `cargo test -p holo-config -p holo-docker` and `cargo test -p holo --tes
 
 ## 3. Documentation — `docs(config): mention the lock file of the config directory`
 
-- [ ] 3.1 README:
+- [x] 3.1 README:
   - in "Host preferences: `holo config`", one or two sentences: commands that change `config.toml`, `env.toml` or the stack registry run one at a time, through the lock file `.config.toml.lock` next to the config file, and a waiting command says so;
   - fix any text about `config.toml.tmp`.
-- [ ] 3.2 AGENTS.md: `lock.rs` and `save.rs` in the `holo-config` layout.
+- [x] 3.2 AGENTS.md: `lock.rs` and `save.rs` in the `holo-config` layout.
 
 Verify: `grep -n "config.toml.tmp" README.md AGENTS.md` finds nothing.
 

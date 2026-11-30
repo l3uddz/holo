@@ -11,7 +11,9 @@ Cargo workspace; run commands from the repository root.
   exported to child processes as `HOLO_*` variables. `src/key.rs` is the single
   list of keys, defaults and validation; add new preferences there. `src/env.rs`
   stores the variables of `holo env` in `env.toml` (mode 0600) and masks their
-  values, and `src/env_cli.rs` is the `holo env` command.
+  values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` is
+  the lock that makes changes to both files run one at a time, and
+  `src/save.rs` saves either file through a new temporary file.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
   the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates in `templates/`,
