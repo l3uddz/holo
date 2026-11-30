@@ -23,7 +23,7 @@ Verify: `cargo test -p holo-log` and `cargo test -p holo`.
 
 ## 2. Kinds — `feat(cli): give every message a kind`
 
-- [ ] 2.1 Replace every `info!` in the production code of `holo-config`, `holo-docker` and `holo-update` with `step!`, `done!`, `note!` or `detail!`, following design §5. Drop the leading spaces of the numbered next steps of `holo docker new`, which become `detail!`.
+- [ ] 2.1 Replace every `info!` in the production code of `holo-config`, `holo-docker` and `holo-update` with `step!`, `done!`, `note!` or `detail!`, following design §5. Drop the leading spaces of the numbered next steps of `holo docker new`, which become `detail!`. In `dns_plan.rs`, rename the `Info` level to `Note` and add `Done` for a deleted record, and map them in `dns.rs`. Update the unit tests of `dns_plan.rs` that use `Level::Info`.
 - [ ] 2.2 Add the `disallowed-macros` entry for `tracing::info` to `clippy.toml`.
 - [ ] 2.3 Update the end-to-end tests whose expected stderr changes, and add tests for the scenarios:
   - "Steps, results and notes": `· GHCR_TOKEN not set; skipping GHCR login`, `→ pulling images`, `✓ stack is up`;
@@ -34,19 +34,22 @@ Verify: `mise run lint` passes, and fails on a plain `info!` added as a trial an
 
 ## 3. Command output — `feat(docker): indent the output of docker under its step`
 
-- [ ] 3.1 In `crates/holo-docker/src/exec.rs`, make `Cmd::run` pipe the child's stdout and stderr through `copy_indented` in two scoped threads, as design §4 describes:
-  - start the threads before writing `stdin`;
-  - wait for the child after both threads end;
+- [ ] 3.1 In `crates/holo-docker/src/exec.rs`, make `Cmd::run` give the child one pipe for stdout and stderr, and copy it to stderr through `copy_indented`, as design §4 describes:
+  - drop the `Command` after the spawn;
+  - write and close `stdin`, then copy until the end of the pipe, then wait;
   - keep draining when stderr fails.
 - [ ] 3.2 Unit tests of `copy_indented`:
   - each line indented;
   - a last line without a newline;
   - non-UTF-8 bytes kept;
-  - a failing writer still drains the input.
+  - a failing writer still drains the input;
+  - `Cmd::run` with `sh` keeps the order of lines that it writes to stdout and stderr in turn.
 - [ ] 3.3 End-to-end tests in `crates/holo/tests/cli.rs`:
   - "Output below the step": `→ pulling images`, then `    Pulled`;
   - "Live output": a fake `docker` prints a line on `pull`, then waits for a file. The test sees the indented line on holo's stderr while `docker` runs, then creates the file. Every wait has a timeout.
-  - `docker login`'s stdin still arrives (the existing GHCR test).
+  - `docker login`'s stdin still arrives (the existing GHCR test);
+  - "Quiet": with `-q`, the fake `docker`'s `Pulled` still appears, indented, and no log line does.
+- [ ] 3.4 With the maintainer's go-ahead only, run a real `holo docker up` in a throwaway stack with one small image, and look at the indented plain output. Skip this task when the maintainer says no, and say so in the PR.
 
 Verify: `cargo test -p holo-docker` and `cargo test -p holo --test cli`.
 

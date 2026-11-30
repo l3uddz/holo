@@ -66,13 +66,19 @@ Each formatting function stays below cognitive complexity 10: a function maps th
 
 ### 4. Indented, live output of `Cmd::run`
 
-`Cmd::run` pipes the child's stdout and stderr.
+`Cmd::run` gives the child one pipe for both stdout and stderr, from `std::io::pipe()` (stable since Rust 1.87; the workspace's `rust-version` is 1.98). The child's stdout gets a `try_clone` of the write end, and its stderr gets the write end itself. Like today, where both go to the same descriptor, the lines keep the order in which the child wrote them.
 
-- **Reading and writing.** Inside `std::thread::scope`, one thread reads each pipe and copies it to holo's stderr with `copy_indented(reader, writer)`:
+- **Order of the steps.**
+  1. holo spawns the child, then drops the `Command`, which holds the write ends. Otherwise the read end never sees the end of the pipe.
+  2. holo writes `stdin`, as for `docker login`, and closes it. That input is a short token, far below the pipe's buffer, so the write cannot block while the child writes output.
+  3. holo copies the pipe to its stderr until the end, then waits for the child.
+
+  No thread is needed.
+- **Reading and writing.** `copy_indented(reader, writer)` does the copy:
   - It reads with `read_until(b'\n')`, so non-UTF-8 bytes pass through unchanged.
-  - It builds `"    " + line`, adds a newline when the last line has none, and writes the whole line with one `write_all` to `io::stderr()`. `Stderr` locks for each call, so lines from the two pipes never mix within a line.
-- **Order.** The threads start before holo writes `stdin`, as for `docker login`. holo waits for the child after both threads have reached the end of their pipe.
-- **When stderr fails.** If writing to stderr fails, for example because it was closed, the thread keeps reading and drops the lines. The child never blocks on a full pipe, and the command's own result decides success.
+  - It builds `"    " + line`, adds a newline when the last line has none, and writes the whole line with one `write_all` to `io::stderr()`, so a log line of holo's never lands inside it.
+- **When stderr fails.** If writing to stderr fails, for example because it was closed, `copy_indented` keeps reading and drops the lines. The child never blocks on a full pipe, and the command's own result decides success.
+- **`-q`.** The output is shown and indented at every level, as it is shown today at every level.
 - **Docker's display.** Docker's stderr is no longer a terminal, so `docker compose` prints plain progress lines instead of redrawing in place, and no colours. The user chose this.
 - **Secrets.** Nothing new is shown: these commands' output already reached the terminal. `Cmd::output` keeps capturing and hiding.
 
@@ -82,11 +88,13 @@ Alternative: a pseudo-terminal to keep Docker's display. Rejected: a new depende
 
 ### 5. Every message picks its kind
 
-Every `info!` call in production code becomes one of the four macros. The rules:
+Every `info!` call in production code becomes one of the four macros. The rules are:
 - **step:** an action that starts, such as `pulling images` or `creating …`;
 - **done:** a finished result, such as `stack is up`, `removed image …` or `stored …`;
 - **note:** information, a skip, or nothing to do, such as `… is up to date`, `… already …` or `plan: …`;
 - **detail:** an item of the list above it, such as the numbered next steps of `holo docker new`. Their leading spaces go.
+
+The DNS step of `holo docker up` and `down` logs lines that `dns_plan.rs` builds as data, each with a level, through one `match` in `dns.rs`. Its `Info` level becomes `Note`, and a new `Done` level marks the line of a deleted record. `dns.rs` maps `Note` to `note!` and `Done` to `done!`. Its other `info` lines, which keep a record or explain why holo does not manage the records, are notes.
 
 `clippy.toml` adds `disallowed-macros = [{ path = "tracing::info", reason = "use holo_log::step!, done!, note! or detail!" }]`. The macros expand to `tracing::event!`, which the rule does not cover. `mise run check` then fails on any new plain `info!`.
 
@@ -98,7 +106,9 @@ Every `info!` call in production code becomes one of the four macros. The rules:
   - the colour rule covers all four cases.
 
   The tests write through a `MakeWriter` into a buffer, with `tracing::subscriber::with_default`.
-- **`exec.rs` unit tests:** `copy_indented` indents each line, writes a last line that has no newline, keeps non-UTF-8 bytes, and keeps reading when the writer fails.
+- **`exec.rs` unit tests:**
+  - `copy_indented` indents each line, writes a last line that has no newline, keeps non-UTF-8 bytes, and keeps reading when the writer fails;
+  - `Cmd::run` with `sh` as the program keeps the order of lines written to stdout and stderr in turn.
 - **End-to-end tests in `crates/holo/tests/cli.rs`:**
   - the plain form of `holo docker up`: `→ pulling images`, then `    Pulled` from the fake `docker`, then `✓ stack is up`, and no line that starts with `INFO`;
   - a warning line starts with `! ` and an error line with `✗ `;
@@ -107,6 +117,8 @@ Every `info!` call in production code becomes one of the four macros. The rules:
 - **Existing tests:** tests that look for `WARN` in `images.rs` and `dns.rs` look for lines that start with `! ` instead, so they still fail on a warning.
 
 ## Risks / Trade-offs
+
+- [The fake `docker` cannot show how a real `docker compose` prints through a pipe] → Before the merge, with the maintainer's go-ahead, check by hand in a throwaway stack. After the release, check on the test server.
 
 - [A grandchild that keeps a pipe open would make holo wait after the command ended] → `docker` and `docker compose` do not leave such processes. This is accepted.
 - [Users lose Docker's in-place progress display and its colours] → The user chose this. A later change can add `--ansi always` if it is missed.

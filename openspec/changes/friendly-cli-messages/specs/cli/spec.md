@@ -45,8 +45,8 @@ At the default level and with `-q`, each log line SHALL start with the icon of i
 
 #### Scenario: Numbered next steps
 
-- **WHEN** the user runs `holo docker new edge --template caddy`
-- **THEN** stderr shows a line `· next steps for edge:` and each numbered step below it indented by four spaces, without an icon
+- **WHEN** the user runs `holo docker new core caddy --template caddy`
+- **THEN** stderr shows a line `· next steps for caddy:` and each numbered step below it indented by four spaces, without an icon
 
 ### Requirement: Colour
 
@@ -77,6 +77,16 @@ When holo shows the output of a command it runs, such as `docker compose pull`, 
 
 - **WHEN** `docker compose pull` prints one line, waits, and prints another
 - **THEN** holo writes the first line, indented, before the second one is printed
+
+#### Scenario: Output order
+
+- **WHEN** a command writes a line to stdout, then one to stderr, then one to stdout
+- **THEN** holo shows the three lines in that order
+
+#### Scenario: Quiet
+
+- **WHEN** the user runs `holo -q docker up` and `docker compose pull` prints `redis Pulled`
+- **THEN** stderr shows `    redis Pulled`, and no log line
 
 #### Scenario: Last line without a newline
 
