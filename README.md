@@ -419,11 +419,11 @@ managed, and `holo update` leaves it alone.
 `autoheal` templates are named `holo_<name>_internal`, and for Dockflare
 also `holo_<name>_egress`, whatever the stack is called. Before Dockflare 6,
 Caddy 4 and autoheal 3, Compose named them after the stack, such as
-`base_dockflare_internal`. After `holo update`, the next `holo docker up`
-recreates those containers on the new networks, so their routes drop for a
-moment. Compose leaves the old networks behind: remove them once with
-`docker network rm <stack>_<name>_internal`, and `<stack>_<name>_egress` for
-Dockflare.
+`base_dockflare_internal`. After `holo update` to these versions, run
+`holo docker down --stack <stack>` and then `holo docker up --stack <stack>`;
+the routes are down in between. A plain `up` is not enough: Compose keeps the
+existing containers, removes their old networks and then cannot start them.
+`down` removes the old networks too.
 
 **Adopting a service made before managed files.** A service created with
 `--template` by an older holo has no header. These steps replace only its
