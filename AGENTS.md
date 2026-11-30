@@ -172,7 +172,9 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
   which run `holo docker access` against a local fake of the Cloudflare
-  API, and in `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
+  API, in `crates/holo/tests/dns.rs`, which run the DNS records of
+  `holo docker up` and `down` against the same kind of fake, and in
+  `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
   against local servers in place of the GitHub API.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
