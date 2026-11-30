@@ -218,8 +218,8 @@ stack/
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
 | `holo docker new <core\|app> <name> --image <image>` | Create a service from holo's template |
-| `holo docker new <core\|app> <name> --template dockflare` | Create a service from a built-in template |
-| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
+| `holo docker new <core\|app> <name> --template <template>` | Create a service from a built-in template |
+| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
 | `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
 
 holo finds the stack by searching upwards from the current directory for a
@@ -389,8 +389,9 @@ tunnel route, or `--direct` for a [direct route](#direct-routes-holo-docker-new-
 writes the `holo.ingress` and `holo.port` labels described below.
 
 Instead of `--image`, `--template <template>` creates the service from a
-built-in template: `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare))
-or `caddy` ([below](#direct-routes-holo-docker-new---template-caddy)).
+built-in template: `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare)),
+`caddy` ([below](#direct-routes-holo-docker-new---template-caddy)) or
+`autoheal` ([below](#autoheal-holo-docker-new---template-autoheal)).
 A template takes no `--public`, `--private`, `--direct` or `--port`, and the
 same name rules apply.
 
@@ -1177,7 +1178,9 @@ holo docker up
 - **The label.** While `autoheal_label` is set, holo gives every service of
   every stack the label `<autoheal_label>: "true"` when it deploys. Setting,
   unsetting or renaming the preference changes every service, so the next
-  `holo docker up` of each stack recreates its containers.
+  `holo docker up` of each stack recreates its containers. The autoheal
+  service needs the preference, so disable it with `holo docker disable
+  autoheal` before you unset it.
 - **Opting out.** A service that sets the label itself keeps its own value:
   `holo docker override web --label autoheal=false`. For a helper service of
   a template, name it:
