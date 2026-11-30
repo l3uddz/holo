@@ -29,7 +29,7 @@ Service names are unique across registered stacks: `holo docker new` refuses a n
 
 `Selected` keeps only the registered form (name and path), and each stack is still opened only when its turn comes. `each` and `list` stay as they are. The `step!("stack <name>")` line still appears when more than one stack runs.
 
-The `Target` struct, its `hint()`, the global options and `changes_one_stack` go away. `Stack::locate` becomes `Stack::open(path)`, which only checks that the path is a directory. `logical_cwd`, `has_services`, the upward search and the base-`compose.yml` fallback are removed. `clean` stays for `holo stack add` with an absolute path.
+The `Target` struct, its `hint()`, `option`, `shell_word`, the global options, `single` and `changes_one_stack` go away, each in the task that leaves it without a caller, so that no commit has dead code under `-D warnings`. `Stack::locate` becomes `Stack::open(path)`, which only checks that the path is a directory. `logical_cwd` (also used by `stacks.rs::add_target` until `stack add` changes), `has_services`, the upward search and the base-`compose.yml` fallback are removed, and the `Stack::name` doc that mentions `logical_cwd` changes. `clean` stays for `holo stack add` with an absolute path.
 
 *Alternative:* keep `--stack`/`-s`. The maintainer chose words.
 
@@ -41,16 +41,16 @@ The `Target` struct, its `hint()`, the global options and `changes_one_stack` go
 - `<stack>/name`;
 - `<stack>/<group>/name`.
 
-Anything else is an error that shows the accepted forms. `address::find(config, &address)` opens the named stack, or every registered stack, in name order. In each one it collects the services whose name, and group if given, match.
+Anything else is an error that shows the accepted forms. `address::find(config, &address)` opens the named stack, or every registered stack, in name order. An unknown stack name fails with the registered names. In each stack it collects the services whose name, and group if given, match, through `Stack::matching(name, group) -> Vec<Service>`, which replaces `Stack::find` (that one fails on zero or several matches, so it cannot serve a search across stacks).
 
 The result decides what happens:
 - **One match:** it returns `(stack name, Stack, Service)`.
 - **No match:** ``no service named `<text>` in the registered stacks; see `holo docker ls` ``.
 - **Several matches:** ``"`<text>` is ambiguous: use one of a/app/web, b/core/web"``.
 
-A registered stack that cannot be opened is skipped with a `debug!` line. When nothing is found and a stack was skipped, the error says which one, so a missing service never hides behind an unreadable stack.
+A registered stack that `stacks::readable_services` cannot read (a missing directory, a directory that is not a stack such as an empty mount point, or a read error) is skipped with a `debug!` line. When nothing is found and a stack was skipped, the error names it, so a missing service never hides behind an unreadable stack.
 
-`enable`, `disable`, `override` and `access` call it, and logs name the service by its full id `<stack>/<group>/<name>`. `Stack::find` stays for the single-stack lookup that `address::find` uses.
+`enable`, `disable`, `override` and `access` call it, and logs name the service by its full id `<stack>/<group>/<name>`. `override` and `access` resolve the address only after their own argument checks (the email and group of `access`, the flags of `override`), so those errors come first as today. They receive the resolved stack name, `Stack` and `Service` instead of a query.
 
 ### `holo docker new` (holo-docker `lib.rs`, `scaffold.rs`)
 
@@ -80,14 +80,23 @@ When more than one stack is listed, each line is `<state>  <stack>/<group>/<name
 
 ### Hints
 
+A hint that is about one stack names it by its registered name, because a command without a stack now acts on every stack. Every hint:
 - `upgrade.rs`: ``run `holo docker up <stack>` ``.
-- `stacks.rs`, after `stack new`: ``add a service with `holo docker new <stack>/<service> --image <image>` ``.
-- `lib.rs`: the next-step hints after `new`, `enable` and `disable` name the stack: ``run `holo docker up <stack>` ``. The Caddy hint becomes ``holo docker new <stack>/<name> --image <image> --direct <port>``.
-- `overrides.rs`: the hints repeat the full id, such as ``holo docker override home/app/media``. The `option` field goes.
+- `stacks.rs`, after `stack new`: ``add a service with `holo docker new <stack>/<service> --image <image>` ``. `NO_STACKS_DIR` suggests an absolute path such as `/srv/base` instead of `./base`. The `holo stack add {name}` hint of an existing folder stays, since a bare name still means `stacks_dir`.
+- `target.rs`: `holo stack add <dir>` becomes `holo stack add <name>`.
+- `lib.rs`:
+  - The next steps after `new` with the Dockflare and Caddy templates, and after `enable` and `disable`: ``run `holo docker up <stack>` ``.
+  - The autoheal next steps: ``run `holo docker up` `` (every stack, which is what the step means).
+  - The Caddy hint for services: ``holo docker new <stack>/<name> --image <image> --direct <port>``.
+  - The note of `up` on a stack without services: ``holo docker down <stack>``. `up` receives the stack's name for it.
+- `overrides.rs`: the hints repeat the full id, such as ``holo docker override home/app/media``, and ``holo docker up <stack>`` and ``holo docker config <stack>``. The `option` field goes.
+- `access.rs`: ``run `holo docker up <stack>` once the cause is fixed``.
+- `dns_plan.rs`: ``then run `holo docker up <stack>` again``, with the registered name passed in.
+- `deploy.rs`: ``run `holo docker config <stack>` for details``.
 
 ### Tests
 
-The `cli.rs` fixture registers its stack `stack` in its config file, so most tests run unchanged without `current_dir`. Tests of the removed behaviour are deleted: the search, `--dir`, the hints for those options, `--all` with single-stack commands, and the symlinked `$PWD`. New tests cover stacks as words, addresses, `new`, `stack add` and the reserved names. `dns.rs`, `images.rs`, `access.rs` and `update.rs` register their stacks instead of using `--dir` or the current folder.
+A first, test-only commit registers each fixture's stack by its absolute path in `cli.rs`, `dns.rs`, `images.rs`, `access.rs` and `update.rs`, while the tests still run inside the stack. That changes the expected `holo stack ls` output, the `stack add .` tests, the "no stacks are registered" tests and the `config.toml` assertions. Once the search is gone, the fixtures run from an unrelated empty folder, which proves that holo ignores the current folder. Tests of the removed behaviour are deleted: the search, `--dir`, the hints for those options, `--all` with single-stack commands, and the symlinked `$PWD`. New tests cover stacks as words, addresses, `new`, `stack add` and the reserved names. `dns.rs`, `images.rs`, `access.rs` and `update.rs` register their stacks instead of using `--dir` or the current folder.
 
 ### Secrets
 

@@ -60,7 +60,7 @@ Before `up`, `down`, or `config` runs Compose for a stack, and only while `docke
 
 ### Requirement: Up on a stack with no services
 
-When a stack has a `core/` or `app/` folder but no service directory and no base `compose.yml`, such as a new stack from `holo stack new`, `holo docker up` SHALL log a `note` line that the stack has no services and that `holo docker down` stops the containers of removed services, run no `docker` command, and exit with success. When it acts on several stacks, holo SHALL then go on with the next one. Any other stack SHALL deploy as before.
+When a stack has a `core/` or `app/` folder but no service directory and no base `compose.yml`, such as a new stack from `holo stack new`, `holo docker up` SHALL log a `note` line that the stack has no services and that `holo docker down <stack>` stops the containers of removed services, run no `docker` command, and exit with success. When it acts on several stacks, holo SHALL then go on with the next one. Any other stack SHALL deploy as before.
 
 #### Scenario: Up on a new stack
 

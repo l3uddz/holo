@@ -49,6 +49,7 @@
 
 #### Scenario: Name that is not a hostname label
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new web_ui --image nginx:1.27`, or uses the name `web-`
 - **THEN** holo fails with an error that the name must be a lowercase DNS label, and creates nothing
 
@@ -58,6 +59,7 @@
 
 #### Scenario: Empty tag
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new web --image nginx:`
 - **THEN** holo fails with an error that `nginx:` is not an image reference, and creates nothing
 
@@ -73,6 +75,7 @@ The template that `--image` uses SHALL define one service of that name, with eve
 
 #### Scenario: Internal hostname
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10`
 - **THEN** `app/whoami/compose.yml` sets `hostname: "whoami.internal"`
 - **AND** another stack's container on the same network reaches it as `whoami.internal`
@@ -89,6 +92,7 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 
 #### Scenario: Pointer to the local override
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10`
 - **THEN** the comments in `app/whoami/compose.yml` name `compose.local.yml` as the place for changes on one host
 - **AND** holo creates no `compose.local.yml`
@@ -99,26 +103,31 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 
 #### Scenario: New public service
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10 --public 80`
 - **THEN** `app/whoami/compose.yml` holds `holo.ingress: "public"` and `holo.port: "80"` under the service's `labels`
 
 #### Scenario: New direct service
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new media --image plexinc/pms-docker:1.41.0 --direct 32400`
 - **THEN** `app/media/compose.yml` holds `holo.ingress: "direct"` and `holo.port: "32400"` under the service's `labels`
 
 #### Scenario: Missing port
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10 --private`
 - **THEN** holo fails with a usage error that `--private` needs a value, and creates nothing
 
 #### Scenario: Two routes
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10 --public 80 --direct 80`
 - **THEN** holo fails with a usage error that names both options, and creates nothing
 
 #### Scenario: No ingress options
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10`
 - **THEN** the template has no `labels` section
 
@@ -128,27 +137,32 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 
 #### Scenario: New service from a built-in template
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** holo creates `core/dockflare/compose.yml` from the Dockflare template
 - **AND** `holo docker ls` shows `enabled   core/dockflare`
 
 #### Scenario: Neither image nor template
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new web`
 - **THEN** holo fails with a usage error that names `--image` and `--template` as the missing arguments, and creates nothing
 
 #### Scenario: Template with an image
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare --image nginx:1.27`
 - **THEN** holo fails with a usage error that names `--template` and `--image`, exits with code 2, and creates nothing
 
 #### Scenario: Template with an ingress option
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare` with one of `--public 5000`, `--private 5000` or `--direct 5000`
 - **THEN** holo fails with a usage error that names `--template` and that option, exits with code 2, and creates nothing
 
 #### Scenario: Unknown template
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new proxy --template traefik`
 - **THEN** holo fails with an error that names `dockflare`, `caddy` and `autoheal` as the possible values, and creates nothing
 
@@ -158,6 +172,7 @@ The Dockflare template for the name `<name>` SHALL define four services: `<name>
 
 #### Scenario: Services of a new Dockflare stack
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** `core/dockflare/compose.yml` defines the services `dockflare`, `dockflare-redis`, `dockflare-socket-proxy`, and `dockflare-cloudflared`
 - **AND** no image in it ends in `:latest` or `:stable`
@@ -165,6 +180,7 @@ The Dockflare template for the name `<name>` SHALL define four services: `<name>
 
 #### Scenario: Other name
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new tunnel --template dockflare`
 - **THEN** `core/tunnel/compose.yml` defines the services `tunnel`, `tunnel-redis`, `tunnel-socket-proxy`, and `tunnel-cloudflared`
 
@@ -180,6 +196,7 @@ The `<name>` service SHALL run Dockflare in external mode (`USE_EXTERNAL_CLOUDFL
 
 #### Scenario: Backends
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** the `dockflare` service sets `REDIS_URL` to `redis://dockflare-redis:6379/0` and `DOCKER_HOST` to `tcp://dockflare-socket-proxy:2375`
 
@@ -189,14 +206,14 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 
 #### Scenario: New service
 
-- **GIVEN** `public_domain` is `example.com`
+- **GIVEN** `public_domain` is `example.com`, and one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** the `dockflare` service in `core/dockflare/compose.yml` has the label `dockflare.enable: "true"`
 - **AND** it has the labels `dockflare.hostname: "dockflare.${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}"`, `dockflare.service: "http://dockflare:5000"`, and `dockflare.access.groups: "public-default-bypass"`
 
 #### Scenario: Host without a public domain
 
-- **GIVEN** `public_domain` is unset
+- **GIVEN** `public_domain` is unset, and one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** holo fails with an error that names `holo config set public_domain`
 - **AND** `core/dockflare` does not exist
@@ -227,13 +244,13 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 
 ### Requirement: Next steps after a Dockflare template
 
-After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set`, make `${HOLO_DATA_DIR}/<name>` writable, run `holo docker up`, open the setup wizard at `127.0.0.1:5000` through an SSH tunnel, then use the UI at `https://<name>.<public_domain>`, and optionally run `holo docker access <name> --email <you>`. The lines SHALL name no secret.
+After it creates a service from the Dockflare template, holo SHALL log `info` lines with the next steps: create a tunnel, store its token and ID with `holo env set`, make `${HOLO_DATA_DIR}/<name>` writable, run `holo docker up <stack>`, open the setup wizard at `127.0.0.1:5000` through an SSH tunnel, then use the UI at `https://<name>.<public_domain>`, and optionally run `holo docker access <name> --email <you>`. The lines SHALL name no secret.
 
 #### Scenario: Created from the template
 
-- **GIVEN** `public_domain` is `example.com`
+- **GIVEN** `public_domain` is `example.com`, and `base` is the only registered stack
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
-- **THEN** stderr holds `info` lines that name `holo env set TUNNEL_TOKEN`, `holo env set TUNNEL_ID`, `holo docker up`, and `https://dockflare.example.com`
+- **THEN** stderr holds `info` lines that name `holo env set TUNNEL_TOKEN`, `holo env set TUNNEL_ID`, `holo docker up base`, and `https://dockflare.example.com`
 - **AND** an `info` line names `holo docker access dockflare --email`
 
 ### Requirement: Socket proxy user
@@ -258,11 +275,13 @@ A file from `holo docker new --template` SHALL begin with the line `# holo-templ
 
 #### Scenario: Header of a new Dockflare service
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new dockflare --template dockflare`
 - **THEN** the first line of `core/dockflare/compose.yml` is `# holo-template: template=dockflare version=<n> service=dockflare sha256=<hex>`, and `<hex>` matches the rest of the file
 
 #### Scenario: No header for an image
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10`
 - **THEN** `app/whoami/compose.yml` does not start with `# holo-template:`
 
@@ -272,6 +291,7 @@ The Caddy template for the name `<name>` SHALL define two services: `<name>` (ca
 
 #### Scenario: Services of a new Caddy service
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new caddy --template caddy`
 - **THEN** `core/caddy/compose.yml` defines the services `caddy` and `caddy-socket-proxy`, the network `caddy_internal` with `internal: true`, and no top-level `volumes` section
 - **AND** no image in it ends in `:latest` or `:stable`
@@ -282,6 +302,7 @@ The `<name>` service SHALL set `CADDY_ADMIN` to `off`, so that Caddy's admin API
 
 #### Scenario: Admin API off
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new caddy --template caddy`
 - **THEN** the `caddy` service in `core/caddy/compose.yml` sets `CADDY_ADMIN: "off"` and no token, password, or key
 
@@ -291,17 +312,19 @@ The `<name>` service SHALL set `CADDY_ADMIN` to `off`, so that Caddy's admin API
 
 #### Scenario: Hardened proxy
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new caddy --template caddy`
 - **THEN** `caddy-socket-proxy` in `core/caddy/compose.yml` has `read_only: true`, `cap_drop: ["ALL"]`, and `security_opt: ["no-new-privileges:true"]`
 
 ### Requirement: Next steps after a Caddy template
 
-After it creates a service from the Caddy template, holo SHALL log `info` lines with the next steps: allow TCP 80, TCP 443, and UDP 443 to this host, create `${HOLO_DATA_DIR}/<name>` owned by `uid:gid` before the first `holo docker up`, set `public_ip` and give the token `Zone: DNS: Edit` so that `up` creates the DNS records, or else create a DNS-only record by hand for each direct hostname, run `holo docker up`, and give services the labels `holo.ingress: direct` and `holo.port`.
+After it creates a service from the Caddy template, holo SHALL log `info` lines with the next steps: allow TCP 80, TCP 443, and UDP 443 to this host, create `${HOLO_DATA_DIR}/<name>` owned by `uid:gid` before the first `holo docker up`, set `public_ip` and give the token `Zone: DNS: Edit` so that `up` creates the DNS records, or else create a DNS-only record by hand for each direct hostname, run `holo docker up <stack>`, and give services the labels `holo.ingress: direct` and `holo.port`.
 
 #### Scenario: Created from the template
 
+- **GIVEN** `base` is the only registered stack
 - **WHEN** the user runs `holo docker new caddy --template caddy`
-- **THEN** stderr holds `info` lines that name TCP 80, TCP 443, UDP 443, `install -d -o`, `public_ip`, `Zone: DNS: Edit`, a DNS-only record, `holo docker up`, and `holo.ingress: direct`
+- **THEN** stderr holds `info` lines that name TCP 80, TCP 443, UDP 443, `install -d -o`, `public_ip`, `Zone: DNS: Edit`, a DNS-only record, `holo docker up base`, and `holo.ingress: direct`
 
 ### Requirement: Autoheal template services
 
@@ -309,15 +332,17 @@ The `autoheal` template SHALL define the services `<name>`, which runs autoheal,
 
 #### Scenario: New autoheal service
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new autoheal --template autoheal`
 - **THEN** `core/autoheal/compose.yml` defines `autoheal` and `autoheal-socket-proxy` on the internal network `autoheal_internal`
 
 ### Requirement: Next steps after an autoheal template
 
-After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`; run `holo docker up` for each stack, which recreates its containers with the label; opt a service out with `holo docker override <service> --label autoheal=false`, and a helper service by adding `--compose-service <name>`; and note that autoheal restarts only containers with a healthcheck.
+After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`; run `holo docker up`, which recreates the containers of every stack with the label; opt a service out with `holo docker override <service> --label autoheal=false`, and a helper service by adding `--compose-service <name>`; and note that autoheal restarts only containers with a healthcheck.
 
 #### Scenario: Next steps
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new autoheal --template autoheal`
 - **THEN** stderr shows `· next steps for autoheal:` and the numbered steps below it, which name `holo config set autoheal_label autoheal` and the healthcheck
 
@@ -327,6 +352,7 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 #### Scenario: Caddy template
 
+- **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new caddy --template caddy`
 - **THEN** `core/caddy/compose.yml` gives `caddy-socket-proxy` a healthcheck, and `caddy` none
 
@@ -348,7 +374,7 @@ Every network that a built-in template declares SHALL have the Docker name `holo
 
 ### Requirement: Service names on the command line
 
-`enable`, `disable`, `override`, and `access` SHALL take a service address: `<name>`, `<group>/<name>`, `<stack>/<name>`, or `<stack>/<group>/<name>`, where `<group>` is `core` or `app`. holo SHALL look in the named registered stack, or in every registered stack. More than one match SHALL be an error that lists their full ids. An unknown service SHALL be an error that points to `holo docker ls`.
+`enable`, `disable`, `override`, and `access` SHALL take a service address: `<name>`, `<group>/<name>`, `<stack>/<name>`, or `<stack>/<group>/<name>`, where `<group>` is `core` or `app`. holo SHALL look in the named registered stack, or in every one. An unknown stack SHALL fail with the registered names, several matches with their full ids, and an unknown service with a pointer to `holo docker ls` and each stack that holo could not read.
 
 #### Scenario: Service in another stack
 
@@ -367,6 +393,18 @@ Every network that a built-in template declares SHALL have the Docker name `holo
 - **GIVEN** the stack `media` has the services `core/web` and `app/web`
 - **WHEN** the user runs `holo docker enable media/app/web`
 - **THEN** holo enables `app/web` in `media`
+
+#### Scenario: Unknown stack
+
+- **GIVEN** the stacks `base` and `media` are registered
+- **WHEN** the user runs `holo docker enable nosuch/plex`
+- **THEN** holo fails with an error that no stack is named `nosuch`, lists `base, media`, and changes nothing
+
+#### Scenario: Service behind a missing stack
+
+- **GIVEN** the stacks `base` and `media` are registered, and the directory of `media` is missing
+- **WHEN** the user runs `holo docker disable plex`
+- **THEN** holo fails with an error that it found no service `plex` and could not read the stack `media`
 
 #### Scenario: Unknown service for an override
 
@@ -449,3 +487,131 @@ Every hint of `override` SHALL name the service by its full id `<stack>/<group>/
 - **WHEN** the user runs `holo docker override media --label a=1`
 - **THEN** validation fails, holo removes the file it created, and its error names the Compose service `media`, `--compose-service`, and `holo docker override home/app/media`
 
+### Requirement: Check after an editor session
+
+After the editor exits with code 0, holo SHALL look at the path again. New bytes, in a regular file or a link to one, SHALL be validated as `holo docker config` does, and a removed file SHALL be validated as a stack without the override. Unchanged bytes need no check. Another file type, or a link to a missing file, SHALL be an error without validation. When validation fails, holo SHALL keep the file, fail, and say to run `holo docker override <stack>/<group>/<name>` again.
+
+#### Scenario: Invalid edit
+
+- **GIVEN** the user saves a `compose.local.yml` that Compose rejects
+- **WHEN** the editor exits
+- **THEN** holo keeps the file, prints Compose's error, says to run `holo docker override <stack>/app/web` again, and exits with a non-zero code
+
+#### Scenario: Valid edit
+
+- **WHEN** the user saves a valid change and the editor exits
+- **THEN** holo logs `configuration is valid` and says to run `holo docker up <stack>` to apply it
+
+#### Scenario: Editor saves through a rename
+
+- **GIVEN** `app/web/compose.local.yml` exists
+- **WHEN** the editor saves by writing a new file and renaming it over the old one
+- **THEN** holo reads the new file and validates the stack
+
+#### Scenario: Editor retargets a linked directory
+
+- **GIVEN** `app/web` is a link to a directory without `compose.local.yml`
+- **WHEN** the editor points the link at another directory, whose `compose.local.yml` Compose rejects
+- **THEN** holo removes the skeleton it created in the first directory, validates the file the path now leads to, and fails
+
+#### Scenario: Link to a missing file
+
+- **GIVEN** `app/web` has no `compose.local.yml`
+- **WHEN** the editor replaces the skeleton with a link to a missing file
+- **THEN** holo fails with an error that the path is a link to a missing file, and runs no `docker` command
+
+### Requirement: Files the flags cannot edit
+
+An edit flag SHALL refuse a file it cannot edit line by line, and write nothing. It edits only a block map of one-line entries under `labels` or `environment`, without links, tabs in indentation, document markers, `|+` or `>+` scalars, merge keys, anchors, aliases, tags, or escapes it can't read around the service. The error SHALL name the file, a line number, and the reason, never the line's text, and SHALL point to the editor form.
+
+#### Scenario: Labels as a list
+
+- **GIVEN** `compose.local.yml` lists the labels of `web` as `- a=1`
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails with an error that names the file and says to run `holo docker override <stack>/app/web`, and the file is unchanged
+
+#### Scenario: Reset tag
+
+- **GIVEN** `compose.local.yml` sets `labels: !reset {}` for `web`
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails the same way, and the file is unchanged
+
+#### Scenario: Inherited labels
+
+- **GIVEN** the service `web` in `compose.local.yml` holds `<<: *defaults`
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails the same way, and the file is unchanged
+
+#### Scenario: Repeated key
+
+- **GIVEN** `compose.local.yml` sets the label `a` twice for `web`
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails the same way, and the file is unchanged
+
+#### Scenario: Linked file or directory
+
+- **GIVEN** `app/web/compose.local.yml`, or the directory `app/web`, is a symbolic link
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails with an error that names the link and says to use `holo docker override <stack>/app/web`, and writes nothing
+
+#### Scenario: Several documents
+
+- **GIVEN** `compose.local.yml` holds a `---` line
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails the same way, and the file is unchanged
+
+#### Scenario: Scalar that keeps its trailing lines
+
+- **GIVEN** another service in `compose.local.yml` holds `command: |+`, or `TEXT: !!str |+` under its `environment`
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails the same way, and the file is unchanged
+
+### Requirement: Check after an edit flag
+
+After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `compose.auto*.yml` match the file as it is, and fail.
+
+#### Scenario: The change breaks the stack
+
+- **GIVEN** `app/web` has no `compose.local.yml`, and Compose rejects the stack only with the new label
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo removes `app/web/compose.local.yml`, logs that it checks the stack again without the change, and fails with an error that the change makes the stack's configuration invalid
+- **AND** the generated files are the ones `holo docker config` writes for the stack without the change
+
+#### Scenario: Validation fails with tunnel routes
+
+- **GIVEN** the stack has tunnel routes, and only the check of the edit fails
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo restores the file, and `compose.auto.ingress.yml` again holds the stack's routes
+
+#### Scenario: The stack fails without the change too
+
+- **GIVEN** Compose rejects the stack with or without the change
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo restores the file, and fails with an error that the stack's configuration is invalid also without the change, which says to run `holo docker config <stack>` to see why
+- **AND** the generated files are the ones that a failed `holo docker config` leaves, so `compose.auto.ingress.yml` may be missing
+
+### Requirement: Rollback that cannot finish
+
+When the file changed again after holo wrote it, holo SHALL leave it alone, still validate the stack again, and fail with an error that it could not restore the file, which says to run `holo docker config <stack>` once it is fixed.
+
+#### Scenario: File changed during validation
+
+- **GIVEN** another program rewrites `compose.local.yml` while holo validates the stack, and validation fails
+- **WHEN** holo rolls back
+- **THEN** holo keeps the other program's file, and fails with an error that names `compose.local.yml`
+
+### Requirement: Override file left empty
+
+When an unset leaves nothing but blank lines in `compose.local.yml`, holo SHALL delete the file, log `removed <path>: nothing was left in it`, and still log the hint to run `holo docker up <stack>`. When the check after the edit fails, holo SHALL create the file again with its old contents, unless another file appeared at its path meanwhile.
+
+#### Scenario: Override removed in full
+
+- **GIVEN** `app/web` has no `compose.local.yml`
+- **WHEN** the user runs `holo docker override web --label a=1`, then `holo docker override web --unset-label a`
+- **THEN** `app/web/compose.local.yml` no longer exists, and holo logs that it removed it and that `holo docker up <stack>` applies the change
+
+#### Scenario: Check fails after the delete
+
+- **GIVEN** `compose.local.yml` sets only the label `a` of `web`, and the stack's check fails without the file
+- **WHEN** the user runs `holo docker override web --unset-label a`
+- **THEN** holo fails, and `compose.local.yml` exists again with its old contents

@@ -48,7 +48,7 @@ None.
 - `crates/holo-docker`:
   - `lib.rs` (the command line and dispatch), `target.rs` (selection), `stack.rs` (the current-folder search and `logical_cwd` go away), `stacks.rs` (`add`, reserved names, the `new` hint);
   - a new module, `address.rs`, that resolves a service address across registered stacks;
-  - `scaffold.rs` (group and route options), `overrides.rs` (hints), `upgrade.rs` (hint).
+  - `scaffold.rs` (group and route options), `overrides.rs` and `access.rs` (they receive a resolved service), and the hints in `upgrade.rs`, `dns_plan.rs` and `deploy.rs`.
 - Tests: the end-to-end fixtures register their stack instead of running inside it. Every test that used `--dir`, `--stack`, `--all`, the current folder or the old `new` form is updated.
 - README and AGENTS.md: every example uses the new forms.
 - Existing stacks deploy the same way. Compose still runs from the stack root with the same files, so project names don't change. Only the way the user names stacks and services on the command line changes.
