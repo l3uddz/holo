@@ -47,18 +47,18 @@
 
 ## 4. Records on up and down — `feat(docker): manage dns records of direct routes`
 
-- [ ] 4.1 New `dns.rs`:
+- [x] 4.1 New `dns.rs`:
   - the gate, including the name check of condition 5, and a 10-second deadline per phase;
   - the client calls in the order of the design, and the read again before each delete;
   - a warning for every error, except a 401 or 403 in the zone lookup or a list request for a stack without direct services, which logs at `debug`;
   - a second pure step for the blocked-tunnel warnings from the outcomes of phase 2.
-- [ ] 4.2 `deploy.rs`:
+- [x] 4.2 `deploy.rs`:
   - a DNS mode that only the `up` and `down` commands set, so `holo docker access` deploys without DNS changes;
   - the `--profile *` read of the kept set;
   - keep a failed read of the active configuration apart from one without routes (`prepare_host` returns `Wired::default()` for both today);
   - on `up`: create, and list the tunnel routes' names, after the networks; delete the candidates in the active configuration after `pull`; delete the rest after `up -d`;
   - on `down`: read the kept set without planning routes, and delete after `docker compose down`.
-- [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
+- [x] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
   - create, and keep;
   - delete after a service is removed, while another service remains;
   - switch direct to tunnel, with the delete before `up -d`;

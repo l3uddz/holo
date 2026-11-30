@@ -9,6 +9,8 @@ use serde_json::Value;
 use tracing::{debug, info, warn};
 
 use crate::compose;
+use crate::dns::{self, Active, Session, Start};
+use crate::dns_plan::Phase;
 use crate::dotenv;
 use crate::exec::Cmd;
 use crate::ghcr::Credentials;
@@ -22,6 +24,10 @@ use crate::stacks;
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
     stack: &'a Stack,
+    config: &'a Config,
+    /// Whether `up` and `down` manage the DNS records of direct routes.
+    /// Only the `up` and `down` commands turn it on.
+    dns: bool,
     env: Vec<(String, String)>,
     data_dir: PathBuf,
     network: String,
@@ -42,6 +48,14 @@ struct Wired {
     /// The networks with at least one wired route, whose controller `up`
     /// checks for.
     routes: Vec<Net>,
+}
+
+/// What `prepare_host` found: the wiring, and the configuration with its
+/// plan when it could read them. `None` means that holo knows nothing of
+/// the stack's routes, which is not the same as a stack without routes.
+struct Prepared {
+    wired: Wired,
+    inspected: Option<(Value, Plan)>,
 }
 
 /// The preferences routes depend on.
@@ -77,7 +91,7 @@ impl IngressPrefs {
 }
 
 impl<'a> Deployment<'a> {
-    pub(crate) fn new(stack: &'a Stack, config: &Config) -> Self {
+    pub(crate) fn new(stack: &'a Stack, config: &'a Config) -> Self {
         let mut env = config.exports();
         // The preference, or its environment override, wins over detection.
         if config.get(Key::DockerGid).is_none() {
@@ -88,6 +102,8 @@ impl<'a> Deployment<'a> {
         }
         Self {
             stack,
+            config,
+            dns: false,
             env,
             data_dir: config.data_dir(),
             network: config.docker_network().to_owned(),
@@ -95,6 +111,12 @@ impl<'a> Deployment<'a> {
             elsewhere: stacks::services_elsewhere(config, stack),
             variables: config.variable_names().map(str::to_owned).collect(),
         }
+    }
+
+    /// Makes `up` and `down` manage the DNS records of direct routes.
+    pub(crate) const fn with_dns(mut self) -> Self {
+        self.dns = true;
+        self
     }
 
     fn env_file(&self) -> PathBuf {
@@ -156,17 +178,24 @@ impl<'a> Deployment<'a> {
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         self.generate()?;
-        let wired = self.prepare_host()?;
-        self.ensure_networks(&wired.networks)?;
+        let prepared = self.prepare_host()?;
+        self.ensure_networks(&prepared.wired.networks)?;
+        let mut records = self.start_dns(prepared.inspected.as_ref());
         self.login(&dotenv)?;
 
         info!("pulling images");
         self.compose(["pull"])?;
+        if let Some(records) = records.as_mut() {
+            records.run(Phase::BeforeStart);
+        }
 
         info!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"])?;
-        for net in wired.routes {
+        for net in prepared.wired.routes {
             self.check_controller(net);
+        }
+        if let Some(records) = records.as_mut() {
+            records.run(Phase::AfterStart);
         }
 
         info!("pruning unused images");
@@ -180,9 +209,13 @@ impl<'a> Deployment<'a> {
     /// network is kept, since other stacks may use it.
     pub(crate) fn down(&self) -> Result<()> {
         self.generate()?;
+        let records = self.dns_for_down();
 
         info!("stopping containers");
         self.compose(["down", "--remove-orphans"])?;
+        if let Some(mut records) = records {
+            records.run(Phase::AfterStart);
+        }
 
         info!("stack is down");
         Ok(())
@@ -349,12 +382,15 @@ impl<'a> Deployment<'a> {
     /// this only warns, so a stack without bind mounts still deploys, without
     /// routes; a conflicting network or a path that cannot be created is an
     /// error.
-    fn prepare_host(&self) -> Result<Wired> {
+    fn prepare_host(&self) -> Result<Prepared> {
         let config = match self.inspect() {
             Ok(config) => config,
             Err(err) => {
                 warn!("skipping host checks: {err:#}; run `holo docker config` for details");
-                return Ok(Wired::default());
+                return Ok(Prepared {
+                    wired: Wired::default(),
+                    inspected: None,
+                });
             }
         };
         compose::check_default_network(&config)?;
@@ -372,7 +408,61 @@ impl<'a> Deployment<'a> {
             self.data_dir.display()
         );
         mounts::ensure(&mounts::bind_sources(&config, &self.data_dir))?;
-        Ok(wired)
+        Ok(Prepared {
+            wired,
+            inspected: Some((config, plan)),
+        })
+    }
+
+    /// Phase 1 of the DNS records on `up`, from the configuration and plan
+    /// that `prepare_host` read. Without them holo skips DNS completely.
+    fn start_dns(&self, inspected: Option<&(Value, Plan)>) -> Option<Session> {
+        if !self.dns {
+            return None;
+        }
+        let (config, plan) = inspected?;
+        let services = match ingress::services(config) {
+            Ok(services) => services,
+            Err(err) => {
+                debug!("not managing DNS records: {err:#}");
+                return None;
+            }
+        };
+        let ready = dns::gate(self.config, self.stack, plan.routes_on(Net::Direct))?;
+        Session::start(Start {
+            config: self.config,
+            stack: self.stack,
+            ready,
+            kept: self.inspect_every_profile(),
+            active: Some(Active {
+                plan,
+                services: &services,
+            }),
+        })
+    }
+
+    /// Phase 1 of the DNS records on `down`, which only deletes.
+    fn dns_for_down(&self) -> Option<Session> {
+        if !self.dns {
+            return None;
+        }
+        let ready = dns::gate(self.config, self.stack, false)?;
+        Session::start(Start {
+            config: self.config,
+            stack: self.stack,
+            ready,
+            kept: self.inspect_every_profile(),
+            active: None,
+        })
+    }
+
+    /// The resolved configuration with every profile, for which services
+    /// are direct. Never logged or printed.
+    fn inspect_every_profile(&self) -> Result<Value> {
+        let json = compose::command(self.stack, ["--profile", "*", "config", "--format", "json"])
+            .envs(&self.env)
+            .output(self.stack.root())?;
+        compose::parse_config(&json)
     }
 
     /// Warns when no running container, on any stack, is labelled as the

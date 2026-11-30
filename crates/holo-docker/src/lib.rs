@@ -12,6 +12,7 @@ mod access;
 mod access_plan;
 mod compose;
 mod deploy;
+mod dns;
 mod dns_plan;
 mod dockflare_state;
 mod dotenv;
@@ -170,8 +171,12 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let selected = args.target.resolve(config, &cwd)?;
 
     match &args.command {
-        DockerCommand::Up => each(selected, |stack| Deployment::new(stack, config).up()),
-        DockerCommand::Down => each(selected, |stack| Deployment::new(stack, config).down()),
+        DockerCommand::Up => each(selected, |stack| {
+            Deployment::new(stack, config).with_dns().up()
+        }),
+        DockerCommand::Down => each(selected, |stack| {
+            Deployment::new(stack, config).with_dns().down()
+        }),
         DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
