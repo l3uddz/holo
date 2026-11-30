@@ -579,7 +579,8 @@ service name. This marker is how holo knows its own records.
 - its comment is exactly this stack's marker;
 - the service is no longer direct: it has another `holo.ingress`, it is
   disabled, or its directory is removed;
-- no other registered stack has a service directory of that name;
+- neither this stack nor another registered stack has a service directory
+  of that name, counting a directory without its `compose.yml`;
 - it is an `A` or `AAAA` record that is not proxied, named
   `<service>.<public_domain>`, and it points at `public_ip`.
 
@@ -587,8 +588,10 @@ holo reads the record again right before the delete, and keeps it if it
 changed since the list. A change made in the moment between that read and
 the delete is not seen. holo never changes a record, and never deletes a
 record that lacks its marker, has another stack's marker, or points at
-another address. A service with a Compose
-profile that is not active still counts as direct, so its record stays.
+another address. A service with a Compose profile that is not active still
+counts as direct, so its record stays. When holo cannot read the stack with
+every profile, it deletes only the records of services in the active
+configuration that are not direct there, and warns.
 `up` deletes the records of removed and disabled services after
 `docker compose up -d` succeeds. `down` keeps the records of direct
 services, and deletes those of disabled and removed services after the
@@ -631,6 +634,21 @@ without direct services, a token without DNS permissions logs only at
   `down`;
 - the records of a stack without a base `compose.yml` whose last service
   directory is removed: holo sees an empty stack and deletes nothing.
+
+holo may also delete a record you still need:
+
+- the record of a service that drops `holo.ingress: direct` but keeps its
+  own `holo.caddy` labels, so Caddy still serves its name;
+- the records of a stack whose `app` (or `core`) directory is an empty
+  mount point while the other one, or a base `compose.yml`, is there: holo
+  sees those services as removed. Mount the directory before `up` or
+  `down`.
+
+The first DNS step of `up`, before the containers start, has 10 seconds for
+all its requests: the zone, holo's own records, then a check and maybe a
+create per direct route, and a check per tunnel route. On a slow API, or
+with many routes, the last of these run out of time and warn; the next
+`up` tries them again.
 
 Two hosts behind one public address, with stacks of the same directory
 name, cannot tell their records apart and can delete each other's. An
