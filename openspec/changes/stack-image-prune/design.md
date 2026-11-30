@@ -31,11 +31,11 @@ holo guards against what this host's own stacks and tools do to its images. It d
 
 ### 1. Note the stack's containers twice
 
-Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=<project>` and then `docker container inspect --format '<format>' <ids>`. The format prints, per container, on one line: the full container ID, the image ID (`.Image`), the `oneoff` label, the image reference (`.Config.Image`), and last the `working_dir` label, which may hold spaces.
+Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=<project>` and then `docker container inspect --format '<format>' <ids>`. The format prints, per container, on one line: the full container ID, the image ID (`.Image`), the `oneoff` label, the image reference (`.Config.Image`), the `config_files` label (comma-separated paths without spaces in holo's own stacks; a value with a space fails validation and keeps everything), and last the `working_dir` label, which may hold spaces.
 
 - **Before** keeps the service containers (`oneoff` is `False`): their image ID and reference. A one-off container that exits and is removed between the two lists would otherwise look replaced.
 - **After** (same two commands, after `up -d`) keeps the image IDs of all containers of the project, one-offs and inactive-profile containers included. They count as use.
-- **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory on this host shares the project name (such as a stack given with `--dir`), and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing.
+- **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal, and its `config_files` label must include the stack's `compose.auto.yml` (canonical path). This tells holo's own containers from those that `docker compose -f other.yml` made in the same directory under the same project name. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory on this host shares the project name (such as a stack given with `--dir`), and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing.
 - **Validation.** Each line must parse, its container ID must be one that `ps` printed, every printed ID must have exactly one line, and the image ID must be `sha256:` and 64 lowercase hex characters. Otherwise holo warns and removes nothing. An incomplete second list must never make an image look unused.
 - **Docker environment.** Every command of this step gets the same environment as `docker compose` (`HOLO_*` and the `holo env` values, such as `DOCKER_HOST`).
 - **Same daemon as Compose.** Compose also reads `DOCKER_HOST` and `DOCKER_CONTEXT` from the stack's `.env`, in syntaxes that holo's `.env` reader skips (such as `DOCKER_HOST: tcp://…`), and from files named in `COMPOSE_ENV_FILES`. holo's own `docker` commands see none of these. So, before the first list, holo searches the raw text of the stack's `.env` for these three names, and the Compose environment for `COMPOSE_ENV_FILES`. If it finds one, it logs at `info` that it keeps the replaced images, and skips the step. A plain text search needs no parser, so no syntax slips past it.
@@ -48,10 +48,10 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 
 Candidates are the image IDs noted before and not after. For them, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <ids>`, validated as in §1. It keeps a candidate unless:
 
-- it has no tag; or
+- it has no tag, however the stack referred to it (an untagged image used by ID is removed: no one else can name it by a tag); or
 - it has exactly one tag, no `.RepoTags` entry holds `@`, a before container of the stack used it by a plain tag, and that reference still resolves to the candidate: `docker image inspect --format {{.Id}} <reference>` prints the candidate's ID.
 
-holo classifies each before reference (`.Config.Image`) first. A **plain tag** is `name:tag` or `name` alone (Docker reads it as `name:latest`). A **digest pin** (`name@sha256:…`, `name:tag@sha256:…`) or a **raw ID** (`sha256:…`, or 12 to 64 lowercase hex characters, which Docker may resolve as an ID prefix) gives no tag: the stack used the digest, so a tag on the image belongs to someone else. holo does not normalize names itself. Docker resolves the reference with its own rules, so `docker.io/example/app:1` and `example/app:1` both work, and a different name that Docker prints alike (`docker.io/localhost/app:1` as `localhost/app:1`) does not resolve to the candidate and keeps it.
+holo classifies each before reference (`.Config.Image`) first. A **plain tag** is `name:tag` or `name` alone (Docker reads it as `name:latest`). A **digest pin** (`name@sha256:…`, `name:tag@sha256:…`) or a **raw ID** (`sha256:…`, or any bare run of lowercase hex characters, which Docker may resolve as an ID prefix of any length) gives no tag: the stack used the digest, so a tag on the image belongs to someone else. holo does not normalize names itself. Docker resolves the reference with its own rules, so `docker.io/example/app:1` and `example/app:1` both work, and a different name that Docker prints alike (`docker.io/localhost/app:1` as `localhost/app:1`) does not resolve to the candidate and keeps it.
 
 - Another tag keeps the image, so the operator keeps any image by tagging it once more (`docker tag`). The README says so.
 - A `.RepoTags` entry with `@` is a digest reference, which the containerd store lists there; it keeps the image.
@@ -61,11 +61,14 @@ holo classifies each before reference (`.Config.Image`) first. A **plain tag** i
 - A failed or incomplete `image inspect` keeps every candidate. A failed resolution keeps that candidate.
 - The resolution command logs at `debug` like every command. Its reference argument is masked (`Cmd::secret_arg`), because the reference can hold a value interpolated from `.env`.
 
-### 3. Guard against image mounts
+### 3. Other containers on the host
 
-Docker 28 added mounts of type `image`. In the containerd image store, a removal by ID checks the image a container runs, but not an image mounted into it (Sol's review of this plan, against Moby v28.5.2 `daemon/containerd/image_delete.go`). So, only when there are images to remove, holo runs `docker ps -a -q --no-trunc` and `docker container inspect --format '{{.Id}}{{range .Mounts}} {{.Type}}{{end}}' <ids>` for the whole host, validated as in §1: one line for each listed container, and no other. If any mount has type `image`, or the listing fails or is incomplete, holo logs at `info` that it keeps the replaced images, and removes nothing. On a Docker without image mounts the type never appears.
+Only when there are candidates left after §2, holo runs `docker ps -a -q --no-trunc` and `docker container inspect --format '{{.Id}} {{.Config.Image}}{{range .Mounts}} {{.Type}}{{end}}' <ids>` for the whole host, validated as in §1: one line for each listed container, and no other. If the listing fails or is incomplete, holo logs at `info` that it keeps the replaced images, and removes nothing.
 
-The check is a snapshot, taken after `up -d` and before the removals; a mount created after it is outside the scope of the guards.
+- **Image mounts.** Docker 28 added mounts of type `image`. In the containerd image store, a removal by ID checks the image a container runs, but not an image mounted into it (Sol's review of this plan, against Moby v28.5.2 `daemon/containerd/image_delete.go`). If any mount has type `image`, holo removes nothing. On a Docker without image mounts the type never appears.
+- **References of other containers.** A container keeps running its own image ID, but its next recreation uses its configured reference. If a rebuild moved that tag to a candidate, removing the candidate would break that recreation, and Docker does not refuse it, because the container runs another ID. So holo resolves each distinct `.Config.Image` of the host's containers with `docker image inspect --format {{.Id}} <reference>` (masked in logs), one by one, and keeps each candidate that one resolves to. A reference that does not resolve keeps nothing. This also keeps a candidate that another container names by ID or digest.
+
+The listing is a snapshot, taken after `up -d` and before the removals; a container created after it is outside the scope of the guards.
 
 ### 4. Remove by ID, without force, without pruning parents
 
