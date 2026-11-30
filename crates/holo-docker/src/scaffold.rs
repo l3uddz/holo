@@ -53,9 +53,9 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 4,
-            Self::Caddy => 2,
-            Self::Autoheal => 1,
+            Self::Dockflare => 5,
+            Self::Caddy => 3,
+            Self::Autoheal => 2,
         }
     }
 
@@ -435,9 +435,64 @@ mod tests {
             // Only the proxy has a bind mount, and nothing publishes a port.
             assert_eq!(text.matches("type: \"bind\"").count(), 1, "{name}");
             assert!(!text.contains("ports:") && !text.contains("-allowHEAD"));
-            assert_eq!(text.matches("-allow").count(), 3, "{name}");
+            assert_eq!(text.matches("-allow").count(), 4, "{name}");
             assert_managed(Template::Autoheal, name, &text);
         }
+    }
+
+    #[test]
+    fn template_services_have_healthchecks() {
+        const TIMING: &str = "      interval: \"30s\"\n      timeout: \"10s\"\n      retries: 3\n      \
+                              start_period: \"60s\"\n";
+        let proxy = ("-socket-proxy", "      test: [\"CMD\", \"/healthcheck\"]\n");
+        let cases = [
+            (
+                Template::Dockflare,
+                vec![
+                    (
+                        "",
+                        "      test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \
+                         \"http://127.0.0.1:5000/ping\"]\n",
+                    ),
+                    (
+                        "-redis",
+                        "      test: [\"CMD-SHELL\", \"redis-cli ping | grep -q PONG\"]\n",
+                    ),
+                    (
+                        "-cloudflared",
+                        "      test: [\"CMD\", \"cloudflared\", \"tunnel\", \"--metrics\", \
+                         \"127.0.0.1:20241\", \"ready\"]\n",
+                    ),
+                    proxy,
+                ],
+            ),
+            (Template::Caddy, vec![proxy]),
+            (Template::Autoheal, vec![proxy]),
+        ];
+        for (template, checks) in cases {
+            let text = from_template(template, "svc");
+            for (suffix, test) in checks {
+                let block = service_block(&text, &format!("svc{suffix}"));
+                let check = format!("    healthcheck:\n{test}{TIMING}");
+                assert!(block.contains(&check), "{template:?} svc{suffix}:\n{block}");
+                if suffix == "-socket-proxy" {
+                    assert!(
+                        block.contains("      - \"-allowhealthcheck\"\n"),
+                        "{template:?}"
+                    );
+                }
+            }
+        }
+        // cloudflared serves its metrics inside its container only.
+        let dockflare = from_template(Template::Dockflare, "svc");
+        assert!(dockflare.contains(
+            "    command: [\"tunnel\", \"--no-autoupdate\", \"--metrics\", \"127.0.0.1:20241\", \"run\"]\n"
+        ));
+        // Caddy has none; autoheal keeps its image's own.
+        let caddy = from_template(Template::Caddy, "svc");
+        assert!(!service_block(&caddy, "svc").contains("\n    healthcheck:\n"));
+        let autoheal = from_template(Template::Autoheal, "svc");
+        assert!(!service_block(&autoheal, "svc").contains("\n    healthcheck:\n"));
     }
 
     fn assert_managed(template: Template, name: &str, text: &str) {
@@ -468,8 +523,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                4,
-                "c1ef45e51f0f0bcc1969e0c4dde9fdfe566c4969143d8d5aee735d70b01a6dd4"
+                5,
+                "f9d7fad6b556896eb7bf0014f6bcae3ebc993dd7d4d462ac48f4b0a963e1549f"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -479,8 +534,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                2,
-                "9a7088aaf106f6a4ff0c144b902e4b48773239799215987fd462def114c695af"
+                3,
+                "29573c124d3f3ce652a565b34de0f607093f5ee0c37568d55d5bc1e8af34b4bd"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
@@ -490,8 +545,8 @@ mod tests {
                 managed::sha256(AUTOHEAL.as_bytes()).as_str()
             ),
             (
-                1,
-                "8187c937c063fae9cdc270660f758cce51f2879ae52e847d1a5dd56642b2fb3f"
+                2,
+                "a7833bd428026e719ce580c7765e2a319dd3ef282f9e5d5bdc582c4b13d952df"
             ),
             "autoheal.yml changed: raise Template::Autoheal's version and update this hash"
         );
@@ -571,8 +626,8 @@ mod tests {
         assert!(!text[command..].lines().next().unwrap().contains("TOKEN"));
     }
 
-    /// The block of one service in a rendered Dockflare template, up to the
-    /// next service or the top-level networks.
+    /// The block of one service in a rendered template, up to the next
+    /// service or the top-level networks.
     fn service_block<'a>(text: &'a str, service: &str) -> &'a str {
         let start = text.find(&format!("\n  \"{service}\":\n")).unwrap() + 1;
         let rest = &text[start..];

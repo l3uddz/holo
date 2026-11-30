@@ -131,6 +131,10 @@ template's digest must recheck the Docker API calls in `docker-entrypoint`
 on autoheal's `main` against the socket proxy's allow-list, and how
 `DOCKER_SOCK` takes a TCP address. The image names no source revision, and
 the repository rebuilds `latest` from `main` every night.
+A change of any template image must also recheck that the service's
+healthcheck still runs in it: the program it calls, its flags, and the
+endpoint it asks. A check that fails in a healthy service makes autoheal
+restart that service over and over.
 
 ## Specs
 

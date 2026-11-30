@@ -48,6 +48,9 @@ services:
     security_opt: ["no-new-privileges:true"]
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
+    # No healthcheck: the image holds only caddy, and the admin API is off,
+    # so nothing here can ask Caddy whether it serves. Docker still
+    # restarts it when it exits.
     labels:
       # holo attaches containers with this label to the direct network, and
       # `holo docker up` warns when direct routes exist but none of them runs.
@@ -111,6 +114,15 @@ services:
       - "-watchdoginterval=3600"
       - "-stoponwatchdog"
       - "-shutdowngracetime=5"
+      # Lets the healthcheck below ask the proxy, on 127.0.0.1:55555 inside
+      # this container only, whether it can open the Docker socket.
+      - "-allowhealthcheck"
+    healthcheck:
+      test: ["CMD", "/healthcheck"]
+      interval: "30s"
+      timeout: "10s"
+      retries: 3
+      start_period: "60s"
     volumes:
       - type: "bind"
         source: "/var/run/docker.sock"
