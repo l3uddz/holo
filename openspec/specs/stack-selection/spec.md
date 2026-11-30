@@ -8,17 +8,29 @@ Define what a stack is, how a `holo docker` command finds the stack or stacks it
 
 ### Requirement: Stack layout
 
-A stack SHALL be a directory whose services live in `core/<service>/compose.yml` and `app/<service>/compose.yml`, with an optional base `compose.yml` in the stack root. A service directory SHALL count only when it holds a `compose.yml`, and holo SHALL skip hidden directories. A service directory name that is not UTF-8 SHALL be an error. A service's id SHALL be `<group>/<name>`, such as `app/plex`.
+A stack SHALL be a directory whose services live in `<name>/compose.yml` in the stack root, with an optional base `compose.yml` in the root. A service directory SHALL count only when it holds a `compose.yml`, and holo SHALL skip hidden directories and `lost+found`. A service directory name that is not UTF-8 SHALL be an error. A service's id SHALL be its name, such as `plex`, and `<stack>/<name>` across stacks, such as `media/plex`.
 
 #### Scenario: Directory without a compose file
 
-- **GIVEN** `app/notes/` holds no `compose.yml`, and `app/.cache/` holds one
+- **GIVEN** `notes/` holds no `compose.yml`, and `.cache/` holds one
 - **WHEN** holo lists the services
-- **THEN** neither `app/notes` nor `app/.cache` is a service
+- **THEN** neither `notes` nor `.cache` is a service
+
+#### Scenario: Filesystem root as a stack
+
+- **GIVEN** the registered stack `media` is the root of a filesystem, with `lost+found/` that holo may not enter, and `plex/compose.yml`
+- **WHEN** the user runs `holo docker ls media`
+- **THEN** stdout is `enabled   plex`
+
+#### Scenario: Flat service
+
+- **GIVEN** the registered stack `media` has `plex/compose.yml`
+- **WHEN** the user runs `holo docker ls media`
+- **THEN** stdout is `enabled   plex`
 
 ### Requirement: Choose registered stacks
 
-`holo docker up`, `down`, `config` and `ls` SHALL take zero or more registered stack names as words. With no name, they SHALL act on every registered stack in name order. With names, they SHALL act on those stacks in the order given, each once. An unknown name SHALL fail with the registered names, before any stack runs. When no stack is registered, they SHALL fail with a hint to run `holo stack new <name>` or `holo stack add <name>`. No `holo docker` command SHALL depend on the current folder.
+`holo docker up`, `down`, `config` and `ls` SHALL take registered stack names as words, or none. With no name, they SHALL act on every registered stack, in the order that "Order of the infra stack" sets. Named stacks SHALL run in the order given, each once. An unknown name SHALL fail with the registered names, before any stack runs. With none registered, they SHALL fail with a hint to run `holo stack new <name>` or `holo stack add <name>`. No `holo docker` command SHALL use the current folder.
 
 #### Scenario: Registered stack from anywhere
 
@@ -45,7 +57,7 @@ A stack SHALL be a directory whose services live in `core/<service>/compose.yml`
 
 ### Requirement: Run several stacks
 
-When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run them one after another and stop at the first failure. holo SHALL open each stack only when its turn comes, so the stacks before a moved stack still run. Logs and errors SHALL name each stack by its registered name. When `ls` lists more than one stack, each line SHALL show the full service id `<stack>/<group>/<name>`.
+When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run them one after another and stop at the first failure. holo SHALL open each stack only when its turn comes, so the stacks before a moved stack still run. Logs and errors SHALL name each stack by its registered name. When `ls` lists more than one stack, each line SHALL show the full service id `<stack>/<name>`.
 
 #### Scenario: A registered stack was moved
 
@@ -55,13 +67,13 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 #### Scenario: List two stacks
 
-- **GIVEN** the stack `a` has `app/web` and the stack `b` has `core/db`
+- **GIVEN** the stack `a` has `web` and the stack `b` has `db`
 - **WHEN** the user runs `holo docker ls`
-- **THEN** stdout lists `a/app/web` and `b/core/db`
+- **THEN** stdout lists `a/web` and `b/db`
 
 ### Requirement: Register a stack
 
-`holo stack add <name-or-path> [--name <name>]` SHALL register a stack under the given name, or else under the stack's directory name. A word without `/` that is not `.` or `..` SHALL name the folder inside `stacks_dir`. Any other argument SHALL be an absolute path, and holo SHALL refuse a relative path. holo SHALL accept a directory that has a service, a base `compose.yml`, or a `core/` or `app/` folder, and refuse a service directory of an enclosing stack.
+`holo stack add <name-or-path> [--name <name>]` SHALL register a stack under the given name, or else under the stack's directory name. A word without `/` that is not `.` or `..` SHALL name the folder inside `stacks_dir`. Any other argument SHALL be an absolute path, and holo SHALL refuse a relative path. holo SHALL accept a directory with a service, a base `compose.yml`, or `.holo-stack`, write the marker if missing, and refuse a service directory of a registered or marked stack.
 
 #### Scenario: Register and list
 
@@ -70,9 +82,9 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 #### Scenario: Bare name in the stacks home
 
-- **GIVEN** `stacks_dir` is `/home/alice/holo`, and `/home/alice/holo/base` has the service `core/dockflare`
-- **WHEN** the user runs `holo stack add base` in any folder
-- **THEN** holo registers `base` at `/home/alice/holo/base`
+- **GIVEN** `stacks_dir` is `/home/alice/holo`, and `/home/alice/holo/media` has the service `plex`
+- **WHEN** the user runs `holo stack add media` in any folder
+- **THEN** holo registers `media` at `/home/alice/holo/media`
 
 #### Scenario: Bare name without a stacks home
 
@@ -92,20 +104,27 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 #### Scenario: Service directory
 
-- **WHEN** the user runs `holo stack add /srv/stack/app/plex`
+- **GIVEN** the registered stack `/srv/stack` has the services `plex` and `web`
+- **WHEN** the user runs `holo stack add /srv/stack/plex`
 - **THEN** holo refuses it and says to register the stack at `/srv/stack`
+
+#### Scenario: Stack with a base file in the stacks home
+
+- **GIVEN** `stacks_dir` is `/home/alice/holo`, which is no stack, and `/home/alice/holo/infra` has a base `compose.yml` and the service `caddy`
+- **WHEN** the user runs `holo stack add infra`
+- **THEN** holo registers `infra` and writes `/home/alice/holo/infra/.holo-stack`
 
 #### Scenario: Empty stack
 
-- **GIVEN** a directory `/srv/media` that holds only an empty `app/` folder
+- **GIVEN** a directory `/srv/media` that holds only the empty file `.holo-stack`
 - **WHEN** the user runs `holo stack add /srv/media`
 - **THEN** holo registers it as `media`
 
 #### Scenario: Not a stack
 
-- **GIVEN** a directory `/srv/notes` with no service, no `compose.yml`, and no `core/` or `app/` folder
+- **GIVEN** a directory `/srv/notes` with only the folder `drafts/`, which holds no `compose.yml`, no base `compose.yml`, and no `.holo-stack`
 - **WHEN** the user runs `holo stack add /srv/notes`
-- **THEN** holo refuses it and registers nothing
+- **THEN** holo refuses it with an error that names `holo stack new`, and registers nothing
 
 ### Requirement: Registration rules
 
@@ -149,23 +168,35 @@ holo SHALL store registered stacks in the `[stacks]` table of the config file, a
 
 ### Requirement: Empty stack
 
-A directory with a `core/` or `app/` folder and no service SHALL be an empty stack. `holo docker ls` SHALL list no service for it, and `holo update` SHALL find no template in it. An empty stack SHALL become a stack with services when its first service gets its `compose.yml`.
+A directory with the marker `.holo-stack` and no service SHALL be an empty stack. `holo docker ls` SHALL list no service for it, and `holo update` SHALL find no template in it. `holo docker up` SHALL write the marker into a stack that has a service or a base `compose.yml` and lacks it, and never into one without. holo SHALL never remove the marker.
 
 #### Scenario: List an empty stack
 
-- **GIVEN** the registered stack `media` has empty `core/` and `app/` folders
+- **GIVEN** the registered stack `media` holds only `.holo-stack`
 - **WHEN** the user runs `holo docker ls media`
 - **THEN** holo prints no service and exits with success
 
+#### Scenario: Last service removed
+
+- **GIVEN** the registered stack `media` has `plex` and no `.holo-stack`
+- **WHEN** the user runs `holo docker up media`, then removes `plex`
+- **THEN** `media` has `.holo-stack`, so it is an empty stack and not an empty mount point
+
+#### Scenario: Up never marks an empty directory
+
+- **GIVEN** the registered stack `media` is an empty directory because its mount is not up
+- **WHEN** the user runs `holo docker up media`
+- **THEN** holo writes no `.holo-stack` into it
+
 ### Requirement: Create a stack
 
-`holo stack new <name>` SHALL create the folder `<name>` inside `stacks_dir`, with empty `core/` and `app/` folders, and register it as `<name>`. It SHALL create `stacks_dir` and its missing parents first. It SHALL log that it created and registered the stack, with its path, and then the `holo docker new <name>/<service> --image <image>` command that adds a service.
+`holo stack new <name>` SHALL create the folder `<name>` inside `stacks_dir`, with the empty file `.holo-stack` and no other file, and register it as `<name>`. It SHALL create `stacks_dir` and its missing parents first. It SHALL log that it created and registered the stack, with its path, and then the `holo docker new <name>/<service> --image <image>` command that adds a service.
 
 #### Scenario: New stack in the default home
 
 - **GIVEN** an empty config file and `HOME=/home/alice`, and no `/home/alice/holo` folder
 - **WHEN** the user runs `holo stack new media`
-- **THEN** holo creates `/home/alice/holo/media/core` and `/home/alice/holo/media/app`
+- **THEN** holo creates `/home/alice/holo/media/.holo-stack`
 - **AND** `holo stack ls` lists `media` at `/home/alice/holo/media`
 - **AND** stderr names `holo docker new media/<service> --image <image>`
 
@@ -173,7 +204,7 @@ A directory with a `core/` or `app/` folder and no service SHALL be an empty sta
 
 - **GIVEN** the user ran `holo stack new media`
 - **WHEN** the user runs `holo docker new media/plex --image example/plex`
-- **THEN** holo creates `app/plex/compose.yml` in `media`
+- **THEN** holo creates `plex/compose.yml` in `media`
 
 ### Requirement: Rules for a new stack
 
@@ -202,11 +233,58 @@ A directory with a `core/` or `app/` folder and no service SHALL be an empty sta
 - **WHEN** the user runs `holo stack new media`
 - **THEN** holo fails with an error that says to run `holo config set stacks_dir <dir>`
 
-### Requirement: Reserved stack names
+### Requirement: Order of the infra stack
 
-`holo stack new` and `holo stack add` SHALL refuse the stack name `core` or `app`, whether it is given with `--name` or taken from the directory name, because a service address `core/<name>` or `app/<name>` names a group. holo SHALL still load a config file that already registers such a stack.
+With no stack name, `holo docker up`, `config` and `ls` SHALL act on the registered stack `infra` first and then on the others in name order. `holo docker down` SHALL act on the others in name order and then on `infra`. Stacks named on the command line SHALL keep the order given, also when one of them is `infra`.
 
-#### Scenario: Stack named after a group
+#### Scenario: Up starts infra first
 
-- **WHEN** the user runs `holo stack new core`, or `holo stack add /srv/app`
-- **THEN** holo fails with an error that the name is reserved for a service group, and creates and registers nothing
+- **GIVEN** the stacks `apps`, `infra` and `media` are registered
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deploys `infra`, then `apps`, then `media`
+
+#### Scenario: Down stops infra last
+
+- **GIVEN** the stacks `apps`, `infra` and `media` are registered
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo stops `apps`, then `media`, then `infra`
+
+#### Scenario: List with infra
+
+- **GIVEN** the stack `apps` has `web` and the stack `infra` has `caddy`
+- **WHEN** the user runs `holo docker ls`
+- **THEN** stdout lists `infra/caddy` before `apps/web`
+
+#### Scenario: Named stacks keep their order
+
+- **GIVEN** the stacks `infra` and `media` are registered
+- **WHEN** the user runs `holo docker down infra media`
+- **THEN** holo stops `infra`, then `media`
+
+### Requirement: Old layout refused
+
+holo SHALL refuse a stack whose root has a `core` or `app` folder without its own `compose.yml`, the layout of older holo versions, wherever it opens the stack. The error SHALL name the stack's path and say to move each service folder in `core/` and `app/` up one level into the stack root, then remove `core/` and `app/`. holo SHALL change nothing in that stack.
+
+#### Scenario: Up of an old stack
+
+- **GIVEN** the registered stack `media` has `app/plex/compose.yml`
+- **WHEN** the user runs `holo docker up media`
+- **THEN** holo fails with an error that says to move the service folders in `core/` and `app/` up one level, and runs no `docker` command
+
+#### Scenario: Empty old folders
+
+- **GIVEN** the registered stack `media` has `plex/compose.yml` and an empty `app/` folder
+- **WHEN** the user runs `holo docker ls media`
+- **THEN** holo fails with the same error
+
+#### Scenario: Service named app
+
+- **GIVEN** the registered stack `media` has `app/compose.yml`
+- **WHEN** the user runs `holo docker ls media`
+- **THEN** stdout is `enabled   app`
+
+#### Scenario: Register an old stack
+
+- **GIVEN** `/srv/old` has `core/dockflare/compose.yml`
+- **WHEN** the user runs `holo stack add /srv/old`
+- **THEN** holo fails with the same error, and registers nothing

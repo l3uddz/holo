@@ -143,6 +143,6 @@ Commit: `docs(readme): describe the flat layout and the infra stack`
 
 ## 8. Specs and checks
 
-- [ ] 8.1 Bring the delta specs in line with any wording the code ended up with. Run `openspec validate --all --strict`.
-- [ ] 8.2 Run `mise run ci`.
-- [ ] 8.3 Archive the change with `openspec archive infra-stack --yes`. Commit: `docs(openspec): archive the infra stack change`.
+- [x] 8.1 Bring the delta specs in line with any wording the code ended up with. Run `openspec validate --all --strict`.
+- [x] 8.2 Run `mise run ci`.
+- [x] 8.3 Archive the change with `openspec archive infra-stack --yes`. Commit: `docs(openspec): archive the infra stack change`.

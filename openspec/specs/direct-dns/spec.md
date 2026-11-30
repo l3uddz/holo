@@ -153,17 +153,17 @@ When `docker compose … --profile * config --format json` fails on `up`, holo S
 
 ### Requirement: A service directory without its compose.yml
 
-A directory in `core` or `app` of a stack SHALL count as a service directory for the DNS records also when it holds no `compose.yml`, such as while it is being restored. holo SHALL keep the record of a service with such a directory in this stack, in either group and also when the other group has a complete directory of that name, with an `info` line, or in another registered stack.
+A visible directory in the root of a stack SHALL count as a service directory for the DNS records also when it holds no `compose.yml`, such as while it is being restored. holo SHALL keep the record of a service with such a directory in this stack, with an `info` line, or in another registered stack.
 
 #### Scenario: Own directory being restored
 
-- **GIVEN** a record with this stack's marker for `plex`, and `app/plex` exists without its `compose.yml`
+- **GIVEN** a record with this stack's marker for `plex`, and `plex` exists without its `compose.yml`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the record, and logs that the service directory has no `compose.yml`
 
 #### Scenario: Directory in another stack being restored
 
-- **GIVEN** a record with this stack's marker for `plex`, which this stack no longer has, and the registered stack `b` has `app/plex` without its `compose.yml`
+- **GIVEN** a record with this stack's marker for `plex`, which this stack no longer has, and the registered stack `b` has `plex` without its `compose.yml`
 - **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo keeps the record
 
@@ -387,7 +387,7 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 
 ### Requirement: Stacks that cannot be read
 
-When the stack, or another registered stack, has no service, no base `compose.yml`, and no `core/` or `app/` folder, or cannot be read, holo SHALL delete no record for the stack. A link in `core` or `app` whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with a `core/` or `app/` folder and no service SHALL count as a stack without services, not as one that cannot be read.
+When the stack, or another registered stack, has no service, no base `compose.yml`, and no `.holo-stack` marker, or cannot be read, holo SHALL delete no record for the stack. A link in the stack root whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with the marker and no service SHALL count as a stack without services, not as one that cannot be read.
 
 #### Scenario: Unreadable stack directory
 
@@ -397,7 +397,7 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 
 #### Scenario: Link to a mount that is down
 
-- **GIVEN** `app/plex` of this stack is a link to a directory on a mount that is not up, another service remains, and a record with this stack's marker for `plex` points at `public_ip`
+- **GIVEN** `plex` of this stack is a link to a directory on a mount that is not up, another service remains, and a record with this stack's marker for `plex` points at `public_ip`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo deletes no record
 
@@ -415,13 +415,13 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 
 #### Scenario: Own stack without services
 
-- **GIVEN** the stack keeps its `app/` folder, all its service directories were removed, and a record with this stack's marker for `plex` points at `public_ip`
+- **GIVEN** the stack keeps its `.holo-stack` marker, all its service directories were removed, and a record with this stack's marker for `plex` points at `public_ip`
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo stops the stack, then deletes the record of `plex`
 
 #### Scenario: Another stack is new and empty
 
-- **GIVEN** the registered stack `b` has only empty `core/` and `app/` folders, and a record with this stack's marker for a removed service `plex` points at `public_ip`
+- **GIVEN** the registered stack `b` holds only `.holo-stack`, and a record with this stack's marker for a removed service `plex` points at `public_ip`
 - **WHEN** the user runs `holo docker up a`, where `a` is this stack
 - **THEN** holo deletes the record of `plex`
 
