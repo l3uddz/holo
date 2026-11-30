@@ -27,7 +27,7 @@
   - `image rm` output appears on neither stdout nor stderr, and at `-vv` no log line holds an image reference.
   Verify: the new tests pass.
 - [ ] 2.5 In `access.rs` end-to-end tests: replace `stops_the_ui_when_the_deployment_fails_late` with a case where `up -d` starts the UI and then fails, asserting the `docker stop` call and that `compose.local.yml` is restored; add a case where `image rm` fails and access still verifies and succeeds. Verify: the tests pass.
-- [ ] 2.6 README: the `holo docker up` row of the command table and the text about what `up` does; what holo removes and keeps; how to prune by hand (`docker image prune -a`) for images from before this release or kept on purpose; the limit of a stack that is down and has no containers. AGENTS.md: `images.rs` in the layout. Verify: `grep -n prune README.md` shows no host-wide prune by `up`.
+- [ ] 2.6 README: the `holo docker up` row of the command table and the text about what `up` does; what holo removes and keeps; how to prune by hand (`docker image prune -a`) for images from before this release or kept on purpose; the limit of a stack that is down and has no containers; that images stay on a remote daemon or one the stack's `.env` chooses; that another tag keeps an image; and the assumptions in the design (one operator, no context switch or tagging during `up`). AGENTS.md: `images.rs` in the layout. Verify: `grep -n prune README.md` shows no host-wide prune by `up`.
 
 ## 3. Real Docker — no commit
 
