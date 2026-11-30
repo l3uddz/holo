@@ -9,9 +9,9 @@ Verify: `cargo test -p holo-docker local_yaml`.
 
 ## 2. File — `fix(docker): delete an override file that is left empty`
 
-- [ ] 2.1 In `crates/holo-docker/src/overrides.rs`, delete the file when the new text holds only blank lines, log it, and put the file back on a rollback (design §2).
-- [ ] 2.2 End-to-end tests in `crates/holo/tests/cli.rs`: "Last label removed", "A comment keeps the file" and "Rollback after the delete". Update the tests that expected a remaining file.
-- [ ] 2.3 README: one line in the flags list of `holo docker override`.
+- [x] 2.1 In `crates/holo-docker/src/overrides.rs`, delete the file when the new text holds only blank lines, log it, and put the file back on a rollback (design §2).
+- [x] 2.2 End-to-end tests in `crates/holo/tests/cli.rs`: "Last label removed", "A comment keeps the file" and "Rollback after the delete". Update the tests that expected a remaining file.
+- [x] 2.3 README: one line in the flags list of `holo docker override`.
 
 Verify: `cargo test -p holo --test cli override`.
 
