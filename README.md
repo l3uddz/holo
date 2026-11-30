@@ -723,7 +723,8 @@ also one that points at another host's tunnel.
 **Updating.** A token made for `holo docker access` before this release lacks
 `Zone: DNS: Edit`. Add it in the Cloudflare dashboard, or `up` warns on each
 run of a stack with direct routes. `holo update` raises the Caddy template to
-version 2, which changes its comments only.
+version 3. Its socket proxy gets a [healthcheck](#healthchecks-of-the-templates),
+so the next `holo docker up` recreates the proxy.
 
 #### What a direct route exposes
 
@@ -1104,6 +1105,15 @@ this. Keep the group the same on every host that shares it.
 service-token rules are refused; the template's data directory must stay
 bound to `/app/data`, and `STATE_FILE_PATH` must not be set.
 
+#### Updating from template version 4
+
+`holo update` rewrites an unedited version 4 file to version 5. Version 5
+adds a [healthcheck](#healthchecks-of-the-templates) to each service, and
+starts cloudflared and the socket proxy with the flags the checks need. The
+next `holo docker up` recreates all four containers, so every tunnel route
+drops for a moment. An override of `command` in `compose.local.yml`
+replaces the whole list, so copy the new flags into it.
+
 #### Updating from template version 3
 
 `holo update` rewrites an unedited version 3 file to version 4. Version 4
@@ -1186,7 +1196,8 @@ holo docker up
   a template, name it:
   `holo docker override dockflare --compose-service dockflare-redis --label autoheal=false`.
 - **Only containers with a healthcheck** are ever restarted. holo does not
-  check which services have one.
+  check which services have one. The built-in templates have them; see
+  below. For your own services, add a `healthcheck` to their `compose.yml`.
 - **The template** runs autoheal as `65534:65534`, read-only and without
   capabilities. It reaches Docker only through a socket proxy that allows
   two calls: the container list and a restart. So it can restart any
@@ -1194,7 +1205,25 @@ holo docker up
   internal network with no way out, so webhook notifications need a network
   of your own in `compose.local.yml`.
 - autoheal publishes no versioned image, so the template pins `latest` by
-  its digest, and a template update moves it.
+  its digest, and a template update moves it. Version 2 of the template
+  gives the socket proxy a healthcheck.
+
+#### Healthchecks of the templates
+
+Each check runs every 30 seconds and may take 10. Three failures in a row
+make a container `unhealthy`, and failures in the first 60 seconds after a
+start don't count.
+
+| Service | Healthy when |
+| --- | --- |
+| Dockflare | it answers `/ping` on its port 5000 |
+| `<name>-redis` | `redis-cli ping` gets `PONG` |
+| `<name>-cloudflared` | the tunnel has a connection to Cloudflare (`cloudflared tunnel ready`, against its metrics on `127.0.0.1:20241` inside the container) |
+| each `<name>-socket-proxy` | the proxy can open the Docker socket (its own `/healthcheck`, against `127.0.0.1:55555` inside the container) |
+| Caddy | no check: its image holds only `caddy`, and its admin API is off, so nothing can ask it |
+
+The extra addresses listen inside their own container only. The proxies'
+allow-lists don't change.
 
 ### Several stacks: `holo stack`
 

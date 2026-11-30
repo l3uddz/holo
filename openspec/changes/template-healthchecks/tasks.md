@@ -10,7 +10,7 @@ Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`
 
 ## 2. Documentation — `docs(docker): describe the healthchecks of the templates`
 
-- [ ] 2.1 README:
+- [x] 2.1 README:
   - in the Autoheal section, which template services have a healthcheck, and why Caddy has none;
   - an update note for each template: the version, and that `up` recreates the changed containers;
   - a warning that an override of `command` must keep the new flags.
