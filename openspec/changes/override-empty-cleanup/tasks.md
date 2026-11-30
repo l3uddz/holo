@@ -2,8 +2,8 @@
 
 ## 1. Lines — `fix(docker): drop the empty service after the last unset`
 
-- [ ] 1.1 In `crates/holo-docker/src/local_yaml.rs`, make `unset` also remove the service's header, and then the header of `services`, when nothing but blank lines or removed lines is left in their blocks (design §1).
-- [ ] 1.2 Unit tests in `local_yaml.rs` (design §3).
+- [x] 1.1 In `crates/holo-docker/src/local_yaml.rs`, make `unset` also remove the service's header, and then the header of `services`, when nothing but blank lines or removed lines is left in their blocks (design §1).
+- [x] 1.2 Unit tests in `local_yaml.rs` (design §3).
 
 Verify: `cargo test -p holo-docker local_yaml`.
 
