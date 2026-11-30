@@ -443,6 +443,7 @@ existing containers, removes their old networks and then cannot start them.
    ```sh
    mkdir -p /tmp/adopt/core
    export HOLO_CONFIG=/tmp/adopt/config.toml
+   holo config set public_domain example.com   # any domain: the file reads it at deploy time
    holo stack add /tmp/adopt
    holo docker new <name> --template dockflare
    unset HOLO_CONFIG
