@@ -2,12 +2,12 @@
 
 ## 1. Private directories — `fix(docker): create bind-mount directories with mode 0750`
 
-- [ ] 1.1 In `crates/holo-docker/src/mounts.rs`, make `ensure` create missing directories with `DirBuilder`, `recursive(true)` and mode `0o750`, as design §1 describes. Keep the context of its error and the `creating` step line.
-- [ ] 1.2 Unit tests in `mounts.rs`:
+- [x] 1.1 In `crates/holo-docker/src/mounts.rs`, make `ensure` create missing directories with `DirBuilder`, `recursive(true)` and mode `0o750`, as design §1 describes. Keep the context of its error and the `creating` step line.
+- [x] 1.2 Unit tests in `mounts.rs`:
   - a new directory and its new parent have `mode & 0o027 == 0`;
   - an existing `0755` directory keeps its mode;
   - a setgid parent passes its setgid bit on.
-- [ ] 1.3 End-to-end test in `crates/holo/tests/cli.rs`: `holo docker up` under umask `002` creates `a` in the test's `data_dir` with mode `0750`, and a directory made beforehand with mode `0755` keeps it.
+- [x] 1.3 End-to-end test in `crates/holo/tests/cli.rs`: `holo docker up` under umask `002` creates `a` in the test's `data_dir` with mode `0750`, and a directory made beforehand with mode `0755` keeps it.
 
 Verify: `cargo test -p holo-docker mounts` and `cargo test -p holo --test cli`.
 

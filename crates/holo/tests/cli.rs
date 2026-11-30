@@ -271,6 +271,23 @@ impl Fixture {
         cmd
     }
 
+    /// [`Fixture::holo`] started by `sh` with `umask`, so only that process
+    /// gets it.
+    fn holo_with_umask(&self, umask: &str) -> Command {
+        let holo = self.std_holo();
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+            .arg(holo.get_program())
+            .current_dir(holo.get_current_dir().unwrap())
+            .env_clear()
+            .envs(
+                holo.get_envs()
+                    .filter_map(|(key, value)| Some((key, value?))),
+            );
+        Command::from_std(cmd)
+    }
+
     /// Starts `holo` with `args` and `stdin`, its stderr in a file.
     fn spawn(&self, args: &[&str], stdin: &str) -> Running {
         let stderr = self.path(&format!("stderr-{}", args.join("-").replace('/', "_")));
@@ -908,6 +925,28 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
         .stderr(predicate::str::contains("creating"));
     assert!(data.join("a").is_dir());
     assert!(!fx.path("outside").exists());
+}
+
+#[test]
+fn docker_up_creates_private_data_dirs_and_keeps_existing_ones() {
+    let fx = Fixture::new();
+    let data = fx.path("srv");
+    fx.set("data_dir", data.to_str().unwrap());
+    // The fake `docker` binds `$HOLO_DATA_DIR/a`.
+    fx.holo_with_umask("002")
+        .args(["docker", "up"])
+        .assert()
+        .success();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+    assert_eq!(mode(&data.join("a")), 0o750);
+    assert_eq!(mode(&data), 0o750);
+
+    fs::set_permissions(data.join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+    fx.holo_with_umask("002")
+        .args(["docker", "up"])
+        .assert()
+        .success();
+    assert_eq!(mode(&data.join("a")), 0o755);
 }
 
 #[test]
