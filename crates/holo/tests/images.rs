@@ -251,6 +251,22 @@ fn replaced(fx: &Fixture, old: &str, new: &str, reference: &str) {
 }
 
 #[test]
+fn an_up_that_replaced_nothing_closes_the_step_with_a_note() {
+    let fx = Fixture::new();
+    // The container's image stays the same.
+    fx.containers(
+        &[fx.row("c1", &id('1'), false, "example/app:1")],
+        &[fx.row("c2", &id('1'), false, "example/app:1")],
+    );
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(
+        stderr.contains("\n→ removing images the stack replaced\n· no replaced images to remove\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn an_update_by_pull_removes_the_old_image_without_a_lookup() {
     let fx = Fixture::new();
     replaced(&fx, &id('1'), &id('2'), "example/app:1");
@@ -258,8 +274,13 @@ fn an_update_by_pull_removes_the_old_image_without_a_lookup() {
     let stderr = fx.up();
     assert_eq!(fx.removed(), vec![id('1')]);
     assert_eq!(fx.lookups_run(), 0);
+    // The removal sits under its step, which closes with the count.
     assert!(
-        stderr.contains(&format!("removed image {}", short('1'))),
+        stderr.contains(&format!(
+            "\n→ removing images the stack replaced\n    removed image {}\n\
+             ✓ removed 1 replaced image(s)\n",
+            short('1')
+        )),
         "{stderr}"
     );
     assert!(stderr.contains("Pulled"), "{stderr}");
@@ -651,6 +672,7 @@ fn a_refused_removal_only_logs() {
     assert!(out.status.success(), "{stderr}");
     assert_eq!(fx.removed(), vec![id('1')]);
     assert!(!stderr.contains("removed image"), "{stderr}");
+    assert!(stderr.contains("no replaced images to remove"), "{stderr}");
     assert!(
         !stderr.lines().any(|line| line.starts_with("! ")),
         "{stderr}"

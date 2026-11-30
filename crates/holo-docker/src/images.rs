@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
-use holo_log::{done, note, step};
+use holo_log::{detail, done, note, step};
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -170,7 +170,10 @@ pub(crate) fn before(docker: &Docker<'_>, project: &str) -> Option<Before> {
 pub(crate) fn remove_replaced(docker: &Docker<'_>, project: &str, before: &Before, config: &Value) {
     step!("removing images the stack replaced");
     match choose(docker, project, before, config) {
-        Ok(chosen) => remove(docker, &chosen),
+        Ok(chosen) => match remove(docker, &chosen) {
+            0 => note!("no replaced images to remove"),
+            removed => done!("removed {removed} replaced image(s)"),
+        },
         Err(keep) => keep.log(),
     }
 }
@@ -323,16 +326,23 @@ fn image_tags(
     Ok(parse_tags(&out, candidates)?)
 }
 
-fn remove(docker: &Docker<'_>, chosen: &[String]) {
+/// Removes each chosen image, lists each removal under the step, and
+/// returns how many Docker confirmed.
+fn remove(docker: &Docker<'_>, chosen: &[String]) -> usize {
+    let mut removed = 0;
     for id in chosen {
         match docker.output(&["image", "rm", "--no-prune", id]) {
-            Ok(_) => done!("removed image {}", short(id)),
+            Ok(_) => {
+                detail!("removed image {}", short(id));
+                removed += 1;
+            }
             Err(err) => debug!(
                 "could not confirm the removal of image {}: {err:#}",
                 short(id)
             ),
         }
     }
+    removed
 }
 
 /// What to do with one candidate, from its tags, the stack's references and
