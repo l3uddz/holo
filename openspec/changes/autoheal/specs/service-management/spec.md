@@ -30,6 +30,28 @@
 - **WHEN** the user runs `holo docker new core proxy --template traefik`
 - **THEN** holo fails with an error that names `dockflare`, `caddy` and `autoheal` as the possible values, and creates nothing
 
+### Requirement: Set and remove labels and variables
+
+`--label KEY=VALUE` and `--env KEY=VALUE` SHALL set a label or an environment variable under the service in `compose.local.yml`, creating the file when it is missing. `--unset-label KEY` and `--unset-env KEY` SHALL remove that entry. Each flag MAY repeat. With any of them, holo SHALL open no editor. The flags SHALL write under the Compose service whose name is the service directory's name, unless `--compose-service` names another.
+
+#### Scenario: First label
+
+- **GIVEN** `app/web` has no `compose.local.yml`
+- **WHEN** the user runs `holo docker override web --label holo.ingress=private`
+- **THEN** `app/web/compose.local.yml` sets the label `holo.ingress` to `private` for the service `web`
+- **AND** `holo docker config` includes it after `app/web/compose.yml`
+
+#### Scenario: Override value wins
+
+- **GIVEN** `app/web/compose.yml` sets the label `dockflare.enable` to `false`
+- **WHEN** the user runs `holo docker override web --label dockflare.enable=true`
+- **THEN** the deployed service has the label `dockflare.enable` set to `true`
+
+#### Scenario: Several flags
+
+- **WHEN** the user runs `holo docker override web --label a=1 --env TZ=UTC --unset-label b`
+- **THEN** holo sets the label `a` and the variable `TZ`, removes the label `b`, and writes the file once
+
 ## ADDED Requirements
 
 ### Requirement: Autoheal template services
@@ -62,9 +84,36 @@ The `<name>-socket-proxy` service SHALL run `wollomatic/socket-proxy` as `65534:
 
 ### Requirement: Next steps after an autoheal template
 
-After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`; run `holo docker up` for each stack, which recreates its containers with the label; opt a service out with `holo docker override <service> --label autoheal=false`; and note that autoheal restarts only containers with a healthcheck.
+After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`; run `holo docker up` for each stack, which recreates its containers with the label; opt a service out with `holo docker override <service> --label autoheal=false`, and a helper service by adding `--compose-service <name>`; and note that autoheal restarts only containers with a healthcheck.
 
 #### Scenario: Next steps
 
 - **WHEN** the user runs `holo docker new core autoheal --template autoheal`
 - **THEN** stderr shows `· next steps for autoheal:` and the numbered steps below it, which name `holo config set autoheal_label autoheal` and the healthcheck
+
+### Requirement: Compose service of an override
+
+`holo docker override <service> --compose-service <name>` SHALL make the edit flags write under the Compose service `<name>` in the service directory's `compose.local.yml`, and the log lines SHALL name it. Before it selects a stack, holo SHALL refuse the option without an edit flag, and a name outside `[a-zA-Z0-9][a-zA-Z0-9_.-]*`. A name that the stack does not define SHALL fail the check after the edit, so holo restores the file.
+
+#### Scenario: Helper service opts out
+
+- **GIVEN** `core/dockflare/compose.yml` defines `dockflare` and `dockflare-redis`, and `compose.local.yml` sets a label of `dockflare`
+- **WHEN** the user runs `holo docker override dockflare --compose-service dockflare-redis --label autoheal=false`
+- **THEN** `core/dockflare/compose.local.yml` sets the label `autoheal` to `false` for `dockflare-redis` and keeps the label of `dockflare`
+- **AND** stderr shows `set label autoheal of dockflare-redis in core/dockflare`
+
+#### Scenario: Compose service without an edit flag
+
+- **WHEN** the user runs `holo docker override dockflare --compose-service dockflare-redis`
+- **THEN** holo fails with an error that names `--compose-service` and the edit flags, opens no editor, and writes nothing
+
+#### Scenario: Invalid Compose service name
+
+- **WHEN** the user runs `holo docker override dockflare --compose-service "a b" --label a=1`
+- **THEN** holo fails with an error that names `--compose-service`, and writes nothing
+
+#### Scenario: Compose service the stack does not define
+
+- **GIVEN** no service of the stack is named `redis`
+- **WHEN** the user runs `holo docker override dockflare --compose-service redis --label a=1`
+- **THEN** the check fails, holo leaves `compose.local.yml` as it was, and the error names the Compose service `redis` and `--compose-service`

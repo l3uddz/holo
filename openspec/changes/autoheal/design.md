@@ -74,7 +74,20 @@ The proxy lets autoheal restart any container on the host by ID, but do nothing 
 
 The next steps go in `lib.rs`, beside those of the other templates. They are a `note!` and numbered `detail!` lines.
 
-### 4. Tests
+### 4. Override of a Compose service
+
+`holo docker override <service> --compose-service <name>` makes the edit flags write under the Compose service `<name>` in the service directory's `compose.local.yml`. Without the option, they write under the service named after the directory, as today.
+
+- `overrides::check` refuses the option without an edit flag, because the editor opens the whole file anyway. It refuses a name outside `[a-zA-Z0-9][a-zA-Z0-9_.-]*`, the Compose service name pattern. Both run before holo selects a stack.
+- `Override` keeps the Compose service name, which `local_yaml::apply` gets in place of `Service::name`.
+- The log lines name it when it differs from the directory: `set label autoheal of dockflare-redis in core/dockflare`.
+- holo does not look up the name. A name that the stack does not define makes a service with no image, so the check after the edit fails, and holo restores the file. The error after the rollback names the Compose service and `--compose-service`.
+
+Alternative: write the label for every service in the directory. Rejected: the user may want autoheal on the main service and off its helper.
+
+Alternative: let `holo docker override dockflare-redis` find the helper by its Compose name. Rejected: the argument names a service directory everywhere else, and a Compose name may repeat across directories.
+
+### 5. Tests
 
 - **`key.rs`:** the key's name, variable, missing default, valid values, and the refusal of `all`, `=` and spaces.
 - **`labels.rs`:** rendering with and without the autoheal label, skipping a service that sets it, and quoting.
@@ -82,6 +95,7 @@ The next steps go in `lib.rs`, beside those of the other templates. They are a `
   - the labels file;
   - the `config --format json` listing while it is set, and `config --services` while it is unset;
   - the existing `docker.log` sequence stays the same while it is unset.
+- **`overrides.rs` and end-to-end in `cli.rs`:** a helper service's label beside the main service's entries, the refusal without an edit flag and of an invalid name, and the rollback for a name the stack does not define.
 - **`scaffold.rs`:** the version and hash pin, rendering with a name, and `holo docker new … --template autoheal` end to end, with its next steps.
 - **A real `docker compose config`** of the rendered template in a throwaway directory, with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set and unset. Also a `config --format json` of a service that writes `labels` as a list (`- autoheal=false`), to confirm that Compose resolves the list to a map that holds only the user's keys. This is read-only.
 - **`crates/holo/tests/images.rs`:** a service image declared as `repo:tag@sha256:…`, as the template's is, passes through the step that removes replaced images like other images.
@@ -91,7 +105,7 @@ No secret is involved. The JSON listing may hold resolved secrets and goes throu
 ## Risks / Trade-offs
 
 - [Setting, unsetting or renaming `autoheal_label` recreates every container on the next `up` of each stack] → This is said in the README and in the next steps. The server check confirms it.
-- [The opt-out of `holo docker override` reaches only the service named after its directory] → Helper services of a template are opted out by hand in the same `compose.local.yml`, as the README says.
+- [A wrong `--compose-service` name adds a service with no image] → The check after the edit fails, and holo restores the file.
 - [Nothing has run the template yet: non-root, read-only, over TCP] → The read-only `docker compose config` checks run before the merge. The first real run is the server check, with the maintainer's go-ahead.
 
 - [The `latest` digest pins an image without a version name] → Pinning by digest still fixes the exact image. A template update moves the digest, and AGENTS.md asks to recheck autoheal's API calls against the allow-list with each move.
