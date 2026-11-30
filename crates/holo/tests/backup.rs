@@ -897,6 +897,30 @@ fn backup_dry_run_says_nothing_of_creating_an_existing_backup_dir() {
         .stderr(predicate::str::contains("created by the run").not());
 }
 
+#[test]
+fn folders_without_a_service_share_one_note() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    for folder in ["zeta", "old", "containerd"] {
+        fs::create_dir_all(fx.path(&format!("data/{folder}"))).unwrap();
+    }
+    let output = fx.create().arg("--dry-run").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert_eq!(
+        stderr.matches("no registered service").count(),
+        1,
+        "{stderr}"
+    );
+    // Only /opt/containerd is containerd's own folder.
+    assert!(
+        stderr.contains(&format!(
+            "folders in {} with no registered service, not backed up: containerd, old, zeta\n",
+            fx.path("data").display()
+        )),
+        "{stderr}"
+    );
+}
+
 fn backed_up() -> Fixture {
     let fx = stop_fixture();
     fx.create().assert().success();

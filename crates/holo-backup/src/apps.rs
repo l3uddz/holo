@@ -218,26 +218,51 @@ fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).with_context(|| format!("read {}", data.display())),
     };
+    let mut names = Vec::new();
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
         if entry.file_type()?.is_dir()
             && !name.as_encoded_bytes().starts_with(b".")
             && !apps.iter().any(|app| name == app.name.as_str())
+            && !runtime_folder(data, &name)
         {
-            note!(
-                "data folder {} has no registered service",
-                entry.path().display()
-            );
+            names.push(name);
         }
     }
+    if !names.is_empty() {
+        names.sort();
+        let names: Vec<_> = names.iter().map(|name| name.to_string_lossy()).collect();
+        note!(
+            "folders in {} with no registered service, not backed up: {}",
+            data.display(),
+            names.join(", ")
+        );
+    }
     Ok(())
+}
+
+/// containerd keeps its `opt` plugin files in `/opt/containerd` by
+/// default, so that folder is never an app folder.
+fn runtime_folder(data: &Path, name: &std::ffi::OsStr) -> bool {
+    data == Path::new("/opt") && name == "containerd"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use holo_docker::view::Bind;
+
+    #[test]
+    fn only_containerd_under_opt_is_a_runtime_folder() {
+        let name = std::ffi::OsStr::new("containerd");
+        assert!(runtime_folder(Path::new("/opt"), name));
+        assert!(!runtime_folder(Path::new("/srv/apps"), name));
+        assert!(!runtime_folder(
+            Path::new("/opt"),
+            std::ffi::OsStr::new("plex")
+        ));
+    }
 
     #[test]
     fn labels_add_to_file_rules_only_for_the_bound_app() {

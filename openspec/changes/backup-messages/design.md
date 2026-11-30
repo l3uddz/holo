@@ -50,7 +50,7 @@ The dry run prints `<size> free at <backup_dir>`, with `(created by the run)` wh
 
 ### D6 Folders without a service
 
-`apps.rs` collects the unregistered folder names and prints one note, `data folders with no registered service, not backed up: a, b`, in byte order. The folder `containerd` is left out only when `data_dir` is exactly `/opt`. That is where containerd's `opt` plugin keeps its files by default. Elsewhere such a folder is an ordinary unknown folder.
+`apps.rs` collects the unregistered folder names and prints one note, `folders in <data_dir> with no registered service, not backed up: a, b`, in byte order. The folder `containerd` is left out only when `data_dir` is exactly `/opt`. That is where containerd's `opt` plugin keeps its files by default. Elsewhere such a folder is an ordinary unknown folder.
 
 ## Risks / Trade-offs
 
