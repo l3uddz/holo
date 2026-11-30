@@ -70,7 +70,7 @@ holo SHALL send the output of the `docker` commands whose output it shows, such 
 
 ### Requirement: The stack's images around up -d
 
-Right before `up -d`, holo SHALL note the image ID and reference of each service container (not one-off) of the stack's Compose project, as the resolved configuration names it. After `up -d` it SHALL note the image IDs of all the project's containers, one-offs included. If a noted container's directory is not the stack's, its Compose files lack the stack's `compose.auto.yml`, or the listing is incomplete, holo SHALL warn and remove no image.
+Right before `up -d`, holo SHALL note the image ID and reference of each service container (not one-off) of the stack's Compose project, as the resolved configuration names it. After `up -d` it SHALL note the image IDs of all the project's containers, one-offs included. If a noted container's directory is not the stack's, its Compose files are not holo's own (see the scenarios), or the listing is incomplete, holo SHALL warn and remove no image.
 
 #### Scenario: Containers listed
 
@@ -86,7 +86,7 @@ Right before `up -d`, holo SHALL note the image ID and reference of each service
 
 #### Scenario: Other Compose file in the stack's directory
 
-- **GIVEN** a container of the project `stack` was made with `docker compose -f other.yml` in the stack's directory, so its label `com.docker.compose.project.config_files` does not include the stack's `compose.auto.yml`
+- **GIVEN** a container of the project `stack` was made in the stack's directory with `docker compose -f other.yml`, or with `-f compose.auto.yml -f tools.yml`, so its label `com.docker.compose.project.config_files` lists a file other than the stack's `compose.yml`, `compose.auto.yml`, `compose.auto.labels.yml` and `compose.auto.ingress.yml`, or lacks `compose.auto.yml`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo warns that it does not remove replaced images, runs no `docker image rm`, and `up` succeeds
 
@@ -161,13 +161,13 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 #### Scenario: Image used by its ID
 
-- **GIVEN** the service used `image: 01234567`, a prefix of the old image's ID, and the old image has the tag `example/app:rollback`
+- **GIVEN** the service used `image: "01234567"`, a prefix of the old image's ID, then switched to another image, and the old image has the tag `example/app:rollback`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image
 
 #### Scenario: Untagged image used by its ID
 
-- **GIVEN** the service used `image: 0123`, a prefix of the old image's ID, and the old image has no tag
+- **GIVEN** the service used `image: "0123"`, a prefix of the old image's ID, then switched to another image, and the old image has no tag
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes the old image
 
@@ -185,9 +185,9 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 #### Scenario: Images outside the stack
 
-- **GIVEN** the host has images that no service container of the stack used before `up -d`
+- **GIVEN** the host has images that no service container of the stack used before `up -d`, such as the image of a running `nginx:1` container of another stack
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo runs no `docker image inspect` and no `docker image rm` that names them, and never runs `docker image prune`
+- **THEN** holo may resolve their references read-only with `docker image inspect`, but runs `docker image rm` only with the IDs of candidates it chose, and never runs `docker image prune`
 
 #### Scenario: Down removes no image
 
@@ -196,13 +196,19 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 ### Requirement: Other containers keep their images
 
-When there are images to remove, holo SHALL list and inspect all the host's containers once, after `up -d`, with the same validation as the stack's listing. When that listing shows a mount of type `image`, or is incomplete, holo SHALL remove no image. holo SHALL keep each candidate that the image reference of any listed container resolves to.
+When there are images to remove, holo SHALL list and inspect all the host's containers once, after `up -d`, with the same validation as the stack's listing. When that listing shows a mount of type `image`, or is incomplete, holo SHALL remove no image. holo SHALL keep each candidate that the image reference of any listed container resolves to. When resolving a reference fails, or prints no valid ID, holo SHALL remove no image.
 
 #### Scenario: Image mount on the host
 
 - **GIVEN** the listing of all the host's containers, taken after `up -d`, shows a mount of type `image`, or the host's containers cannot all be listed and inspected
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes no image and logs at `info` that it keeps the replaced images
+
+#### Scenario: A reference cannot be resolved
+
+- **GIVEN** `docker image inspect --format {{.Id}}` fails for the reference of a container on the host
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image, logs at `info` that it keeps the replaced images, and `up` succeeds
 
 #### Scenario: Another stack's reference
 
