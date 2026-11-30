@@ -1234,7 +1234,7 @@ fn refuses_dockflare_outside_the_infra_stack_before_any_request() {
         .success();
     let err = fails(&mut fx.access(&["--yes"]));
     assert!(
-        err.contains("stack base holds base/dockflare from the dockflare template"),
+        err.contains("base/dockflare from the dockflare template runs only in the infra stack"),
         "{err}"
     );
     assert_eq!(fx.server.requests().len(), 0);

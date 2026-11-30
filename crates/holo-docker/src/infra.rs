@@ -93,12 +93,21 @@ fn misplaced(stack: &Stack) -> Result<Vec<(Service, Template)>> {
 /// and holds an enabled service from an infra template. The error names
 /// each one and how to move it.
 pub(crate) fn check(name: &str, stack: &Stack) -> Result<()> {
+    match misplaced_message(name, stack)? {
+        Some(message) => bail!(message),
+        None => Ok(()),
+    }
+}
+
+/// What [`check`] refuses, as a message, or `None` when the stack may
+/// deploy. Fails only when the stack's services cannot be read.
+pub(crate) fn misplaced_message(name: &str, stack: &Stack) -> Result<Option<String>> {
     if name == NAME {
-        return Ok(());
+        return Ok(None);
     }
     let found = misplaced(stack)?;
     if found.is_empty() {
-        return Ok(());
+        return Ok(None);
     }
     let ids: Vec<String> = found
         .iter()
@@ -119,13 +128,13 @@ pub(crate) fn check(name: &str, stack: &Stack) -> Result<()> {
     } else {
         ("run", "them")
     };
-    bail!(
-        "stack {name} holds {}, which {runs} only in the infra stack; to move {it}, run `holo \
-         docker down {name}`, run `holo stack new infra` unless infra is registered, move {} into \
-         the infra stack's folder, then run `holo docker up`",
+    Ok(Some(format!(
+        "{} {runs} only in the infra stack; to move {it}, run `holo docker down {name}`, run \
+         `holo stack new infra` unless infra is registered, move {} into the infra stack's \
+         folder, then run `holo docker up`",
         ids.join(" and "),
         dirs.join(" and ")
-    )
+    )))
 }
 
 /// The registered infra stack. When `infra` is not registered, creates
@@ -207,8 +216,8 @@ mod tests {
         let err = check("base", &base).unwrap_err().to_string();
         assert!(
             err.starts_with(
-                "stack base holds base/dockflare from the dockflare template, which runs only in \
-                 the infra stack; to move it, run `holo docker down base`"
+                "base/dockflare from the dockflare template runs only in the infra stack; to move \
+                 it, run `holo docker down base`"
             ),
             "{err}"
         );

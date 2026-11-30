@@ -335,8 +335,8 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
     let stack = Stack::open(&path)?;
     ensure!(
         stack.is_stack(),
-        "{} is not a stack: it has no service, no compose.yml and no {MARKER}; create a stack \
-         with `holo stack new <name>`",
+        "{} is not a stack: it has no service, no compose.yml and no {MARKER}; to start a new \
+         stack there, remove the empty folder and run `holo stack new <name>`",
         stack.root().display()
     );
 
@@ -352,8 +352,8 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
-    stack.mark()?;
     config.add_stack(&name, &path)?;
+    stack.mark()?;
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
 }
@@ -508,6 +508,21 @@ mod tests {
         let tmp = tree(&["s/web"]);
         std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/plex")).unwrap();
         assert_eq!(unfinished_services(&located(&tmp, "s")), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_lost_found_holo_may_not_enter_is_skipped() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let tmp = tree(&["s/web"]);
+        let lost = tmp.path().join("s/lost+found");
+        fs::create_dir(&lost).unwrap();
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o000)).unwrap();
+        let found = unfinished_services(&located(&tmp, "s"));
+        let readable = readable_services(&located(&tmp, "s"));
+        fs::set_permissions(&lost, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(found, Some(BTreeSet::new()));
+        assert_eq!(readable, Some(vec!["web".to_owned()]));
     }
 
     #[test]

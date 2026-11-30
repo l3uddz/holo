@@ -39,6 +39,12 @@ const DIR_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::NOFOLLOW)
     .union(OFlags::CLOEXEC);
 
+/// Flags to open a stack root, which may be a registered link to the
+/// stack's directory.
+const ROOT_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::CLOEXEC);
+
 /// Flags to read a file that must not be a link. Opening a FIFO with them
 /// never blocks; its type is checked on the descriptor.
 const READ_FLAGS: OFlags = OFlags::RDONLY
@@ -49,8 +55,9 @@ const READ_FLAGS: OFlags = OFlags::RDONLY
 /// The extended attribute that holds a file's access ACL.
 pub(crate) const ACL: &str = "system.posix_acl_access";
 
-/// A service directory, opened through its group directory without
-/// following a link, so every later call works on the directory checked.
+/// A service directory, opened through its stack root without following a
+/// link, so every later call works on the directory checked. The root
+/// itself may be a link, as a registered stack may be.
 #[derive(Debug)]
 pub(crate) struct Dir {
     fd: OwnedFd,
@@ -91,16 +98,16 @@ pub(crate) struct Published {
 }
 
 impl Dir {
-    /// Opens the service directory `dir`. Gives `None` when the group
-    /// directory or the service directory is a link.
+    /// Opens the service directory `dir`. Gives `None` when the service
+    /// directory is a link. Its stack root may be one.
     pub(crate) fn open(dir: &Path) -> Result<Option<Self>> {
-        let (Some(group), Some(name)) = (dir.parent(), dir.file_name()) else {
+        let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
             bail!("{} is not a service directory", dir.display());
         };
-        let Some(group) = open(CWD, group, DIR_FLAGS)? else {
+        let Some(root) = open(CWD, root, ROOT_FLAGS)? else {
             return Ok(None);
         };
-        let Some(fd) = open(&group, Path::new(name), DIR_FLAGS)? else {
+        let Some(fd) = open(&root, Path::new(name), DIR_FLAGS)? else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -558,10 +565,10 @@ pub(crate) mod tests {
         fs::read_dir(dir).unwrap().count()
     }
 
-    /// A service directory `app/web` in a new temporary directory.
+    /// A service directory `stack/web` in a new temporary directory.
     fn service() -> (TempDir, PathBuf, Dir) {
         let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("app/web");
+        let path = tmp.path().join("stack/web");
         fs::create_dir_all(&path).unwrap();
         let dir = Dir::open(&path).unwrap().unwrap();
         (tmp, path, dir)
@@ -716,13 +723,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_linked_service_directory_is_not_opened() {
+    fn a_linked_service_directory_is_not_opened_but_a_linked_root_is() {
         let (tmp, path, _dir) = service();
-        let linked = tmp.path().join("app/linked");
+        let linked = tmp.path().join("stack/linked");
         symlink(&path, &linked).unwrap();
         assert!(Dir::open(&linked).unwrap().is_none());
-        let group = tmp.path().join("core");
-        symlink(tmp.path().join("app"), &group).unwrap();
-        assert!(Dir::open(&group.join("web")).unwrap().is_none());
+        // A stack registered through a link.
+        let root = tmp.path().join("registered");
+        symlink(tmp.path().join("stack"), &root).unwrap();
+        assert!(Dir::open(&root.join("web")).unwrap().is_some());
     }
 }

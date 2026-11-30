@@ -128,7 +128,7 @@ pub(crate) struct Inspected {
 /// another file type, a malformed header, or a read error.
 pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
     let path = dir.join(SERVICE_FILE);
-    // The group directory, the service directory and the file are each
+    // The service directory and the file are each
     // opened without following a link, relative to the one before.
     let Some(dir) = Dir::open(dir)? else {
         return refuse_if_managed(&path);
@@ -411,9 +411,10 @@ mod tests {
         let linked = tmp.path().join("core/linked");
         symlink(&dir, &linked).unwrap();
         assert!(behind_link(&linked).contains("behind a link"));
-        let group = tmp.path().join("app");
-        symlink(tmp.path().join("core"), &group).unwrap();
-        assert!(behind_link(&group.join("dockflare")).contains("behind a link"));
+        // A stack root registered through a link is followed.
+        let root = tmp.path().join("registered");
+        symlink(tmp.path().join("core"), &root).unwrap();
+        assert!(inspect(&root.join("dockflare")).unwrap().is_some());
     }
 
     #[test]

@@ -245,8 +245,8 @@ pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
             each(&config, stacks, Order::InfraFirst, |name, stack| {
                 // `config` still validates, so the user can see the stack
                 // before moving the service.
-                if let Err(err) = infra::check(name, stack) {
-                    warn!("{err:#}");
+                if let Some(message) = infra::misplaced_message(name, stack)? {
+                    warn!("{message}");
                 }
                 Deployment::new(name, stack, &config).config()
             })
