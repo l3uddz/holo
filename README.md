@@ -618,7 +618,13 @@ restart the service or start a reconciliation in Dockflare.
 never changes. holo warns, and Dockflare deletes its record when you delete
 the rule in Dockflare's UI or when its grace period ends (8 hours by
 default). The next `holo docker up` then creates the record. Until then, the
-name still reaches the tunnel.
+name still reaches the tunnel. holo's Dockflare template runs cloudflared on
+its own (external mode), and there the UI's delete removes the `CNAME` and
+the Access application but leaves the route in the tunnel until Dockflare
+next updates the tunnel. Nothing reaches that route once the `CNAME` is gone.
+Dockflare's API removes the route too:
+`POST /api/v2/rules/<hostname>%7C/force-delete`, with Dockflare's master
+API key as a bearer token.
 
 **Problems.** A DNS problem never fails `up` or `down`: holo warns, names
 the step, and goes on. Each DNS step stops after 10 seconds. For a stack
