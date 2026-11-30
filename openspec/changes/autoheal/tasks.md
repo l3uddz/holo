@@ -2,8 +2,8 @@
 
 ## 1. Preference — `feat(config): add the autoheal_label preference`
 
-- [ ] 1.1 Add `Key::AutohealLabel` to `crates/holo-config/src/key.rs` (design §1), with its description and validation.
-- [ ] 1.2 Unit tests in `key.rs`, and update the end-to-end test that lists every preference in `crates/holo/tests/cli.rs`.
+- [x] 1.1 Add `Key::AutohealLabel` to `crates/holo-config/src/key.rs` (design §1), with its description and validation.
+- [x] 1.2 Unit tests in `key.rs`, and update the end-to-end test that lists every preference in `crates/holo/tests/cli.rs`.
 
 Verify: `cargo test -p holo-config` and `cargo test -p holo --test cli`.
 
