@@ -243,8 +243,8 @@ or `--stack <name>` / `--all` for registered stacks (see below).
   now, one at a time with `docker image rm --no-prune`. Docker refuses an
   image that any container still uses. holo removes an image only when it
   has no tag, or when its one tag is the plain tag the stack used. A
-  service of the stack that still names an image by the same reference
-  keeps it, also with no containers. Another tag keeps an image, so
+  service of the stack that still names an image, by its ID or by the
+  reference the stack used, keeps it, also with no containers. Another tag keeps an image, so
   `docker tag` an image you want to keep. holo removes nothing while a
   container on the host has an `image` mount, or when a listing or lookup
   fails (the listing of the host's containers gets one retry), and this

@@ -25,7 +25,7 @@ use tempfile::TempDir;
 /// listing, whose inspect fails once with `host-inspect-fails-once`, which
 /// then replaces `host-containers`, as when a container exits; `tags`
 /// answers the tags of images; `images` lists the image IDs on the host
-/// (by default those of `tags`); `resolve` holds `<reference> <id>` lines
+/// (by default those of `tags`), and fails with `images-fails`; `resolve` holds `<reference> <id>` lines
 /// for lookups; `image rm` fails for an ID listed in `in-use`, and records
 /// the others in `removed`, which `up -d` then refuses to start a container
 /// from, as Docker would. `up-fails`, `ps-fails`, `host-ps-fails` and
@@ -67,6 +67,7 @@ case "$*" in
   "container inspect"*) cat .test-inspect 2>/dev/null; true ;;
   *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/tags" ;;
   "image ls -a -q --no-trunc")
+    [ -e "$HOLO_TEST_DIR/images-fails" ] && exit 1
     if [ -e "$HOLO_TEST_DIR/images" ]; then cat "$HOLO_TEST_DIR/images"
     else cut -d' ' -f1 "$HOLO_TEST_DIR/tags" 2>/dev/null; true; fi ;;
   "image inspect --format {{.Id}} "*)
@@ -359,6 +360,30 @@ fn a_failed_lookup_keeps_every_image() {
 }
 
 #[test]
+fn a_lookup_that_prints_no_image_id_keeps_every_image() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#)]);
+    fx.lookups(&[("example/app:1", "not-an-id")]);
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(stderr.contains("keeping the replaced images"), "{stderr}");
+}
+
+#[test]
+fn a_failing_image_listing_keeps_every_image() {
+    for (file, text) in [("images-fails", ""), ("images", "not-an-id\n")] {
+        let fx = Fixture::new();
+        replaced(&fx, &id('1'), &id('2'), "example/app:1");
+        fx.tags(&[(&id('1'), "[]")]);
+        fx.write(file, text);
+        let stderr = fx.up();
+        assert_eq!(fx.removed(), NONE, "{file}");
+        assert!(stderr.contains("not removing replaced images"), "{stderr}");
+    }
+}
+
+#[test]
 fn an_image_used_by_its_id_gives_no_tag() {
     let fx = Fixture::new();
     replaced(&fx, &id('1'), &id('2'), "01234567");
@@ -489,6 +514,26 @@ fn a_service_scaled_to_zero_keeps_an_image_it_names_by_id() {
         assert_eq!(fx.removed(), NONE, "{reference}");
         assert_eq!(fx.lookups_run(), 0);
     }
+}
+
+#[test]
+fn a_service_that_names_the_pulled_image_by_id_keeps_it() {
+    // `app` pulled a new `example/app:1`; `worker`, scaled to zero, still
+    // names the old image by its ID.
+    let fx = Fixture::new();
+    fx.resolve(
+        "stack",
+        "stack",
+        &format!(
+            r#"{{"app":{{"image":"example/app:1"}},"worker":{{"image":"{}","deploy":{{"replicas":0}}}}}}"#,
+            id('1')
+        ),
+    );
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert_eq!(fx.lookups_run(), 0);
 }
 
 #[test]

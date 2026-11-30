@@ -124,6 +124,12 @@ A candidate SHALL be an image ID noted before `up -d` and not after that `docker
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo inspects only the other candidate, removes it as the rules say, and logs no warning
 
+#### Scenario: Image listing fails
+
+- **GIVEN** there are candidates, and `docker image ls -a -q --no-trunc` fails or prints a line that is not an image ID
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it does not remove replaced images, and `up` succeeds
+
 #### Scenario: Update by pull
 
 - **GIVEN** before `up -d` the container `app` uses `sha256:1111…` of `example/app:1`, after `up -d` it uses `sha256:2222…`, and `sha256:1111…` has no tag left
@@ -186,7 +192,7 @@ A candidate SHALL be an image ID noted before `up -d` and not after that `docker
 
 ### Requirement: Declared services keep their images
 
-holo SHALL keep a candidate when a service in the resolved configuration that `up` read has as its `image` the same reference that a service container of the stack used the candidate by, and that reference still names the candidate: an image ID, an ID prefix or a digest reference always does, and a plain tag does when it still resolves to the candidate. This holds also when the service has no container. holo SHALL look up no service's `image` for this.
+holo SHALL keep a candidate that a service in the resolved configuration that `up` read still names, also when the service has no container: by an `image` that is an ID or ID prefix of the candidate; by a digest reference that a service container of the stack used the candidate by; or by a plain tag that such a container used and that still resolves to the candidate. holo SHALL look up no service's `image` for this.
 
 #### Scenario: Service scaled to zero
 
@@ -199,6 +205,12 @@ holo SHALL keep a candidate when a service in the resolved configuration that `u
 - **GIVEN** the service `worker` uses `image: "sha256:1111…"`, or the ID prefix `1111`, of an image without a tag, and its `deploy.replicas` changed to `0`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps that image, and runs no `docker image inspect --format {{.Id}}`
+
+#### Scenario: Pulled image that another service names by ID
+
+- **GIVEN** a pull moved `example/app:1` of the service `app` from `sha256:1111…` to a new image, and the service `worker`, with no replicas, uses `image: "sha256:1111…"`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps `sha256:1111…`
 
 #### Scenario: Service image missing from the host
 

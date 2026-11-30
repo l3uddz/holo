@@ -197,7 +197,7 @@ fn choose(
     let mut tagged = Vec::new();
     for (id, tags) in &tags {
         let references = before.images.get(id).cloned().unwrap_or_default();
-        match verdict(tags, &references, &declared) {
+        match verdict(id, tags, &references, &declared) {
             Verdict::Remove => chosen.push(id.clone()),
             Verdict::Lookup(references) => tagged.push((id.clone(), references)),
             Verdict::Keep(why) => debug!("keeping image {}: {why}", short(id)),
@@ -345,12 +345,13 @@ enum Verdict {
     Keep(&'static str),
 }
 
-fn verdict(tags: &[String], references: &BTreeSet<String>, declared: &BTreeSet<String>) -> Verdict {
-    // An ID, an ID prefix or a digest always names the same image.
-    if references
-        .iter()
-        .any(|reference| !plain_tag(reference) && declared.contains(reference))
-    {
+fn verdict(
+    id: &str,
+    tags: &[String],
+    references: &BTreeSet<String>,
+    declared: &BTreeSet<String>,
+) -> Verdict {
+    if named_by_service(id, references, declared) {
         return Verdict::Keep("a service of the stack names it");
     }
     match tags {
@@ -369,6 +370,24 @@ fn verdict(tags: &[String], references: &BTreeSet<String>, declared: &BTreeSet<S
         }
         _ => Verdict::Keep("it has another tag"),
     }
+}
+
+/// Whether a service's `image` names the candidate `id` without a lookup: an
+/// ID or ID prefix that `id` starts with, or a digest reference that the
+/// stack's containers used it by.
+fn named_by_service(id: &str, references: &BTreeSet<String>, declared: &BTreeSet<String>) -> bool {
+    let hex = id.strip_prefix("sha256:").unwrap_or(id);
+    declared.iter().any(|image| match id_prefix(image) {
+        Some(prefix) => hex.starts_with(prefix),
+        None => image.contains('@') && references.contains(image),
+    })
+}
+
+/// The hex part of a reference that Docker may read as an image ID or an ID
+/// prefix.
+fn id_prefix(reference: &str) -> Option<&str> {
+    let hex = reference.strip_prefix("sha256:").unwrap_or(reference);
+    (!hex.is_empty() && hex.bytes().all(is_lower_hex)).then_some(hex)
 }
 
 /// Whether a reference names an image by tag. A digest pin, a `sha256:` ID
@@ -646,23 +665,22 @@ mod tests {
 
     #[test]
     fn decides_by_the_tags() {
-        let none = BTreeSet::new();
+        let (none, old) = (BTreeSet::new(), id('1'));
+        let verdict =
+            |tags: &[String], references: &BTreeSet<String>| verdict(&old, tags, references, &none);
         // No tag: removed, also when the stack used it by ID.
-        assert_eq!(
-            verdict(&[], &refs(&["example/app:1"]), &none),
-            Verdict::Remove
-        );
-        assert_eq!(verdict(&[], &refs(&["0123"]), &none), Verdict::Remove);
+        assert_eq!(verdict(&[], &refs(&["example/app:1"])), Verdict::Remove);
+        assert_eq!(verdict(&[], &refs(&["1111"])), Verdict::Remove);
         // One tag and a plain reference: look it up.
         assert_eq!(
-            verdict(&tags(&["example/app:1"]), &refs(&["example/app:1"]), &none),
+            verdict(&tags(&["example/app:1"]), &refs(&["example/app:1"])),
             Verdict::Lookup(vec!["example/app:1".into()])
         );
         // One tag, but the stack used a digest pin or an ID: kept.
-        for reference in ["example/app:1@sha256:aa", "01234567"] {
+        for reference in ["example/app:1@sha256:aa", "11111111"] {
             assert!(
                 matches!(
-                    verdict(&tags(&["example/app:1"]), &refs(&[reference]), &none),
+                    verdict(&tags(&["example/app:1"]), &refs(&[reference])),
                     Verdict::Keep(_)
                 ),
                 "{reference}"
@@ -672,39 +690,43 @@ mod tests {
         assert_eq!(
             verdict(
                 &tags(&["example/app:1", "example/app:stable"]),
-                &refs(&["example/app:1"]),
-                &none
+                &refs(&["example/app:1"])
             ),
             Verdict::Keep("it has another tag")
         );
         assert_eq!(
-            verdict(
-                &tags(&["example/app@sha256:aa"]),
-                &refs(&["example/app:1"]),
-                &none
-            ),
+            verdict(&tags(&["example/app@sha256:aa"]), &refs(&["example/app:1"])),
             Verdict::Keep("it has another tag")
         );
     }
 
     #[test]
     fn keeps_what_a_service_names_by_id_or_digest() {
+        let old = id('1');
         let named = Verdict::Keep("a service of the stack names it");
-        for reference in ["sha256:0123", "0123", "example/app@sha256:aa"] {
-            let declared = refs(&[reference]);
-            assert_eq!(verdict(&[], &refs(&[reference]), &declared), named);
+        let pulled = refs(&["example/app:1"]);
+        // An ID or ID prefix of the image, however the containers used it.
+        for image in [old.as_str(), "sha256:1111", "1111"] {
+            assert_eq!(
+                verdict(&old, &[], &pulled, &refs(&[image])),
+                named,
+                "{image}"
+            );
         }
+        // A digest reference the containers used it by.
+        let pin = "example/app@sha256:aa";
+        assert_eq!(verdict(&old, &[], &refs(&[pin]), &refs(&[pin])), named);
+        assert_eq!(verdict(&old, &[], &pulled, &refs(&[pin])), Verdict::Remove);
         // A plain tag can name no untagged image: the update by pull.
-        let declared = refs(&["example/app:1"]);
-        assert_eq!(
-            verdict(&[], &refs(&["example/app:1"]), &declared),
-            Verdict::Remove
-        );
-        // Another service's ID does not keep it.
-        assert_eq!(
-            verdict(&[], &refs(&["0123"]), &refs(&["4567"])),
-            Verdict::Remove
-        );
+        assert_eq!(verdict(&old, &[], &pulled, &pulled), Verdict::Remove);
+        // Another image's ID, or a name that only looks like hex, keeps none.
+        for image in ["4567", "db"] {
+            assert_eq!(
+                verdict(&old, &[], &refs(&[image]), &refs(&[image])),
+                Verdict::Remove,
+                "{image}"
+            );
+        }
     }
 
     #[test]

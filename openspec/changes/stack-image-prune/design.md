@@ -48,7 +48,7 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 
 ### 2. Choose the images to remove
 
-Candidates are the image IDs noted before and not after that are still on the host. holo lists the host's image IDs with `docker image ls -a -q --no-trunc` and skips a candidate that is gone: the containerd image store drops an image at once when a build moves its tag, even while a container still runs from it. For the rest, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <ids>`, validated as in §1; if that fails or is incomplete, holo warns and removes nothing. A parse error never quotes the output, which may hold a reference.
+Candidates are the image IDs noted before and not after that are still on the host. holo lists the host's image IDs with `docker image ls -a -q --no-trunc` and skips a candidate that is gone: the containerd image store drops an image at once when a build moves its tag, even while a container still runs from it. If that listing fails or prints a line that is not an image ID, holo warns and removes nothing. For the rest, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <ids>`, validated as in §1; if that fails or is incomplete, holo warns and removes nothing. A parse error never quotes the output, which may hold a reference.
 
 - **No tag:** removed, however the stack referred to it. Nothing can name it by a tag. This is the common update: a pull moved the tag to the new image. It needs no lookup.
 - **One tag:** removed only when no `.RepoTags` entry holds `@`, a before container of the stack used it by a plain tag, that reference still resolves to the candidate (`docker image inspect --format {{.Id}} <reference>` prints the candidate's ID), and no service names it by that reference (§3).
@@ -66,7 +66,8 @@ holo classifies each before reference (`.Config.Image`) first. A **plain tag** i
 
 A service can need an image while it has no container: `deploy.replicas: 0`, for example. Compose then removes its container, and its image would look replaced. So holo keeps a candidate when a service in the resolved configuration that `up` already read has as its `image` one of the references that the before containers used the candidate by, and that reference still names the candidate:
 
-- an image ID, an ID prefix or a digest reference always names the same image, so it keeps the candidate, also one without a tag;
+- an `image` that is an image ID or ID prefix (`sha256:` and hex, or bare hex) keeps the candidate whose ID starts with it, however the containers used it, also one without a tag. Comparing it with the candidate's own ID, not with the containers' references, keeps an image that a scaled-to-zero service names by ID after another service pulled a new tag, and does not keep every rebuild of a built service whose name only looks like hex (`db`);
+- a digest reference keeps the candidate that a before container used by that same reference;
 - a plain tag keeps a one-tag candidate only after its lookup (§2) shows that it still resolves to the candidate. A plain tag cannot name an image without a tag, so the update by pull still needs no lookup.
 
 holo looks up no service's `image` for this. A lookup of a service's image could fail on every `up` (a missing image with `pull_policy: never` and no replicas) and stop the cleanup for good. Comparing references as text misses another spelling of the same image (see Non-Goals). A service without `image` (built only) gets its name from Compose, which builds it again when it scales up.
