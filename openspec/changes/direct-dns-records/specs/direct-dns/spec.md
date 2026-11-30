@@ -219,7 +219,7 @@ When holo deletes a record before `docker compose up -d` and the service has a t
 
 ### Requirement: Failed delete before the start
 
-When the read again or the delete before `docker compose up -d` fails or runs out of time, holo SHALL warn that it could not delete the record. A service without a tunnel SHALL get no Dockflare text.
+When the read again or the delete before `docker compose up -d` fails or runs out of time, holo SHALL warn that it could not delete the record. A service with neither a tunnel route nor its own `dockflare.*` labels SHALL get no Dockflare text.
 
 #### Scenario: Delete refused for a service without a tunnel
 
