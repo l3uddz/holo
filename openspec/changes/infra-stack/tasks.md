@@ -124,7 +124,7 @@ Commit: `feat(docker): name the infra stack in the template comments`
 
 Commit: `docs(readme): describe the flat layout and the infra stack`
 
-- [ ] 7.1 README:
+- [x] 7.1 README:
   - the flat layout and the `.holo-stack` marker;
   - every place that names `core/`, `app/` or a group, such as the adopt steps and the DNS caveats; drop the caveat about two groups;
   - the address forms;
@@ -136,7 +136,7 @@ Commit: `docs(readme): describe the flat layout and the infra stack`
   - the migration note from the design, with the dangling-volume caution.
 
   Keep it short, because the docs move to a wiki later.
-- [ ] 7.2 AGENTS.md:
+- [x] 7.2 AGENTS.md:
   - the layout of `address.rs` and the new `infra.rs`;
   - the Compatibility section, which pins the flat layout, the marker and the include order in place of `core/*` and `app/*`;
   - the rule that a new template must choose `is_infra`.
