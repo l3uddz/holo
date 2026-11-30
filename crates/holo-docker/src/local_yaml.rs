@@ -225,6 +225,13 @@ impl<'a> Doc<'a> {
         Ok(Self { lines, newline })
     }
 
+    /// Whether every line under the header of `block` is blank or among
+    /// `removed`. A comment counts as content.
+    fn only_blank(&self, block: Block, removed: &[usize]) -> bool {
+        (block.header + 1..block.end)
+            .all(|index| removed.contains(&index) || self.lines[index].text.trim().is_empty())
+    }
+
     /// The indentation of a line that holds content, or `None` for a blank
     /// line or a comment.
     fn indent(&self, index: usize) -> Option<usize> {
@@ -740,6 +747,13 @@ fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> (String, Applied) {
     let mut lines = vec![entry.index];
     if map.entries.len() == 1 {
         lines.push(map.block.header);
+        // The service, then `services`, go when nothing is left under them.
+        for block in [found.service, found.services].into_iter().flatten() {
+            if !doc.only_blank(block, &lines) {
+                break;
+            }
+            lines.push(block.header);
+        }
     }
     (doc.render(&Change::Remove(lines)), Applied::Removed)
 }
@@ -915,6 +929,42 @@ mod tests {
     }
 
     #[test]
+    fn removes_a_service_and_services_left_empty() {
+        let unset = |text: &str| edit(text, &[unset_label("a")]);
+        // The last entry of the only service leaves nothing but blank lines.
+        assert_eq!(
+            unset("services:\n  web:\n    labels:\n      a: \"1\"\n\n"),
+            "\n"
+        );
+        // Another service stays, and so does `services`.
+        assert_eq!(
+            unset("services:\n  db:\n    image: \"x\"\n  web:\n    labels:\n      a: \"1\"\n"),
+            "services:\n  db:\n    image: \"x\"\n"
+        );
+        // Another key of the service, or a comment under it, keeps it.
+        for kept in ["    image: \"x\"\n", "    # mine\n"] {
+            let text = format!("services:\n  web:\n{kept}    labels:\n      a: \"1\"\n");
+            assert_eq!(unset(&text), format!("services:\n  web:\n{kept}"));
+        }
+        // A top-level key besides `services` stays.
+        assert_eq!(
+            unset("x-note: \"kept\"\nservices:\n  web:\n    labels:\n      a: \"1\"\n"),
+            "x-note: \"kept\"\n"
+        );
+        // The editor's skeleton keeps its service, with its comments.
+        let skeleton = skeleton("web");
+        let set = edit(&skeleton, &[label("a", "1")]);
+        assert_eq!(unset(&set), skeleton);
+        // Variables of the service keep it.
+        let text =
+            "services:\n  web:\n    labels:\n      a: \"1\"\n    environment:\n      TZ: \"UTC\"\n";
+        assert_eq!(
+            unset(text),
+            "services:\n  web:\n    environment:\n      TZ: \"UTC\"\n"
+        );
+    }
+
+    #[test]
     fn removing_a_missing_key_changes_nothing() {
         for text in ["", "services:\n  web:\n    labels:\n      a: \"1\"\n"] {
             let (edited, applied) = apply(text, "web", &[unset_label("b")]).unwrap();
@@ -986,7 +1036,7 @@ mod tests {
         let text = "services:\n  web:\n    labels:\n      \"\\u0041\": \"1\"\n";
         let (edited, applied) = apply(text, "web", &[unset_label("A")]).unwrap();
         assert_eq!(applied, vec![Applied::Removed]);
-        assert_eq!(edited, "services:\n  web:\n");
+        assert_eq!(edited, "");
     }
 
     #[test]

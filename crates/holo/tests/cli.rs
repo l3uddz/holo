@@ -2762,6 +2762,61 @@ fn override_without_a_change_writes_nothing_and_runs_no_docker() {
 }
 
 #[test]
+fn override_removes_a_file_left_empty() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .success();
+    assert!(
+        fx.read("stack/compose.auto.yml")
+            .contains("compose.local.yml")
+    );
+    fx.holo()
+        .args(["docker", "override", "redis", "--unset-label", "a"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "core/redis/compose.local.yml: nothing was left in it",
+        ))
+        .stderr(predicate::str::contains("run `holo docker up` to apply"));
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(
+        !fx.read("stack/compose.auto.yml")
+            .contains("compose.local.yml")
+    );
+
+    // A comment keeps the file, without the emptied service.
+    fx.write(
+        REDIS_LOCAL,
+        "# mine\nservices:\n  redis:\n    labels:\n      a: \"1\"\n",
+    );
+    fx.holo()
+        .args(["docker", "override", "redis", "--unset-label", "a"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("nothing was left").not());
+    assert_eq!(fx.read(REDIS_LOCAL), "# mine\n");
+}
+
+#[test]
+fn override_puts_back_a_deleted_file_when_the_check_fails() {
+    let fx = override_fixture();
+    let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, local);
+    fail_quiet(&fx, "1\n");
+    fx.holo()
+        .args(["docker", "override", "redis", "--unset-label", "a"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("nothing was left in it"))
+        .stderr(predicate::str::contains(
+            "the change makes the stack's configuration invalid",
+        ));
+    assert_eq!(fx.read(REDIS_LOCAL), local);
+}
+
+#[test]
 fn override_refuses_bad_arguments_without_showing_them() {
     let fx = Fixture::new();
     for (args, message) in [
@@ -2959,6 +3014,20 @@ fn override_writes_under_a_named_compose_service() {
         fx.read(REDIS_LOCAL),
         format!("{local}  \"redis-sentinel\":\n    labels:\n      \"autoheal\": \"false\"\n")
     );
+    // Its last entry gone, the helper service leaves the file as it was.
+    fx.holo()
+        .args([
+            "docker",
+            "override",
+            "redis",
+            "--compose-service",
+            "redis-sentinel",
+            "--unset-label",
+            "autoheal",
+        ])
+        .assert()
+        .success();
+    assert_eq!(fx.read(REDIS_LOCAL), local);
 }
 
 #[test]

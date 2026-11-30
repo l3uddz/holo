@@ -332,6 +332,9 @@ holo docker override web --env TZ=UTC --unset-label holo.port
 - **An unset removes only holo's entry.** A label or variable that the
   service's `compose.yml` sets stays. To change it, set it to another value,
   or reset it in the editor with `!reset`.
+- When an unset removes a service's last entry, holo also removes the
+  service from the file, and deletes the file when nothing else is left in
+  it. A comment keeps it.
 - A value is written exactly as given, in double quotes, so Compose still
   reads `${NAME}` in it. Write `$$` for a literal `$`.
 - **Secrets** don't belong in `compose.local.yml`, which is plain text. Store

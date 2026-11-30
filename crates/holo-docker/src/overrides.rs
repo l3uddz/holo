@@ -271,15 +271,11 @@ impl Override<'_> {
             note!("no change to {}", self.path().display());
             return Ok(());
         }
-        let published = match &old {
-            Some(old) => dir.replace(LOCAL_FILE, old, new.as_bytes())?,
-            None => dir.create(LOCAL_FILE, new.as_bytes())?,
-        };
-        let written = self.keep(published);
+        let written = self.publish(&dir, old.as_ref(), &new)?;
         let Err(err) = self.validated() else {
             return Ok(());
         };
-        let restored = self.restore(&dir, old.as_ref(), &written);
+        let restored = self.restore(&dir, old.as_ref(), written.as_ref());
         // Checking again writes the generated files for the file as it is
         // now, and tells whether the change caused the failure.
         step!("checking the stack again without the change");
@@ -317,14 +313,35 @@ impl Override<'_> {
         published.version
     }
 
+    /// Writes `new` over the `old` file, or creates it. Deletes the file
+    /// when nothing but blank lines is left in it. Gives the version holo
+    /// wrote, or `None` when it deleted the file.
+    fn publish(&self, dir: &Dir, old: Option<&Version>, new: &str) -> Result<Option<Version>> {
+        let published = match old {
+            Some(old) if new.trim().is_empty() => {
+                dir.remove(LOCAL_FILE, old)?;
+                done!("removed {}: nothing was left in it", self.path().display());
+                return Ok(None);
+            }
+            Some(old) => dir.replace(LOCAL_FILE, old, new.as_bytes())?,
+            None => dir.create(LOCAL_FILE, new.as_bytes())?,
+        };
+        Ok(Some(self.keep(published)))
+    }
+
     /// Puts the override back as it was, unless it changed since holo wrote
-    /// it. Gives whether it did.
-    fn restore(&self, dir: &Dir, old: Option<&Version>, written: &Version) -> bool {
-        let restored = match old {
-            Some(old) => dir
+    /// or deleted it. Gives whether it did. A deleted file comes back with
+    /// the user's umask, not its old mode.
+    fn restore(&self, dir: &Dir, old: Option<&Version>, written: Option<&Version>) -> bool {
+        let restored = match (old, written) {
+            (Some(old), Some(written)) => dir
                 .replace(LOCAL_FILE, written, &old.bytes)
                 .map(|published| drop(self.keep(published))),
-            None => dir.remove(LOCAL_FILE, written),
+            (Some(old), None) => dir
+                .create(LOCAL_FILE, &old.bytes)
+                .map(|published| drop(self.keep(published))),
+            (None, Some(written)) => dir.remove(LOCAL_FILE, written),
+            (None, None) => Ok(()),
         };
         restored
             .map_err(|err| error!("cannot restore {}: {err:#}", self.path().display()))
