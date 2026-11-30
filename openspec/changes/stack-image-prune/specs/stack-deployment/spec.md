@@ -114,9 +114,25 @@ Right before `docker compose up -d`, `up` SHALL note the image ID and image refe
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo lists no containers after it, runs no `docker image rm`, and fails
 
+### Requirement: Only on a local daemon
+
+holo SHALL remove no image unless `docker context inspect --format {{.Endpoints.docker.Host}}`, run with the same environment as `docker compose`, prints a `unix://` endpoint, and the stack's `.env` sets neither `DOCKER_HOST` nor `DOCKER_CONTEXT`. Otherwise it SHALL log at `info` that it keeps the replaced images. This makes sure the listings come from the daemon that Compose updated, and from containers of this host.
+
+#### Scenario: Remote daemon
+
+- **GIVEN** `holo env` stores `DOCKER_HOST=tcp://192.0.2.10:2376`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image, and logs that it keeps the replaced images
+
+#### Scenario: Daemon chosen in the stack's .env
+
+- **GIVEN** the stack's `.env` sets `DOCKER_HOST`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists no containers for images, removes no image, and logs that it keeps the replaced images
+
 ### Requirement: Which replaced images holo removes
 
-A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove a candidate only when it has no tag, or its only tag is the plain tag that a service container of the stack used it by, compared in Docker's familiar form. Any other tag, or a digest reference among its tags, SHALL keep it. When a container on the host has an image mount, holo SHALL remove no image. holo SHALL never remove any other image, nor run `docker image prune`.
+A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove a candidate only when it has no tag, or it has one tag and the plain tag a service container of the stack used it by still resolves to its ID. Any other tag, or a digest reference among its tags, SHALL keep it. When the host's validated container listing shows an image mount, holo SHALL remove no image. holo SHALL never remove any other image, nor run `docker image prune`.
 
 #### Scenario: Update by pull
 
@@ -128,7 +144,13 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 - **GIVEN** the Compose file changed `docker.io/example/app:1` to `example/app:2`, and the old image's only tag is `example/app:1`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo removes the old image, whether it was pulled or built on this host
+- **THEN** holo runs `docker image inspect --format {{.Id}} docker.io/example/app:1`, which prints the old image's ID, and removes the old image, whether it was pulled or built on this host
+
+#### Scenario: The old tag names another image
+
+- **GIVEN** the old image has one tag, and the reference the container used resolves to another image ID, or to none
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image
 
 #### Scenario: Another tag on the old image
 
@@ -144,7 +166,7 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 #### Scenario: Image mount on the host
 
-- **GIVEN** a container of any project has a mount of type `image`, or the host's containers cannot all be listed and inspected
+- **GIVEN** the listing of all the host's containers, taken after `up -d`, shows a mount of type `image`, or the host's containers cannot all be listed and inspected
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes no image and logs at `info` that it keeps the replaced images
 
