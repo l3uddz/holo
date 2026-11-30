@@ -102,6 +102,8 @@ case "$1 $2" in
   'subvolume delete')
     if [ "$FAKE_DELETE_ERROR" = 1 ]; then exit 1; fi
     rm -rf -- "$3"
+    echo 'WARNING: cannot read default subvolume id: Operation not permitted' >&2
+    echo "test delete note $3" >&2
     ;;
   *) exit 2 ;;
 esac
@@ -640,7 +642,13 @@ fn a_snapshot_is_shared_and_removed_even_when_an_app_fails() {
         if failed {
             command.env("FAKE_FAILED_APP", "alpha");
         }
-        command.assert().code(i32::from(failed));
+        let output = command.assert().code(i32::from(failed));
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            !stderr.contains("cannot read default subvolume id"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("test delete note"), "{stderr}");
         let log = fx.log();
         assert!(!log.contains("stop aa"));
         assert!(

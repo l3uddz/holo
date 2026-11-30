@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_log::{detail, note};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::walk::{self, Mount};
 
@@ -250,10 +250,23 @@ fn remove(path: &Path) -> Result<()> {
     ))
 }
 
+/// btrfs-progs prints this on every `subvolume delete` by a user, even
+/// when the delete works, because only root can read the default subvolume.
+const DEFAULT_SUBVOLUME_WARNING: &str =
+    "WARNING: cannot read default subvolume id: Operation not permitted";
+
 fn log_stderr(stderr: &str) {
     for line in stderr.lines() {
-        detail!("{line}");
+        if expected(line) {
+            debug!("{line}");
+        } else {
+            detail!("{line}");
+        }
     }
+}
+
+fn expected(line: &str) -> bool {
+    line.trim() == DEFAULT_SUBVOLUME_WARNING
 }
 
 fn shell_path(path: &Path) -> String {
@@ -293,6 +306,16 @@ const fn fake() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_default_subvolume_warning_is_hidden() {
+        assert!(expected(DEFAULT_SUBVOLUME_WARNING));
+        assert!(expected(&format!("{DEFAULT_SUBVOLUME_WARNING}\r")));
+        assert!(!expected(
+            "WARNING: cannot read default subvolume id: No such file"
+        ));
+        assert!(!expected("ERROR: Could not destroy subvolume/snapshot"));
+    }
 
     #[test]
     fn only_time_stamped_snapshots_are_stale() {
