@@ -24,7 +24,7 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 
 ### Requirement: Supported keys
 
-holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, and `autoheal_label`, and SHALL export each as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. Only `data_dir` (`/opt`), `docker_network` (`holo`) and the ingress preferences SHALL have defaults.
+holo SHALL support exactly the keys `data_dir`, `stacks_dir`, `docker_network`, `public_domain`, `public_ip`, `lan_ip`, `hostname`, `timezone`, `user`, `uid`, `gid`, `docker_gid`, `tunnel_network`, `direct_network`, `dockflare_public_group`, `dockflare_private_group`, and `autoheal_label`, and SHALL export each as `HOLO_` plus the key in upper case, such as `HOLO_DATA_DIR`. Only `data_dir` (`/opt`), `stacks_dir`, `docker_network` (`holo`) and the ingress preferences SHALL have defaults.
 
 #### Scenario: Defaults
 
@@ -44,7 +44,7 @@ holo SHALL support exactly the keys `data_dir`, `docker_network`, `public_domain
 
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
+Every value SHALL be non-empty and free of whitespace. `data_dir` and `stacks_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
 
 #### Scenario: Invalid value
 
@@ -66,6 +66,11 @@ Every value SHALL be non-empty and free of whitespace. `data_dir` SHALL be an ab
 
 - **WHEN** the user runs `holo config set docker_gid docker`
 - **THEN** holo fails with an error that `docker_gid` must be a number, and leaves the file unchanged
+
+#### Scenario: Relative stacks home
+
+- **WHEN** the user runs `holo config set stacks_dir stacks`
+- **THEN** holo fails with an error that `stacks_dir` must be an absolute path, and leaves the file unchanged
 
 ### Requirement: Integer values
 
@@ -152,9 +157,9 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 #### Scenario: Defaults reach docker
 
-- **GIVEN** an empty config file
+- **GIVEN** an empty config file and `HOME=/home/alice`
 - **WHEN** holo runs `docker`
-- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
+- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_STACKS_DIR=/home/alice/holo`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
 
 #### Scenario: Nothing stored
 
@@ -249,3 +254,19 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 
 - **WHEN** the user runs `holo config set autoheal_label all`, or a value with `=` or a space
 - **THEN** holo fails with an error that names `autoheal_label`, and saves nothing
+
+### Requirement: Stacks home
+
+`stacks_dir` SHALL name the folder in which `holo stack new` creates stacks. Its default SHALL be `holo` inside the home folder that `HOME` names when holo starts, as an absolute path. When `HOME` is unset or empty, `stacks_dir` SHALL have no default. `stacks_dir` SHALL change nothing about registered stacks or where other commands look for a stack.
+
+#### Scenario: Default from HOME
+
+- **GIVEN** an empty config file and `HOME=/home/alice`
+- **WHEN** the user runs `holo config list`
+- **THEN** the `stacks_dir` line shows `/home/alice/holo (default)`
+
+#### Scenario: No home folder
+
+- **GIVEN** an empty config file, `HOLO_CONFIG` set, and `HOME` unset
+- **WHEN** the user runs `holo config get stacks_dir`
+- **THEN** holo fails because the key has no value

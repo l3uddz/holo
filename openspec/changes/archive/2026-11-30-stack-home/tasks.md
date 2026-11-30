@@ -24,7 +24,7 @@
 
 ## 5. Integration
 
-- [ ] 5.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding until both pass.
+- [x] 5.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding until both pass.
 
 ## Workflow follow-up
 

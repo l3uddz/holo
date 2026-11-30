@@ -409,7 +409,7 @@ When a registered stack's directory name, as stored or after canonicalization, e
 
 ### Requirement: Stacks that cannot be read
 
-When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack. A link in `core` or `app` whose target cannot be read SHALL count as a stack that cannot be read.
+When the stack, or another registered stack, has no service, no base `compose.yml`, and no `core/` or `app/` folder, or cannot be read, holo SHALL delete no record for the stack. A link in `core` or `app` whose target cannot be read SHALL count as a stack that cannot be read. The stack, or a registered stack, with a `core/` or `app/` folder and no service SHALL count as a stack without services, not as one that cannot be read.
 
 #### Scenario: Unreadable stack directory
 
@@ -434,3 +434,15 @@ When the stack, or another registered stack, has no service and no base `compose
 - **GIVEN** the stack's directory is empty because its mount is not up, and records with this stack's marker point at `public_ip`
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo deletes no record
+
+#### Scenario: Own stack without services
+
+- **GIVEN** the stack keeps its `app/` folder, all its service directories were removed, and a record with this stack's marker for `plex` points at `public_ip`
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo stops the stack, then deletes the record of `plex`
+
+#### Scenario: Another stack is new and empty
+
+- **GIVEN** the registered stack `b` has only empty `core/` and `app/` folders, and a record with this stack's marker for a removed service `plex` points at `public_ip`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes the record of `plex`
