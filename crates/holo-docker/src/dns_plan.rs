@@ -1,0 +1,906 @@
+//! The rules for the DNS records of direct routes, as pure functions of the
+//! records Cloudflare listed and what holo knows about the stack.
+//!
+//! - holo creates a record for a direct route only when no `CNAME` and no
+//!   record of its own type holds the name;
+//! - it deletes only a DNS-only `A` or `AAAA` record whose comment is this
+//!   stack's exact marker, for a service that is no longer direct, named
+//!   `<service>.<public_domain>`, that points at `public_ip`;
+//! - it never changes a record.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::net::IpAddr;
+
+use holo_cloudflare::Record;
+
+use crate::stack::is_dns_label;
+
+/// Cloudflare's limit on a comment on the Free plan.
+const COMMENT_LIMIT: usize = 100;
+
+/// The fix for a record that blocks Dockflare's `CNAME`.
+const DOCKFLARE_FIX: &str = "restart it or start a reconciliation in Dockflare";
+
+/// How loud a line is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    Debug,
+    Info,
+    Warn,
+}
+
+/// A log line for the runner to emit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Line {
+    pub(crate) level: Level,
+    pub(crate) text: String,
+}
+
+impl Line {
+    pub(crate) fn debug(text: String) -> Self {
+        Self {
+            level: Level::Debug,
+            text,
+        }
+    }
+
+    pub(crate) fn info(text: String) -> Self {
+        Self {
+            level: Level::Info,
+            text,
+        }
+    }
+
+    pub(crate) fn warn(text: String) -> Self {
+        Self {
+            level: Level::Warn,
+            text,
+        }
+    }
+}
+
+/// What every rule needs: the marker's stack name, `public_domain`, and
+/// `public_ip`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Facts<'a> {
+    pub(crate) stack: &'a str,
+    pub(crate) domain: &'a str,
+    pub(crate) ip: IpAddr,
+}
+
+impl Facts<'_> {
+    /// The comment of the record of `service`.
+    pub(crate) fn marker(&self, service: &str) -> String {
+        format!("{}{service}", self.prefix())
+    }
+
+    /// The start of every marker of this stack.
+    pub(crate) fn prefix(&self) -> String {
+        format!("holo: stack={} service=", self.stack)
+    }
+
+    /// `A` for an IPv4 `public_ip`, `AAAA` for an IPv6 one.
+    pub(crate) fn kind(&self) -> &'static str {
+        if self.ip.is_ipv4() { "A" } else { "AAAA" }
+    }
+
+    fn hostname(&self, service: &str) -> String {
+        format!("{service}.{}", self.domain)
+    }
+
+    /// Whether `record` is of holo's type and points at `public_ip`.
+    fn points_here(&self, record: &Record) -> bool {
+        record.kind == self.kind() && same_ip(&record.content, self.ip)
+    }
+
+    /// The service of `record` when its comment is exactly this stack's
+    /// marker for a service name that is a DNS label.
+    fn owner(&self, record: &Record) -> Option<String> {
+        let comment = record.comment.as_deref()?;
+        let service = comment.strip_prefix(&self.prefix())?;
+        is_dns_label(service).then(|| service.to_owned())
+    }
+
+    /// Rules 4 to 6: a DNS-only `A` or `AAAA` record named after `service`
+    /// that points at `public_ip`.
+    fn deletable_shape(&self, record: &Record, service: &str) -> bool {
+        is_address(record)
+            && record.proxied == Some(false)
+            && same_name(&record.name, &self.hostname(service))
+            && same_ip(&record.content, self.ip)
+    }
+}
+
+fn is_address(record: &Record) -> bool {
+    matches!(record.kind.as_str(), "A" | "AAAA")
+}
+
+fn same_name(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+}
+
+fn same_ip(content: &str, ip: IpAddr) -> bool {
+    content.parse::<IpAddr>().is_ok_and(|parsed| parsed == ip)
+}
+
+/// What holo decided for the name of one direct route.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Create {
+    /// The comment of the record to create, if holo creates one.
+    pub(crate) marker: Option<String>,
+    pub(crate) lines: Vec<Line>,
+}
+
+/// Decides the record of the direct route of `service` at `hostname`, from
+/// the records Cloudflare listed at that name.
+pub(crate) fn create(
+    facts: &Facts<'_>,
+    service: &str,
+    hostname: &str,
+    listed: &[Record],
+) -> Create {
+    let mut lines = Vec::new();
+    let (counting, other): (Vec<&Record>, Vec<&Record>) = listed
+        .iter()
+        .filter(|record| same_name(&record.name, hostname))
+        .partition(|record| record.kind == "CNAME" || record.kind == facts.kind());
+    for record in other {
+        lines.push(Line::debug(format!(
+            "{service}: the {} record {hostname} does not decide where the route points",
+            record.kind
+        )));
+    }
+    if let Some(here) = counting.iter().find(|record| facts.points_here(record)) {
+        lines.extend(pointing_here(service, hostname, here, &counting));
+        return Create {
+            marker: None,
+            lines,
+        };
+    }
+    if !counting.is_empty() {
+        lines.extend(
+            counting
+                .iter()
+                .map(|record| elsewhere(service, hostname, record)),
+        );
+        return Create {
+            marker: None,
+            lines,
+        };
+    }
+    let marker = facts.marker(service);
+    if marker.chars().count() > COMMENT_LIMIT {
+        lines.push(Line::warn(format!(
+            "{service}: the DNS record comment `{marker}` is longer than {COMMENT_LIMIT} \
+             characters, so holo creates no record for {hostname}; create it by hand"
+        )));
+        return Create {
+            marker: None,
+            lines,
+        };
+    }
+    Create {
+        marker: Some(marker),
+        lines,
+    }
+}
+
+/// The lines for a name that already points here through `here`.
+fn pointing_here(service: &str, hostname: &str, here: &Record, counting: &[&Record]) -> Vec<Line> {
+    let mut lines = vec![Line::debug(format!(
+        "DNS record {hostname} points at this host"
+    ))];
+    if here.proxied != Some(false) {
+        lines.push(Line::warn(format!(
+            "{service}: the DNS record {hostname} is proxied; a direct route needs a DNS-only \
+             record"
+        )));
+    }
+    for record in counting.iter().filter(|record| record.id != here.id) {
+        lines.push(Line::warn(format!(
+            "{service}: {hostname} also has a {} record that points elsewhere, so the route \
+             may not reach this host",
+            record.kind
+        )));
+    }
+    lines
+}
+
+/// The warning for a record at a direct route's name that points elsewhere.
+fn elsewhere(service: &str, hostname: &str, record: &Record) -> Line {
+    let mut text = format!(
+        "{service}: {hostname} points elsewhere (a {} record), so the direct route may not \
+         reach this host; holo leaves the record",
+        record.kind
+    );
+    if record.kind == "CNAME"
+        && record
+            .content
+            .to_ascii_lowercase()
+            .ends_with(".cfargotunnel.com")
+    {
+        text.push_str(
+            "; if it is Dockflare's record from a tunnel route, delete the rule in Dockflare or \
+             wait for its grace period, then run `holo docker up` again",
+        );
+    }
+    Line::warn(text)
+}
+
+/// When holo deletes a record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase {
+    /// After `pull`, right before `up -d`: the service is in the active
+    /// configuration, so Dockflare may want the name when it starts.
+    BeforeStart,
+    /// After `up -d`, or after `down`.
+    AfterStart,
+}
+
+/// A record that holo deletes, once it reads it again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Candidate {
+    pub(crate) record: Record,
+    pub(crate) service: String,
+    pub(crate) phase: Phase,
+    /// Whether the service has a tunnel route or its own `dockflare.*`
+    /// labels, so the Dockflare fix applies.
+    pub(crate) tunnel: bool,
+}
+
+/// What holo knows about ownership, each `Err` holding why it cannot tell.
+pub(crate) struct Ownership<'a> {
+    /// The services labelled `holo.ingress: direct` with every profile.
+    pub(crate) kept: Result<&'a BTreeSet<String>, String>,
+    /// Whether the stack itself could be read strictly.
+    pub(crate) own: Result<(), String>,
+    /// Service directory names of the other registered stacks, each with
+    /// its stack's directory name.
+    pub(crate) elsewhere: Result<&'a BTreeMap<String, String>, String>,
+    /// The services with a direct route in this run.
+    pub(crate) routed: &'a BTreeSet<String>,
+    /// The services in the active configuration; empty on `down`.
+    pub(crate) active: &'a BTreeSet<String>,
+    /// The services with a tunnel route or their own `dockflare.*` labels.
+    pub(crate) tunnel: &'a BTreeSet<String>,
+}
+
+/// The records to delete, from the records listed by this stack's marker.
+pub(crate) fn candidates(
+    facts: &Facts<'_>,
+    marked: &[Record],
+    ownership: &Ownership<'_>,
+) -> (Vec<Candidate>, Vec<Line>) {
+    let mut lines = Vec::new();
+    let mut found = Vec::new();
+    for record in marked {
+        let Some(service) = facts.owner(record) else {
+            continue;
+        };
+        if !facts.deletable_shape(record, &service) {
+            lines.push(Line::debug(format!(
+                "keeping DNS record {} of {service}: it is not a DNS-only record that points at \
+                 this host",
+                record.name
+            )));
+            continue;
+        }
+        if still_direct(&service, ownership) {
+            continue;
+        }
+        found.push((record, service));
+    }
+    if let Some(reason) = cannot_tell(ownership) {
+        let level = if found.is_empty() {
+            Level::Debug
+        } else {
+            Level::Warn
+        };
+        lines.push(Line {
+            level,
+            text: format!("not deleting DNS records: {reason}"),
+        });
+        return (Vec::new(), lines);
+    }
+    let picked = found
+        .into_iter()
+        .filter_map(|(record, service)| pick(record, service, ownership, &mut lines))
+        .collect();
+    (picked, lines)
+}
+
+/// Whether `service` is direct, or wired as a direct route in this run.
+fn still_direct(service: &str, ownership: &Ownership<'_>) -> bool {
+    ownership.routed.contains(service)
+        || ownership
+            .kept
+            .as_ref()
+            .is_ok_and(|kept| kept.contains(service))
+}
+
+/// Why holo cannot tell which records it may delete, if it cannot.
+fn cannot_tell(ownership: &Ownership<'_>) -> Option<String> {
+    if let Err(reason) = &ownership.kept {
+        return Some(reason.clone());
+    }
+    if let Err(reason) = &ownership.own {
+        return Some(reason.clone());
+    }
+    ownership.elsewhere.as_ref().err().cloned()
+}
+
+/// The candidate for `record`, unless another registered stack has the
+/// service (rule 3).
+fn pick(
+    record: &Record,
+    service: String,
+    ownership: &Ownership<'_>,
+    lines: &mut Vec<Line>,
+) -> Option<Candidate> {
+    let other = ownership
+        .elsewhere
+        .as_ref()
+        .ok()
+        .and_then(|names| names.get(&service));
+    if let Some(other) = other {
+        lines.push(Line::info(format!(
+            "keeping DNS record {} of {service}: the registered stack {other} has a service \
+             directory {service}; delete the record by hand if it is not a direct route there",
+            record.name
+        )));
+        return None;
+    }
+    let phase = if ownership.active.contains(&service) {
+        Phase::BeforeStart
+    } else {
+        Phase::AfterStart
+    };
+    Some(Candidate {
+        tunnel: ownership.tunnel.contains(&service),
+        record: record.clone(),
+        service,
+        phase,
+    })
+}
+
+/// Whether `fresh`, the record read again by ID, may still be deleted: the
+/// same comment and name as listed, and still DNS-only at `public_ip`.
+pub(crate) fn still_matches(facts: &Facts<'_>, candidate: &Candidate, fresh: &Record) -> bool {
+    fresh.comment == candidate.record.comment
+        && fresh.name == candidate.record.name
+        && facts.deletable_shape(fresh, &candidate.service)
+}
+
+/// What happened to a candidate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Outcome {
+    Deleted,
+    /// The read again found no record.
+    Gone,
+    /// The read again found a changed record, which stays.
+    Changed(Record),
+    /// The read again or the delete failed, with the error.
+    Failed(String),
+}
+
+/// The `info` line for a deleted record.
+pub(crate) fn deleted_line(candidate: &Candidate) -> Line {
+    let mut text = format!(
+        "deleted DNS record {} of {}, which is no longer a direct route",
+        candidate.record.name, candidate.service
+    );
+    if candidate.phase == Phase::BeforeStart && candidate.tunnel {
+        let _ = write!(
+            text,
+            "; if {} is not recreated, {DOCKFLARE_FIX}",
+            candidate.service
+        );
+    }
+    Line::info(text)
+}
+
+/// The lines for the outcomes of one phase, and the blocked-tunnel warnings
+/// for the tunnel routes `(service, hostname)`, from the records listed at
+/// their names (absent when the list failed) and the outcomes, joined by
+/// record ID with the latest look winning.
+pub(crate) fn report(
+    tunnels: &[(String, String)],
+    listed: &BTreeMap<String, Vec<Record>>,
+    outcomes: &[(Candidate, Outcome)],
+) -> Vec<Line> {
+    let blockers = blockers(tunnels, listed, outcomes);
+    let blocked: BTreeSet<&str> = blockers
+        .iter()
+        .map(|(_, record)| record.id.as_str())
+        .collect();
+    let mut lines: Vec<Line> = outcomes
+        .iter()
+        .map(|(candidate, outcome)| outcome_line(candidate, outcome, &blocked))
+        .collect();
+    lines.extend(
+        blockers
+            .iter()
+            .map(|(service, record)| blocked_line(service, record)),
+    );
+    lines
+}
+
+/// The line for one outcome. A failure names the Dockflare fix unless the
+/// blocked-tunnel warning gives it.
+fn outcome_line(candidate: &Candidate, outcome: &Outcome, blocked: &BTreeSet<&str>) -> Line {
+    let (name, service) = (&candidate.record.name, &candidate.service);
+    match outcome {
+        Outcome::Deleted => deleted_line(candidate),
+        Outcome::Gone => Line::debug(format!("DNS record {name} of {service} is already gone")),
+        Outcome::Changed(_) => Line::info(format!(
+            "keeping DNS record {name} of {service}: it changed since holo listed it"
+        )),
+        Outcome::Failed(err) => {
+            let mut text = format!("could not delete the DNS record {name} of {service}: {err}");
+            if candidate.tunnel && !blocked.contains(candidate.record.id.as_str()) {
+                let _ = write!(
+                    text,
+                    "; Dockflare cannot create its record while this one exists: delete it, \
+                     then {DOCKFLARE_FIX} for {service}"
+                );
+            }
+            Line::warn(text)
+        }
+    }
+}
+
+/// The address records that may still hold a tunnel route's name, by the
+/// latest look at each, with the service of the route.
+fn blockers(
+    tunnels: &[(String, String)],
+    listed: &BTreeMap<String, Vec<Record>>,
+    outcomes: &[(Candidate, Outcome)],
+) -> Vec<(String, Record)> {
+    let mut latest: BTreeMap<String, Record> = BTreeMap::new();
+    for records in listed.values() {
+        for record in records {
+            latest.insert(record.id.clone(), record.clone());
+        }
+    }
+    for (candidate, outcome) in outcomes {
+        let id = candidate.record.id.clone();
+        match outcome {
+            Outcome::Deleted | Outcome::Gone => {
+                latest.remove(&id);
+            }
+            Outcome::Changed(fresh) => {
+                latest.insert(id, fresh.clone());
+            }
+            Outcome::Failed(_) => {
+                latest.entry(id).or_insert_with(|| candidate.record.clone());
+            }
+        }
+    }
+    let mut found = Vec::new();
+    for (service, hostname) in tunnels {
+        for record in latest.values() {
+            if is_address(record) && same_name(&record.name, hostname) {
+                found.push((service.clone(), record.clone()));
+            }
+        }
+    }
+    found
+}
+
+fn blocked_line(service: &str, record: &Record) -> Line {
+    Line::warn(format!(
+        "{service}: the {} record {} blocks Dockflare's CNAME for the tunnel route; delete it, \
+         then {DOCKFLARE_FIX} for {service}",
+        record.kind, record.name
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const IP: &str = "203.0.113.7";
+
+    fn facts() -> Facts<'static> {
+        Facts {
+            stack: "media",
+            domain: "example.com",
+            ip: IP.parse().unwrap(),
+        }
+    }
+
+    fn record(id: &str, kind: &str, name: &str, content: &str, comment: Option<&str>) -> Record {
+        Record {
+            id: id.to_owned(),
+            kind: kind.to_owned(),
+            name: name.to_owned(),
+            content: content.to_owned(),
+            proxied: Some(false),
+            comment: comment.map(str::to_owned),
+        }
+    }
+
+    fn marked(id: &str, service: &str) -> Record {
+        record(
+            id,
+            "A",
+            &format!("{service}.example.com"),
+            IP,
+            Some(&format!("holo: stack=media service={service}")),
+        )
+    }
+
+    fn set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn texts(lines: &[Line], level: Level) -> Vec<&str> {
+        lines
+            .iter()
+            .filter(|line| line.level == level)
+            .map(|line| line.text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn creates_a_marked_record_when_no_record_counts() {
+        let txt = record("t", "TXT", "plex.example.com", "v=x", None);
+        let other_family = record("b", "AAAA", "plex.example.com", "2001:db8::1", None);
+        let made = create(&facts(), "plex", "plex.example.com", &[txt, other_family]);
+        assert_eq!(
+            made.marker.as_deref(),
+            Some("holo: stack=media service=plex")
+        );
+        assert_eq!(
+            texts(&made.lines, Level::Warn),
+            Vec::<&str>::new(),
+            "{:?}",
+            made.lines
+        );
+    }
+
+    #[test]
+    fn keeps_a_record_that_points_here() {
+        let by_hand = record("h", "A", "PLEX.example.com", IP, None);
+        let made = create(
+            &facts(),
+            "plex",
+            "plex.example.com",
+            std::slice::from_ref(&by_hand),
+        );
+        assert_eq!(made.marker, None);
+        assert_eq!(texts(&made.lines, Level::Warn), Vec::<&str>::new());
+
+        let proxied = Record {
+            proxied: Some(true),
+            ..by_hand
+        };
+        let made = create(&facts(), "plex", "plex.example.com", &[proxied]);
+        assert!(texts(&made.lines, Level::Warn)[0].contains("DNS-only"));
+    }
+
+    #[test]
+    fn warns_about_names_that_point_elsewhere() {
+        let old = record("o", "A", "plex.example.com", "192.0.2.10", None);
+        let made = create(&facts(), "plex", "plex.example.com", &[old]);
+        assert_eq!(made.marker, None);
+        let warned = texts(&made.lines, Level::Warn);
+        assert!(warned[0].contains("points elsewhere"), "{warned:?}");
+        assert!(!warned[0].contains("Dockflare"), "{warned:?}");
+
+        let tunnel = record(
+            "c",
+            "CNAME",
+            "plex.example.com",
+            "abc.CFARGOTUNNEL.com",
+            None,
+        );
+        let made = create(&facts(), "plex", "plex.example.com", &[tunnel]);
+        assert!(texts(&made.lines, Level::Warn)[0].contains("grace period"));
+
+        let other = record("c", "CNAME", "plex.example.com", "other.example.net", None);
+        let made = create(&facts(), "plex", "plex.example.com", &[other]);
+        assert!(!texts(&made.lines, Level::Warn)[0].contains("Dockflare"));
+    }
+
+    #[test]
+    fn warns_about_a_second_record_beside_one_that_points_here() {
+        let here = record("h", "A", "plex.example.com", IP, None);
+        let old = record("o", "A", "plex.example.com", "192.0.2.10", None);
+        let made = create(&facts(), "plex", "plex.example.com", &[here, old]);
+        assert_eq!(made.marker, None);
+        assert!(texts(&made.lines, Level::Warn)[0].contains("also has"));
+    }
+
+    #[test]
+    fn uses_the_type_of_public_ip() {
+        let v6 = Facts {
+            ip: "2001:db8::7".parse().unwrap(),
+            ..facts()
+        };
+        assert_eq!(v6.kind(), "AAAA");
+        let a = record("a", "A", "plex.example.com", "192.0.2.10", None);
+        let made = create(&v6, "plex", "plex.example.com", &[a]);
+        assert!(made.marker.is_some());
+        let spelled = record(
+            "s",
+            "AAAA",
+            "plex.example.com",
+            "2001:0db8:0:0:0:0:0:7",
+            None,
+        );
+        assert_eq!(
+            create(&v6, "plex", "plex.example.com", &[spelled]).marker,
+            None
+        );
+    }
+
+    #[test]
+    fn refuses_a_marker_over_the_limit() {
+        let long = "s".repeat(90);
+        let facts = Facts {
+            stack: &long,
+            ..facts()
+        };
+        let made = create(&facts, "plex", "plex.example.com", &[]);
+        assert_eq!(made.marker, None);
+        assert!(texts(&made.lines, Level::Warn)[0].contains("longer than 100"));
+    }
+
+    struct Own {
+        kept: BTreeSet<String>,
+        elsewhere: BTreeMap<String, String>,
+        routed: BTreeSet<String>,
+        active: BTreeSet<String>,
+        tunnel: BTreeSet<String>,
+    }
+
+    impl Own {
+        fn new() -> Self {
+            Self {
+                kept: set(&["jelly"]),
+                elsewhere: BTreeMap::new(),
+                routed: BTreeSet::new(),
+                active: BTreeSet::new(),
+                tunnel: BTreeSet::new(),
+            }
+        }
+
+        fn ownership(&self) -> Ownership<'_> {
+            Ownership {
+                kept: Ok(&self.kept),
+                own: Ok(()),
+                elsewhere: Ok(&self.elsewhere),
+                routed: &self.routed,
+                active: &self.active,
+                tunnel: &self.tunnel,
+            }
+        }
+    }
+
+    #[test]
+    fn deletes_only_this_stacks_records_for_services_no_longer_direct() {
+        let own = Own::new();
+        let records = [
+            marked("1", "plex"),
+            marked("2", "jelly"),
+            record(
+                "3",
+                "A",
+                "plex.example.com",
+                IP,
+                Some("HOLO: stack=media service=plex"),
+            ),
+            record(
+                "4",
+                "A",
+                "x.example.com",
+                IP,
+                Some("holo: stack=media2 service=x"),
+            ),
+            record(
+                "5",
+                "A",
+                "bad.example.com",
+                IP,
+                Some("holo: stack=media service=Bad_Name"),
+            ),
+        ];
+        let (picked, _) = candidates(&facts(), &records, &own.ownership());
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].service, "plex");
+        assert_eq!(picked[0].phase, Phase::AfterStart);
+    }
+
+    #[test]
+    fn keeps_records_of_another_shape() {
+        let own = Own::new();
+        let mut proxied = marked("1", "plex");
+        proxied.proxied = Some(true);
+        let mut unknown = marked("2", "old");
+        unknown.proxied = None;
+        let mut renamed = marked("3", "tv");
+        renamed.name = "other.example.com".to_owned();
+        let mut elsewhere = marked("4", "web");
+        elsewhere.content = "192.0.2.10".to_owned();
+        let mut cname = marked("5", "app");
+        cname.kind = "CNAME".to_owned();
+        let (picked, lines) = candidates(
+            &facts(),
+            &[proxied, unknown, renamed, elsewhere, cname],
+            &own.ownership(),
+        );
+        assert_eq!(picked, Vec::new());
+        assert_eq!(texts(&lines, Level::Debug).len(), 5);
+    }
+
+    #[test]
+    fn keeps_a_record_of_a_service_routed_in_this_run() {
+        let mut own = Own::new();
+        own.routed = set(&["plex"]);
+        let (picked, _) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
+        assert_eq!(picked, Vec::new());
+    }
+
+    #[test]
+    fn keeps_a_record_of_a_service_in_another_stack() {
+        let mut own = Own::new();
+        own.elsewhere = BTreeMap::from([("plex".to_owned(), "tools".to_owned())]);
+        let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
+        assert_eq!(picked, Vec::new());
+        assert!(texts(&lines, Level::Info)[0].contains("registered stack tools"));
+    }
+
+    #[test]
+    fn deletes_nothing_when_it_cannot_tell() {
+        let own = Own::new();
+        for broken in 0..3 {
+            let mut ownership = own.ownership();
+            match broken {
+                0 => ownership.kept = Err("could not read which services are direct".to_owned()),
+                1 => ownership.own = Err("the stack has no service".to_owned()),
+                _ => ownership.elsewhere = Err("the registered stack b cannot be read".to_owned()),
+            }
+            let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &ownership);
+            assert_eq!(picked, Vec::new());
+            assert_eq!(texts(&lines, Level::Warn).len(), 1, "{lines:?}");
+            let (_, quiet) = candidates(&facts(), &[], &ownership);
+            assert_eq!(texts(&quiet, Level::Warn), Vec::<&str>::new());
+            assert_eq!(texts(&quiet, Level::Debug).len(), 1);
+        }
+    }
+
+    #[test]
+    fn deletes_active_services_before_the_start() {
+        let mut own = Own::new();
+        own.active = set(&["plex"]);
+        own.tunnel = set(&["plex"]);
+        let (picked, _) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
+        assert_eq!(picked[0].phase, Phase::BeforeStart);
+        assert!(deleted_line(&picked[0]).text.contains("reconciliation"));
+
+        own.tunnel = BTreeSet::new();
+        let (picked, _) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
+        assert!(!deleted_line(&picked[0]).text.contains("Dockflare"));
+    }
+
+    fn candidate(service: &str, tunnel: bool) -> Candidate {
+        Candidate {
+            record: marked("1", service),
+            service: service.to_owned(),
+            phase: Phase::BeforeStart,
+            tunnel,
+        }
+    }
+
+    #[test]
+    fn checks_the_record_again_before_the_delete() {
+        let listed = candidate("old", false);
+        assert!(still_matches(&facts(), &listed, &listed.record));
+        let mut given = marked("1", "plex");
+        given.id = "1".to_owned();
+        assert!(!still_matches(&facts(), &listed, &given));
+        let mut proxied = listed.record.clone();
+        proxied.proxied = Some(true);
+        assert!(!still_matches(&facts(), &listed, &proxied));
+    }
+
+    fn tunnel_routes() -> Vec<(String, String)> {
+        vec![("plex".to_owned(), "plex.example.com".to_owned())]
+    }
+
+    #[test]
+    fn warns_once_about_a_confirmed_blocker() {
+        let failed = (
+            candidate("plex", true),
+            Outcome::Failed("refused".to_owned()),
+        );
+        let listed = BTreeMap::from([("plex.example.com".to_owned(), vec![marked("1", "plex")])]);
+        let lines = report(&tunnel_routes(), &listed, std::slice::from_ref(&failed));
+        let warned = texts(&lines, Level::Warn);
+        assert_eq!(warned.len(), 2);
+        assert!(!warned[0].contains("Dockflare cannot"), "{warned:?}");
+        assert!(warned[1].contains("blocks Dockflare"), "{warned:?}");
+
+        // The list of the tunnel name failed, but the candidate is known.
+        let lines = report(&tunnel_routes(), &BTreeMap::new(), &[failed]);
+        assert_eq!(texts(&lines, Level::Warn).len(), 2);
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.text.contains("reconciliation"))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn gives_the_fix_in_the_delete_warning_without_a_confirmed_blocker() {
+        let mut own_labels = candidate("plex", true);
+        own_labels.record.name = "plex.example.com".to_owned();
+        let failed = (own_labels, Outcome::Failed("timed out".to_owned()));
+        let lines = report(&[], &BTreeMap::new(), &[failed]);
+        let warned = texts(&lines, Level::Warn);
+        assert_eq!(warned.len(), 1);
+        assert!(warned[0].contains("Dockflare cannot"), "{warned:?}");
+
+        let none = (
+            candidate("plex", false),
+            Outcome::Failed("refused".to_owned()),
+        );
+        let lines = report(&[], &BTreeMap::new(), &[none]);
+        assert!(!texts(&lines, Level::Warn)[0].contains("Dockflare"));
+    }
+
+    #[test]
+    fn judges_blockers_by_the_latest_look() {
+        let listed =
+            || BTreeMap::from([("plex.example.com".to_owned(), vec![marked("1", "plex")])]);
+        let gone = (candidate("plex", true), Outcome::Gone);
+        assert_eq!(
+            texts(&report(&tunnel_routes(), &listed(), &[gone]), Level::Warn),
+            Vec::<&str>::new()
+        );
+
+        let mut renamed = marked("1", "plex");
+        renamed.name = "old-plex.example.com".to_owned();
+        let moved = (candidate("plex", true), Outcome::Changed(renamed));
+        assert_eq!(
+            texts(&report(&tunnel_routes(), &listed(), &[moved]), Level::Warn),
+            Vec::<&str>::new()
+        );
+
+        let mut proxied = marked("1", "plex");
+        proxied.proxied = Some(true);
+        let changed = (candidate("plex", true), Outcome::Changed(proxied));
+        let warned = report(&tunnel_routes(), &listed(), &[changed]);
+        assert!(texts(&warned, Level::Warn)[0].contains("blocks Dockflare"));
+
+        let mut retyped = marked("1", "plex");
+        retyped.kind = "AAAA".to_owned();
+        let changed = (candidate("plex", true), Outcome::Changed(retyped));
+        assert_eq!(
+            texts(
+                &report(&tunnel_routes(), &listed(), &[changed]),
+                Level::Warn
+            )
+            .len(),
+            1
+        );
+
+        let mut txt = marked("1", "plex");
+        txt.kind = "TXT".to_owned();
+        let changed = (candidate("plex", true), Outcome::Changed(txt));
+        let lines = report(&tunnel_routes(), &listed(), &[changed]);
+        assert_eq!(texts(&lines, Level::Warn), Vec::<&str>::new());
+    }
+
+    #[test]
+    fn warns_about_a_record_made_by_hand_at_a_tunnel_name() {
+        let by_hand = record("9", "A", "plex.example.com", "192.0.2.10", None);
+        let listed = BTreeMap::from([("plex.example.com".to_owned(), vec![by_hand])]);
+        let lines = report(&tunnel_routes(), &listed, &[]);
+        assert!(texts(&lines, Level::Warn)[0].contains("blocks Dockflare"));
+    }
+}

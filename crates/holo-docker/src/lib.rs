@@ -12,6 +12,7 @@ mod access;
 mod access_plan;
 mod compose;
 mod deploy;
+mod dns_plan;
 mod dockflare_state;
 mod dotenv;
 mod exec;

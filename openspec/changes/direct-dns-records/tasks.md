@@ -33,7 +33,7 @@
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
-- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, blocked tunnel routes from the outcome of phase 2, delete before and after `up -d`, rule 3 (another registered stack), the stack's own empty or unreadable state, the restart hint, and the IP comparison. Add unit tests for every rule of the design, including:
+- [x] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn with the Dockflare hint, blocked tunnel routes from the outcome of phase 2, delete before and after `up -d`, rule 3 (another registered stack), the stack's own empty or unreadable state, the restart hint, and the IP comparison. Add unit tests for every rule of the design, including:
   - case, another stack, and another host;
   - a `.cfargotunnel.com` `CNAME`, another `CNAME`, and a `TXT`;
   - a moved service, a registered stack that cannot be read, and a moved service in a directory of another name;
