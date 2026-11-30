@@ -1413,6 +1413,48 @@ fn docker_up_all_deploys_each_registered_stack() {
     assert!(fx.path("stack/compose.auto.yml").is_file());
 }
 
+/// The order in which a `holo docker` command run on `fx` announces the
+/// stacks `apps`, `infra` and `media`.
+fn stack_order(fx: &Fixture, args: &[&str]) -> Vec<&'static str> {
+    let out = fx.holo().args(args).assert().success();
+    let stderr = String::from_utf8(out.get_output().stderr.clone()).unwrap();
+    let mut found: Vec<(usize, &'static str)> = ["apps", "infra", "media"]
+        .into_iter()
+        .filter_map(|name| stderr.find(&format!("stack {name}\n")).map(|at| (at, name)))
+        .collect();
+    found.sort_unstable();
+    found.into_iter().map(|(_, name)| name).collect()
+}
+
+#[test]
+fn infra_runs_first_on_up_and_last_on_down() {
+    let fx = Fixture::unregistered();
+    for (stack, service) in [("apps", "web"), ("infra", "caddy"), ("media", "plex")] {
+        fx.write(&format!("{stack}/{service}/compose.yml"), "services: {}\n");
+        fx.register(stack);
+    }
+    for args in [&["docker", "up"][..], &["docker", "config"]] {
+        assert_eq!(
+            stack_order(&fx, args),
+            ["infra", "apps", "media"],
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        stack_order(&fx, &["docker", "down"]),
+        ["apps", "media", "infra"]
+    );
+    assert_eq!(
+        stack_order(&fx, &["docker", "down", "infra", "media"]),
+        ["infra", "media"]
+    );
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout("enabled   infra/caddy\nenabled   apps/web\nenabled   media/plex\n");
+}
+
 /// `holo docker <command> <address>` run outside every stack.
 fn at_address(fx: &Fixture, command: &str, address: &str) -> assert_cmd::assert::Assert {
     fx.holo().args(["docker", command, address]).assert()

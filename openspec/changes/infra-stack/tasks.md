@@ -88,8 +88,8 @@ Commit: `feat(docker): refuse a second service of an infra template`
 
 Commit: `feat(docker): run the infra stack first on up and last on down`
 
-- [ ] 4.1 Add an `Order` (`InfraFirst`, `InfraLast`) to `target::select`. It applies only when no stack is named. `up`, `config` and `ls` use `InfraFirst`, and `down` uses `InfraLast`.
-- [ ] 4.2 Unit tests in `target.rs`. End-to-end tests:
+- [x] 4.1 Add an `Order` (`InfraFirst`, `InfraLast`) to `target::select`. It applies only when no stack is named. `up`, `config` and `ls` use `InfraFirst`, and `down` uses `InfraLast`.
+- [x] 4.2 Unit tests in `target.rs`. End-to-end tests:
   - `up` and `down` with `apps`, `infra` and `media`;
   - `ls` with `infra/` first;
   - named stacks keep the order given.

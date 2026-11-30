@@ -7,7 +7,17 @@ use std::path::PathBuf;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use holo_config::Config;
 
+use crate::infra;
 use crate::stack::Stack;
+
+/// Where the infra stack goes when a command acts on every stack: first
+/// for `up`, `config` and `ls`, so the controllers run before the apps
+/// that need them, and last for `down`.
+#[derive(Clone, Copy)]
+pub(crate) enum Order {
+    InfraFirst,
+    InfraLast,
+}
 
 /// A selected registered stack. It is opened only when its turn comes, so
 /// a moved stack stops a run where it appears in the order.
@@ -25,19 +35,24 @@ impl Selected {
 }
 
 /// The stacks that `names` names, in the order given and each once, or
-/// every registered stack in name order when `names` is empty. Fails for
-/// an unknown name before any stack runs.
-pub(crate) fn select(config: &Config, names: &[String]) -> Result<Vec<Selected>> {
+/// every registered stack when `names` is empty: in name order, with
+/// `infra` placed by `order`. Fails for an unknown name before any stack
+/// runs.
+pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<Vec<Selected>> {
     ensure_registered(config)?;
     let stacks = config.stacks();
     if names.is_empty() {
-        return Ok(stacks
+        let (infra, others): (Vec<Selected>, Vec<Selected>) = stacks
             .iter()
             .map(|(name, path)| Selected {
                 name: name.clone(),
                 path: path.clone(),
             })
-            .collect());
+            .partition(|stack| stack.name == infra::NAME);
+        return Ok(match order {
+            Order::InfraFirst => infra.into_iter().chain(others).collect(),
+            Order::InfraLast => others.into_iter().chain(infra).collect(),
+        });
     }
     let mut selected: Vec<Selected> = Vec::new();
     for name in names {
@@ -72,4 +87,45 @@ pub(crate) fn unknown(config: &Config, name: &str) -> anyhow::Error {
         "no stack named `{name}` is registered (registered: {})",
         names.join(", ")
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn names(config: &Config, given: &[&str], order: Order) -> Vec<String> {
+        let given: Vec<String> = given.iter().map(|name| (*name).to_owned()).collect();
+        select(config, &given, order)
+            .unwrap()
+            .into_iter()
+            .map(|stack| stack.name)
+            .collect()
+    }
+
+    #[test]
+    fn places_infra_first_or_last_only_for_every_stack() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("c.toml"), |_| None).unwrap();
+        for name in ["media", "infra", "apps"] {
+            config.add_stack(name, &tmp.path().join(name)).unwrap();
+        }
+        assert_eq!(
+            names(&config, &[], Order::InfraFirst),
+            ["infra", "apps", "media"]
+        );
+        assert_eq!(
+            names(&config, &[], Order::InfraLast),
+            ["apps", "media", "infra"]
+        );
+        assert_eq!(
+            names(&config, &["infra", "media"], Order::InfraLast),
+            ["infra", "media"]
+        );
+        assert_eq!(
+            names(&config, &["media", "infra"], Order::InfraFirst),
+            ["media", "infra"]
+        );
+    }
 }

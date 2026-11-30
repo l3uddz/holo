@@ -52,7 +52,7 @@ use crate::deploy::Deployment;
 use crate::ingress::Kind;
 use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::Stack;
-use crate::target::Selected;
+use crate::target::{Order, Selected};
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
@@ -235,16 +235,18 @@ pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
             };
             new_service(&mut config, target, source)
         }
-        DockerCommand::Up { stacks } => {
-            each(&config, stacks, |name, stack| up(name, stack, &config))
-        }
-        DockerCommand::Down { stacks } => each(&config, stacks, |name, stack| {
+        DockerCommand::Up { stacks } => each(&config, stacks, Order::InfraFirst, |name, stack| {
+            up(name, stack, &config)
+        }),
+        DockerCommand::Down { stacks } => each(&config, stacks, Order::InfraLast, |name, stack| {
             Deployment::new(name, stack, &config).with_dns().down()
         }),
-        DockerCommand::Config { stacks } => each(&config, stacks, |name, stack| {
-            Deployment::new(name, stack, &config).config()
-        }),
-        DockerCommand::Ls { stacks } => list(&target::select(&config, stacks)?),
+        DockerCommand::Config { stacks } => {
+            each(&config, stacks, Order::InfraFirst, |name, stack| {
+                Deployment::new(name, stack, &config).config()
+            })
+        }
+        DockerCommand::Ls { stacks } => list(&target::select(&config, stacks, Order::InfraFirst)?),
     }
 }
 
@@ -464,9 +466,10 @@ fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
 fn each(
     config: &Config,
     names: &[String],
+    order: Order,
     step: impl Fn(&str, &Stack) -> Result<()>,
 ) -> Result<()> {
-    let selected = target::select(config, names)?;
+    let selected = target::select(config, names, order)?;
     let several = selected.len() > 1;
     for stack in selected {
         let name = &stack.name;
