@@ -2,25 +2,40 @@
 
 ### Requirement: When holo manages DNS records
 
-holo SHALL manage the DNS records of direct routes on `holo docker up` and `holo docker down` only, and only when `public_domain` and `public_ip` are set and a token is available: `CLOUDFLARE_API_TOKEN` in holo's environment when non-empty, else stored with `holo env`. Otherwise it SHALL send no Cloudflare request, and log one `info` line naming what is missing when the stack has direct services. `holo docker config` SHALL send no Cloudflare request.
-
-#### Scenario: No public_ip
-
-- **GIVEN** a stack with a direct route, a stored token, and no `public_ip`
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo sends no Cloudflare request, logs an `info` line that it does not manage DNS records and names `public_ip`, and deploys the stack
-
-#### Scenario: No token
-
-- **GIVEN** a stack with a direct route, `public_ip` set, and no token
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo sends no Cloudflare request, logs an `info` line that names `CLOUDFLARE_API_TOKEN`, and deploys the stack without a warning
+Only the `holo docker up` and `holo docker down` commands SHALL manage the DNS records of direct routes. They SHALL do so only when `public_domain` and `public_ip` are set, a token is available (`CLOUDFLARE_API_TOKEN` in holo's environment when non-empty, else stored with `holo env`), and the stack directory name uses only ASCII letters, digits, `.`, `_`, and `-`. Otherwise holo SHALL send no Cloudflare request.
 
 #### Scenario: Config is a check
 
 - **GIVEN** a stack with a direct route, a stored token, and `public_ip` set
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo sends no Cloudflare request
+
+#### Scenario: Access deploys without DNS changes
+
+- **GIVEN** a stack with a direct route, a stored token, and `public_ip` set
+- **WHEN** the user runs `holo docker access dockflare --email me@example.com`
+- **THEN** holo sends no request to the DNS records of the zone
+
+#### Scenario: Disable sends no request
+
+- **WHEN** the user runs `holo docker disable plex`
+- **THEN** holo sends no Cloudflare request, and the record of `plex` stays until the next `holo docker up` or `holo docker down`
+
+### Requirement: Why holo skips DNS records
+
+When `holo docker up` does not manage DNS records and the stack has direct routes, holo SHALL log one `info` line that it does not manage their DNS records, naming what is missing: `public_ip`, `CLOUDFLARE_API_TOKEN`, or a stack directory name that holo can use. In every other case it SHALL log this at `debug`.
+
+#### Scenario: No public_ip
+
+- **GIVEN** a stack with a direct route, a stored token, and no `public_ip`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo sends no Cloudflare request, logs an `info` line that names `public_ip`, and deploys the stack
+
+#### Scenario: No token
+
+- **GIVEN** a stack with a direct route, `public_ip` set, and no token
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo sends no Cloudflare request, logs an `info` line that names `CLOUDFLARE_API_TOKEN`, and deploys the stack without a warning
 
 ### Requirement: Record marker
 
@@ -34,13 +49,19 @@ Each record that holo creates SHALL have the comment `holo: stack=<stack> servic
 
 #### Scenario: Comment in another case
 
-- **GIVEN** a record with the comment `HOLO: stack=media service=plex`
-- **WHEN** holo checks the records of the stack `media`
-- **THEN** holo treats the record as not its own
+- **GIVEN** a record with the comment `HOLO: stack=media service=plex`, pointing at `public_ip`, and `plex` is no longer direct
+- **WHEN** the user runs `holo docker up` for the stack `media`
+- **THEN** holo keeps the record
+
+#### Scenario: Marker too long
+
+- **GIVEN** a stack directory name of 90 characters with a direct service
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it cannot mark the record of that service, creates no record, and deploys the stack
 
 ### Requirement: Create missing records
 
-For each direct route that holo wires, `holo docker up` SHALL create a DNS-only record from `<service>.<public_domain>` to `public_ip` when no `A`, `AAAA`, or `CNAME` record exists at that name: an `A` record for an IPv4 `public_ip`, an `AAAA` record for an IPv6 one, with an automatic TTL. holo SHALL log `info`: `created DNS record <hostname> for <service>`. It SHALL create nothing when an `A` or `AAAA` record at the name points at `public_ip`.
+For each direct route that holo wires, `holo docker up` SHALL create a DNS-only record from `<service>.<public_domain>` to `public_ip`, with an automatic TTL, when no `CNAME` and no record of the same type exist at that name: an `A` record for an IPv4 `public_ip`, an `AAAA` record for an IPv6 one. It SHALL log `info`: `created DNS record <hostname> for <service>`. It SHALL create nothing when a record of that type at the name points at `public_ip`.
 
 #### Scenario: New direct route
 
@@ -50,24 +71,30 @@ For each direct route that holo wires, `holo docker up` SHALL create a DNS-only 
 
 #### Scenario: A record made by hand
 
-- **GIVEN** an unmarked `A` record `plex.example.com` with the content `public_ip`
+- **GIVEN** an unmarked `A` record `plex.example.com` that is not proxied, with the content `public_ip`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo creates no record and changes nothing
 
 #### Scenario: IPv6 address
 
-- **GIVEN** `public_ip` is `2001:db8::7`
-- **WHEN** holo creates the record of a direct route
-- **THEN** the record is of type `AAAA`
+- **GIVEN** `public_ip` is `2001:db8::7`, and an `A` record `plex.example.com` points at `192.0.2.10`
+- **WHEN** holo checks the record of the direct route `plex`
+- **THEN** holo creates an `AAAA` record, and does not warn about the `A` record
+
+#### Scenario: Proxied record
+
+- **GIVEN** an `A` record `plex.example.com` with the content `public_ip` that is proxied
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that the direct route needs a DNS-only record, and changes nothing
 
 ### Requirement: Names that point elsewhere
 
-When an `A`, `AAAA`, or `CNAME` record at a direct route's name points somewhere other than `public_ip`, holo SHALL warn that the name points elsewhere and the route may not reach this host, name the service and the hostname, and leave the record unchanged. It SHALL warn in the same way about each such record when another record at the name points at `public_ip`. Records of other types SHALL not matter.
+When a `CNAME`, or a record of the type holo would create, at a direct route's name points somewhere other than `public_ip`, holo SHALL warn that the name points elsewhere and the route may not reach this host, name the service and the hostname, and leave the record unchanged. This SHALL not apply to this host's own tunnel record. Records of the other address family, or of another type such as `TXT`, SHALL not matter.
 
-#### Scenario: Tunnel record left behind
+#### Scenario: Another host's tunnel
 
-- **GIVEN** a `CNAME` record `plex.example.com` that points at a tunnel, and `plex` is now a direct service
-- **WHEN** the user runs `holo docker up`
+- **GIVEN** a `CNAME` record `plex.example.com` that points at a tunnel other than `TUNNEL_ID`
+- **WHEN** the user runs `holo docker up` for a stack with the direct service `plex`
 - **THEN** holo warns that `plex.example.com` points elsewhere, creates no record, and deploys the stack
 
 #### Scenario: Old address
@@ -76,9 +103,19 @@ When an `A`, `AAAA`, or `CNAME` record at a direct route's name points somewhere
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo warns that the name points elsewhere, and neither changes nor deletes the record
 
+### Requirement: Switch from a tunnel route to a direct route
+
+When the only `CNAME` or same-type record at a direct route's name is a `CNAME` to `<TUNNEL_ID>.cfargotunnel.com`, with `TUNNEL_ID` set in holo's environment or stored with `holo env`, `holo docker up` SHALL delete that record, create its own, and log `info`: `replaced the tunnel record of <hostname> with a direct record`. Without `TUNNEL_ID`, holo SHALL warn that the name points elsewhere.
+
+#### Scenario: Service moved from Dockflare to Caddy
+
+- **GIVEN** `TUNNEL_ID` is stored, `plex` changed from `holo.ingress: public` to `holo.ingress: direct`, and `plex.example.com` is a `CNAME` to `<TUNNEL_ID>.cfargotunnel.com`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes the `CNAME`, creates an `A` record with this stack's marker, and logs that it replaced the tunnel record, after `docker compose pull` and before `docker compose up -d`
+
 ### Requirement: Direct services
 
-A service SHALL count as direct when its label `holo.ingress` is `direct` in the resolved configuration, also when holo wires no route for it. A service that is not in the resolved configuration, because it is disabled, removed, or behind a Compose profile that is not active, SHALL not count as direct. When holo cannot read the resolved configuration, it SHALL create and delete no record.
+A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL warn and delete no record. When the active configuration cannot be read, holo SHALL create and delete no record.
 
 #### Scenario: Route skipped for a bad port
 
@@ -86,15 +123,27 @@ A service SHALL count as direct when its label `holo.ingress` is `direct` in the
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo wires no route for `plex`, and keeps the record
 
+#### Scenario: Inactive profile
+
+- **GIVEN** a record with this stack's marker for `plex`, and `plex` has `holo.ingress: direct` and a Compose profile that is not active
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the record
+
+#### Scenario: Configuration cannot be read
+
+- **GIVEN** a record with this stack's marker for a service that was removed, and `docker compose config --format json` fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo sends no Cloudflare request, and keeps the record
+
 ### Requirement: Delete records that are no longer needed
 
-`holo docker up` and `holo docker down` SHALL delete a record only when its comment is this stack's marker for a service that is not direct, it is an `A` or `AAAA` record, its name is `<service>.<public_domain>`, and it points at `public_ip`. holo SHALL log `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`. It SHALL never delete or change any other record.
+holo SHALL delete a record only when its comment is this stack's marker for a service that is not direct and that no other registered stack has, it is an `A` or `AAAA` record that is not proxied, its name is `<service>.<public_domain>`, and it points at `public_ip`. It SHALL log `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`, and never delete or change any other record.
 
-#### Scenario: Service switched to a tunnel route
+#### Scenario: Removed service
 
-- **GIVEN** a record `plex.example.com` with the marker of this stack and service `plex`, pointing at `public_ip`, and `plex` now has `holo.ingress: public`
+- **GIVEN** a record `plex.example.com` with the marker of this stack and service `plex`, pointing at `public_ip`, and the directory of `plex` was removed
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo deletes the record and logs that `plex` is no longer a direct route
+- **THEN** holo deletes the record after `docker compose up -d` succeeds, and logs that `plex` is no longer a direct route
 
 #### Scenario: Record of another host
 
@@ -108,19 +157,45 @@ A service SHALL count as direct when its label `holo.ingress` is `direct` in the
 - **WHEN** the user runs `holo docker up` for the stack `media`
 - **THEN** holo keeps the record
 
+#### Scenario: Pull fails
+
+- **GIVEN** a record with this stack's marker for a removed service, pointing at `public_ip`
+- **WHEN** `docker compose pull` fails during `holo docker up`
+- **THEN** holo deletes no record
+
+### Requirement: Check again before a delete
+
+Right before it deletes a record, holo SHALL read that record again by its ID, and keep it when it no longer meets the rule for a delete.
+
+#### Scenario: Record changed after the list
+
+- **GIVEN** a record that holo would delete, which the user makes proxied after holo listed it
+- **WHEN** holo reads the record again before the delete
+- **THEN** holo keeps the record
+
+### Requirement: Switch from a direct route to a tunnel route
+
+When a service whose record holo would delete now has a tunnel route, `holo docker up` SHALL delete that record after `docker compose pull` and before `docker compose up -d`, so that Dockflare can create its `CNAME` when the container starts.
+
+#### Scenario: Service moved from Caddy to Dockflare
+
+- **GIVEN** a record `plex.example.com` with the marker of this stack and service `plex`, pointing at `public_ip`, and `plex` changed from `holo.ingress: direct` to `holo.ingress: public`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes the record before it runs `docker compose up -d`, and creates no record for `plex`
+
 ### Requirement: DNS records on down
 
-When it manages DNS records, `holo docker down` SHALL read the resolved configuration after it generates the files, delete the records that are no longer needed, and then stop the stack. It SHALL keep the records of direct services and create none. When the configuration cannot be read, holo SHALL warn, delete nothing, and still stop the stack.
+When it manages DNS records, `holo docker down` SHALL read which services are direct after it generates the files, stop the stack, and then delete the records that are no longer needed. It SHALL keep the records of direct services and create none. When the read fails, or the stack does not stop, holo SHALL delete nothing; a failed read SHALL warn and still stop the stack.
 
 #### Scenario: Disabled service
 
 - **GIVEN** a record for `plex` with this stack's marker, pointing at `public_ip`, and `plex` was disabled with `holo docker disable plex`
 - **WHEN** the user runs `holo docker down`
-- **THEN** holo deletes the record of `plex`, keeps the records of the stack's direct services, and stops the stack
+- **THEN** holo stops the stack, then deletes the record of `plex`, and keeps the records of the stack's direct services
 
 ### Requirement: DNS problems never fail a command
 
-A failed Cloudflare request SHALL give a warning that names the step, and holo SHALL go on with the next record and with the command. When the stack has no direct services, a failure to find the zone or to list the marked records SHALL be logged at `debug` instead. The DNS step of one stack SHALL end within 30 seconds. Its log lines SHALL never hold the token, `public_ip`, or a message text from Cloudflare.
+A failed Cloudflare request SHALL give a warning that names the step, and holo SHALL go on with the next record and with the command. When the stack has no direct services, a 401 or 403 while holo finds the zone or lists the marked records SHALL be logged at `debug` instead. The DNS work of one stack SHALL end within 10 seconds. Its log lines SHALL never hold the token, `public_ip`, or a message text from Cloudflare.
 
 #### Scenario: Token without DNS permission
 
@@ -128,12 +203,30 @@ A failed Cloudflare request SHALL give a warning that names the step, and holo S
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo warns that it could not manage the DNS records, names the permissions, and deploys the stack with exit code 0
 
+#### Scenario: No zone for the domain
+
+- **GIVEN** no zone that the token can read serves `public_domain`
+- **WHEN** the user runs `holo docker up` for a stack with a direct route
+- **THEN** holo warns that it found no zone, and deploys the stack
+
+#### Scenario: Create that another run won
+
+- **GIVEN** the create of `plex.example.com` fails because the record now exists
+- **WHEN** holo handles the error
+- **THEN** holo warns and deploys the stack
+
 ### Requirement: DNS records of several stacks
 
-Each stack SHALL manage only the records with its own marker. `holo docker up --all` and `holo docker down --all` SHALL handle each stack's records on their own, in the order of the stacks.
+holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A service that another registered stack has SHALL keep its record. When another registered stack has the same directory name, holo SHALL warn and delete no record for that stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
 
-#### Scenario: Two stacks in one zone
+#### Scenario: Service moved to another stack
 
-- **GIVEN** the registered stacks `media` and `tools`, where `tools` has no direct services, and a record with the marker of `media` and its direct service `plex`
-- **WHEN** the user runs `holo docker up --all`
-- **THEN** holo keeps the record of `plex`
+- **GIVEN** a record with the marker of the stack `a` for `plex`, pointing at `public_ip`, and `plex` moved to the registered stack `b`
+- **WHEN** the user runs `holo docker up --all`, in either order of the stacks
+- **THEN** holo keeps the record, and creates no second record
+
+#### Scenario: Same stack name on two hosts
+
+- **GIVEN** a record with the marker of the stack `media` for `plex`, pointing at another host's address, and this host's stack `media` has no service `plex`
+- **WHEN** the user runs `holo docker up` on this host
+- **THEN** holo keeps the record

@@ -8,29 +8,45 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
 
 ## What Changes
 
-- **`holo docker up` creates missing records.** For each direct route that holo wires, `up` creates a DNS-only `A` record (or `AAAA`, for an IPv6 `public_ip`) from `<service>.<public_domain>` to `public_ip`, when no record at that name points somewhere already. holo marks each record it creates with the comment `holo: stack=<stack> service=<service>`.
-- **`holo docker up` deletes records it no longer needs.** It deletes a record only when all of these hold: the comment is exactly this stack's marker for a service, that service is not labelled `holo.ingress: direct` in the resolved configuration, the record is an `A` or `AAAA` record named `<service>.<public_domain>`, and it points at `public_ip`.
-- **`holo docker down` deletes the records of services that are no longer direct.** It applies the same delete rule, so a service that is disabled when its stack goes down loses its record. The records of services that are still direct stay. To know which services are direct, `down` now reads the resolved configuration, but only when holo manages DNS records.
-- **holo never touches other records.** A record without holo's marker, with another stack's marker, or that points elsewhere, is left alone. A record at a route's name that points elsewhere gives a warning, because the route cannot reach this host.
+- **`holo docker up` creates missing records.** For each direct route that holo wires, `up` creates a DNS-only `A` record (or `AAAA`, for an IPv6 `public_ip`) from `<service>.<public_domain>` to `public_ip`, unless a `CNAME` or a record of that type already holds the name. holo marks each record it creates with the comment `holo: stack=<stack> service=<service>`.
+- **Switching between Caddy and Dockflare works both ways.**
+  - Direct to tunnel: `up` deletes holo's record right before it starts the containers, so Dockflare can create its `CNAME` when the container starts. Dockflare tries that only once.
+  - Tunnel to direct: `up` replaces the `CNAME` that points at this host's own tunnel (`TUNNEL_ID`, from `holo env`) with its own record. Otherwise the route would wait out Dockflare's grace period, 8 hours by default.
+- **`holo docker up` and `down` delete records they no longer need.** A record is deleted only when all of these hold:
+  - its comment is exactly this stack's marker;
+  - the service is not labelled `holo.ingress: direct` in the configuration with every profile;
+  - no other registered stack has the service;
+  - the record is a DNS-only `A` or `AAAA` record named `<service>.<public_domain>`;
+  - it points at `public_ip`.
+
+  holo reads each record again right before it deletes it. `up` deletes after the containers start, and `down` after they stop, so a failed step deletes nothing. A service that is disabled when its stack goes down loses its record; the records of services that are still direct stay.
+- **holo never touches other records.** Records without holo's marker, with another stack's marker, or that point elsewhere are left alone. The only exception is the switch from a tunnel route described above. A name that points elsewhere gives a warning, because the route cannot reach this host.
 - **DNS problems never fail a command.** Every Cloudflare error is a warning, and `up` and `down` go on.
-- **When holo manages records.** Only on `up` and `down`, and only when `public_domain` and `public_ip` are set and a Cloudflare API token is available (`CLOUDFLARE_API_TOKEN` in holo's environment, else stored with `holo env`). Otherwise holo sends no request. `holo docker config` never sends one.
+- **When holo manages records.** Only the `holo docker up` and `holo docker down` commands manage records, and only when all of these hold:
+  - `public_domain` and `public_ip` are set;
+  - a Cloudflare API token is available (`CLOUDFLARE_API_TOKEN` in holo's environment, else stored with `holo env`);
+  - the stack directory name is plain ASCII.
+
+  Otherwise holo sends no request. `holo docker config` and the deploy inside `holo docker access` never send a request to the DNS records.
 - **The token needs one more permission.** The permission list that holo names in errors gains `Zone: DNS: Edit`. The same token serves `holo docker access` and DNS records.
 - **The Caddy template and its next steps** say that holo creates the records, and how to create them by hand otherwise. The template's version goes to 2.
 
-Commands, options, and preferences: none added or removed. `up` and `down` use the existing `public_domain` (`HOLO_PUBLIC_DOMAIN`) and `public_ip` (`HOLO_PUBLIC_IP`). Generated files: none added or removed. The managed Caddy file changes its comments only.
+Commands, options, and preferences: none added or removed. `up` and `down` use the existing `public_domain` (`HOLO_PUBLIC_DOMAIN`) and `public_ip` (`HOLO_PUBLIC_IP`), and the `holo env` variable `TUNNEL_ID` that the Dockflare template already uses. Generated files: none added or removed. The managed Caddy file changes its comments only.
 
 ## Non-goals
 
 - Updating a record when `public_ip` changes. holo warns that the record points elsewhere, and the user changes or deletes it.
 - Records in another zone after `public_domain` changes. holo looks only in the zone of the current `public_domain`.
 - Records for direct services that set their own `holo.caddy` labels. holo does not know their hostname, so it creates nothing for them, and keeps their marked record while they are direct.
-- Records for tunnel routes. Dockflare manages those.
+- Records for tunnel routes. Dockflare manages those; holo only replaces this host's own tunnel record when a service switches to a direct route.
 - Proxied records, or any record type besides `A` and `AAAA`.
 - A preference to turn DNS management off. Without `public_ip` or a token, holo makes no change.
+- Records after a stack directory is renamed. The old marker no longer matches, so the user deletes those records.
+- Two hosts behind one public address with stacks of the same directory name. Their records cannot be told apart.
 
 ## Compatibility
 
-Existing stacks deploy the same way: holo runs the same `docker` commands on `up`, and on `down` when it does not manage DNS records. When it does, `down` also runs `docker compose … config --format json` before it stops the containers. A host with a token, `public_ip`, and `public_domain` now sends a few Cloudflare requests on each `up` and `down`, also for a stack without direct routes, so it can delete the records of a stack that has lost its last direct service. For such a stack, a failed request is logged at `debug` only.
+Existing stacks deploy the same way. When holo does not manage DNS records, it runs the same `docker` commands as before. When it does, `up` and `down` also run `docker compose … --profile * config --format json`. A host with a token, `public_ip`, and `public_domain` now sends a few Cloudflare requests on each `up` and `down`, also for a stack without direct routes, so it can delete the records of a stack that has lost its last direct service. For such a stack, a 401 or 403 is logged at `debug` only.
 
 Existing tokens lack `Zone: DNS: Edit`. Then `up` warns for each stack with direct services that it could not manage the records, and deploys as before. The README gets a note to add the permission.
 

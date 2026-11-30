@@ -2,35 +2,90 @@
 
 ## 1. Cloudflare DNS records — `feat(cloudflare): read, create and delete dns records`
 
-- [ ] 1.1 `client.rs`: add `delete`, sent through `request` like GET and POST, with the same origin check and no redirects; unit test with the local test server.
-- [ ] 1.2 New `dns.rs`: `Record`, list by exact name, list by comment prefix, create, delete, with percent-encoded query values; unit tests for parsing, encoding, and the request paths.
-- [ ] 1.3 `token.rs`: add `Zone: DNS: Edit` to `PERMISSIONS`, and `has_token(config)` without an error; update the tests that list the permissions.
+- [ ] 1.1 `client.rs`: a `Method` enum for `send`, and `delete`, sent through `request` like GET and POST, with the same origin check and no redirects. Add unit tests with the local test server.
+- [ ] 1.2 New `dns.rs`: `Record` (with `proxied`), with these methods:
+  - list by exact name;
+  - list by comment prefix, with one filter per request;
+  - read by ID;
+  - create;
+  - delete.
+
+  Query values are percent-encoded. Add unit tests for:
+  - parsing, the encoding, and the request paths;
+  - empty, multi-page, and failed second-page lists in the DNS answer shape.
+- [ ] 1.3 `token.rs`:
+  - add `Zone: DNS: Edit` to `PERMISSIONS`;
+  - add `has_token(config)`, sharing the lookup with `Client::new`;
+  - update the tests that list the permissions.
 
 ## 2. Direct services in the plan — `feat(docker): list the direct services of a stack`
 
-- [ ] 2.1 `ingress.rs`: `Plan` returns the services labelled `holo.ingress: direct`, also those without a route; unit tests for a bad port, own `holo.caddy` labels, and a taken name.
+- [ ] 2.1 `ingress.rs`:
+  - add a pass of its own that returns the services labelled `holo.ingress: direct` from a configuration;
+  - make it fail when `services` is missing or is not an object;
+  - give `Plan` access to its tunnel routes.
+
+  Add unit tests for:
+  - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
+  - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
+  - `{}` and `{"services": {}}`.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
-- [ ] 3.1 New `dns_plan.rs`, pure: marker, create, warn, delete, and the IP comparison; unit tests for every rule of the design, including case, another stack, another host, a `CNAME`, a `TXT`, an IPv6 address, and a marker over 100 characters.
+- [ ] 3.1 New `dns_plan.rs`, pure: the marker and its checks, create, warn, the tunnel replacement, delete before and after `up -d`, rule 3 (another registered stack), duplicate stack names, and the IP comparison. Add unit tests for every rule of the design, including:
+  - case, another stack, and another host;
+  - an own-tunnel `CNAME`, another `CNAME`, a `CNAME` without `TUNNEL_ID`, and a `TXT`;
+  - an IPv6 address, and the other address family;
+  - a proxied record, and a marker over 100 characters;
+  - a service part that is not a DNS label, and a stack name with other characters.
 
 ## 4. Records on up and down — `feat(docker): manage dns records of direct routes`
 
-- [ ] 4.1 New `dns.rs`: the gate, the 30-second deadline, the client calls, and warnings for every error, with `debug` for a stack without direct services.
-- [ ] 4.2 `deploy.rs`: `up` runs it after the networks and before the GHCR login; `down` reads the resolved configuration, then runs it in delete-only mode, only when the gate passes.
-- [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`: create, keep, delete after a label change, delete on `down` for a disabled service, warn on a `CNAME`, a 403 that warns and exits 0, no request without `public_ip` or a token, no request from `config`, and `up --all` with two stacks.
+- [ ] 4.1 New `dns.rs`:
+  - the gate, and the 10-second deadline;
+  - the client calls in the order of the design, and the read again before each delete;
+  - a warning for every error, except a 401 or 403 for a stack without direct services, which logs at `debug`.
+- [ ] 4.2 `deploy.rs`:
+  - a DNS mode that only the `up` and `down` commands set, so `holo docker access` deploys without DNS changes;
+  - the `--profile *` read of the kept set;
+  - on `up`: create after the networks; delete the tunnel switches after `pull`; delete the rest after `up -d`;
+  - on `down`: read the kept set without planning routes, and delete after `docker compose down`.
+- [ ] 4.3 End-to-end tests with a fake Cloudflare API and the fake `docker`:
+  - create, and keep;
+  - delete after a service is removed;
+  - switch direct to tunnel, with the delete before `up -d`;
+  - switch tunnel to direct, replacing the own-tunnel `CNAME`;
+  - delete on `down` for a disabled service;
+  - a warning for another `CNAME`;
+  - a 403 that warns and exits with 0;
+  - no request without `public_ip` or a token, from `config`, from `access`, or after a failed `config --format json`;
+  - no delete after a failed `pull`;
+  - an inactive profile that keeps its record;
+  - `up --all` with a service that moved between two stacks, in both orders;
+  - an unchanged `down` command line without DNS management.
 
 ## 5. Caddy template — `feat(docker): say that holo creates dns records in the caddy template`
 
-- [ ] 5.1 `caddy.yml` step 3 and `caddy_next_steps`: holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`, else create them by hand. Raise `Template::version` to 2 and update the pinned hash and the tests.
+- [ ] 5.1 `caddy.yml` step 3 and `caddy_next_steps`: holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`; otherwise create them by hand. Raise `Template::version` to 2, and update the pinned hash and the tests.
 
 ## 6. Documentation — `docs(readme): describe dns records of direct routes`
 
-- [ ] 6.1 README: a "DNS records" part of the direct routes section (when, marker, delete rule, `--all`, the non-goals), the token permissions, and a note that existing tokens need `Zone: DNS: Edit`; drop the DNS line from the roadmap.
-- [ ] 6.2 AGENTS.md: the new modules in the layout.
+- [ ] 6.1 README:
+  - a "DNS records" part of the direct routes section: when holo manages records, the marker, the delete rule, switching to and from the tunnel, `--all`, the limits, and the non-goals;
+  - the token permissions, with a note on which one is for DNS records;
+  - a note that existing tokens need `Zone: DNS: Edit`;
+  - the DNS line removed from the roadmap.
+- [ ] 6.2 AGENTS.md:
+  - the new modules in the layout;
+  - a Dockflare image change must also recheck how Dockflare creates and deletes its `CNAME`.
 
 ## 7. Specs and checks — `docs(openspec): archive direct-dns-records`
 
 - [ ] 7.1 Sync the delta specs and archive the change; `openspec validate --all --strict`.
 - [ ] 7.2 `mise run ci`.
-- [ ] 7.3 Live check on the test server with a release-like build: create, keep, delete on `down` of a disabled service, and cleanup of every record and container made for the check.
+- [ ] 7.3 Live check on the test server, with a throwaway stack and hostname:
+  - create, and keep;
+  - switch to the tunnel and back;
+  - delete on `down` of a disabled service;
+  - check the real DELETE answer;
+  - clean up every record and container made for the check.
