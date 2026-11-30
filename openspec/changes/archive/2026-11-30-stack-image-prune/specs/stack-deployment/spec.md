@@ -1,0 +1,257 @@
+## MODIFIED Requirements
+
+### Requirement: Deploy with up
+
+`holo docker up` SHALL generate the Compose files, prepare the host (default network check and bind-mount paths), create the network when it is missing, log in to GHCR, pull, start the containers, and remove replaced images, in that order. It SHALL stop at the first failure of these steps but the last. The Docker socket GID check that runs before them SHALL never stop `up`. holo SHALL log an `info` line for each step and `stack is up` at the end.
+
+#### Scenario: Deploy without a GHCR token
+
+- **GIVEN** a stack with enabled services and no containers yet, no `GHCR_TOKEN`, no `docker_gid`, and no `holo` network, whose resolved configuration names the project `stack`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs, in this order:
+  1. `docker context inspect --format {{.Endpoints.docker.Host}}`
+  2. `docker compose -f compose.auto.yml --profile * config --services`
+  3. `docker compose -f compose.auto.yml -f compose.auto.labels.yml config --format json`
+  4. `docker network ls --format {{.Name}}`
+  5. `docker network create --label holo.managed=true holo`
+  6. `docker compose -f compose.auto.yml -f compose.auto.labels.yml pull`
+  7. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
+  8. `docker compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans`
+- **AND** holo logs `GHCR_TOKEN not set; skipping GHCR login`
+- **AND** holo never runs `docker image prune`
+- **AND** a second `holo docker up` does not create the network again
+
+#### Scenario: A step fails
+
+- **WHEN** `docker compose pull` fails
+- **THEN** holo stops, runs no later step, and exits with a failure code
+
+#### Scenario: Deploy with DNS records
+
+- **GIVEN** a stack with a direct route, a stored token, and `public_ip` set
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs `docker compose … --profile * config --format json` after the `docker network` commands
+- **AND** holo creates the record before `docker compose … pull`
+
+### Requirement: Host checks are optional on up
+
+When `up` cannot read the resolved configuration, holo SHALL warn, skip the network check, the bind-mount paths, the DNS records, and the removal of replaced images, and continue with the network. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.
+
+#### Scenario: Configuration cannot be read
+
+- **WHEN** `docker compose config --format json` fails during `up`
+- **THEN** holo warns that it skips the host checks, sends no Cloudflare request, still creates the network, pulls, and starts the stack, and runs no `docker image rm`
+
+## REMOVED Requirements
+
+### Requirement: Docker output on stderr
+
+**Reason**: Its only scenario was the output of `docker image prune`, which `up` no longer runs, and OpenSpec keeps every scenario of a modified requirement. "Docker output stays off stdout" replaces it, and also states that holo prints nothing of the `docker` commands whose output it reads.
+
+**Migration**: None. holo still sends the output of the `docker` commands it shows to stderr.
+
+## ADDED Requirements
+
+### Requirement: Docker output stays off stdout
+
+holo SHALL send the output of the `docker` commands whose output it shows, such as `pull` and `up -d`, to stderr. It SHALL print nothing of the `docker` commands whose output it reads, such as `config`, `ps`, `inspect` and `image rm`, and SHALL discard their stderr. Stdout SHALL hold only command results.
+
+#### Scenario: Pull output
+
+- **GIVEN** `docker compose pull` prints `Pulled`
+- **WHEN** the user runs `holo docker up`
+- **THEN** the line appears on stderr, and stdout stays empty
+
+#### Scenario: Removal output
+
+- **GIVEN** `docker image rm` prints `Deleted: sha256:1111…`
+- **WHEN** the user runs `holo docker up`
+- **THEN** that line appears on neither stdout nor stderr
+
+### Requirement: The stack's images around up -d
+
+Right before `up -d`, holo SHALL note the image ID and reference of each service container (not one-off) of the stack's Compose project, as the resolved configuration names it. After `up -d` it SHALL note the image IDs of all the project's containers, one-offs included. These commands SHALL get the same environment as `docker compose`. If a noted container's directory is not the stack's, or the listing is incomplete, holo SHALL warn and remove no image.
+
+#### Scenario: Containers listed
+
+- **GIVEN** the resolved configuration names the project `stack`
+- **WHEN** the user runs `holo docker up`
+- **THEN** right before `docker compose … up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`, then `docker container inspect` with the IDs it printed
+
+#### Scenario: Same environment as Compose
+
+- **GIVEN** `holo env` stores a variable
+- **WHEN** the user runs `holo docker up`
+- **THEN** every `docker ps`, `docker container inspect`, `docker image ls`, `docker image inspect` and `docker image rm` of this step gets that variable and the `HOLO_*` variables, as `docker compose` does
+
+#### Scenario: Project of another directory
+
+- **GIVEN** a container of the project `stack` has the label `com.docker.compose.project.working_dir` of another directory, or none, or one that no longer resolves
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it does not remove replaced images, names the short ID of that container, runs no `docker image rm`, and `up` succeeds
+
+#### Scenario: One-off container
+
+- **GIVEN** before `up -d` the project has a one-off container of `docker compose run`, which is gone after `up -d`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo does not remove the image of that container
+
+#### Scenario: Incomplete listing
+
+- **GIVEN** `docker ps` or `docker container inspect` fails, or `docker container inspect` prints no valid line for a listed container
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it does not remove replaced images, runs no `docker image rm`, and `up` succeeds
+
+#### Scenario: First deploy
+
+- **GIVEN** the stack has no containers before `up -d`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists the containers once, before `up -d`, and runs no `docker container inspect` and no `docker image rm`
+
+#### Scenario: Failed start
+
+- **GIVEN** `docker compose … up -d` fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists no containers after it, runs no `docker image rm`, and fails
+
+### Requirement: Which replaced images holo removes
+
+A candidate SHALL be an image ID noted before `up -d` and not after that `docker image ls -a -q --no-trunc` still lists. holo SHALL remove it when it has no tag. A candidate with one tag SHALL go only when a service container of the stack used it by that plain tag, not by an ID or digest, and the tag still resolves to its ID. Any other tag, or a digest reference among its tags, SHALL keep it. A failed lookup SHALL keep every candidate. holo SHALL never run `docker image prune`.
+
+#### Scenario: Old image already gone
+
+- **GIVEN** two candidates, and the containerd image store already dropped one of them because a build moved its tag
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo inspects only the other candidate, removes it as the rules say, and logs no warning
+
+#### Scenario: Image listing fails
+
+- **GIVEN** there are candidates, and `docker image ls -a -q --no-trunc` fails or prints a line that is not an image ID
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it does not remove replaced images, and `up` succeeds
+
+#### Scenario: Update by pull
+
+- **GIVEN** before `up -d` the container `app` uses `sha256:1111…` of `example/app:1`, after `up -d` it uses `sha256:2222…`, and `sha256:1111…` has no tag left
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes `sha256:1111…`, and not `sha256:2222…`, and resolves no reference for it
+
+#### Scenario: New tag in the Compose file
+
+- **GIVEN** the Compose file changed `docker.io/example/app:1` to `example/app:2`, and the old image's only tag is `example/app:1`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs `docker image inspect --format {{.Id}}` with that reference, which prints the old image's ID, and removes the old image, whether it was pulled or built on this host
+- **AND** the debug log shows that command with the reference masked
+
+#### Scenario: The old tag names another image
+
+- **GIVEN** the old image has one tag, and the reference the container used resolves to another image ID
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image, and still removes the other candidates it chose
+
+#### Scenario: Old tag cannot be resolved
+
+- **GIVEN** two candidates, and resolving the old tag of one of them fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes neither, logs at `info` that it keeps the replaced images, and `up` succeeds
+
+#### Scenario: Image used by its ID
+
+- **GIVEN** the service used `image: "01234567"`, a prefix of the old image's ID, then switched to another image, and the old image has the tag `example/app:rollback`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image
+
+#### Scenario: Untagged image used by its ID
+
+- **GIVEN** the service used `image: "0123"`, a prefix of the old image's ID, then switched to another image, and the old image has no tag
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes the old image
+
+#### Scenario: Another tag on the old image
+
+- **GIVEN** the old image also has the tag `example/app:stable`, which no service container of the stack used
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image
+
+#### Scenario: Image pinned by digest
+
+- **GIVEN** the service used `example/app:1@sha256:aaaa…`, and the old image still has the tag `example/app:1`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image, because the stack used the digest and not the tag
+
+#### Scenario: Images outside the stack
+
+- **GIVEN** the host has images that no service container of the stack used before `up -d`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs `docker image rm` only with the IDs of candidates it chose, and never runs `docker image prune`
+
+#### Scenario: Down removes no image
+
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo runs no `docker image rm` and no `docker image prune`
+
+### Requirement: Declared services keep their images
+
+holo SHALL keep a candidate that a service in the resolved configuration that `up` read still names, also when the service has no container: by an `image` that is an ID or ID prefix of the candidate; by a digest reference that a service container of the stack used the candidate by; or by a plain tag that such a container used and that still resolves to the candidate. holo SHALL look up no service's `image` for this.
+
+#### Scenario: Service scaled to zero
+
+- **GIVEN** the service `worker` uses `local/worker:1` with `pull_policy: never`, and its `deploy.replicas` changed to `0`, so `up -d` removed its only container
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/worker:1`, and scaling `worker` back to one later finds it
+
+#### Scenario: Service scaled to zero that names its image by ID
+
+- **GIVEN** the service `worker` uses `image: "sha256:1111…"`, or the ID prefix `1111`, of an image without a tag, and its `deploy.replicas` changed to `0`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps that image, and runs no `docker image inspect --format {{.Id}}`
+
+#### Scenario: Pulled image that another service names by ID
+
+- **GIVEN** a pull moved `example/app:1` of the service `app` from `sha256:1111…` to a new image, and the service `worker`, with no replicas, uses `image: "sha256:1111…"`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps `sha256:1111…`
+
+#### Scenario: Service image missing from the host
+
+- **GIVEN** a service with `pull_policy: never`, `deploy.replicas: 0` and an `image` that is not on the host, and another service replaced its image with one tag
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo looks up no reference of that service, and removes the replaced image as the rules say
+
+### Requirement: Image mounts keep every image
+
+When holo has chosen images to remove, it SHALL list and inspect all the host's containers after `up -d`, for their mount types only, with the same validation as the stack's listing. When a container has a mount of type `image`, holo SHALL remove no image and log at `info` that it keeps the replaced images. When the listing fails or is incomplete, holo SHALL try it once more, and if that fails too, warn and remove no image.
+
+#### Scenario: Image mount on the host
+
+- **GIVEN** holo has chosen an image to remove, and a container of any project has a mount of type `image`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes no image and logs at `info` that it keeps the replaced images
+
+#### Scenario: Host listing fails
+
+- **GIVEN** holo has chosen an image to remove, and listing or inspecting the host's containers fails twice
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it does not remove replaced images, and `up` succeeds
+
+#### Scenario: Host listing fails once
+
+- **GIVEN** holo has chosen an image to remove, and inspecting the host's containers fails once, as when a container exits during the listing
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists the host's containers again, finds no image mount, and removes the image
+
+### Requirement: How holo removes an image
+
+holo SHALL remove each chosen image with `docker image rm --no-prune <image ID>`, without force, so that Docker keeps the image's parent images and refuses an image that a container uses. On success it SHALL log `removed image <short ID>` at `info`, with the first 12 hex characters of the ID and never the image reference. A failed removal SHALL log at `debug` that holo could not confirm it, and SHALL never fail `up`.
+
+#### Scenario: Removed
+
+- **GIVEN** holo chose `sha256:1111…`
+- **WHEN** `docker image rm --no-prune sha256:1111…` succeeds
+- **THEN** holo logs `removed image 111111111111`
+
+#### Scenario: Docker refuses the removal
+
+- **GIVEN** `docker image rm` fails, for example because another container still uses the image
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo logs at `debug` that it could not confirm the removal, and `up` succeeds

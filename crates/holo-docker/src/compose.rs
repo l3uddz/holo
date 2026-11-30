@@ -131,6 +131,17 @@ pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>
     Cmd::new("docker", base.into_iter().chain(args))
 }
 
+/// The Compose project that `up` starts, as Compose resolved it: from
+/// `name:`, `COMPOSE_PROJECT_NAME` or the stack directory.
+pub(crate) fn project_name(config: &Value) -> Result<String> {
+    config
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .context("the resolved Compose configuration names no project")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -150,6 +161,14 @@ mod tests {
         }
         let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
         (tmp, stack)
+    }
+
+    #[test]
+    fn reads_the_resolved_project_name() {
+        let config = serde_json::json!({"name": "edge"});
+        assert_eq!(project_name(&config).unwrap(), "edge");
+        assert!(project_name(&serde_json::json!({"name": ""})).is_err());
+        assert!(project_name(&serde_json::json!({})).is_err());
     }
 
     #[test]

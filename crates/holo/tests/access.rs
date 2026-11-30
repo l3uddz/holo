@@ -28,25 +28,36 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 
 /// Fake `docker`: logs each call; `compose config --format json` prints the
 /// test's `resolved.json`; `ps` prints the test's `running`, which `stop`
-/// removes unless `stop-fails` exists; `image prune` fails with
-/// `prune-fails`; `up` appends to the local file with `touch-local`, and
-/// replaces `resolved.json` with `resolved-later.json` when that exists,
-/// and Dockflare's `state.json` with `state-later.json`, as Dockflare
-/// would record the route it applied.
+/// removes unless `stop-fails` exists; `up` appends to the local file with
+/// `touch-local`, and replaces `resolved.json` with `resolved-later.json`
+/// when that exists, and Dockflare's `state.json` with `state-later.json`,
+/// as Dockflare would record the route it applied; `up` then fails with
+/// `up-fails`. The image step lists `image-containers` and `image-inspect`,
+/// which `up` replaces with their `-after` files, finds the images and
+/// their tags in `image-tags`, and `image rm` always fails.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
   "context inspect"*) true ;;
   "network ls"*) echo bridge ;;
+  "ps -a -q --no-trunc --filter"*) cat "$HOLO_TEST_DIR/image-containers" 2>/dev/null; true ;;
+  "ps -a -q --no-trunc") true ;;
+  "container inspect"*) cat "$HOLO_TEST_DIR/image-inspect" 2>/dev/null; true ;;
+  *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/image-tags" ;;
+  "image ls"*) cut -d' ' -f1 "$HOLO_TEST_DIR/image-tags" 2>/dev/null; true ;;
+  "image rm"*) exit 1 ;;
   ps*) case "$*" in *"compose.project=$(cat "$HOLO_TEST_DIR/project")"*) cat "$HOLO_TEST_DIR/running" 2>/dev/null ;; esac; true ;;
   stop*) [ -e "$HOLO_TEST_DIR/stop-fails" ] && exit 1; rm -f "$HOLO_TEST_DIR/running" ;;
   *"config --services"*) printf 'dockflare\n' ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
-  *"image prune"*) [ -e "$HOLO_TEST_DIR/prune-fails" ] && exit 1; true ;;
   *" up -d"*)
     [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/core/dockflare/compose.local.yml"
     [ -e "$HOLO_TEST_DIR/resolved-later.json" ] && mv "$HOLO_TEST_DIR/resolved-later.json" "$HOLO_TEST_DIR/resolved.json"
     [ -e "$HOLO_TEST_DIR/state-later.json" ] && mv "$HOLO_TEST_DIR/state-later.json" "$HOLO_TEST_DIR/appdata/dockflare/state.json"
+    for f in image-containers image-inspect; do
+      [ -e "$HOLO_TEST_DIR/$f-after" ] && mv "$HOLO_TEST_DIR/$f-after" "$HOLO_TEST_DIR/$f"
+    done
+    [ -e "$HOLO_TEST_DIR/up-fails" ] && exit 1
     true ;;
 esac
 "##;
@@ -837,12 +848,38 @@ fn stops_the_ui_when_the_files_change_during_the_deployment() {
 }
 
 #[test]
-fn stops_the_ui_when_the_deployment_fails_late() {
+fn stops_the_ui_when_the_deployment_fails_after_it_started() {
     let fx = Fixture::new();
-    fx.write("prune-fails", "");
+    fx.write("up-fails", "");
     let err = fails(&mut fx.access(&["--yes"]));
     assert!(err.contains("holo stopped the UI"), "{err}");
+    assert!(fx.docker_log().contains("stop abc123"));
     assert_eq!(fx.local(), None);
+}
+
+#[test]
+fn a_refused_image_removal_does_not_stop_the_ui() {
+    let fx = Fixture::new();
+    let image = |digit: &str| format!("sha256:{}", digit.repeat(64));
+    let row = |container: &str, id: &str| {
+        format!(
+            "{container} {id} False example/dockflare:1 {}\n",
+            fx.path("stack").display()
+        )
+    };
+    fx.write("image-containers", "old\n");
+    fx.write("image-inspect", &row("old", &image("1")));
+    fx.write("image-containers-after", "new\n");
+    fx.write("image-inspect-after", &row("new", &image("2")));
+    fx.write("image-tags", &format!("{} []\n", image("1")));
+    succeeds(&mut fx.access(&["--yes"]));
+    let log = fx.docker_log();
+    assert!(
+        log.contains(&format!("image rm --no-prune {}", image("1"))),
+        "{log}"
+    );
+    assert!(!log.contains("stop"), "{log}");
+    assert!(fx.local().is_some());
 }
 
 #[test]

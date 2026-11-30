@@ -14,6 +14,7 @@ use crate::dns_plan::Phase;
 use crate::dotenv;
 use crate::exec::Cmd;
 use crate::ghcr::Credentials;
+use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::labels;
 use crate::mounts;
@@ -172,7 +173,7 @@ impl<'a> Deployment<'a> {
     }
 
     /// Generates the Compose file, prepares the host, then pulls, starts and
-    /// prunes.
+    /// removes the images the stack replaced.
     pub(crate) fn up(&self) -> Result<()> {
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
@@ -189,6 +190,8 @@ impl<'a> Deployment<'a> {
             records.run(Phase::BeforeStart);
         }
 
+        let images = self.note_images(prepared.inspected.as_ref());
+
         info!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"])?;
         for net in prepared.wired.routes {
@@ -198,8 +201,10 @@ impl<'a> Deployment<'a> {
             records.run(Phase::AfterStart);
         }
 
-        info!("pruning unused images");
-        self.run(Cmd::new("docker", ["image", "prune", "-a", "-f"]))?;
+        if let Some((project, before, config)) = images {
+            let docker = images::Docker::new(&self.env, self.stack.root());
+            images::remove_replaced(&docker, &project, &before, config);
+        }
 
         info!("stack is up");
         Ok(())
@@ -412,6 +417,27 @@ impl<'a> Deployment<'a> {
             wired,
             inspected: Some((config, plan)),
         })
+    }
+
+    /// Notes the images of the stack's service containers right before
+    /// `up -d`, with the project name and the configuration `up` read.
+    /// Without the configuration holo skips the image step; the host checks
+    /// already warned.
+    fn note_images<'c>(
+        &self,
+        inspected: Option<&'c (Value, Plan)>,
+    ) -> Option<(String, images::Before, &'c Value)> {
+        let (config, _) = inspected?;
+        let project = match compose::project_name(config) {
+            Ok(project) => project,
+            Err(err) => {
+                warn!("not removing replaced images: {err:#}");
+                return None;
+            }
+        };
+        let docker = images::Docker::new(&self.env, self.stack.root());
+        let before = images::before(&docker, &project)?;
+        Some((project, before, config))
     }
 
     /// Phase 1 of the DNS records on `up`, from the configuration and plan

@@ -19,6 +19,7 @@ mod dotenv;
 mod exec;
 mod files;
 mod ghcr;
+mod images;
 mod ingress;
 mod labels;
 mod local_yaml;
@@ -61,7 +62,7 @@ pub struct DockerArgs {
 #[derive(Debug, Subcommand)]
 enum DockerCommand {
     /// Generate the Compose files, create the network and bind-mount paths,
-    /// log in to GHCR, pull, start and prune
+    /// log in to GHCR, pull, start, and remove the images the stack replaced
     Up,
     /// Generate the Compose files and stop and remove the stack's containers
     Down,
