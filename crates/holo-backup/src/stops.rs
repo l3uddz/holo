@@ -282,7 +282,7 @@ pub(crate) fn recover(config: &Config) -> Result<()> {
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err).context("read backup-stopped"),
     };
-    let saved: Journal =
+    let mut saved: Journal =
         toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid backup-stopped journal"))?;
     validate_ids(&saved.ids)?;
     note!(
@@ -291,7 +291,7 @@ pub(crate) fn recover(config: &Config) -> Result<()> {
     );
     let present = proc::docker_output(config, ["ps", "-aq", "--no-trunc"])?;
     let present: BTreeSet<_> = present.lines().collect();
-    let app = saved.app.clone();
+    let app = std::mem::take(&mut saved.app);
     let targets = saved.into_targets().into_iter().filter(|target| {
         if present.contains(target.id.as_str()) {
             true
@@ -418,13 +418,12 @@ impl<'a> Stopped<'a> {
         }
         self.active = false;
         let first = self.journal.ids.len() - self.attempted;
-        let journal = Journal {
-            app: self.journal.app.clone(),
+        let stopped = Journal {
+            app: String::new(),
             ids: self.journal.ids.drain(first..).collect(),
             names: self.journal.names.drain(first..).collect(),
         };
-        let app = journal.app.clone();
-        start_containers(self.config, &app, journal.into_targets())
+        start_containers(self.config, &self.journal.app, stopped.into_targets())
     }
 }
 
