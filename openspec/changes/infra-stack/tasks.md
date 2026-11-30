@@ -72,14 +72,14 @@ clippy denies dead code, so each piece of `infra.rs` arrives with its first call
 
 Commit: `feat(docker): refuse a second service of an infra template`
 
-- [ ] 3.0 Add to `infra.rs` the test of whether a service comes from a known template, through `managed::inspect`, which skips an inspect error with a `debug!` line, and `existing(config, template)`: enabled and disabled services, skipping unreadable stacks with a `debug!` line. Unit tests:
+- [x] 3.0 Add to `infra.rs` the test of whether a service comes from a known template, through `managed::inspect`, which skips an inspect error with a `debug!` line, and `existing(config, template)`: enabled and disabled services, skipping unreadable stacks with a `debug!` line. Unit tests:
   - a managed file counts, also with an edited body;
   - a file without the header, or with an unknown template name, does not count;
   - a header that cannot be parsed is skipped;
   - a disabled service counts;
   - an unreadable stack is skipped.
-- [ ] 3.1 Refuse an infra template while `infra::existing` finds a service from it. This is step 2 of the design, after the address check. The error names that service.
-- [ ] 3.2 End-to-end tests:
+- [x] 3.1 Refuse an infra template while `infra::existing` finds a service from it. This is step 2 of the design, after the address check. The error names that service.
+- [x] 3.2 End-to-end tests:
   - a second Dockflare is refused, with the existing one enabled and with it disabled;
   - Caddy next to an existing Dockflare is allowed;
   - an app with a header that cannot be parsed does not block the check.

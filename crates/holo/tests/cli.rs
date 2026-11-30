@@ -2448,6 +2448,36 @@ fn docker_new_puts_infra_templates_only_in_infra() {
 }
 
 #[test]
+fn docker_new_refuses_a_second_service_of_an_infra_template() {
+    let fx = Fixture::new();
+    with_infra_at(&fx, "srv/infra");
+    fx.set("public_domain", "example.com");
+    let new = |name: &str, template: &str| {
+        let mut cmd = fx.holo();
+        cmd.args(["docker", "new", name, "--template", template]);
+        cmd.assert()
+    };
+    // A file whose header holo cannot read blocks nothing.
+    fx.write(
+        "stack/broken/compose.yml",
+        "# holo-template: template=dockflare\nservices: {}\n",
+    );
+    new("dockflare", "dockflare").success();
+    for disabled in [false, true] {
+        if disabled {
+            fx.write("srv/infra/dockflare/.disabled", "");
+        }
+        new("tunnel", "dockflare")
+            .failure()
+            .stderr(predicate::str::contains(
+                "this host already has a dockflare service: infra/dockflare",
+            ));
+    }
+    assert!(!fx.path("srv/infra/tunnel").exists());
+    new("caddy", "caddy").success();
+}
+
+#[test]
 fn docker_new_with_an_image_leaves_infra_out() {
     let fx = Fixture::unregistered();
     with_infra_at(&fx, "srv/infra");
@@ -2605,11 +2635,10 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
         .success()
         .stdout(predicate::str::contains("enabled   dockflare"));
 
-    // The name checks still apply.
-    new()
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("already exists"));
+    // A host runs one service of an infra template.
+    new().assert().failure().stderr(predicate::str::contains(
+        "this host already has a dockflare service: infra/dockflare; a host runs one",
+    ));
 }
 
 #[test]

@@ -290,13 +290,16 @@ fn ingress_option(
 
 /// The registered name of the stack that `holo docker new` creates the
 /// service in. An infra template always goes to `infra`, which may not be
-/// registered yet. Anything else goes to the stack in the address, or to
-/// the only registered stack other than `infra`.
+/// registered yet, and only when no registered stack has a service from
+/// it. Anything else goes to the stack in the address, or to the only
+/// registered stack other than `infra`.
 fn new_stack_name(config: &Config, address: &Address<'_>, source: Source<'_>) -> Result<String> {
     if let Source::Template(template) = source
         && template.is_infra()
     {
-        return infra::target(address, template).map(str::to_owned);
+        let stack = infra::target(address, template)?;
+        infra::check_unique(config, template)?;
+        return Ok(stack.to_owned());
     }
     match address.stack {
         Some(stack) if config.stacks().contains_key(stack) => Ok(stack.to_owned()),
