@@ -55,12 +55,12 @@ Verify: `cargo test -p holo-docker` and `cargo test -p holo --test cli`.
 
 ## 4. Documentation — `docs(cli): describe the icons and indented command output`
 
-- [ ] 4.1 README "Logging":
+- [x] 4.1 README "Logging":
   - the icons and their meaning;
   - colour only on a terminal, and `NO_COLOR`;
   - Docker's output indented and live, as plain lines;
   - `-v` keeps timestamps and level names.
-- [ ] 4.2 AGENTS.md:
+- [x] 4.2 AGENTS.md:
   - `crates/holo-log` in the layout;
   - in "Logging and output", the rule to log user-visible messages with `step!`, `done!`, `note!` or `detail!`, with clippy's ban on `info!`.
 
