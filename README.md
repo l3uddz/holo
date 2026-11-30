@@ -415,6 +415,16 @@ line as they are, and put your changes in `compose.local.yml` next to it,
 which holo never changes. A file whose first line is removed is no longer
 managed, and `holo update` leaves it alone.
 
+**Template networks.** The private networks of the `dockflare`, `caddy` and
+`autoheal` templates are named `holo_<name>_internal`, and for Dockflare
+also `holo_<name>_egress`, whatever the stack is called. Before Dockflare 6,
+Caddy 4 and autoheal 3, Compose named them after the stack, such as
+`base_dockflare_internal`. After `holo update`, the next `holo docker up`
+recreates those containers on the new networks, so their routes drop for a
+moment. Compose leaves the old networks behind: remove them once with
+`docker network rm <stack>_<name>_internal`, and `<stack>_<name>_egress` for
+Dockflare.
+
 **Adopting a service made before managed files.** A service created with
 `--template` by an older holo has no header. These steps replace only its
 `compose.yml`:

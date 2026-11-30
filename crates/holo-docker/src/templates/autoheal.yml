@@ -90,3 +90,5 @@ networks:
   # proxy.
   "__NAME___internal":
     internal: true
+    # holo_ and the service name, whatever the stack is called.
+    name: "holo___NAME___internal"

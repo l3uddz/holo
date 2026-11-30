@@ -135,3 +135,5 @@ networks:
   # No route outside the host: only Caddy reaches the proxy.
   "__NAME___internal":
     internal: true
+    # holo_ and the service name, whatever the stack is called.
+    name: "holo___NAME___internal"

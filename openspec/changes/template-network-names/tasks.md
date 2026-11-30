@@ -2,8 +2,8 @@
 
 ## 1. Template network names
 
-- [ ] 1.1 Add `name: "holo_<key>"` to every network in `dockflare.yml`, `caddy.yml` and `autoheal.yml`, keeping the keys. Raise the versions (Dockflare 6, Caddy 4, autoheal 3) and the hashes in `template_versions_match_their_text`. Update the scaffold tests that check the network sections, so that they also check each `name:`. Run a real `docker compose config` on a rendered template in a scratch stack with a unique name, and check the resolved network names. Verify with `cargo test -p holo-docker`. Commit: `feat(templates): name template networks with a holo_ prefix`.
-- [ ] 1.2 Add a short note to the README's template sections: the new versions name their networks `holo_<name>_internal`/`_egress`, and after `holo update` and `holo docker up`, remove the old `<stack>_<name>_internal`/`_egress` networks with `docker network rm`. Same commit as 1.1.
+- [x] 1.1 Add `name: "holo_<key>"` to every network in `dockflare.yml`, `caddy.yml` and `autoheal.yml`, keeping the keys. Raise the versions (Dockflare 6, Caddy 4, autoheal 3) and the hashes in `template_versions_match_their_text`. Update the scaffold tests that check the network sections, so that they also check each `name:`. Run a real `docker compose config` on a rendered template in a scratch stack with a unique name, and check the resolved network names. Verify with `cargo test -p holo-docker`. Commit: `feat(templates): name template networks with a holo_ prefix`.
+- [x] 1.2 Add a short note to the README's template sections: the new versions name their networks `holo_<name>_internal`/`_egress`, and after `holo update` and `holo docker up`, remove the old `<stack>_<name>_internal`/`_egress` networks with `docker network rm`. Same commit as 1.1.
 
 ## 2. Integration
 
