@@ -8,10 +8,10 @@ At its last step, `holo docker up` runs `docker image prune -a -f`. That removes
 
 - `holo docker up` no longer runs `docker image prune -a -f`.
 - Instead, `up` notes the images of the stack's own service containers right before `docker compose up -d`, and the images of all the project's containers after it. An image used before and not after is a candidate.
-- holo removes a candidate only when it has no tag left, or its only tag is the plain tag the stack used it by and that tag still resolves to it, no container on the host mounts an image, and no container's image reference resolves to it. Any other tag keeps it, so an operator keeps an image by tagging it once more. A locally built image whose only tag is the stack's old one is removed, as the old prune removed it. holo removes with `docker image rm --no-prune <id>`, without force, so Docker also refuses an image that any container uses, and keeps parent images.
-- These commands get the same Docker environment as `docker compose`, such as a `DOCKER_HOST` stored with `holo env`. holo removes no image when the stack's `.env` may choose another daemon.
+- holo removes a candidate when it has no tag left, which is the common case after a pull. A candidate with one tag goes only when it is the plain tag the stack used, that tag still resolves to it, and no service in the stack's configuration still names it (a service scaled to zero, for example). Any other tag keeps it, so an operator keeps an image by tagging it once more. A locally built image whose only tag is the stack's old one is removed, as the old prune removed it. holo removes nothing while a container on the host has an image mount, which Docker's containerd store does not check on removal.
+- holo removes with `docker image rm --no-prune <id>`, without force, so Docker also refuses an image that any container uses, whoever owns it, and keeps parent images. These commands get the same Docker environment as `docker compose`.
 - holo logs each removed image at `info` by its short ID, never by its reference, which may hold an interpolated value.
-- When in doubt, holo keeps the images: the configuration cannot be read, another directory shares the project name, a listing fails or is incomplete. These cases warn or log and never fail `up`. Before this change, a failed prune failed `up`.
+- When in doubt, holo keeps the images: the configuration cannot be read, another directory shares the project name, a listing or lookup fails or is incomplete. These cases warn or log and never fail `up`. Before this change, a failed prune failed `up`.
 - `holo docker down` stays the same: it removes no image.
 - No new command, option, preference or generated file. This was the maintainer's decision: there is no switch back to the host-wide prune.
 
@@ -19,7 +19,7 @@ Non-goals:
 
 - Removing images that an earlier `up` replaced, or that are left from before this release. holo only removes what one `up` replaced.
 - Removing images with another tag, or with a digest reference among their tags.
-- Removing images on a daemon that the stack's `.env` chooses.
+- Seeing needs Docker cannot show: a stack that is down without containers, a service in an inactive profile or a Dockerfile that names a local image.
 - Guarding against other machines that drive the same daemon, or against changes someone makes by hand while `up` runs.
 - Pruning build cache, volumes or networks.
 - A preference to choose between the stack, host-wide and no pruning.
