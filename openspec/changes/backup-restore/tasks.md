@@ -43,8 +43,8 @@ Commit: `feat(config): add the backup_dir preference`
 
 Commit: `feat(update): refuse to update while a backup or restore runs`
 
-- [ ] 4.1 `holo-config`: a public guard over `backup.lock` next to the config file, with `File::try_lock` and `O_CLOEXEC`. It fails with "a backup or restore is running".
-- [ ] 4.2 `holo-update`: `holo update` takes it for its whole run, and so does the hand-off binary. `--check` doesn't take it.
+- [x] 4.1 `holo-config`: a public guard over `backup.lock` next to the config file, with `File::try_lock` and `O_CLOEXEC`. It fails with "a backup or restore is running".
+- [x] 4.2 `holo-update`: `holo update` takes it for its whole run, and so does the hand-off binary. `--check` doesn't take it.
 
   Verify: `update.rs` tests that hold the lock: `holo update` fails and installs nothing, `--check` works, and a hand-off while the update holds the lock still finishes.
 

@@ -10,11 +10,37 @@
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use holo_log::note;
 use rustix::fs::{Mode, OFlags};
 
 use crate::save;
+
+/// Exclusive lock shared by backups, restores, and updates.
+#[derive(Debug)]
+pub struct BackupLock {
+    _file: File,
+}
+
+impl BackupLock {
+    /// Locks `backup.lock` next to the configuration file.
+    ///
+    /// # Errors
+    ///
+    /// Returns immediately if another operation holds the lock, or if
+    /// the lock file cannot be opened or locked.
+    pub fn take(config: &Path) -> Result<Self> {
+        let path = config.with_file_name("backup.lock");
+        let file = open(&path)?;
+        match file.try_lock() {
+            Ok(()) => Ok(Self { _file: file }),
+            Err(TryLockError::WouldBlock) => bail!("a backup or restore is running"),
+            Err(TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("failed to lock {}", path.display()))
+            }
+        }
+    }
+}
 
 /// Holds the lock until it is dropped.
 #[derive(Debug)]

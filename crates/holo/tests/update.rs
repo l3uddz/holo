@@ -36,7 +36,17 @@ const TOKEN: &str = "ghp_example123";
 
 /// Tests that replace holo's own binary, each with its own copy.
 const COPIES: &[&str] = &[
-    "newer", "direct", "token", "bad", "readonly", "swapped", "handoff", "resumed", "noexec",
+    "newer",
+    "direct",
+    "token",
+    "bad",
+    "readonly",
+    "swapped",
+    "handoff",
+    "resumed",
+    "noexec",
+    "locked-update",
+    "lock-handoff",
 ];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
@@ -1419,6 +1429,49 @@ fn one_stack_failing_leaves_the_others_updated() {
 
 fn header_of_old(service: &str) -> String {
     old(service).lines().next().unwrap().to_owned()
+}
+
+#[test]
+fn a_backup_lock_blocks_install_but_allows_update_check() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(NEWER);
+    let lock = fs::File::create(fx.tmp.path().join("backup.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let holo = copy("locked-update");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("a backup or restore is running"));
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+    assert_eq!(fs::read(&holo).unwrap(), original());
+    fx.holo_at(&holo)
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+}
+
+#[test]
+fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
+    let fx = Fixture::new();
+    // A script stands in for a newer release, then runs the installed
+    // version in resume mode so it takes the same lock through holo.
+    let script = format!("#!/bin/sh\nHOLO_UPDATE_HANDOFF={VERSION} exec \"$RESUME\" \"$@\"\n");
+    fx.github.publish(
+        "l3uddz/holo",
+        NEWER,
+        "holo",
+        &[("holo", script.as_bytes())],
+        Sums::Good,
+        false,
+    );
+    fx.holo_at(&copy("lock-handoff"))
+        .arg("update")
+        .env("RESUME", assert_cmd::cargo::cargo_bin!("holo"))
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("finishing the update"));
 }
 
 // ---------------------------------------------------------------- hand-off
