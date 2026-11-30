@@ -569,6 +569,27 @@ fn up_deletes_the_record_of_a_removed_service_after_the_start() {
 }
 
 #[test]
+fn a_new_empty_stack_does_not_stop_the_delete_of_another_stacks_record() {
+    let fx = Fixture::new();
+    for group in ["core", "app"] {
+        fs::create_dir_all(fx.path("tools").join(group)).unwrap();
+    }
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(fx.path("tools"))
+        .assert()
+        .success();
+    fx.record(marked("old", "media", "tv"));
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("deleted DNS record tv.example.com of tv"),
+        "{stderr}"
+    );
+    assert_eq!(fx.dns_requests("DELETE").len(), 1);
+}
+
+#[test]
 fn up_keeps_records_of_other_stacks_hosts_and_shapes() {
     let fx = Fixture::new();
     fx.record(marked("a", "other", "tv"));
@@ -1067,6 +1088,26 @@ fn down_of_an_empty_stack_deletes_nothing() {
         stderr.contains("the stack has no service or cannot be read"),
         "{stderr}"
     );
+}
+
+#[test]
+fn down_of_a_stack_without_services_deletes_its_stale_records() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    for service in ["plex", "web"] {
+        fs::remove_dir_all(fx.path("media/app").join(service)).unwrap();
+    }
+    fx.resolve("media", &[]);
+    let (ok, stderr) = run(fx
+        .holo_in("nowhere")
+        .args(["docker", "down", "--dir"])
+        .arg(fx.path("media")));
+    assert!(ok, "{stderr}");
+    assert!(
+        stderr.contains("deleted DNS record plex.example.com of plex"),
+        "{stderr}"
+    );
+    assert_eq!(fx.dns_requests("DELETE").len(), 1);
 }
 
 #[test]

@@ -7,8 +7,8 @@
 
 ## 2. Empty stacks
 
-- [ ] 2.1 Add `Stack::has_group_dir` and `Stack::is_stack` in `stack.rs`. Use `is_stack` in `holo stack add`. Make `stacks::readable_services` return an empty list for a stack with a group directory and no services. Add unit tests: an empty `app/` is readable, an empty root is not, a broken link in a group is still unreadable, and `stack add` accepts an empty stack and refuses a plain folder. Commit: `feat(stack): count a stack with no services yet`.
-- [ ] 2.2 Add an end-to-end test in `crates/holo/tests/dns.rs`: a registered stack with only empty `core/` and `app/` no longer blocks the delete of a stale record of another stack. Same commit as 2.1.
+- [x] 2.1 Add `Stack::has_group_dir` and `Stack::is_stack` in `stack.rs`. Use `is_stack` in `holo stack add`. Make `stacks::readable_services` return an empty list for a stack with a group directory and no services. Add unit tests: an empty `app/` is readable, an empty root is not, a broken link in a group is still unreadable, and `stack add` accepts an empty stack and refuses a plain folder. Commit: `feat(stack): count a stack with no services yet`.
+- [x] 2.2 Add an end-to-end test in `crates/holo/tests/dns.rs`: a registered stack with only empty `core/` and `app/` no longer blocks the delete of a stale record of another stack. Same commit as 2.1.
 - [ ] 2.3 In the `Up` arm of `holo_docker::run`, before `Deployment::new`, make `holo docker up` log the note that the stack has no services, naming `holo docker down`, and run no `docker` command for a stack with no services and no base `compose.yml`. Add end-to-end tests in `cli.rs`: `up --stack media` on an empty stack runs no `docker`, and `up --all` deploys the other stack and exits with success. A stack with all services disabled still runs `docker compose up`. Commit: `fix(docker): skip up for a stack with no services`.
 
 ## 3. `holo stack new`

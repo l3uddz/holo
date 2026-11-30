@@ -96,9 +96,9 @@ fn dir_name(path: &Path) -> String {
 }
 
 /// The service directory names of the stack at `path`, read strictly. A
-/// stack that is missing, has an entry holo cannot read, or has neither a
-/// service nor a base `compose.yml`, such as an empty mount point, cannot
-/// be read. A directory in `core` or `app` counts also without its
+/// stack that is missing, has an entry holo cannot read, or has no service,
+/// no group directory and no base `compose.yml`, such as an empty mount
+/// point, cannot be read. A directory in `core` or `app` counts also without its
 /// `compose.yml`, such as one that is being restored.
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let stack = Stack::locate(Some(path), path).map_err(drop)?;
@@ -153,10 +153,11 @@ fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
 }
 
 /// The service directory names of `stack`, or `None` when it cannot be read
-/// strictly or is empty.
+/// strictly or is not a stack, such as an empty mount point. A new stack
+/// with only its group directories has none.
 pub(crate) fn readable_services(stack: &Stack) -> Option<Vec<String>> {
     let services = stack.services_strictly().ok()?;
-    if services.is_empty() && !stack.has_base_file() {
+    if services.is_empty() && !stack.is_stack() {
         return None;
     }
     Some(
@@ -211,9 +212,8 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
 fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
     let stack = Stack::locate(Some(&clean(&logical_cwd()?.join(dir))), dir)?;
     ensure!(
-        stack.has_base_file() || !stack.services()?.is_empty(),
-        "{} is not a stack: it has no core/<service>/compose.yml, app/<service>/compose.yml \
-         or compose.yml",
+        stack.is_stack(),
+        "{} is not a stack: it has no core/ or app/ folder and no compose.yml",
         stack.root().display()
     );
 
@@ -383,6 +383,38 @@ mod tests {
         let tmp = tree(&["s/app/web"]);
         std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app/plex")).unwrap();
         assert_eq!(unfinished_services(&located(&tmp, "s")), None);
+    }
+
+    #[test]
+    fn a_new_stack_with_only_group_directories_is_readable() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("s/app")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "s")), Some(Vec::new()));
+        assert_eq!(
+            unfinished_services(&located(&tmp, "s")),
+            Some(BTreeSet::new())
+        );
+        // An empty root, such as a mount point that is down, is not.
+        fs::create_dir_all(tmp.path().join("empty")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "empty")), None);
+    }
+
+    #[test]
+    fn a_group_directory_link_to_nothing_is_not_a_stack() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("s")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "s")), None);
+    }
+
+    #[test]
+    fn registry_reads_a_new_stack_as_one_without_services() {
+        let tmp = tree(&["here/app/web"]);
+        fs::create_dir_all(tmp.path().join("media/core")).unwrap();
+        fs::create_dir_all(tmp.path().join("media/app")).unwrap();
+        let config = config_with(&tmp, &[("here", "here"), ("media", "media")]);
+        let found = registry(&config, &located(&tmp, "here"), "here");
+        assert_eq!(found.elsewhere, Ok(BTreeMap::new()));
     }
 
     #[test]

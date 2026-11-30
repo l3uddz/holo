@@ -1288,6 +1288,14 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .failure()
         .stderr(predicate::str::contains("is not a stack"));
 
+    // A new stack with only its group folders counts.
+    fs::create_dir_all(fx.path("media/app")).unwrap();
+    fx.holo()
+        .args(["stack", "add", "../media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("registered stack `media`"));
+
     fx.holo().args(["stack", "rm", "second"]).assert().success();
     fx.holo()
         .args(["stack", "rm", "second"])
