@@ -78,11 +78,11 @@ Right before `up -d`, holo SHALL note the image ID and reference of each service
 - **WHEN** the user runs `holo docker up`
 - **THEN** right before `docker compose … up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`, then `docker container inspect` with the IDs it printed
 
-#### Scenario: Docker host from holo env
+#### Scenario: Same environment as Compose
 
-- **GIVEN** `holo env` stores `DOCKER_HOST`
+- **GIVEN** `holo env` stores a variable
 - **WHEN** the user runs `holo docker up`
-- **THEN** every `docker ps`, `docker container inspect`, `docker image inspect` and `docker image rm` of this step gets the same `DOCKER_HOST` as `docker compose`
+- **THEN** every `docker ps`, `docker container inspect`, `docker image inspect` and `docker image rm` of this step gets that variable and the `HOLO_*` variables, as `docker compose` does
 
 #### Scenario: Project of another directory
 
