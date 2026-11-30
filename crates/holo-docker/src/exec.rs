@@ -1,7 +1,7 @@
 //! Running external programs (`docker`) from the stack root.
 
 use std::fmt;
-use std::io::{self, ErrorKind, Write as _};
+use std::io::{self, BufRead, BufReader, ErrorKind, Write};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
@@ -49,27 +49,50 @@ impl Cmd {
         self
     }
 
-    /// Runs with inherited stderr, and stdout sent to holo's stderr: holo's
+    /// Runs, and shows the command's output on holo's stderr, each line
+    /// indented under the step that ran it as soon as it is complete. holo's
     /// stdout holds only command results, and `docker`'s output, such as
     /// that of `pull`, is not one.
     pub(crate) fn run(&self, dir: &Path) -> Result<()> {
+        self.run_to(dir, io::stderr())
+    }
+
+    /// [`Cmd::run`], writing the indented output to `out`. stdout and
+    /// stderr share one pipe, so their lines keep the order in which the
+    /// command wrote them.
+    fn run_to(&self, dir: &Path, out: impl Write) -> Result<()> {
+        let (reader, writer) = io::pipe().context("failed to create a pipe")?;
         let mut command = self.command(dir);
-        command.stdout(io::stderr());
+        command
+            .stdout(writer.try_clone().context("failed to create a pipe")?)
+            .stderr(writer);
         if self.stdin.is_some() {
             command.stdin(Stdio::piped());
         }
         let mut child = self.spawn(&mut command)?;
-        if let Some(input) = &self.stdin {
-            let mut pipe = child.stdin.take().context("child stdin was not piped")?;
-            pipe.write_all(input.as_bytes())
-                .with_context(|| format!("failed to write stdin to `{self}`"))?;
-        }
+        // The command holds the write ends; the reader sees the end of the
+        // pipe only once they are closed.
+        drop(command);
+        self.feed_stdin(&mut child)?;
+        copy_indented(BufReader::new(reader), out);
         let status = child
             .wait()
             .with_context(|| format!("failed to wait for `{self}`"))?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
             bail!("`{self}` failed ({status})");
+        }
+        Ok(())
+    }
+
+    /// Writes the input, a short token at most, and closes stdin. The input
+    /// fits in the pipe's buffer, so this does not wait for the child to
+    /// read.
+    fn feed_stdin(&self, child: &mut Child) -> Result<()> {
+        if let Some(input) = &self.stdin {
+            let mut pipe = child.stdin.take().context("child stdin was not piped")?;
+            pipe.write_all(input.as_bytes())
+                .with_context(|| format!("failed to write stdin to `{self}`"))?;
         }
         Ok(())
     }
@@ -115,6 +138,45 @@ impl Cmd {
     }
 }
 
+/// The indent of a command's output under its step.
+const INDENT: &[u8] = b"    ";
+
+/// Copies `input` to `output` line by line, each line indented, as soon as
+/// it is complete. A last line without a newline gets one. Bytes pass
+/// through unchanged. When `output` fails, the rest of `input` is still
+/// read, so the command never blocks on a full pipe.
+fn copy_indented(mut input: impl BufRead, mut output: impl Write) {
+    let mut line = Vec::new();
+    let mut writable = true;
+    loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(err) => {
+                debug!("stopped reading the command's output: {err}");
+                return;
+            }
+        }
+        if writable {
+            writable = write_indented(&mut output, &line).is_ok();
+        }
+    }
+}
+
+/// Writes one indented line with a single write, so no other line of
+/// holo's lands inside it.
+fn write_indented(output: &mut impl Write, line: &[u8]) -> io::Result<()> {
+    let mut indented = Vec::with_capacity(INDENT.len() + line.len() + 1);
+    indented.extend_from_slice(INDENT);
+    indented.extend_from_slice(line);
+    if !line.ends_with(b"\n") {
+        indented.push(b'\n');
+    }
+    output.write_all(&indented)?;
+    output.flush()
+}
+
 impl fmt::Display for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.program)?;
@@ -126,5 +188,79 @@ impl fmt::Display for Cmd {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+    use tempfile::TempDir;
+
+    fn indented(input: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        copy_indented(input, &mut out);
+        out
+    }
+
+    #[test]
+    fn indents_each_line() {
+        assert_eq!(indented(b"a\nb\n"), b"    a\n    b\n");
+        assert_eq!(indented(b""), b"");
+    }
+
+    #[test]
+    fn ends_a_last_line_without_a_newline() {
+        assert_eq!(indented(b"a\nb"), b"    a\n    b\n");
+    }
+
+    #[test]
+    fn keeps_bytes_that_are_not_utf8() {
+        assert_eq!(indented(b"\xff\xfe\n"), b"    \xff\xfe\n");
+    }
+
+    struct Failing;
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            Err(io::Error::from(ErrorKind::BrokenPipe))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failing_output_still_drains_the_input() {
+        let mut input = Cursor::new(b"a\nb\nc\n".to_vec());
+        copy_indented(&mut input, Failing);
+        assert_eq!(input.position(), 6);
+    }
+
+    fn run_sh(script: &str, stdin: Option<&str>) -> (Result<()>, String) {
+        let tmp = TempDir::new().unwrap();
+        let mut cmd = Cmd::new("sh", ["-c", script]);
+        if let Some(input) = stdin {
+            cmd = cmd.stdin(input.to_owned());
+        }
+        let mut out = Vec::new();
+        let result = cmd.run_to(tmp.path(), &mut out);
+        (result, String::from_utf8(out).unwrap())
+    }
+
+    #[test]
+    fn run_keeps_the_order_of_stdout_and_stderr() {
+        let (result, out) = run_sh("echo one; echo two >&2; echo three", None);
+        result.unwrap();
+        assert_eq!(out, "    one\n    two\n    three\n");
+    }
+
+    #[test]
+    fn run_passes_stdin_and_reports_a_failure() {
+        let (result, out) = run_sh("cat; exit 3", Some("token\n"));
+        assert_eq!(out, "    token\n");
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("failed"), "{err:#}");
     }
 }

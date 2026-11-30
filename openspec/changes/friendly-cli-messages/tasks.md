@@ -34,17 +34,17 @@ Verify: `mise run lint` passes, and fails on a plain `info!` added as a trial an
 
 ## 3. Command output — `feat(docker): indent the output of docker under its step`
 
-- [ ] 3.1 In `crates/holo-docker/src/exec.rs`, make `Cmd::run` give the child one pipe for stdout and stderr, and copy it to stderr through `copy_indented`, as design §4 describes:
+- [x] 3.1 In `crates/holo-docker/src/exec.rs`, make `Cmd::run` give the child one pipe for stdout and stderr, and copy it to stderr through `copy_indented`, as design §4 describes:
   - drop the `Command` after the spawn;
   - write and close `stdin`, then copy until the end of the pipe, then wait;
   - keep draining when stderr fails.
-- [ ] 3.2 Unit tests of `copy_indented`:
+- [x] 3.2 Unit tests of `copy_indented`:
   - each line indented;
   - a last line without a newline;
   - non-UTF-8 bytes kept;
   - a failing writer still drains the input;
   - `Cmd::run` with `sh` keeps the order of lines that it writes to stdout and stderr in turn.
-- [ ] 3.3 End-to-end tests in `crates/holo/tests/cli.rs`:
+- [x] 3.3 End-to-end tests in `crates/holo/tests/cli.rs`:
   - "Output below the step": `→ pulling images`, then `    Pulled`;
   - "Live output": a fake `docker` prints a line on `pull`, then waits for a file. The test sees the indented line on holo's stderr while `docker` runs, then creates the file. Every wait has a timeout.
   - `docker login`'s stdin still arrives (the existing GHCR test);

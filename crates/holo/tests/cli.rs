@@ -121,6 +121,21 @@ echo "Cannot connect to the Docker daemon" >&2
 exit 1
 "#;
 
+/// Fake `docker` whose `pull` prints `first`, waits for the test's `go`
+/// file (30 seconds at most), then prints `second` on stderr. Every other
+/// command goes to [`FAKE_DOCKER`].
+const SLOW_PULL_DOCKER: &str = r#"#!/bin/sh
+case "$*" in
+  *" pull")
+    echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+    echo first
+    i=0
+    while [ ! -e "$HOLO_TEST_DIR/go" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    echo second >&2 ;;
+  *) exec "$(dirname "$0")/../default/docker" "$@" ;;
+esac
+"#;
+
 /// `PATH` directories of fake programs, by name.
 const BINS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -139,6 +154,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("failing-pull", &[("docker", FAILING_DOCKER)]),
     ("ingress", &[("docker", INGRESS_DOCKER)]),
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
+    ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
     (
         "override",
         &[
@@ -502,8 +518,8 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::contains(
             "\n· GHCR_TOKEN not set; skipping GHCR login\n",
         ))
-        .stderr(predicate::str::contains("\n→ pulling images\n"))
-        .stderr(predicate::str::contains("Pulled"))
+        // docker's output sits under the step that ran it.
+        .stderr(predicate::str::contains("\n→ pulling images\n    Pulled\n"))
         .stderr(predicate::str::ends_with("\n✓ stack is up\n"));
     assert_eq!(
         fx.read("docker.log"),
@@ -628,6 +644,33 @@ fn docker_up_stops_when_a_command_fails() {
         "{stderr}"
     );
     assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
+fn docker_output_streams_under_its_step() {
+    let fx = Fixture::new().with_bin("slow-pull");
+    let mut up = fx.spawn(&["docker", "up"], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    // The first line shows while `docker` still runs.
+    up.wait_for("\n→ pulling images\n    first\n", deadline);
+    assert!(!up.stderr().contains("second"), "{}", up.stderr());
+    fx.write("go", "");
+    let (success, stderr) = up.finish(deadline);
+    assert!(success, "{stderr}");
+    assert!(
+        stderr.contains("\n→ pulling images\n    first\n    second\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn quiet_still_shows_docker_output_indented() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["-q", "docker", "up"])
+        .assert()
+        .success()
+        .stderr("    Pulled\n");
 }
 
 #[test]
