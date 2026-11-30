@@ -15,6 +15,7 @@
 - Under the lock, holo reads the file again, applies its one change to what it read, writes the result, and only then releases the lock. A change that another command made after this one started is kept. Concurrent commands run one after another.
 - A command checks its change against the file it read under the lock. For example, two `holo stack add` runs that register the same name at once: one succeeds, and the other fails because the name is already registered.
 - When another holo command holds the lock, holo logs at `info` that it waits, then waits until the lock is free.
+- A change that changes nothing, such as `holo config unset` of a key that is not set, writes no file, as today. An invalid argument fails before holo takes the lock.
 - `config.toml` gets the same safe save as `env.toml`:
   - a new temporary file with a unique name, `.config.toml.<pid>.<n>.tmp`, created so that it never opens an existing file or follows a link;
   - written and synced to disk, then renamed over the config file;
