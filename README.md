@@ -549,9 +549,7 @@ this only when all of these hold:
 
 - `public_domain` and `public_ip` are set;
 - a Cloudflare API token is available, from `CLOUDFLARE_API_TOKEN` in holo's
-  environment or from `holo env set CLOUDFLARE_API_TOKEN`, with
-  `Zone: Zone: Read` and `Zone: DNS: Edit` (see the token under
-  [Reaching the UI through the tunnel](#reaching-the-ui-through-the-tunnel));
+  environment or from `holo env set CLOUDFLARE_API_TOKEN`;
 - the stack directory name uses only ASCII letters, digits, `.`, `_` and
   `-`, and no other registered stack has that directory name.
 
@@ -559,6 +557,12 @@ Otherwise holo sends no request to Cloudflare. When a stack with direct
 routes misses `public_ip` or the token, `up` logs one line that says what is
 missing. Other commands, such as `holo docker config`, `disable` and
 `access`, never change DNS records.
+
+For DNS records, the token needs `Zone: Zone: Read` and `Zone: DNS: Edit`
+(see the token under
+[Reaching the UI through the tunnel](#reaching-the-ui-through-the-tunnel)).
+holo learns that a permission is missing only from Cloudflare's answer, and
+then warns.
 
 **What holo creates.** For each direct route, a DNS-only record with an
 automatic TTL from `<service>.<public_domain>` to `public_ip`: an `A` record
@@ -580,8 +584,10 @@ service name. This marker is how holo knows its own records.
   `<service>.<public_domain>`, and it points at `public_ip`.
 
 holo reads the record again right before the delete, and keeps it if it
-changed. It never changes a record, and never deletes a record without its
-marker, of another stack, or of another host. A service with a Compose
+changed since the list. A change made in the moment between that read and
+the delete is not seen. holo never changes a record, and never deletes a
+record that lacks its marker, has another stack's marker, or points at
+another address. A service with a Compose
 profile that is not active still counts as direct, so its record stays.
 `up` deletes the records of removed and disabled services after
 `docker compose up -d` succeeds. `down` keeps the records of direct
