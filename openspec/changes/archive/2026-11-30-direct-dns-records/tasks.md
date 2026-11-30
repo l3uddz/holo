@@ -108,8 +108,8 @@
 
 ## 7. Specs and checks — `docs(openspec): archive direct-dns-records`
 
-- [ ] 7.1 Sync the delta specs and archive the change; `openspec validate --all --strict`.
-- [ ] 7.2 `mise run ci`.
+- [x] 7.1 Sync the delta specs and archive the change; `openspec validate --all --strict`.
+- [x] 7.2 `mise run ci`.
 - [ ] 7.3 Live check on the test server, with a throwaway stack and hostname:
   - create, and keep;
   - switch to the tunnel and back;

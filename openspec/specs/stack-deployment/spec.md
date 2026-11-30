@@ -31,6 +31,13 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
 - **WHEN** `docker compose pull` fails
 - **THEN** holo stops, runs no later step, and exits with a failure code
 
+#### Scenario: Deploy with DNS records
+
+- **GIVEN** a stack with a direct route, a stored token, and `public_ip` set
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo runs `docker compose … --profile * config --format json` after the `docker network` commands
+- **AND** holo creates the record before `docker compose … pull`
+
 ### Requirement: Docker output on stderr
 
 holo SHALL send the output of the `docker` commands it runs to deploy, stop or check a stack to stderr, so that stdout holds only command results.
@@ -43,21 +50,27 @@ holo SHALL send the output of the `docker` commands it runs to deploy, stop or c
 
 ### Requirement: Host checks are optional on up
 
-When `up` cannot read the resolved configuration in step 2, holo SHALL warn, skip the network check and the bind-mount paths, and continue with step 3. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.
+When `up` cannot read the resolved configuration, holo SHALL warn, skip the network check, the bind-mount paths, and the DNS records, and continue with the network. A base file with default network settings, or a bind-mount path that holo cannot create, SHALL still stop `up`.
 
 #### Scenario: Configuration cannot be read
 
 - **WHEN** `docker compose config --format json` fails during `up`
-- **THEN** holo warns that it skips the host checks, and still creates the network, pulls, and starts the stack
+- **THEN** holo warns that it skips the host checks, sends no Cloudflare request, and still creates the network, pulls, and starts the stack
 
 ### Requirement: Stop with down
 
-`holo docker down` SHALL generate the Compose files, then run `docker compose … down --remove-orphans`. It SHALL keep the `docker_network` network, because other stacks and containers may use it.
+`holo docker down` SHALL generate the Compose files, then run `docker compose … down --remove-orphans`. When it manages DNS records, it SHALL first run `docker compose … --profile * config --format json`, and write no ingress file. It SHALL keep the `docker_network` network, because other stacks and containers may use it.
 
 #### Scenario: Down keeps the network
 
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo removes the stack's containers and runs no `docker network` command
+
+#### Scenario: Down without DNS records
+
+- **GIVEN** `public_ip` is not set
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo runs the same `docker` commands as before, and no `docker compose … config --format json`
 
 ### Requirement: Validate with config
 

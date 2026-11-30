@@ -44,7 +44,7 @@ holo SHALL take the token from `CLOUDFLARE_API_TOKEN` in its environment when no
 - **GIVEN** no token is available
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com`
 - **THEN** holo fails with an error that names `holo env set CLOUDFLARE_API_TOKEN`
-- **AND** the error names the permissions `Zone: Zone: Read`, `Zone: Access: Apps and Policies: Read`, `Account: Access: Apps and Policies: Edit`, and `Account: Access: Organizations, Identity Providers, and Groups: Read`
+- **AND** the error names the permissions `Zone: Zone: Read`, `Zone: DNS: Edit`, `Zone: Access: Apps and Policies: Read`, `Account: Access: Apps and Policies: Edit`, and `Account: Access: Organizations, Identity Providers, and Groups: Read`
 
 ### Requirement: The Cloudflare token stays private
 
