@@ -233,6 +233,7 @@ impl Fixture {
             tmp,
             bin: "default",
         };
+        fs::create_dir_all(fixture.path("elsewhere")).unwrap();
         for service in ["core/redis", "core/cloudflared", "app/plex"] {
             fixture.write(&format!("stack/{service}/compose.yml"), "services: {}\n");
         }
@@ -272,8 +273,9 @@ impl Fixture {
         fs::read_to_string(self.path(relative)).unwrap()
     }
 
-    /// `holo` run from the stack root in a clean environment: the fake
-    /// programs and system directories on `PATH`, and a fixture config file.
+    /// `holo` run from an empty folder outside every stack, in a clean
+    /// environment: the fake programs and system directories on `PATH`, and
+    /// a fixture config file.
     fn holo(&self) -> Command {
         Command::from_std(self.std_holo())
     }
@@ -281,7 +283,7 @@ impl Fixture {
     /// [`Fixture::holo`] as a standard command, which can be spawned.
     fn std_holo(&self) -> std::process::Command {
         let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.path("stack"))
+        cmd.current_dir(self.path("elsewhere"))
             .env_clear()
             .env("PATH", path_with(&bins().join(self.bin)))
             .env("HOLO_TEST_DIR", self.tmp.path())
@@ -650,9 +652,9 @@ fn docker_up_honours_a_data_dir_override_from_the_environment() {
 fn docker_works_in_a_stack_without_services() {
     let fx = Fixture::new();
     fx.write("bare/compose.yml", "services: {}\n");
+    fx.register("bare");
     fx.holo()
-        .current_dir(fx.path("bare"))
-        .args(["docker", "config"])
+        .args(["docker", "config", "bare"])
         .assert()
         .success();
     assert_eq!(
@@ -722,28 +724,26 @@ fn docker_down_removes_orphans() {
 }
 
 #[test]
-fn docker_finds_the_stack_from_a_service_dir_or_dir_flag() {
+fn docker_never_reads_the_current_folder() {
     let fx = Fixture::unregistered();
     fx.holo()
         .current_dir(fx.path("stack/core/redis"))
         .args(["docker", "ls"])
         .assert()
-        .success()
-        .stdout(predicate::str::contains("core/redis"));
-    fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "ls"])
-        .assert()
         .failure()
-        .stderr(predicate::str::contains("no stack found"))
         .stderr(predicate::str::contains(
-            "create a stack with `holo stack new <name>` or register one with `holo stack add <dir>`",
+            "no stacks are registered; create one with `holo stack new <name>` or register one \
+             with `holo stack add <name>`",
         ));
-    fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "--dir", "stack", "ls"])
-        .assert()
-        .success();
+    for removed in [
+        &["docker", "--dir", "stack", "ls"][..],
+        &["docker", "ls", "--stack", "stack"],
+        &["docker", "-s", "stack", "ls"],
+        &["docker", "up", "--all"],
+    ] {
+        fx.holo().args(removed).assert().failure().code(2);
+    }
+    assert!(!fx.path("docker.log").exists());
 }
 
 #[test]
@@ -1128,7 +1128,7 @@ fn relative_config_path_is_saved_in_the_current_directory() {
         .args(["config", "set", "hostname", "box"])
         .assert()
         .success();
-    assert_eq!(fx.read("stack/holo.toml"), "hostname = \"box\"\n");
+    assert_eq!(fx.read("elsewhere/holo.toml"), "hostname = \"box\"\n");
 }
 
 #[test]
@@ -1342,32 +1342,32 @@ fn stack_add_ls_and_rm_manage_the_registry() {
 }
 
 #[test]
-fn docker_targets_registered_stacks_from_anywhere() {
+fn docker_takes_registered_stacks_as_words() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
-    let home = fx.tmp.path();
-
-    fx.holo()
-        .current_dir(home)
-        .args(["docker", "ls", "--stack", "second"])
-        .assert()
+    let ls = |stacks: &[&str]| {
+        let mut cmd = fx.holo();
+        cmd.args(["docker", "ls"]).args(stacks);
+        cmd.assert()
+    };
+    ls(&["second"]).success().stdout("enabled   core/web\n");
+    ls(&["second", "second"])
         .success()
         .stdout("enabled   core/web\n");
-    fx.holo()
-        .current_dir(home)
-        .args(["docker", "ls", "--all"])
-        .assert()
-        .success()
-        .stdout(
-            "enabled   second:core/web\nenabled   stack:core/cloudflared\n\
-             enabled   stack:core/redis\ndisabled  stack:app/plex\n",
-        );
-    fx.holo()
-        .current_dir(home)
-        .args(["docker", "ls"])
-        .assert()
+    ls(&[]).success().stdout(
+        "enabled   second/core/web\nenabled   stack/core/cloudflared\n\
+         enabled   stack/core/redis\ndisabled  stack/app/plex\n",
+    );
+    ls(&["stack", "second"]).success().stdout(
+        "enabled   stack/core/cloudflared\nenabled   stack/core/redis\n\
+         disabled  stack/app/plex\nenabled   second/core/web\n",
+    );
+    ls(&["second", "nosuch"])
         .failure()
-        .stderr(predicate::str::contains("registered: second, stack"));
+        .stdout("")
+        .stderr(predicate::str::contains(
+            "no stack named `nosuch` is registered (registered: second, stack)",
+        ));
 }
 
 #[test]
@@ -1375,8 +1375,7 @@ fn docker_up_all_deploys_each_registered_stack() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
     fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "up", "--all"])
+        .args(["docker", "up"])
         .assert()
         .success()
         .stderr(predicate::str::contains("stack second"))
@@ -1393,10 +1392,7 @@ fn docker_up_all_deploys_each_registered_stack() {
 
 /// `holo docker <command> <address>` run outside every stack.
 fn at_address(fx: &Fixture, command: &str, address: &str) -> assert_cmd::assert::Assert {
-    fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", command, address])
-        .assert()
+    fx.holo().args(["docker", command, address]).assert()
 }
 
 #[test]
@@ -1460,16 +1456,6 @@ fn a_stack_that_cannot_be_read_is_named_when_nothing_is_found() {
 }
 
 #[test]
-fn file_changing_commands_need_a_single_stack() {
-    let fx = Fixture::new();
-    with_two_registered_stacks(&fx);
-    fx.holo()
-        .args(["docker", "ls", "--all", "--stack", "second"])
-        .assert()
-        .failure();
-}
-
-#[test]
 fn docker_new_creates_a_service_that_holo_then_deploys() {
     let fx = Fixture::new();
     fx.holo()
@@ -1502,27 +1488,12 @@ fn docker_new_creates_a_service_that_holo_then_deploys() {
 }
 
 #[test]
-fn stack_options_conflict_even_at_different_levels() {
-    let fx = Fixture::new();
-    with_two_registered_stacks(&fx);
-    fx.holo()
-        .args(["docker", "--all", "config", "--dir", "."])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "only one of --dir, --stack and --all",
-        ));
-    assert!(!fx.path("stack/compose.auto.yml").exists());
-}
-
-#[test]
 fn up_all_stops_at_a_moved_stack_after_earlier_stacks() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
     fs::rename(fx.path("stack"), fx.path("moved")).unwrap();
     fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "config", "--all"])
+        .args(["docker", "config"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("registered stack `stack`"));
@@ -1673,12 +1644,12 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
         .assert()
         .success();
     fx.holo()
-        .args(["docker", "ls", "--stack", "media"])
+        .args(["docker", "ls", "media"])
         .assert()
         .success()
         .stdout("");
     fx.holo()
-        .args(["docker", "up", "--stack", "media"])
+        .args(["docker", "up", "media"])
         .assert()
         .success()
         .stderr(predicate::str::contains("the stack has no services"));
@@ -1686,10 +1657,12 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
     assert!(!fx.path("media/compose.auto.yml").exists());
 
     fx.holo()
-        .args(["docker", "up", "--all"])
+        .args(["docker", "up"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("the stack has no services"));
+        .stderr(predicate::str::contains(
+            "the stack has no services, so nothing starts; `holo docker down media` stops",
+        ));
     assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
 }
 
@@ -1697,8 +1670,9 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
 fn up_does_not_skip_an_empty_directory() {
     let fx = Fixture::new();
     fs::create_dir_all(fx.path("empty")).unwrap();
+    fx.register("empty");
     fx.holo()
-        .args(["docker", "up", "--dir", "../empty"])
+        .args(["docker", "up", "empty"])
         .assert()
         .stderr(predicate::str::contains("the stack has no services").not());
     assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
@@ -1709,10 +1683,8 @@ fn up_still_runs_compose_when_every_service_is_disabled() {
     let fx = Fixture::new();
     fx.write("off/app/web/compose.yml", "services: {}\n");
     fx.write("off/app/web/.disabled", "");
-    fx.holo()
-        .args(["docker", "up", "--dir", "../off"])
-        .assert()
-        .success();
+    fx.register("off");
+    fx.holo().args(["docker", "up", "off"]).assert().success();
     assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
 }
 
@@ -1774,12 +1746,12 @@ fn stacks_with_the_same_directory_name_cannot_both_register() {
 fn all_without_registered_stacks_explains_how_to_add_one() {
     let fx = Fixture::unregistered();
     fx.holo()
-        .args(["docker", "up", "--all"])
+        .args(["docker", "up"])
         .assert()
         .failure()
         .stderr(predicate::str::contains(
             "no stacks are registered; create one with `holo stack new <name>` or register one \
-             with `holo stack add <dir>`",
+             with `holo stack add <name>`",
         ));
     fx.holo()
         .args(["docker", "disable", "redis"])
@@ -1814,25 +1786,6 @@ fn a_service_directory_cannot_be_registered_as_a_stack() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("is a service of the stack at"));
-}
-
-#[test]
-fn a_bad_dir_is_reported_without_registry_hints() {
-    let fx = Fixture::unregistered();
-    fx.holo()
-        .args(["docker", "--dir", "missing", "ls"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("is not a directory"))
-        .stderr(predicate::str::contains("holo stack add").not());
-    fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "ls"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "use --dir, or create a stack with `holo stack new <name>`",
-        ));
 }
 
 /// A fixture whose fake `docker` resolves `services` as the configuration,
@@ -2257,7 +2210,6 @@ fn docker_new_creates_an_autoheal_service_and_logs_its_next_steps() {
 /// every stack.
 fn new_at(fx: &Fixture, target: &str, extra: &[&str]) -> assert_cmd::assert::Assert {
     fx.holo()
-        .current_dir(fx.tmp.path())
         .args(["docker", "new", target, "--image", "nginx:1.27"])
         .args(extra)
         .assert()
@@ -2483,7 +2435,7 @@ fn service_names_must_be_unique_across_registered_stacks() {
     fx.write("other/app/redis/compose.yml", "services: {}\n");
 
     fx.holo()
-        .args(["docker", "config"])
+        .args(["docker", "config", "stack"])
         .assert()
         .success()
         .stderr(predicate::str::contains(
@@ -2527,7 +2479,7 @@ fn duplicate_service_names_get_no_tunnel_route() {
         .assert()
         .success();
     fx.holo()
-        .args(["docker", "config"])
+        .args(["docker", "config", "stack"])
         .assert()
         .success()
         .stderr(predicate::str::contains("tunnel route").not());
@@ -3021,11 +2973,7 @@ fn a_failing_inspect_still_deploys() {
 fn every_stack_is_checked_for_the_docker_gid() {
     let fx = Fixture::new();
     with_two_registered_stacks(&fx);
-    fx.holo()
-        .current_dir(fx.tmp.path())
-        .args(["docker", "config", "--all"])
-        .assert()
-        .success();
+    fx.holo().args(["docker", "config"]).assert().success();
     assert_eq!(fx.read("docker.log").matches(INSPECT).count(), 2);
 }
 
@@ -3255,9 +3203,9 @@ fn override_refuses_bad_arguments_without_showing_them() {
     assert!(!fx.path(REDIS_LOCAL).exists());
     assert!(!fx.path("docker.log").exists());
 
-    // The arguments are checked before holo looks for the stack.
+    // The arguments are checked before holo looks for the service.
     fx.holo()
-        .args(["docker", "--dir", "missing", "override", "redis", "junk"])
+        .args(["docker", "override", "missing/redis", "junk"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("takes one service"))

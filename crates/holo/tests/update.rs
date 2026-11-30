@@ -1210,14 +1210,14 @@ fn update_rewrites_old_template_files() {
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(
-            "updated the dockflare template of main:core/dockflare from 0 to {}",
+            "updated the dockflare template of main/core/dockflare from 0 to {}",
             current()
         )))
         .stderr(predicate::str::contains(format!(
-            "updated the dockflare template of main:app/tunnel from 0 to {}",
+            "updated the dockflare template of main/app/tunnel from 0 to {}",
             current()
         )))
-        .stderr(predicate::str::contains("holo docker up --stack main"));
+        .stderr(predicate::str::contains("holo docker up main"));
     assert!(is_current(
         &root.join("core/dockflare/compose.yml"),
         "dockflare"
@@ -1236,7 +1236,7 @@ fn update_rewrites_old_template_files() {
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(
-            "main:core/dockflare: dockflare {} is up to date",
+            "main/core/dockflare: dockflare {} is up to date",
             current()
         )))
         .stderr(predicate::str::contains("holo docker up").not());
@@ -1258,7 +1258,7 @@ fn edited_template_files_need_force() {
         .arg("update")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("main:core/mine"))
+        .stderr(predicate::str::contains("main/core/mine"))
         .stderr(predicate::str::contains("changed by hand"))
         .stderr(predicate::str::contains("core/mine/compose.local.yml"))
         .stderr(predicate::str::contains(
@@ -1312,10 +1312,10 @@ fn check_lists_template_files() {
         rows,
         [
             vec!["holo", VERSION, "up to date"],
-            vec!["main:core/a-old", "dockflare 0", to.as_str()],
-            vec!["main:core/b-equal", equal.as_str(), "up to date"],
-            vec!["main:core/c-edited", "dockflare 0", "edited"],
-            vec!["main:core/d-unknown", "traefik 0", "unknown template"],
+            vec!["main/core/a-old", "dockflare 0", to.as_str()],
+            vec!["main/core/b-equal", equal.as_str(), "up to date"],
+            vec!["main/core/c-edited", "dockflare 0", "edited"],
+            vec!["main/core/d-unknown", "traefik 0", "unknown template"],
         ],
         "{stdout}"
     );
@@ -1336,14 +1336,14 @@ fn check_shows_an_edited_file_without_failing() {
         "main",
         &[("core/dockflare/compose.yml", &edited("dockflare"))],
     );
-    let width = "main:core/dockflare".len() + 2;
+    let width = "main/core/dockflare".len() + 2;
     fx.holo()
         .args(["update", "--check"])
         .assert()
         .success()
         .stdout(format!(
             "{:<width$}{VERSION:<13}up to date\n{:<width$}dockflare 0  edited\n",
-            "holo", "main:core/dockflare"
+            "holo", "main/core/dockflare"
         ));
 }
 
@@ -1357,7 +1357,7 @@ fn check_fails_for_a_malformed_header() {
         .args(["update", "--check"])
         .assert()
         .code(1)
-        .stdout(predicate::str::ends_with("main:core/dockflare  failed\n"))
+        .stdout(predicate::str::ends_with("main/core/dockflare  failed\n"))
         .stderr(predicate::str::contains("malformed holo-template header"))
         .stderr(predicate::str::contains("a$b").not());
     // Without --check, and even with --force, it is an error too.
@@ -1406,8 +1406,8 @@ fn one_stack_failing_leaves_the_others_updated() {
             "registered stack `alpha` is missing",
         ))
         .stderr(predicate::str::contains("templates of stack `beta`"))
-        .stderr(predicate::str::contains("holo docker up --stack beta").not())
-        .stderr(predicate::str::contains("holo docker up --stack gamma"));
+        .stderr(predicate::str::contains("holo docker up beta").not())
+        .stderr(predicate::str::contains("holo docker up gamma"));
     assert_eq!(
         header_of(&bad.join("core/fine/compose.yml")),
         header_of_old("fine")
@@ -1546,7 +1546,7 @@ fn only_managed_files_behind_links_fail() {
         .args(["update", "--check"])
         .assert()
         .code(1)
-        .stdout(predicate::str::ends_with("main:core/managed  failed\n"));
+        .stdout(predicate::str::ends_with("main/core/managed  failed\n"));
     fx.holo()
         .args(["update", "--force"])
         .assert()

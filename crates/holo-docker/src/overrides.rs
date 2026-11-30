@@ -228,7 +228,7 @@ impl Override<'_> {
 
     fn validated(&self) -> Result<()> {
         self.warn_if_disabled();
-        Deployment::new(self.stack, self.config).config()?;
+        Deployment::new(self.stack_name, self.stack, self.config).config()?;
         note!(
             "run `holo docker up {}` to apply the override of {}",
             self.stack_name,
@@ -280,7 +280,9 @@ impl Override<'_> {
         // Checking again writes the generated files for the file as it is
         // now, and tells whether the change caused the failure.
         step!("checking the stack again without the change");
-        let clean = Deployment::new(self.stack, self.config).config().is_ok();
+        let clean = Deployment::new(self.stack_name, self.stack, self.config)
+            .config()
+            .is_ok();
         Err(err.context(self.rolled_back(restored, clean)))
     }
 

@@ -74,7 +74,10 @@ impl Line {
 /// `public_ip`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Facts<'a> {
+    /// The stack's directory name, which the markers hold.
     pub(crate) stack: &'a str,
+    /// The stack's registered name, for hints.
+    pub(crate) registered: &'a str,
     pub(crate) domain: &'a str,
     pub(crate) ip: IpAddr,
 }
@@ -172,7 +175,7 @@ pub(crate) fn create(
         lines.extend(
             counting
                 .iter()
-                .map(|record| elsewhere(service, hostname, record)),
+                .map(|record| elsewhere(service, hostname, record, facts.registered)),
         );
         return Create {
             marker: None,
@@ -222,7 +225,7 @@ fn pointing_here(service: &str, hostname: &str, here: &Record, counting: &[&Reco
 }
 
 /// The warning for a record at a direct route's name that points elsewhere.
-fn elsewhere(service: &str, hostname: &str, record: &Record) -> Line {
+fn elsewhere(service: &str, hostname: &str, record: &Record, registered: &str) -> Line {
     let mut text = format!(
         "{service}: {hostname} points elsewhere (a {} record), so the direct route may not \
          reach this host; holo leaves the record",
@@ -234,9 +237,11 @@ fn elsewhere(service: &str, hostname: &str, record: &Record) -> Line {
             .to_ascii_lowercase()
             .ends_with(".cfargotunnel.com")
     {
-        text.push_str(
+        // Writing to a String cannot fail.
+        let _ = write!(
+            text,
             "; if it is Dockflare's record from a tunnel route, delete the rule in Dockflare or \
-             wait for its grace period, then run `holo docker up` again",
+             wait for its grace period, then run `holo docker up {registered}` again"
         );
     }
     Line::warn(text)
@@ -562,6 +567,7 @@ mod tests {
     fn facts() -> Facts<'static> {
         Facts {
             stack: "media",
+            registered: "media",
             domain: "example.com",
             ip: IP.parse().unwrap(),
         }

@@ -24,7 +24,7 @@ pub(crate) fn services_elsewhere(config: &Config, stack: &Stack) -> BTreeMap<Str
         if path.canonicalize().ok() == here && here.is_some() {
             continue;
         }
-        let services = Stack::locate(Some(path), path).and_then(|other| other.services());
+        let services = Stack::open(path).and_then(|other| other.services());
         match services {
             Ok(services) => {
                 for service in services {
@@ -102,7 +102,7 @@ fn dir_name(path: &Path) -> String {
 /// point, cannot be read. A directory in `core` or `app` counts also without its
 /// `compose.yml`, such as one that is being restored.
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
-    let stack = Stack::locate(Some(path), path).map_err(drop)?;
+    let stack = Stack::open(path).map_err(drop)?;
     let mut names = readable_services(&stack).ok_or(())?;
     names.extend(group_dirs(stack.root())?.into_iter().map(|(name, _)| name));
     Ok(names)
@@ -348,7 +348,7 @@ fn bare_name(target: &str) -> Option<&str> {
 
 fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
     let path = add_target(config, target)?;
-    let stack = Stack::locate(Some(&path), &path)?;
+    let stack = Stack::open(&path)?;
     ensure!(
         stack.is_stack(),
         "{} is not a stack: it has no core/ or app/ folder and no compose.yml",
@@ -381,7 +381,7 @@ fn enclosing_stack(path: &Path) -> Option<&Path> {
         .iter()
         .any(|g| group.file_name() == Some(g.as_str().as_ref()));
     let root = group.parent()?;
-    let stack = Stack::locate(Some(root), root).ok()?;
+    let stack = Stack::open(root).ok()?;
     (is_group && !stack.services().ok()?.is_empty()).then_some(root)
 }
 
@@ -429,7 +429,7 @@ mod tests {
     }
 
     fn located(tmp: &TempDir, path: &str) -> Stack {
-        Stack::locate(Some(&tmp.path().join(path)), tmp.path()).unwrap()
+        Stack::open(&tmp.path().join(path)).unwrap()
     }
 
     #[test]
@@ -668,7 +668,7 @@ mod tests {
             .add_stack("there", &tmp.path().join("there"))
             .unwrap();
         config.add_stack("gone", &tmp.path().join("gone")).unwrap();
-        let here = Stack::locate(Some(&tmp.path().join("here")), tmp.path()).unwrap();
+        let here = Stack::open(&tmp.path().join("here")).unwrap();
 
         let names = services_elsewhere(&config, &here);
 

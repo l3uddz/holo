@@ -28,7 +28,7 @@ pub struct TemplateReport {
 /// services couldn't be listed.
 #[derive(Debug)]
 pub struct TemplateService {
-    /// `<stack>:<group>/<name>`, or `<stack>` for a stack that failed.
+    /// `<stack>/<group>/<name>`, or `<stack>` for a stack that failed.
     pub id: String,
     /// The template and version its header records; `None` when it failed.
     pub current: Option<(String, u32)>,
@@ -98,7 +98,7 @@ struct Mode {
 }
 
 fn update_stack(name: &str, path: &Path, mode: Mode, report: &mut TemplateReport) {
-    let services = Stack::locate(Some(path), path).and_then(|stack| stack.services_strictly());
+    let services = Stack::open(path).and_then(|stack| stack.services_strictly());
     let services = match services {
         Ok(services) => services,
         Err(err) => {
@@ -118,13 +118,13 @@ fn update_stack(name: &str, path: &Path, mode: Mode, report: &mut TemplateReport
         report.services.push(row);
     }
     if changed {
-        note!("run `holo docker up --stack {name}` to deploy the updated templates");
+        note!("run `holo docker up {name}` to deploy the updated templates");
     }
 }
 
 /// The row of one service, or `None` when its file isn't managed.
 fn update_service(stack: &str, service: &Service, mode: Mode) -> Option<TemplateService> {
-    let id = format!("{stack}:{}", service.id());
+    let id = format!("{stack}/{}", service.id());
     let file = match managed::inspect(service.dir()) {
         Ok(file) => file?,
         Err(err) => {

@@ -108,7 +108,7 @@ pub(crate) fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
 /// The stack at `path` and its services that match `address`, or `None`
 /// when the directory is no stack.
 fn matching(path: &Path, address: &Address<'_>) -> Result<Option<(Stack, Vec<Service>)>> {
-    let stack = Stack::locate(Some(path), path)?;
+    let stack = Stack::open(path)?;
     if !stack.is_stack() {
         return Ok(None);
     }
@@ -172,7 +172,7 @@ mod tests {
         let root = tmp.path().join(stack);
         fs::create_dir_all(root.join("app/web")).unwrap();
         fs::write(root.join("app/web/compose.yml"), "services: {}\n").unwrap();
-        let located = Stack::locate(Some(&root), &root).unwrap();
+        let located = Stack::open(&root).unwrap();
         let service = located.matching("web", None).unwrap().remove(0);
         Found {
             stack_name: stack.to_owned(),

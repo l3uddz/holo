@@ -159,7 +159,7 @@ mod tests {
         for service in disabled {
             fs::write(tmp.path().join(service).join(".disabled"), "").unwrap();
         }
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         (tmp, stack)
     }
 

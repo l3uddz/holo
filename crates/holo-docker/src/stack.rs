@@ -52,30 +52,13 @@ pub(crate) struct Stack {
 }
 
 impl Stack {
-    /// Uses `dir` when given. Otherwise searches upwards from `cwd` for a
-    /// directory whose `core/` or `app/` holds at least one service, falling
-    /// back to `cwd` itself when it has a base `compose.yml` (a stack with no
-    /// services yet). Requiring a service keeps unrelated `core/` or `app/`
-    /// directories, such as source folders, from being taken for a stack.
-    pub(crate) fn locate(dir: Option<&Path>, cwd: &Path) -> Result<Self> {
-        if let Some(dir) = dir {
-            if !dir.is_dir() {
-                bail!("{} is not a directory", dir.display());
-            }
-            return Ok(Self { root: dir.into() });
+    /// The stack at `root`, which must be a directory. holo opens only
+    /// registered stacks, by their registered path.
+    pub(crate) fn open(root: &Path) -> Result<Self> {
+        if !root.is_dir() {
+            bail!("{} is not a directory", root.display());
         }
-
-        cwd.ancestors()
-            .find(|candidate| has_services(candidate))
-            .or_else(|| cwd.join(BASE_FILE).is_file().then_some(cwd))
-            .map(|root| Self { root: root.into() })
-            .with_context(|| {
-                format!(
-                    "no stack found in {} or its parents (expected core/<service>/compose.yml \
-                     or app/<service>/compose.yml); use --dir",
-                    cwd.display()
-                )
-            })
+        Ok(Self { root: root.into() })
     }
 
     pub(crate) fn root(&self) -> &Path {
@@ -86,9 +69,9 @@ impl Stack {
     /// Names that are not UTF-8 are an error, so distinct stacks never share
     /// a name.
     ///
-    /// The root keeps the path the user gave (see [`logical_cwd`]), so a
-    /// symlinked stack is named after the link, as Compose names it. A root
-    /// ending in `..` has no name of its own and is resolved first.
+    /// The root keeps the registered path, so a symlinked stack is named
+    /// after the link, as Compose names it. A root ending in `..` has no
+    /// name of its own and is resolved first.
     pub(crate) fn name(&self) -> Result<String> {
         let resolved = self
             .root
@@ -190,17 +173,6 @@ pub(crate) fn is_dns_label(name: &str) -> bool {
         && name.chars().all(|c| alphanumeric(c) || c == '-')
 }
 
-/// The current directory as the shell sees it: `$PWD` when it points at the
-/// real current directory (keeping symlinks, as Compose does), otherwise the
-/// resolved path.
-pub(crate) fn logical_cwd() -> Result<PathBuf> {
-    let real = std::env::current_dir().context("failed to read the current directory")?;
-    let logical = std::env::var_os("PWD")
-        .map(PathBuf::from)
-        .filter(|pwd| pwd.is_absolute() && same_dir(pwd, &real));
-    Ok(logical.unwrap_or(real))
-}
-
 fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }
@@ -230,13 +202,6 @@ fn normalize(path: &Path) -> PathBuf {
         }
     }
     normal
-}
-
-fn has_services(dir: &Path) -> bool {
-    let candidate = Stack { root: dir.into() };
-    candidate
-        .services()
-        .is_ok_and(|services| !services.is_empty())
 }
 
 /// How service discovery treats an entry it can't check.
@@ -369,7 +334,7 @@ mod tests {
     #[test]
     fn orders_core_before_app_and_sorts_by_path_bytes() {
         let tmp = stack(&["app/b", "app/a", "core/z", "core/a-b", "core/a"]);
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         // "a-b/" sorts before "a/" because '-' (0x2d) < '/' (0x2f).
         assert_eq!(
             ids(&stack),
@@ -382,68 +347,25 @@ mod tests {
         let tmp = stack(&["core/.hidden", "core/real"]);
         fs::create_dir_all(tmp.path().join("core/empty")).unwrap();
         fs::write(tmp.path().join("core/file"), "").unwrap();
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         assert_eq!(ids(&stack), ["core/real"]);
     }
 
     #[test]
     fn missing_groups_are_empty() {
         let tmp = stack(&["app/only"]);
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         assert_eq!(ids(&stack), ["app/only"]);
     }
 
     #[test]
-    fn locate_searches_upwards_past_service_dirs() {
-        let tmp = stack(&["core/svc"]);
-        let cwd = tmp.path().join("core/svc");
-        let stack = Stack::locate(None, &cwd).unwrap();
-        assert_eq!(stack.root(), tmp.path());
-    }
-
-    #[test]
-    fn locate_needs_no_base_file() {
-        let tmp = stack(&["app/svc"]);
-        let stack = Stack::locate(None, tmp.path()).unwrap();
-        assert_eq!(stack.root(), tmp.path());
-        assert!(!stack.has_base_file());
-    }
-
-    #[test]
-    fn locate_falls_back_to_a_cwd_with_only_a_base_file() {
-        let tmp = stack(&[]);
-        fs::write(tmp.path().join(BASE_FILE), "services: {}\n").unwrap();
-        let stack = Stack::locate(None, tmp.path()).unwrap();
-        assert!(stack.has_base_file());
-        assert_eq!(stack.root(), tmp.path());
-        assert!(stack.services().unwrap().is_empty());
-    }
-
-    #[test]
-    fn locate_ignores_group_dirs_without_services() {
-        let tmp = stack(&["core/worker"]);
-        let src = tmp.path().join("core/worker/src");
-        fs::create_dir_all(src.join("app/handlers")).unwrap();
-        let stack = Stack::locate(None, &src).unwrap();
-        assert_eq!(stack.root(), tmp.path());
-    }
-
-    #[test]
-    fn locate_prefers_a_base_file_stack_over_an_ancestor_without_services() {
-        let tmp = stack(&[]);
-        fs::create_dir_all(tmp.path().join("core")).unwrap();
-        let bare = tmp.path().join("stacks/bare");
-        fs::create_dir_all(&bare).unwrap();
-        fs::write(bare.join(BASE_FILE), "services: {}\n").unwrap();
-        assert_eq!(Stack::locate(None, &bare).unwrap().root(), bare);
-    }
-
-    #[test]
-    fn locate_rejects_a_dir_flag_that_is_not_a_directory() {
+    fn open_needs_a_directory() {
         let tmp = stack(&[]);
         let file = tmp.path().join("file");
         fs::write(&file, "").unwrap();
-        assert!(Stack::locate(Some(&file), tmp.path()).is_err());
+        assert!(Stack::open(&file).is_err());
+        assert!(Stack::open(&tmp.path().join("missing")).is_err());
+        assert!(Stack::open(tmp.path()).is_ok());
     }
 
     #[test]
@@ -466,7 +388,7 @@ mod tests {
         let tmp = stack(&["app/svc"]);
         let link = tmp.path().join("prod");
         std::os::unix::fs::symlink(tmp.path(), &link).unwrap();
-        let stack = Stack::locate(Some(&link), tmp.path()).unwrap();
+        let stack = Stack::open(&link).unwrap();
         assert_eq!(stack.name().unwrap(), "prod");
     }
 
@@ -501,13 +423,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn locate_fails_outside_a_stack() {
-        let tmp = TempDir::new().unwrap();
-        assert!(Stack::locate(None, tmp.path()).is_err());
-        assert!(Stack::locate(Some(&tmp.path().join("missing")), tmp.path()).is_err());
-    }
-
     /// The one service named `name` in `stack`.
     fn one(stack: &Stack, name: &str) -> Service {
         let mut found = stack.matching(name, None).unwrap();
@@ -518,7 +433,7 @@ mod tests {
     #[test]
     fn matching_finds_every_service_of_a_name_or_only_its_group() {
         let tmp = stack(&["core/redis", "core/db", "app/db"]);
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         let ids = |name: &str, group: Option<Group>| -> Vec<String> {
             let found = stack.matching(name, group).unwrap();
             found.iter().map(Service::id).collect()
@@ -533,7 +448,7 @@ mod tests {
     #[test]
     fn set_enabled_toggles_marker() {
         let tmp = stack(&["app/plex"]);
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         let plex = one(&stack, "plex");
         assert!(plex.is_enabled());
         assert!(plex.set_enabled(false).unwrap());
@@ -548,7 +463,7 @@ mod tests {
         let tmp = stack(&["app/web", "app/plain", "app/odd"]);
         fs::write(tmp.path().join("app/web").join(LOCAL_FILE), "").unwrap();
         fs::create_dir(tmp.path().join("app/odd").join(LOCAL_FILE)).unwrap();
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         let local = |name: &str| one(&stack, name).local_path();
 
         assert_eq!(local("web").as_deref(), Some("app/web/compose.local.yml"));
@@ -567,7 +482,7 @@ mod tests {
         };
         link("app/web", "web.local.yml");
         link("app/dangling", "missing.yml");
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
 
         assert!(one(&stack, "web").local_path().is_some());
         assert_eq!(one(&stack, "dangling").local_path(), None);
@@ -587,7 +502,7 @@ mod tests {
     fn only_a_regular_file_disables() {
         let tmp = stack(&["app/plex"]);
         fs::create_dir(tmp.path().join("app/plex/.disabled")).unwrap();
-        let stack = Stack::locate(Some(tmp.path()), tmp.path()).unwrap();
+        let stack = Stack::open(tmp.path()).unwrap();
         assert!(one(&stack, "plex").is_enabled());
     }
 }

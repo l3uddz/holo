@@ -29,6 +29,8 @@ const PHASE_DEADLINE: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Ready {
     stack: String,
+    /// The stack's registered name, for hints.
+    registered: String,
     domain: String,
     ip: IpAddr,
     registry: stacks::Registry,
@@ -37,8 +39,13 @@ pub(crate) struct Ready {
 /// Checks whether this command manages the DNS records of `stack`. Without
 /// a reason to go on, it logs why and returns `None`: at `info` when
 /// `routes` is set (`up` of a stack with direct routes), else at `debug`.
-pub(crate) fn gate(config: &Config, stack: &Stack, routes: bool) -> Option<Ready> {
-    match check(config, stack) {
+pub(crate) fn gate(
+    config: &Config,
+    stack: &Stack,
+    registered: &str,
+    routes: bool,
+) -> Option<Ready> {
+    match check(config, stack, registered) {
         Ok(ready) => Some(ready),
         Err(line) => {
             let line = match line.level {
@@ -53,7 +60,7 @@ pub(crate) fn gate(config: &Config, stack: &Stack, routes: bool) -> Option<Ready
 }
 
 /// The gate's checks, in order; the name check comes last and warns.
-fn check(config: &Config, stack: &Stack) -> Result<Ready, Line> {
+fn check(config: &Config, stack: &Stack, registered: &str) -> Result<Ready, Line> {
     let skip = |reason: &str| {
         Line::debug(format!(
             "not managing the DNS records of direct routes: {reason}; create them by hand"
@@ -89,6 +96,7 @@ fn check(config: &Config, stack: &Stack) -> Result<Ready, Line> {
     }
     Ok(Ready {
         stack: name,
+        registered: registered.to_owned(),
         domain: domain.to_owned(),
         ip,
         registry,
@@ -199,6 +207,7 @@ impl Session {
     fn facts(&self) -> Facts<'_> {
         Facts {
             stack: &self.ready.stack,
+            registered: &self.ready.registered,
             domain: &self.ready.domain,
             ip: self.ready.ip,
         }

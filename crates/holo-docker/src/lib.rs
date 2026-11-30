@@ -5,8 +5,8 @@
 //! include per enabled service, layered over an optional hand-written
 //! `compose.yml`, and labels every service and the network it creates with
 //! `holo.*` labels. `docker` runs with the host preferences from `holo config`
-//! exported as `HOLO_*` variables. Stacks can be registered by name, so one
-//! command can target a stack from anywhere, or every stack at once.
+//! exported as `HOLO_*` variables. Commands act on registered stacks, named
+//! on the command line, or on every one; they never read the current folder.
 
 mod access;
 mod access_plan;
@@ -50,14 +50,11 @@ use crate::deploy::Deployment;
 use crate::ingress::Kind;
 use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::{Group, Stack};
-use crate::target::{Selected, Target};
+use crate::target::Selected;
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
 pub struct DockerArgs {
-    #[command(flatten)]
-    target: Target,
-
     #[command(subcommand)]
     command: DockerCommand,
 }
@@ -66,13 +63,29 @@ pub struct DockerArgs {
 enum DockerCommand {
     /// Generate the Compose files, create the network and bind-mount paths,
     /// log in to GHCR, pull, start, and remove the images the stack replaced
-    Up,
+    Up {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Generate the Compose files and stop and remove the stack's containers
-    Down,
+    Down {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Generate the Compose files and validate the combined configuration
-    Config,
+    Config {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// List services and whether they are enabled
-    Ls,
+    Ls {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
     /// Enable a service (takes effect on the next `up`)
     Enable {
         /// Service: `name`, `group/name`, `stack/name` or `stack/group/name`
@@ -230,28 +243,14 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
             };
             new_service(config, target, group, source)
         }
-        _ => run_on_stacks(args, config),
-    }
-}
-
-/// Runs a command that acts on the selected stacks.
-fn run_on_stacks(args: &DockerArgs, config: &Config) -> Result<()> {
-    let cwd = stack::logical_cwd()?;
-    let selected = args.target.resolve(config, &cwd)?;
-
-    match &args.command {
-        DockerCommand::Up => each(selected, |stack| up(stack, config)),
-        DockerCommand::Down => each(selected, |stack| {
-            Deployment::new(stack, config).with_dns().down()
+        DockerCommand::Up { stacks } => each(config, stacks, |name, stack| up(name, stack, config)),
+        DockerCommand::Down { stacks } => each(config, stacks, |name, stack| {
+            Deployment::new(name, stack, config).with_dns().down()
         }),
-        DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
-        DockerCommand::Ls => list(selected),
-        // Handled by `run`.
-        DockerCommand::Enable { .. }
-        | DockerCommand::Disable { .. }
-        | DockerCommand::Access { .. }
-        | DockerCommand::Override { .. }
-        | DockerCommand::New { .. } => Ok(()),
+        DockerCommand::Config { stacks } => each(config, stacks, |name, stack| {
+            Deployment::new(name, stack, config).config()
+        }),
+        DockerCommand::Ls { stacks } => list(&target::select(config, stacks)?),
     }
 }
 
@@ -310,8 +309,7 @@ fn new_target<'a>(config: &Config, text: &'a str) -> Result<(String, Stack, &'a 
         None => only_stack(config, name)?,
     };
     let path = &config.stacks()[&stack_name];
-    let stack = Stack::locate(Some(path), path)
-        .with_context(|| format!("registered stack `{stack_name}`"))?;
+    let stack = Stack::open(path).with_context(|| format!("registered stack `{stack_name}`"))?;
     Ok((stack_name, stack, name))
 }
 
@@ -414,48 +412,54 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
     );
 }
 
-/// Runs `step` for each stack in turn, opening each when its turn comes and
-/// stopping at the first failure.
-/// Deploys `stack`. A stack with no services yet, such as a new one, has
-/// nothing to start: Compose would refuse it, and `--all` would stop there.
-/// An empty directory, such as a mount point that is down, is no such
-/// stack, so `up` still fails there.
-fn up(stack: &Stack, config: &Config) -> Result<()> {
+/// Deploys `stack`, registered as `name`. A stack with no services yet,
+/// such as a new one, has nothing to start: Compose would refuse it, and a
+/// run over every stack would stop there. An empty directory, such as a
+/// mount point that is down, is no such stack, so `up` still fails there.
+fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
     if stack.has_group_dir() && !stack.has_base_file() && stack.services()?.is_empty() {
         note!(
-            "the stack has no services, so nothing starts; `holo docker down` stops the \
+            "the stack has no services, so nothing starts; `holo docker down {name}` stops the \
              containers of removed services"
         );
         return Ok(());
     }
-    Deployment::new(stack, config).with_dns().up()
+    Deployment::new(name, stack, config).with_dns().up()
 }
 
-fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
+/// Runs `step` for each stack that `names` selects, in turn, opening each
+/// when its turn comes and stopping at the first failure.
+fn each(
+    config: &Config,
+    names: &[String],
+    step: impl Fn(&str, &Stack) -> Result<()>,
+) -> Result<()> {
+    let selected = target::select(config, names)?;
     let several = selected.len() > 1;
     for stack in selected {
-        let (name, stack) = stack.open()?;
-        debug!("stack {name} root: {}", stack.root().display());
+        let name = &stack.name;
+        let opened = stack.open()?;
+        debug!("stack {name} root: {}", opened.root().display());
         if several {
             step!("stack {name}");
         }
-        step(&stack).with_context(|| format!("stack {name}"))?;
+        step(name, &opened).with_context(|| format!("stack {name}"))?;
     }
     Ok(())
 }
 
-/// Lists services; with several stacks each id is prefixed by its stack.
-fn list(selected: Vec<Selected>) -> Result<()> {
+/// Lists services; with several stacks each id starts with its stack, so
+/// that a line is an address.
+fn list(selected: &[Selected]) -> Result<()> {
     let several = selected.len() > 1;
     let mut out = io::stdout().lock();
     for stack in selected {
-        let (name, stack) = stack.open()?;
         let prefix = if several {
-            format!("{name}:")
+            format!("{}/", stack.name)
         } else {
             String::new()
         };
-        for service in stack.services()? {
+        for service in stack.open()?.services()? {
             let state = state(service.is_enabled());
             writeln!(out, "{state:<9} {prefix}{}", service.id())?;
         }

@@ -202,13 +202,10 @@ impl Fixture {
         self.write("resolve", &lines(lookups));
     }
 
+    /// `holo` run outside every stack.
     fn holo(&self) -> Command {
-        self.holo_in("stack")
-    }
-
-    fn holo_in(&self, stack: &str) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.path(stack))
+        cmd.current_dir(self.tmp.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
             .env("HOLO_TEST_DIR", self.tmp.path())
@@ -947,11 +944,7 @@ fn up_all_removes_a_shared_image_once_no_stack_uses_it() {
     }
     fx.write("stack/.test-in-use-after", "");
     fx.tags(&[(&id('1'), "[]")]);
-    let out = fx
-        .holo_in("stack")
-        .args(["docker", "up", "--all"])
-        .output()
-        .unwrap();
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
     assert!(
         out.status.success(),
         "{}",

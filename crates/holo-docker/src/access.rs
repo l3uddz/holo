@@ -480,7 +480,7 @@ fn ensure_backstop(run: &mut Run<'_>, answers: &mut Answers) -> Result<bool> {
 /// verifies. From the deployment on, a failure stops the UI.
 fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Result<()> {
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
-    let deployment = Deployment::new(&run.stack, run.config);
+    let deployment = Deployment::new(&run.stack_name, &run.stack, run.config);
     let expected = expected_labels(run.service.name(), &run.target, labels);
     let checked = deployment.resolved().and_then(|config| {
         check_resolved(&config, run.service.name(), &expected)?;
@@ -547,7 +547,8 @@ fn fail_closed(
     err: anyhow::Error,
 ) -> anyhow::Error {
     let name = run.service.name();
-    let stopped = Deployment::new(&run.stack, run.config).stop_service(project, name);
+    let stopped =
+        Deployment::new(&run.stack_name, &run.stack, run.config).stop_service(project, name);
     let stop = match &stopped {
         Ok(()) => format!("holo stopped the UI ({name})"),
         Err(stop) => {

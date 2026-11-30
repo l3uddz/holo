@@ -508,9 +508,10 @@ impl Fixture {
         );
     }
 
+    /// `holo` run outside every stack.
     fn holo(&self) -> Command {
         let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.path("stack"))
+        cmd.current_dir(self.tmp.path())
             .env_clear()
             .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
             .env("HOLO_TEST_DIR", self.tmp.path())
