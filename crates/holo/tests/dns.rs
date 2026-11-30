@@ -462,8 +462,37 @@ fn up_creates_a_marked_record_once() {
 #[test]
 fn up_creates_before_the_start_and_only_once() {
     let fx = Fixture::new();
+    fx.resolve("media", &[("plex", PLEX), ("web", PUBLIC)]);
     assert!(fx.up().0);
     assert!(!fx.dns_requests("POST")[0].pulled);
+    // The zone, holo's own records, the create, then the tunnel name.
+    let order: Vec<String> = fx
+        .requests()
+        .into_iter()
+        .map(|request| {
+            let query = request
+                .target
+                .split_once('?')
+                .map_or("", |(_, query)| query);
+            let first = query.split('&').next().unwrap_or_default();
+            format!(
+                "{} {}",
+                request.method,
+                first.split('=').next().unwrap_or_default()
+            )
+        })
+        .collect();
+    assert_eq!(
+        order,
+        [
+            "GET name",
+            "GET comment.startswith",
+            "GET name.exact",
+            "POST ",
+            "GET name.exact"
+        ]
+    );
+    assert!(fx.requests()[4].target.contains("web.example.com"));
     // The profile read follows the networks.
     let log = fx.docker_log();
     assert!(
@@ -633,6 +662,13 @@ fn a_record_gone_before_the_read_again_gives_no_warning() {
     fx.resolve("media", &[("plex", PUBLIC), ("web", WEB)]);
     let (ok, stderr) = fx.up();
     assert!(ok, "{stderr}");
+    let read_again = fx.dns_requests("GET");
+    assert!(
+        read_again
+            .iter()
+            .any(|request| request.target.ends_with("/dns_records/r1"))
+    );
+    assert_eq!(fx.records(), Vec::<Value>::new());
     assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
     let dns: Vec<&str> = warnings(&stderr)
         .into_iter()

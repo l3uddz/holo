@@ -293,9 +293,12 @@ pub(crate) fn candidates(
         .into_iter()
         .partition(|(_, service)| ownership.kept.is_ok() || ownership.active.contains(service));
     if let Err(reason) = &ownership.kept {
+        // On `down` nothing is active, so every marked record counts.
+        let own = marked.iter().any(|record| facts.owner(record).is_some());
+        let warn = !unknown.is_empty() || (ownership.active.is_empty() && own);
         lines.push(not_deleting(
             &format!("{reason}; only services of the active configuration were checked"),
-            unknown.is_empty(),
+            !warn,
         ));
     }
     let picked = known
@@ -837,6 +840,19 @@ mod tests {
         let warned = texts(&lines, Level::Warn);
         assert_eq!(warned.len(), 1, "{lines:?}");
         assert!(warned[0].contains("only services of the active configuration"));
+    }
+
+    #[test]
+    fn warns_on_down_without_every_profile_for_any_marked_record() {
+        let mut own = Own::new();
+        own.unfinished = set(&["plex"]);
+        let mut ownership = own.ownership();
+        ownership.kept = Err("could not read which services are direct".to_owned());
+        let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &ownership);
+        assert_eq!(picked, Vec::new());
+        assert_eq!(texts(&lines, Level::Warn).len(), 1, "{lines:?}");
+        let (_, quiet) = candidates(&facts(), &[], &ownership);
+        assert_eq!(texts(&quiet, Level::Warn), Vec::<&str>::new());
     }
 
     #[test]

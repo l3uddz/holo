@@ -579,14 +579,17 @@ service name. This marker is how holo knows its own records.
 - its comment is exactly this stack's marker;
 - the service is no longer direct: it has another `holo.ingress`, it is
   disabled, or its directory is removed;
-- neither this stack nor another registered stack has a service directory
-  of that name, counting a directory without its `compose.yml`;
+- no other registered stack has a directory of that name in `core` or
+  `app`, with or without its `compose.yml`;
+- this stack has no directory of that name without its `compose.yml`, such
+  as one being restored;
 - it is an `A` or `AAAA` record that is not proxied, named
   `<service>.<public_domain>`, and it points at `public_ip`.
 
-holo reads the record again right before the delete, and keeps it if it
-changed since the list. A change made in the moment between that read and
-the delete is not seen. holo never changes a record, and never deletes a
+holo reads the record again right before the delete. It keeps the record
+unless its comment and name are still as listed, it is still an `A` or
+`AAAA` record that is not proxied, and it still points at `public_ip`. A
+change made in the moment between that read and the delete is not seen. holo never changes a record, and never deletes a
 record that lacks its marker, has another stack's marker, or points at
 another address. A service with a Compose profile that is not active still
 counts as direct, so its record stays. When holo cannot read the stack with

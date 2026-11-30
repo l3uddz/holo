@@ -9,7 +9,7 @@ use clap::{Args, Subcommand};
 use holo_config::Config;
 use tracing::{debug, info};
 
-use crate::stack::{Group, Stack, clean, logical_cwd};
+use crate::stack::{Group, SERVICE_FILE, Stack, clean, logical_cwd};
 
 /// Service directory names of every registered stack other than `stack`,
 /// each mapped to the registered name of the stack that has it. Stacks share
@@ -102,7 +102,7 @@ fn dir_name(path: &Path) -> String {
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let stack = Stack::locate(Some(path), path).map_err(drop)?;
     let mut names = readable_services(&stack).ok_or(())?;
-    names.extend(group_dirs(stack.root())?);
+    names.extend(group_dirs(stack.root())?.into_iter().map(|(name, _)| name));
     Ok(names)
 }
 
@@ -110,18 +110,19 @@ fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
 /// `compose.yml`, or `None` when the stack cannot be read strictly or is
 /// empty.
 pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
-    let services = readable_services(stack)?;
-    let dirs = group_dirs(stack.root()).ok()?;
-    Some(
-        dirs.into_iter()
-            .filter(|dir| !services.contains(dir))
-            .collect(),
-    )
+    readable_services(stack)?;
+    let mut unfinished = BTreeSet::new();
+    for (name, dir) in group_dirs(stack.root()).ok()? {
+        if !std::fs::exists(dir.join(SERVICE_FILE)).ok()? {
+            unfinished.insert(name);
+        }
+    }
+    Some(unfinished)
 }
 
-/// The names of the visible directories in the group directories of the
-/// stack at `root`. Any entry that cannot be read is an error.
-fn group_dirs(root: &Path) -> Result<Vec<String>, ()> {
+/// The names and paths of the visible directories in the group directories
+/// of the stack at `root`. Any entry that cannot be read is an error.
+fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
     let mut names = Vec::new();
     for group in Group::ALL {
         let entries = match std::fs::read_dir(root.join(group.as_str())) {
@@ -139,8 +140,9 @@ fn group_dirs(root: &Path) -> Result<Vec<String>, ()> {
         for entry in entries {
             let entry = entry.map_err(drop)?;
             let name = entry.file_name().into_string().map_err(drop)?;
-            if !name.starts_with('.') && entry.path().is_dir() {
-                names.push(name);
+            let path = entry.path();
+            if !name.starts_with('.') && path.is_dir() {
+                names.push((name, path));
             }
         }
     }
@@ -365,6 +367,12 @@ mod tests {
         let tmp = tree(&["s/app/web"]);
         fs::create_dir_all(tmp.path().join("s/core/plex")).unwrap();
         fs::write(tmp.path().join("s/app/notes.txt"), "").unwrap();
+        let found = unfinished_services(&located(&tmp, "s")).unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
+        // A complete directory of the same name in the other group does
+        // not hide it.
+        fs::create_dir_all(tmp.path().join("s/app/plex")).unwrap();
+        fs::write(tmp.path().join("s/app/plex/compose.yml"), "services: {}\n").unwrap();
         let found = unfinished_services(&located(&tmp, "s")).unwrap();
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
     }
