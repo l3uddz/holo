@@ -96,13 +96,13 @@
 
 ## 6. Documentation — `docs(readme): describe dns records of direct routes`
 
-- [ ] 6.1 README:
+- [x] 6.1 README:
   - a "DNS records" part of the direct routes section: when holo manages records, the marker, the delete rule, switching to and from the tunnel, `--all`, the limits, and the non-goals;
   - the token permissions, with a note on which one is for DNS records;
   - after a switch to the tunnel, run `holo docker up` before `holo docker access`;
   - a note that existing tokens need `Zone: DNS: Edit`;
   - the DNS line removed from the roadmap.
-- [ ] 6.2 AGENTS.md:
+- [x] 6.2 AGENTS.md:
   - the new modules in the layout, and `direct-dns` in the list of capabilities;
   - a Dockflare image change must also recheck how Dockflare creates, overwrites, and deletes its `CNAME`, and when it reconciles.
 
