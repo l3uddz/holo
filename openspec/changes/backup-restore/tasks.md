@@ -284,13 +284,13 @@ Commit: `docs(readme): describe holo backup and holo restore`
 
 Commit: `docs(agents): describe the holo-backup crate`
 
-- [ ] 12.2 AGENTS.md: the crate, its modules, `view.rs`, `crates/holo/tests/backup.rs`, `HOLO_TEST_SNAPSHOT`, and the rule that the helper runs only holo's own static binary.
+- [x] 12.2 AGENTS.md: the crate, its modules, `view.rs`, `crates/holo/tests/backup.rs`, `HOLO_TEST_SNAPSHOT`, and the rule that the helper runs only holo's own static binary.
 
   Verify: `mise run check` passes.
 
 ## 13. Checks
 
-- [ ] 13.1 `mise run ci` and `openspec validate --all --strict` pass.
+- [x] 13.1 `mise run ci` and `openspec validate --all --strict` pass.
 - [ ] 13.2 After asking the maintainer, run release-build checks on the test server with a throwaway app:
   - a stop-per-app round trip with a root-owned 0600 file and an ACL;
   - a namespace dependent;
