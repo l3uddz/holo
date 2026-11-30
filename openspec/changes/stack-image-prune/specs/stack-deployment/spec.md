@@ -218,7 +218,7 @@ When there are images to remove, holo SHALL list and inspect all the host's cont
 
 ### Requirement: Declared services keep their images
 
-When there are candidates, holo SHALL read the configuration with every profile (`docker compose … --profile * config --format json`) and keep each candidate that any image reference anywhere in it resolves to: every `image` value, every `source` beside `type: image`, and every `docker-image://` value, in services, `pre_start` steps, jobs or elsewhere. When that read or a lookup fails, or prints no valid ID, holo SHALL remove no image.
+When there are candidates, holo SHALL read the configuration with every profile (`docker compose … --profile * config --format json`) and keep each candidate that any image reference anywhere in it resolves to: every `image` value, every `source` beside `type: image`, and every `docker-image://` value, in services, `pre_start` steps, jobs or elsewhere. If it declares any `build`, holo SHALL keep every candidate that has a tag. If the read or a lookup fails, holo SHALL remove no image.
 
 #### Scenario: Service scaled to zero
 
@@ -237,6 +237,19 @@ When there are candidates, holo SHALL read the configuration with every profile 
 - **GIVEN** the service `worker` is in the profile `maintenance`, which is not active, has no container, and mounts `local/assets:1` as a volume of `type: image`, and the removed service `assets` used that image
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image of `local/assets:1`
+
+#### Scenario: Build in the stack
+
+- **GIVEN** the service `worker`, in an inactive profile, has `build` with `dockerfile_inline: "FROM local/assets:1"`, and the removed service `assets` used `local/assets:1`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the image of `local/assets:1`, because a stack that declares a build keeps every candidate that still has a tag
+- **AND** holo still removes a candidate without a tag
+
+#### Scenario: Old tag cannot be resolved
+
+- **GIVEN** two candidates, and resolving the old tag of one of them fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo removes neither, and `up` succeeds
 
 #### Scenario: Init container and job
 

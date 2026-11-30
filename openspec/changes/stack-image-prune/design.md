@@ -58,7 +58,8 @@ holo classifies each before reference (`.Config.Image`) first. A **plain tag** i
 - Repository digests (`.RepoDigests`) are not read: they do not prove where an image came from, because the containerd store makes one from a local tag.
 - A locally built image whose only tag is the stack's old one is removed, as the old prune removed it. No metadata in both stores tells a local build from a pulled image. A stack that is down, has no containers, and needs that image is invisible to Docker; that limit is documented (see Risks).
 - An image pulled by digest: on the classic store its digest is not in `.RepoTags`, so it has no tag and is removed; on the containerd store the digest reference is in `.RepoTags`, so it is kept.
-- A failed or incomplete `image inspect` keeps every candidate. A failed resolution keeps that candidate.
+- A failed or incomplete `image inspect`, or a failed or invalid resolution, aborts the whole step before any `docker image rm`: holo removes no image. A resolution that succeeds with another ID disqualifies only that candidate.
+- **Builds.** A Dockerfile can name a local image in `FROM`, also inline (`dockerfile_inline`), and Compose shows the recipe only as a string or a file. holo does not read Dockerfiles. So when the configuration with every profile (§3a) declares any `build`, holo keeps every candidate that still has a tag. Untagged candidates still go: `FROM` names an image by tag, and an untagged one has none. The image a pull replaced is untagged, so the common update case still frees its space.
 - The resolution command logs at `debug` like every command. Its reference argument is masked (`Cmd::secret_arg`), because the reference can hold a value interpolated from `.env`.
 
 ### 3. Other containers on the host
