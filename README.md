@@ -97,10 +97,16 @@ error. The output of `docker` appears live under the step that ran it,
 indented by four spaces, as plain lines:
 
 ```text
+→ ensuring bind-mount paths under /opt exist
+    created /opt/redis
+✓ bind-mount paths ready: 1 created, 0 existed
 → pulling images
      Image redis:alpine Pulled
 → starting containers
      Container stack-redis-1 Started
+→ removing images the stack replaced
+    removed image 73aaf090f3d8
+✓ removed 1 replaced image(s)
 ✓ stack is up
 ```
 

@@ -17,13 +17,13 @@ Verify: `cargo test -p holo-docker images` and `cargo test -p holo --test images
 
 ## 3. Documentation — `docs(cli): show closed steps in the logging example`
 
-- [ ] 3.1 README "Logging": extend the example with the bind-mount step and the image step, closed.
+- [x] 3.1 README "Logging": extend the example with the bind-mount step and the image step, closed.
 
 Verify: the example matches the end-to-end tests.
 
 ## 4. Specs and checks — `docs(openspec): archive step-results`
 
-- [ ] 4.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
+- [x] 4.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
 - [ ] 4.2 `mise run ci` passes.
 
 ## Workflow follow-up
