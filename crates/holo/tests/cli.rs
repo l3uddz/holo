@@ -1438,6 +1438,133 @@ fn up_all_stops_at_a_moved_stack_after_earlier_stacks() {
     assert!(fx.path("other/compose.auto.yml").is_file());
 }
 
+/// `holo` with `HOME` set to `home` in the fixture.
+fn holo_at_home(fx: &Fixture) -> Command {
+    let mut cmd = fx.holo();
+    cmd.env("HOME", fx.path("home"));
+    cmd
+}
+
+#[test]
+fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
+    let fx = Fixture::new();
+    let root = fx.path("home/holo/media");
+    holo_at_home(&fx)
+        .args(["stack", "new", "media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "created and registered stack `media` at {}",
+            root.display()
+        )))
+        .stderr(predicate::str::contains(
+            "holo docker new app <service> --image <image> --stack media",
+        ));
+    assert!(root.join("core").is_dir() && root.join("app").is_dir());
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("media  {}\n", root.display()));
+    holo_at_home(&fx)
+        .args(["docker", "new", "app", "web", "--image", "example/web"])
+        .args(["--stack", "media"])
+        .assert()
+        .success();
+    assert!(root.join("app/web/compose.yml").is_file());
+
+    // An explicit stacks_dir wins over HOME.
+    fx.set("stacks_dir", &fx.path("srv").display().to_string());
+    holo_at_home(&fx)
+        .args(["stack", "new", "edge"])
+        .assert()
+        .success();
+    assert!(fx.path("srv/edge/app").is_dir());
+}
+
+#[test]
+fn stack_new_refuses_and_leaves_nothing_behind() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("home/holo/dir")).unwrap();
+    fx.write("home/holo/file", "");
+    std::os::unix::fs::symlink(fx.path("gone"), fx.path("home/holo/link")).unwrap();
+    for name in ["dir", "file", "link"] {
+        holo_at_home(&fx)
+            .args(["stack", "new", name])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("already exists"))
+            .stderr(predicate::str::contains(format!("holo stack add {name}")));
+    }
+    assert!(!fx.path("gone").exists());
+    assert!(!fx.path("home/holo/dir/core").exists());
+
+    // The fixture's stack, at stack/, is Compose project `stack`.
+    fx.holo()
+        .args(["stack", "add", ".", "--name", "media"])
+        .assert()
+        .success();
+    let refused = [
+        ("media", "a stack named `media` is already registered"),
+        ("stack", "is already Compose project `stack`"),
+        ("Media", "must start with a lowercase letter or digit"),
+    ];
+    for (name, error) in refused {
+        holo_at_home(&fx)
+            .args(["stack", "new", name])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+        assert!(!fx.path("home/holo").join(name).exists(), "{name}");
+    }
+    fx.holo()
+        .args(["stack", "new", "web"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "set it with `holo config set stacks_dir <dir>`",
+        ));
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("media  {}\n", fx.path("stack").display()));
+}
+
+#[test]
+fn stack_add_reads_a_bare_name_from_stacks_dir() {
+    let fx = Fixture::new();
+    fx.write("home/holo/base/core/web/compose.yml", "services: {}\n");
+    fx.write("stack/../base/app/db/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["stack", "add", "base"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("or give a path such as `./base`"));
+    holo_at_home(&fx)
+        .args(["stack", "add", "base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("base  {}\n", fx.path("home/holo/base").display()));
+    holo_at_home(&fx)
+        .args(["stack", "rm", "base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "add", "../base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("base  {}\n", fx.path("base").display()));
+}
+
 #[test]
 fn up_skips_a_stack_with_no_services_and_all_goes_on() {
     let fx = Fixture::new();
