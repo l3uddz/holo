@@ -16,6 +16,26 @@ const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .Host
 
 pub(crate) struct Containers(Vec<Container>);
 
+/// A container that holo stops: Docker acts on its ID, and messages show
+/// its name.
+pub(crate) struct Target {
+    pub id: String,
+    pub name: String,
+}
+
+/// The containers a backup stops, in start order, and the ones it keeps
+/// running only because of `holo.backup.stop: "false"`.
+pub(crate) struct Selection {
+    pub stop: Vec<Target>,
+    pub kept: Vec<String>,
+}
+
+enum Choice {
+    Ignore,
+    Stop,
+    Keep,
+}
+
 #[derive(Deserialize)]
 struct Container(String, String, Vec<Mount>, String, Option<String>);
 
@@ -56,9 +76,9 @@ impl Containers {
         Ok(Self(containers))
     }
 
-    /// IDs in start order, providers before dependents.
-    pub(crate) fn for_restore(&self, app: &Path, data: &Path) -> Result<Vec<String>> {
-        self.select(app, data, true, &mut BTreeSet::new())
+    /// Containers in start order, providers before dependents.
+    pub(crate) fn for_restore(&self, app: &Path, data: &Path) -> Result<Vec<Target>> {
+        Ok(self.select(app, data, true, &mut BTreeSet::new())?.stop)
     }
 
     pub(crate) fn for_backup(
@@ -66,7 +86,7 @@ impl Containers {
         app: &Path,
         data: &Path,
         warned: &mut BTreeSet<String>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Selection> {
         self.select(app, data, false, warned)
     }
 
@@ -76,16 +96,30 @@ impl Containers {
         data: &Path,
         restore: bool,
         warned: &mut BTreeSet<String>,
-    ) -> Result<Vec<String>> {
+    ) -> Result<Selection> {
         let mut chosen = BTreeSet::new();
+        let mut kept = BTreeSet::new();
         for (i, container) in self.0.iter().enumerate() {
-            if container.applies(app, data, restore, warned)? {
-                chosen.insert(i);
+            match container.applies(app, data, restore, warned)? {
+                Choice::Stop => {
+                    chosen.insert(i);
+                }
+                Choice::Keep => {
+                    kept.insert(i);
+                }
+                Choice::Ignore => {}
             }
         }
         let providers = self.providers();
         add_dependents(&providers, &mut chosen);
-        ordered(&self.0, &providers, &chosen)
+        Ok(Selection {
+            stop: ordered(&self.0, &providers, &chosen)?,
+            // A dependent of a stopped provider stops with it, label or not.
+            kept: kept
+                .difference(&chosen)
+                .map(|&i| self.0[i].name().to_owned())
+                .collect(),
+        })
     }
 
     fn providers(&self) -> BTreeMap<usize, usize> {
@@ -105,8 +139,12 @@ impl Containers {
 }
 
 impl Container {
+    fn name(&self) -> &str {
+        self.1.trim_start_matches('/')
+    }
+
     fn matches(&self, id: &str) -> bool {
-        !id.is_empty() && (self.0.starts_with(id) || self.1.trim_start_matches('/') == id)
+        !id.is_empty() && (self.0.starts_with(id) || self.name() == id)
     }
 
     fn applies(
@@ -115,24 +153,30 @@ impl Container {
         data: &Path,
         restore: bool,
         warned: &mut BTreeSet<String>,
-    ) -> Result<bool> {
+    ) -> Result<Choice> {
         let mut affected = false;
         for mount in self.2.iter().filter(|mount| mount.kind == "bind") {
             let source = crate::rules::bind_source(&mount.source, data)?;
             if !restore && data.starts_with(source.as_ref()) {
                 self.warn_broad(&source, warned);
-                return Ok(false);
+                return Ok(Choice::Ignore);
             }
             affected |= source.starts_with(app) && (restore || mount.writable);
         }
-        Ok(affected && (restore || self.4.as_deref() != Some("false")))
+        Ok(if !affected {
+            Choice::Ignore
+        } else if restore || self.4.as_deref() != Some("false") {
+            Choice::Stop
+        } else {
+            Choice::Keep
+        })
     }
 
     fn warn_broad(&self, source: &Path, warned: &mut BTreeSet<String>) {
         if warned.insert(self.0.clone()) {
             warn!(
                 "container {} binds all of data_dir through {}; it will keep running",
-                self.1,
+                self.name(),
                 source.display()
             );
         }
@@ -157,7 +201,7 @@ fn ordered(
     containers: &[Container],
     providers: &BTreeMap<usize, usize>,
     chosen: &BTreeSet<usize>,
-) -> Result<Vec<String>> {
+) -> Result<Vec<Target>> {
     let mut pending = chosen.clone();
     let mut result = Vec::new();
     while !pending.is_empty() {
@@ -169,7 +213,10 @@ fn ordered(
             .collect();
         for i in ready {
             pending.remove(&i);
-            result.push(containers[i].0.clone());
+            result.push(Target {
+                id: containers[i].0.clone(),
+                name: containers[i].name().to_owned(),
+            });
         }
         ensure!(
             count != pending.len(),
@@ -183,6 +230,39 @@ fn ordered(
 struct Journal {
     app: String,
     ids: Vec<String>,
+    /// The name of each ID, for messages. A journal from holo 0.11.0
+    /// has none.
+    #[serde(default)]
+    names: Vec<String>,
+}
+
+impl Journal {
+    fn new(app: &str, targets: Vec<Target>) -> Self {
+        let (ids, names) = targets.into_iter().map(|t| (t.id, t.name)).unzip();
+        Self {
+            app: app.to_owned(),
+            ids,
+            names,
+        }
+    }
+
+    fn into_targets(self) -> Vec<Target> {
+        let mut names = self.names.into_iter();
+        self.ids
+            .into_iter()
+            .map(|id| {
+                let name = names
+                    .next()
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or_else(|| short(&id).to_owned());
+                Target { id, name }
+            })
+            .collect()
+    }
+}
+
+fn short(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
 }
 
 fn journal(config: &Config) -> PathBuf {
@@ -211,15 +291,16 @@ pub(crate) fn recover(config: &Config) -> Result<()> {
     );
     let present = proc::docker_output(config, ["ps", "-aq", "--no-trunc"])?;
     let present: BTreeSet<_> = present.lines().collect();
-    let ids = saved.ids.into_iter().filter(|id| {
-        if present.contains(id.as_str()) {
+    let app = saved.app.clone();
+    let targets = saved.into_targets().into_iter().filter(|target| {
+        if present.contains(target.id.as_str()) {
             true
         } else {
-            note!("container {id} no longer exists");
+            note!("container {} no longer exists", target.name);
             false
         }
     });
-    start_containers(config, &saved.app, ids)
+    start_containers(config, &app, targets)
 }
 
 fn missing(line: &str, kind: &str) -> bool {
@@ -232,35 +313,29 @@ fn missing(line: &str, kind: &str) -> bool {
 fn start_containers(
     config: &Config,
     app: &str,
-    ids: impl IntoIterator<Item = String>,
+    targets: impl IntoIterator<Item = Target>,
 ) -> Result<()> {
     let mut failed = Vec::new();
     let mut error = None;
-    for id in ids {
-        let result = proc::containers(config, ["start", &id], |stderr| {
+    for target in targets {
+        let id = &target.id;
+        let result = proc::containers(config, ["start", id], |stderr| {
             let summary = format!("Error: failed to start containers: {id}");
             stderr.lines().any(|line| missing(line, "container"))
                 && stderr
                     .lines()
                     .all(|line| missing(line, "container") || line == summary)
         });
-        detail!("starting {id}");
+        detail!("starting {}", target.name);
         if let Err(err) = result {
-            warn!("cannot start container {id}: {err:#}");
-            failed.push(id);
+            warn!("cannot start container {}: {err:#}", target.name);
+            failed.push(target);
             error.get_or_insert(err);
         }
     }
     let path = journal(config);
     if let Some(error) = error {
-        save(
-            &path,
-            &Journal {
-                app: app.to_owned(),
-                ids: failed,
-            },
-            true,
-        )?;
+        save(&path, &Journal::new(app, failed), true)?;
         return Err(error).with_context(|| format!(
             "containers could not be started; fix the Docker errors and rerun to recover them from {}",
             path.display()
@@ -308,28 +383,25 @@ impl<'a> Stopped<'a> {
     pub(crate) fn stop(
         config: &'a Config,
         app: &str,
-        ids: Vec<String>,
+        targets: Vec<Target>,
         interrupt: &Interrupt,
     ) -> Result<Self> {
-        validate_ids(&ids)?;
         let mut guard = Self {
             config,
-            journal: Journal {
-                app: app.to_owned(),
-                ids,
-            },
+            journal: Journal::new(app, targets),
             attempted: 0,
             active: false,
         };
+        validate_ids(&guard.journal.ids)?;
         if !guard.journal.ids.is_empty() {
             save(&journal(config), &guard.journal, false)?;
             guard.active = true;
-            for id in guard.journal.ids.iter().rev() {
+            for (id, name) in guard.journal.ids.iter().zip(&guard.journal.names).rev() {
                 interrupt.check()?;
                 guard.attempted += 1;
-                detail!("stopping {id}");
+                detail!("stopping {name}");
                 proc::containers(config, ["stop", id], |_| false)
-                    .with_context(|| format!("stop container {id}"))?;
+                    .with_context(|| format!("stop container {name}"))?;
             }
         }
         Ok(guard)
@@ -341,8 +413,13 @@ impl<'a> Stopped<'a> {
         }
         self.active = false;
         let first = self.journal.ids.len() - self.attempted;
-        let ids = self.journal.ids.drain(first..);
-        start_containers(self.config, &self.journal.app, ids)
+        let journal = Journal {
+            app: self.journal.app.clone(),
+            ids: self.journal.ids.drain(first..).collect(),
+            names: self.journal.names.drain(first..).collect(),
+        };
+        let app = journal.app.clone();
+        start_containers(self.config, &app, journal.into_targets())
     }
 }
 
@@ -351,5 +428,37 @@ impl Drop for Stopped<'_> {
         if let Err(err) = self.start() {
             warn!("{err:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_journal_without_names_shows_short_ids() {
+        let id = "0123456789abcdef0123";
+        let journal: Journal =
+            toml::from_str(&format!("app = \"plex\"\nids = [\"{id}\", \"ab\"]\n")).unwrap();
+        let names: Vec<_> = journal.into_targets().into_iter().map(|t| t.name).collect();
+        assert_eq!(names, ["0123456789ab", "ab"]);
+    }
+
+    #[test]
+    fn a_journal_keeps_names_beside_ids() {
+        let journal = Journal::new(
+            "plex",
+            vec![Target {
+                id: "abc".to_owned(),
+                name: "plex".to_owned(),
+            }],
+        );
+        let text = toml::to_string(&journal).unwrap();
+        let read: Journal = toml::from_str(&text).unwrap();
+        let targets = read.into_targets();
+        assert_eq!(
+            (targets[0].id.as_str(), targets[0].name.as_str()),
+            ("abc", "plex")
+        );
     }
 }

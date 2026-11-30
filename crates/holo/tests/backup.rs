@@ -538,10 +538,22 @@ fn check_stop_order(log: &str) {
 #[test]
 fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     let fx = stop_fixture();
-    fx.create()
+    let output = fx
+        .create()
         .assert()
         .success()
-        .stderr(predicate::str::contains("binds all of data_dir"));
+        .stderr(predicate::str::contains(
+            "container broad binds all of data_dir",
+        ));
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let kept = stderr
+        .find("keeping live running (holo.backup.stop: \"false\")")
+        .unwrap();
+    let stop = stderr.find("stopping dependent").unwrap();
+    assert!(kept < stop && stop < stderr.find("stopping provider").unwrap());
+    let start = stderr.find("starting provider").unwrap();
+    assert!(start < stderr.find("starting dependent").unwrap());
+    assert!(!stderr.contains(" aa"), "{stderr}");
     let log = fx.log();
     check_stop_order(&log);
     assert!(!log.contains("stop cc\n"));
@@ -590,6 +602,30 @@ fn a_run_recovers_the_journal_and_sweeps_stale_helpers() {
     let log = fx.log();
     assert!(!log.contains("start aa"));
     assert!(log.find("start bb").unwrap() < log.find("kill 1a").unwrap());
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn the_journal_names_the_containers_it_restarts() {
+    let fx = stop_fixture();
+    fx.create().env("FAKE_START_FAIL", "aa").assert().code(1);
+    let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+    assert!(
+        journal.lines().any(|line| line == "ids = [\"aa\"]"),
+        "{journal}"
+    );
+    assert!(
+        journal.lines().any(|line| line == "names = [\"provider\"]"),
+        "{journal}"
+    );
+    fx.write("existing", "aa\n");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.create()
+        .arg("unknown")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("starting provider"));
+    assert!(fx.log().contains("start aa\n"));
     assert!(!fx.path("config/backup-stopped").exists());
 }
 
@@ -822,8 +858,14 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
             .stderr(predicate::str::contains(if snapshot {
                 "would take one read-only btrfs snapshot"
             } else {
-                "stop container aa"
+                "stop container provider"
             }));
+        let kept = predicate::str::contains("keeping live running");
+        if snapshot {
+            cmd.assert().stderr(kept.not());
+        } else {
+            cmd.assert().stderr(kept);
+        }
         let log = fx.log();
         assert!(
             !log.lines()
@@ -992,7 +1034,7 @@ fn restore_dry_run_prints_what_would_change_without_a_helper() {
         .success()
         .stderr(predicate::str::contains("existing restore folder"))
         .stderr(predicate::str::contains("move the old app folder"))
-        .stderr(predicate::str::contains("stop container aa"));
+        .stderr(predicate::str::contains("stop container provider"));
     assert!(!fx.log().contains("__helper"));
     assert!(!fx.log().contains("stop aa"));
 }

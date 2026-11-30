@@ -326,8 +326,8 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
                 detail!("move the old app folder to {}", paths.old.display());
             }
         }
-        for id in containers.for_restore(&paths.live, data)?.iter().rev() {
-            detail!("stop container {id}");
+        for target in containers.for_restore(&paths.live, data)?.iter().rev() {
+            detail!("stop container {}", target.name);
         }
     }
     Ok(())
@@ -410,8 +410,8 @@ fn stop_for_restore<'a>(
     data: &Path,
     interrupt: &Interrupt,
 ) -> Result<Stopped<'a>> {
-    let ids = Containers::read(config)?.for_restore(live, data)?;
-    Stopped::stop(config, app, ids, interrupt)
+    let targets = Containers::read(config)?.for_restore(live, data)?;
+    Stopped::stop(config, app, targets, interrupt)
 }
 
 fn leftovers(data: &Path) -> Result<()> {
