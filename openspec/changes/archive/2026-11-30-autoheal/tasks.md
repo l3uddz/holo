@@ -51,8 +51,8 @@ Verify: the README matches the specs.
 
 ## 6. Specs and checks — `docs(openspec): archive autoheal`
 
-- [ ] 6.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
-- [ ] 6.2 `mise run ci` passes.
+- [x] 6.1 Sync the delta specs into `openspec/specs/` and archive the change. Verify with `openspec validate --all --strict`.
+- [x] 6.2 `mise run ci` passes.
 
 ## Workflow follow-up
 
