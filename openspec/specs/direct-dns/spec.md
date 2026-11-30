@@ -121,7 +121,7 @@ When the record that points elsewhere is a `CNAME` to a `.cfargotunnel.com` name
 
 ### Requirement: Direct services
 
-A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL delete only as "Without the read of every profile" says. When the active configuration cannot be read, holo SHALL create and delete no record.
+A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json` or in the active configuration, also when holo wires no route for it. A disabled or removed service SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL delete only as "Without the read of every profile" says. When the active configuration cannot be read, holo SHALL create and delete no record.
 
 #### Scenario: Route skipped for a bad port
 
@@ -153,7 +153,7 @@ When `docker compose … --profile * config --format json` fails on `up`, holo S
 
 ### Requirement: A service directory without its compose.yml
 
-A directory in `core` or `app` of a stack SHALL count as a service directory for the DNS records also when it holds no `compose.yml`, such as while it is being restored. holo SHALL keep the record of a service with such a directory in this stack, with an `info` line, or in another registered stack.
+A directory in `core` or `app` of a stack SHALL count as a service directory for the DNS records also when it holds no `compose.yml`, such as while it is being restored. holo SHALL keep the record of a service with such a directory in this stack, in either group and also when the other group has a complete directory of that name, with an `info` line, or in another registered stack.
 
 #### Scenario: Own directory being restored
 
@@ -409,11 +409,17 @@ When a registered stack's directory name, as stored or after canonicalization, e
 
 ### Requirement: Stacks that cannot be read
 
-When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack.
+When the stack, or another registered stack, has no service and no base `compose.yml`, or cannot be read, holo SHALL delete no record for the stack. A link in `core` or `app` whose target cannot be read SHALL count as a stack that cannot be read.
 
 #### Scenario: Unreadable stack directory
 
 - **GIVEN** the registered stack `b` has a service directory that holo may not enter, and a record with this stack's marker for a removed service
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes no record
+
+#### Scenario: Link to a mount that is down
+
+- **GIVEN** `app/plex` of this stack is a link to a directory on a mount that is not up, another service remains, and a record with this stack's marker for `plex` points at `public_ip`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo deletes no record
 

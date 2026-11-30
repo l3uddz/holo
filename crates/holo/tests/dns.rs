@@ -855,6 +855,24 @@ fn down_without_dns_runs_the_same_commands() {
 }
 
 #[test]
+fn a_refused_list_warns_for_an_unrouted_direct_service() {
+    let fx = Fixture::new();
+    let bad_port =
+        r#"{"labels":{"holo.ingress":"direct","holo.port":"http"},"networks":{"default":null}}"#;
+    fx.resolve("media", &[("plex", bad_port), ("web", WEB)]);
+    fx.write("profile-fails", "");
+    fx.refuse(&["GET"]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(
+        warnings(&stderr)
+            .iter()
+            .any(|w| w.contains("could not list holo's DNS records")),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn a_failed_profile_read_on_down_deletes_nothing() {
     let fx = Fixture::new();
     fx.record(marked("r1", "media", "tv"));

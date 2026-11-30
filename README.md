@@ -594,7 +594,8 @@ record that lacks its marker, has another stack's marker, or points at
 another address. A service with a Compose profile that is not active still
 counts as direct, so its record stays. When holo cannot read the stack with
 every profile, it deletes only the records of services in the active
-configuration that are not direct there, and warns.
+configuration that are not direct there, and warns when it keeps a record
+for this reason.
 `up` deletes the records of removed and disabled services after
 `docker compose up -d` succeeds. `down` keeps the records of direct
 services, and deletes those of disabled and removed services after the

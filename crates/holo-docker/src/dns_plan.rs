@@ -296,10 +296,12 @@ pub(crate) fn candidates(
         // On `down` nothing is active, so every marked record counts.
         let own = marked.iter().any(|record| facts.owner(record).is_some());
         let warn = !unknown.is_empty() || (ownership.active.is_empty() && own);
-        lines.push(not_deleting(
-            &format!("{reason}; only services of the active configuration were checked"),
-            !warn,
-        ));
+        let text = if ownership.active.is_empty() {
+            reason.clone()
+        } else {
+            format!("{reason}; only services of the active configuration were checked")
+        };
+        lines.push(not_deleting(&text, !warn));
     }
     let picked = known
         .into_iter()

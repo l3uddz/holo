@@ -139,8 +139,12 @@ impl Session {
             .active
             .as_ref()
             .map_or_default(|active| routes(active.plan));
-        let has_direct =
-            !direct.is_empty() || kept.as_ref().is_ok_and(|kept| !kept.direct.is_empty());
+        let has_direct = !direct.is_empty()
+            || kept.as_ref().is_ok_and(|kept| !kept.direct.is_empty())
+            || start
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.services.direct.is_empty());
         let mut client = match Client::new(start.config) {
             Ok(client) => client,
             Err(err) => {

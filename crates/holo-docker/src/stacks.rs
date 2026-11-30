@@ -141,7 +141,9 @@ fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
             let entry = entry.map_err(drop)?;
             let name = entry.file_name().into_string().map_err(drop)?;
             let path = entry.path();
-            if !name.starts_with('.') && path.is_dir() {
+            // Follows a link, so a link whose target cannot be read, such
+            // as one on a mount that is down, is an error.
+            if !name.starts_with('.') && std::fs::metadata(&path).map_err(drop)?.is_dir() {
                 names.push((name, path));
             }
         }
@@ -375,6 +377,13 @@ mod tests {
         fs::write(tmp.path().join("s/app/plex/compose.yml"), "services: {}\n").unwrap();
         let found = unfinished_services(&located(&tmp, "s")).unwrap();
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
+    }
+
+    #[test]
+    fn a_broken_link_in_a_group_is_unreadable() {
+        let tmp = tree(&["s/app/web"]);
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app/plex")).unwrap();
+        assert_eq!(unfinished_services(&located(&tmp, "s")), None);
     }
 
     #[test]
