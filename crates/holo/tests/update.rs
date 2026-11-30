@@ -1075,12 +1075,15 @@ fn check_lists_a_plugin_that_failed() {
     let fx = Fixture::new();
     fx.github.publish_holo(&format!("v{VERSION}"));
     fx.plugin("alpha", "example/holo-alpha", "1.0.0");
+    // The version column is as wide as its longest value.
+    let width = VERSION.len().max("1.0.0".len());
     fx.holo()
         .args(["update", "--check"])
         .assert()
         .code(1)
         .stdout(format!(
-            "holo   {VERSION}  up to date\nalpha  1.0.0  failed\n"
+            "holo   {VERSION:<width$}  up to date\nalpha  {:<width$}  failed\n",
+            "1.0.0"
         ))
         .stderr(predicate::str::contains(
             "plugin `alpha`: GitHub answered 404",
