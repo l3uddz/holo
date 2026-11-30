@@ -15,8 +15,10 @@
 #      past ufw and firewalld, so they are open once the service runs.
 #   2. Create ${HOLO_DATA_DIR}/__NAME__ owned by uid:gid, also after a
 #      restore: install -d -o <uid> -g <gid> <data_dir>/__NAME__
-#   3. For each direct service, create a DNS-only (not proxied) record for
-#      <service>.<public_domain> that points at this host's public address.
+#   3. Let holo create the DNS records: `holo config set public_ip <address>`
+#      and give CLOUDFLARE_API_TOKEN the Zone: DNS: Edit permission. Then
+#      `holo docker up` creates a DNS-only (not proxied) record for each
+#      <service>.<public_domain>. Otherwise create these records by hand.
 #      Caddy gets the certificate only once the name points here.
 #
 # Caddy reads holo.caddy labels from every container on this host, also

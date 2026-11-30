@@ -92,7 +92,7 @@
 
 ## 5. Caddy template — `feat(docker): say that holo creates dns records in the caddy template`
 
-- [ ] 5.1 `caddy.yml` step 3 and `caddy_next_steps`: holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`; otherwise create them by hand. Raise `Template::version` to 2, and update the pinned hash and the tests.
+- [x] 5.1 `caddy.yml` step 3 and `caddy_next_steps`: holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`; otherwise create them by hand. Raise `Template::version` to 2, and update the pinned hash and the tests.
 
 ## 6. Documentation — `docs(readme): describe dns records of direct routes`
 

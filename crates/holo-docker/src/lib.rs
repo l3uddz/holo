@@ -317,8 +317,9 @@ fn caddy_next_steps(name: &str) {
          `install -d -o <uid> -g <gid> <data_dir>/{name}`"
     );
     info!(
-        "  3. for each direct service, create a DNS-only (not proxied) record for \
-         <service>.<public_domain> that points at this host's public address"
+        "  3. set `holo config set public_ip <address>` and give CLOUDFLARE_API_TOKEN \
+         Zone: DNS: Edit, so that `holo docker up` creates the DNS-only (not proxied) record \
+         of each direct service; otherwise create these records by hand"
     );
     info!("  4. run `holo docker up`");
     info!(
