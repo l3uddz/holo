@@ -395,6 +395,12 @@ impl Fixture {
             .args(["config", "set", "public_domain", "example.com"])
             .assert()
             .success();
+        // With public_ip and the token, holo docker up would manage DNS
+        // records; access must not.
+        fx.holo()
+            .args(["config", "set", "public_ip", "203.0.113.7"])
+            .assert()
+            .success();
         fx.holo()
             .args([
                 "docker",
@@ -715,7 +721,18 @@ fn first_run(fx: &Fixture) -> String {
     );
     assert!(!log.contains("stop"), "{log}");
     assert_probes_carry_no_token(fx);
+    assert_no_dns_request(fx);
     local
+}
+
+/// The deploy of `holo docker access` leaves DNS records alone.
+fn assert_no_dns_request(fx: &Fixture) {
+    let requests = fx.server.requests();
+    let dns: Vec<_> = requests
+        .iter()
+        .filter(|(_, target, _)| target.contains("dns_records"))
+        .collect();
+    assert!(dns.is_empty(), "{dns:?}");
 }
 
 #[test]

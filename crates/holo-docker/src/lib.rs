@@ -12,6 +12,8 @@ mod access;
 mod access_plan;
 mod compose;
 mod deploy;
+mod dns;
+mod dns_plan;
 mod dockflare_state;
 mod dotenv;
 mod exec;
@@ -169,8 +171,12 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let selected = args.target.resolve(config, &cwd)?;
 
     match &args.command {
-        DockerCommand::Up => each(selected, |stack| Deployment::new(stack, config).up()),
-        DockerCommand::Down => each(selected, |stack| Deployment::new(stack, config).down()),
+        DockerCommand::Up => each(selected, |stack| {
+            Deployment::new(stack, config).with_dns().up()
+        }),
+        DockerCommand::Down => each(selected, |stack| {
+            Deployment::new(stack, config).with_dns().down()
+        }),
         DockerCommand::Config => each(selected, |stack| Deployment::new(stack, config).config()),
         DockerCommand::Ls => list(selected),
         DockerCommand::Enable { service } => set_enabled(&single(selected)?, service, true),
@@ -311,8 +317,9 @@ fn caddy_next_steps(name: &str) {
          `install -d -o <uid> -g <gid> <data_dir>/{name}`"
     );
     info!(
-        "  3. for each direct service, create a DNS-only (not proxied) record for \
-         <service>.<public_domain> that points at this host's public address"
+        "  3. set `holo config set public_ip <address>` and give CLOUDFLARE_API_TOKEN \
+         Zone: DNS: Edit, so that `holo docker up` creates the DNS-only (not proxied) record \
+         of each direct service; otherwise create these records by hand"
     );
     info!("  4. run `holo docker up`");
     info!(

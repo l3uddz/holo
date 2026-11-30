@@ -1,0 +1,435 @@
+//! The DNS records of direct routes on `holo docker up` and `down`: the
+//! gate, the Cloudflare calls in their phases, and the logs. Every error
+//! becomes a log line; DNS never fails a command. The rules live in
+//! [`crate::dns_plan`].
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use holo_cloudflare::{ApiError, Client, NewRecord, Record};
+use holo_config::{Config, Key};
+use serde_json::Value;
+use tracing::{debug, info, warn};
+
+use crate::dns_plan::{self, Candidate, Facts, Level, Line, Outcome, Ownership, Phase};
+use crate::ingress::{self, Kind, Plan, Services};
+use crate::stack::Stack;
+use crate::stacks;
+
+/// Routes as `(service, hostname)`.
+type Named = Vec<(String, String)>;
+
+/// How long one DNS phase of one stack may take.
+const PHASE_DEADLINE: Duration = Duration::from_secs(10);
+
+/// The preferences that the gate passed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Ready {
+    stack: String,
+    domain: String,
+    ip: IpAddr,
+    registry: stacks::Registry,
+}
+
+/// Checks whether this command manages the DNS records of `stack`. Without
+/// a reason to go on, it logs why and returns `None`: at `info` when
+/// `routes` is set (`up` of a stack with direct routes), else at `debug`.
+pub(crate) fn gate(config: &Config, stack: &Stack, routes: bool) -> Option<Ready> {
+    match check(config, stack) {
+        Ok(ready) => Some(ready),
+        Err(line) => {
+            let line = match line.level {
+                Level::Warn => line,
+                _ if routes => Line::info(line.text),
+                _ => Line::debug(line.text),
+            };
+            emit(&line);
+            None
+        }
+    }
+}
+
+/// The gate's checks, in order; the name check comes last and warns.
+fn check(config: &Config, stack: &Stack) -> Result<Ready, Line> {
+    let skip = |reason: &str| {
+        Line::debug(format!(
+            "not managing the DNS records of direct routes: {reason}; create them by hand"
+        ))
+    };
+    let domain = config
+        .get(Key::PublicDomain)
+        .ok_or_else(|| skip("public_domain is not set"))?;
+    let ip = config
+        .get(Key::PublicIp)
+        .and_then(|ip| ip.parse::<IpAddr>().ok())
+        .ok_or_else(|| skip("public_ip is not set"))?;
+    if !holo_cloudflare::has_token(config) {
+        return Err(skip(
+            "no CLOUDFLARE_API_TOKEN; store one with `holo env set CLOUDFLARE_API_TOKEN`",
+        ));
+    }
+    let name = stack
+        .name()
+        .map_err(|_| skip("the stack directory name is not UTF-8"))?;
+    if !is_marker_name(&name) {
+        return Err(skip(&format!(
+            "the stack directory name {name} holds characters other than letters, digits, \
+             ., _ and -"
+        )));
+    }
+    let registry = stacks::registry(config, stack, &name);
+    if registry.clash {
+        return Err(Line::warn(format!(
+            "not managing DNS records: another registered stack has the directory name {name}, \
+             so their records cannot be told apart"
+        )));
+    }
+    Ok(Ready {
+        stack: name,
+        domain: domain.to_owned(),
+        ip,
+        registry,
+    })
+}
+
+/// Whether `name` may go into a marker.
+fn is_marker_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// What `up` knows from the active configuration.
+pub(crate) struct Active<'a> {
+    pub(crate) plan: &'a Plan,
+    pub(crate) services: &'a Services,
+}
+
+/// The DNS work of one `up` or `down`, after phase 1.
+pub(crate) struct Session {
+    client: Client,
+    zone: String,
+    ready: Ready,
+    tunnels: Named,
+    listed: BTreeMap<String, Vec<Record>>,
+    candidates: Vec<Candidate>,
+}
+
+/// The inputs of phase 1.
+pub(crate) struct Start<'a> {
+    pub(crate) config: &'a Config,
+    pub(crate) stack: &'a Stack,
+    pub(crate) ready: Ready,
+    /// `docker compose … --profile * config --format json`, parsed.
+    pub(crate) kept: Result<Value>,
+    /// `None` on `down`.
+    pub(crate) active: Option<Active<'a>>,
+}
+
+impl Session {
+    /// Phase 1: finds the zone, lists the marked records and picks the
+    /// records to delete, creates the missing records of direct routes, and
+    /// lists the tunnel routes' names. `None` when holo cannot go on.
+    pub(crate) fn start(start: Start<'_>) -> Option<Self> {
+        let kept = start.kept.and_then(|value| ingress::services(&value));
+        let (direct, tunnels) = start
+            .active
+            .as_ref()
+            .map_or_default(|active| routes(active.plan));
+        let has_direct = !direct.is_empty()
+            || kept.as_ref().is_ok_and(|kept| !kept.direct.is_empty())
+            || start
+                .active
+                .as_ref()
+                .is_some_and(|active| !active.services.direct.is_empty());
+        let mut client = match Client::new(start.config) {
+            Ok(client) => client,
+            Err(err) => {
+                emit(&Line::warn(format!(
+                    "could not manage DNS records: {err:#}"
+                )));
+                return None;
+            }
+        };
+        client.set_deadline(Some(Instant::now() + PHASE_DEADLINE));
+        let zone = match client.zone_for(&start.ready.domain) {
+            Ok(zone) => zone.id,
+            Err(err) => {
+                emit(&failure("find the zone of public_domain", &err, has_direct));
+                return None;
+            }
+        };
+        let mut session = Self {
+            client,
+            zone,
+            ready: start.ready,
+            tunnels,
+            listed: BTreeMap::new(),
+            candidates: Vec::new(),
+        };
+        // The marked list comes first, so a slow API leaves the creates
+        // short of time rather than the deletes.
+        let tunnel = tunnel_services(start.active.as_ref());
+        let (active, active_direct) = start
+            .active
+            .as_ref()
+            .map_or_default(|active| (active.services.all.clone(), active.services.direct.clone()));
+        let routed = direct.iter().map(|(service, _)| service.clone()).collect();
+        session.candidates = session.pick(&Picking {
+            stack: start.stack,
+            kept: &kept,
+            active_direct: &active_direct,
+            routed: &routed,
+            active: &active,
+            tunnel: &tunnel,
+            has_direct,
+        });
+        for (service, hostname) in &direct {
+            session.create(service, hostname);
+        }
+        session.list_tunnels(has_direct);
+        session.client.set_deadline(None);
+        Some(session)
+    }
+
+    fn facts(&self) -> Facts<'_> {
+        Facts {
+            stack: &self.ready.stack,
+            domain: &self.ready.domain,
+            ip: self.ready.ip,
+        }
+    }
+
+    /// Creates the record of the direct route of `service`, if it needs one.
+    fn create(&self, service: &str, hostname: &str) {
+        let listed = match self.client.records_named(&self.zone, hostname) {
+            Ok(listed) => listed,
+            Err(err) => {
+                emit(&failure(
+                    &format!("check the DNS records of {hostname}"),
+                    &err,
+                    true,
+                ));
+                return;
+            }
+        };
+        let decided = dns_plan::create(&self.facts(), service, hostname, &listed);
+        decided.lines.iter().for_each(emit);
+        let Some(marker) = decided.marker else {
+            return;
+        };
+        let content = self.ready.ip.to_string();
+        let record = NewRecord {
+            kind: self.facts().kind(),
+            name: hostname,
+            content: &content,
+            comment: &marker,
+        };
+        match self.client.create_record(&self.zone, &record) {
+            Ok(_) => info!("created DNS record {hostname} for {service}"),
+            Err(err) => warn!("{service}: could not create the DNS record {hostname}: {err:#}"),
+        }
+    }
+
+    /// Lists the records at each tunnel route's name.
+    fn list_tunnels(&mut self, has_direct: bool) {
+        for (_, hostname) in &self.tunnels {
+            match self.client.records_named(&self.zone, hostname) {
+                Ok(records) => {
+                    self.listed.insert(hostname.clone(), records);
+                }
+                Err(err) => emit(&failure(
+                    &format!("check the DNS records of {hostname}"),
+                    &err,
+                    has_direct,
+                )),
+            }
+        }
+    }
+
+    /// Lists the marked records and picks the ones to delete.
+    fn pick(&self, picking: &Picking<'_>) -> Vec<Candidate> {
+        let facts = self.facts();
+        let marked = match self.client.records_commented(&self.zone, &facts.prefix()) {
+            Ok(marked) => marked,
+            Err(err) => {
+                emit(&failure(
+                    "list holo's DNS records",
+                    &err,
+                    picking.has_direct,
+                ));
+                return Vec::new();
+            }
+        };
+        let unfinished = stacks::unfinished_services(picking.stack);
+        let own = unfinished
+            .as_ref()
+            .ok_or_else(|| "the stack has no service or cannot be read".to_owned());
+        let elsewhere = self
+            .ready
+            .registry
+            .elsewhere
+            .as_ref()
+            .map_err(|name| format!("the registered stack {name} cannot be read"));
+        let ownership = Ownership {
+            kept: picking
+                .kept
+                .as_ref()
+                .map(|kept| &kept.direct)
+                .map_err(|err| format!("could not read which services are direct: {err:#}")),
+            active_direct: picking.active_direct,
+            own,
+            elsewhere,
+            routed: picking.routed,
+            active: picking.active,
+            tunnel: picking.tunnel,
+        };
+        let (picked, lines) = dns_plan::candidates(&facts, &marked, &ownership);
+        lines.iter().for_each(emit);
+        picked
+    }
+
+    /// Deletes the candidates of `phase`, each after reading it again, and
+    /// reports them; before the start also the tunnel routes they block.
+    pub(crate) fn run(&mut self, phase: Phase) {
+        self.client
+            .set_deadline(Some(Instant::now() + PHASE_DEADLINE));
+        let due: Vec<Candidate> = self
+            .candidates
+            .iter()
+            .filter(|candidate| candidate.phase == phase)
+            .cloned()
+            .collect();
+        let outcomes: Vec<(Candidate, Outcome)> = due
+            .into_iter()
+            .map(|candidate| {
+                let outcome = self.delete(&candidate);
+                (candidate, outcome)
+            })
+            .collect();
+        let tunnels: &[(String, String)] = if phase == Phase::BeforeStart {
+            &self.tunnels
+        } else {
+            &[]
+        };
+        dns_plan::report(tunnels, &self.listed, &outcomes)
+            .iter()
+            .for_each(emit);
+        self.client.set_deadline(None);
+    }
+
+    /// Reads `candidate` again and deletes it when it still matches.
+    fn delete(&self, candidate: &Candidate) -> Outcome {
+        let id = &candidate.record.id;
+        let fresh = match self.client.record(&self.zone, id) {
+            Ok(Some(fresh)) => fresh,
+            Ok(None) => return Outcome::Gone,
+            Err(err) => return Outcome::Failed(format!("{err:#}")),
+        };
+        if !dns_plan::still_matches(&self.facts(), candidate, &fresh) {
+            return Outcome::Changed(fresh);
+        }
+        match self
+            .client
+            .delete_record(&self.zone, id, &candidate.record.name)
+        {
+            Ok(()) => Outcome::Deleted,
+            Err(err) => Outcome::Failed(format!("{err:#}")),
+        }
+    }
+}
+
+/// The inputs of picking the records to delete.
+struct Picking<'a> {
+    stack: &'a Stack,
+    kept: &'a Result<Services>,
+    active_direct: &'a BTreeSet<String>,
+    routed: &'a BTreeSet<String>,
+    active: &'a BTreeSet<String>,
+    tunnel: &'a BTreeSet<String>,
+    has_direct: bool,
+}
+
+/// The direct and the tunnel routes of `plan`, as `(service, hostname)`.
+fn routes(plan: &Plan) -> (Named, Named) {
+    plan.routes()
+        .map(|route| (route.kind, (route.service.clone(), route.hostname.clone())))
+        .fold(
+            (Vec::new(), Vec::new()),
+            |(mut direct, mut tunnel), (kind, pair)| {
+                if kind == Kind::Direct {
+                    direct.push(pair);
+                } else {
+                    tunnel.push(pair);
+                }
+                (direct, tunnel)
+            },
+        )
+}
+
+/// The services with a tunnel route or their own `dockflare.*` labels.
+fn tunnel_services(active: Option<&Active<'_>>) -> BTreeSet<String> {
+    let Some(active) = active else {
+        return BTreeSet::new();
+    };
+    let routed = active
+        .plan
+        .routes()
+        .filter(|route| route.kind != Kind::Direct)
+        .map(|route| route.service.clone());
+    routed
+        .chain(active.services.dockflare.iter().cloned())
+        .collect()
+}
+
+/// The line for a failed `step`. A 401 or 403 is quiet for a stack without
+/// direct services: an Access-only token would warn on every `up`.
+fn failure(step: &str, err: &anyhow::Error, has_direct: bool) -> Line {
+    let refused = err
+        .downcast_ref::<ApiError>()
+        .is_some_and(|err| matches!(err.status, 401 | 403));
+    let text = format!("could not {step}: {err:#}");
+    if refused && !has_direct {
+        Line::debug(text)
+    } else {
+        Line::warn(text)
+    }
+}
+
+fn emit(line: &Line) {
+    match line.level {
+        Level::Debug => debug!("{}", line.text),
+        Level::Info => info!("{}", line.text),
+        Level::Warn => warn!("{}", line.text),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn marker_names_are_plain() {
+        assert!(is_marker_name("media-2.home_lab"));
+        assert!(!is_marker_name("media stack"));
+        assert!(!is_marker_name("média"));
+        assert!(!is_marker_name(""));
+    }
+
+    #[test]
+    fn refusals_are_quiet_only_without_direct_services() {
+        let refused: anyhow::Error = ApiError {
+            what: "listing".to_owned(),
+            status: 403,
+            codes: Vec::new(),
+        }
+        .into();
+        assert_eq!(failure("list", &refused, false).level, Level::Debug);
+        assert_eq!(failure("list", &refused, true).level, Level::Warn);
+        let timeout = anyhow::anyhow!("the request timed out");
+        assert_eq!(failure("list", &timeout, false).level, Level::Warn);
+    }
+}

@@ -51,7 +51,7 @@ impl Template {
     pub(crate) const fn version(self) -> u32 {
         match self {
             Self::Dockflare => 4,
-            Self::Caddy => 1,
+            Self::Caddy => 2,
         }
     }
 
@@ -430,8 +430,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                1,
-                "695f0fdde58c4900807228250eef9d35ada3649232fb7b9dbadf524ef4eb335e"
+                2,
+                "9a7088aaf106f6a4ff0c144b902e4b48773239799215987fd462def114c695af"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );

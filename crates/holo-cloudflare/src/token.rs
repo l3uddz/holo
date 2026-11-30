@@ -8,9 +8,11 @@ use holo_http::Secret;
 /// `holo env`.
 pub const TOKEN_VAR: &str = "CLOUDFLARE_API_TOKEN";
 
-/// The permissions `holo docker access` needs.
-pub const PERMISSIONS: [&str; 4] = [
+/// The permissions holo's commands need: `Zone: DNS: Edit` for the DNS
+/// records of direct routes, the others for `holo docker access`.
+pub const PERMISSIONS: [&str; 5] = [
     "Zone: Zone: Read",
+    "Zone: DNS: Edit",
     "Zone: Access: Apps and Policies: Read",
     "Account: Access: Apps and Policies: Edit",
     "Account: Access: Organizations, Identity Providers, and Groups: Read",
@@ -21,8 +23,15 @@ pub(crate) fn permissions() -> String {
     PERMISSIONS.map(|name| format!("`{name}`")).join(", ")
 }
 
-/// The token from the environment, or else from `holo env`.
-pub(crate) fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Result<Secret> {
+/// Whether a token is available, from holo's environment or `holo env`,
+/// without the error that [`crate::Client::new`] gives when there is none.
+#[must_use]
+pub fn has_token(config: &Config) -> bool {
+    find(|name| std::env::var(name).ok(), config).is_some()
+}
+
+/// The token from the environment when non-empty, else from `holo env`.
+fn find(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<String> {
     env(TOKEN_VAR)
         .filter(|value| !value.is_empty())
         .or_else(|| {
@@ -31,14 +40,17 @@ pub(crate) fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Re
                 .map(|(value, _)| value.to_owned())
         })
         .filter(|value| !value.is_empty())
-        .map(Secret::new)
-        .ok_or_else(|| {
-            anyhow!(
-                "no Cloudflare API token; store one with `holo env set {TOKEN_VAR}`. \
+}
+
+/// The token from the environment, or else from `holo env`.
+pub(crate) fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Result<Secret> {
+    find(env, config).map(Secret::new).ok_or_else(|| {
+        anyhow!(
+            "no Cloudflare API token; store one with `holo env set {TOKEN_VAR}`. \
                  It needs the permissions {}",
-                permissions()
-            )
-        })
+            permissions()
+        )
+    })
 }
 
 #[cfg(test)]
@@ -60,6 +72,14 @@ mod tests {
             assert!(err.contains(name), "{err}");
         }
         assert!(token(|_| Some(String::new()), &config).is_err());
+    }
+
+    #[test]
+    fn finds_no_token_without_one() {
+        let (_tmp, config) = empty_config();
+        assert!(find(|_| None, &config).is_none());
+        assert!(find(|_| Some(String::new()), &config).is_none());
+        assert!(find(|_| Some("cf-example".to_owned()), &config).is_some());
     }
 
     #[test]

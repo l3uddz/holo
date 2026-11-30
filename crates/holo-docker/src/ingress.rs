@@ -236,6 +236,44 @@ enum Skip {
     NoDomain,
 }
 
+/// The services of a resolved configuration, as the DNS records of direct
+/// routes need them.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Services {
+    /// Every service name.
+    pub(crate) all: BTreeSet<String>,
+    /// The services whose `holo.ingress` is `direct`, whatever holo does
+    /// with their route.
+    pub(crate) direct: BTreeSet<String>,
+    /// The services with their own `dockflare.*` labels.
+    pub(crate) dockflare: BTreeSet<String>,
+}
+
+/// Reads [`Services`] from `docker compose config --format json` output.
+///
+/// # Errors
+///
+/// Fails when `services` is missing or is not an object: then holo cannot
+/// tell which services are direct.
+pub(crate) fn services(config: &Value) -> Result<Services> {
+    let entries = config
+        .get("services")
+        .and_then(Value::as_object)
+        .context("the configuration has no services object")?;
+    let mut found = Services::default();
+    for (name, service) in entries {
+        let labels = service.get("labels").and_then(Value::as_object);
+        found.all.insert(name.clone());
+        if label(labels, INTENT) == Some("direct") {
+            found.direct.insert(name.clone());
+        }
+        if labels.is_some_and(|labels| labels.keys().any(|key| key.starts_with(DOCKFLARE))) {
+            found.dockflare.insert(name.clone());
+        }
+    }
+    Ok(found)
+}
+
 /// Plans the ingress file from `docker compose config --format json` output.
 pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
     let mut plan = Plan::default();
@@ -523,6 +561,48 @@ pub(crate) fn remove(stack: &Stack) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lists_direct_services_whatever_their_route() {
+        let config = json!({"services": {
+            "bad-port": {"labels": {"holo.ingress": "direct", "holo.port": "http"}},
+            "own-caddy": {"labels": {"holo.ingress": "direct", "holo.caddy": "x.example.com"}},
+            "controller": {"labels": {"holo.ingress": "direct", "holo.ingress.controller": "direct"}},
+            "other-mode": {"labels": {"holo.ingress": "direct"}, "network_mode": "service:x"},
+            "Not_A_Label": {"labels": {"holo.ingress": "direct"}},
+            "public": {"labels": {"holo.ingress": "public", "holo.port": "80"}},
+            "own-tunnel": {"labels": {"dockflare.hostname": "t.example.com"}},
+            "plain": {}
+        }});
+        let found = services(&config).unwrap();
+        let names = |list: &[&str]| {
+            list.iter()
+                .map(|name| (*name).to_owned())
+                .collect::<BTreeSet<_>>()
+        };
+        assert_eq!(
+            found.direct,
+            names(&[
+                "Not_A_Label",
+                "bad-port",
+                "controller",
+                "other-mode",
+                "own-caddy"
+            ])
+        );
+        assert_eq!(found.dockflare, names(&["own-tunnel"]));
+        assert_eq!(found.all.len(), 8);
+    }
+
+    #[test]
+    fn needs_a_services_object() {
+        assert!(services(&json!({})).is_err());
+        assert!(services(&json!({"services": []})).is_err());
+        assert_eq!(
+            services(&json!({"services": {}})).unwrap(),
+            Services::default()
+        );
+    }
 
     struct Fixture {
         domain: Option<&'static str>,

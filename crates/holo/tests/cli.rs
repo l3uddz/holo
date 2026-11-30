@@ -1479,11 +1479,13 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains(
             "install -d -o <uid> -g <gid> <data_dir>/caddy",
         ))
+        .stderr(predicate::str::contains("public_ip"))
+        .stderr(predicate::str::contains("Zone: DNS: Edit"))
         .stderr(predicate::str::contains("DNS-only"))
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
     let compose = fx.read("stack/core/caddy/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=caddy version=1 service=caddy "));
+    assert!(compose.starts_with("# holo-template: template=caddy version=2 service=caddy "));
     fx.holo()
         .args(["docker", "ls"])
         .assert()

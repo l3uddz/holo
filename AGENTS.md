@@ -34,15 +34,19 @@ Cargo workspace; run commands from the repository root.
   stop on failure), `access_plan.rs` holds its pure checks of Access
   applications, policies, Dockflare groups and resolved labels,
   `dockflare_state.rs` reads one access group and one rule from Dockflare's
-  `state.json` for `--group`, and `exec.rs` runs `docker`.
+  `state.json` for `--group`, `dns.rs` creates and deletes the DNS records
+  of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
+  decisions (marker, what to create, what to delete, the warnings), and
+  `exec.rs` runs `docker`.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and the debug-only test origins.
 - `crates/holo-cloudflare`: the Cloudflare API client for
-  `holo docker access`. `token.rs` reads `CLOUDFLARE_API_TOKEN` and lists the
-  permissions, `client.rs` sends requests and reads every page of a list,
-  `zones.rs` finds the zone and verifies the token, `access.rs` reads and
-  creates Access applications, and `probe.rs` checks that a route redirects
-  to the Access login.
+  `holo docker access` and the DNS records of direct routes. `token.rs` reads
+  `CLOUDFLARE_API_TOKEN` and lists the permissions, `client.rs` sends
+  requests and reads every page of a list, `zones.rs` finds the zone and
+  verifies the token, `dns.rs` lists, reads, creates and deletes DNS
+  records, `access.rs` reads and creates Access applications, and `probe.rs`
+  checks that a route redirects to the Access login.
 - `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
   releases from the GitHub API and follows redirects itself, `release.rs`
   parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
@@ -56,8 +60,8 @@ Cargo workspace; run commands from the repository root.
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress`, `stack-env`, `updates`, `plugin-registry` and
-  `cloudflare-access`.
+  `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
+  `cloudflare-access` and `direct-dns`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -110,11 +114,13 @@ new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
 A change of the Dockflare template's image must also recheck, against that
 version's source, the fields of Dockflare's `state.json` that
-`dockflare_state.rs` reads and how Dockflare applies an access group. A
-change of the Caddy template's image must recheck, against that version's
-source, the Docker calls of caddy-docker-proxy against the socket proxy's
-allow-list, its label matcher for `CADDY_DOCKER_LABEL_PREFIX`, and how
-`CADDY_ADMIN: "off"` loads the configuration.
+`dockflare_state.rs` reads and how Dockflare applies an access group, and
+how Dockflare creates, overwrites and deletes its `CNAME` and when it
+reconciles, which `dns.rs` relies on for a switch between Caddy and the
+tunnel. A change of the Caddy template's image must recheck, against that
+version's source, the Docker calls of caddy-docker-proxy against the socket
+proxy's allow-list, its label matcher for `CADDY_DOCKER_LABEL_PREFIX`, and
+how `CADDY_ADMIN: "off"` loads the configuration.
 
 ## Specs
 
@@ -166,7 +172,9 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
   which run `holo docker access` against a local fake of the Cloudflare
-  API, and in `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
+  API, in `crates/holo/tests/dns.rs`, which run the DNS records of
+  `holo docker up` and `down` against the same kind of fake, and in
+  `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
   against local servers in place of the GitHub API.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which

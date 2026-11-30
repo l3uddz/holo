@@ -39,6 +39,14 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 /// The most error codes an error names.
 const MAX_CODES: usize = 5;
 
+/// The HTTP methods holo sends to the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Method {
+    Get,
+    Post,
+    Delete,
+}
+
 /// An answer that was not a success, by status and Cloudflare's codes.
 #[derive(Debug)]
 pub struct ApiError {
@@ -138,12 +146,17 @@ impl Client {
 
     /// The `result` of `GET <path>`.
     pub(crate) fn get(&self, path: &str, what: &str) -> Result<Value> {
-        Ok(self.request("GET", path, None, what)?.result)
+        Ok(self.request(Method::Get, path, None, what)?.result)
     }
 
     /// The `result` of `POST <path>` with the JSON `body`.
     pub(crate) fn post(&self, path: &str, body: &Value, what: &str) -> Result<Value> {
-        Ok(self.request("POST", path, Some(body), what)?.result)
+        Ok(self.request(Method::Post, path, Some(body), what)?.result)
+    }
+
+    /// `DELETE <path>`. Holo needs nothing from the answer but its success.
+    pub(crate) fn delete(&self, path: &str, what: &str) -> Result<()> {
+        self.request(Method::Delete, path, None, what).map(drop)
     }
 
     /// Every item of the list at `path`, page by page. Fails when the pages
@@ -155,7 +168,7 @@ impl Client {
         let (mut total, mut count) = (None, None);
         for page in 1..=PAGE_LIMIT {
             let page_path = format!("{path}{separator}page={page}&per_page={PER_PAGE}");
-            let envelope = self.request("GET", &page_path, None, what)?;
+            let envelope = self.request(Method::Get, &page_path, None, what)?;
             let info = envelope.info.as_ref();
             let Value::Array(batch) = envelope.result else {
                 return Err(anyhow!("a page is not a list")).with_context(incomplete);
@@ -174,7 +187,7 @@ impl Client {
 
     fn request(
         &self,
-        method: &str,
+        method: Method,
         path: &str,
         body: Option<&Value>,
         what: &str,
@@ -197,33 +210,44 @@ impl Client {
 
     fn send(
         &self,
-        method: &str,
+        method: Method,
         uri: Uri,
         body: Option<&Value>,
         timeout: Duration,
     ) -> Result<Response<ureq::Body>, ureq::Error> {
         let auth = format!("Bearer {}", self.token.expose());
-        if method == "POST" {
-            let text = body.map_or_else(String::new, Value::to_string);
-            return self
+        match method {
+            Method::Post => {
+                let text = body.map_or_else(String::new, Value::to_string);
+                self.agent
+                    .post(uri)
+                    .header("Authorization", &auth)
+                    .header("User-Agent", &self.user_agent)
+                    .header("Content-Type", "application/json")
+                    .config()
+                    .timeout_global(Some(timeout))
+                    .build()
+                    .send(text)
+            }
+            Method::Get => self
                 .agent
-                .post(uri)
+                .get(uri)
                 .header("Authorization", &auth)
                 .header("User-Agent", &self.user_agent)
-                .header("Content-Type", "application/json")
                 .config()
                 .timeout_global(Some(timeout))
                 .build()
-                .send(text);
+                .call(),
+            Method::Delete => self
+                .agent
+                .delete(uri)
+                .header("Authorization", &auth)
+                .header("User-Agent", &self.user_agent)
+                .config()
+                .timeout_global(Some(timeout))
+                .build()
+                .call(),
         }
-        self.agent
-            .get(uri)
-            .header("Authorization", &auth)
-            .header("User-Agent", &self.user_agent)
-            .config()
-            .timeout_global(Some(timeout))
-            .build()
-            .call()
     }
 }
 
