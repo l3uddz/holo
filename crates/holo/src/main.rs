@@ -36,7 +36,7 @@ enum Command {
     /// Show or change host preferences exported as HOLO_* variables
     Config(holo_config::ConfigArgs),
 
-    /// Manage a Docker Compose stack of core/* and app/* services
+    /// Manage Docker Compose services in registered stacks
     Docker(holo_docker::DockerArgs),
 
     /// Store key settings for stacks, such as tokens, passed on as variables

@@ -27,7 +27,7 @@ No commit. The maintainer's coordinator runs this after asking. It must be done 
 
 Commit: `fix(cli): describe holo docker without core and app folders`
 
-- [ ] 2.1 Fix the help line of `holo docker` in `crates/holo/src/main.rs`, and the `core/*` sentence in `openspec/config.yaml`.
+- [x] 2.1 Fix the help line of `holo docker` in `crates/holo/src/main.rs`, and the `core/*` sentence in `openspec/config.yaml`.
 
   Verify: `holo --help` doesn't say `core/*`.
 
