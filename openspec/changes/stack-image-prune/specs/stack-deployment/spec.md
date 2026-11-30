@@ -88,7 +88,7 @@ Right before `up -d`, holo SHALL note the image ID and reference of each service
 
 - **GIVEN** a container of the project `stack` has the label `com.docker.compose.project.working_dir` of another directory, or none, or one that no longer resolves
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo warns that it does not remove replaced images, runs no `docker image rm`, and `up` succeeds
+- **THEN** holo warns that it does not remove replaced images, names the short ID of that container, runs no `docker image rm`, and `up` succeeds
 
 #### Scenario: One-off container
 
@@ -116,7 +116,13 @@ Right before `up -d`, holo SHALL note the image ID and reference of each service
 
 ### Requirement: Which replaced images holo removes
 
-A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL remove it when it has no tag. A candidate with one tag SHALL go only when a service container of the stack used it by that plain tag and the tag still resolves to its ID; an image ID, ID prefix or digest reference gives no tag. Any other tag, or a digest reference among its tags, SHALL keep it. A failed lookup SHALL keep every candidate. holo SHALL never run `docker image prune`.
+A candidate SHALL be an image ID noted before `up -d` and not after that `docker image ls -a -q --no-trunc` still lists. holo SHALL remove it when it has no tag. A candidate with one tag SHALL go only when a service container of the stack used it by that plain tag, not by an ID or digest, and the tag still resolves to its ID. Any other tag, or a digest reference among its tags, SHALL keep it. A failed lookup SHALL keep every candidate. holo SHALL never run `docker image prune`.
+
+#### Scenario: Old image already gone
+
+- **GIVEN** two candidates, and the containerd image store already dropped one of them because a build moved its tag
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo inspects only the other candidate, removes it as the rules say, and logs no warning
 
 #### Scenario: Update by pull
 
@@ -180,7 +186,7 @@ A candidate SHALL be an image ID noted before `up -d` and not after. holo SHALL 
 
 ### Requirement: Declared services keep their images
 
-When a candidate has a tag, holo SHALL also resolve the `image` of each service in the resolved configuration that `up` read, and keep each candidate one resolves to, even when the service has no container. A failed lookup SHALL keep every candidate.
+holo SHALL keep a candidate when a service in the resolved configuration that `up` read has as its `image` the same reference that a service container of the stack used the candidate by, and that reference still names the candidate: an image ID, an ID prefix or a digest reference always does, and a plain tag does when it still resolves to the candidate. This holds also when the service has no container. holo SHALL look up no service's `image` for this.
 
 #### Scenario: Service scaled to zero
 
@@ -188,27 +194,39 @@ When a candidate has a tag, holo SHALL also resolve the `image` of each service 
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo keeps the image of `local/worker:1`, and scaling `worker` back to one later finds it
 
-#### Scenario: Declared image cannot be resolved
+#### Scenario: Service scaled to zero that names its image by ID
 
-- **GIVEN** a candidate has a tag, and `docker image inspect --format {{.Id}}` fails for the `image` of a service
+- **GIVEN** the service `worker` uses `image: "sha256:1111…"`, or the ID prefix `1111`, of an image without a tag, and its `deploy.replicas` changed to `0`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo removes no image, logs at `info` that it keeps the replaced images, and `up` succeeds
+- **THEN** holo keeps that image, and runs no `docker image inspect --format {{.Id}}`
+
+#### Scenario: Service image missing from the host
+
+- **GIVEN** a service with `pull_policy: never`, `deploy.replicas: 0` and an `image` that is not on the host, and another service replaced its image with one tag
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo looks up no reference of that service, and removes the replaced image as the rules say
 
 ### Requirement: Image mounts keep every image
 
-When there are candidates, holo SHALL list and inspect all the host's containers once, after `up -d`, for their mount types only, with the same validation as the stack's listing. When a container has a mount of type `image`, holo SHALL remove no image and log at `info` that it keeps the replaced images. When the listing fails or is incomplete, holo SHALL warn and remove no image.
+When holo has chosen images to remove, it SHALL list and inspect all the host's containers after `up -d`, for their mount types only, with the same validation as the stack's listing. When a container has a mount of type `image`, holo SHALL remove no image and log at `info` that it keeps the replaced images. When the listing fails or is incomplete, holo SHALL try it once more, and if that fails too, warn and remove no image.
 
 #### Scenario: Image mount on the host
 
-- **GIVEN** a container of any project has a mount of type `image`
+- **GIVEN** holo has chosen an image to remove, and a container of any project has a mount of type `image`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo removes no image and logs at `info` that it keeps the replaced images
 
 #### Scenario: Host listing fails
 
-- **GIVEN** there are candidates, and listing or inspecting the host's containers fails
+- **GIVEN** holo has chosen an image to remove, and listing or inspecting the host's containers fails twice
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo warns that it does not remove replaced images, and `up` succeeds
+
+#### Scenario: Host listing fails once
+
+- **GIVEN** holo has chosen an image to remove, and inspecting the host's containers fails once, as when a container exits during the listing
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists the host's containers again, finds no image mount, and removes the image
 
 ### Requirement: How holo removes an image
 
