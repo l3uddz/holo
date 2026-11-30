@@ -103,7 +103,7 @@ Bind { source, read_only }
 **With a snapshot:**
 - holo runs `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user. If that fails, holo notes the error and falls back to the stop per app.
 - Each app is read from `<snapshot>/<name>`.
-- At the end holo runs `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`.
+- At the end holo runs `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`. It reports their diagnostics after both commands finish.
 - The snapshot holds the state after a power cut, and the README says so.
 - **An app folder that is a mount point, or a subvolume root of its own** (inode 256, or `st_dev` different from `data_dir`), is empty in the snapshot. That app uses the stop per app, with a note.
 - **A deeper subvolume** shows up in the snapshot as an empty placeholder folder with inode 2. The walker checks that before anything else and fails the app, naming the path.

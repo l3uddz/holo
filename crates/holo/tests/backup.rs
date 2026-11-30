@@ -80,6 +80,9 @@ case "$1" in
         echo 'test archive failure' >&2
         exit 1
     fi
+    if [ "$2" = archive ] && [ "${3##*/}" = "$FAKE_DOCKER_PLACEHOLDER" ]; then
+        export HOLO_TEST_PLACEHOLDER="$3/placeholder"
+    fi
     exec "$exe" "$@"
     ;;
   *) exit 2 ;;
@@ -312,6 +315,8 @@ fn unreadable_stack_files_are_skipped() {
     let fx = Fixture::new();
     fx.write("stack/private", "");
     fx.write("stack/restricted/file", "");
+    fx.write("stack/becomes-unreadable", "original");
+    let unreadable = fx.path("stack/becomes-unreadable");
     let path = fx.path("stack/private");
     let restricted = fx.path("stack/restricted");
     fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
@@ -331,8 +336,15 @@ fn unreadable_stack_files_are_skipped() {
             .unwrap()
             .contains("stack/private")
     );
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o000)).unwrap();
     let restored = restore(&fx).arg("--config").output().unwrap();
+    let overwrite = restore(&fx)
+        .args(["--config", "--overwrite-config"])
+        .output()
+        .unwrap();
     fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&unreadable, fs::Permissions::from_mode(0o600)).unwrap();
+    overwrite.assert().success();
     restored
         .assert()
         .success()
@@ -351,7 +363,10 @@ fn backup_is_built_in_and_the_helper_is_hidden() {
     let help = String::from_utf8(help.stdout).unwrap();
     let commands: Vec<_> = help
         .lines()
-        .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
+        .skip_while(|line| *line != "Commands:")
+        .skip(1)
+        .take_while(|line| !line.is_empty())
+        .filter_map(|line| line.split_whitespace().next())
         .collect();
     assert!(commands.contains(&"backup"));
     assert!(commands.contains(&"restore"));
@@ -670,15 +685,17 @@ fn a_failed_snapshot_falls_back_to_stopping() {
 #[test]
 fn failed_snapshot_delete_leaves_a_finished_run_and_prints_both_commands() {
     let fx = stop_fixture();
-    fx.create()
+    let output = fx
+        .create()
         .env("HOLO_TEST_SNAPSHOT", "1")
         .env("FAKE_DELETE_ERROR", "1")
         .assert()
-        .code(1)
-        .stderr(
-            predicate::str::contains("btrfs property set -ts")
-                .and(predicate::str::contains("btrfs subvolume delete")),
-        );
+        .code(1);
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let failure = stderr.find("could not remove snapshot").unwrap();
+    let clear = stderr.find("btrfs property set -ts").unwrap();
+    let delete = stderr.find("btrfs subvolume delete").unwrap();
+    assert!(failure < clear && clear < delete, "{stderr}");
     let path = fx.run();
     assert!(path.join("manifest.toml").is_file());
     assert!(!path.to_string_lossy().ends_with(".partial"));
@@ -1082,7 +1099,7 @@ fn default_home_backup() -> Fixture {
     fx.write(
         "config/config.toml",
         &format!(
-            "data_dir = \"{root}/data\"\nbackup_dir = \"{root}/backups\"\nuid = 55000\ngid = 55010\n[stacks]\nmedia = \"{root}/source-home/holo/media\"\n"
+            "data_dir = \"{root}/data\"\nbackup_dir = \"{root}/backups\"\nuid = 55000\ngid = 55010\nhostname = 'example-host'\npublic_ip = '192.0.2.10'\nlan_ip = '192.0.2.20'\ndocker_gid = 55020\n[stacks]\nmedia = \"{root}/source-home/holo/media\"\n"
         ),
     );
     fs::set_permissions(
@@ -1098,35 +1115,63 @@ fn default_home_backup() -> Fixture {
 }
 
 #[test]
-fn new_host_restore_maps_default_stack_paths_and_writes_target_ids() {
-    let fx = default_home_backup();
-    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
-    let home = fx.path("target-home");
-    let path = fx.path("target/config.toml");
-    fx.holo()
-        .arg("restore")
-        .arg(fx.run())
-        .env("HOLO_CONFIG", &path)
-        .env("HOME", &home)
-        .env("HOLO_UID", "55001")
-        .env("HOLO_GID", "55011")
-        .assert()
-        .success()
-        .stdout("")
-        .stderr(predicate::str::contains(
-            "remap UID 55000 to 55001, GID 55010 to 55011",
-        ))
-        .stderr(predicate::str::contains("check these restored preferences"))
-        .stderr(predicate::str::contains("sample-secret-value").not());
-    let config = fs::read_to_string(&path).unwrap();
-    let target = home.join("holo/media");
-    assert!(config.contains(&target.display().to_string()));
-    assert!(config.contains("uid = \"55001\""));
-    assert!(config.contains("gid = \"55011\""));
-    assert!(target.join("alpha/compose.yml").is_file());
-    assert!(!target.join("compose.auto.yml").exists());
-    assert_eq!(mode(&path), 0o600);
-    assert_eq!(mode(&path.with_file_name("env.toml")), 0o600);
+fn new_host_restore_maps_stack_paths_and_reports_the_target_preferences() {
+    for override_owner in [false, true] {
+        let fx = default_home_backup();
+        fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+        let home = fx.path("target-home");
+        let path = fx.path("target/config.toml");
+        let mut command = fx.holo();
+        command
+            .arg("restore")
+            .arg(fx.run())
+            .env("HOLO_CONFIG", &path)
+            .env("HOME", &home);
+        let (uid, gid) = if override_owner {
+            command.env("HOLO_UID", "55001").env("HOLO_GID", "55011");
+            ("55001".to_owned(), "55011".to_owned())
+        } else {
+            (user_id("-u"), user_id("-g"))
+        };
+        let output = command.output().unwrap();
+        output
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains(format!(
+                "remap UID 55000 to {uid}, GID 55010 to {gid}"
+            )))
+            .stderr(predicate::str::contains("sample-secret-value").not())
+            .stderr(predicate::str::contains("run `holo docker up`"))
+            .stderr(predicate::str::contains("hostname = example-host"))
+            .stderr(predicate::str::contains("public_ip = 192.0.2.10"))
+            .stderr(predicate::str::contains("lan_ip = 192.0.2.20"))
+            .stderr(predicate::str::contains("docker_gid = 55020"))
+            .stderr(predicate::str::contains(format!("uid = {uid}")))
+            .stderr(predicate::str::contains(format!("gid = {gid}")))
+            .stderr(predicate::str::contains(format!(
+                "data_dir = {}",
+                fx.path("data").display()
+            )));
+        check_new_host_files(&fx, &path, &home.join("holo/media"), &uid, &gid);
+    }
+}
+
+fn user_id(flag: &str) -> String {
+    let id = Command::new("id").arg(flag).output().unwrap();
+    assert!(id.status.success());
+    String::from_utf8(id.stdout).unwrap().trim().to_owned()
+}
+
+fn check_new_host_files(fx: &Fixture, config_path: &Path, stack: &Path, uid: &str, gid: &str) {
+    let config = fs::read_to_string(config_path).unwrap();
+    assert!(config.contains(&stack.display().to_string()));
+    assert!(config.contains(&format!("uid = \"{uid}\"")));
+    assert!(config.contains(&format!("gid = \"{gid}\"")));
+    assert!(stack.join("alpha/compose.yml").is_file());
+    assert!(!stack.join("compose.auto.yml").exists());
+    assert_eq!(mode(config_path), 0o600);
+    assert_eq!(mode(&config_path.with_file_name("env.toml")), 0o600);
     assert_eq!(
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
         "app data\n"
@@ -1569,11 +1614,16 @@ fn an_empty_subvolume_placeholder_fails_only_its_app() {
     fx.app("beta");
     fs::create_dir(fx.path("data/alpha/placeholder")).unwrap();
     fx.create()
-        .arg("--live")
-        .env("HOLO_TEST_PLACEHOLDER", fx.path("data/alpha/placeholder"))
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DOCKER_PLACEHOLDER", "alpha")
         .assert()
         .code(1)
         .stderr(predicate::str::contains("empty subvolume placeholder"));
+    assert!(
+        fx.log()
+            .lines()
+            .any(|line| line.contains("__helper archive") && line.contains(".holo-snapshot-"))
+    );
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
 }
@@ -1722,4 +1772,150 @@ fn failed_extract_cleanup_keeps_the_archive_error_as_cause() {
         ))
         .stderr(predicate::str::contains("Unknown frame descriptor"));
     assert!(stage.is_dir());
+}
+
+#[test]
+fn backup_of_one_address_archives_only_that_app() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.create().arg("media/alpha").assert().success();
+    let run = fx.run();
+    assert!(run.join("holo.tar.zst").is_file());
+    assert!(run.join("apps/alpha.tar.zst").is_file());
+    assert!(!run.join("apps/beta.tar.zst").exists());
+}
+
+#[test]
+fn a_service_without_data_is_reported_and_has_no_archive() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.app("beta");
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("alpha has no data folder"));
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+}
+
+#[test]
+fn one_app_restore_leaves_the_other_app_and_config_alone() {
+    use std::os::unix::fs::MetadataExt as _;
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    let original = fs::metadata(fx.path("data/alpha/data")).unwrap();
+    fx.create().assert().success();
+    let config = fx.path("config/config.toml");
+    let changed = format!(
+        "hostname = 'example-change'\n{}",
+        fs::read_to_string(&config).unwrap()
+    );
+    fs::write(&config, &changed).unwrap();
+    fx.write("config/env.toml", "TOKEN = 'example-changed'\n");
+    fx.write("data/alpha/data", "lost");
+    fx.write("data/beta/data", "keep");
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("remap UID").not());
+    let restored = fs::metadata(fx.path("data/alpha/data")).unwrap();
+    assert_eq!(
+        (restored.uid(), restored.gid()),
+        (original.uid(), original.gid())
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+    assert_eq!(
+        fs::read_to_string(fx.path("data/beta/data")).unwrap(),
+        "keep"
+    );
+    assert_eq!(fs::read_to_string(config).unwrap(), changed);
+    assert_eq!(
+        fs::read_to_string(fx.path("config/env.toml")).unwrap(),
+        "TOKEN = 'example-changed'\n"
+    );
+}
+
+#[test]
+fn whole_restore_after_data_loss_keeps_matching_host_files() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.create().assert().success();
+    fs::remove_dir_all(fx.path("data")).unwrap();
+    let output = restore(&fx).assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    for path in ["config/config.toml", "config/env.toml", "stack"] {
+        assert!(
+            stderr.contains(&format!("skip identical {}", fx.path(path).display())),
+            "{stderr}"
+        );
+    }
+    for app in ["alpha", "beta"] {
+        assert_eq!(
+            fs::read_to_string(fx.path(&format!("data/{app}/data"))).unwrap(),
+            "app data\n"
+        );
+    }
+    assert!(
+        !fx.log()
+            .lines()
+            .any(|line| line.starts_with("compose ")
+                && line.split_whitespace().any(|arg| arg == "up"))
+    );
+}
+
+#[test]
+fn restore_refuses_partial_and_newer_runs_before_extracting() {
+    let fx = backed_up();
+    let run = fx.run();
+    let partial = run.with_extension("partial");
+    fs::rename(&run, &partial).unwrap();
+    fx.holo()
+        .arg("restore")
+        .arg(&partial)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is incomplete"));
+    fs::rename(&partial, &run).unwrap();
+    fs::write(run.join("manifest.toml"), "format = 2\n").unwrap();
+    restore(&fx)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("a newer holo wrote this run"));
+    assert!(!fx.log().contains("__helper"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn hangup_with_closed_stderr_still_deletes_the_snapshot() {
+    let fx = stop_fixture();
+    let (reader, writer) = std::io::pipe().unwrap();
+    drop(reader);
+    let mut child = fx
+        .create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_HANG", "1")
+        .stderr(writer)
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    assert_eq!(stale_snapshots(&fx), 1);
+    assert!(
+        Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(stale_snapshots(&fx), 0);
 }

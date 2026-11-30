@@ -1466,12 +1466,31 @@ fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
         Sums::Good,
         false,
     );
+    fx.plugin("health", "example/holo-health", "1.2.3");
+    let lock = fx.tmp.path().join("backup.lock");
+    let observed = Arc::new(AtomicBool::new(false));
+    let during_resume = Arc::clone(&observed);
+    // Only the resumed process reaches the plugin step.
+    fx.github.api.route(
+        "/repos/example/holo-health/releases/latest",
+        Reply::ok(r#"{"tag_name":"v1.2.3","assets":[]}"#).before(move || {
+            let lock = fs::File::open(&lock).unwrap();
+            during_resume.store(
+                matches!(lock.try_lock(), Err(fs::TryLockError::WouldBlock)),
+                Ordering::SeqCst,
+            );
+        }),
+    );
     fx.holo_at(&copy("lock-handoff"))
         .arg("update")
         .env("RESUME", assert_cmd::cargo::cargo_bin!("holo"))
         .assert()
         .success()
         .stderr(predicate::str::contains("finishing the update"));
+    assert!(
+        observed.load(Ordering::SeqCst),
+        "resumed update did not hold backup.lock"
+    );
 }
 
 // ---------------------------------------------------------------- hand-off

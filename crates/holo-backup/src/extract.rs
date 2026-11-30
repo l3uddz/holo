@@ -603,7 +603,8 @@ mod tests {
         header.set_metadata(&fs::metadata(dir.path()).unwrap());
         header.set_entry_type(EntryType::Regular);
         header.set_size(0);
-        header.set_mode(0o400);
+        tar.append_pax_extensions([("mtime", b"123.000000456".as_slice())])
+            .unwrap();
         tar.append_data(&mut header, "first", io::empty()).unwrap();
         header.set_entry_type(EntryType::Fifo);
         tar.append_data(&mut header, "unsupported", io::empty())
@@ -611,10 +612,8 @@ mod tests {
         let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
         let err = unpack_members(bytes.as_slice(), dir.path(), identity()).unwrap_err();
         assert!(err.to_string().contains("unsupported archive member"));
-        assert_eq!(
-            fs::metadata(dir.path().join("first")).unwrap().mode() & 0o777,
-            0o400
-        );
+        let meta = fs::metadata(dir.path().join("first")).unwrap();
+        assert_eq!((meta.mtime(), meta.mtime_nsec()), (123, 456));
     }
 
     #[test]

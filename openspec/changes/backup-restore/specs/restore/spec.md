@@ -2,7 +2,7 @@
 
 ### Requirement: Restore a run
 
-`holo restore <run> [<address>…]` SHALL accept `latest`, a run name, or a run folder path. By default it SHALL restore config and stacks, then completed apps in name order. `--apps` SHALL restore only completed apps, `--config` only config and stacks, and addresses only the named apps. With no address, any failed app in scope SHALL produce a warning and exit status 1 after the rest restore. holo SHALL end with a `holo docker up` hint.
+`holo restore <run> [<address>…]` SHALL accept `latest`, a run name, or a run folder path. By default it SHALL restore config and stacks, then completed apps in name order. `--apps` SHALL restore only completed apps, `--config` only config and stacks, and addresses only the named apps. With no address, any failed app in scope SHALL produce a warning and exit status 1 after the rest restore. holo SHALL never run `up` and SHALL end with a `holo docker up` hint.
 
 #### Scenario: One app
 
@@ -16,7 +16,7 @@
 
 ### Requirement: Checks before any change
 
-Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots or are or contain mounts. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.
+Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots, mount points, or contain mount points. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.
 
 #### Scenario: Damaged archive
 

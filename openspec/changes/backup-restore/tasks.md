@@ -46,7 +46,7 @@ Commit: `feat(update): refuse to update while a backup or restore runs`
 - [x] 4.1 `holo-config`: a public guard over `backup.lock` next to the config file, with `File::try_lock` and `O_CLOEXEC`. It fails with "a backup or restore is running".
 - [x] 4.2 `holo-update`: `holo update` takes it for its whole run, and so does the hand-off binary. `--check` doesn't take it.
 
-  Verify: `update.rs` tests that hold the lock: `holo update` fails and installs nothing, `--check` works, and a hand-off while the update holds the lock still finishes.
+  Verify: `update.rs` tests that hold the lock: `holo update` fails and installs nothing, `--check` works, and the resumed binary holds the lock during its plugin check.
 
 ## 5. First slice: holo backup create --live
 
@@ -75,7 +75,7 @@ Commit: `feat(backup): back up the config and app data`
   - the run flags and capabilities of D4;
   - a stdout hasher thread, writing the 0600 file;
   - the byte check;
-  - details from stderr;
+  - warnings from stderr;
   - the exit code from task 1.
 - [x] 5.5 `manifest.rs`: format 1 with all D7 fields, the UTC time stamp, `.partial` and the final rename with syncs, and the checks on read.
 - [x] 5.6 `config_archive.rs`: write `holo.tar.zst` as the user. Leave out the generated `compose.auto*.yml`, skip unreadable files with a warning, and list them in the manifest.
@@ -103,9 +103,10 @@ Commit: `feat(backup): back up the config and app data`
     - the files and modes of a run;
     - an unreadable stack file skipped;
     - a failed app giving exit 1;
+    - a service without data and a backup of one app when two exist;
     - the second-run lock error;
     - the static-binary error;
-    - `holo --help` lists `backup` and not `__helper`;
+    - `holo --help` lists `backup` and `restore` and omits `__helper`;
     - `holo plugin add backup …` and `restore` are refused;
     - a `holo-backup` on `PATH` is not run;
     - no token value in output.
@@ -124,7 +125,7 @@ Commit: `feat(backup): exclude and skip by backup.toml, labels and options`
   - excluded folders kept as empty members;
   - the stack that doesn't resolve: a warning, `backup.toml` only, and the manifest flag;
   - all patterns checked before any change.
-- [x] 6.4 Addresses for `create`: `name` or `stack/name`, with an unknown address failing before any change.
+- [x] 6.4 Addresses for `create`: `name` or `stack/name`, with an unknown address failing before Compose or backup writes, after recovery.
 
   Verify:
   - unit tests of the merge, the attribution, the strict file, and the gitignore cases: no `/`, a leading and a trailing `/`, `**`, `!`;
@@ -161,11 +162,11 @@ Commit: `feat(backup): stop the containers that write into an app`
   - a container labelled `stop: "false"`;
   - a namespace dependent stopped before and started after its provider;
   - a mount of all of `data_dir` warned about and not stopped;
-  - containers started after a helper failure, after SIGINT and after SIGTERM, with exit 130;
+  - containers started after a helper failure and after SIGINT, SIGTERM or SIGHUP, with exit 130 on signals;
   - journal recovery, including a removed ID;
   - the helper sweep;
   - `--live` stops nothing;
-  - ENOSPC from a fake writer keeps `.partial`.
+  - ENOSPC from `/dev/full` keeps `.partial` and restarts containers.
 
 ## 8. Snapshots
 
@@ -173,7 +174,7 @@ Commit: `feat(backup): read apps from one btrfs snapshot`
 
 Before this task, the coordinator runs the btrfs sequence on the test server, with a throwaway subvolume, after asking the maintainer.
 
-- [x] 8.1 `snapshot.rs`:
+- [ ] 8.1 `snapshot.rs`:
   - the checks of D3, with `mountinfo` parsing in a pure function;
   - the snapshot, and the fallback with a note when its command fails;
   - the delete in the guard, with the expected warning shown;
@@ -181,7 +182,11 @@ Before this task, the coordinator runs the btrfs sequence on the test server, wi
   - the printed commands when the delete fails;
   - apps on their own subvolume or mount use the stop per app.
 
-  Debug builds read `HOLO_TEST_SNAPSHOT=1`.
+  Debug builds read `HOLO_TEST_SNAPSHOT=1`, `HOLO_TEST_MOUNTINFO` and
+  `HOLO_TEST_PLACEHOLDER`. The fake btrfs scenarios below pass, including
+  stale snapshot removal before planning, failure, dry run and restore.
+  Unit tests cover mount parsing and selection. The remaining host
+  prerequisites still need direct verification.
 
   Verify:
   - unit tests of the `mountinfo` parsing and each check;
@@ -216,7 +221,7 @@ Commit: `feat(restore): restore apps from a run`
 - [x] 10.1 `extract.rs`:
   - refuse absolute and `..` members before the `tar` crate sees them;
   - `unpack_in` for contents, with ownership and permissions off;
-  - then owner, mode, extended attributes and exact times with rustix, deepest paths first, the `./` member onto the new folder;
+  - apply file and link metadata as each member is unpacked, then folder metadata deepest first. Apply the `./` member to the new folder last;
   - the owner remap of D9: the recorded UID and GID to the target ones, root and all other owners unchanged;
   - `exchange` with `renameat_with` and `RENAME_EXCHANGE`, then the rename aside, or a plain rename when nothing exists;
   - `remove`.
@@ -234,14 +239,14 @@ Commit: `feat(restore): restore apps from a run`
     - `exchange` and the plain rename;
     - the owner remap on a parsed member list.
   - e2e tests:
-    - one app with the old folder kept;
+    - one app with the old folder kept and another app and config untouched;
     - `--discard-old`;
     - no folder yet;
-    - `--apps`;
-    - a damaged archive, too little space, an unknown app, a failed app, a mount point: each changing nothing;
+    - `--apps` and whole-run restore skipping failed apps;
+    - a damaged archive, too little space, an unknown or failed app, a mount point, a partial run and a newer format. Each leaves live data untouched;
     - a failed unpack leaving the live folder;
     - a killed restore recovered with its folders reported;
-    - the remap note when the target owner differs, with the target given to the helper;
+    - the remap note and helper IDs when the target owner differs, and no remap note when the owner matches;
     - `--dry-run`.
 
 ## 11. Restore the config and stacks
@@ -262,10 +267,10 @@ Commit: `feat(restore): rebuild the config and stacks on a new host`
   - the target `uid` and `gid` written into the restored config.
 
   Verify with e2e tests:
-  - a restore into an empty `HOLO_CONFIG` with another `HOME`, whose config gets the target `uid` and `gid`;
+  - a new-host restore with another `HOME`, target ID overrides and the restoring user fallback. Check all host preferences and the deployment hint;
   - `--config`;
   - the refusal over a different config, and `--overwrite-config`;
-  - an unchanged config on the same host;
+  - a whole restore after same-host data loss with matching config and stacks;
   - `holo backup create` without `HOME` and without `backup_dir`;
   - no token value in output.
 

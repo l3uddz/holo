@@ -233,3 +233,60 @@ fn unregistered(data: &Path, apps: &[App]) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use holo_docker::view::Bind;
+
+    #[test]
+    fn labels_add_to_file_rules_only_for_the_bound_app() {
+        let root = Path::new("/data");
+        let mut apps = ["alpha", "beta"].map(|name| App {
+            name: name.to_owned(),
+            stack: "media".to_owned(),
+            source: root.join(name),
+            rules: Rules::default(),
+            explicit: false,
+        });
+        apps[0]
+            .rules
+            .add(["cache".to_owned()], "backup.toml")
+            .unwrap();
+        let mut service = ComposeService {
+            name: "worker".to_owned(),
+            backup_labels: BTreeMap::from([
+                ("holo.backup.skip".to_owned(), "true".to_owned()),
+                (
+                    "holo.backup.exclude".to_owned(),
+                    "logs\n!logs/current".to_owned(),
+                ),
+            ]),
+            binds: vec![Bind {
+                source: root.join("alpha/cache"),
+                read_only: false,
+            }],
+            volumes: Vec::new(),
+        };
+        rules::apply_labels(&service, root, &mut apps).unwrap();
+        assert_eq!(
+            apps[0]
+                .rules
+                .exclude
+                .iter()
+                .map(|rule| rule.pattern.as_str())
+                .collect::<Vec<_>>(),
+            ["cache", "logs", "!logs/current"]
+        );
+        assert!(apps[0].rules.skip);
+        assert!(!apps[1].rules.skip);
+        assert_eq!(apps[1].rules.exclude.len(), 0);
+
+        service.binds.push(Bind {
+            source: root.join("beta"),
+            read_only: false,
+        });
+        let error = rules::apply_labels(&service, root, &mut apps).unwrap_err();
+        assert!(error.to_string().contains("worker"));
+    }
+}

@@ -304,6 +304,20 @@ mod tests {
     }
 
     #[test]
+    fn a_vanished_folder_is_ignorable_only_below_the_app_root() {
+        for (depth, expected) in [(0, false), (1, true)] {
+            let err = ignore::Error::WithDepth {
+                depth,
+                err: Box::new(ignore::Error::WithPath {
+                    path: PathBuf::from(if depth == 0 { "/app" } else { "/app/vanished" }),
+                    err: Box::new(ignore::Error::Io(ErrorKind::NotFound.into())),
+                }),
+            };
+            assert_eq!(removed_from_walk(&err), expected);
+        }
+    }
+
+    #[test]
     fn mount_paths_keep_escaped_characters() {
         let mounts = mount_points(b"20 10 0:7 / /app/cache\\040files rw - tmpfs tmpfs rw\n");
         assert_eq!(mounts, HashSet::from([PathBuf::from("/app/cache files")]));
