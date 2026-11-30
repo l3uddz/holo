@@ -2,7 +2,7 @@
 
 ## 1. Share the project name — `refactor(docker): share the compose project name`
 
-- [ ] 1.1 Move `project_name` from `access.rs` to `compose.rs`, with its unit test, and use it from `access.rs`. Verify: `cargo test -p holo-docker` and the `access.rs` end-to-end tests pass unchanged.
+- [x] 1.1 Move `project_name` from `access.rs` to `compose.rs`, with its unit test, and use it from `access.rs`. Verify: `cargo test -p holo-docker` and the `access.rs` end-to-end tests pass unchanged.
 
 ## 2. Remove only the images the stack replaced — `fix(docker): remove only the images a stack replaced on up`
 

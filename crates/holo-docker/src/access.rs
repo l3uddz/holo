@@ -23,6 +23,7 @@ use crate::access_plan::{
     expected_labels, group_applied, mask_email, mask_emails, policy_rules, route_labels, scan,
     select_providers,
 };
+use crate::compose;
 use crate::deploy::Deployment;
 use crate::dockflare_state;
 use crate::managed;
@@ -475,7 +476,7 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
         if let Some(group) = &run.group {
             check_state_mount(&config, run.service.name(), &group.dir)?;
         }
-        Ok((project_name(&config)?, config))
+        Ok((compose::project_name(&config)?, config))
     });
     let (project, config) = match checked {
         Ok(checked) => checked,
@@ -507,17 +508,6 @@ fn unchanged(deployment: &Deployment<'_>, checked: &Value) -> Result<()> {
          it started"
     );
     Ok(())
-}
-
-/// The Compose project that `up` starts, as Compose resolved it: from
-/// `name:`, `COMPOSE_PROJECT_NAME` or the stack directory.
-fn project_name(config: &Value) -> Result<String> {
-    config
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .context("the resolved Compose configuration names no project")
 }
 
 /// Undoes the label write after a failure before the deployment.
@@ -804,14 +794,6 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn reads_the_resolved_project_name() {
-        let config = serde_json::json!({"name": "edge"});
-        assert_eq!(project_name(&config).unwrap(), "edge");
-        assert!(project_name(&serde_json::json!({"name": ""})).is_err());
-        assert!(project_name(&serde_json::json!({})).is_err());
     }
 
     #[test]
