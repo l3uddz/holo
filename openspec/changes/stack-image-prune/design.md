@@ -10,14 +10,9 @@ holo runs Compose from the stack root, so the project's working directory is the
 
 The requirements are in `specs/stack-deployment/spec.md`: "The stack's images around up -d", "Which replaced images holo removes" and "How holo removes an image".
 
-## Assumptions
+## Scope of the guards
 
-The rules below hold under these assumptions, which the README states:
-
-- One operator deploys the host's stacks with holo. No other client, such as Compose over SSH to the same socket, drives a project of the same name on the same daemon.
-- Nobody switches the Docker context, or tags an image that the step is about to remove, while `holo docker up` runs.
-
-Within them, holo checks what it can cheaply check (§1–§4). Outside them, the step can remove an image that it should keep; the old host-wide prune removed all such images anyway.
+holo guards against what this host's own stacks and tools do to its images. It does not guard against other machines that drive the same Docker daemon, nor against someone who switches the Docker context or tags an image while `holo docker up` runs. The maintainer decided this scope. The old host-wide prune removed every such image anyway.
 
 ## Goals / Non-Goals
 
@@ -40,11 +35,10 @@ Before `up -d`, holo runs `docker ps -a -q --no-trunc --filter label=com.docker.
 
 - **Before** keeps the service containers (`oneoff` is `False`): their image ID and reference. A one-off container that exits and is removed between the two lists would otherwise look replaced.
 - **After** (same two commands, after `up -d`) keeps the image IDs of all containers of the project, one-offs and inactive-profile containers included. They count as use.
-- **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory may share the project name, and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing. Limit: the label records the path Compose saw when it made the container. If that path was a symlink that now points elsewhere, the comparison uses today's target.
+- **Ownership.** For each listed container, holo canonicalizes both its `working_dir` label and the stack root, and they must be equal. A missing label, or a path that does not resolve, fails closed. If any container fails this, another directory on this host shares the project name (such as a stack given with `--dir`), and `--remove-orphans` may have removed that directory's containers: holo warns and removes nothing.
 - **Validation.** Each line must parse, its container ID must be one that `ps` printed, every printed ID must have exactly one line, and the image ID must be `sha256:` and 64 lowercase hex characters. Otherwise holo warns and removes nothing. An incomplete second list must never make an image look unused.
 - **Docker environment.** Every command of this step gets the same environment as `docker compose` (`HOLO_*` and the `holo env` values, such as `DOCKER_HOST`).
-- **Local daemon only.** Compose also reads `DOCKER_HOST` and `DOCKER_CONTEXT` from the stack's `.env`, in syntaxes that holo's `.env` reader skips (such as `DOCKER_HOST: tcp://…`), and from files named in `COMPOSE_ENV_FILES`. holo's own `docker` commands see none of these. And with a remote daemon, another client may run a checkout at the same path with the same project name. So, right before the first list, holo runs `docker context inspect --format {{.Endpoints.docker.Host}}` with the Compose environment, and goes on only when it prints a `unix://` endpoint and none of `DOCKER_HOST`, `DOCKER_CONTEXT` and `COMPOSE_ENV_FILES` appears in the raw text of the stack's `.env` or in that environment. A plain text search needs no parser, so no syntax slips past it. Otherwise it logs at `info` that it keeps the replaced images. On one host, two checkouts cannot share a path, so the label check is sound under the assumptions.
-- **Pinned endpoint.** Every later command of the step runs with `DOCKER_HOST` set to the endpoint that passed, so a context switch during `up` cannot move the removals to another daemon.
+- **Same daemon as Compose.** Compose also reads `DOCKER_HOST` and `DOCKER_CONTEXT` from the stack's `.env`, in syntaxes that holo's `.env` reader skips (such as `DOCKER_HOST: tcp://…`), and from files named in `COMPOSE_ENV_FILES`. holo's own `docker` commands see none of these. So, before the first list, holo searches the raw text of the stack's `.env` for these three names, and the Compose environment for `COMPOSE_ENV_FILES`. If it finds one, it logs at `info` that it keeps the replaced images, and skips the step. A plain text search needs no parser, so no syntax slips past it.
 - Orphans of this stack (service containers of services that are gone) are in the before list. `--remove-orphans` removes them, so their images are candidates. This is what "the stack replaced" means for a removed service.
 - Alternative: `docker compose ps` or `images`. Rejected: whether they include orphans depends on the Compose version, and holo supports Compose from v2.20.3.
 - Without the configuration (host checks skipped), holo has no project name and skips the step.
@@ -66,13 +60,12 @@ holo classifies each before reference (`.Config.Image`) first. A **plain tag** i
 - An image pulled by digest: on the classic store its digest is not in `.RepoTags`, so it has no tag and is removed; on the containerd store the digest reference is in `.RepoTags`, so it is kept.
 - A failed or incomplete `image inspect` keeps every candidate. A failed resolution keeps that candidate.
 - The resolution command logs at `debug` like every command. Its reference argument is masked (`Cmd::secret_arg`), because the reference can hold a value interpolated from `.env`.
-- **Recheck.** Right before each removal, holo runs `docker image inspect --format '{{.Id}} {{json .RepoTags}}' <id>` again, and removes only when the candidate still qualifies with the same tags. This narrows, but cannot close, the window in which someone tags the image; see Assumptions.
 
 ### 3. Guard against image mounts
 
 Docker 28 added mounts of type `image`. In the containerd image store, a removal by ID checks the image a container runs, but not an image mounted into it (Sol's review of this plan, against Moby v28.5.2 `daemon/containerd/image_delete.go`). So, only when there are images to remove, holo runs `docker ps -a -q --no-trunc` and `docker container inspect --format '{{.Id}}{{range .Mounts}} {{.Type}}{{end}}' <ids>` for the whole host, validated as in §1: one line for each listed container, and no other. If any mount has type `image`, or the listing fails or is incomplete, holo logs at `info` that it keeps the replaced images, and removes nothing. On a Docker without image mounts the type never appears.
 
-Limit: the check is a snapshot, taken after `up -d` and before the removals. A container that gets an image mount after the snapshot is not seen, and the containerd store does not check mounts when it deletes by ID. Making this airtight would need a lock in Docker. The specs promise only that holo removes nothing when the snapshot shows an image mount.
+The check is a snapshot, taken after `up -d` and before the removals; a mount created after it is outside the scope of the guards.
 
 ### 4. Remove by ID, without force, without pruning parents
 
@@ -114,7 +107,7 @@ Each function stays below cognitive complexity 10 (`mise run lint`).
 - [A stack that is down, has no containers, and relies on the old image, such as a local build with `pull_policy: never`] → Docker cannot show this, and the old prune removed such images too. A registry image is pulled again on that stack's next `up`. The README states the limit, and says to tag an image once more to keep it.
 - [An image mount created during the removal] → see §3.
 - [Old images from before this change, or from runs that skipped the step, stay] → The README says how to prune by hand once.
-- [A remote daemon, or a daemon chosen in the stack's `.env`] → holo keeps every image there (§1). The operator prunes by hand.
+- [A daemon chosen in the stack's `.env`] → holo keeps every image (§1). The operator prunes by hand.
 - [Docker's containerd image store] → The containerd store uses different code to delete. The checks before merge run in both stores (see tasks).
 
 ## Migration Plan
