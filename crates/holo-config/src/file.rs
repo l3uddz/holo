@@ -11,6 +11,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context as _, Result, bail, ensure};
 
 use crate::key::{Key, is_simple_name};
+use crate::save;
 
 /// Table of registered stacks.
 const STACKS: &str = "stacks";
@@ -32,17 +33,10 @@ pub(crate) fn read(path: &Path) -> Result<Contents> {
     parse(&text).with_context(|| format!("invalid config {}", path.display()))
 }
 
-/// Writes `contents` to `path` atomically, via a temporary file and rename.
+/// Writes `contents` to `path` atomically, through a new temporary file and
+/// a rename.
 pub(crate) fn write(path: &Path, contents: &Contents) -> Result<()> {
-    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
-        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    let text = render(contents)?;
-    let mut tmp = path.to_path_buf().into_os_string();
-    tmp.push(".tmp");
-    let tmp = PathBuf::from(tmp);
-    fs::write(&tmp, text).with_context(|| format!("failed to write {}", tmp.display()))?;
-    fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
+    save::replace(path, &render(contents)?, save::Mode::Default)
 }
 
 fn parse(text: &str) -> Result<Contents> {

@@ -2,14 +2,14 @@
 
 ## 1. Safe save for config.toml — `fix(config): save config.toml through a new temporary file`
 
-- [ ] 1.1 Add `crates/holo-config/src/save.rs` with the safe save of design §3, moved from `env.rs` (`create_temp`, `write_new`, `write_private`, and the temporary-name counter), with a private (0600) and a default mode. Name the temporary file from the target's file name with `OsString`, and skip an empty parent directory. Make `env::Store::save` and `file::write` use it.
-- [ ] 1.2 Unit tests:
+- [x] 1.1 Add `crates/holo-config/src/save.rs` with the safe save of design §3, moved from `env.rs` (`create_temp`, `write_new`, `write_private`, and the temporary-name counter), with a private (0600) and a default mode. Name the temporary file from the target's file name with `OsString`, and skip an empty parent directory. Make `env::Store::save` and `file::write` use it.
+- [x] 1.2 Unit tests:
   - no temporary file remains after a save, or after a failed rename (a directory at the target path);
   - a link at the old `config.toml.tmp` is not followed;
   - a link at `config.toml` is replaced by a regular file, and its target is unchanged;
   - a relative target path (`holo.toml`) saves in the current directory;
   - `env.toml` still gets mode 0600 over stale temporary files and links (the existing test).
-- [ ] 1.3 End-to-end tests in `crates/holo/tests/cli.rs` for "Config file is a link" and "Link at the old temporary path".
+- [x] 1.3 End-to-end tests in `crates/holo/tests/cli.rs` for "Config file is a link" and "Link at the old temporary path".
 
 Verify: `cargo test -p holo-config` and `cargo test -p holo --test cli`.
 

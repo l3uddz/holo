@@ -639,6 +639,37 @@ fn config_set_get_list_unset_and_path() {
 }
 
 #[test]
+fn config_set_never_writes_through_a_link() {
+    use std::os::unix::fs::symlink;
+    let fx = Fixture::new();
+    fx.write("target.toml", "timezone = \"UTC\"\n");
+    fx.write("other.toml", "kept\n");
+    // The config file is a link, and so is the old fixed temporary path.
+    symlink(fx.path("target.toml"), fx.path("config.toml")).unwrap();
+    symlink(fx.path("other.toml"), fx.path("config.toml.tmp")).unwrap();
+    fx.set("hostname", "server-1");
+    let meta = fs::symlink_metadata(fx.path("config.toml")).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(
+        fx.read("config.toml"),
+        "hostname = \"server-1\"\ntimezone = \"UTC\"\n"
+    );
+    assert_eq!(fx.read("target.toml"), "timezone = \"UTC\"\n");
+    assert_eq!(fx.read("other.toml"), "kept\n");
+    let leftovers: Vec<_> = fs::read_dir(fx.tmp.path())
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+                .then_some(name)
+        })
+        .collect();
+    assert_eq!(leftovers, ["config.toml.tmp"]);
+}
+
+#[test]
 fn config_rejects_invalid_values_and_keys() {
     let fx = Fixture::new();
     fx.holo()
