@@ -7,7 +7,7 @@
 
 ## 2. Integration
 
-- [ ] 2.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
+- [x] 2.1 Run `openspec validate --all --strict` and `mise run ci`, and fix every finding.
 
 ## Workflow follow-up
 
