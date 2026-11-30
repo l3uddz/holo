@@ -20,7 +20,7 @@
 
 ## 2. Direct services and other stacks — `feat(docker): list the direct services of a stack`
 
-- [ ] 2.1 `ingress.rs`:
+- [x] 2.1 `ingress.rs`:
   - add a pass of its own that returns the services labelled `holo.ingress: direct` from a configuration;
   - make it fail when `services` is missing or is not an object;
   - give `Plan` access to its tunnel routes, and return the services with their own `dockflare.*` labels.
@@ -29,7 +29,7 @@
   - a bad port, own `holo.caddy` labels, a taken name, and a controller label;
   - another `network_mode`, host mode without `lan_ip`, and a name that is not a DNS label;
   - `{}` and `{"services": {}}`.
-- [ ] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, a symlinked `--dir` whose link name is another registered stack's directory name, a registered entry with the same name whose directory is missing, a stack registered through a link whose target has the marker name, two registered stacks whose paths differ but canonicalize to one directory name, and a link to this same registered stack, which must not block.
+- [x] 2.2 `stacks.rs`: a strict read of the stack itself and of the other registered stacks (directory name, service directory names, or unreadable, with an empty stack counting as unreadable), and whether another registered stack, by canonical path, has the marker name as its directory name. Add unit tests, including a stack registered under another name, a missing directory, an empty directory, a symlinked `--dir` whose link name is another registered stack's directory name, a registered entry with the same name whose directory is missing, a stack registered through a link whose target has the marker name, two registered stacks whose paths differ but canonicalize to one directory name, and a link to this same registered stack, which must not block.
 
 ## 3. The DNS rules — `feat(docker): plan the dns records of direct routes`
 
