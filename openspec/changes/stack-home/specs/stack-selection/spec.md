@@ -35,7 +35,7 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 
 ### Requirement: Register a stack
 
-`holo stack add [dir] [--name <name>]` SHALL register the stack at `dir`, by default the current directory, under the given name or else the stack's directory name. It SHALL accept a directory that has a service, a base `compose.yml`, or a `core/` or `app/` folder, and SHALL refuse any other directory. It SHALL refuse a service directory of an enclosing stack, and name that stack.
+`holo stack add [dir] [--name <name>]` SHALL register the stack at `dir`, by default the current directory, under the given name or else the stack's directory name. A `dir` without a `/` that is not `.` or `..` SHALL name the folder `dir` inside `stacks_dir`. Any other `dir` SHALL be a path from the current directory. It SHALL accept a directory that has a service, a base `compose.yml`, or a `core/` or `app/` folder, and SHALL refuse any other directory. It SHALL refuse a service directory of an enclosing stack, and name that stack.
 
 #### Scenario: Register and list
 
@@ -50,14 +50,26 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 #### Scenario: Empty stack
 
 - **GIVEN** a directory `media` that holds only an empty `app/` folder
-- **WHEN** the user runs `holo stack add media`
+- **WHEN** the user runs `holo stack add ./media`
 - **THEN** holo registers it as `media`
 
 #### Scenario: Not a stack
 
 - **GIVEN** a directory `notes` with no service, no `compose.yml`, and no `core/` or `app/` folder
-- **WHEN** the user runs `holo stack add notes`
+- **WHEN** the user runs `holo stack add ./notes`
 - **THEN** holo refuses it and registers nothing
+
+#### Scenario: Bare name in the stacks home
+
+- **GIVEN** `stacks_dir` is `/home/alice/holo`, and `/home/alice/holo/base` has the service `core/dockflare`
+- **WHEN** the user runs `holo stack add base` in any directory
+- **THEN** holo registers `base` at `/home/alice/holo/base`
+
+#### Scenario: Bare name without a stacks home
+
+- **GIVEN** `HOME` is unset and `stacks_dir` is not set
+- **WHEN** the user runs `holo stack add base`
+- **THEN** holo fails with an error that says to run `holo config set stacks_dir <dir>` or to give a path such as `./base`
 
 ## ADDED Requirements
 

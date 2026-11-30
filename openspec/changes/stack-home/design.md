@@ -21,7 +21,6 @@ See proposal.md for the motivation. The current code has these limits:
 **Non-Goals:**
 
 - Any change to stacks that have services, or to `down`, `config` and `ls`.
-- A `stack add` lookup of a bare name in `stacks_dir`.
 
 ## Decisions
 
@@ -60,6 +59,12 @@ Add `StackCommand::New { name }`. `new_stack(config, name)` stays below the comp
 7. `done!("created stack `{name}` at {path}")`, then `note!("add a service with `holo docker new app <service> --image <image> --stack {name}`")`.
 
 Folders get the process umask, as `holo docker new` gives them today.
+
+### `holo stack add` with a bare name (holo-docker `stacks.rs`)
+
+A small function turns the `dir` argument into a path. An argument that has no `/` and is not `.` or `..` is a stack name: `<stacks_dir>/<dir>`. When `stacks_dir` has no value, it fails with the same hint as `holo stack new`, plus "or give a path such as `./<dir>`". Any other argument is joined to the logical current directory, as today. The rest of `add` does not change, and the default name is still the directory name.
+
+*Alternative:* try `./<dir>` first and fall back to `stacks_dir` when it is missing. This was rejected, because the same command would then register different stacks depending on the current directory.
 
 ### Registered stacks in the search (holo-docker `target.rs`)
 
