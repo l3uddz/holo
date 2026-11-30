@@ -113,9 +113,41 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         note!("restore interrupted");
         return Ok(ExitCode::from(130));
     }
-    let status = result?;
-    note!("run `holo docker up` when ready to deploy the restored stacks");
+    let (status, hint) = result?;
+    print_hint(hint);
     Ok(status)
+}
+
+/// What the user still has to deploy after a restore.
+enum Hint {
+    /// Config or stack files changed.
+    Deploy,
+    /// These apps had no running container that holo could restart.
+    Start(Vec<String>),
+}
+
+impl Hint {
+    fn new(wrote_config: bool, idle: Vec<String>) -> Option<Self> {
+        if wrote_config {
+            Some(Self::Deploy)
+        } else if idle.is_empty() {
+            None
+        } else {
+            Some(Self::Start(idle))
+        }
+    }
+}
+
+fn print_hint(hint: Option<Hint>) {
+    match hint {
+        Some(Hint::Deploy) => {
+            note!("run `holo docker up` when ready to deploy the restored stacks");
+        }
+        Some(Hint::Start(apps)) => {
+            note!("run `holo docker up` to start {}", apps.join(", "));
+        }
+        None => {}
+    }
 }
 
 fn restore(
@@ -125,17 +157,18 @@ fn restore(
     manifest: &Manifest,
     remap: Remap,
     interrupt: &Interrupt,
-) -> Result<ExitCode> {
+) -> Result<(ExitCode, Option<Hint>)> {
     let plan = Plan::build(args, config, dir, manifest, remap)?;
     let status = plan.status();
     interrupt.check()?;
+    let mut wrote_config = false;
     if let Some(staged) = plan.config {
-        staged.apply(interrupt)?;
+        wrote_config = staged.apply(interrupt)?;
         let restored =
             Config::load().map_err(|_| anyhow::anyhow!("could not read the restored config"))?;
         config_archive::report_preferences(&restored);
     }
-    execute(
+    let idle = execute(
         config,
         &plan.data,
         plan.apps,
@@ -143,7 +176,7 @@ fn restore(
         args.discard_old,
         interrupt,
     )?;
-    Ok(status)
+    Ok((status, Hint::new(wrote_config, idle)))
 }
 
 struct Plan {
@@ -287,8 +320,10 @@ fn plan_apps(
     let free = verify::free_space(data)?;
     ensure!(
         free >= needed,
-        "not enough free space in data_dir {}: need {needed} bytes, {free} bytes free",
-        data.display()
+        "not enough free space in data_dir {}: need {}, {} free",
+        data.display(),
+        verify::size(needed),
+        verify::size(free)
     );
     Ok(apps)
 }
@@ -326,8 +361,8 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
                 detail!("move the old app folder to {}", paths.old.display());
             }
         }
-        for id in containers.for_restore(&paths.live, data)?.iter().rev() {
-            detail!("stop container {id}");
+        for target in containers.for_restore(&paths.live, data)?.iter().rev() {
+            detail!("stop container {}", target.name);
         }
     }
     Ok(())
@@ -340,17 +375,21 @@ fn execute(
     remap: Remap,
     discard: bool,
     interrupt: &Interrupt,
-) -> Result<()> {
+) -> Result<Vec<String>> {
+    let mut idle = Vec::new();
     if apps.is_empty() {
-        return Ok(());
+        return Ok(idle);
     }
     prepare_data(data)?;
     let helper = Helper::prepare(config, interrupt)?;
     for app in apps {
         interrupt.check()?;
-        restore_app(config, &helper, data, app, remap, discard, interrupt)?;
+        let name = app.name.clone();
+        if !restore_app(config, &helper, data, app, remap, discard, interrupt)? {
+            idle.push(name);
+        }
     }
-    Ok(())
+    Ok(idle)
 }
 
 fn prepare_data(data: &Path) -> Result<()> {
@@ -370,7 +409,7 @@ fn restore_app(
     remap: Remap,
     discard: bool,
     interrupt: &Interrupt,
-) -> Result<()> {
+) -> Result<bool> {
     let paths = app.paths;
     step!("extracting {}", app.name);
     if let Err(err) = helper.extract(data, &paths.stage, app.file, remap) {
@@ -391,6 +430,7 @@ fn restore_app(
             });
         }
     };
+    let restarted = stopped.any();
     let exchanged = helper.exchange(data, &paths);
     stopped.start()?;
     exchanged?;
@@ -400,7 +440,7 @@ fn restore_app(
         note!("old data is in {}", paths.old.display());
     }
     done!("restored {}", app.name);
-    Ok(())
+    Ok(restarted)
 }
 
 fn stop_for_restore<'a>(
@@ -410,8 +450,8 @@ fn stop_for_restore<'a>(
     data: &Path,
     interrupt: &Interrupt,
 ) -> Result<Stopped<'a>> {
-    let ids = Containers::read(config)?.for_restore(live, data)?;
-    Stopped::stop(config, app, ids, interrupt)
+    let targets = Containers::read(config)?.for_restore(live, data)?;
+    Stopped::stop(config, app, targets, interrupt)
 }
 
 fn leftovers(data: &Path) -> Result<()> {

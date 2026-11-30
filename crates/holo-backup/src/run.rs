@@ -199,9 +199,10 @@ impl Backup<'_> {
     }
 
     fn stop(&self, job: &Job<'_>, warned: &mut BTreeSet<String>) -> Result<Stopped<'_>> {
-        let ids =
+        let selection =
             Containers::read(self.config)?.for_backup(&job.app.source, self.host.data(), warned)?;
-        Stopped::stop(self.config, &job.app.name, ids, self.interrupt)
+        report_kept(&selection.kept);
+        Stopped::stop(self.config, &job.app.name, selection.stop, self.interrupt)
     }
 
     fn parallel(
@@ -313,11 +314,7 @@ fn preview(
     let mut manifest = Manifest::new(config, version, manifest::now()?);
     let apps = plan.resolve(config, &mut manifest)?;
     let snapshot = preview_mode(host, live);
-    note!(
-        "{} bytes free at {}",
-        verify::free_space(base)?,
-        base.display()
-    );
+    note_free_space(base)?;
     let jobs = apps
         .iter()
         .map(|app| {
@@ -341,16 +338,34 @@ fn preview(
             detail!("exclude {} from {}", rule.pattern, rule.source);
         }
         if let Some(containers) = containers.as_ref().filter(|_| mode == "stopped") {
-            for id in containers
-                .for_backup(&app.source, host.data(), &mut warned)?
-                .iter()
-                .rev()
-            {
-                detail!("stop container {id}");
+            let selection = containers.for_backup(&app.source, host.data(), &mut warned)?;
+            for target in selection.stop.iter().rev() {
+                detail!("stop container {}", target.name);
             }
+            report_kept(&selection.kept);
         }
     }
     Ok(preview_status(&manifest))
+}
+
+fn note_free_space(base: &Path) -> Result<()> {
+    let created = if base.exists() {
+        ""
+    } else {
+        " (created by the run)"
+    };
+    note!(
+        "{} free at {}{created}",
+        verify::size(verify::free_space(base)?),
+        base.display()
+    );
+    Ok(())
+}
+
+fn report_kept(names: &[String]) {
+    for name in names {
+        detail!("keeping {name} running (holo.backup.stop: \"false\")");
+    }
 }
 
 fn preview_status(manifest: &Manifest) -> ExitCode {

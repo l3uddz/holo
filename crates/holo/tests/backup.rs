@@ -102,6 +102,8 @@ case "$1 $2" in
   'subvolume delete')
     if [ "$FAKE_DELETE_ERROR" = 1 ]; then exit 1; fi
     rm -rf -- "$3"
+    echo 'WARNING: cannot read default subvolume id: Operation not permitted' >&2
+    echo "test delete note $3" >&2
     ;;
   *) exit 2 ;;
 esac
@@ -536,10 +538,22 @@ fn check_stop_order(log: &str) {
 #[test]
 fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     let fx = stop_fixture();
-    fx.create()
+    let output = fx
+        .create()
         .assert()
         .success()
-        .stderr(predicate::str::contains("binds all of data_dir"));
+        .stderr(predicate::str::contains(
+            "container broad binds all of data_dir",
+        ));
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    let kept = stderr
+        .find("keeping live running (holo.backup.stop: \"false\")")
+        .unwrap();
+    let stop = stderr.find("stopping dependent").unwrap();
+    assert!(kept < stop && stop < stderr.find("stopping provider").unwrap());
+    let start = stderr.find("starting provider").unwrap();
+    assert!(start < stderr.find("starting dependent").unwrap());
+    assert!(!stderr.contains(" aa"), "{stderr}");
     let log = fx.log();
     check_stop_order(&log);
     assert!(!log.contains("stop cc\n"));
@@ -592,6 +606,30 @@ fn a_run_recovers_the_journal_and_sweeps_stale_helpers() {
 }
 
 #[test]
+fn the_journal_names_the_containers_it_restarts() {
+    let fx = stop_fixture();
+    fx.create().env("FAKE_START_FAIL", "aa").assert().code(1);
+    let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+    assert!(
+        journal.lines().any(|line| line == "ids = [\"aa\"]"),
+        "{journal}"
+    );
+    assert!(
+        journal.lines().any(|line| line == "names = [\"provider\"]"),
+        "{journal}"
+    );
+    fx.write("existing", "aa\n");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.create()
+        .arg("unknown")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("starting provider"));
+    assert!(fx.log().contains("start aa\n"));
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
 fn signals_kill_the_helper_and_restart_the_containers() {
     for signal in ["-INT", "-TERM", "-HUP"] {
         let fx = stop_fixture();
@@ -640,7 +678,13 @@ fn a_snapshot_is_shared_and_removed_even_when_an_app_fails() {
         if failed {
             command.env("FAKE_FAILED_APP", "alpha");
         }
-        command.assert().code(i32::from(failed));
+        let output = command.assert().code(i32::from(failed));
+        let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+        assert!(
+            !stderr.contains("cannot read default subvolume id"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("test delete note"), "{stderr}");
         let log = fx.log();
         assert!(!log.contains("stop aa"));
         assert!(
@@ -809,13 +853,24 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         cmd.assert()
             .success()
             .stdout("")
-            .stderr(predicate::str::contains("bytes free"))
+            .stderr(
+                predicate::str::is_match(
+                    r"\d+\.\d (KiB|MiB|GiB|TiB) free at \S+/backups \(created by the run\)",
+                )
+                .unwrap(),
+            )
             .stderr(predicate::str::contains("exclude cache from --exclude"))
             .stderr(predicate::str::contains(if snapshot {
                 "would take one read-only btrfs snapshot"
             } else {
-                "stop container aa"
+                "stop container provider"
             }));
+        let kept = predicate::str::contains("keeping live running");
+        if snapshot {
+            cmd.assert().stderr(kept.not());
+        } else {
+            cmd.assert().stderr(kept);
+        }
         let log = fx.log();
         assert!(
             !log.lines()
@@ -824,6 +879,46 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         assert!(!fx.path("backups").exists());
         assert!(!fx.path("btrfs.log").exists());
     }
+}
+
+#[test]
+fn backup_dry_run_says_nothing_of_creating_an_existing_backup_dir() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::create_dir(fx.path("backups")).unwrap();
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "free at {}\n",
+            fx.path("backups").display()
+        )))
+        .stderr(predicate::str::contains("created by the run").not());
+}
+
+#[test]
+fn folders_without_a_service_share_one_note() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    for folder in ["zeta", "old", "containerd"] {
+        fs::create_dir_all(fx.path(&format!("data/{folder}"))).unwrap();
+    }
+    let output = fx.create().arg("--dry-run").assert().success();
+    let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    assert_eq!(
+        stderr.matches("no registered service").count(),
+        1,
+        "{stderr}"
+    );
+    // Only /opt/containerd is containerd's own folder.
+    assert!(
+        stderr.contains(&format!(
+            "folders in {} with no registered service, not backed up: containerd, old, zeta\n",
+            fx.path("data").display()
+        )),
+        "{stderr}"
+    );
 }
 
 fn backed_up() -> Fixture {
@@ -848,7 +943,7 @@ fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
         .assert()
         .success()
         .stderr(predicate::str::contains("old data is in"))
-        .stderr(predicate::str::contains("holo docker up"));
+        .stderr(predicate::str::contains("holo docker up").not());
     assert_eq!(
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
         "app data\n"
@@ -948,12 +1043,9 @@ fn restore_refuses_when_the_data_dir_has_too_little_space() {
     let end = start + input[start..].find('\n').unwrap();
     input.replace_range(start..end, "9223372036854775807");
     fs::write(path, input).unwrap();
-    restore(&fx)
-        .arg("alpha")
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("need 9223372036854775807 bytes"))
-        .stderr(predicate::str::contains("bytes free"));
+    restore(&fx).arg("alpha").assert().code(1).stderr(
+        predicate::str::is_match(r"need 8388608\.0 TiB, \d+\.\d (KiB|MiB|GiB|TiB) free").unwrap(),
+    );
     assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
@@ -984,7 +1076,7 @@ fn restore_dry_run_prints_what_would_change_without_a_helper() {
         .success()
         .stderr(predicate::str::contains("existing restore folder"))
         .stderr(predicate::str::contains("move the old app folder"))
-        .stderr(predicate::str::contains("stop container aa"));
+        .stderr(predicate::str::contains("stop container provider"));
     assert!(!fx.log().contains("__helper"));
     assert!(!fx.log().contains("stop aa"));
 }
@@ -1146,7 +1238,9 @@ fn new_host_restore_maps_stack_paths_and_reports_the_target_preferences() {
                 "remap UID 55000 to {uid}, GID 55010 to {gid}"
             )))
             .stderr(predicate::str::contains("sample-secret-value").not())
-            .stderr(predicate::str::contains("run `holo docker up`"))
+            .stderr(predicate::str::contains(
+                "run `holo docker up` when ready to deploy the restored stacks",
+            ))
             .stderr(predicate::str::contains("hostname = example-host"))
             .stderr(predicate::str::contains("public_ip = 192.0.2.10"))
             .stderr(predicate::str::contains("lan_ip = 192.0.2.20"))
@@ -1195,7 +1289,8 @@ fn config_only_skips_identical_files_and_leaves_app_data() {
         .arg("--config")
         .assert()
         .success()
-        .stderr(predicate::str::contains("skip identical"));
+        .stderr(predicate::str::contains("skip identical"))
+        .stderr(predicate::str::contains("holo docker up").not());
     assert_eq!(fs::read(path).unwrap(), config);
     assert_eq!(
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
@@ -1912,6 +2007,11 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
     fs::remove_dir_all(fx.path("data")).unwrap();
     let output = restore(&fx).assert().success();
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
+    // No container ran, so holo restarted none.
+    assert!(
+        stderr.contains("run `holo docker up` to start alpha, beta"),
+        "{stderr}"
+    );
     for path in ["config/config.toml", "config/env.toml", "stack"] {
         assert!(
             stderr.contains(&format!("skip identical {}", fx.path(path).display())),

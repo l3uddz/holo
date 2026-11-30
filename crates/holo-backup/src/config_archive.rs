@@ -240,7 +240,8 @@ impl ConfigPlan {
         }
     }
 
-    pub(crate) fn apply(&self, interrupt: &Interrupt) -> Result<()> {
+    /// Returns whether it wrote any file; identical files are skipped.
+    pub(crate) fn apply(&self, interrupt: &Interrupt) -> Result<bool> {
         step!("restoring the config and stacks");
         let mut staged = Vec::new();
         // Prepare every replacement before moving any existing file aside.
@@ -267,7 +268,7 @@ impl ConfigPlan {
                 self.owner.gid
             );
         }
-        Ok(())
+        Ok(!staged.is_empty())
     }
 }
 
