@@ -31,7 +31,7 @@ Each numbered group is one commit, and each commit must pass `mise run ci` on it
 
 ## 6. Documentation
 
-- [ ] 6.1 Rewrite the README examples, the quick start and the "Several stacks" section with the new forms, and remove every mention of `--dir`, `--stack`, `--all`, `--port` and the positional group. Update the `target.rs`, `stack.rs` and `address.rs` lines in AGENTS.md. Commit: `docs(readme): use stack names and service addresses`.
+- [x] 6.1 Rewrite the README examples, the quick start and the "Several stacks" section with the new forms, and remove every mention of `--dir`, `--stack`, `--all`, `--port` and the positional group. Update the `target.rs`, `stack.rs` and `address.rs` lines in AGENTS.md. Commit: `docs(readme): use stack names and service addresses`.
 
 ## 7. Integration
 
