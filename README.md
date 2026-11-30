@@ -257,7 +257,12 @@ or `--stack <name>` / `--all` for registered stacks (see below).
   `networks.default` beyond its name; holo reports such settings as an error.
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated
-  as a file mount, so only its parent directory is created.
+  as a file mount, so only its parent directory is created. New directories
+  get mode `0750`, so other users can't read a service's data. A stricter
+  umask narrows it. A default ACL on `data_dir` still applies, but grants no
+  more than read and enter. holo never
+  changes a directory that exists; tighten an older one with
+  `chmod 750 <data_dir>/<name>`.
 - **Replaced images.** After `up -d`, holo removes the images that the
   stack's containers used before it and that none of its containers use
   now, one at a time with `docker image rm --no-prune`. Docker refuses an

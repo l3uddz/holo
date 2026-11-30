@@ -1,7 +1,8 @@
 //! Host bind-mount paths that must exist before `docker compose up`.
 
 use std::collections::BTreeSet;
-use std::fs;
+use std::fs::{self, DirBuilder};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
@@ -27,8 +28,14 @@ pub(crate) fn bind_sources(config: &Value, data_dir: &Path) -> BTreeSet<PathBuf>
         .collect()
 }
 
+/// Mode of the directories holo creates: no access for other users. The
+/// umask and a default ACL on the parent may only narrow it.
+const DIR_MODE: u32 = 0o750;
+
 /// Creates missing paths. A missing path whose last component contains a dot
-/// is treated as a file mount, so only its parent is created.
+/// is treated as a file mount, so only its parent is created. Each directory
+/// holo creates, parents included, gets [`DIR_MODE`] from the kernel, so a
+/// setgid bit on its parent still passes on.
 pub(crate) fn ensure(paths: &BTreeSet<PathBuf>) -> Result<()> {
     for path in paths {
         // Anything already there (file, dir, socket, symlink) is left alone.
@@ -43,7 +50,10 @@ pub(crate) fn ensure(paths: &BTreeSet<PathBuf>) -> Result<()> {
         };
         if !dir.is_dir() {
             step!("creating {}", dir.display());
-            fs::create_dir_all(dir)
+            DirBuilder::new()
+                .recursive(true)
+                .mode(DIR_MODE)
+                .create(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
         }
     }
@@ -99,6 +109,52 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
+    }
+
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn mode(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode()
+    }
+
+    #[test]
+    fn new_dirs_and_their_new_parents_are_private() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("app/config");
+        ensure(&BTreeSet::from([dir.clone()])).unwrap();
+        // Whatever the test's umask, nothing for others and no group write.
+        for path in [&dir, &tmp.path().join("app")] {
+            assert_eq!(
+                mode(path) & 0o027,
+                0,
+                "{}: {:o}",
+                path.display(),
+                mode(path)
+            );
+            assert_eq!(mode(path) & 0o700, 0o700, "{}", path.display());
+        }
+    }
+
+    #[test]
+    fn existing_dirs_keep_their_mode() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("app");
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+        ensure(&BTreeSet::from([dir.clone()])).unwrap();
+        assert_eq!(mode(&dir) & 0o7777, 0o755);
+    }
+
+    #[test]
+    fn a_setgid_parent_passes_its_bit_on() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().join("data");
+        fs::create_dir(&data).unwrap();
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o2770)).unwrap();
+        let dir = data.join("app");
+        ensure(&BTreeSet::from([dir.clone()])).unwrap();
+        assert_eq!(mode(&dir) & 0o2000, 0o2000, "{:o}", mode(&dir));
+        assert_eq!(mode(&dir) & 0o027, 0, "{:o}", mode(&dir));
     }
 
     #[test]
