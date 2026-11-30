@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use holo_config::{Config, Key};
 use holo_log::{done, note, step};
 use serde_json::Value;
@@ -309,44 +309,59 @@ impl<'a> Deployment<'a> {
         self.label_services()
     }
 
-    /// Regenerates the labels file from the service names Compose resolves.
+    /// Regenerates the labels file from the services Compose resolves.
     /// If they cannot be listed this only warns: commands still run, and
     /// `config` then shows Compose's own error.
     fn label_services(&self) -> Result<()> {
         labels::remove(self.stack)?;
 
-        let names = match self.service_names() {
-            Ok(names) => names,
+        let targets = match self.label_targets() {
+            Ok(targets) => targets,
             Err(err) => {
                 warn!("not labelling containers: {err:#}");
                 return Ok(());
             }
         };
 
-        labels::write(self.stack, &names)?;
-        debug!("labelled {} service(s)", names.len());
+        labels::write(self.stack, &targets)?;
+        debug!("labelled {} service(s)", targets.len());
         Ok(())
     }
 
-    /// Services Compose resolves. `--profile *` includes services behind every
-    /// profile, so they are labelled when a later command enables them; it
-    /// fails when a profile holds an incomplete template service, so fall
-    /// back to the services active by default.
-    fn service_names(&self) -> Result<Vec<String>> {
-        let list = |args: &[&str]| {
+    /// The services to label. While `autoheal_label` is set, holo reads each
+    /// service's own labels from the resolved configuration, which the
+    /// labels file, removed first, no longer adds to.
+    fn label_targets(&self) -> Result<Vec<labels::Target>> {
+        let Some(label) = self.config.get(Key::AutohealLabel) else {
+            let names = self.list(&["config", "--services"])?;
+            return Ok(names
+                .lines()
+                .filter(|line| !line.is_empty())
+                .map(|name| labels::Target::plain(name.to_owned()))
+                .collect());
+        };
+        let json = self.list(&["config", "--format", "json"])?;
+        let config: Value = serde_json::from_str(&json)
+            .map_err(|err| anyhow!("`docker compose config` gave no JSON: {err}"))?;
+        Ok(labels::autoheal_targets(&config, label))
+    }
+
+    /// Runs `docker compose <args>` for services of every profile, quietly.
+    /// `--profile *` includes services behind every profile, so they are
+    /// labelled when a later command enables them; it fails when a profile
+    /// holds an incomplete template service, so fall back to the services
+    /// active by default.
+    fn list(&self, args: &[&str]) -> Result<String> {
+        let run = |args: &[&str]| {
             compose::command(self.stack, args.iter().copied())
                 .envs(&self.env)
                 .output(self.stack.root())
         };
-        let out = list(&["--profile", "*", "config", "--services"]).or_else(|err| {
+        let every: Vec<&str> = ["--profile", "*"].iter().chain(args).copied().collect();
+        run(&every).or_else(|err| {
             debug!("listing services of every profile failed ({err:#}); listing active ones");
-            list(&["config", "--services"])
-        })?;
-        Ok(out
-            .lines()
-            .filter(|line| !line.is_empty())
-            .map(str::to_owned)
-            .collect())
+            run(args)
+        })
     }
 
     /// Creates `docker_network`, then each network of `nets`, unless a

@@ -1123,6 +1123,50 @@ fn docker_labels_every_service_with_the_stack_name() {
     );
 }
 
+/// A fixture whose fake `docker` resolves `services`, with `autoheal_label`
+/// set to `autoheal`.
+fn autoheal_fixture(services: &str) -> Fixture {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write(
+        "resolved.json",
+        &format!("{{\"name\":\"stack\",\"services\":{services}}}"),
+    );
+    fx.set("autoheal_label", "autoheal");
+    fx
+}
+
+#[test]
+fn docker_labels_every_service_for_autoheal() {
+    let fx = autoheal_fixture(r#"{"redis":{"labels":{"other":"x"}},"web":{}}"#);
+    fx.holo().args(["docker", "config"]).assert().success();
+    let labels = fx.read("stack/compose.auto.labels.yml");
+    assert_eq!(
+        labels.matches("\"autoheal\": \"true\"").count(),
+        2,
+        "{labels}"
+    );
+    assert_eq!(labels.matches("holo.managed").count(), 2, "{labels}");
+    let log = fx.read("docker.log");
+    assert!(
+        log.contains("compose -f compose.auto.yml --profile * config --format json\n"),
+        "{log}"
+    );
+    assert!(!log.contains("config --services"), "{log}");
+}
+
+#[test]
+fn docker_leaves_autoheal_off_for_a_service_that_sets_the_label() {
+    let fx = autoheal_fixture(
+        r#"{"redis":{"labels":{"autoheal":"false"}},"web":{"labels":{"holo.port":"80"}}}"#,
+    );
+    fx.holo().args(["docker", "config"]).assert().success();
+    let labels = fx.read("stack/compose.auto.labels.yml");
+    let redis = labels.split("\"web\":").next().unwrap();
+    assert!(!redis.contains("autoheal"), "{labels}");
+    assert_eq!(labels.matches("\"autoheal\":").count(), 1, "{labels}");
+    assert!(labels.ends_with("    \"autoheal\": \"true\"\n"), "{labels}");
+}
+
 #[test]
 fn docker_skips_labels_when_services_cannot_be_listed() {
     let fx = Fixture::new().with_bin("failing-pull");

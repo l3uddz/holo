@@ -9,8 +9,8 @@ Verify: `cargo test -p holo-config` and `cargo test -p holo --test cli`.
 
 ## 2. Label — `feat(docker): label containers for autoheal when asked`
 
-- [ ] 2.1 In `crates/holo-docker/src/deploy.rs` and `labels.rs`, while `autoheal_label` is set, list the services with `config --format json`, and add `<label>: "true"` for each service that does not set the label (design §2). While it is unset, keep today's listing and file.
-- [ ] 2.2 Unit tests in `labels.rs`, and end-to-end tests in `crates/holo/tests/cli.rs`: "Label on every service", "A service opts out" and "Autoheal off", which keeps today's `docker.log` sequence.
+- [x] 2.1 In `crates/holo-docker/src/deploy.rs` and `labels.rs`, while `autoheal_label` is set, list the services with `config --format json`, and add `<label>: "true"` for each service that does not set the label (design §2). While it is unset, keep today's listing and file.
+- [x] 2.2 Unit tests in `labels.rs`, and end-to-end tests in `crates/holo/tests/cli.rs`: "Label on every service", "A service opts out" and "Autoheal off", which keeps today's `docker.log` sequence.
 
 Verify: `cargo test -p holo-docker labels` and `cargo test -p holo --test cli`.
 
