@@ -125,7 +125,11 @@ fn visit(
 fn record(path: &Path, mounted: bool) -> Result<Entry> {
     let mut meta =
         fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
-    check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
+    // A mount point is archived empty, and the root of an ext2/3/4
+    // filesystem has inode 2 too, so only a non-mount can be a placeholder.
+    if !mounted {
+        check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
+    }
     let contents = if !mounted && should_buffer(&meta) {
         let file = open_file(path)?;
         meta = file.metadata()?;

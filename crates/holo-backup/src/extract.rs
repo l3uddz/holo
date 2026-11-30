@@ -1,10 +1,10 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{
     self as at, AtFlags, CWD, Gid, Mode, RenameFlags, Timespec, Timestamps, Uid, XattrFlags,
 };
@@ -85,18 +85,15 @@ fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()>
     archive.set_preserve_mtime(false);
     archive.set_unpack_xattrs(false);
     archive.set_overwrite(false);
-    let mut folders = BTreeMap::new();
+    // Folder metadata waits until their contents are in place. Each path is
+    // kept once; duplicate folders are found when the list is sorted.
+    let mut folders = Vec::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
         let meta = read_entry(&mut entry, remap)?;
         if meta.kind.is_dir() {
-            ensure!(
-                !folders.contains_key(&meta.path),
-                "duplicate archive member {}",
-                meta.path.display()
-            );
             unpack_member(&mut entry, dest, &meta)?;
-            folders.insert(meta.path.clone(), meta);
+            folders.push(meta);
         } else {
             unpack_member(&mut entry, dest, &meta)?;
             if !meta.kind.is_hard_link() {
@@ -105,7 +102,7 @@ fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()>
         }
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    finish_metadata(dest, folders.into_values().collect())
+    finish_metadata(dest, folders)
 }
 
 fn unpack_member(entry: &mut Entry<'_, impl io::Read>, dest: &Path, meta: &Metadata) -> Result<()> {
@@ -264,6 +261,14 @@ pub(crate) fn check_parents(root: &Path, relative: &Path) -> Result<()> {
 }
 
 fn finish_metadata(dest: &Path, mut deferred: Vec<Metadata>) -> Result<()> {
+    deferred.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+    let duplicate = deferred.windows(2).find_map(|pair| match pair {
+        [a, b] if a.path == b.path => Some(&a.path),
+        _ => None,
+    });
+    if let Some(path) = duplicate {
+        bail!("duplicate archive member {}", path.display());
+    }
     deferred.sort_by_key(|meta| {
         std::cmp::Reverse(if meta.path == Path::new(".") {
             0

@@ -272,7 +272,7 @@ fn result(output: &Output, bytes: u64) -> Result<Stats> {
         .and_then(|line| line.strip_prefix(RESULT_PREFIX))
         .context("the backup helper did not report a result")?;
     for line in lines {
-        warn!("{line}");
+        warn!("{}", without_icon(line));
     }
     let stats: Stats = serde_json::from_str(result).context("invalid backup helper result")?;
     ensure!(
@@ -281,6 +281,14 @@ fn result(output: &Output, bytes: u64) -> Result<Stats> {
         stats.bytes
     );
     Ok(stats)
+}
+
+/// The helper logs with holo's icons too; the host adds its own.
+fn without_icon(line: &str) -> &str {
+    ["! ", "· ", "→ ", "✓ ", "✗ "]
+        .iter()
+        .find_map(|icon| line.strip_prefix(icon))
+        .unwrap_or(line)
 }
 
 fn require_success(output: &Output, operation: &str) -> Result<()> {

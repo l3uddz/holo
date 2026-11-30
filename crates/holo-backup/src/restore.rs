@@ -382,6 +382,10 @@ fn restore_app(
             return Err(match helper.remove(data, &paths.stage) {
                 Ok(()) => err,
                 Err(cleanup) => {
+                    warn!(
+                        "the unpacked copy stays in {}; remove it",
+                        paths.stage.display()
+                    );
                     err.context(format!("could not remove the staged app: {cleanup:#}"))
                 }
             });

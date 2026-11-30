@@ -126,15 +126,23 @@ impl Host {
 }
 
 fn sweep_one(path: &Path, dry_run: bool) -> Result<()> {
+    let available = btrfs_available();
+    if dry_run {
+        if available {
+            note!("would remove stale snapshot {}", path.display());
+        } else {
+            warn!(
+                "stale snapshot {} requires btrfs on PATH to be removed",
+                path.display()
+            );
+        }
+        return Ok(());
+    }
     ensure!(
-        btrfs_available(),
+        available,
         "stale snapshot {} requires btrfs on PATH",
         path.display()
     );
-    if dry_run {
-        note!("would remove stale snapshot {}", path.display());
-        return Ok(());
-    }
     remove(path)?;
     note!("removed stale snapshot {}", path.display());
     Ok(())
@@ -142,11 +150,27 @@ fn sweep_one(path: &Path, dry_run: bool) -> Result<()> {
 
 fn is_stale(entry: &fs::DirEntry) -> Result<bool> {
     let name = entry.file_name();
-    if !name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) {
+    let stamp = name.as_encoded_bytes().strip_prefix(PREFIX.as_bytes());
+    if !stamp.is_some_and(is_time_stamp) {
         return Ok(false);
     }
     let meta = fs::symlink_metadata(entry.path())?;
     Ok(meta.is_dir() && (fake() || subvolume(&meta)))
+}
+
+/// Whether `stamp` is a run time as holo names it, `YYYYMMDDTHHMMSSZ`, so
+/// the sweep never takes a subvolume that holo didn't make.
+fn is_time_stamp(stamp: &[u8]) -> bool {
+    match stamp {
+        [date @ .., b'T', h1, h2, m1, m2, s1, s2, b'Z'] => {
+            date.len() == 8
+                && date
+                    .iter()
+                    .chain([h1, h2, m1, m2, s1, s2])
+                    .all(u8::is_ascii_digit)
+        }
+        _ => false,
+    }
 }
 
 fn subvolume(meta: &Metadata) -> bool {
@@ -269,6 +293,20 @@ const fn fake() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_time_stamped_snapshots_are_stale() {
+        assert!(is_time_stamp(b"20261130T193000Z"));
+        for name in [
+            "old",
+            "20261130T193000",
+            "2026113T193000Z",
+            "20261130T19300aZ",
+            "",
+        ] {
+            assert!(!is_time_stamp(name.as_bytes()), "{name}");
+        }
+    }
 
     #[test]
     fn a_nested_mount_is_an_independent_app_root() {

@@ -351,6 +351,10 @@ fn unreadable_stack_files_are_skipped() {
         .stderr(predicate::str::contains(format!(
             "skip identical {}",
             fx.path("stack").display()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "not compared, holo can't read it: {}",
+            unreadable.display()
         )));
     assert!(restricted.join("file").is_file());
 }
@@ -1342,7 +1346,7 @@ fn restore_recovers_even_if_the_run_cannot_be_planned() {
 #[test]
 fn stale_snapshot_failure_blocks_live_backup_before_planning() {
     let fx = stop_fixture();
-    fx.write("data/.holo-snapshot-old/old", "");
+    fx.write("data/.holo-snapshot-20260301T000000Z/old", "");
     fx.create()
         .arg("--live")
         .env("HOLO_TEST_SNAPSHOT", "1")
@@ -1361,7 +1365,7 @@ fn stale_snapshot_failure_blocks_live_backup_before_planning() {
 #[test]
 fn dry_run_only_reports_stale_snapshots_and_restore_sweeps_them() {
     let fx = backed_up();
-    let stale = "data/.holo-snapshot-old/old";
+    let stale = "data/.holo-snapshot-20260301T000000Z/old";
     fx.write(stale, "");
     let mut preview = fx.create();
     preview.args(["--dry-run", "--live"]);
@@ -1418,6 +1422,32 @@ fn a_stop_failure_marks_one_app_failed_and_restores_attempted_ids() {
     assert!(!fx.path("config/backup-stopped").exists());
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
+}
+
+#[test]
+fn a_failed_restart_after_a_failed_stop_ends_the_run() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    fx.create()
+        .env("FAKE_STOP_FAIL", "aa")
+        .env("FAKE_START_FAIL", "bb")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "containers stopped for this app could not all be started again",
+        ))
+        .stderr(predicate::str::contains("test start failure"));
+    // bb waits in the journal for the next run, and beta was never tried.
+    let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+    assert!(journal.contains("\"bb\""), "{journal}");
+    assert!(!fx.log().contains("data/beta"));
+    assert!(!fx.path("backups").read_dir().unwrap().any(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .ends_with(".partial")
+    }));
 }
 
 #[test]
@@ -1568,7 +1598,7 @@ fn mountinfo(fx: &Fixture, mounts: &[(&str, &str)]) -> PathBuf {
 #[test]
 fn a_mount_without_the_delete_option_uses_stops_but_still_sweeps() {
     let fx = stop_fixture();
-    fx.write("data/.holo-snapshot-old/old", "");
+    fx.write("data/.holo-snapshot-20260301T000000Z/old", "");
     let mounts = mountinfo(&fx, &[("data", "rw")]);
     fx.create()
         .env("HOLO_TEST_SNAPSHOT", "1")
@@ -1643,10 +1673,14 @@ fn nested_mounts_are_archived_empty_and_refused_on_restore() {
     fx.create()
         .arg("--live")
         .env("HOLO_TEST_MOUNTINFO", &mounts)
+        // The root of an ext2/3/4 filesystem has inode 2, as a btrfs
+        // placeholder does.
+        .env("HOLO_TEST_PLACEHOLDER", fx.path("data/alpha/cache"))
         .assert()
         .success()
         .stderr(predicate::str::contains("skip mount point"))
-        .stderr(predicate::str::contains("skip special file"));
+        .stderr(predicate::str::contains("skip special file"))
+        .stderr(predicate::str::contains("! ! ").not());
     let archive = members(&fx.run().join("apps/alpha.tar.zst"));
     assert!(archive.contains(&PathBuf::from("cache")));
     assert!(!archive.contains(&PathBuf::from("cache/other-filesystem")));
@@ -1737,7 +1771,7 @@ fn verify_rejects_invalid_pax_metadata_even_with_a_valid_digest() {
 #[test]
 fn a_stale_snapshot_requires_the_btrfs_tool_even_for_live_backup() {
     let fx = stop_fixture();
-    fx.write("data/.holo-snapshot-old/old", "");
+    fx.write("data/.holo-snapshot-20260301T000000Z/old", "");
     let tools = TempDir::new().unwrap();
     executable(&tools.path().join("docker"), DOCKER);
     fx.create()
@@ -1747,9 +1781,37 @@ fn a_stale_snapshot_requires_the_btrfs_tool_even_for_live_backup() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            ".holo-snapshot-old requires btrfs on PATH",
+            ".holo-snapshot-20260301T000000Z requires btrfs on PATH",
         ));
     assert!(!fx.path("backups").exists());
+    // A dry run reports the problem instead of failing on it.
+    fx.create()
+        .args(["--live", "--dry-run"])
+        .env("PATH", tools.path())
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            ".holo-snapshot-20260301T000000Z requires btrfs on PATH to be removed",
+        ));
+    assert!(
+        fx.path("data/.holo-snapshot-20260301T000000Z/old")
+            .is_file()
+    );
+}
+
+#[test]
+fn only_snapshots_named_by_holo_are_swept() {
+    let fx = stop_fixture();
+    fx.write("data/.holo-snapshot-mine/keep", "");
+    fx.create()
+        .arg("--live")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success();
+    assert!(fx.path("data/.holo-snapshot-mine/keep").is_file());
+    let btrfs = fs::read_to_string(fx.path("btrfs.log")).unwrap_or_default();
+    assert!(!btrfs.contains("holo-snapshot-mine"), "{btrfs}");
 }
 
 #[test]

@@ -11,7 +11,7 @@ use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
 use tar::{Builder, Header};
 use tempfile::{NamedTempFile, TempDir};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::extract::{self, Owner};
 use crate::manifest::{self, Archive, CONFIG_ARCHIVE, Kind, Manifest};
@@ -812,8 +812,9 @@ fn skip_unreadable_directory(
 }
 
 fn skip_comparison(path: &Path, relative: &Path, skipped: &mut BTreeSet<PathBuf>) {
-    debug!(
-        "skip comparison of unreadable stack member {}",
+    // A stack found identical keeps its live copy, so say what was unseen.
+    note!(
+        "not compared, holo can't read it: {}; it keeps its live copy",
         path.display()
     );
     skipped.insert(relative.to_path_buf());

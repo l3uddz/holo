@@ -93,7 +93,7 @@ When `data_dir` is the root of a btrfs subvolume that the user owns, `btrfs` is 
 
 ### Requirement: Snapshot removal
 
-After the apps, even after failure or interruption, holo SHALL run `btrfs property set -ts <snapshot> ro false` and `btrfs subvolume delete <snapshot>`. On btrfs it SHALL remove stale `.holo-snapshot-*` subvolume roots before planning any backup or restore, under the lock after journal recovery and the helper sweep. A dry run SHALL report stale snapshots and leave them in place. If removal fails, holo SHALL name the snapshot, print both commands and exit with 1.
+After the apps, even after failure or interruption, holo SHALL run `btrfs property set -ts <snapshot> ro false` and `btrfs subvolume delete <snapshot>`. On btrfs it SHALL remove stale `.holo-snapshot-<time>` subvolume roots, named with a run time, before planning any backup or restore, under the lock after journal recovery and the helper sweep. A dry run SHALL report stale snapshots and leave them in place. If removal fails, holo SHALL name the snapshot, print both commands and exit with 1.
 
 #### Scenario: Snapshot left by a killed run
 
@@ -117,7 +117,13 @@ After the apps, even after failure or interruption, holo SHALL run `btrfs proper
 
 - **GIVEN** `data_dir` contains a stale snapshot
 - **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo reports the snapshot and leaves it in place
+- **THEN** holo reports the snapshot and leaves it in place, and warns instead of failing when `btrfs` is absent from `PATH`
+
+#### Scenario: Subvolume holo didn't make
+
+- **GIVEN** `data_dir` contains the subvolume `.holo-snapshot-mine`, whose name holds no run time
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo leaves it alone
 
 ### Requirement: App on its own subvolume
 

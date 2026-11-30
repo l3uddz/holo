@@ -189,6 +189,12 @@ fn journal(config: &Config) -> PathBuf {
     config.path().with_file_name("backup-stopped")
 }
 
+/// Whether containers that holo stopped are still waiting to start: their
+/// journal exists. Then no other app may be stopped in this run.
+pub(crate) fn pending(config: &Config) -> bool {
+    journal(config).exists()
+}
+
 pub(crate) fn recover(config: &Config) -> Result<()> {
     let path = journal(config);
     let input = match fs::read_to_string(&path) {

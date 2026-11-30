@@ -181,6 +181,12 @@ impl Backup<'_> {
                     guard.start()?;
                     result?
                 }
+                // The guard restarted what it stopped. If that failed, its
+                // journal remains, and the run must end as it does above.
+                Err(err) if stops::pending(self.config) => {
+                    return Err(err)
+                        .context("containers stopped for this app could not all be started again");
+                }
                 Err(err) => {
                     let mut archive = job.record();
                     record_failure(&job.app.name, &mut archive, &err);
