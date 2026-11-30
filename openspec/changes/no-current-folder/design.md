@@ -68,7 +68,7 @@ holo docker new [<stack>/]<name> (--image <image> | --template <template>)
 
 ### `ls` output (holo-docker `lib.rs`)
 
-When more than one stack is listed, each line is `<state>  <stack>/<group>/<name>`. With one stack the line stays `<state>  <group>/<name>`. Both forms are valid addresses.
+When more than one stack is listed, each line is `<state>  <stack>/<group>/<name>`. With one stack the line stays `<state>  <group>/<name>`. Both forms are valid addresses. `holo update --check` (`upgrade.rs`) names each managed file `<stack>/<group>/<name>` in the same way.
 
 ### `holo stack add` (holo-docker `stacks.rs`)
 
@@ -95,7 +95,7 @@ No secret is involved. Addresses and ids hold only stack and service names.
 
 ## Risks / Trade-offs
 
-- [`holo docker up` with no stack now deploys every registered stack, so it does more than the old command did inside one stack.] → This is the maintainer's choice. Every step names the stack, and `holo docker up <stack>` limits it.
+- [`holo docker up` and `holo docker down` with no stack now act on every registered stack, so `down` stops all of them.] → This is the maintainer's choice. Every step names the stack, and `holo docker down <stack>` limits it.
 - [A user who types `holo docker ls` in a stack folder now sees every stack.] → The `<stack>/` prefix makes this clear.
 - [The tests change a lot.] → The fixture registers its stack, which keeps most of them as they are.
 - [The DNS check of a stack whose name matches a registered stack's resolved link target still applies.] → It stays, with registered links in its scenarios instead of `--dir`.

@@ -16,7 +16,7 @@ This change delivers GitHub issue #75. #83 (the infra stack for host-wide contro
   - The port goes with the route option. `--port` and the positional group are removed.
   - The stack is needed only when more than one stack is registered.
   - Example: `holo stack new media`, then `holo docker new media/plex --image lscr.io/linuxserver/plex --public 32400`.
-- **`ls` ids.** `holo docker ls` prints `<stack>/<group>/<name>` when it lists more than one stack, instead of `<stack>:<group>/<name>`, so a line can be pasted into another command.
+- **Ids.** `holo docker ls` prints `<stack>/<group>/<name>` when it lists more than one stack, and `holo update --check` always does, instead of `<stack>:<group>/<name>`, so a line can be pasted into another command.
 - **`holo stack add <name-or-path>`.** The argument is required. It is either a stack name in `stacks_dir` or an absolute path. A relative path is refused.
 - **Reserved stack names.** `holo stack new` and `holo stack add` refuse the names `core` and `app`, so that `core/x` and `app/x` always mean a group.
 - **Hints.** Every hint holo prints uses the new forms, such as `holo docker up media` and `holo docker new media/<service> --image <image>`.
@@ -39,7 +39,9 @@ None.
 
 - `stack-selection`: selection only through the registry and stack names given as words. The current-folder search, `--dir`, `--stack` and `--all` are removed. `stack add` takes a name or an absolute path, and `core` and `app` are reserved.
 - `service-management`: service addressing across stacks, the new `holo docker new` form, `ls` ids, and the `override` hints.
-- `stack-deployment`, `direct-dns`, `updates` and `cli`: scenarios and hints that used the removed options or the old `new` form.
+- `direct-dns`: the shared-name requirement now covers only registered links, because every stack that runs is registered.
+- `updates`: the `holo update --check` ids.
+- `stack-deployment`, `direct-dns`, `service-ingress`, `updates` and `cli`: scenarios and hints that used the removed options or the old `new` form, and scenarios that now name their stack, because a command without a stack acts on every stack.
 
 ## Impact
 
