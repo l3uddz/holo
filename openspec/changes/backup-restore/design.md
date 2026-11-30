@@ -29,7 +29,12 @@ See proposal.md for the motivation. The current state that shapes the approach:
   - **`docker kill`** by name ends a `--rm` helper (exit 137) and leaves no container.
   - **A dynamically linked binary** makes `docker run` exit 255, with `exec <path>: no such file or directory` on stderr.
   - **`docker start` with a missing `-v` bind source** succeeds; Docker creates the folder as root.
-- **The maintainer's host.** `data_dir` is the top-level subvolume of its own btrfs filesystem and the user owns it. `btrfs-progs` is installed. The mount lacks `user_subvol_rm_allowed`.
+- **The maintainer's test host,** checked before task 8 with btrfs-progs 6.14 on kernel 6.12:
+  - `data_dir` is the top-level subvolume of its own btrfs filesystem, the user owns it, and `user_subvol_rm_allowed` is now set.
+  - As the user, `btrfs subvolume snapshot -r <data_dir> <data_dir>/<name>` works, and the snapshot holds every app folder.
+  - Nested subvolumes appear in it as empty folders with inode 2.
+  - Deleting a read-only snapshot fails with `Read-only file system`. After `btrfs property set -ts <snapshot> ro false`, `btrfs subvolume delete` works.
+  - Every delete as the user prints `WARNING: cannot read default subvolume id: Operation not permitted` on stderr, even when it works.
 
 ## Goals / Non-Goals
 

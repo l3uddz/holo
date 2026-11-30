@@ -172,9 +172,9 @@ Commit: `feat(backup): stop the containers that write into an app`
 
 Commit: `feat(backup): read apps from one btrfs snapshot`
 
-Before this task, the coordinator runs the btrfs sequence on the test server, with a throwaway subvolume, after asking the maintainer.
+Before this task, the coordinator runs the btrfs sequence on the test server, with a throwaway subvolume, after asking the maintainer. Done: the results are in the design's Context.
 
-- [ ] 8.1 `snapshot.rs`:
+- [x] 8.1 `snapshot.rs`:
   - the checks of D3, with `mountinfo` parsing in a pure function;
   - the snapshot, and the fallback with a note when its command fails;
   - the delete in the guard, with the expected warning shown;
