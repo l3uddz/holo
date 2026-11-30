@@ -61,15 +61,21 @@ When the search finds no stack, holo SHALL fail without running `docker`. The er
 
 ## ADDED Requirements
 
-### Requirement: Fall back to a registered stack
+### Requirement: Registered stacks in the search
 
-When the search from the current directory finds no stack, holo SHALL use the registered stack whose directory is the current directory or the nearest of its parents, before it fails. It SHALL compare the directories after resolving links.
+The search from the current directory SHALL also take a directory that is a registered stack, compared after resolving links. The first of the current directory and its parents that has a service or is a registered stack SHALL win. holo SHALL use a registered stack found this way under its registered name.
 
 #### Scenario: Inside a new empty stack
 
 - **GIVEN** the registered stack `media` has empty `core/` and `app/` folders
 - **WHEN** the user runs `holo docker new app plex --image example/plex` in the folder of `media`, or in its `app/` folder
 - **THEN** holo creates `app/plex/compose.yml` in `media`
+
+#### Scenario: Empty stack inside a stack with services
+
+- **GIVEN** `/srv/home` has the service `app/web`, and the registered stack `media` at `/srv/home/media` has empty `core/` and `app/` folders
+- **WHEN** the user runs `holo docker ls` in `/srv/home/media`
+- **THEN** holo uses `media`, not the stack at `/srv/home`
 
 ### Requirement: Empty stack
 
@@ -101,7 +107,7 @@ A directory with a `core/` or `app/` folder and no service SHALL be an empty sta
 
 ### Requirement: Rules for a new stack
 
-`holo stack new` SHALL accept only a name of lowercase letters, digits, `-` and `_` that starts with a letter or digit, so that Compose uses the folder name as the project name unchanged. It SHALL refuse a path that already exists, a name that is already registered, and a name that is the directory name of a registered stack. It SHALL fail when `stacks_dir` has no value. When it refuses or fails, it SHALL leave no folder and no registration behind.
+`holo stack new` SHALL accept only a name of lowercase letters, digits, `-` and `_` that starts with a letter or digit, so that Compose uses the folder name as the project name unchanged. It SHALL refuse a path that already exists, a name that is already registered, and a name that is the directory name of a registered stack. It SHALL fail when `stacks_dir` has no value. When it refuses or fails, it SHALL leave no stack folder and no registration behind. A `stacks_dir` that it created MAY stay.
 
 #### Scenario: Existing folder
 
