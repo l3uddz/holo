@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
-use holo_log::detail;
 use sha2::{Digest as _, Sha256};
+use tracing::warn;
 
 use crate::archive::Stats;
 use crate::extract::Remap;
@@ -155,7 +155,7 @@ impl<'a> Helper<'a> {
             .context("the backup helper stdout is missing")?;
         let (output, (sha256, bytes)) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
-                let result = hash_copy(stdout, &file).and_then(|result| {
+                let result = save_stream(stdout, &file).and_then(|result| {
                     file.sync_all()?;
                     Ok(result)
                 });
@@ -236,6 +236,14 @@ fn mount(path: &Path, readonly: bool) -> Result<OsString> {
     Ok(mount)
 }
 
+fn save_stream(input: impl io::Read, file: &File) -> Result<(String, u64)> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HOLO_TEST_ARCHIVE_ENOSPC").is_some_and(|value| value == "1") {
+        return hash_copy(input, File::options().write(true).open("/dev/full")?);
+    }
+    hash_copy(input, file)
+}
+
 pub(crate) fn hash_copy(
     mut input: impl io::Read,
     mut file: impl io::Write,
@@ -264,7 +272,7 @@ fn result(output: &Output, bytes: u64) -> Result<Stats> {
         .and_then(|line| line.strip_prefix(RESULT_PREFIX))
         .context("the backup helper did not report a result")?;
     for line in lines {
-        detail!("{line}");
+        warn!("{line}");
     }
     let stats: Stats = serde_json::from_str(result).context("invalid backup helper result")?;
     ensure!(

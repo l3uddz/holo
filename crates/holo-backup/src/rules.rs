@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_docker::view::ComposeService;
@@ -76,13 +77,13 @@ pub(crate) fn matcher<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result
     Ok(builder.build()?)
 }
 
-pub(crate) fn apply_labels(service: &ComposeService, apps: &mut [App]) -> Result<()> {
+pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [App]) -> Result<()> {
     let skip = service.backup_labels.get("holo.backup.skip");
     let exclude = service.backup_labels.get("holo.backup.exclude");
     if skip.is_none() && exclude.is_none() {
         return Ok(());
     }
-    let sources = bind_sources(service)?;
+    let sources = bind_sources(service, data)?;
     let mut matched = apps
         .iter_mut()
         .filter(|app| sources.iter().any(|source| source.starts_with(&app.source)));
@@ -104,12 +105,31 @@ pub(crate) fn apply_labels(service: &ComposeService, apps: &mut [App]) -> Result
     Ok(())
 }
 
-pub(crate) fn bind_sources(service: &ComposeService) -> Result<Vec<PathBuf>> {
+pub(crate) fn bind_sources<'a>(
+    service: &'a ComposeService,
+    data: &Path,
+) -> Result<Vec<Cow<'a, Path>>> {
     service
         .binds
         .iter()
-        .map(|bind| existing_prefix(&bind.source))
+        .map(|bind| bind_source(&bind.source, data))
         .collect()
+}
+
+// An unrelated absolute path can reach data_dir only through a link or "..".
+pub(crate) fn bind_source<'a>(source: &'a Path, data: &Path) -> Result<Cow<'a, Path>> {
+    if !source.is_absolute() || source.components().any(|part| part == Component::ParentDir) {
+        return Ok(Cow::Owned(existing_prefix(source)?));
+    }
+    if !source.starts_with(data)
+        && !data.starts_with(source)
+        && source
+            .ancestors()
+            .any(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
+    {
+        return Ok(Cow::Owned(existing_prefix(source)?));
+    }
+    Ok(Cow::Borrowed(source))
 }
 
 #[cfg(test)]

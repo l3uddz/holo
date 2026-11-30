@@ -8,14 +8,15 @@ use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use holo_config::{BackupLock, Config};
 use holo_log::{detail, done, note, step};
+use tracing::warn;
 
 use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
-use crate::helper::{self, Helper};
-use crate::manifest::{self, Archive, Kind, Manifest};
+use crate::helper::Helper;
+use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::signals::Interrupt;
 use crate::snapshot::Host;
-use crate::stops::{self, Containers, Stopped};
+use crate::stops::{Containers, Stopped};
 use crate::verify;
 
 /// Arguments for `holo restore`.
@@ -77,6 +78,11 @@ impl Paths {
             "{} is a mount point or subvolume root",
             self.live.display()
         );
+        ensure!(
+            !host.has_mount_below(&self.live),
+            "{} contains a mount point",
+            self.live.display()
+        );
         for path in [&self.stage, &self.old] {
             ensure!(!path.try_exists()?, "{} already exists", path.display());
         }
@@ -85,6 +91,8 @@ impl Paths {
 }
 
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
+    let _lock = BackupLock::take(config.path())?;
+    crate::run::prepare(config, args.dry_run)?;
     let dir = verify::run_dir(config, &args.run)?;
     let manifest = Manifest::read(&dir)?;
     let remap = Remap {
@@ -97,18 +105,17 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     if args.dry_run {
         let plan = Plan::build(args, config, &dir, &manifest, remap)?;
         plan.preview(config, args.discard_old)?;
-        return Ok(ExitCode::SUCCESS);
+        return Ok(plan.status());
     }
-    let _lock = BackupLock::take(config.path())?;
     let interrupt = Interrupt::new(config)?;
     let result = restore(args, config, &dir, &manifest, remap, &interrupt);
     if interrupt.cancelled() {
         note!("restore interrupted");
         return Ok(ExitCode::from(130));
     }
-    result?;
+    let status = result?;
     note!("run `holo docker up` when ready to deploy the restored stacks");
-    Ok(ExitCode::SUCCESS)
+    Ok(status)
 }
 
 fn restore(
@@ -118,11 +125,10 @@ fn restore(
     manifest: &Manifest,
     remap: Remap,
     interrupt: &Interrupt,
-) -> Result<()> {
+) -> Result<ExitCode> {
     let plan = Plan::build(args, config, dir, manifest, remap)?;
+    let status = plan.status();
     interrupt.check()?;
-    stops::recover(config)?;
-    helper::sweep(config)?;
     if let Some(staged) = plan.config {
         staged.apply(interrupt)?;
         let restored =
@@ -136,13 +142,15 @@ fn restore(
         remap,
         args.discard_old,
         interrupt,
-    )
+    )?;
+    Ok(status)
 }
 
 struct Plan {
     config: Option<ConfigPlan>,
     data: PathBuf,
     apps: Vec<AppRestore>,
+    skipped_failed: bool,
 }
 
 impl Plan {
@@ -153,6 +161,11 @@ impl Plan {
         manifest: &Manifest,
         remap: Remap,
     ) -> Result<Self> {
+        let (selected, skipped_failed) = if args.scope.config {
+            (Vec::new(), false)
+        } else {
+            select(manifest, &args.addresses)?
+        };
         let with_config = args.scope.config || (!args.scope.apps && args.addresses.is_empty());
         let config = with_config
             .then(|| ConfigPlan::build(current, dir, manifest, remap.to, args.overwrite_config))
@@ -167,7 +180,7 @@ impl Plan {
             let names = config
                 .as_ref()
                 .map_or_else(|| registered(current), |cfg| Ok(cfg.services.clone()))?;
-            plan_apps(dir, &data, &names, select(manifest, &args.addresses)?)?
+            plan_apps(dir, &data, &names, selected)?
         };
         leftovers(&data)?;
         if remap.from != remap.to {
@@ -179,7 +192,20 @@ impl Plan {
                 remap.to.gid
             );
         }
-        Ok(Self { config, data, apps })
+        Ok(Self {
+            config,
+            data,
+            apps,
+            skipped_failed,
+        })
+    }
+
+    fn status(&self) -> ExitCode {
+        if self.skipped_failed {
+            ExitCode::FAILURE
+        } else {
+            ExitCode::SUCCESS
+        }
     }
 
     fn preview(&self, current: &Config, discard: bool) -> Result<()> {
@@ -193,7 +219,7 @@ impl Plan {
     }
 }
 
-fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<Vec<&'a Archive>> {
+fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a Archive>, bool)> {
     let apps: BTreeMap<_, _> = manifest
         .archives
         .iter()
@@ -201,7 +227,13 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<Vec<&'a Ar
         .map(|archive| (archive.name.as_str(), archive))
         .collect();
     if addresses.is_empty() {
-        return Ok(apps.into_values().collect());
+        let (complete, failed): (Vec<_>, Vec<_>) = apps
+            .into_values()
+            .partition(|app| app.status == Status::Complete);
+        for app in &failed {
+            warn!("skipping app {}: archive failed in this run", app.name);
+        }
+        return Ok((complete, !failed.is_empty()));
     }
     let mut selected = BTreeMap::new();
     for address in addresses {
@@ -214,9 +246,14 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<Vec<&'a Ar
             .get(name)
             .filter(|app| stack.is_none_or(|stack| app.stack.as_deref() == Some(stack)))
             .with_context(|| format!("app `{address}` was not in run {}", manifest.time))?;
+        ensure!(
+            app.status == Status::Complete,
+            "app {name}: archive failed in run {}",
+            manifest.time
+        );
         selected.insert(name, *app);
     }
-    Ok(selected.into_values().collect())
+    Ok((selected.into_values().collect(), false))
 }
 
 fn registered(config: &Config) -> Result<BTreeSet<String>> {
@@ -247,9 +284,10 @@ fn plan_apps(
         .into_iter()
         .map(|archive| plan_app(archive, names, &host, dir, data, &time))
         .collect::<Result<_>>()?;
+    let free = verify::free_space(data)?;
     ensure!(
-        verify::free_space(data)? >= needed,
-        "not enough free space in data_dir {}: need {needed} bytes",
+        free >= needed,
+        "not enough free space in data_dir {}: need {needed} bytes, {free} bytes free",
         data.display()
     );
     Ok(apps)
@@ -288,7 +326,7 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
                 detail!("move the old app folder to {}", paths.old.display());
             }
         }
-        for id in containers.for_app(&paths.live, data, true)?.iter().rev() {
+        for id in containers.for_restore(&paths.live, data)?.iter().rev() {
             detail!("stop container {id}");
         }
     }
@@ -310,7 +348,7 @@ fn execute(
     let helper = Helper::prepare(config, interrupt)?;
     for app in apps {
         interrupt.check()?;
-        restore_app(config, &helper, data, app, remap, discard)?;
+        restore_app(config, &helper, data, app, remap, discard, interrupt)?;
     }
     Ok(())
 }
@@ -331,14 +369,24 @@ fn restore_app(
     app: AppRestore,
     remap: Remap,
     discard: bool,
+    interrupt: &Interrupt,
 ) -> Result<()> {
     let paths = app.paths;
     step!("extracting {}", app.name);
     if let Err(err) = helper.extract(data, &paths.stage, app.file, remap) {
         return Err(err).with_context(|| format!("extract {}", app.name));
     }
-    let ids = Containers::read(config)?.for_app(&paths.live, data, true)?;
-    let mut stopped = Stopped::stop(config, &app.name, ids)?;
+    let mut stopped = match stop_for_restore(config, &app.name, &paths.live, data, interrupt) {
+        Ok(stopped) => stopped,
+        Err(err) => {
+            return Err(match helper.remove(data, &paths.stage) {
+                Ok(()) => err,
+                Err(cleanup) => {
+                    err.context(format!("could not remove the staged app: {cleanup:#}"))
+                }
+            });
+        }
+    };
     let exchanged = helper.exchange(data, &paths);
     stopped.start()?;
     exchanged?;
@@ -349,6 +397,17 @@ fn restore_app(
     }
     done!("restored {}", app.name);
     Ok(())
+}
+
+fn stop_for_restore<'a>(
+    config: &'a Config,
+    app: &str,
+    live: &Path,
+    data: &Path,
+    interrupt: &Interrupt,
+) -> Result<Stopped<'a>> {
+    let ids = Containers::read(config)?.for_restore(live, data)?;
+    Stopped::stop(config, app, ids, interrupt)
 }
 
 fn leftovers(data: &Path) -> Result<()> {
@@ -369,4 +428,40 @@ fn leftovers(data: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned());
+        for (name, status) in [
+            ("zeta", Status::Complete),
+            ("beta", Status::Failed),
+            ("alpha", Status::Complete),
+        ] {
+            let mut archive =
+                Archive::new(Kind::App, name.to_owned(), Some("media".to_owned()), "live");
+            archive.status = status;
+            manifest.archives.push(archive);
+        }
+        let (complete, skipped) = select(&manifest, &[]).unwrap();
+        assert!(skipped);
+        assert_eq!(
+            complete
+                .iter()
+                .map(|app| app.name.as_str())
+                .collect::<Vec<_>>(),
+            ["alpha", "zeta"]
+        );
+        let err = select(&manifest, &["media/beta".to_owned()]).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("app beta: archive failed in run 20260301T000000Z")
+        );
+    }
 }

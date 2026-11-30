@@ -29,7 +29,10 @@ impl Snapshot {
             data.as_os_str(),
             path.as_os_str(),
         ]) {
-            Ok(()) => Some(Self { path, delete: true }),
+            Ok(stderr) => {
+                log_stderr(&stderr);
+                Some(Self { path, delete: true })
+            }
             Err(err) => {
                 note!("snapshot failed: {err:#}; stopping per app instead");
                 None
@@ -67,7 +70,7 @@ pub(crate) struct Host {
 impl Host {
     pub(crate) fn read(data: &Path) -> Result<Self> {
         let data = crate::manifest::existing_prefix(data)?;
-        let mounts = walk::mount_info(&fs::read("/proc/self/mountinfo")?);
+        let mounts = walk::mount_info(&walk::read_mountinfo()?);
         let info = fs::metadata(&data);
         let device = info.as_ref().ok().map(MetadataExt::dev);
         let eligible = check(&data, &mounts, info.as_ref().ok()).map_err(|err| err.to_string());
@@ -99,28 +102,51 @@ impl Host {
         Ok(mounted || different_device || own_subvolume)
     }
 
-    pub(crate) fn sweep(&self) -> Result<()> {
-        if self.eligible.is_err() {
+    pub(crate) fn has_mount_below(&self, path: &Path) -> bool {
+        self.mounts
+            .iter()
+            .any(|mount| mount.path != path && mount.path.starts_with(path))
+    }
+
+    pub(crate) fn sweep(&self, dry_run: bool) -> Result<()> {
+        if !self.data.try_exists()? {
+            return Ok(());
+        }
+        if !fake() && !is_btrfs(rustix::fs::statfs(&self.data)?.f_type) {
             return Ok(());
         }
         for entry in fs::read_dir(&self.data)? {
             let entry = entry?;
             if is_stale(&entry)? {
-                note!("removing stale snapshot {}", entry.path().display());
-                remove(&entry.path())?;
+                sweep_one(&entry.path(), dry_run)?;
             }
         }
         Ok(())
     }
 }
 
+fn sweep_one(path: &Path, dry_run: bool) -> Result<()> {
+    ensure!(
+        btrfs_available(),
+        "stale snapshot {} requires btrfs on PATH",
+        path.display()
+    );
+    if dry_run {
+        note!("would remove stale snapshot {}", path.display());
+        return Ok(());
+    }
+    remove(path)?;
+    note!("removed stale snapshot {}", path.display());
+    Ok(())
+}
+
 fn is_stale(entry: &fs::DirEntry) -> Result<bool> {
     let name = entry.file_name();
-    let Some(time) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
+    if !name.as_encoded_bytes().starts_with(PREFIX.as_bytes()) {
         return Ok(false);
-    };
+    }
     let meta = fs::symlink_metadata(entry.path())?;
-    Ok(crate::manifest::is_timestamp(time) && meta.is_dir() && (fake() || subvolume(&meta)))
+    Ok(meta.is_dir() && (fake() || subvolume(&meta)))
 }
 
 fn subvolume(meta: &Metadata) -> bool {
@@ -130,6 +156,10 @@ fn subvolume(meta: &Metadata) -> bool {
 fn check(data: &Path, mounts: &[Mount], meta: Option<&Metadata>) -> Result<()> {
     if fake() {
         ensure!(meta.is_some_and(Metadata::is_dir), "data_dir is missing");
+        #[cfg(debug_assertions)]
+        if env::var_os("HOLO_TEST_MOUNTINFO").is_some() {
+            check_mount_option(data, mounts)?;
+        }
         return Ok(());
     }
     let stat =
@@ -145,6 +175,10 @@ fn check(data: &Path, mounts: &[Mount], meta: Option<&Metadata>) -> Result<()> {
         "you do not own data_dir"
     );
     ensure!(btrfs_available(), "btrfs is not on PATH");
+    check_mount_option(data, mounts)
+}
+
+fn check_mount_option(data: &Path, mounts: &[Mount]) -> Result<()> {
     ensure!(
         mount_allows_delete(data, mounts),
         "the btrfs mount lacks user_subvol_rm_allowed"
@@ -171,7 +205,7 @@ fn mount_allows_delete(data: &Path, mounts: &[Mount]) -> bool {
 
 fn remove(path: &Path) -> Result<()> {
     let path_arg = path.as_os_str();
-    if let Err(err) = btrfs([
+    btrfs([
         "property".as_ref(),
         "set".as_ref(),
         "-ts".as_ref(),
@@ -179,16 +213,30 @@ fn remove(path: &Path) -> Result<()> {
         "ro".as_ref(),
         "false".as_ref(),
     ])
-    .and_then(|()| btrfs(["subvolume".as_ref(), "delete".as_ref(), path_arg]))
-    {
-        detail!("btrfs property set -ts {:?} ro false", path);
-        detail!("btrfs subvolume delete {:?}", path);
-        return Err(err).with_context(|| format!("could not remove snapshot {}", path.display()));
-    }
-    Ok(())
+    .and_then(|property| {
+        let deleted = btrfs(["subvolume".as_ref(), "delete".as_ref(), path_arg])?;
+        log_stderr(&property);
+        log_stderr(&deleted);
+        Ok(())
+    })
+    .with_context(|| format!(
+        "could not remove snapshot {}\n  btrfs property set -ts {quoted} ro false\n  btrfs subvolume delete {quoted}",
+        path.display(),
+        quoted = shell_path(path)
+    ))
 }
 
-fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<()> {
+fn log_stderr(stderr: &str) {
+    for line in stderr.lines() {
+        detail!("{line}");
+    }
+}
+
+fn shell_path(path: &Path) -> String {
+    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
+}
+
+fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<String> {
     let output = Command::new("btrfs")
         .args(args)
         .process_group(0)
@@ -201,10 +249,7 @@ fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<
         output.status,
         stderr.trim()
     );
-    for line in stderr.lines() {
-        detail!("{line}");
-    }
-    Ok(())
+    Ok(stderr.into_owned())
 }
 
 fn is_btrfs(magic: rustix::fs::FsWord) -> bool {

@@ -5,11 +5,11 @@ use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
-use holo_log::note;
 use rustix::fs::SeekFrom;
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
 use tar::{Builder, EntryType, Header};
+use tracing::warn;
 
 use crate::walk::{self, Entry, Padded};
 
@@ -52,11 +52,15 @@ pub(crate) fn write(
     exclude: &ignore::gitignore::Gitignore,
     output: impl Write,
 ) -> Result<Stats> {
-    let source = source
-        .canonicalize()
+    let source: PathBuf = source.components().collect();
+    let meta = fs::symlink_metadata(&source)
         .with_context(|| format!("open app folder {}", source.display()))?;
-    let meta = fs::symlink_metadata(&source)?;
-    ensure!(meta.is_dir(), "{} is not a directory", source.display());
+    ensure!(
+        meta.is_dir(),
+        "{} must be a real directory",
+        source.display()
+    );
+    let source = source.canonicalize()?;
     ensure!((1..=64).contains(&workers), "invalid archive worker count");
     let mut encoder = zstd::Encoder::new(
         Counter {
@@ -74,20 +78,22 @@ pub(crate) fn write(
     };
     writer.append(
         Path::new("./"),
-        &Entry {
+        Entry {
             path: source.clone(),
             meta,
             contents: None,
+            mounted: false,
         },
     )?;
-    walk::read(&source, workers as usize, exclude, |entries| {
+    let vanished = walk::read(&source, workers as usize, exclude, |entries| {
         for entry in entries {
             let entry = entry?;
             let relative = entry.path.strip_prefix(&source)?.to_path_buf();
-            writer.append(&relative, &entry)?;
+            writer.append(&relative, entry)?;
         }
         Ok(())
     })?;
+    writer.stats.warnings += vanished;
     let mut output = writer.tar.into_inner()?.finish()?;
     output.flush()?;
     writer.stats.bytes = output.bytes;
@@ -95,23 +101,45 @@ pub(crate) fn write(
 }
 
 impl<W: Write> Writer<W> {
-    fn append(&mut self, relative: &Path, entry: &Entry) -> Result<()> {
-        if self.skip_special(entry) {
+    fn append(&mut self, relative: &Path, entry: Entry) -> Result<()> {
+        if self.skip_special(&entry) {
             return Ok(());
         }
-        write_pax(&mut self.tar, &entry.path, &entry.meta)?;
+        let prepared = prepare(&entry);
+        let (meta, file, link, pax) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) if relative != Path::new(".") && walk::not_found(&err) => {
+                self.warning(format_args!("{} removed while read", entry.path.display()));
+                return Ok(());
+            }
+            Err(err) => return Err(err),
+        };
+        let entry = Entry { meta, ..entry };
+        self.tar.append_pax_extensions(
+            pax.iter()
+                .map(|(key, value)| (key.as_str(), value.as_slice())),
+        )?;
         let mut header = Header::new_gnu();
         header.set_metadata(&entry.meta);
-        if entry.meta.is_symlink() {
-            self.tar
-                .append_link(&mut header, relative, fs::read_link(&entry.path)?)?;
+        header.set_mtime(u64::try_from(entry.meta.mtime()).unwrap_or(0));
+        if entry.mounted {
+            self.warning(format_args!("skip mount point {}", entry.path.display()));
+            header.set_size(0);
+            self.tar.append_data(&mut header, relative, io::empty())?;
+        } else if let Some(link) = link {
+            self.tar.append_link(&mut header, relative, link)?;
         } else if entry.meta.is_dir() {
             self.tar.append_data(&mut header, relative, io::empty())?;
         } else {
-            self.append_file(&mut header, relative, entry)?;
+            self.append_file(&mut header, relative, &entry, file)?;
         }
         self.stats.files += 1;
         Ok(())
+    }
+
+    fn warning(&mut self, message: std::fmt::Arguments<'_>) {
+        self.stats.warnings += 1;
+        warn!("{message}");
     }
 
     fn skip_special(&mut self, entry: &Entry) -> bool {
@@ -121,13 +149,18 @@ impl<W: Write> Writer<W> {
         }
         self.stats.skipped_specials += 1;
         if !ty.is_socket() {
-            self.stats.warnings += 1;
-            note!("skip special file {}", entry.path.display());
+            self.warning(format_args!("skip special file {}", entry.path.display()));
         }
         true
     }
 
-    fn append_file(&mut self, header: &mut Header, relative: &Path, entry: &Entry) -> Result<()> {
+    fn append_file(
+        &mut self,
+        header: &mut Header,
+        relative: &Path,
+        entry: &Entry,
+        file: Option<File>,
+    ) -> Result<()> {
         let inode = (entry.meta.dev(), entry.meta.ino());
         if let Some(first) = self.links.get(&inode).filter(|_| entry.meta.nlink() > 1) {
             header.set_entry_type(EntryType::Link);
@@ -135,11 +168,10 @@ impl<W: Write> Writer<W> {
             self.tar.append_link(header, relative, first)?;
             return Ok(());
         }
-        let (bytes, changed) = stream_file(&mut self.tar, header, relative, entry)?;
+        let (bytes, changed) = stream_file(&mut self.tar, header, relative, entry, file)?;
         self.stats.bytes_read += bytes;
         if changed {
-            self.stats.warnings += 1;
-            note!("{} changed while read", entry.path.display());
+            self.warning(format_args!("{} changed while read", entry.path.display()));
         }
         if entry.meta.nlink() > 1 {
             self.links.insert(inode, relative.to_path_buf());
@@ -148,11 +180,32 @@ impl<W: Write> Writer<W> {
     }
 }
 
+type PaxFields = Vec<(String, Vec<u8>)>;
+
+fn prepare(entry: &Entry) -> Result<(Metadata, Option<File>, Option<PathBuf>, PaxFields)> {
+    let path = &entry.path;
+    let file = (entry.meta.is_file() && entry.contents.is_none() && !entry.mounted)
+        .then(|| walk::open_file(path))
+        .transpose()?;
+    let meta = file
+        .as_ref()
+        .map_or_else(|| Ok(entry.meta.clone()), File::metadata)?;
+    ensure!(
+        meta.file_type() == entry.meta.file_type(),
+        "{} changed type while read",
+        path.display()
+    );
+    let link = meta.is_symlink().then(|| fs::read_link(path)).transpose()?;
+    let pax = pax_fields(path, &meta)?;
+    Ok((meta, file, link, pax))
+}
+
 fn stream_file(
     tar: &mut Builder<impl Write>,
     header: &mut Header,
     relative: &Path,
     entry: &Entry,
+    file: Option<File>,
 ) -> Result<(u64, bool)> {
     let size = entry.meta.len();
     let (read, expected) = if let Some(bytes) = &entry.contents {
@@ -161,7 +214,7 @@ fn stream_file(
             size,
         )
     } else {
-        let mut file = walk::open_file(&entry.path)?;
+        let mut file = file.context("archive file was not opened")?;
         if walk::sparse(&entry.meta)
             && let Some(extents) = extents(&file, size)?
         {
@@ -313,7 +366,7 @@ impl io::Read for SparseReader<'_> {
     }
 }
 
-fn write_pax(tar: &mut Builder<impl Write>, path: &Path, meta: &Metadata) -> Result<()> {
+fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
     let mtime = precise_time(meta.mtime(), meta.mtime_nsec());
     let list = match rustix::fs::llistxattr_query(path) {
         Ok(size) => size,
@@ -340,12 +393,7 @@ fn write_pax(tar: &mut Builder<impl Write>, path: &Path, meta: &Metadata) -> Res
         value.truncate(count);
         attrs.push((format!("SCHILY.xattr.{text}"), value));
     }
-    tar.append_pax_extensions(
-        attrs
-            .iter()
-            .map(|(key, value)| (key.as_str(), value.as_slice())),
-    )?;
-    Ok(())
+    Ok(attrs)
 }
 
 fn precise_time(seconds: i64, nanos: i64) -> String {
@@ -473,6 +521,57 @@ mod tests {
             }
             _ => 0,
         }
+    }
+
+    #[test]
+    fn vanished_entries_write_no_dangling_pax_header() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("gone");
+        fs::write(&path, b"sample").unwrap();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        // Unbuffered entries fail the open. Buffered entries reach xattr
+        // collection, where a removed path also reports ENOENT.
+        for contents in [None, Some(b"sample".to_vec())] {
+            let mut writer = Writer {
+                tar: Builder::new(Vec::new()),
+                links: HashMap::new(),
+                stats: Stats::default(),
+            };
+            writer
+                .append(
+                    Path::new("gone"),
+                    Entry {
+                        path: path.clone(),
+                        meta: meta.clone(),
+                        contents,
+                        mounted: false,
+                    },
+                )
+                .unwrap();
+            assert_eq!(writer.stats.warnings, 1);
+            assert_eq!(writer.stats.files, 0);
+            let bytes = writer.tar.into_inner().unwrap();
+            assert!(bytes.iter().all(|&byte| byte == 0));
+        }
+    }
+
+    #[test]
+    fn the_helper_refuses_a_symlinked_source() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("outside");
+        std::os::unix::fs::symlink(dir.path(), &link).unwrap();
+        let mut output = Vec::new();
+        assert!(
+            write(
+                &link,
+                1,
+                &ignore::gitignore::Gitignore::empty(),
+                &mut output
+            )
+            .is_err()
+        );
+        assert_eq!(output, [] as [u8; 0]);
     }
 
     #[test]

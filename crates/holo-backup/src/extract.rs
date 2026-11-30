@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt as _;
@@ -64,15 +64,18 @@ struct Metadata {
     mtime: Timespec,
     atime: Timespec,
     attrs: Vec<(String, Vec<u8>)>,
+    hard_link: Option<PathBuf>,
 }
 
 pub(crate) fn unpack(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
     crate::manifest::private_dir(dest)?;
     let result = unpack_members(input, dest, remap);
-    if result.is_err() {
-        remove(dest).context("could not clean up the failed extraction")?;
-    }
-    result
+    result.map_err(|err| match remove(dest) {
+        Ok(()) => err,
+        Err(cleanup) => err.context(format!(
+            "could not clean up the failed extraction: {cleanup:#}"
+        )),
+    })
 }
 
 fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
@@ -81,50 +84,135 @@ fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()>
     archive.set_preserve_ownerships(false);
     archive.set_preserve_mtime(false);
     archive.set_unpack_xattrs(false);
-    let mut seen = HashMap::new();
-    let mut deferred = Vec::new();
+    archive.set_overwrite(false);
+    let mut folders = BTreeMap::new();
     for entry in archive.entries()? {
         let mut entry = entry?;
-        let meta = read_entry(&mut entry, &mut seen, remap)?;
-        if meta.path != Path::new(".") {
-            check_parents(dest, &meta.path)?;
+        let meta = read_entry(&mut entry, remap)?;
+        if meta.kind.is_dir() {
             ensure!(
-                entry.unpack_in(dest)?,
-                "refused archive member {}",
+                !folders.contains_key(&meta.path),
+                "duplicate archive member {}",
                 meta.path.display()
             );
-        }
-        if !meta.kind.is_hard_link() {
-            deferred.push(meta);
+            unpack_member(&mut entry, dest, &meta)?;
+            folders.insert(meta.path.clone(), meta);
+        } else {
+            unpack_member(&mut entry, dest, &meta)?;
+            if !meta.kind.is_hard_link() {
+                meta.apply_at(dest)?;
+            }
         }
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    finish_metadata(dest, deferred)
+    finish_metadata(dest, folders.into_values().collect())
 }
 
-fn read_entry(
-    entry: &mut Entry<'_, impl io::Read>,
-    seen: &mut HashMap<PathBuf, EntryType>,
-    remap: Remap,
-) -> Result<Metadata> {
-    let path = checked_member(&entry.path()?)?;
-    let kind = entry.header().entry_type();
-    valid_kind(kind, &path)?;
-    if kind.is_hard_link() {
-        let target = checked_member(&entry.link_name()?.context("hard link has no target")?)?;
+fn unpack_member(entry: &mut Entry<'_, impl io::Read>, dest: &Path, meta: &Metadata) -> Result<()> {
+    if meta.path == Path::new(".") {
+        return Ok(());
+    }
+    check_parents(dest, &meta.path)?;
+    let path = dest.join(&meta.path);
+    check_destination(&path, meta.kind)?;
+    if let Some(target) = &meta.hard_link {
+        check_parents(dest, target)?;
         ensure!(
-            seen.get(&target)
-                .is_some_and(|ty| regular(*ty) || ty.is_hard_link()),
+            fs::symlink_metadata(dest.join(target)).is_ok_and(|info| info.is_file()),
             "invalid hard link target {}",
             target.display()
         );
     }
     ensure!(
-        seen.insert(path.clone(), kind).is_none(),
+        entry.unpack_in(dest)?,
+        "refused archive member {}",
+        meta.path.display()
+    );
+    Ok(())
+}
+
+fn check_destination(path: &Path, kind: EntryType) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            kind.is_dir() && meta.is_dir(),
+            "duplicate archive member {}",
+            path.display()
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+    }
+    Ok(())
+}
+
+fn read_entry(entry: &mut Entry<'_, impl io::Read>, remap: Remap) -> Result<Metadata> {
+    let path = checked_member(&entry.path()?)?;
+    let kind = entry.header().entry_type();
+    valid_kind(kind, &path)?;
+    let hard_link = if kind.is_hard_link() || kind.is_symlink() {
+        let target = entry
+            .link_name()?
+            .filter(|name| !name.as_os_str().is_empty())
+            .context("archive link has no target")?;
+        kind.is_hard_link()
+            .then(|| checked_member(&target))
+            .transpose()?
+    } else {
+        None
+    };
+    Metadata::read(entry, path, kind, hard_link, remap)
+}
+
+pub(crate) fn verify(input: impl io::Read, remap: Remap) -> Result<()> {
+    let mut archive = tar::Archive::new(zstd::Decoder::new(input)?);
+    let mut seen = HashMap::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let meta = read_entry(&mut entry, remap)?;
+        verify_member(&mut seen, &meta)?;
+        io::copy(&mut entry, &mut io::sink())?;
+    }
+    io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    Ok(())
+}
+
+fn verify_member(seen: &mut HashMap<PathBuf, Option<EntryType>>, meta: &Metadata) -> Result<()> {
+    if let Some(target) = &meta.hard_link {
+        ensure!(
+            seen.get(target)
+                .copied()
+                .flatten()
+                .is_some_and(|kind| regular(kind) || kind.is_hard_link()),
+            "invalid hard link target {}",
+            target.display()
+        );
+    }
+    record_member(seen, &meta.path, meta.kind)
+}
+
+pub(crate) fn record_member(
+    seen: &mut HashMap<PathBuf, Option<EntryType>>,
+    path: &Path,
+    kind: EntryType,
+) -> Result<()> {
+    for parent in path
+        .ancestors()
+        .skip(1)
+        .filter(|path| !path.as_os_str().is_empty())
+    {
+        let parent_kind = seen.entry(parent.to_path_buf()).or_insert(None);
+        ensure!(
+            parent_kind.is_none_or(|kind| kind.is_dir()),
+            "archive member has a non-directory parent {}",
+            parent.display()
+        );
+    }
+    let old = seen.insert(path.to_path_buf(), Some(kind));
+    ensure!(
+        old.is_none() || (old == Some(None) && kind.is_dir()),
         "duplicate archive member {}",
         path.display()
     );
-    Metadata::read(entry, path, kind, remap)
+    Ok(())
 }
 
 fn valid_kind(kind: EntryType, path: &Path) -> Result<()> {
@@ -184,8 +272,7 @@ fn finish_metadata(dest: &Path, mut deferred: Vec<Metadata>) -> Result<()> {
         })
     });
     for meta in deferred {
-        meta.apply(&dest.join(&meta.path))
-            .with_context(|| format!("restore metadata of {}", meta.path.display()))?;
+        meta.apply_at(dest)?;
     }
     Ok(())
 }
@@ -195,44 +282,47 @@ impl Metadata {
         entry: &mut Entry<'_, impl io::Read>,
         path: PathBuf,
         kind: EntryType,
+        hard_link: Option<PathBuf>,
         remap: Remap,
     ) -> Result<Self> {
         let header = entry.header();
         let owner = remap.owner(header.uid()?, header.gid()?)?;
         let mode = Mode::from_raw_mode(header.mode()?);
-        let mtime = Timespec {
-            tv_sec: i64::try_from(header.mtime()?)?,
-            tv_nsec: 0,
+        let mut times = PaxTimes::default();
+        let mut attrs = Vec::new();
+        if let Some(records) = entry.pax_extensions()? {
+            for record in records {
+                let record = record?;
+                let value = record.value_bytes();
+                match record.key()? {
+                    "mtime" => times.mtime = Some(parse_time(std::str::from_utf8(value)?)?),
+                    "atime" => times.atime = Some(parse_time(std::str::from_utf8(value)?)?),
+                    key => read_attr(key, value, &mut attrs)?,
+                }
+            }
+        }
+        let mtime = match times.mtime {
+            Some(time) => time,
+            None => Timespec {
+                tv_sec: i64::try_from(entry.header().mtime()?)?,
+                tv_nsec: 0,
+            },
         };
-        let mut meta = Self {
+        Ok(Self {
             path,
             kind,
             owner,
             mode,
             mtime,
-            atime: mtime,
-            attrs: Vec::new(),
-        };
-        if let Some(records) = entry.pax_extensions()? {
-            for record in records {
-                let record = record?;
-                meta.pax(record.key()?, record.value_bytes())?;
-            }
-        }
-        Ok(meta)
+            atime: times.atime.unwrap_or(mtime),
+            attrs,
+            hard_link,
+        })
     }
 
-    fn pax(&mut self, key: &str, value: &[u8]) -> Result<()> {
-        match key {
-            "mtime" => self.mtime = parse_time(std::str::from_utf8(value)?)?,
-            "atime" => self.atime = parse_time(std::str::from_utf8(value)?)?,
-            _ => {
-                if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
-                    self.attrs.push((name.to_owned(), value.to_vec()));
-                }
-            }
-        }
-        Ok(())
+    fn apply_at(&self, dest: &Path) -> Result<()> {
+        self.apply(&dest.join(&self.path))
+            .with_context(|| format!("restore metadata of {}", self.path.display()))
     }
 
     fn apply(&self, path: &Path) -> Result<()> {
@@ -264,6 +354,25 @@ impl Metadata {
         )?;
         Ok(())
     }
+}
+
+#[derive(Default)]
+struct PaxTimes {
+    mtime: Option<Timespec>,
+    atime: Option<Timespec>,
+}
+
+fn read_attr(key: &str, value: &[u8], attrs: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
+    if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
+        ensure!(
+            !name.is_empty() && !name.contains('\0'),
+            "invalid extended attribute name"
+        );
+        if name != "security.selinux" {
+            attrs.push((name.to_owned(), value.to_vec()));
+        }
+    }
+    Ok(())
 }
 
 fn parse_time(text: &str) -> Result<Timespec> {
@@ -324,7 +433,7 @@ pub(crate) fn directory(path: &Path) -> Result<bool> {
 
 pub(crate) fn remove(path: &Path) -> Result<()> {
     if directory(path)? {
-        let mounts = crate::walk::mount_points(&fs::read("/proc/self/mountinfo")?);
+        let mounts = crate::walk::mount_points(&crate::walk::read_mountinfo()?);
         ensure!(
             !mounts.iter().any(|mount| mount.starts_with(path)),
             "refuse to delete a mount point inside {}",
@@ -420,6 +529,119 @@ mod tests {
             (meta.atime(), meta.atime_nsec()),
             (time.tv_sec, time.tv_nsec)
         );
+    }
+
+    #[test]
+    fn a_pre_epoch_time_is_preserved_and_its_header_is_readable() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let path = src.join("file");
+        fs::write(&path, "sample").unwrap();
+        // 1960-01-01 00:00:00.5 UTC.
+        let time = Timespec {
+            tv_sec: -315_619_200,
+            tv_nsec: 500_000_000,
+        };
+        at::utimensat(
+            CWD,
+            &path,
+            &Timestamps {
+                last_access: time,
+                last_modification: time,
+            },
+            AtFlags::empty(),
+        )
+        .unwrap();
+        let mut bytes = Vec::new();
+        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
+        let file = tar.entries().unwrap().nth(1).unwrap().unwrap();
+        assert_eq!(file.header().mtime().unwrap(), 0);
+        verify(bytes.as_slice(), identity()).unwrap();
+        let dest = dir.path().join("dest");
+        unpack(bytes.as_slice(), &dest, identity()).unwrap();
+        let restored = fs::metadata(dest.join("file")).unwrap();
+        assert_eq!(
+            (restored.mtime(), restored.mtime_nsec()),
+            (time.tv_sec, time.tv_nsec)
+        );
+    }
+
+    #[test]
+    fn pax_time_overrides_a_wrapped_old_header_and_selinux_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.append_pax_extensions([
+            ("mtime", b"-315619199.500000000".as_slice()),
+            ("security.selinux", b"unused".as_slice()),
+            ("SCHILY.xattr.security.selinux", b"example".as_slice()),
+        ])
+        .unwrap();
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&fs::metadata(dir.path()).unwrap());
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(0);
+        header.set_mtime(u64::MAX);
+        tar.append_data(&mut header, "file", io::empty()).unwrap();
+        let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+        verify(bytes.as_slice(), identity()).unwrap();
+        let dest = dir.path().join("dest");
+        unpack(bytes.as_slice(), &dest, identity()).unwrap();
+        let meta = fs::metadata(dest.join("file")).unwrap();
+        assert_eq!(
+            (meta.mtime(), meta.mtime_nsec()),
+            (-315_619_200, 500_000_000)
+        );
+    }
+
+    #[test]
+    fn file_metadata_is_applied_before_a_later_member_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tar = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(&fs::metadata(dir.path()).unwrap());
+        header.set_entry_type(EntryType::Regular);
+        header.set_size(0);
+        header.set_mode(0o400);
+        tar.append_data(&mut header, "first", io::empty()).unwrap();
+        header.set_entry_type(EntryType::Fifo);
+        tar.append_data(&mut header, "unsupported", io::empty())
+            .unwrap();
+        let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+        let err = unpack_members(bytes.as_slice(), dir.path(), identity()).unwrap_err();
+        assert!(err.to_string().contains("unsupported archive member"));
+        assert_eq!(
+            fs::metadata(dir.path().join("first")).unwrap().mode() & 0o777,
+            0o400
+        );
+    }
+
+    #[test]
+    fn duplicate_app_members_are_refused_and_the_stage_is_removed() {
+        for (kind, path) in [
+            (EntryType::Directory, "."),
+            (EntryType::Directory, "folder"),
+            (EntryType::Regular, "file"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut tar = tar::Builder::new(Vec::new());
+            let mut header = tar::Header::new_gnu();
+            header.set_metadata(&fs::metadata(dir.path()).unwrap());
+            header.set_entry_type(kind);
+            header.set_size(0);
+            for _ in 0..2 {
+                tar.append_data(&mut header, path, io::empty()).unwrap();
+            }
+            let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+            let dest = dir.path().join("dest");
+            let err = unpack(bytes.as_slice(), &dest, identity()).unwrap_err();
+            assert!(
+                err.to_string().contains("duplicate archive member"),
+                "{err:#}"
+            );
+            assert!(!dest.exists());
+        }
     }
 
     #[test]

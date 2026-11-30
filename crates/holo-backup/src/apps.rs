@@ -9,7 +9,7 @@ use holo_docker::view::{self, ComposeService};
 use holo_log::note;
 use tracing::warn;
 
-use crate::manifest::{Manifest, existing_prefix};
+use crate::manifest::{Archive, Kind, Manifest, Status};
 use crate::rules::{self, Rules};
 
 pub(crate) struct App {
@@ -28,14 +28,18 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
-    pub(crate) fn load(config: &Config, addresses: &[String], exclude: &[String]) -> Result<Self> {
-        let data = existing_prefix(&config.data_dir())?;
-        let mut apps = registered(config, &data)?;
+    pub(crate) fn load(
+        config: &Config,
+        data: &Path,
+        addresses: &[String],
+        exclude: &[String],
+    ) -> Result<Self> {
+        let mut apps = registered(config, data)?;
         select(&mut apps, addresses)?;
         let mut cli = Rules::default();
         cli.add(exclude.iter().cloned(), "--exclude")?;
         Ok(Self {
-            data,
+            data: data.to_path_buf(),
             apps: apps.into_values().collect(),
             cli,
             addressed: !addresses.is_empty(),
@@ -46,7 +50,7 @@ impl Plan {
         coverage(config, &self.data, &mut self.apps, manifest)?;
         let mut planned = Vec::new();
         for mut app in self.apps {
-            if !eligible(&app, self.addressed) {
+            if !selected(&app, self.addressed) || !has_data(&app, manifest) {
                 continue;
             }
             app.rules.exclude.extend_from_slice(&self.cli.exclude);
@@ -56,12 +60,8 @@ impl Plan {
     }
 }
 
-fn eligible(app: &App, addressed: bool) -> bool {
+fn selected(app: &App, addressed: bool) -> bool {
     if addressed && !app.explicit {
-        return false;
-    }
-    if !app.source.is_dir() {
-        note!("{} has no data folder", app.name);
         return false;
     }
     if !app.rules.skip {
@@ -76,6 +76,36 @@ fn eligible(app: &App, addressed: bool) -> bool {
     }
 }
 
+fn has_data(app: &App, manifest: &mut Manifest) -> bool {
+    let path = &app.source;
+    let error = match fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_dir() => return true,
+        Ok(meta) if meta.is_symlink() => {
+            format!(
+                "{} is a link; holo backs up only real folders in data_dir",
+                path.display()
+            )
+        }
+        Ok(_) => format!("{} is not a data folder", path.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            note!("{} has no data folder", app.name);
+            return false;
+        }
+        Err(err) => format!("inspect {}: {err}", path.display()),
+    };
+    warn!("app {} failed: {error}", app.name);
+    let mut archive = Archive::new(
+        Kind::App,
+        app.name.clone(),
+        Some(app.stack.clone()),
+        "unavailable",
+    );
+    archive.status = Status::Failed;
+    archive.error = Some(error);
+    manifest.archives.push(archive);
+    false
+}
+
 fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
     let mut apps = BTreeMap::new();
     for (stack, root) in config.stacks() {
@@ -85,12 +115,7 @@ fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
                 holo_docker::is_dns_label(&name),
                 "invalid app name `{name}`"
             );
-            let source = existing_prefix(&data.join(&name))?;
-            ensure!(
-                source == data.join(&name),
-                "app folder {} is a link",
-                data.join(&name).display()
-            );
+            let source = data.join(&name);
             let rules = Rules::read(&service.dir)?;
             let app = App {
                 name: name.clone(),
@@ -136,7 +161,7 @@ fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manif
         match stack.compose {
             Ok(services) => {
                 for service in &services {
-                    rules::apply_labels(service, apps)?;
+                    rules::apply_labels(service, data, apps)?;
                     warnings.inspect(service, data, apps)?;
                 }
             }
@@ -169,9 +194,9 @@ struct Coverage {
 impl Coverage {
     fn inspect(&mut self, service: &ComposeService, data: &Path, apps: &[App]) -> Result<()> {
         self.volumes.extend(service.volumes.iter().cloned());
-        for bind in rules::bind_sources(service)? {
+        for bind in rules::bind_sources(service, data)? {
             if bind.starts_with(data) && !apps.iter().any(|app| bind.starts_with(&app.source)) {
-                self.binds.insert(bind);
+                self.binds.insert(bind.into_owned());
             }
         }
         Ok(())

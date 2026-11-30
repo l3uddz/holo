@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -25,14 +26,15 @@ pub(crate) fn create(
     live: bool,
     dry_run: bool,
 ) -> Result<ExitCode> {
-    let base = manifest::backup_dir(config)?;
-    let plan = Plan::load(config, addresses, exclude)?;
     let _lock = BackupLock::take(config.path())?;
+    let host = prepare(config, dry_run)?;
+    let base = manifest::backup_dir(config)?;
+    let plan = Plan::load(config, host.data(), addresses, exclude)?;
     if dry_run {
-        return preview(config, version, &base, plan, live);
+        return preview(config, version, &base, plan, &host, live);
     }
     let interrupt = Interrupt::new(config)?;
-    let result = execute(config, version, &base, plan, live, &interrupt);
+    let result = execute(config, version, &base, plan, &host, live, &interrupt);
     if interrupt.cancelled() {
         note!("backup interrupted");
         Ok(ExitCode::from(130))
@@ -41,21 +43,28 @@ pub(crate) fn create(
     }
 }
 
+pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
+    if !dry_run {
+        stops::recover(config)?;
+        helper::sweep(config)?;
+    }
+    let host = Host::read(&config.data_dir())?;
+    host.sweep(dry_run)?;
+    Ok(host)
+}
+
 fn execute(
     config: &Config,
     version: &str,
     base: &Path,
     plan: Plan,
+    host: &Host,
     live: bool,
     interrupt: &Interrupt,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?);
-    let host = Host::read(&plan.data)?;
     let apps = plan.resolve(config, &mut manifest)?;
     interrupt.check()?;
-    stops::recover(config)?;
-    helper::sweep(config)?;
-    host.sweep()?;
     manifest::create_backup_dir(base)?;
     let run = Run::start(base, &manifest.time)?;
     step!("archiving the config and stacks");
@@ -63,11 +72,11 @@ fn execute(
         .archives
         .push(config_archive::write(config, &run.partial)?);
     interrupt.check()?;
-    let mut snapshot = take_snapshot(&host, live, apps.is_empty(), &manifest.time);
+    let mut snapshot = take_snapshot(host, live, apps.is_empty(), &manifest.time);
     let backup = Backup {
         config,
         interrupt,
-        host: &host,
+        host,
         run: &run,
     };
     backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
@@ -86,12 +95,13 @@ fn execute(
             .iter()
             .any(|archive| archive.status == Status::Failed);
     run.finish(&manifest)?;
-    done!("backup run {}", manifest.time);
-    Ok(if failed {
-        ExitCode::FAILURE
+    if failed {
+        warn!("backup run {} finished with failures", manifest.time);
+        Ok(ExitCode::FAILURE)
     } else {
-        ExitCode::SUCCESS
-    })
+        done!("backup run {}", manifest.time);
+        Ok(ExitCode::SUCCESS)
+    }
 }
 
 fn take_snapshot(host: &Host, live: bool, no_apps: bool, time: &str) -> Option<Snapshot> {
@@ -143,9 +153,10 @@ impl Backup<'_> {
             .collect::<Result<_>>()?;
         let threads = cpu_count();
         let width = if threads >= 4 { 3 } else { 1 };
+        let mut warned = BTreeSet::new();
         for group in jobs.chunk_by(|a, b| a.stops() == b.stops()) {
             if group.first().is_some_and(Job::stops) {
-                self.stopped(&helper, group, manifest)?;
+                self.stopped(&helper, group, manifest, &mut warned)?;
             } else {
                 self.parallel(&helper, group, width, manifest)?;
             }
@@ -158,18 +169,33 @@ impl Backup<'_> {
         helper: &Helper<'_>,
         jobs: &[Job<'_>],
         manifest: &mut Manifest,
+        warned: &mut BTreeSet<String>,
     ) -> Result<()> {
         for job in jobs {
             self.interrupt.check()?;
-            let ids =
-                Containers::read(self.config)?.for_app(&job.app.source, self.host.data(), false)?;
-            let mut guard = Stopped::stop(self.config, &job.app.name, ids)?;
-            let result = job.archive(helper, &self.run.partial, workers(1));
-            guard.start()?;
+            let stopped = self.stop(job, warned);
             self.interrupt.check()?;
-            manifest.archives.push(result?);
+            let archive = match stopped {
+                Ok(mut guard) => {
+                    let result = job.archive(helper, &self.run.partial, workers(1));
+                    guard.start()?;
+                    result?
+                }
+                Err(err) => {
+                    let mut archive = job.record();
+                    record_failure(&job.app.name, &mut archive, &err);
+                    archive
+                }
+            };
+            manifest.archives.push(archive);
         }
         Ok(())
+    }
+
+    fn stop(&self, job: &Job<'_>, warned: &mut BTreeSet<String>) -> Result<Stopped<'_>> {
+        let ids =
+            Containers::read(self.config)?.for_backup(&job.app.source, self.host.data(), warned)?;
+        Stopped::stop(self.config, &job.app.name, ids, self.interrupt)
     }
 
     fn parallel(
@@ -234,7 +260,18 @@ impl Job<'_> {
     }
 
     fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
-        archive(helper, dir, self.app, &self.source, self.mode, workers)
+        archive(helper, dir, self.app, &self.source, self.record(), workers)
+    }
+
+    fn record(&self) -> Archive {
+        let mut archive = Archive::new(
+            Kind::App,
+            self.app.name.clone(),
+            Some(self.app.stack.clone()),
+            self.mode,
+        );
+        archive.rules.clone_from(&self.app.rules.exclude);
+        archive
     }
 }
 
@@ -264,12 +301,12 @@ fn preview(
     version: &str,
     base: &Path,
     plan: Plan,
+    host: &Host,
     live: bool,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?);
-    let host = Host::read(&plan.data)?;
     let apps = plan.resolve(config, &mut manifest)?;
-    let snapshot = preview_mode(&host, live);
+    let snapshot = preview_mode(host, live);
     note!(
         "{} bytes free at {}",
         verify::free_space(base)?,
@@ -281,7 +318,7 @@ fn preview(
             let mode = if live {
                 "live"
             } else {
-                mode_for(&host, &app.source, snapshot)?
+                mode_for(host, &app.source, snapshot)?
             };
             Ok::<_, anyhow::Error>((app, mode))
         })
@@ -291,6 +328,7 @@ fn preview(
         .any(|(_, mode)| *mode == "stopped")
         .then(|| Containers::read(config))
         .transpose()?;
+    let mut warned = BTreeSet::new();
     for (app, mode) in jobs {
         note!("{} ({mode}): {}", app.name, app.source.display());
         for rule in &app.rules.exclude {
@@ -298,7 +336,7 @@ fn preview(
         }
         if let Some(containers) = containers.as_ref().filter(|_| mode == "stopped") {
             for id in containers
-                .for_app(&app.source, host.data(), false)?
+                .for_backup(&app.source, host.data(), &mut warned)?
                 .iter()
                 .rev()
             {
@@ -306,7 +344,19 @@ fn preview(
             }
         }
     }
-    Ok(ExitCode::SUCCESS)
+    Ok(preview_status(&manifest))
+}
+
+fn preview_status(manifest: &Manifest) -> ExitCode {
+    if manifest
+        .archives
+        .iter()
+        .any(|archive| archive.status == Status::Failed)
+    {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
 }
 
 fn preview_mode(host: &Host, live: bool) -> bool {
@@ -331,19 +381,18 @@ fn archive(
     dir: &Path,
     app: &App,
     source: &Path,
-    mode: &str,
+    mut archive: Archive,
     workers: u32,
 ) -> Result<Archive> {
-    step!("archiving {} ({mode})", app.name);
+    step!("archiving {} ({})", app.name, archive.mode);
     let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-    let mut archive = Archive::new(Kind::App, app.name.clone(), Some(app.stack.clone()), mode);
-    archive.rules.clone_from(&app.rules.exclude);
     match helper.archive(source, &path, workers, &app.rules.exclude) {
         Ok(result) => {
             archive.sha256 = Some(result.sha256);
             archive.size = result.stats.bytes;
             archive.bytes_read = result.stats.bytes_read;
             archive.files = result.stats.files;
+            archive.warnings = result.stats.warnings;
             done!("archived {} ({} bytes)", app.name, archive.size);
         }
         Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
@@ -358,10 +407,14 @@ fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error
     if path.try_exists()? {
         fs::remove_file(path)?;
     }
+    record_failure(name, archive, &err);
+    Ok(())
+}
+
+fn record_failure(name: &str, archive: &mut Archive, err: &anyhow::Error) {
     warn!("app {name} failed: {err:#}");
     archive.status = Status::Failed;
     archive.error = Some(format!("{err:#}"));
-    Ok(())
 }
 
 fn storage_full(err: &anyhow::Error) -> bool {

@@ -32,8 +32,25 @@ case "$1" in
       *) if [ -f "$FAKE_ROOT/running" ]; then cat "$FAKE_ROOT/running"; fi ;;
     esac
     ;;
-  inspect) cat "$FAKE_ROOT/inspected" ;;
-  stop|start) : ;;
+  inspect)
+    cat "$FAKE_ROOT/inspected"
+    if [ -n "$FAKE_INSPECT_MISSING" ]; then
+        echo "Error: No such object: $FAKE_INSPECT_MISSING" >&2
+        exit 1
+    fi
+    ;;
+  stop)
+    if [ "$FAKE_HUP_ON_STOP" = "$2" ]; then kill -HUP "$PPID"; sleep 0.1; fi
+    if [ "$FAKE_STOP_FAIL" = "$2" ]; then echo 'test stop failure' >&2; exit 1; fi
+    ;;
+  start)
+    if [ "$FAKE_START_MISSING" = "$2" ]; then
+        echo "Error response from daemon: No such container: $2" >&2
+        echo "Error: failed to start containers: $2" >&2
+        exit 1
+    fi
+    if [ "$FAKE_START_FAIL" = "$2" ]; then echo 'test start failure' >&2; exit 1; fi
+    ;;
   kill)
     if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
     ;;
@@ -288,16 +305,19 @@ fn a_backup_folder_inside_data_is_refused() {
         .code(1)
         .stderr(predicate::str::contains("inside data_dir"));
     assert!(!dir.exists());
-    assert!(!fx.path("config/backup.lock").exists());
 }
 
 #[test]
 fn unreadable_stack_files_are_skipped() {
     let fx = Fixture::new();
     fx.write("stack/private", "");
+    fx.write("stack/restricted/file", "");
     let path = fx.path("stack/private");
+    let restricted = fx.path("stack/restricted");
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&path).is_ok() {
+        fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
         return;
     }
     fx.create()
@@ -311,16 +331,31 @@ fn unreadable_stack_files_are_skipped() {
             .unwrap()
             .contains("stack/private")
     );
+    let restored = restore(&fx).arg("--config").output().unwrap();
+    fs::set_permissions(&restricted, fs::Permissions::from_mode(0o700)).unwrap();
+    restored
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "skip identical {}",
+            fx.path("stack").display()
+        )));
+    assert!(restricted.join("file").is_file());
 }
 
 #[test]
 fn backup_is_built_in_and_the_helper_is_hidden() {
     let fx = Fixture::new();
-    fx.holo()
-        .arg("--help")
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("backup").and(predicate::str::contains("__helper").not()));
+    let help = fx.holo().arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let help = String::from_utf8(help.stdout).unwrap();
+    let commands: Vec<_> = help
+        .lines()
+        .filter_map(|line| line.strip_prefix("  ")?.split_whitespace().next())
+        .collect();
+    assert!(commands.contains(&"backup"));
+    assert!(commands.contains(&"restore"));
+    assert!(!help.contains("__helper"));
     fx.create().assert().success();
     for name in ["backup", "restore"] {
         fx.holo()
@@ -400,7 +435,7 @@ fn unknown_address_is_rejected_before_compose_or_backup_writes() {
             "unknown app address `unregistered/alpha`",
         ));
     assert!(!fx.path("backups").exists());
-    assert!(!fx.path("docker.log").exists());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -505,7 +540,12 @@ fn a_failed_helper_still_restarts_the_containers() {
 #[test]
 fn live_backup_does_not_stop_containers() {
     let fx = stop_fixture();
-    fx.create().arg("--live").assert().success();
+    fx.create()
+        .arg("--live")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success();
+    assert!(!fx.path("btrfs.log").exists());
     let log = fx.log();
     assert!(!log.lines().any(|line| line.starts_with("inspect --format")));
     assert!(!log.contains("stop aa"));
@@ -534,13 +574,15 @@ fn a_run_recovers_the_journal_and_sweeps_stale_helpers() {
 
 #[test]
 fn signals_kill_the_helper_and_restart_the_containers() {
-    for signal in ["-INT", "-TERM"] {
+    for signal in ["-INT", "-TERM", "-HUP"] {
         let fx = stop_fixture();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
         let mut child = fx
             .create()
             .env("FAKE_HANG", "1")
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(writer)
             .spawn()
             .unwrap();
         wait_for(&fx.path("ready"));
@@ -586,19 +628,31 @@ fn a_snapshot_is_shared_and_removed_even_when_an_app_fails() {
             log.lines()
                 .any(|line| line.contains("__helper archive") && line.contains(".holo-snapshot-"))
         );
-        let btrfs = fs::read_to_string(fx.path("btrfs.log")).unwrap();
-        assert_eq!(btrfs.matches("subvolume snapshot -r").count(), 1);
-        assert_eq!(btrfs.matches("subvolume delete").count(), 2);
-        assert!(!fs::read_dir(fx.path("data")).unwrap().any(|entry| {
-            entry
-                .unwrap()
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".holo-snapshot-")
-        }));
+        check_snapshot_cleanup(&fx);
         let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
         assert!(manifest.contains("mode = \"snapshot\""));
     }
+}
+
+fn check_snapshot_cleanup(fx: &Fixture) {
+    let btrfs = fs::read_to_string(fx.path("btrfs.log")).unwrap();
+    assert_eq!(btrfs.matches("subvolume snapshot -r").count(), 1);
+    assert_eq!(btrfs.matches("subvolume delete").count(), 2);
+    assert!(btrfs.find("subvolume delete").unwrap() < btrfs.find("subvolume snapshot").unwrap());
+    assert_eq!(stale_snapshots(fx), 0);
+}
+
+fn stale_snapshots(fx: &Fixture) -> usize {
+    fs::read_dir(fx.path("data"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".holo-snapshot-")
+        })
+        .count()
 }
 
 #[test]
@@ -837,18 +891,18 @@ fn restore_checks_every_archive_before_writing() {
         fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
         "keep"
     );
-    assert!(!fx.path("docker.log").exists());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
-fn restore_refuses_unknown_apps_without_calling_docker() {
+fn restore_refuses_unknown_apps_after_the_helper_sweep() {
     let fx = backed_up();
     restore(&fx)
         .arg("unknown")
         .assert()
         .code(1)
         .stderr(predicate::str::contains("app `unknown` was not in run"));
-    assert!(!fx.path("docker.log").exists());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -860,8 +914,8 @@ fn restore_refuses_an_app_that_failed_in_the_run() {
         .arg("alpha")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("archive failed in this run"));
-    assert!(!fx.path("docker.log").exists());
+        .stderr(predicate::str::contains("app alpha: archive failed in run"));
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -877,8 +931,9 @@ fn restore_refuses_when_the_data_dir_has_too_little_space() {
         .arg("alpha")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("not enough free space"));
-    assert!(!fx.path("docker.log").exists());
+        .stderr(predicate::str::contains("need 9223372036854775807 bytes"))
+        .stderr(predicate::str::contains("bytes free"));
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -953,7 +1008,7 @@ fn restore_refuses_an_app_mount_point() {
         .stderr(predicate::str::contains(
             "is a mount point or subvolume root",
         ));
-    assert!(!fx.path("docker.log").exists());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -1004,6 +1059,7 @@ fn recover_interrupted_restore(fx: &Fixture) {
     );
     assert!(fx.path("config/backup-stopped").is_file());
     fx.write("existing", "aa\nbb\ncc\n");
+    fs::remove_file(fx.path("docker.log")).unwrap();
     restore(fx)
         .arg("alpha")
         .assert()
@@ -1012,6 +1068,8 @@ fn recover_interrupted_restore(fx: &Fixture) {
         .stderr(predicate::str::contains("recovering containers for alpha"));
     assert!(!fx.path("config/backup-stopped").exists());
     assert!(data.join(".alpha.restore-20260201T000000Z").is_dir());
+    let log = fx.log();
+    assert!(log.find("start aa\n").unwrap() < log.find("__helper extract").unwrap());
 }
 
 fn default_home_backup() -> Fixture {
@@ -1173,4 +1231,495 @@ fn a_config_dry_run_does_not_write_to_the_target() {
         .stderr(predicate::str::contains("sample-secret-value").not());
     assert!(!path.exists());
     assert!(!fx.path("target-home").exists());
+}
+
+#[test]
+fn closed_stderr_does_not_prevent_cleanup() {
+    for args in [&["--dry-run"][..], &[][..]] {
+        let fx = stop_fixture();
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let status = fx.create().args(args).stderr(writer).status().unwrap();
+        assert_eq!(status.code(), Some(0));
+        if args.is_empty() {
+            check_stop_order(&fx.log());
+            assert!(!fx.path("config/backup-stopped").exists());
+        }
+    }
+}
+
+#[test]
+fn recovery_retries_only_failed_ids_and_runs_before_backup_planning() {
+    let fx = Fixture::new();
+    fx.write(
+        "config/backup-stopped",
+        "app = 'alpha'\nids = ['aa', 'bb', 'cc']\n",
+    );
+    fx.write("existing", "aa\nbb\ncc\n");
+    fx.create()
+        .arg("unknown")
+        .env("FAKE_START_FAIL", "aa")
+        .env("FAKE_START_MISSING", "bb")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("cannot start container aa"))
+        .stderr(predicate::str::contains("test start failure"))
+        .stderr(predicate::str::contains("backup-stopped"));
+    let path = fx.path("config/backup-stopped");
+    let journal = fs::read_to_string(&path).unwrap();
+    assert!(journal.lines().any(|line| line == "ids = [\"aa\"]"));
+    assert!(fx.log().contains("start cc\n"));
+    assert!(!fx.path("backups").exists());
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.create()
+        .arg("unknown")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("unknown app address"));
+    assert!(fx.log().contains("start aa\n"));
+    assert!(!fx.log().contains("start cc\n"));
+    assert!(!path.exists());
+}
+
+#[test]
+fn restore_recovers_even_if_the_run_cannot_be_planned() {
+    let fx = Fixture::new();
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+    restore(&fx)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("no finished backup runs"));
+    assert!(fx.log().contains("start aa\n"));
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn stale_snapshot_failure_blocks_live_backup_before_planning() {
+    let fx = stop_fixture();
+    fx.write("data/.holo-snapshot-old/old", "");
+    fx.create()
+        .arg("--live")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DELETE_ERROR", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("could not remove snapshot"))
+        .stderr(predicate::str::contains("btrfs property set -ts"))
+        .stderr(predicate::str::contains("btrfs subvolume delete"));
+    assert!(!fx.path("backups").exists());
+    assert!(!fx.log().contains("stop "));
+    let calls = fs::read_to_string(fx.path("btrfs.log")).unwrap();
+    assert!(!calls.contains("subvolume snapshot"));
+}
+
+#[test]
+fn dry_run_only_reports_stale_snapshots_and_restore_sweeps_them() {
+    let fx = backed_up();
+    let stale = "data/.holo-snapshot-old/old";
+    fx.write(stale, "");
+    let mut preview = fx.create();
+    preview.args(["--dry-run", "--live"]);
+    let mut preview_restore = restore(&fx);
+    preview_restore.args(["--dry-run", "--apps"]);
+    for mut command in [preview, preview_restore] {
+        command
+            .env("HOLO_TEST_SNAPSHOT", "1")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("would remove stale snapshot"));
+        assert!(fx.path(stale).is_file());
+        assert!(!fx.path("btrfs.log").exists());
+    }
+    restore(&fx)
+        .arg("--apps")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("removed stale snapshot"));
+    assert!(!fx.path(stale).exists());
+    assert!(
+        fs::read_to_string(fx.path("btrfs.log"))
+            .unwrap()
+            .contains("subvolume delete")
+    );
+}
+
+#[test]
+fn a_vanished_container_does_not_break_inspect() {
+    let fx = stop_fixture();
+    fx.write("running", "aa\nbb\ncc\ndd\nee\n");
+    fx.create()
+        .env("FAKE_INSPECT_MISSING", "ee")
+        .assert()
+        .success();
+    check_stop_order(&fx.log());
+    assert!(!fx.log().contains("stop ee"));
+}
+
+#[test]
+fn a_stop_failure_marks_one_app_failed_and_restores_attempted_ids() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    fx.create()
+        .env("FAKE_STOP_FAIL", "aa")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app alpha failed"))
+        .stderr(predicate::str::contains("test stop failure"))
+        .stderr(predicate::str::contains("binds all of data_dir").count(1))
+        .stderr(predicate::str::contains("finished with failures"));
+    assert!(fx.log().contains("start aa\nstart bb\n"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+}
+
+#[test]
+fn a_hangup_during_stop_restarts_only_the_attempted_containers() {
+    let fx = stop_fixture();
+    fx.create().env("FAKE_HUP_ON_STOP", "bb").assert().code(130);
+    let log = fx.log();
+    assert!(log.contains("stop bb\nstart bb\n"));
+    assert!(!log.contains("stop aa\n"));
+    assert!(!log.contains("__helper archive"));
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn unreadable_bind_sources_do_not_block_backup_or_restore() {
+    let fx = stop_fixture();
+    // A symlink makes the unrelated source a candidate for canonicalization.
+    // Traversal is denied until we make the parent searchable again.
+    fx.write("restricted/containers/entry", "");
+    std::os::unix::fs::symlink(fx.path("restricted"), fx.path("alias")).unwrap();
+    let mount = container_line(&fx, "ee", "log", "alias/containers", "bridge", "null");
+    let inspected = fs::read_to_string(fx.path("inspected")).unwrap();
+    fx.write("inspected", &(inspected + &mount));
+    fx.write("running", "aa\nbb\ncc\ndd\nee\n");
+    fx.write(
+        "stack/resolved.json",
+        &format!(
+            r#"{{"services":{{"log":{{"volumes":[{{"type":"bind","source":"{}"}}]}}}}}}"#,
+            fx.path("alias/containers").display()
+        ),
+    );
+    let path = fx.path("restricted");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    let backup = fx.create().output().unwrap();
+    let restore = restore(&fx).arg("alpha").output().unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+    backup.assert().success();
+    restore.assert().success();
+    assert!(!fx.log().contains("stop ee"));
+}
+
+#[test]
+fn a_symlinked_app_fails_without_reading_its_target() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fs::rename(fx.path("data/alpha"), fx.path("outside")).unwrap();
+    std::os::unix::fs::symlink(fx.path("outside"), fx.path("data/alpha")).unwrap();
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "is a link; holo backs up only real folders",
+        ));
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    assert!(
+        fs::read_to_string(fx.run().join("manifest.toml"))
+            .unwrap()
+            .contains("status = \"failed\"")
+    );
+    assert!(
+        !fx.log()
+            .lines()
+            .any(|line| line.contains("__helper archive") && line.contains("/alpha "))
+    );
+}
+
+#[test]
+fn restore_skips_failed_apps_and_still_restores_completed_archives() {
+    for apps_only in [false, true] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.app("beta");
+        fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+        fx.write("data/alpha/data", "keep");
+        fx.write("data/beta/data", "replace");
+        fs::remove_file(fx.path("config/env.toml")).unwrap();
+        let mut command = restore(&fx);
+        if apps_only {
+            command.arg("--apps");
+        }
+        command
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("skipping app alpha"));
+        assert_eq!(
+            fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.path("data/beta/data")).unwrap(),
+            "app data\n"
+        );
+        assert_eq!(fx.path("config/env.toml").exists(), !apps_only);
+    }
+}
+
+#[test]
+fn restored_stack_root_and_subfolders_keep_their_modes() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    for (path, mode) in [("stack", 0o710), ("stack/alpha", 0o750)] {
+        fs::set_permissions(fx.path(path), fs::Permissions::from_mode(mode)).unwrap();
+    }
+    fx.create().assert().success();
+    fs::remove_dir_all(fx.path("stack")).unwrap();
+    restore(&fx).arg("--config").assert().success();
+    assert_eq!(mode(&fx.path("stack")), 0o710);
+    assert_eq!(mode(&fx.path("stack/alpha")), 0o750);
+}
+
+#[test]
+fn owner_overrides_are_written_even_when_the_original_config_matches() {
+    let fx = default_home_backup();
+    restore(&fx)
+        .arg("--config")
+        .env("HOME", fx.path("source-home"))
+        .env("HOLO_UID", "55001")
+        .env("HOLO_GID", "55011")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "wrote target uid 55001 and gid 55011",
+        ));
+    let saved = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    assert!(saved.contains("uid = \"55001\""));
+    assert!(saved.contains("gid = \"55011\""));
+}
+
+fn mountinfo(fx: &Fixture, mounts: &[(&str, &str)]) -> PathBuf {
+    use std::fmt::Write as _;
+    let mut input = String::new();
+    for (i, (path, options)) in mounts.iter().enumerate() {
+        writeln!(
+            input,
+            "{} 0 0:1 / {} {options} - btrfs /dev/example rw",
+            i + 1,
+            fx.path(path).display()
+        )
+        .unwrap();
+    }
+    fx.write("mountinfo", &input);
+    fx.path("mountinfo")
+}
+
+#[test]
+fn a_mount_without_the_delete_option_uses_stops_but_still_sweeps() {
+    let fx = stop_fixture();
+    fx.write("data/.holo-snapshot-old/old", "");
+    let mounts = mountinfo(&fx, &[("data", "rw")]);
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_MOUNTINFO", mounts)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("lacks user_subvol_rm_allowed"));
+    check_stop_order(&fx.log());
+    let calls = fs::read_to_string(fx.path("btrfs.log")).unwrap();
+    assert!(calls.contains("subvolume delete"));
+    assert!(!calls.contains("subvolume snapshot"));
+}
+
+#[test]
+fn an_app_on_its_own_mount_is_stopped_while_other_apps_use_the_snapshot() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    let mounts = mountinfo(
+        &fx,
+        &[("data", "rw,user_subvol_rm_allowed"), ("data/alpha", "rw")],
+    );
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_MOUNTINFO", mounts)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "has its own subvolume or mount; stopping the app",
+        ));
+    check_stop_order(&fx.log());
+    let log = fx.log();
+    assert!(log.lines().any(|line| line.contains("__helper archive")
+        && line.contains(".holo-snapshot-")
+        && line.contains("/beta ")));
+    assert!(log.lines().any(|line| line.contains("__helper archive")
+        && !line.contains(".holo-snapshot-")
+        && line.contains("/alpha ")));
+}
+
+#[test]
+fn an_empty_subvolume_placeholder_fails_only_its_app() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    fs::create_dir(fx.path("data/alpha/placeholder")).unwrap();
+    fx.create()
+        .arg("--live")
+        .env("HOLO_TEST_PLACEHOLDER", fx.path("data/alpha/placeholder"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("empty subvolume placeholder"));
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
+fn nested_mounts_are_archived_empty_and_refused_on_restore() {
+    let fx = stop_fixture();
+    fx.write("data/alpha/cache/other-filesystem", "do not archive");
+    let mounts = mountinfo(&fx, &[("data/alpha/cache", "rw")]);
+    assert!(
+        Command::new("mkfifo")
+            .arg(fx.path("data/alpha/pipe"))
+            .status()
+            .unwrap()
+            .success()
+    );
+    fx.create()
+        .arg("--live")
+        .env("HOLO_TEST_MOUNTINFO", &mounts)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skip mount point"))
+        .stderr(predicate::str::contains("skip special file"));
+    let archive = members(&fx.run().join("apps/alpha.tar.zst"));
+    assert!(archive.contains(&PathBuf::from("cache")));
+    assert!(!archive.contains(&PathBuf::from("cache/other-filesystem")));
+    assert!(
+        fs::read_to_string(fx.run().join("manifest.toml"))
+            .unwrap()
+            .contains("warnings = 2")
+    );
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    restore(&fx)
+        .arg("alpha")
+        .env("HOLO_TEST_MOUNTINFO", mounts)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("contains a mount point"));
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+    assert!(fx.path("data/alpha/cache/other-filesystem").is_file());
+}
+
+#[test]
+fn full_disk_keeps_a_partial_run_and_restarts_containers() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    fx.create()
+        .env("HOLO_TEST_ARCHIVE_ENOSPC", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("the backup disk is full"));
+    check_stop_order(&fx.log());
+    assert!(!fx.path("config/backup-stopped").exists());
+    let path = fx.run();
+    assert_eq!(path.extension().unwrap(), "partial");
+    assert!(!path.join("manifest.toml").exists());
+    assert!(!path.join("apps/beta.tar.zst").exists());
+}
+
+#[test]
+fn verify_rejects_invalid_pax_metadata_even_with_a_valid_digest() {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let fx = backed_up();
+    let mut tar = tar::Builder::new(Vec::new());
+    tar.append_pax_extensions([("mtime", b"1.incorrect".as_slice())])
+        .unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(0);
+    header.set_mode(0o600);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    tar.append_data(&mut header, "file", std::io::empty())
+        .unwrap();
+    let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
+    let mut hash = String::new();
+    for byte in Sha256::digest(&bytes) {
+        write!(hash, "{byte:02x}").unwrap();
+    }
+    let run = fx.run();
+    fs::write(run.join("apps/alpha.tar.zst"), &bytes).unwrap();
+    let path = run.join("manifest.toml");
+    let original = fs::read_to_string(&path).unwrap();
+    let (config, app) = original.split_once("name = \"alpha\"").unwrap();
+    let (digest, size) = (
+        format!("sha256 = \"{hash}\""),
+        format!("size = {}", bytes.len()),
+    );
+    let mut manifest = format!("{config}name = \"alpha\"");
+    for line in app.lines() {
+        manifest.push_str(if line.starts_with("sha256 = ") {
+            &digest
+        } else if line.starts_with("size = ") {
+            &size
+        } else {
+            line
+        });
+        manifest.push('\n');
+    }
+    fs::write(path, manifest).unwrap();
+    fx.holo()
+        .args(["backup", "verify"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("alpha.tar.zst"))
+        .stderr(predicate::str::contains("invalid PAX time precision"));
+}
+
+#[test]
+fn a_stale_snapshot_requires_the_btrfs_tool_even_for_live_backup() {
+    let fx = stop_fixture();
+    fx.write("data/.holo-snapshot-old/old", "");
+    let tools = TempDir::new().unwrap();
+    executable(&tools.path().join("docker"), DOCKER);
+    fx.create()
+        .arg("--live")
+        .env("PATH", tools.path())
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            ".holo-snapshot-old requires btrfs on PATH",
+        ));
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn failed_extract_cleanup_keeps_the_archive_error_as_cause() {
+    let fx = Fixture::new();
+    let stage = fx.path("staging");
+    let mounts = mountinfo(&fx, &[("staging/nested", "rw")]);
+    let bad = fx.path("broken.zst");
+    fs::write(&bad, "invalid zstd frame").unwrap();
+    fx.holo()
+        .args(["__helper", "extract"])
+        .arg(&stage)
+        .args(["0", "0", "0", "0"])
+        .env("HOLO_TEST_MOUNTINFO", mounts)
+        .stdin(fs::File::open(bad).unwrap())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "could not clean up the failed extraction",
+        ))
+        .stderr(predicate::str::contains("Unknown frame descriptor"));
+    assert!(stage.is_dir());
 }

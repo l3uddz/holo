@@ -18,7 +18,7 @@
 #### Scenario: Unknown address
 
 - **WHEN** the user runs `holo backup create nope`
-- **THEN** holo fails before it changes anything and names the address
+- **THEN** holo names the address and writes no run
 
 ### Requirement: Run folder
 
@@ -31,7 +31,7 @@ holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and wr
 
 ### Requirement: Manifest
 
-`manifest.toml` SHALL hold the format version 1, the holo version, the run time, the host, `data_dir`, `stacks_dir`, each stack's path, and per archive its kind, name, stack, mode (`snapshot`, `stopped` or `live`), SHA-256, size, bytes read, files, patterns with sources, skipped stack files, status and error. holo SHALL refuse a manifest with a newer format version or an app name that is not a DNS label, or a stack name that the registry does not allow.
+`manifest.toml` SHALL record format 1, holo version, run time, host, `data_dir`, `stacks_dir`, and stack paths. Per archive it SHALL record kind, name, stack, mode, SHA-256, size, bytes read, file and warning counts, patterns with sources, skipped stack files, status, and error. Valid modes are `snapshot`, `stopped`, `live` and `unavailable`. holo SHALL reject newer formats and invalid app or stack names.
 
 #### Scenario: Newer format
 
@@ -41,17 +41,17 @@ holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and wr
 
 ### Requirement: Backup folder checks
 
-Before a run, holo SHALL create `backup_dir` with mode 0700 when it is missing. It SHALL refuse a `backup_dir` that is inside `data_dir`, inside a registered stack, or inside the folder of the config file, compared as real paths, and change nothing.
+Before a run, holo SHALL create `backup_dir` with mode 0700 when it is missing. It SHALL refuse a `backup_dir` that is inside `data_dir`, inside a registered stack, or inside the folder of the config file, compared as real paths, and write no run.
 
 #### Scenario: Backup folder in the data folder
 
 - **GIVEN** `data_dir` is `/opt` and `backup_dir` is `/opt/backups`
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo fails, names both preferences, and writes nothing
+- **THEN** holo fails, names both preferences, and writes no run
 
 ### Requirement: App data
 
-An app SHALL be one service, and its data the folder `<data_dir>/<name>`. Each archive member's path SHALL be relative to that folder. holo SHALL back up disabled services too. A service without that folder SHALL get a note and no archive. Once per run, holo SHALL warn about each Docker named volume and each bind source under `data_dir` that lies in no app's folder, and note the visible folders in `data_dir` that belong to no service.
+An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths relative to that folder and include disabled services. It SHALL note missing data folders and fail any app whose data folder is a symlink. Once per run it SHALL warn for each named volume and each bind source under `data_dir` outside all app folders. It SHALL note visible data folders that have no associated service.
 
 #### Scenario: Service without data
 
@@ -93,13 +93,31 @@ When `data_dir` is the root of a btrfs subvolume that the user owns, `btrfs` is 
 
 ### Requirement: Snapshot removal
 
-After the apps, holo SHALL run `btrfs property set -ts <snapshot> ro false` and `btrfs subvolume delete <snapshot>`, also when an app failed or the run was interrupted. Each run SHALL first delete `.holo-snapshot-*` subvolumes in `data_dir` that an earlier run left, with a note. When a delete fails, holo SHALL exit with 1 and print both commands.
+After the apps, even after failure or interruption, holo SHALL run `btrfs property set -ts <snapshot> ro false` and `btrfs subvolume delete <snapshot>`. On btrfs it SHALL remove stale `.holo-snapshot-*` subvolume roots before planning any backup or restore, under the lock after journal recovery and the helper sweep. A dry run SHALL report stale snapshots and leave them in place. If removal fails, holo SHALL name the snapshot, print both commands and exit with 1.
 
 #### Scenario: Snapshot left by a killed run
 
 - **GIVEN** `/opt/.holo-snapshot-20261130T010000Z` from a run that was killed
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo deletes it with a note before it makes its own snapshot
+
+#### Scenario: Stale snapshot removal fails
+
+- **GIVEN** `data_dir` contains a stale snapshot that holo cannot delete
+- **WHEN** the user runs `holo backup create --live`
+- **THEN** holo names the snapshot, prints both cleanup commands, and exits with 1 before the backup starts
+
+#### Scenario: Missing btrfs tool
+
+- **GIVEN** btrfs `data_dir` contains a stale snapshot and `btrfs` is absent from `PATH`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo names the snapshot and the missing tool and exits before planning
+
+#### Scenario: Preview stale snapshot removal
+
+- **GIVEN** `data_dir` contains a stale snapshot
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo reports the snapshot and leaves it in place
 
 ### Requirement: App on its own subvolume
 
@@ -113,7 +131,7 @@ When an app's folder is a mount point or a subvolume root of its own, holo SHALL
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL back up one app at a time: stop every running container with a writable bind of the app's folder or a path in it, except one labelled `holo.backup.stop: "false"`, and the containers that use its network namespace; archive the app; then start the same containers with `docker start`, providers first. A container that binds all of `data_dir` or a parent SHALL get a warning and not stop.
+Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. A container binding all of `data_dir` or a parent SHALL get one warning per run and stay running. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
 #### Scenario: Stop and start
 
@@ -139,12 +157,13 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 #### Scenario: Live run
 
+- **GIVEN** a host that supports snapshots and has no stale snapshots
 - **WHEN** the user runs `holo backup create --live`
 - **THEN** holo runs no `btrfs` command and no `docker stop`
 
 ### Requirement: Containers come back
 
-holo SHALL start every container it stopped, also after a failed archive and after SIGINT, SIGTERM or SIGHUP, and then exit with 130 on a signal. Before it stops containers, holo SHALL list their IDs in `backup-stopped` next to the config file. Each backup and restore SHALL first start the containers listed in a `backup-stopped` left behind, with a note, and remove the file.
+holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. It SHALL exit with 130 on SIGINT, SIGTERM or SIGHUP. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 
@@ -243,7 +262,7 @@ holo SHALL archive and unpack app data in a container that runs holo's own binar
 
 ### Requirement: Archive contents
 
-An app archive SHALL be a zstd-compressed tar archive, readable by GNU tar, whose first member is the app folder itself. It SHALL keep numeric owners, modes, exact times, extended attributes and ACLs of files, folders and links, hard links and sparse files. holo SHALL skip sockets, skip FIFOs and devices with a warning, not cross other mounts, and warn about a file that changed while read.
+An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL start with the app folder and keep owners, modes, exact times, extended attributes, ACLs, hard links and sparse files. holo SHALL skip sockets, warn for FIFOs and devices, and include mounted folders as empty members with a warning. It SHALL warn when entries change or disappear during reading, skip entries that disappear before their headers, and fail an app whose root disappears.
 
 #### Scenario: Readable without holo
 
@@ -297,7 +316,7 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 
 ### Requirement: Verify a run
 
-`holo backup verify [<run>]` SHALL check, for the given run or `latest`, each archive's SHA-256 against the manifest and read every archive to its end. It SHALL exit with 0 when all pass, and fail naming each archive that doesn't.
+`holo backup verify [<run>]` SHALL check, for the given run or `latest`, each archive's SHA-256 against the manifest and read every archive to its end, checking member paths, types, and metadata required by restore. It SHALL exit with 0 when all pass, and fail naming each archive that doesn't.
 
 #### Scenario: Damaged archive
 

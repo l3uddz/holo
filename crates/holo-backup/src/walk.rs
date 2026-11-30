@@ -1,15 +1,16 @@
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions};
-use std::io::{self, Read as _};
+use std::io::{self, ErrorKind, Read as _};
 use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 
 use anyhow::{Context as _, Result, ensure};
-use holo_log::note;
 use ignore::gitignore::Gitignore;
 use ignore::{DirEntry, WalkBuilder, WalkState};
+use tracing::warn;
 
 const READ_AHEAD: u64 = 1024 * 1024;
 const SLOTS: usize = 64;
@@ -18,6 +19,7 @@ pub(crate) struct Entry {
     pub path: PathBuf,
     pub meta: Metadata,
     pub contents: Option<Vec<u8>>,
+    pub mounted: bool,
 }
 
 pub(crate) fn read(
@@ -25,16 +27,15 @@ pub(crate) fn read(
     workers: usize,
     exclude: &Gitignore,
     consume: impl FnOnce(Receiver<Result<Entry>>) -> Result<()>,
-) -> Result<()> {
-    let mounts = mount_points(&fs::read("/proc/self/mountinfo")?);
+) -> Result<u64> {
+    let mounts = mount_points(&read_mountinfo()?);
     std::thread::scope(|scope| {
         let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
         let thread = scope.spawn(move || walk(source, workers, exclude, &mounts, &send));
-        let result = consume(recv);
+        consume(recv)?;
         thread
             .join()
-            .map_err(|_| anyhow::anyhow!("archive walker failed"))?;
-        result
+            .map_err(|_| anyhow::anyhow!("archive walker failed"))
     })
 }
 
@@ -44,20 +45,46 @@ fn walk(
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
-) {
+) -> u64 {
+    let vanished = AtomicU64::new(0);
     WalkBuilder::new(source)
         .standard_filters(false)
         .threads(workers)
         .build_parallel()
         .run(|| {
             Box::new(|item| match item {
-                Ok(entry) => visit(entry, source, exclude, mounts, send),
+                Ok(entry) => visit(entry, source, exclude, mounts, send, &vanished),
+                Err(err) if removed_from_walk(&err) => {
+                    warn!("entry removed while read: {err}");
+                    vanished.fetch_add(1, Ordering::Relaxed);
+                    WalkState::Continue
+                }
                 Err(err) => {
                     let _ = send.send(Err(err.into()));
                     WalkState::Quit
                 }
             })
         });
+    vanished.into_inner()
+}
+
+fn removed_from_walk(err: &ignore::Error) -> bool {
+    match err {
+        ignore::Error::WithDepth { depth, .. } => {
+            *depth != 0
+                && err
+                    .io_error()
+                    .is_some_and(|err| err.kind() == ErrorKind::NotFound)
+        }
+        ignore::Error::WithPath { err, .. } => removed_from_walk(err),
+        _ => false,
+    }
+}
+
+pub(crate) fn not_found(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<io::Error>()
+        .is_some_and(|err| err.kind() == ErrorKind::NotFound)
+        || err.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
 }
 
 fn visit(
@@ -66,47 +93,73 @@ fn visit(
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
+    vanished: &AtomicU64,
 ) -> WalkState {
     if entry.depth() == 0 {
         return WalkState::Continue;
     }
-    if mounts.contains(entry.path()) {
-        note!("skip mount point {}", entry.path().display());
-        return WalkState::Skip;
-    }
+    let mounted = mounts.contains(entry.path());
     let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
     let is_dir = entry.file_type().is_some_and(|ty| ty.is_dir());
     let ignored = exclude.matched(relative, is_dir).is_ignore();
-    if ignored && !is_dir {
+    if ignored && !is_dir && !mounted {
         return WalkState::Skip;
     }
-    let result = record(entry.into_path());
+    let path = entry.into_path();
+    let result = record(&path, mounted);
+    if result.as_ref().is_err_and(not_found) {
+        warn!("{} removed while read", path.display());
+        vanished.fetch_add(1, Ordering::Relaxed);
+        return WalkState::Skip;
+    }
     let failed = result.is_err();
     if send.send(result).is_err() || failed {
         WalkState::Quit
-    } else if ignored {
+    } else if ignored || mounted {
         WalkState::Skip
     } else {
         WalkState::Continue
     }
 }
 
-fn record(path: PathBuf) -> Result<Entry> {
-    let meta =
-        fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
-    check_inode(&path, meta.is_dir(), meta.ino())?;
-    let contents = if should_buffer(&meta) {
+fn record(path: &Path, mounted: bool) -> Result<Entry> {
+    let mut meta =
+        fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
+    let contents = if !mounted && should_buffer(&meta) {
+        let file = open_file(path)?;
+        meta = file.metadata()?;
+        ensure!(
+            meta.is_file(),
+            "{} is no longer a regular file",
+            path.display()
+        );
         let mut bytes = Vec::new();
-        open_file(&path)?.take(meta.len()).read_to_end(&mut bytes)?;
-        Some(bytes)
+        file.take(meta.len().min(READ_AHEAD))
+            .read_to_end(&mut bytes)?;
+        // If it grew past the read-ahead cap, let the writer stream it.
+        (meta.len() <= READ_AHEAD).then_some(bytes)
     } else {
         None
     };
     Ok(Entry {
-        path,
+        path: path.to_path_buf(),
         meta,
         contents,
+        mounted,
     })
+}
+
+fn entry_inode(path: &Path, meta: &Metadata) -> u64 {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("HOLO_TEST_PLACEHOLDER")
+        .is_some_and(|fake_path| Path::new(&fake_path) == path)
+    {
+        return 2;
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = path;
+    meta.ino()
 }
 
 fn check_inode(path: &Path, is_dir: bool, inode: u64) -> Result<()> {
@@ -141,6 +194,14 @@ pub(crate) fn open_file(path: &Path) -> Result<File> {
 pub(crate) struct Mount {
     pub path: PathBuf,
     pub user_delete: bool,
+}
+
+pub(crate) fn read_mountinfo() -> io::Result<Vec<u8>> {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOLO_TEST_MOUNTINFO") {
+        return fs::read(path);
+    }
+    fs::read("/proc/self/mountinfo")
 }
 
 pub(crate) fn mount_points(input: &[u8]) -> HashSet<PathBuf> {

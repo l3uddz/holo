@@ -9,8 +9,9 @@ use holo_config::Config;
 use holo_log::done;
 use tracing::warn;
 
+use crate::extract::{self, Owner, Remap};
 use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timestamp};
-use crate::{helper, walk};
+use crate::{config_archive, helper, walk};
 
 pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let base = configured_dir(config)?;
@@ -119,7 +120,7 @@ pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
     let mut failed = false;
     for archive in &manifest.archives {
         let path = archive_path(&dir, archive);
-        if let Err(err) = verify_archive(archive, &path) {
+        if let Err(err) = verify_archive(archive, &path, &manifest) {
             warn!("{}: {err:#}", path.display());
             failed = true;
         } else {
@@ -133,15 +134,22 @@ pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
     })
 }
 
-fn verify_archive(archive: &Archive, path: &Path) -> Result<()> {
+fn verify_archive(archive: &Archive, path: &Path, manifest: &Manifest) -> Result<()> {
     let file = checked_file(archive, path)?;
-    let decode = zstd::Decoder::new(file)?;
-    let mut tar = tar::Archive::new(decode);
-    for entry in tar.entries()? {
-        io::copy(&mut entry?, &mut io::sink())?;
+    if archive.kind == Kind::Config {
+        return config_archive::verify(file, manifest.stacks.len());
     }
-    io::copy(&mut tar.into_inner(), &mut io::sink())?;
-    Ok(())
+    let owner = Owner {
+        uid: manifest.uid,
+        gid: manifest.gid,
+    };
+    extract::verify(
+        file,
+        Remap {
+            from: owner,
+            to: owner,
+        },
+    )
 }
 
 pub(crate) fn archive_path(dir: &Path, archive: &Archive) -> PathBuf {

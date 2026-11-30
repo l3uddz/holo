@@ -89,7 +89,7 @@ Bind { source, read_only }
 - An app is one holo service, and its data is `<data_dir>/<name>`. The app folder itself must be a real directory, so the helper cannot escape the data tree through a link at its root.
 - Each archive's first member is `./`, the app folder itself, with its owner, mode, times and extended attributes. All other member paths are relative to it, so `zstd -d < plex.tar.zst | tar -x -C /opt/plex` works without holo.
 - An app without a folder gets a note and no archive, and disabled services are backed up.
-- The coverage warnings come from the view, once per run: each named volume, and each bind source under `data_dir` outside every app folder. A note lists the visible folders in `data_dir` that belong to no service. Paths are compared after `canonicalize`.
+- The coverage warnings come from the view, once per run: each named volume, and each bind source under `data_dir` outside every app folder. A note lists the visible folders in `data_dir` that belong to no service. holo compares paths as written and resolves possible aliases. If a path cannot be read, holo uses it as written.
 
 ### D3. Consistency: snapshot, else a stop per app, else `--live`
 
@@ -103,7 +103,7 @@ Bind { source, read_only }
 **With a snapshot:**
 - holo runs `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user. If that fails, holo notes the error and falls back to the stop per app.
 - Each app is read from `<snapshot>/<name>`.
-- At the end holo runs `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`. A warning about the default subvolume ID is expected and shown as a detail.
+- At the end holo runs `btrfs property set -ts <snapshot> ro false`, then `btrfs subvolume delete <snapshot>`.
 - The snapshot holds the state after a power cut, and the README says so.
 - **An app folder that is a mount point, or a subvolume root of its own** (inode 256, or `st_dev` different from `data_dir`), is empty in the snapshot. That app uses the stop per app, with a note.
 - **A deeper subvolume** shows up in the snapshot as an empty placeholder folder with inode 2. The walker checks that before anything else and fails the app, naming the path.
@@ -113,10 +113,10 @@ Bind { source, read_only }
   - holo finds them with `docker ps -q` and `docker inspect --format` that prints only the ID, the name, `.Mounts`, `.HostConfig.NetworkMode` and the `holo.backup.stop` label, never `Env`.
   - A container labelled `holo.backup.stop: "false"` isn't stopped.
   - Containers whose network mode is `container:<id>` of a stopped container are stopped first and started after it, because they lose their network otherwise.
-  - A container that binds all of `data_dir` or a parent gets a warning and isn't stopped.
+  - A container that binds all of `data_dir` or a parent gets one warning per run and stays running.
 - **Order:** stop, archive, then `docker start` on the same IDs, the providers before their dependents.
 - **One app at a time in this mode,** so a container shared by two apps is never started while another app still reads, and each app's downtime is as short as possible.
-- **The walker crosses btrfs subvolumes in the live tree,** but not mount points. It reads the mount points from the helper's own `/proc/self/mountinfo` and warns about each.
+- **The walker crosses btrfs subvolumes in the live tree.** It reads mount points from the helper's `/proc/self/mountinfo`, warns about each, and archives mounted folders empty.
 
 **`--live`** makes no snapshot and stops nothing. The manifest records each app's mode: `snapshot`, `stopped` or `live`.
 
@@ -145,10 +145,10 @@ Bind { source, read_only }
   - `archive` writes the compressed stream to stdout. holo hashes it with SHA-256 on its own thread, while it writes the 0600 file as the user.
   - `extract` reads from stdin.
   - The helper never mounts `backup_dir`.
-- **The result line.** The archive operation's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and shows all other lines as details.
+- **The result line.** The archive operation's last stderr line is `holo-helper-result {json}`, with counts, bytes written, skipped specials and warnings. holo checks the byte count against what it received, parses the line, and reports the helper warnings.
 - **Starting it.** `holo __helper` is dispatched before the config loads.
 - **A binary that can't run.** Exit 255 with `exec <exe>: no such file or directory` on stderr, which task 1 measured, maps to "the backup helper could not run holo; use the static release binary". Any other failure shows Docker's own error.
-- **Leftovers.** Each backup and restore first kills containers labelled `holo.helper=1` that an earlier run left behind.
+- **Leftovers.** Each backup and restore except a dry run first kills containers labelled `holo.helper=1` that an earlier run left behind.
 
 ### D5. Format and speed
 
@@ -193,7 +193,7 @@ Bind { source, read_only }
 
 - **Name.** `YYYYMMDDTHHMMSSZ` in UTC, from a civil-date function. The folder is `<name>.partial` while it is written.
 - **Order:**
-  1. journal recovery and the sweeps of helpers and snapshots;
+  1. take the lock, recover the journal, sweep helpers and stale snapshots, then plan;
   2. `holo.tar.zst`;
   3. the snapshot;
   4. the apps;
@@ -203,12 +203,12 @@ Bind { source, read_only }
 - **A failed app.** Its partial archive is deleted, the manifest records `status = "failed"` with the error, the other apps go on, and holo exits 1.
 - **ENOSPC** ends the run at once: no further app, the guard cleans up, the folder stays `.partial`, and holo exits 1.
 - **Modes and checks.** Folders are 0700 and files 0600. holo refuses a `backup_dir` inside `data_dir`, a stack or the config folder. An interrupted run stays `.partial`, is listed as incomplete, is refused by restore, and is never deleted.
-- **`latest`** is the newest run with a final name. Restoring an app that failed in that run fails, naming the app and the run.
+- **`latest`** is the newest run with a final name. An address naming a failed app is refused. A whole-run or apps-only restore skips failed apps, warns for each, and exits 1 after restoring the rest.
 - **The manifest** holds:
   - `format = 1`, the holo version, the time, the host and `data_dir`;
   - the backed-up host's `stacks_dir` and whether it was the default, and its owner `uid` and `gid`;
   - each stack's name and path, and its path relative to `stacks_dir` when it was under it;
-  - each archive's kind, name, stack, mode, sha256, size, bytes read, files, rules with sources, skipped stack files, status and error.
+  - each archive's kind, name, stack, mode, sha256, size, bytes read, files, warning count, rules with sources, skipped stack files, status and error.
 
   App names are checked as DNS labels when read, and stack names follow the registry rules. A newer `format` is refused.
 
@@ -219,8 +219,8 @@ Bind { source, read_only }
   2. deletes the snapshot;
   3. starts the containers, providers first.
 - **Signals.** A `signal_hook::iterator` thread waits for SIGINT, SIGTERM and SIGHUP. On one, it runs `docker kill` on the running helpers by name, which ends their streams, and sets a flag. The main thread sees the broken stream and the flag, the guard cleans up, and holo exits 130. Every child process runs in its own process group, so a Ctrl-C at the terminal reaches only holo.
-- **The journal.** `backup-stopped`, next to the config file with mode 0600, lists the IDs before the stop and goes away after the start. Each backup and restore first starts the containers it lists, skipping IDs that no longer exist, with a note. During a restore it also records the app, so the recovery can report an unfinished exchange.
-- **Stale snapshots.** Each backup deletes `.holo-snapshot-*` subvolumes in `data_dir` with a note, safely under the lock.
+- **The journal.** `backup-stopped`, next to the config file with mode 0600, lists the IDs before the stop and goes away after the start. Before planning a backup or restore, holo tries every ID and skips containers that no longer exist. It keeps only the failed IDs if any start fails. Dry runs leave the journal and containers alone. During a restore it also records the app, so the recovery can report an unfinished exchange.
+- **Stale snapshots.** Under the lock, after journal recovery and the helper sweep, backup and restore remove any `.holo-snapshot-*` subvolume roots in `data_dir`. This applies to any btrfs `data_dir`, even when holo cannot take a new snapshot. Dry runs only report the snapshots. Missing `btrfs` or a failed removal stops the command before planning.
 - **Stale restore folders.** `.<name>.restore-*` and `.<name>.replaced-*` folders are reported with a note and never deleted automatically.
 - **A failed snapshot delete** leaves the archives valid. holo exits 1 and prints both `btrfs` commands.
 
@@ -228,30 +228,31 @@ Bind { source, read_only }
 
 **Selection:**
 - `<run>` is `latest`, a run name in `backup_dir`, or a path.
-- With no address, holo restores the config and stacks, then every app.
-- `--apps` restores every app without the config.
+- With no address, holo restores the config and stacks, then each app with a completed archive.
+- `--apps` restores only apps with completed archives.
+- Both scopes warn for each failed app and exit 1 after restoring the rest.
 - Addresses restore only those apps.
 - `--config` restores only the config and stacks.
 
-**Checks before any change:**
+**Checks before applying the restore plan:**
 - every needed archive's SHA-256;
 - free space;
 - every address: it must be in the run, not failed there, and registered, or in the run's stacks when the config is restored in the same command;
-- an app folder that is a mount point or a subvolume root is refused.
+- refuse an app folder that is or contains a mount point or is a subvolume root.
 
 The `data_dir` of the checks is the restored config's when the config is restored in the same command, else the current one.
 
 **Config and stacks,** natively as the user:
 - **The config.** `config.toml` and `env.toml` (0600) go to the current config path. The archived copy is parsed first.
 - **Stack paths.** A stack recorded with a path relative to a default `stacks_dir` goes under the current default `stacks_dir`, unless the restored config sets `stacks_dir`. Other stacks keep their absolute path, and `[stacks]` is rewritten.
-- **What exists already.** Identical files and stack folders are skipped with a note. A different one is refused, unless `--overwrite-config` renames it to `<path>.replaced-<time>`.
+- **What exists already.** Skip identical files and stacks with a note. Ignore entries recorded as skipped and unreadable live entries in stack comparisons. Preserve archived stack folder modes. Use `--overwrite-config` to replace a different config or stack and keep the old copy as `<path>.replaced-<time>`.
 - **Afterwards,** holo lists `hostname`, `public_ip`, `lan_ip`, `uid`, `gid`, `docker_gid` and `data_dir` to check.
 
 **An app:**
 1. `extract` into `<data_dir>/.<name>.restore-<time>` while the app runs:
    - it refuses absolute and `..` members itself, before the `tar` crate sees them;
    - it writes contents with `unpack_in`, with ownership and permissions off;
-   - then it applies owner, mode, extended attributes and exact times itself with rustix (`chownat`, `chmodat`, `lsetxattr`, `utimensat` with `AT_SYMLINK_NOFOLLOW`), deepest paths first, and the `./` member onto the new folder.
+   - it applies owner, mode, extended attributes and exact times to files and links as it unpacks them. It applies folder metadata deepest first after extraction and applies the `./` metadata to the new folder last. It skips `security.selinux`.
 
    A failure removes the new folder and changes nothing else.
 2. Stop every running container that binds the folder or a path in it, plus its namespace dependents, whatever their `stop` label. A bind keeps the old folder until the container restarts.
@@ -264,7 +265,7 @@ Steps 2 to 4 sit under the guard and the journal. The order is the config first,
 **Owners on another host.** Owners are restored as their recorded numbers, with one remap. The manifest records the backed-up host's owner: its `uid` and `gid` preferences, or the backing-up user's IDs where they are unset.
 - **The target owner** is the current config's `uid` and `gid` when it sets them before the restore, else the restoring user's IDs.
 - **When they differ,** `extract` maps every file owned by the old UID to the new UID, and the old GID to the new GID. Root and all other owners stay. holo notes the mapping.
-- **When the config is restored in the same command,** holo writes the target `uid` and `gid` into the restored config, with a note, so that `up` runs the containers as the new owner.
+- **When the config is restored in the same command,** holo writes the target `uid` and `gid` into the restored config with a note. This includes a byte-identical config whose IDs differ from the target once environment overrides are ignored.
 
 ### D10. Secrets and safety
 

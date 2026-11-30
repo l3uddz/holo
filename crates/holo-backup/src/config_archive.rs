@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
 use std::io::{self, ErrorKind, Write};
@@ -11,7 +11,7 @@ use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
 use tar::{Builder, Header};
 use tempfile::{NamedTempFile, TempDir};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::extract::{self, Owner};
 use crate::manifest::{self, Archive, CONFIG_ARCHIVE, Kind, Manifest};
@@ -128,6 +128,7 @@ fn skipped(path: &Path, info: &mut Archive) {
         path.display()
     );
     info.skipped.push(path.to_path_buf());
+    info.warnings += 1;
 }
 
 fn append_file(
@@ -156,12 +157,14 @@ pub(crate) struct ConfigPlan {
     pub data: PathBuf,
     pub services: BTreeSet<String>,
     writes: Vec<WritePlan>,
+    owner: Owner,
 }
 
 struct WritePlan {
     source: PathBuf,
     target: PathBuf,
     action: Action,
+    modes: DirectoryModes,
 }
 
 enum Action {
@@ -170,10 +173,14 @@ enum Action {
     Replace(PathBuf),
 }
 
+type DirectoryModes = BTreeMap<PathBuf, u32>;
+
 struct ConfigInput<'a> {
     current: &'a Config,
     manifest: &'a Manifest,
     temp: &'a Path,
+    modes: &'a DirectoryModes,
+    skipped: &'a [PathBuf],
     owner: Owner,
     overwrite: bool,
     time: &'a str,
@@ -193,8 +200,7 @@ impl ConfigPlan {
             .find(|entry| entry.kind == Kind::Config)
             .context("run has no config archive")?;
         let input = verify::checked_file(archive, &dir.join(CONFIG_ARCHIVE))?;
-        let temp = tempfile::tempdir()?;
-        unpack_config(input, temp.path(), manifest.stacks.len())?;
+        let (temp, modes) = unpack_config(input, &std::env::temp_dir(), manifest.stacks.len())?;
         let time = manifest::now()?;
         let Destinations {
             data,
@@ -204,6 +210,8 @@ impl ConfigPlan {
             current,
             manifest,
             temp: temp.path(),
+            modes: &modes,
+            skipped: &archive.skipped,
             owner,
             overwrite,
             time: &time,
@@ -214,6 +222,7 @@ impl ConfigPlan {
             data,
             services,
             writes,
+            owner,
         })
     }
 
@@ -248,28 +257,30 @@ impl ConfigPlan {
             interrupt.check()?;
             write.apply(stage)?;
         }
+        if staged
+            .iter()
+            .any(|(write, _)| write.source.file_name() == Some(OsStr::new("rewritten-config.toml")))
+        {
+            note!(
+                "wrote target uid {} and gid {} into the restored config",
+                self.owner.uid,
+                self.owner.gid
+            );
+        }
         Ok(())
     }
 }
 
-fn unpack_config(file: File, root: &Path, stacks: usize) -> Result<()> {
-    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
-    archive.set_preserve_permissions(true);
-    let mut seen = BTreeSet::new();
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let path = extract::checked_member(&entry.path()?)?;
-        check_config_member(&path, entry.header().entry_type(), stacks)?;
-        ensure!(
-            seen.insert(path.clone()),
-            "duplicate config archive member {}",
-            path.display()
-        );
-        extract::check_parents(root, &path)?;
+fn unpack_config(file: File, parent: &Path, stacks: usize) -> Result<(TempDir, DirectoryModes)> {
+    let dir = tempfile::tempdir_in(parent)?;
+    let root = dir.path();
+    let mut modes = BTreeMap::new();
+    config_members(file, stacks, |entry, path| {
+        extract::check_parents(root, path)?;
         if entry.header().entry_type().is_dir() {
-            // Staging directories need to stay writable while their children
-            // unpack, even when the archived directories were read-only.
-            fs::create_dir_all(root.join(&path))?;
+            // Keep staging directories writable until the final copy is ready.
+            fs::create_dir_all(root.join(path))?;
+            modes.insert(path.to_path_buf(), entry.header().mode()?);
         } else {
             ensure!(
                 entry.unpack_in(root)?,
@@ -277,6 +288,47 @@ fn unpack_config(file: File, root: &Path, stacks: usize) -> Result<()> {
                 path.display()
             );
         }
+        Ok(())
+    })?;
+    Ok((dir, modes))
+}
+
+pub(crate) fn verify(file: File, stacks: usize) -> Result<()> {
+    config_members(file, stacks, |entry, _| {
+        io::copy(entry, &mut io::sink())?;
+        Ok(())
+    })
+}
+
+fn config_members(
+    file: File,
+    stacks: usize,
+    mut consume: impl FnMut(
+        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<File>>>,
+        &Path,
+    ) -> Result<()>,
+) -> Result<()> {
+    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    archive.set_preserve_permissions(true);
+    archive.set_overwrite(false);
+    let mut seen = HashMap::new();
+    for entry in archive.entries()? {
+        let mut entry = entry?;
+        let path = extract::checked_member(&entry.path()?)?;
+        let kind = entry.header().entry_type();
+        check_config_member(&path, kind, stacks)?;
+        entry.header().mode()?;
+        if kind.is_symlink() {
+            ensure!(
+                entry
+                    .link_name()?
+                    .is_some_and(|target| !target.as_os_str().is_empty()),
+                "stack member {} has no link target",
+                path.display()
+            );
+        }
+        extract::record_member(&mut seen, &path, kind)?;
+        consume(&mut entry, &path)?;
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
     Ok(())
@@ -333,52 +385,62 @@ struct Destinations {
 }
 
 fn stage_config(input: &ConfigInput<'_>) -> Result<Destinations> {
-    let ConfigInput {
-        current,
-        manifest,
-        temp,
-        owner,
-        overwrite,
-        time,
-    } = *input;
-    let source = temp.join("config/config.toml");
+    let source = input.temp.join("config/config.toml");
     let archived = read_or_empty(&source)?;
-    let parsed = Config::load_from(source.clone(), |key| std::env::var(key).ok())
-        .map_err(|_| anyhow::anyhow!("archived config.toml or env.toml is invalid"))?;
-    let stacks = paths_for_stacks(&parsed, manifest)?;
-    let unchanged_stacks = parsed.stacks() == &stacks;
-    let rewritten = temp.join("rewritten-config.toml");
-    rewrite_config(&rewritten, &archived, &stacks, owner)?;
+    let parsed = Config::load_from(source, |key| match key {
+        "HOLO_UID" | "HOLO_GID" => None,
+        _ => std::env::var(key).ok(),
+    })
+    .map_err(|_| anyhow::anyhow!("archived config.toml or env.toml is invalid"))?;
+    let stacks = paths_for_stacks(&parsed, input.manifest)?;
     let data = manifest::existing_prefix(&parsed.data_dir())?;
-    let mut writes = Vec::new();
-    let identical_original = unchanged_stacks
-        && Owner::current(&parsed) == owner
-        && fs::symlink_metadata(current.path()).is_ok_and(|meta| meta.is_file())
-        && fs::read(current.path())? == archived;
-    let config = WritePlan::plan(
-        rewritten,
-        current.path().to_path_buf(),
-        overwrite,
-        time,
-        identical_original,
-    )?;
-    writes.push(config);
-    let env = temp.join("config/env.toml");
-    if env.is_file() {
-        writes.push(WritePlan::plan(
-            env,
-            current.env_path().to_path_buf(),
-            overwrite,
-            time,
-            false,
-        )?);
-    }
-    let services = plan_stacks(temp, manifest, &stacks, overwrite, time, &mut writes)?;
+    let mut writes = plan_preferences(input, &archived, &parsed, &stacks)?;
+    let services = plan_stacks(input, &stacks, &mut writes)?;
     Ok(Destinations {
         data,
         services,
         writes,
     })
+}
+
+fn plan_preferences(
+    input: &ConfigInput<'_>,
+    archived: &[u8],
+    parsed: &Config,
+    stacks: &BTreeMap<String, PathBuf>,
+) -> Result<Vec<WritePlan>> {
+    let rewritten = input.temp.join("rewritten-config.toml");
+    rewrite_config(&rewritten, archived, stacks, input.owner)?;
+    let current = input.current;
+    let same_layout = parsed.stacks() == stacks;
+    let identical_original = fs::symlink_metadata(current.path()).is_ok_and(|meta| meta.is_file())
+        && fs::read(current.path())? == archived;
+    let owner_changed = Owner::current(parsed) != input.owner
+        || [Key::Uid, Key::Gid].into_iter().any(|key| {
+            current.source(key) == Some(holo_config::Source::Env)
+                && parsed.get(key) != current.get(key)
+        });
+    let config = WritePlan::plan(
+        rewritten,
+        current.path().to_path_buf(),
+        input.overwrite || (identical_original && same_layout && owner_changed),
+        input.time,
+        identical_original && same_layout && !owner_changed,
+        &BTreeSet::new(),
+    )?;
+    let mut writes = vec![config];
+    let env = input.temp.join("config/env.toml");
+    if env.is_file() {
+        writes.push(WritePlan::plan(
+            env,
+            current.env_path().to_path_buf(),
+            input.overwrite,
+            input.time,
+            false,
+            &BTreeSet::new(),
+        )?);
+    }
+    Ok(writes)
 }
 
 fn read_or_empty(path: &Path) -> Result<Vec<u8>> {
@@ -454,16 +516,14 @@ fn rewrite_config(
 }
 
 fn plan_stacks(
-    temp: &Path,
-    manifest: &Manifest,
+    input: &ConfigInput<'_>,
     stacks: &BTreeMap<String, PathBuf>,
-    overwrite: bool,
-    time: &str,
     writes: &mut Vec<WritePlan>,
 ) -> Result<BTreeSet<String>> {
     let mut services = BTreeSet::new();
-    for (i, stack) in manifest.stacks.iter().enumerate() {
-        let staged = temp.join("stacks").join(i.to_string());
+    for (i, stack) in input.manifest.stacks.iter().enumerate() {
+        let prefix = Path::new("stacks").join(i.to_string());
+        let staged = input.temp.join(&prefix);
         let target = stacks
             .get(&stack.name)
             .context("stack destination missing")?;
@@ -472,13 +532,35 @@ fn plan_stacks(
                 .into_iter()
                 .map(|service| service.name),
         );
-        writes.push(WritePlan::plan(
+        let target_real = target.canonicalize().unwrap_or_else(|_| target.clone());
+        let skipped = input
+            .skipped
+            .iter()
+            .filter_map(|path| {
+                path.strip_prefix(&stack.path)
+                    .or_else(|_| path.strip_prefix(&target_real))
+                    .ok()
+                    .map(Path::to_path_buf)
+            })
+            .collect();
+        let mut write = WritePlan::plan(
             staged,
             target.clone(),
-            overwrite,
-            time,
+            input.overwrite,
+            input.time,
             false,
-        )?);
+            &skipped,
+        )?;
+        write.modes = input
+            .modes
+            .iter()
+            .filter_map(|(path, mode)| {
+                path.strip_prefix(&prefix)
+                    .ok()
+                    .map(|relative| (relative.to_path_buf(), *mode))
+            })
+            .collect();
+        writes.push(write);
     }
     Ok(services)
 }
@@ -539,9 +621,10 @@ impl WritePlan {
         overwrite: bool,
         time: &str,
         identical_original: bool,
+        skipped: &BTreeSet<PathBuf>,
     ) -> Result<Self> {
         let action = match fs::symlink_metadata(&target) {
-            Ok(meta) if identical_original || same_content(&source, &target, &meta)? => {
+            Ok(meta) if identical_original || same_content(&source, &target, &meta, skipped)? => {
                 Action::Skip
             }
             Ok(_) => {
@@ -561,6 +644,7 @@ impl WritePlan {
             source,
             target,
             action,
+            modes: BTreeMap::new(),
         })
     }
 
@@ -586,6 +670,7 @@ impl WritePlan {
         if self.source.is_dir() {
             let stage = tempfile::tempdir_in(parent)?;
             copy_tree(&self.source, stage.path())?;
+            apply_directory_modes(stage.path(), &self.modes)?;
             Ok(Stage::Directory(stage))
         } else {
             let mut stage = NamedTempFile::new_in(parent)?;
@@ -630,9 +715,21 @@ fn rename(from: &Path, to: &Path) -> Result<()> {
         .with_context(|| format!("rename {} to {}", from.display(), to.display()))
 }
 
-fn same_content(source: &Path, target: &Path, meta: &Metadata) -> Result<bool> {
+fn same_content(
+    source: &Path,
+    target: &Path,
+    meta: &Metadata,
+    skipped: &BTreeSet<PathBuf>,
+) -> Result<bool> {
     if source.is_dir() && (meta.is_dir() || (meta.is_symlink() && target.is_dir())) {
-        return Ok(fingerprint(source)? == fingerprint(&target.canonicalize()?)?);
+        let mut skipped = skipped.clone();
+        let target = fingerprint(&target.canonicalize()?, &mut skipped)?;
+        let source = fingerprint(source, &mut skipped)?;
+        let compare = |path: &Path| !path.ancestors().any(|ancestor| skipped.contains(ancestor));
+        return Ok(source
+            .iter()
+            .filter(|(path, _)| compare(path))
+            .eq(target.iter().filter(|(path, _)| compare(path))));
     }
     if source.is_file() && meta.is_file() {
         return Ok(hash(source)? == hash(target)?);
@@ -648,23 +745,78 @@ enum Member {
     Special,
 }
 
-fn fingerprint(root: &Path) -> Result<BTreeMap<PathBuf, Member>> {
+fn fingerprint(root: &Path, skipped: &mut BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, Member>> {
     let mut result = BTreeMap::new();
     for entry in stack_walk(root) {
-        let entry = entry?;
-        let path = entry.path();
-        let member = match entry.file_type() {
-            Some(ty) if ty.is_dir() => Member::Directory,
-            Some(ty) if ty.is_symlink() => Member::Link(fs::read_link(path)?),
-            Some(ty) if ty.is_file() => {
-                let (hash, size) = hash(path)?;
-                Member::File(hash, size)
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(err) => {
+                skip_unreadable_directory(root, &err, skipped)?;
+                continue;
             }
-            _ => Member::Special,
         };
-        result.insert(path.strip_prefix(root)?.to_path_buf(), member);
+        let path = entry.path();
+        let relative = path.strip_prefix(root)?;
+        if relative
+            .ancestors()
+            .any(|ancestor| skipped.contains(ancestor))
+        {
+            continue;
+        }
+        match fingerprint_member(&entry) {
+            Ok(member) => {
+                result.insert(relative.to_path_buf(), member);
+            }
+            Err(err)
+                if err
+                    .downcast_ref::<io::Error>()
+                    .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied) =>
+            {
+                skip_comparison(path, relative, skipped);
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(result)
+}
+
+fn fingerprint_member(entry: &ignore::DirEntry) -> Result<Member> {
+    match entry.file_type() {
+        Some(ty) if ty.is_dir() => Ok(Member::Directory),
+        Some(ty) if ty.is_symlink() => Ok(Member::Link(fs::read_link(entry.path())?)),
+        Some(ty) if ty.is_file() => {
+            let (hash, size) = hash(entry.path())?;
+            Ok(Member::File(hash, size))
+        }
+        _ => Ok(Member::Special),
+    }
+}
+
+fn skip_unreadable_directory(
+    root: &Path,
+    err: &ignore::Error,
+    skipped: &mut BTreeSet<PathBuf>,
+) -> Result<()> {
+    match err {
+        ignore::Error::WithDepth { err, .. } => skip_unreadable_directory(root, err, skipped),
+        ignore::Error::WithPath { path, err }
+            if err
+                .io_error()
+                .is_some_and(|err| err.kind() == ErrorKind::PermissionDenied) =>
+        {
+            skip_comparison(path, path.strip_prefix(root)?, skipped);
+            Ok(())
+        }
+        _ => anyhow::bail!("could not compare stack files: {err}"),
+    }
+}
+
+fn skip_comparison(path: &Path, relative: &Path, skipped: &mut BTreeSet<PathBuf>) {
+    debug!(
+        "skip comparison of unreadable stack member {}",
+        path.display()
+    );
+    skipped.insert(relative.to_path_buf());
 }
 
 fn hash(path: &Path) -> Result<(String, u64)> {
@@ -678,6 +830,15 @@ fn copy_tree(root: &Path, target: &Path) -> Result<()> {
         let target = target.join(path.strip_prefix(root)?);
         let meta = fs::symlink_metadata(path)?;
         copy_entry(path, &target, &meta, entry.depth())?;
+    }
+    Ok(())
+}
+
+fn apply_directory_modes(root: &Path, modes: &DirectoryModes) -> Result<()> {
+    let mut ordered: Vec<_> = modes.iter().collect();
+    ordered.sort_unstable_by_key(|(path, _)| std::cmp::Reverse(path.components().count()));
+    for (relative, mode) in ordered {
+        fs::set_permissions(root.join(relative), fs::Permissions::from_mode(*mode))?;
     }
     Ok(())
 }
@@ -721,5 +882,116 @@ pub(crate) fn report_preferences(config: &Config) {
         Key::DataDir,
     ] {
         detail!("{} = {}", key.name(), config.get(key).unwrap_or("(unset)"));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tar::EntryType;
+
+    #[test]
+    fn invalid_config_members_leave_the_staging_parent_empty() {
+        let fixtures: &[(&str, &[(EntryType, &str)])] = &[
+            (
+                "invalid config archive member",
+                &[(EntryType::Regular, "outside")],
+            ),
+            (
+                "invalid config archive member",
+                &[(EntryType::Directory, "stacks/1")],
+            ),
+            (
+                "invalid config archive member",
+                &[(EntryType::Link, "stacks/0/hard")],
+            ),
+            ("must be a directory", &[(EntryType::Regular, "stacks/0")]),
+            (
+                "unsafe archive member",
+                &[(EntryType::Regular, "stacks/0/../bad")],
+            ),
+            (
+                "unsafe archive member",
+                &[(EntryType::Regular, "/stacks/0/bad")],
+            ),
+            (
+                "duplicate archive member",
+                &[
+                    (EntryType::Regular, "config/config.toml"),
+                    (EntryType::Regular, "config/./config.toml"),
+                ],
+            ),
+        ];
+        for (expected, members) in fixtures {
+            let root = tempfile::tempdir().unwrap();
+            let mut tar = Builder::new(Vec::new());
+            // Make each refusal clean up an entry that was already unpacked.
+            raw_member(&mut tar, EntryType::Regular, "config/env.toml");
+            for &(kind, path) in *members {
+                raw_member(&mut tar, kind, path);
+            }
+            let mut file = tempfile::tempfile().unwrap();
+            zstd::stream::copy_encode(tar.into_inner().unwrap().as_slice(), &mut file, 1).unwrap();
+            io::Seek::rewind(&mut file).unwrap();
+            match unpack_config(file, root.path(), 1) {
+                Ok(_) => panic!("accepted {members:?}"),
+                Err(err) => assert!(err.to_string().contains(expected), "{members:?}: {err:#}"),
+            }
+            assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0, "{members:?}");
+        }
+    }
+
+    fn raw_member(tar: &mut Builder<Vec<u8>>, kind: EntryType, path: &str) {
+        let mut header = Header::new_gnu();
+        header.set_size(0);
+        header.set_mode(0o700);
+        header.set_entry_type(kind);
+        header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+        if kind.is_hard_link() {
+            header.set_link_name("stacks/0/file").unwrap();
+        }
+        header.set_cksum();
+        tar.append(&header, io::empty()).unwrap();
+    }
+
+    #[test]
+    fn stack_paths_use_the_new_home_only_for_default_relative_paths() {
+        let target = tempfile::tempdir().unwrap();
+        let file = target.path().join("config.toml");
+        let load = || {
+            Config::load_from(file.clone(), |key| {
+                (key == "HOME").then_some("/home/restored".to_owned())
+            })
+            .unwrap()
+        };
+        let mut manifest = Manifest::new(&load(), "0.10.0", "20260301T000000Z".to_owned());
+        manifest.default_stacks_dir = true;
+        manifest.stacks.push(manifest::Stack {
+            name: "media".to_owned(),
+            path: PathBuf::from("/home/original/holo/media"),
+            relative: Some(PathBuf::from("media")),
+            labels_unread: false,
+        });
+        assert_eq!(
+            paths_for_stacks(&load(), &manifest).unwrap()["media"],
+            Path::new("/home/restored/holo/media")
+        );
+        fs::write(&file, "stacks_dir = '/srv/stacks'\n").unwrap();
+        assert_eq!(
+            paths_for_stacks(&load(), &manifest).unwrap()["media"],
+            Path::new("/srv/stacks/media")
+        );
+        manifest.default_stacks_dir = false;
+        assert_eq!(
+            paths_for_stacks(&load(), &manifest).unwrap()["media"],
+            manifest.stacks[0].path
+        );
+        for path in ["/srv/../media", "relative"] {
+            manifest.stacks[0].path = PathBuf::from(path);
+            assert!(paths_for_stacks(&load(), &manifest).is_err(), "{path}");
+        }
+        manifest.default_stacks_dir = true;
+        manifest.stacks[0].relative = Some(PathBuf::from("../media"));
+        assert!(paths_for_stacks(&load(), &manifest).is_err());
     }
 }

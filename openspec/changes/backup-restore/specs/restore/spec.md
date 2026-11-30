@@ -2,7 +2,7 @@
 
 ### Requirement: Restore a run
 
-`holo restore <run> [<address>…]` SHALL restore from a run, where `<run>` is `latest`, the name of a run in `backup_dir`, or the path of a run folder. Without an address, holo SHALL restore the config and stacks, then every app of the run in name order. With `--apps`, it SHALL restore every app and not the config. With addresses, only those apps. With `--config`, only the config and stacks. It SHALL never run `up`, and SHALL end with a hint to run `holo docker up`.
+`holo restore <run> [<address>…]` SHALL accept `latest`, a run name, or a run folder path. By default it SHALL restore config and stacks, then completed apps in name order. `--apps` SHALL restore only completed apps, `--config` only config and stacks, and addresses only the named apps. With no address, any failed app in scope SHALL produce a warning and exit status 1 after the rest restore. holo SHALL end with a `holo docker up` hint.
 
 #### Scenario: One app
 
@@ -16,7 +16,7 @@
 
 ### Requirement: Checks before any change
 
-Before it changes anything, holo SHALL check the SHA-256 of every archive it needs against the manifest, check that `data_dir` has room for the apps, and check every address: the app must be in the run and not failed there, and its service registered or in the run's stacks when the config is restored too. It SHALL refuse an incomplete run, and an app folder that is a mount point or a subvolume root. On any failed check, holo SHALL change nothing.
+Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots or are or contain mounts. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.
 
 #### Scenario: Damaged archive
 
@@ -36,6 +36,12 @@ Before it changes anything, holo SHALL check the SHA-256 of every archive it nee
 - **WHEN** the user runs `holo restore latest plex`
 - **THEN** holo fails, names `plex` and the run, and changes nothing
 
+#### Scenario: Whole run with a failed app
+
+- **GIVEN** the run contains a completed archive for `caddy` and a failed archive for `plex`
+- **WHEN** the user runs `holo restore latest`
+- **THEN** holo restores the configuration, stacks and `caddy`, warns that it skipped `plex`, and exits with 1
+
 #### Scenario: App not in the run
 
 - **WHEN** the user runs `holo restore latest nope`
@@ -43,7 +49,7 @@ Before it changes anything, holo SHALL check the SHA-256 of every archive it nee
 
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs, with recorded owners, modes, exact times, extended attributes and ACLs, the app folder's own included. It SHALL then stop the containers that bind the folder or a path in it and their namespace dependents, swap both folders in one atomic exchange, keep the old one as `.<name>.replaced-<time>`, and start the containers. A failed unpack SHALL change nothing else.
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs, with recorded owners, modes, exact times, extended attributes and ACLs, the app folder's own included. It SHALL skip the `security.selinux` attribute. It SHALL then stop the containers that bind the folder or a path in it and their namespace dependents, swap both folders in one atomic exchange, keep the old one as `.<name>.replaced-<time>`, and start the containers. A failed unpack SHALL change nothing else.
 
 #### Scenario: App restored
 
@@ -102,7 +108,7 @@ holo SHALL keep the replaced folder as `<data_dir>/.<name>.replaced-<time>` and 
 
 ### Requirement: Restore the config and stacks
 
-holo SHALL write the archived config file to the current config path and `env.toml` next to it, mode 0600, after it parses them as a config. It SHALL write each stack's files to its recorded path. When a stack was under the default `stacks_dir` of the backed-up host and the restored config sets no `stacks_dir`, holo SHALL put it under the current default `stacks_dir` and register that path.
+holo SHALL write the archived config file to the current config path and `env.toml` next to it, mode 0600, after it parses them as a config. It SHALL write each stack's files to its recorded path and restore the archived folder modes. When a stack was under the default `stacks_dir` of the backed-up host and the restored config sets no `stacks_dir`, holo SHALL put it under the current default `stacks_dir` and register that path.
 
 #### Scenario: New host with another home folder
 
@@ -112,7 +118,7 @@ holo SHALL write the archived config file to the current config path and `env.to
 
 ### Requirement: Existing config and stacks
 
-holo SHALL skip a config file, `env.toml` or stack folder that is identical to the archived one, with a note. It SHALL refuse one that differs, naming it, unless `--overwrite-config` is given, in which case it SHALL rename the existing one to `<path>.replaced-<time>` first.
+holo SHALL skip identical config files and stack folders, ignoring skipped archive entries and unreadable live entries in stack comparisons. To replace a different file or stack, holo SHALL require `--overwrite-config` and first rename the old copy to `<path>.replaced-<time>`. If an identical config file needs only new target owner IDs, holo SHALL keep the old file aside and write the IDs.
 
 #### Scenario: Different config
 
@@ -147,9 +153,9 @@ holo SHALL refuse an archive member whose path is absolute or contains `..`, nev
 
 ### Requirement: Restore dry run
 
-With `--dry-run`, `holo restore` SHALL run every check, then print what it would write, skip, refuse and move aside, and the containers it would stop, and change nothing.
+With `--dry-run`, `holo restore` SHALL run every check, then print what it would write, skip, refuse and move aside and the containers it would stop. It SHALL report stale snapshots and leave the config, app data, containers, and snapshots untouched.
 
 #### Scenario: Plan only
 
 - **WHEN** the user runs `holo restore latest --dry-run`
-- **THEN** holo prints the plan, stops no container, and writes no file
+- **THEN** holo prints the plan, stops no container, and writes no restored file

@@ -16,6 +16,7 @@ mod stops;
 mod verify;
 mod walk;
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -137,11 +138,12 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
                 &rules::matcher(exclude.iter().map(String::as_str))?,
                 std::io::stdout().lock(),
             )?;
-            eprintln!(
+            writeln!(
+                std::io::stderr().lock(),
                 "{}{}",
                 helper::RESULT_PREFIX,
                 serde_json::to_string(&stats)?
-            );
+            )?;
         }
         HelperCommand::Extract {
             dest,

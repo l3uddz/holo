@@ -75,6 +75,7 @@ pub fn init(level: LevelFilter) {
     let builder = tracing_subscriber::fmt()
         .with_max_level(level)
         .with_writer(io::stderr)
+        .log_internal_errors(false)
         .with_ansi(colour);
     if level >= LevelFilter::DEBUG {
         builder.init();

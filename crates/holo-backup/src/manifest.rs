@@ -44,6 +44,8 @@ pub(crate) struct Archive {
     pub size: u64,
     pub bytes_read: u64,
     pub files: u64,
+    #[serde(default)]
+    pub warnings: u64,
     pub rules: Vec<Rule>,
     pub skipped: Vec<PathBuf>,
     pub status: Status,
@@ -181,6 +183,7 @@ impl Archive {
             size: 0,
             bytes_read: 0,
             files: 0,
+            warnings: 0,
             rules: Vec::new(),
             skipped: Vec::new(),
             status: Status::Complete,
@@ -302,6 +305,13 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
                 path.display()
             );
             Ok(existing_prefix(parent)?.join(name))
+        }
+        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
+            tracing::debug!(
+                "cannot resolve {}: {err}; using the original path",
+                path.display()
+            );
+            Ok(path.to_path_buf())
         }
         Err(err) => Err(err).with_context(|| format!("resolve {}", path.display())),
     }

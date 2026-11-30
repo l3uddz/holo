@@ -225,7 +225,10 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
   helper with the same arguments and streams. A fake `btrfs` copies folders.
   Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
-  btrfs filesystem.
+  btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
+  mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
+  one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
+  `/dev/full` and exercise disk-full cleanup.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.

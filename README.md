@@ -1419,18 +1419,42 @@ A snapshot records a filesystem at one moment. A btrfs snapshot captures
 the state after a power cut. A database can use its journal to recover when
 it starts from that state.
 
-To use snapshots, set `data_dir` to the root of a btrfs subvolume that your
-user owns. Install `btrfs-progs` on the host. Add
-`user_subvol_rm_allowed` to the filesystem's mount options and apply the
-mount change. Run `holo backup create --dry-run` to see whether holo can use
-a snapshot. The dry run can regenerate the Compose files that holo uses to
-read backup labels.
+To use snapshots, install `btrfs-progs` on the host. If `/srv/storage`
+is a btrfs mount and `/srv/storage/apps` is a new path, create the
+subvolume and give your user ownership.
+
+```sh
+sudo btrfs subvolume create /srv/storage/apps
+sudo chown "$(id -u):$(id -g)" /srv/storage/apps
+```
+
+If you already have app data, move it into the subvolume while those apps
+are stopped. Set the path in holo.
+
+```sh
+holo config set data_dir /srv/storage/apps
+```
+
+Edit the existing entry for the btrfs filesystem in `/etc/fstab`. Add
+`user_subvol_rm_allowed` to its options and keep your other mount options.
+This example uses a filesystem labeled `example-data`.
+
+```fstab
+LABEL=example-data /srv/storage btrfs defaults,user_subvol_rm_allowed 0 0
+```
+
+Reboot to apply the mount options. Run `holo backup create --dry-run` to
+see whether holo can use a snapshot. The dry run can regenerate the
+Compose files that holo uses to read backup labels.
+See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
 
 When the host supports snapshots, holo makes one read-only snapshot and
 uses it for the apps that it contains. Apps on separate mounts or
 subvolumes use the stop-per-app mode. A deeper subvolume inside a snapshot
 app fails that app. If holo cannot use a snapshot, it reports the reason
-and stops containers per app.
+and stops containers per app. Before backup and restore, holo removes
+stale snapshots in `data_dir` and stops if cleanup fails. A dry run
+reports stale snapshots and leaves them in place.
 
 In stop-per-app mode, holo stops the containers that have a writable bind
 mount into the app folder. A bind mount exposes a host path in a container.
@@ -1486,13 +1510,17 @@ holo config
 
 With no app addresses, restore writes the configuration and stacks first,
 then restores the app data. Use `--config` for the configuration and stacks
-alone or `--apps` for all app data alone. When the original stack was under
+alone or `--apps` for app data alone. A whole run or `--apps` skips failed
+app archives, warns about each one, and exits with status 1 after restoring
+the rest. If you name a failed app, the restore stops during its checks.
+When the original stack was under
 the default `stacks_dir`, holo can map it to the new home directory.
 A full restore uses `data_dir` from the restored configuration. Set
 `HOLO_DATA_DIR` for the command if you need a different path on the new host.
 Set the target `uid` and `gid` before restoring if the containers use
 different IDs from your user. Restore maps the recorded IDs to the target
-IDs and keeps root and other owners.
+IDs and keeps root and other owners. It skips the `security.selinux`
+extended attribute so the destination host can apply its own SELinux labels.
 
 If a configuration file or stack folder differs, restore stops during its
 checks. Use `--overwrite-config` to keep the existing copy under a
