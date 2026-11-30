@@ -548,7 +548,7 @@ The error SHALL give the cause and each step's result, and say the UI is stopped
 
 #### Scenario: Deployment fails after it started containers
 
-- **GIVEN** `docker image prune` fails during the deployment
+- **GIVEN** `docker compose up -d` fails during the deployment, after it started the container
 - **WHEN** the user runs `holo docker access dockflare --email me@example.com --yes`
 - **THEN** holo stops the container, restores `compose.local.yml`, and fails
 

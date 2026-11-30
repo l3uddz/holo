@@ -33,8 +33,8 @@
 
 ## 4. Specs and checks — `docs(openspec): archive stack-image-prune`
 
-- [ ] 4.1 Sync the delta specs into `openspec/specs/` and archive the change; verify with `openspec validate --all --strict`.
-- [ ] 4.2 `mise run ci` passes.
+- [x] 4.1 Sync the delta specs into `openspec/specs/` and archive the change; verify with `openspec validate --all --strict`.
+- [x] 4.2 `mise run ci` passes.
 
 ## Workflow follow-up
 
