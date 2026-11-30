@@ -26,7 +26,7 @@ pub(crate) fn read(
     exclude: &Gitignore,
     consume: impl FnOnce(Receiver<Result<Entry>>) -> Result<()>,
 ) -> Result<()> {
-    let mounts = mount_points(&fs::read_to_string("/proc/self/mountinfo")?);
+    let mounts = mount_points(&fs::read("/proc/self/mountinfo")?);
     std::thread::scope(|scope| {
         let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
         let thread = scope.spawn(move || walk(source, workers, exclude, &mounts, &send));
@@ -94,11 +94,7 @@ fn visit(
 fn record(path: PathBuf) -> Result<Entry> {
     let meta =
         fs::symlink_metadata(&path).with_context(|| format!("inspect {}", path.display()))?;
-    ensure!(
-        !meta.is_dir() || meta.ino() != 2,
-        "empty subvolume placeholder {}",
-        path.display()
-    );
+    check_inode(&path, meta.is_dir(), meta.ino())?;
     let contents = if should_buffer(&meta) {
         let mut bytes = Vec::new();
         open_file(&path)?.take(meta.len()).read_to_end(&mut bytes)?;
@@ -111,6 +107,15 @@ fn record(path: PathBuf) -> Result<Entry> {
         meta,
         contents,
     })
+}
+
+fn check_inode(path: &Path, is_dir: bool, inode: u64) -> Result<()> {
+    ensure!(
+        !is_dir || inode != 2,
+        "empty subvolume placeholder {}",
+        path.display()
+    );
+    Ok(())
 }
 
 fn should_buffer(meta: &Metadata) -> bool {
@@ -133,16 +138,43 @@ pub(crate) fn open_file(path: &Path) -> Result<File> {
         .with_context(|| format!("read {}", path.display()))
 }
 
-pub(crate) fn mount_points(input: &str) -> HashSet<PathBuf> {
-    input
-        .lines()
-        .filter_map(|line| {
-            let path = line.split_whitespace().nth(4)?;
-            Some(PathBuf::from(std::ffi::OsString::from_vec(unescape(
-                path.as_bytes(),
-            ))))
-        })
+pub(crate) struct Mount {
+    pub path: PathBuf,
+    pub user_delete: bool,
+}
+
+pub(crate) fn mount_points(input: &[u8]) -> HashSet<PathBuf> {
+    mount_info(input)
+        .into_iter()
+        .map(|mount| mount.path)
         .collect()
+}
+
+pub(crate) fn mount_info(input: &[u8]) -> Vec<Mount> {
+    input
+        .split(|&b| b == b'\n')
+        .filter_map(parse_mount)
+        .collect()
+}
+
+fn parse_mount(line: &[u8]) -> Option<Mount> {
+    let fields: Vec<_> = line
+        .split(u8::is_ascii_whitespace)
+        .filter(|field| !field.is_empty())
+        .collect();
+    let mount = fields.get(4)?;
+    let opts = fields.get(5)?;
+    let end = fields.iter().position(|field| *field == b"-")?;
+    let super_opts = fields.get(end + 3)?;
+    let allows = |options: &[u8]| {
+        options
+            .split(|&b| b == b',')
+            .any(|option| option == b"user_subvol_rm_allowed")
+    };
+    Some(Mount {
+        path: PathBuf::from(std::ffi::OsString::from_vec(unescape(mount))),
+        user_delete: allows(opts) || allows(super_opts),
+    })
 }
 
 fn unescape(mut input: &[u8]) -> Vec<u8> {
@@ -198,8 +230,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_placeholder_fails_the_app_but_a_normal_directory_does_not() {
+        let path = Path::new("/app/nested");
+        assert!(
+            check_inode(path, true, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("/app/nested")
+        );
+        check_inode(path, true, 256).unwrap();
+        check_inode(path, false, 2).unwrap();
+    }
+
+    #[test]
     fn mount_paths_keep_escaped_characters() {
-        let mounts = mount_points("20 10 0:7 / /app/cache\\040files rw - tmpfs tmpfs rw\n");
+        let mounts = mount_points(b"20 10 0:7 / /app/cache\\040files rw - tmpfs tmpfs rw\n");
         assert_eq!(mounts, HashSet::from([PathBuf::from("/app/cache files")]));
     }
 }

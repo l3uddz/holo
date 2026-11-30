@@ -306,6 +306,17 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create backup_dir {}", path.display()))
 }
 
+pub(crate) fn is_timestamp(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    bytes.len() == 16
+        && bytes[8] == b'T'
+        && bytes[15] == b'Z'
+        && bytes[..8]
+            .iter()
+            .chain(&bytes[9..15])
+            .all(u8::is_ascii_digit)
+}
+
 pub(crate) fn now() -> Result<String> {
     Ok(timestamp(
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs(),

@@ -9,6 +9,7 @@ mod proc;
 mod rules;
 mod run;
 mod signals;
+mod snapshot;
 mod stops;
 mod walk;
 

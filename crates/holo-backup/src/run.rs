@@ -13,6 +13,7 @@ use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
 use crate::signals::Interrupt;
+use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
 
 pub(crate) fn create(
@@ -44,11 +45,12 @@ fn execute(
     interrupt: &Interrupt,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?);
-    let data = plan.data.clone();
+    let host = Host::read(&plan.data)?;
     let apps = plan.resolve(config, &mut manifest)?;
     interrupt.check()?;
     stops::recover(config)?;
     helper::sweep(config)?;
+    host.sweep()?;
     manifest::create_backup_dir(base)?;
     let run = Run::start(base, &manifest.time)?;
     step!("archiving the config and stacks");
@@ -56,12 +58,28 @@ fn execute(
         .archives
         .push(config_archive::write(config, &run.partial)?);
     interrupt.check()?;
-    write_apps(config, interrupt, &data, &run, &apps, live, &mut manifest)?;
+    let mut snapshot = take_snapshot(&host, live, apps.is_empty(), &manifest.time);
+    let backup = Backup {
+        config,
+        interrupt,
+        host: &host,
+        run: &run,
+    };
+    backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
+    let delete_failed = snapshot.as_mut().is_some_and(|snapshot| {
+        if let Err(err) = snapshot.clean() {
+            warn!("{err:#}");
+            true
+        } else {
+            false
+        }
+    });
     interrupt.check()?;
-    let failed = manifest
-        .archives
-        .iter()
-        .any(|archive| archive.status == Status::Failed);
+    let failed = delete_failed
+        || manifest
+            .archives
+            .iter()
+            .any(|archive| archive.status == Status::Failed);
     run.finish(&manifest)?;
     done!("backup run {}", manifest.time);
     Ok(if failed {
@@ -71,33 +89,68 @@ fn execute(
     })
 }
 
-fn write_apps(
-    config: &Config,
-    interrupt: &Interrupt,
-    data: &Path,
-    run: &Run,
-    apps: &[App],
-    live: bool,
-    manifest: &mut Manifest,
-) -> Result<()> {
-    if apps.is_empty() {
-        return Ok(());
+fn take_snapshot(host: &Host, live: bool, no_apps: bool, time: &str) -> Option<Snapshot> {
+    if live || no_apps {
+        return None;
     }
-    let helper = Helper::prepare(config, interrupt)?;
-    let mode = if live { "live" } else { "stopped" };
-    for (index, app) in apps.iter().enumerate() {
-        interrupt.check()?;
-        let mut stopped = if live {
+    match host.eligible() {
+        Ok(()) => Snapshot::take(host.data(), time),
+        Err(reason) => {
+            note!("no snapshot: {reason}; stopping per app instead");
             None
+        }
+    }
+}
+
+struct Backup<'a> {
+    config: &'a Config,
+    interrupt: &'a Interrupt,
+    host: &'a Host,
+    run: &'a Run,
+}
+
+impl Backup<'_> {
+    fn write_apps(
+        &self,
+        apps: &[App],
+        live: bool,
+        snapshot: Option<&Snapshot>,
+        manifest: &mut Manifest,
+    ) -> Result<()> {
+        if apps.is_empty() {
+            return Ok(());
+        }
+        let helper = Helper::prepare(self.config, self.interrupt)?;
+        for (index, app) in apps.iter().enumerate() {
+            self.interrupt.check()?;
+            manifest
+                .archives
+                .push(self.write_app(&helper, app, index, live, snapshot)?);
+        }
+        Ok(())
+    }
+
+    fn write_app(
+        &self,
+        helper: &Helper<'_>,
+        app: &App,
+        index: usize,
+        live: bool,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<Archive> {
+        let (mode, source) = self.source(app, live, snapshot)?;
+        let mut stopped = if mode == "stopped" {
+            let ids =
+                Containers::read(self.config)?.for_app(&app.source, self.host.data(), false)?;
+            Some(Stopped::stop(self.config, &app.name, ids)?)
         } else {
-            let ids = Containers::read(config)?.for_app(&app.source, data, false)?;
-            Some(Stopped::stop(config, &app.name, ids)?)
+            None
         };
         let result = archive(
-            &helper,
-            &run.partial,
+            helper,
+            &self.run.partial,
             app,
-            &app.source,
+            &source,
             index,
             mode,
             workers(1),
@@ -105,10 +158,30 @@ fn write_apps(
         if let Some(guard) = &mut stopped {
             guard.start()?;
         }
-        interrupt.check()?;
-        manifest.archives.push(result?);
+        self.interrupt.check()?;
+        result
     }
-    Ok(())
+
+    fn source(
+        &self,
+        app: &App,
+        live: bool,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<(&'static str, std::path::PathBuf)> {
+        if live {
+            return Ok(("live", app.source.clone()));
+        }
+        if let Some(snapshot) = snapshot {
+            if !self.host.has_app_root(&app.source)? {
+                return Ok(("snapshot", snapshot.app_source(&app.name)));
+            }
+            note!(
+                "{} has its own subvolume or mount; stopping the app",
+                app.name
+            );
+        }
+        Ok(("stopped", app.source.clone()))
+    }
 }
 
 fn workers(helpers: usize) -> u32 {

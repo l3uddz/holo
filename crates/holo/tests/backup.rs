@@ -65,11 +65,30 @@ case "$1" in
 esac
 "#;
 
+const BTRFS: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_ROOT/btrfs.log"
+case "$1 $2" in
+  'subvolume snapshot')
+    if [ "$FAKE_SNAPSHOT_ERROR" = 1 ]; then exit 1; fi
+    mkdir "$FAKE_ROOT/snapshot-copy"
+    cp -a "$4/." "$FAKE_ROOT/snapshot-copy"
+    mv "$FAKE_ROOT/snapshot-copy" "$5"
+    ;;
+  'property set') : ;;
+  'subvolume delete')
+    if [ "$FAKE_DELETE_ERROR" = 1 ]; then exit 1; fi
+    rm -rf -- "$3"
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+
 fn bin() -> &'static Path {
     static BIN: OnceLock<TempDir> = OnceLock::new();
     BIN.get_or_init(|| {
         let dir = TempDir::new().unwrap();
         executable(&dir.path().join("docker"), DOCKER);
+        executable(&dir.path().join("btrfs"), BTRFS);
         executable(&dir.path().join("holo-backup"), "#!/bin/sh\nexit 42\n");
         dir
     })
@@ -543,4 +562,66 @@ fn wait_for(path: &Path) {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     assert!(path.exists(), "{} did not appear", path.display());
+}
+
+#[test]
+fn a_snapshot_is_shared_and_removed_even_when_an_app_fails() {
+    for failed in [false, true] {
+        let fx = stop_fixture();
+        fx.app("beta");
+        fx.write("data/.holo-snapshot-20260301T000000Z/old", "");
+        let mut command = fx.create();
+        command.env("HOLO_TEST_SNAPSHOT", "1");
+        if failed {
+            command.env("FAKE_FAILED_APP", "alpha");
+        }
+        command.assert().code(i32::from(failed));
+        let log = fx.log();
+        assert!(!log.contains("stop aa"));
+        assert!(
+            log.lines()
+                .any(|line| line.contains("__helper archive") && line.contains(".holo-snapshot-"))
+        );
+        let btrfs = fs::read_to_string(fx.path("btrfs.log")).unwrap();
+        assert_eq!(btrfs.matches("subvolume snapshot -r").count(), 1);
+        assert_eq!(btrfs.matches("subvolume delete").count(), 2);
+        assert!(!fs::read_dir(fx.path("data")).unwrap().any(|entry| {
+            entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".holo-snapshot-")
+        }));
+        let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+        assert!(manifest.contains("mode = \"snapshot\""));
+    }
+}
+
+#[test]
+fn a_failed_snapshot_falls_back_to_stopping() {
+    let fx = stop_fixture();
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_SNAPSHOT_ERROR", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("snapshot failed"));
+    check_stop_order(&fx.log());
+}
+
+#[test]
+fn failed_snapshot_delete_leaves_a_finished_run_and_prints_both_commands() {
+    let fx = stop_fixture();
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DELETE_ERROR", "1")
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains("btrfs property set -ts")
+                .and(predicate::str::contains("btrfs subvolume delete")),
+        );
+    let path = fx.run();
+    assert!(path.join("manifest.toml").is_file());
+    assert!(!path.to_string_lossy().ends_with(".partial"));
 }

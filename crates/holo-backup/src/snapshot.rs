@@ -1,0 +1,253 @@
+use std::env;
+use std::fs::{self, Metadata};
+use std::os::unix::fs::{MetadataExt, PermissionsExt as _};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context as _, Result, ensure};
+use holo_log::{detail, note};
+use tracing::warn;
+
+use crate::walk::{self, Mount};
+
+const BTRFS_MAGIC: u32 = 0x9123_683e;
+const PREFIX: &str = ".holo-snapshot-";
+
+pub(crate) struct Snapshot {
+    path: PathBuf,
+    delete: bool,
+}
+
+impl Snapshot {
+    pub(crate) fn take(data: &Path, time: &str) -> Option<Self> {
+        let path = data.join(format!("{PREFIX}{time}"));
+        match btrfs([
+            "subvolume".as_ref(),
+            "snapshot".as_ref(),
+            "-r".as_ref(),
+            data.as_os_str(),
+            path.as_os_str(),
+        ]) {
+            Ok(()) => Some(Self { path, delete: true }),
+            Err(err) => {
+                note!("snapshot failed: {err:#}; stopping per app instead");
+                None
+            }
+        }
+    }
+
+    pub(crate) fn app_source(&self, name: &str) -> PathBuf {
+        self.path.join(name)
+    }
+
+    pub(crate) fn clean(&mut self) -> Result<()> {
+        self.delete = false;
+        remove(&self.path)
+    }
+}
+
+impl Drop for Snapshot {
+    fn drop(&mut self) {
+        if self.delete
+            && let Err(err) = self.clean()
+        {
+            warn!("{err:#}");
+        }
+    }
+}
+
+pub(crate) struct Host {
+    mounts: Vec<Mount>,
+    data: PathBuf,
+    device: Option<u64>,
+    eligible: std::result::Result<(), String>,
+}
+
+impl Host {
+    pub(crate) fn read(data: &Path) -> Result<Self> {
+        let data = crate::manifest::existing_prefix(data)?;
+        let mounts = walk::mount_info(&fs::read("/proc/self/mountinfo")?);
+        let info = fs::metadata(&data);
+        let device = info.as_ref().ok().map(MetadataExt::dev);
+        let eligible = check(&data, &mounts, info.as_ref().ok()).map_err(|err| err.to_string());
+        Ok(Self {
+            mounts,
+            data,
+            device,
+            eligible,
+        })
+    }
+
+    pub(crate) fn data(&self) -> &Path {
+        &self.data
+    }
+
+    pub(crate) fn eligible(&self) -> std::result::Result<(), &str> {
+        self.eligible.as_ref().copied().map_err(String::as_str)
+    }
+
+    pub(crate) fn has_app_root(&self, path: &Path) -> Result<bool> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => return Err(err).with_context(|| format!("inspect {}", path.display())),
+        };
+        let mounted = self.mounts.iter().any(|mount| mount.path == path);
+        let different_device = self.device.is_some_and(|dev| dev != meta.dev());
+        let own_subvolume = subvolume(&meta) && is_btrfs(rustix::fs::statfs(path)?.f_type);
+        Ok(mounted || different_device || own_subvolume)
+    }
+
+    pub(crate) fn sweep(&self) -> Result<()> {
+        if self.eligible.is_err() {
+            return Ok(());
+        }
+        for entry in fs::read_dir(&self.data)? {
+            let entry = entry?;
+            if is_stale(&entry)? {
+                note!("removing stale snapshot {}", entry.path().display());
+                remove(&entry.path())?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn is_stale(entry: &fs::DirEntry) -> Result<bool> {
+    let name = entry.file_name();
+    let Some(time) = name.to_str().and_then(|name| name.strip_prefix(PREFIX)) else {
+        return Ok(false);
+    };
+    let meta = fs::symlink_metadata(entry.path())?;
+    Ok(crate::manifest::is_timestamp(time) && meta.is_dir() && (fake() || subvolume(&meta)))
+}
+
+fn subvolume(meta: &Metadata) -> bool {
+    meta.is_dir() && meta.ino() == 256
+}
+
+fn check(data: &Path, mounts: &[Mount], meta: Option<&Metadata>) -> Result<()> {
+    if fake() {
+        ensure!(meta.is_some_and(Metadata::is_dir), "data_dir is missing");
+        return Ok(());
+    }
+    let stat =
+        rustix::fs::statfs(data).context("could not determine the filesystem of data_dir")?;
+    ensure!(is_btrfs(stat.f_type), "data_dir is not on btrfs");
+    let meta = meta.context("could not inspect data_dir")?;
+    ensure!(
+        subvolume(meta),
+        "data_dir is not the root of a btrfs subvolume"
+    );
+    ensure!(
+        meta.uid() == rustix::process::geteuid().as_raw(),
+        "you do not own data_dir"
+    );
+    ensure!(btrfs_available(), "btrfs is not on PATH");
+    ensure!(
+        mount_allows_delete(data, mounts),
+        "the btrfs mount lacks user_subvol_rm_allowed"
+    );
+    Ok(())
+}
+
+fn btrfs_available() -> bool {
+    env::var_os("PATH").is_some_and(|path| {
+        env::split_paths(&path).any(|dir| {
+            fs::metadata(dir.join("btrfs"))
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+        })
+    })
+}
+
+fn mount_allows_delete(data: &Path, mounts: &[Mount]) -> bool {
+    mounts
+        .iter()
+        .filter(|mount| data.starts_with(&mount.path))
+        .max_by_key(|mount| mount.path.components().count())
+        .is_some_and(|mount| mount.user_delete)
+}
+
+fn remove(path: &Path) -> Result<()> {
+    let path_arg = path.as_os_str();
+    if let Err(err) = btrfs([
+        "property".as_ref(),
+        "set".as_ref(),
+        "-ts".as_ref(),
+        path_arg,
+        "ro".as_ref(),
+        "false".as_ref(),
+    ])
+    .and_then(|()| btrfs(["subvolume".as_ref(), "delete".as_ref(), path_arg]))
+    {
+        detail!("btrfs property set -ts {:?} ro false", path);
+        detail!("btrfs subvolume delete {:?}", path);
+        return Err(err).with_context(|| format!("could not remove snapshot {}", path.display()));
+    }
+    Ok(())
+}
+
+fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<()> {
+    let output = Command::new("btrfs")
+        .args(args)
+        .process_group(0)
+        .output()
+        .context("run btrfs")?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    ensure!(
+        output.status.success(),
+        "btrfs failed ({}): {}",
+        output.status,
+        stderr.trim()
+    );
+    for line in stderr.lines() {
+        detail!("{line}");
+    }
+    Ok(())
+}
+
+fn is_btrfs(magic: rustix::fs::FsWord) -> bool {
+    magic == rustix::fs::FsWord::from(BTRFS_MAGIC)
+}
+
+#[cfg(debug_assertions)]
+fn fake() -> bool {
+    env::var_os("HOLO_TEST_SNAPSHOT").is_some_and(|value| value == "1")
+}
+
+#[cfg(not(debug_assertions))]
+const fn fake() -> bool {
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_nested_mount_is_an_independent_app_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested");
+        fs::create_dir(&path).unwrap();
+        let host = Host {
+            mounts: vec![Mount {
+                path: path.clone(),
+                user_delete: false,
+            }],
+            data: dir.path().to_path_buf(),
+            device: Some(fs::metadata(dir.path()).unwrap().dev()),
+            eligible: Ok(()),
+        };
+        assert!(host.has_app_root(&path).unwrap());
+        assert!(!host.has_app_root(dir.path()).unwrap());
+    }
+
+    #[test]
+    fn snapshot_requires_the_option_on_the_deepest_mount() {
+        let mounts = walk::mount_info(b"1 0 0:1 / / rw,user_subvol_rm_allowed - btrfs /dev/example rw\n2 1 0:2 / /app rw - btrfs /dev/example rw\n3 2 0:3 / /app/data rw - btrfs /dev/example rw,user_subvol_rm_allowed\n");
+        assert!(mount_allows_delete(Path::new("/app/data/store"), &mounts));
+        assert!(!mount_allows_delete(Path::new("/app/store"), &mounts));
+        assert!(mount_allows_delete(Path::new("/appdata"), &mounts));
+    }
+}
