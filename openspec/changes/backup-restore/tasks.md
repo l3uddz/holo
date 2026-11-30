@@ -35,7 +35,7 @@ Commit: `fix(cli): describe holo docker without core and app folders`
 
 Commit: `feat(config): add the backup_dir preference`
 
-- [ ] 3.1 Add `backup_dir` to `holo-config/src/key.rs` with its description and default `$HOME/holo-backups`, computed in `lib.rs` like `stacks_dir`, plus an accessor.
+- [x] 3.1 Add `backup_dir` to `holo-config/src/key.rs` with its description and default `$HOME/holo-backups`, computed in `lib.rs` like `stacks_dir`, plus an accessor.
 
   Verify: unit tests for the default, no default without `HOME`, and `HOLO_BACKUP_DIR`. Update the cli.rs test of the default exports.
 

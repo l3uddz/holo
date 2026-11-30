@@ -50,6 +50,8 @@ pub struct Config {
     stacks: BTreeMap<String, PathBuf>,
     /// The default of `stacks_dir`, from `HOME`.
     stacks_default: Option<String>,
+    /// The default of `backup_dir`, from `HOME`.
+    backup_default: Option<String>,
     variables: env::Store,
     /// Stored variables that a non-empty environment variable overrides.
     variable_overrides: BTreeMap<String, String>,
@@ -93,7 +95,9 @@ impl Config {
                 overrides.insert(key, value);
             }
         }
-        let stacks_default = stacks_default(env("HOME"));
+        let home = env("HOME");
+        let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
+        let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
         let variables = env::Store::load(env::path_for(&path)?)?;
         let variable_overrides = variables
             .iter()
@@ -109,6 +113,7 @@ impl Config {
             overrides,
             stacks,
             stacks_default,
+            backup_default,
             variables,
             variable_overrides,
         })
@@ -141,6 +146,7 @@ impl Config {
         }
         let default = match key {
             Key::StacksDir => self.stacks_default.as_deref(),
+            Key::BackupDir => self.backup_default.as_deref(),
             _ => key.default_value(),
         };
         default.map(|value| (value, Source::Default))
@@ -243,6 +249,12 @@ impl Config {
         self.get(Key::StacksDir).map(PathBuf::from)
     }
 
+    /// Directory that holds backup runs, if it has a value.
+    #[must_use]
+    pub fn backup_dir(&self) -> Option<PathBuf> {
+        self.get(Key::BackupDir).map(PathBuf::from)
+    }
+
     /// Docker network that stack containers join.
     #[must_use]
     pub fn docker_network(&self) -> &str {
@@ -333,17 +345,14 @@ impl Config {
     }
 }
 
-/// The default of `stacks_dir`: `holo` in the home folder, when `home` is
-/// set and the result is a valid value.
-fn stacks_default(home: Option<String>) -> Option<String> {
-    let dir = Path::new(&home.filter(|home| !home.is_empty())?)
-        .join("holo")
-        .to_str()?
-        .to_owned();
-    match Key::StacksDir.validate(&dir) {
-        Ok(()) => Some(dir),
+/// A home-relative default, when HOME gives a valid absolute path.
+fn home_default(home: Option<&str>, key: Key, folder: &str) -> Option<String> {
+    let dir = Path::new(home.filter(|home| !home.is_empty())?).join(folder);
+    let dir = dir.to_str()?;
+    match key.validate(dir) {
+        Ok(()) => Some(dir.to_owned()),
         Err(err) => {
-            debug!("no default for stacks_dir: {err:#}");
+            debug!("no default for {}: {err:#}", key.name());
             None
         }
     }
@@ -397,6 +406,37 @@ mod tests {
             assert_eq!(config.stacks_dir(), None, "HOME={bad}");
         }
         assert_eq!(Config::load_from(path, no_env).unwrap().stacks_dir(), None);
+    }
+
+    #[test]
+    fn backup_dir_defaults_to_holo_backups_in_home() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let config = Config::load_from(path.clone(), |name| {
+            (name == "HOME").then(|| "/home/alice".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            config.backup_dir(),
+            Some(PathBuf::from("/home/alice/holo-backups"))
+        );
+        assert_eq!(config.source(Key::BackupDir), Some(Source::Default));
+        assert!(config.exports().contains(&(
+            "HOLO_BACKUP_DIR".to_owned(),
+            "/home/alice/holo-backups".to_owned()
+        )));
+        assert_eq!(
+            Config::load_from(path.clone(), no_env)
+                .unwrap()
+                .backup_dir(),
+            None
+        );
+        assert_eq!(
+            Config::load_from(path, |name| (name == "HOME").then(String::new))
+                .unwrap()
+                .backup_dir(),
+            None
+        );
     }
 
     #[test]
