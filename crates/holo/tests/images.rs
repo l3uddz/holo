@@ -22,10 +22,13 @@ use tempfile::TempDir;
 /// `inspect-after`, and `$HOLO_TEST_DIR/in-use` with `in-use-after`.
 ///
 /// In `$HOLO_TEST_DIR`: `host-containers` and `host-mounts` answer the host
-/// listing; `tags` answers the tags of images; `resolve` holds
-/// `<reference> <id>` lines for lookups; `image rm` fails for an ID listed
-/// in `in-use`. `up-fails`, `ps-fails`, `host-ps-fails` and `config-fails`
-/// make a step fail.
+/// listing, whose inspect fails once with `host-inspect-fails-once`; `tags`
+/// answers the tags of images; `images` lists the image IDs on the host
+/// (by default those of `tags`); `resolve` holds `<reference> <id>` lines
+/// for lookups; `image rm` fails for an ID listed in `in-use`, and records
+/// the others in `removed`, which `up -d` then refuses to start a container
+/// from, as Docker would. `up-fails`, `ps-fails`, `host-ps-fails` and
+/// `config-fails` make a step fail.
 const DOCKER: &str = r#"#!/bin/sh
 echo "$(basename "$PWD"): $*" >> "$HOLO_TEST_DIR/docker.log"
 echo "${EXAMPLE_ENDPOINT:-none} ${HOLO_DATA_DIR:-none} $*" >> "$HOLO_TEST_DIR/docker-env.log"
@@ -43,6 +46,9 @@ case "$*" in
       [ -e ".test-$f-after" ] && mv ".test-$f-after" ".test-$f"
     done
     [ -e .test-in-use-after ] && mv .test-in-use-after "$HOLO_TEST_DIR/in-use"
+    for image in $(cut -d' ' -f2 .test-inspect 2>/dev/null); do
+      grep -qx "$image" "$HOLO_TEST_DIR/removed" 2>/dev/null && { echo "No such image: $image" >&2; exit 1; }
+    done
     true ;;
   *" down"*) true ;;
   "ps -a -q --no-trunc --filter"*)
@@ -52,9 +58,16 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/host-ps-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/host-containers" 2>/dev/null; true ;;
   ps*) echo controller ;;
-  *"{{range .Mounts}}"*) cat "$HOLO_TEST_DIR/host-mounts" 2>/dev/null; true ;;
+  *"{{range .Mounts}}"*)
+    if [ -e "$HOLO_TEST_DIR/host-inspect-fails-once" ]; then
+      rm "$HOLO_TEST_DIR/host-inspect-fails-once"; exit 1
+    fi
+    cat "$HOLO_TEST_DIR/host-mounts" 2>/dev/null; true ;;
   "container inspect"*) cat .test-inspect 2>/dev/null; true ;;
   *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/tags" ;;
+  "image ls -a -q --no-trunc")
+    if [ -e "$HOLO_TEST_DIR/images" ]; then cat "$HOLO_TEST_DIR/images"
+    else cut -d' ' -f1 "$HOLO_TEST_DIR/tags" 2>/dev/null; true; fi ;;
   "image inspect --format {{.Id}} "*)
     ref="${*##* }"
     id=$(awk -v r="$ref" '$1 == r { print $2; exit }' "$HOLO_TEST_DIR/resolve" 2>/dev/null)
@@ -63,6 +76,7 @@ case "$*" in
   "image rm"*)
     id="${*##* }"
     grep -qx "$id" "$HOLO_TEST_DIR/in-use" 2>/dev/null && exit 1
+    echo "$id" >> "$HOLO_TEST_DIR/removed"
     echo "Deleted: $id" ;;
 esac
 "#;
@@ -264,6 +278,26 @@ fn an_update_by_pull_removes_the_old_image_without_a_lookup() {
 }
 
 #[test]
+fn each_inspect_names_the_ids_listed_before_it() {
+    let fx = Fixture::new();
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    let log = fx.log();
+    let inspects: Vec<&str> = log
+        .lines()
+        .filter(|line| line.contains("container inspect"))
+        .collect();
+    assert!(inspects[0].ends_with(" c1"), "{log}");
+    assert!(inspects[1].ends_with(" c2"), "{log}");
+    let tags = log
+        .lines()
+        .find(|line| line.contains("{{json .RepoTags}}"))
+        .unwrap();
+    assert!(tags.ends_with(&format!(" {}", id('1'))), "{log}");
+}
+
+#[test]
 fn a_new_tag_in_the_compose_file_removes_the_old_image() {
     let fx = Fixture::new();
     replaced(&fx, &id('1'), &id('2'), "docker.io/example/app:1");
@@ -315,9 +349,12 @@ fn a_failed_lookup_keeps_every_image() {
         &[fx.row("c2", &id('2'), false, "example/app:2")],
     );
     fx.tags(&[(&id('1'), r#"["example/app:1"]"#), (&id('3'), "[]")]);
-    let stderr = fx.up();
+    let out = fx.holo().args(["-vv", "docker", "up"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "{stderr}");
     assert_eq!(fx.removed(), NONE);
     assert!(stderr.contains("keeping the replaced images"), "{stderr}");
+    assert!(!stderr.contains("example/"), "{stderr}");
 }
 
 #[test]
@@ -381,15 +418,60 @@ fn a_service_scaled_to_zero_keeps_its_image() {
 }
 
 #[test]
-fn a_declared_image_that_cannot_be_looked_up_keeps_every_image() {
+fn a_service_scaled_to_zero_keeps_an_image_it_names_by_id() {
+    for reference in [id('1'), "1111".to_owned()] {
+        let fx = Fixture::new();
+        fx.resolve(
+            "stack",
+            "stack",
+            &format!(r#"{{"worker":{{"image":"{reference}","deploy":{{"replicas":0}}}}}}"#),
+        );
+        fx.containers(&[fx.row("c1", &id('1'), false, &reference)], &[]);
+        fx.tags(&[(&id('1'), "[]")]);
+        fx.up();
+        assert_eq!(fx.removed(), NONE, "{reference}");
+        assert_eq!(fx.lookups_run(), 0);
+    }
+}
+
+#[test]
+fn a_service_image_missing_from_the_host_does_not_stop_the_cleanup() {
     let fx = Fixture::new();
-    fx.resolve("stack", "stack", r#"{"app":{"image":"example/other:1"}}"#);
+    fx.resolve(
+        "stack",
+        "stack",
+        r#"{"app":{"image":"example/app:2"},"worker":{"image":"local/missing:1","pull_policy":"never","deploy":{"replicas":0}}}"#,
+    );
     replaced(&fx, &id('1'), &id('2'), "example/app:1");
     fx.tags(&[(&id('1'), r#"["example/app:1"]"#)]);
     fx.lookups(&[("example/app:1", &id('1'))]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert!(!fx.log().contains("local/missing"));
+}
+
+#[test]
+fn an_image_that_is_already_gone_is_skipped() {
+    let fx = Fixture::new();
+    fx.containers(
+        &[
+            fx.row("c1", &id('1'), false, "example/app:1"),
+            fx.row("c3", &id('3'), false, "example/db:1"),
+        ],
+        &[fx.row("c2", &id('2'), false, "example/app:1")],
+    );
+    // The containerd store dropped the old image when a build moved its tag.
+    fx.write("images", &format!("{}\n{}\n", id('2'), id('3')));
+    fx.tags(&[(&id('3'), "[]")]);
     let stderr = fx.up();
-    assert_eq!(fx.removed(), NONE);
-    assert!(stderr.contains("keeping the replaced images"), "{stderr}");
+    assert_eq!(fx.removed(), vec![id('3')]);
+    assert!(!stderr.contains("WARN"), "{stderr}");
+    let log = fx.log();
+    let tags = log
+        .lines()
+        .find(|line| line.contains("{{json .RepoTags}}"))
+        .unwrap();
+    assert!(!tags.contains(&id('1')), "{tags}");
 }
 
 #[test]
@@ -405,8 +487,29 @@ fn an_image_mount_on_the_host_keeps_every_image() {
         stderr.contains("keeping the replaced images: a container on the host has an image mount"),
         "{stderr}"
     );
+}
 
-    // A failing or incomplete host listing warns and keeps them too.
+#[test]
+fn a_host_listing_that_fails_once_is_tried_again() {
+    let fx = Fixture::new();
+    fx.write("host-containers", "h1\nh2\n");
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    // A listing that fails once, as when a container exits during it, is
+    // tried again.
+    fx.write("host-mounts", "h1 bind\nh2 volume\n");
+    fx.write("host-inspect-fails-once", "");
+    let stderr = fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
+    assert!(!stderr.contains("WARN"), "{stderr}");
+    assert!(!fx.path("host-inspect-fails-once").exists());
+}
+
+#[test]
+fn a_failing_host_listing_keeps_every_image() {
+    let fx = Fixture::new();
+    fx.write("host-containers", "h1\nh2\n");
+    fx.tags(&[(&id('1'), "[]")]);
     fx.write("host-ps-fails", "");
     replaced(&fx, &id('1'), &id('2'), "example/app:1");
     let stderr = fx.up();
@@ -450,9 +553,11 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
         .assert()
         .success();
     replaced(&fx, &id('1'), &id('2'), "example/app:1");
-    fx.tags(&[(&id('1'), "[]")]);
+    fx.tags(&[(&id('1'), r#"["example/app:1"]"#)]);
+    fx.lookups(&[("example/app:1", &id('1'))]);
     fx.up();
     assert_eq!(fx.removed(), vec![id('1')]);
+    assert_eq!(fx.lookups_run(), 1);
     let expected = format!("stored {} ", fx.path("appdata").display());
     let env = fx.read("docker-env.log");
     let step: Vec<&str> = env
@@ -461,10 +566,11 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
             line.contains(" ps -a -q --no-trunc")
                 || line.contains(" container inspect")
                 || line.contains(" image inspect")
+                || line.contains(" image ls")
                 || line.contains(" image rm")
         })
         .collect();
-    assert!(step.len() >= 5, "{env}");
+    assert!(step.len() >= 9, "{env}");
     for line in step {
         assert!(line.starts_with(&expected), "{line}");
     }
@@ -488,10 +594,16 @@ fn a_container_of_another_directory_keeps_every_image() {
             &[fx.row("c1", &id('1'), false, "example/app:1"), foreign],
             &[fx.row("c2", &id('2'), false, "example/app:2")],
         );
-        fx.tags(&[(&id('1'), "[]")]);
+        fx.tags(&[(&id('1'), "[]"), (&id('9'), "[]")]);
         let stderr = fx.up();
         assert_eq!(fx.removed(), NONE, "{dir}");
-        assert!(stderr.contains("not removing replaced images"), "{stderr}");
+        assert!(
+            stderr.contains(
+                "not removing replaced images: the container c9 of the Compose project stack \
+                 belongs to another directory"
+            ),
+            "{stderr}"
+        );
     }
 }
 
@@ -506,6 +618,22 @@ fn a_one_off_container_is_not_replaced() {
         &[fx.row("c1", &id('1'), false, "example/app:2")],
     );
     fx.tags(&[]);
+    fx.up();
+    assert_eq!(fx.removed(), NONE);
+    assert!(!fx.log().contains("{{json .RepoTags}}"));
+}
+
+#[test]
+fn a_one_off_container_after_up_still_uses_its_image() {
+    let fx = Fixture::new();
+    fx.containers(
+        &[fx.row("c1", &id('1'), false, "example/app:1")],
+        &[
+            fx.row("c2", &id('2'), false, "example/app:2"),
+            fx.row("c3", &id('1'), true, "example/app:1"),
+        ],
+    );
+    fx.tags(&[(&id('1'), "[]")]);
     fx.up();
     assert_eq!(fx.removed(), NONE);
     assert!(!fx.log().contains("{{json .RepoTags}}"));

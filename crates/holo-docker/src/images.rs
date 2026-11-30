@@ -4,8 +4,8 @@
 //! container of the stack's Compose project; after it, the images of all the
 //! project's containers. An image noted before and not after is a candidate.
 //! holo removes a candidate without a tag, and one whose only tag is the
-//! plain tag the stack used it by, unless a declared service still names it
-//! or a container on the host has an image mount. It removes with
+//! plain tag the stack used it by, unless a service of the stack still names
+//! it by that reference or a container on the host has an image mount. It removes with
 //! `docker image rm --no-prune <id>`, without force, so Docker itself refuses
 //! an image that any container uses. Nothing here ever fails `up`: problems
 //! only keep the images and log why.
@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use serde_json::Value;
 use tracing::{debug, info, warn};
 
@@ -138,10 +138,12 @@ impl<'a> Docker<'a> {
         let filter = format!("label=com.docker.compose.project={project}");
         let (ids, out) = self.inspect_containers(Some(&filter), PROJECT_FORMAT)?;
         let rows = parse_rows(&out, &ids)?;
-        ensure!(
-            owned(&rows, self.root),
-            "a container of the Compose project {project} belongs to another directory"
-        );
+        if let Some(row) = foreign(&rows, self.root) {
+            bail!(
+                "the container {} of the Compose project {project} belongs to another directory",
+                short(&row.container)
+            );
+        }
         Ok(rows)
     }
 }
@@ -184,61 +186,78 @@ fn choose(
         .into_iter()
         .map(|row| row.image)
         .collect();
-    let candidates = candidates(before, &after);
+    let candidates = present(docker, candidates(before, &after))?;
     if candidates.is_empty() {
         debug!("the stack replaced no image");
         return Ok(Vec::new());
     }
     let tags = image_tags(docker, &candidates)?;
+    let declared = service_images(config);
     let mut chosen = Vec::new();
     let mut tagged = Vec::new();
     for (id, tags) in &tags {
         let references = before.images.get(id).cloned().unwrap_or_default();
-        match verdict(tags, &references) {
+        match verdict(tags, &references, &declared) {
             Verdict::Remove => chosen.push(id.clone()),
             Verdict::Lookup(references) => tagged.push((id.clone(), references)),
-            Verdict::Keep => debug!("keeping image {}: it has another tag", short(id)),
+            Verdict::Keep(why) => debug!("keeping image {}: {why}", short(id)),
         }
     }
-    chosen.extend(owned_tags(docker, tagged, config)?);
+    chosen.extend(owned_tags(docker, tagged, &declared)?);
     if !chosen.is_empty() {
         check_mounts(docker)?;
     }
     Ok(chosen)
 }
 
-/// The tagged candidates that the stack's own tag still names and that no
-/// declared service names.
+/// The candidates that are still on the host. One can be gone already: the
+/// containerd image store drops an image as soon as a build moves its tag.
+fn present(docker: &Docker<'_>, candidates: Vec<String>) -> Result<Vec<String>, Keep> {
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    let out = docker.output(&["image", "ls", "-a", "-q", "--no-trunc"])?;
+    let ids: HashSet<&str> = out.split_whitespace().collect();
+    if !ids.iter().all(|id| is_image_id(id)) {
+        return Err(Keep::Warn(
+            "`docker image ls` printed an invalid image ID".to_owned(),
+        ));
+    }
+    Ok(candidates
+        .into_iter()
+        .filter(|id| {
+            let here = ids.contains(id.as_str());
+            if !here {
+                debug!("image {} is already gone", short(id));
+            }
+            here
+        })
+        .collect())
+}
+
+/// The tagged candidates whose tag the stack used still names them, and
+/// that no service names by that tag.
 fn owned_tags(
     docker: &Docker<'_>,
     tagged: Vec<(String, Vec<String>)>,
-    config: &Value,
+    declared: &BTreeSet<String>,
 ) -> Result<Vec<String>, Keep> {
-    if tagged.is_empty() {
-        return Ok(Vec::new());
-    }
     let mut owned = Vec::new();
     for (id, references) in tagged {
-        if resolves_to(docker, &references, &id)? {
-            owned.push(id);
-        } else {
+        if !resolves_to(docker, &references, &id)? {
             debug!("keeping image {}: its tag names another image", short(&id));
-        }
-    }
-    if owned.is_empty() {
-        return Ok(owned);
-    }
-    let declared = declared_images(docker, config)?;
-    owned.retain(|id| {
-        let keep = declared.contains(id);
-        if keep {
+        } else if references
+            .iter()
+            .any(|reference| declared.contains(reference))
+        {
             debug!(
                 "keeping image {}: a service of the stack names it",
-                short(id)
+                short(&id)
             );
+        } else {
+            owned.push(id);
         }
-        !keep
-    });
+    }
     Ok(owned)
 }
 
@@ -255,19 +274,6 @@ fn resolves_to(docker: &Docker<'_>, references: &[String], id: &str) -> Result<b
         }
     }
     Ok(false)
-}
-
-/// The image IDs that the `image` of the stack's services resolve to.
-fn declared_images(docker: &Docker<'_>, config: &Value) -> Result<HashSet<String>, Keep> {
-    let mut ids = HashSet::new();
-    for reference in service_images(config) {
-        ids.insert(
-            docker
-                .resolve(&reference)
-                .map_err(|err| lookup_failed(&err))?,
-        );
-    }
-    Ok(ids)
 }
 
 fn lookup_failed(err: &anyhow::Error) -> Keep {
@@ -289,8 +295,13 @@ fn service_images(config: &Value) -> BTreeSet<String> {
 /// Keeps every image when a container on the host has an image mount: the
 /// containerd image store does not check those when it removes by ID.
 fn check_mounts(docker: &Docker<'_>) -> Result<(), Keep> {
-    let (ids, out) = docker.inspect_containers(None, MOUNTS_FORMAT)?;
-    if mounts_image(&out, &ids)? {
+    let host_mounts = || {
+        let (ids, out) = docker.inspect_containers(None, MOUNTS_FORMAT)?;
+        mounts_image(&out, &ids)
+    };
+    // A short-lived container can exit between `ps` and `inspect`: try once
+    // more.
+    if host_mounts().or_else(|_| host_mounts())? {
         return Err(Keep::Info(
             "a container on the host has an image mount".to_owned(),
         ));
@@ -321,16 +332,25 @@ fn remove(docker: &Docker<'_>, chosen: &[String]) {
     }
 }
 
-/// What to do with one candidate, from its tags and the stack's references.
+/// What to do with one candidate, from its tags, the stack's references and
+/// the services' `image` values.
 #[derive(Debug, PartialEq, Eq)]
 enum Verdict {
     Remove,
     /// Its only tag may be the stack's own: look up these plain references.
     Lookup(Vec<String>),
-    Keep,
+    /// Keep it, for this reason.
+    Keep(&'static str),
 }
 
-fn verdict(tags: &[String], references: &BTreeSet<String>) -> Verdict {
+fn verdict(tags: &[String], references: &BTreeSet<String>, declared: &BTreeSet<String>) -> Verdict {
+    // An ID, an ID prefix or a digest always names the same image.
+    if references
+        .iter()
+        .any(|reference| !plain_tag(reference) && declared.contains(reference))
+    {
+        return Verdict::Keep("a service of the stack names it");
+    }
     match tags {
         [] => Verdict::Remove,
         [tag] if !tag.contains('@') => {
@@ -340,12 +360,12 @@ fn verdict(tags: &[String], references: &BTreeSet<String>) -> Verdict {
                 .cloned()
                 .collect();
             if plain.is_empty() {
-                Verdict::Keep
+                Verdict::Keep("the stack did not use it by its tag")
             } else {
                 Verdict::Lookup(plain)
             }
         }
-        _ => Verdict::Keep,
+        _ => Verdict::Keep("it has another tag"),
     }
 }
 
@@ -464,8 +484,9 @@ fn parse_tags(out: &str, candidates: &[String]) -> Result<BTreeMap<String, Vec<S
         let (id, json) = line
             .split_once(' ')
             .context("an image line has too few fields")?;
-        let list: Option<Vec<String>> =
-            serde_json::from_str(json).context("an image line has no valid tag list")?;
+        // The parser's error would quote the text, which may be a reference.
+        let list: Option<Vec<String>> = serde_json::from_str(json)
+            .map_err(|_| anyhow!("an image line has no valid tag list"))?;
         ensure!(
             tags.insert(id.to_owned(), list.unwrap_or_default())
                 .is_none(),
@@ -476,16 +497,13 @@ fn parse_tags(out: &str, candidates: &[String]) -> Result<BTreeMap<String, Vec<S
     Ok(tags)
 }
 
-/// Whether every container's working directory is the stack root. Both
-/// sides are made canonical; a path that does not resolve fails.
-fn owned(rows: &[Row], root: &Path) -> bool {
-    let Ok(root) = root.canonicalize() else {
-        return false;
-    };
-    rows.iter().all(|row| {
-        PathBuf::from(&row.working_dir)
-            .canonicalize()
-            .is_ok_and(|dir| dir == root)
+/// The first container whose working directory is not the stack root. Both
+/// sides are made canonical; a path that does not resolve is foreign.
+fn foreign<'r>(rows: &'r [Row], root: &Path) -> Option<&'r Row> {
+    let root = root.canonicalize().ok();
+    rows.iter().find(|row| {
+        let dir = PathBuf::from(&row.working_dir).canonicalize().ok();
+        dir.is_none() || dir != root
     })
 }
 
@@ -547,12 +565,15 @@ mod tests {
             reference: "app".into(),
             working_dir: wd.display().to_string(),
         };
-        assert!(owned(&[row(&root)], &root));
-        assert!(owned(&[row(&root)], &link));
-        assert!(owned(&[row(&link)], &root));
-        assert!(!owned(&[row(dir.path())], &root));
-        assert!(!owned(&[row(Path::new(""))], &root));
-        assert!(!owned(&[row(&dir.path().join("gone"))], &root));
+        assert_eq!(foreign(&[row(&root)], &root), None);
+        assert_eq!(foreign(&[row(&root)], &link), None);
+        assert_eq!(foreign(&[row(&link)], &root), None);
+        for other in [dir.path(), Path::new(""), &dir.path().join("gone")] {
+            let rows = [row(&root), row(other)];
+            assert_eq!(foreign(&rows, &root), Some(&rows[1]), "{}", other.display());
+        }
+        // A stack root that does not resolve owns nothing.
+        assert!(foreign(&[row(&root)], &dir.path().join("gone")).is_some());
     }
 
     fn rows(list: &[(&str, bool, &str)]) -> Vec<Row> {
@@ -623,37 +644,64 @@ mod tests {
 
     #[test]
     fn decides_by_the_tags() {
+        let none = BTreeSet::new();
         // No tag: removed, also when the stack used it by ID.
-        assert_eq!(verdict(&[], &refs(&["example/app:1"])), Verdict::Remove);
-        assert_eq!(verdict(&[], &refs(&["0123"])), Verdict::Remove);
+        assert_eq!(
+            verdict(&[], &refs(&["example/app:1"]), &none),
+            Verdict::Remove
+        );
+        assert_eq!(verdict(&[], &refs(&["0123"]), &none), Verdict::Remove);
         // One tag and a plain reference: look it up.
         assert_eq!(
-            verdict(&tags(&["example/app:1"]), &refs(&["example/app:1"])),
+            verdict(&tags(&["example/app:1"]), &refs(&["example/app:1"]), &none),
             Verdict::Lookup(vec!["example/app:1".into()])
         );
         // One tag, but the stack used a digest pin or an ID: kept.
-        assert_eq!(
-            verdict(
-                &tags(&["example/app:1"]),
-                &refs(&["example/app:1@sha256:aa"])
-            ),
-            Verdict::Keep
-        );
-        assert_eq!(
-            verdict(&tags(&["example/app:rollback"]), &refs(&["01234567"])),
-            Verdict::Keep
-        );
+        for reference in ["example/app:1@sha256:aa", "01234567"] {
+            assert!(
+                matches!(
+                    verdict(&tags(&["example/app:1"]), &refs(&[reference]), &none),
+                    Verdict::Keep(_)
+                ),
+                "{reference}"
+            );
+        }
         // Two tags, or a digest reference among the tags: kept.
         assert_eq!(
             verdict(
                 &tags(&["example/app:1", "example/app:stable"]),
-                &refs(&["example/app:1"])
+                &refs(&["example/app:1"]),
+                &none
             ),
-            Verdict::Keep
+            Verdict::Keep("it has another tag")
         );
         assert_eq!(
-            verdict(&tags(&["example/app@sha256:aa"]), &refs(&["example/app:1"])),
-            Verdict::Keep
+            verdict(
+                &tags(&["example/app@sha256:aa"]),
+                &refs(&["example/app:1"]),
+                &none
+            ),
+            Verdict::Keep("it has another tag")
+        );
+    }
+
+    #[test]
+    fn keeps_what_a_service_names_by_id_or_digest() {
+        let named = Verdict::Keep("a service of the stack names it");
+        for reference in ["sha256:0123", "0123", "example/app@sha256:aa"] {
+            let declared = refs(&[reference]);
+            assert_eq!(verdict(&[], &refs(&[reference]), &declared), named);
+        }
+        // A plain tag can name no untagged image: the update by pull.
+        let declared = refs(&["example/app:1"]);
+        assert_eq!(
+            verdict(&[], &refs(&["example/app:1"]), &declared),
+            Verdict::Remove
+        );
+        // Another service's ID does not keep it.
+        assert_eq!(
+            verdict(&[], &refs(&["0123"]), &refs(&["4567"])),
+            Verdict::Remove
         );
     }
 
@@ -666,7 +714,10 @@ mod tests {
         assert_eq!(parsed[&b], Vec::<String>::new());
         assert!(parse_tags(&format!("{a} []\n"), &[a.clone(), b.clone()]).is_err());
         assert!(parse_tags(&format!("{a} []\n{a} []\n"), std::slice::from_ref(&a)).is_err());
-        assert!(parse_tags(&format!("{a} nope\n"), &[a]).is_err());
+        assert!(parse_tags(&format!("{a} nope\n"), std::slice::from_ref(&a)).is_err());
+        // The error never quotes the text, which may be a reference.
+        let err = parse_tags(&format!("{a} \"example/secret:1\"\n"), &[a]).unwrap_err();
+        assert!(!format!("{err:#}").contains("secret"), "{err:#}");
     }
 
     #[test]

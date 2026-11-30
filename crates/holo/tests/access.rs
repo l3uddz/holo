@@ -33,8 +33,8 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 /// when that exists, and Dockflare's `state.json` with `state-later.json`,
 /// as Dockflare would record the route it applied; `up` then fails with
 /// `up-fails`. The image step lists `image-containers` and `image-inspect`,
-/// which `up` replaces with their `-after` files, finds the tags in
-/// `image-tags`, and `image rm` always fails.
+/// which `up` replaces with their `-after` files, finds the images and
+/// their tags in `image-tags`, and `image rm` always fails.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -44,6 +44,7 @@ case "$*" in
   "ps -a -q --no-trunc") true ;;
   "container inspect"*) cat "$HOLO_TEST_DIR/image-inspect" 2>/dev/null; true ;;
   *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/image-tags" ;;
+  "image ls"*) cut -d' ' -f1 "$HOLO_TEST_DIR/image-tags" 2>/dev/null; true ;;
   "image rm"*) exit 1 ;;
   ps*) case "$*" in *"compose.project=$(cat "$HOLO_TEST_DIR/project")"*) cat "$HOLO_TEST_DIR/running" 2>/dev/null ;; esac; true ;;
   stop*) [ -e "$HOLO_TEST_DIR/stop-fails" ] && exit 1; rm -f "$HOLO_TEST_DIR/running" ;;
