@@ -25,6 +25,18 @@ case "$1" in
       *) : ;;
     esac
     ;;
+  ps)
+    case "$*" in
+      *holo.helper=1*) if [ -f "$FAKE_ROOT/helpers" ]; then cat "$FAKE_ROOT/helpers"; fi ;;
+      *-aq*) if [ -f "$FAKE_ROOT/existing" ]; then cat "$FAKE_ROOT/existing"; fi ;;
+      *) if [ -f "$FAKE_ROOT/running" ]; then cat "$FAKE_ROOT/running"; fi ;;
+    esac
+    ;;
+  inspect) cat "$FAKE_ROOT/inspected" ;;
+  stop|start) : ;;
+  kill)
+    if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
+    ;;
   image) test -f "$FAKE_ROOT/image" ;;
   import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
   run)
@@ -32,7 +44,15 @@ case "$1" in
         echo 'exec /holo: no such file or directory' >&2
         exit 255
     fi
-    while [ "$1" != --entrypoint ]; do shift; done
+    while [ "$1" != --entrypoint ]; do
+        if [ "$1" = --name ]; then name=$2; fi
+        shift
+    done
+    if [ "$FAKE_HANG" = 1 ]; then
+        printf '%s\n' "$$" > "$FAKE_ROOT/$name.pid"
+        touch "$FAKE_ROOT/ready"
+        exec sleep 60
+    fi
     exe=$2
     shift 3
     if [ -n "$FAKE_FAILED_APP" ] && [ "${3##*/}" = "$FAKE_FAILED_APP" ]; then
@@ -396,4 +416,131 @@ fn a_stack_that_does_not_resolve_uses_its_settings_file() {
             .unwrap()
             .contains("labels_unread = true")
     );
+}
+
+fn container_line(
+    fx: &Fixture,
+    id: &str,
+    name: &str,
+    folder: &str,
+    network: &str,
+    stop: &str,
+) -> String {
+    format!(
+        "\"{id}\" \"/{name}\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"{network}\" {stop}\n",
+        fx.path(folder).display(),
+    )
+}
+
+fn stop_fixture() -> Fixture {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("running", "aa\nbb\ncc\ndd\n");
+    let mounts = [
+        container_line(&fx, "aa", "provider", "data/alpha", "bridge", "null"),
+        container_line(&fx, "bb", "dependent", "other", "container:aa", "null"),
+        container_line(&fx, "cc", "live", "data/alpha", "bridge", "\"false\""),
+        container_line(&fx, "dd", "broad", "data", "bridge", "null"),
+    ];
+    fx.write("inspected", &mounts.concat());
+    fx
+}
+
+fn check_stop_order(log: &str) {
+    let stop_dependent = log.find("stop bb\n").unwrap();
+    let stop_provider = log.find("stop aa\n").unwrap();
+    let archive = log.find(" __helper archive ").unwrap();
+    let start_provider = log.find("start aa\n").unwrap();
+    let start_dependent = log.find("start bb\n").unwrap();
+    assert!(stop_dependent < stop_provider && stop_provider < archive);
+    assert!(archive < start_provider && start_provider < start_dependent);
+}
+
+#[test]
+fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
+    let fx = stop_fixture();
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("binds all of data_dir"));
+    let log = fx.log();
+    check_stop_order(&log);
+    assert!(!log.contains("stop cc\n"));
+    assert!(!log.contains("stop dd\n"));
+    assert!(!log.contains(".Config.Env"));
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn a_failed_helper_still_restarts_the_containers() {
+    let fx = stop_fixture();
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    check_stop_order(&fx.log());
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn live_backup_does_not_stop_containers() {
+    let fx = stop_fixture();
+    fx.create().arg("--live").assert().success();
+    let log = fx.log();
+    assert!(!log.lines().any(|line| line.starts_with("inspect --format")));
+    assert!(!log.contains("stop aa"));
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(manifest.contains("mode = \"live\""));
+}
+
+#[test]
+fn a_run_recovers_the_journal_and_sweeps_stale_helpers() {
+    let fx = Fixture::new();
+    fx.write(
+        "config/backup-stopped",
+        "app = 'alpha'\nids = ['aa', 'bb']\n",
+    );
+    fx.write("existing", "bb\n");
+    fx.write("helpers", "1a\n");
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("container aa no longer exists"));
+    let log = fx.log();
+    assert!(!log.contains("start aa"));
+    assert!(log.find("start bb").unwrap() < log.find("kill 1a").unwrap());
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn signals_kill_the_helper_and_restart_the_containers() {
+    for signal in ["-INT", "-TERM"] {
+        let fx = stop_fixture();
+        let mut child = fx
+            .create()
+            .env("FAKE_HANG", "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.path("ready"));
+        assert!(
+            Command::new("kill")
+                .args([signal, &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(child.wait().unwrap().code(), Some(130));
+        check_stop_order(&fx.log());
+        assert!(!fx.path("config/backup-stopped").exists());
+        assert!(fx.run().extension().is_some_and(|ext| ext == "partial"));
+    }
+}
+
+fn wait_for(path: &Path) {
+    for _ in 0..500 {
+        if path.exists() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(path.exists(), "{} did not appear", path.display());
 }

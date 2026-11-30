@@ -8,6 +8,8 @@ mod manifest;
 mod proc;
 mod rules;
 mod run;
+mod signals;
+mod stops;
 mod walk;
 
 use std::path::PathBuf;
@@ -31,6 +33,9 @@ enum BackupCommand {
         /// Services to back up, as name or stack/name. Defaults to every service.
         #[arg(value_name = "ADDRESS")]
         addresses: Vec<String>,
+        /// Read live data without stopping containers or taking a snapshot.
+        #[arg(long)]
+        live: bool,
         /// Exclude a path using a gitignore pattern. Repeat for more patterns.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
@@ -61,9 +66,11 @@ enum HelperCommand {
 /// Returns an error when the requested operation cannot finish.
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
     match &args.command {
-        BackupCommand::Create { addresses, exclude } => {
-            run::create(config, version, addresses, exclude)
-        }
+        BackupCommand::Create {
+            addresses,
+            exclude,
+            live,
+        } => run::create(config, version, addresses, exclude, *live),
     }
 }
 

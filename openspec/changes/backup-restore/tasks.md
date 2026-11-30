@@ -141,13 +141,13 @@ Commit: `feat(backup): exclude and skip by backup.toml, labels and options`
 
 Commit: `feat(backup): stop the containers that write into an app`
 
-- [ ] 7.1 `stops.rs`:
+- [x] 7.1 `stops.rs`:
   - the `docker ps` and `docker inspect` format of D3;
   - writable binds, the `stop` label and namespace dependents;
   - mounts of all of `data_dir`;
   - stop, then start, providers first;
   - the journal with the app name, and its recovery that skips missing IDs.
-- [ ] 7.2 `run.rs` (add `signal-hook` without default features here):
+- [x] 7.2 `run.rs` (add `signal-hook` without default features here):
   - the stop per app as the default, one app at a time, and `--live`;
   - the guard;
   - the `signal_hook::iterator` thread that kills the helpers;

@@ -9,6 +9,7 @@ use holo_log::detail;
 use sha2::{Digest as _, Sha256};
 
 use crate::archive::Stats;
+use crate::signals::Interrupt;
 use crate::{manifest, proc};
 
 const IMAGE: &str = "holo-helper:empty";
@@ -17,6 +18,7 @@ pub(crate) const RESULT_PREFIX: &str = "holo-helper-result ";
 pub(crate) struct Helper<'a> {
     config: &'a Config,
     exe: PathBuf,
+    interrupt: &'a Interrupt,
 }
 
 pub(crate) struct Archived {
@@ -25,11 +27,15 @@ pub(crate) struct Archived {
 }
 
 impl<'a> Helper<'a> {
-    pub(crate) fn prepare(config: &'a Config) -> Result<Self> {
+    pub(crate) fn prepare(config: &'a Config, interrupt: &'a Interrupt) -> Result<Self> {
         let exe = std::env::current_exe()?
             .canonicalize()
             .context("find the holo executable")?;
-        let helper = Self { config, exe };
+        let helper = Self {
+            config,
+            exe,
+            interrupt,
+        };
         helper.ensure_image()?;
         Ok(helper)
     }
@@ -63,7 +69,7 @@ impl<'a> Helper<'a> {
         Ok(())
     }
 
-    fn command(&self, source: &Path, index: usize) -> Result<Command> {
+    fn command(&self, source: &Path, name: &str) -> Result<Command> {
         let mut command = proc::docker(self.config);
         command
             .args([
@@ -87,7 +93,7 @@ impl<'a> Helper<'a> {
                 "holo.helper=1",
                 "--name",
             ])
-            .arg(format!("holo-helper-{}-{index}", std::process::id()))
+            .arg(name)
             .arg("--cap-add")
             .arg("DAC_READ_SEARCH")
             .arg("-v")
@@ -109,8 +115,9 @@ impl<'a> Helper<'a> {
         rules: &[manifest::Rule],
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
-        let mut child = self
-            .command(source, index)?
+        let name = format!("holo-helper-{}-{index}", std::process::id());
+        let mut command = self.command(source, &name)?;
+        command
             .arg("archive")
             .arg(source)
             .arg(workers.to_string())
@@ -121,19 +128,22 @@ impl<'a> Helper<'a> {
             )
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("run the backup helper")?;
+            .stderr(Stdio::piped());
+        let (mut child, _ticket) = self.interrupt.spawn(&name, &mut command)?;
         let stdout = child
             .stdout
             .take()
             .context("the backup helper stdout is missing")?;
         let (output, (sha256, bytes)) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
-                hash_copy(stdout, &file).and_then(|result| {
+                let result = hash_copy(stdout, &file).and_then(|result| {
                     file.sync_all()?;
                     Ok(result)
-                })
+                });
+                if result.is_err() {
+                    let _ = proc::docker_output(self.config, ["kill", &name]);
+                }
+                result
             });
             let output = child.wait_with_output();
             let received = writer
@@ -141,6 +151,7 @@ impl<'a> Helper<'a> {
                 .map_err(|_| anyhow::anyhow!("archive writer failed"))??;
             Ok::<_, anyhow::Error>((output?, received))
         })?;
+        self.interrupt.check()?;
         let stats = result(&output, bytes)?;
         Ok(Archived { sha256, stats })
     }
@@ -222,4 +233,17 @@ fn hex(bytes: &[u8]) -> String {
         let _ = write!(text, "{byte:02x}");
     }
     text
+}
+
+pub(crate) fn sweep(config: &Config) -> Result<()> {
+    let ids = proc::docker_output(config, ["ps", "-q", "--filter", "label=holo.helper=1"])?;
+    for id in ids.split_whitespace() {
+        ensure!(
+            id.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "invalid stale helper ID"
+        );
+        holo_log::note!("removing stale backup helper {id}");
+        proc::docker_output(config, ["kill", id])?;
+    }
+    Ok(())
 }

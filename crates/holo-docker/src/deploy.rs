@@ -374,6 +374,7 @@ impl<'a> Deployment<'a> {
     fn list(&self, args: &[&str]) -> Result<String> {
         let run = |args: &[&str]| {
             compose::command(self.stack, args.iter().copied())
+                .own_group(self.quiet)
                 .envs(&self.env)
                 .output(self.stack.root())
         };
@@ -610,6 +611,7 @@ impl<'a> Deployment<'a> {
     /// logged or printed.
     fn inspect(&self) -> Result<Value> {
         let json = compose::command(self.stack, ["config", "--format", "json"])
+            .own_group(self.quiet)
             .envs(&self.env)
             .output(self.stack.root())?;
         compose::parse_config(&json)
