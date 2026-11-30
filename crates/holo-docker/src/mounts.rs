@@ -1,14 +1,13 @@
 //! Host bind-mount paths that must exist before `docker compose up`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
 use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
-use holo_log::step;
+use holo_log::detail;
 use serde_json::Value;
-use tracing::debug;
 
 /// Bind-mount sources strictly inside `data_dir`, from the resolved
 /// configuration (`docker compose config --format json`).
@@ -32,32 +31,61 @@ pub(crate) fn bind_sources(config: &Value, data_dir: &Path) -> BTreeSet<PathBuf>
 /// umask and a default ACL on the parent may only narrow it.
 const DIR_MODE: u32 = 0o750;
 
-/// Creates missing paths. A missing path whose last component contains a dot
-/// is treated as a file mount, so only its parent is created. Each directory
-/// holo creates, parents included, gets [`DIR_MODE`] from the kernel, so a
-/// setgid bit on its parent still passes on.
-pub(crate) fn ensure(paths: &BTreeSet<PathBuf>) -> Result<()> {
-    for path in paths {
-        // Anything already there (file, dir, socket, symlink) is left alone.
-        if fs::symlink_metadata(path).is_ok() {
-            debug!("exists: {}", path.display());
-            continue;
-        }
-        let dir = if looks_like_file(path) {
-            path.parent().unwrap_or(path)
+/// How many paths [`ensure`] created, and how many existed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Report {
+    pub(crate) created: usize,
+    pub(crate) existed: usize,
+}
+
+/// Creates missing paths, and lists each path it checked as a detail line:
+/// `created <dir>` or `exists  <path>`. A missing path whose last component
+/// contains a dot is treated as a file mount, so only its parent is
+/// created. Each directory holo creates, parents included, gets
+/// [`DIR_MODE`] from the kernel, so a setgid bit on its parent still passes
+/// on.
+pub(crate) fn ensure(sources: &BTreeSet<PathBuf>) -> Result<Report> {
+    let mut report = Report::default();
+    for (path, exists) in checks(sources) {
+        if exists {
+            detail!("exists  {}", path.display());
+            report.existed += 1;
         } else {
-            path
-        };
-        if !dir.is_dir() {
-            step!("creating {}", dir.display());
-            DirBuilder::new()
-                .recursive(true)
-                .mode(DIR_MODE)
-                .create(dir)
-                .with_context(|| format!("failed to create {}", dir.display()))?;
+            create(&path)?;
+            detail!("created {}", path.display());
+            report.created += 1;
         }
     }
-    Ok(())
+    Ok(report)
+}
+
+/// Each path to check, once, in byte order, with whether it exists: a
+/// source that is already there (file, dir, socket, symlink), else the
+/// directory it needs. Every path is looked at before holo creates any, so
+/// a parent created for one source never shows as existing for another.
+fn checks(sources: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, bool> {
+    let mut checks = BTreeMap::new();
+    for source in sources {
+        if fs::symlink_metadata(source).is_ok() {
+            checks.insert(source.clone(), true);
+            continue;
+        }
+        let dir = if looks_like_file(source) {
+            source.parent().unwrap_or(source)
+        } else {
+            source
+        };
+        checks.insert(dir.to_path_buf(), dir.is_dir());
+    }
+    checks
+}
+
+fn create(dir: &Path) -> Result<()> {
+    DirBuilder::new()
+        .recursive(true)
+        .mode(DIR_MODE)
+        .create(dir)
+        .with_context(|| format!("failed to create {}", dir.display()))
 }
 
 fn looks_like_file(path: &Path) -> bool {
@@ -155,6 +183,52 @@ mod tests {
         ensure(&BTreeSet::from([dir.clone()])).unwrap();
         assert_eq!(mode(&dir) & 0o2000, 0o2000, "{:o}", mode(&dir));
         assert_eq!(mode(&dir) & 0o027, 0, "{:o}", mode(&dir));
+    }
+
+    #[test]
+    fn reports_each_path_once() {
+        let tmp = TempDir::new().unwrap();
+        let existing = tmp.path().join("db");
+        fs::create_dir(&existing).unwrap();
+        let file = tmp.path().join("db/app.conf");
+        fs::write(&file, "").unwrap();
+        let sources = BTreeSet::from([
+            tmp.path().join("app/config"),
+            existing.clone(),
+            file,
+            tmp.path().join("db/other.conf"),
+        ]);
+        // `db` is the existing dir, and the dir of the missing file.
+        assert_eq!(
+            ensure(&sources).unwrap(),
+            Report {
+                created: 1,
+                existed: 2
+            }
+        );
+    }
+
+    #[test]
+    fn a_parent_made_for_one_source_is_created_not_existing() {
+        let tmp = TempDir::new().unwrap();
+        // `app/a.conf` sorts before `app/config`, whose parent is `app`.
+        let sources =
+            BTreeSet::from([tmp.path().join("app/a.conf"), tmp.path().join("app/config")]);
+        assert_eq!(
+            ensure(&sources).unwrap(),
+            Report {
+                created: 2,
+                existed: 0
+            }
+        );
+        let sources = BTreeSet::from([tmp.path().join("b/config"), tmp.path().join("b/z.conf")]);
+        assert_eq!(
+            ensure(&sources).unwrap(),
+            Report {
+                created: 2,
+                existed: 0
+            }
+        );
     }
 
     #[test]
