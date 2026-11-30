@@ -94,7 +94,10 @@ impl Target {
 
 fn all_registered(config: &Config) -> Result<Vec<Selected>> {
     if config.stacks().is_empty() {
-        bail!("no stacks are registered; add one with `holo stack add <dir>`");
+        bail!(
+            "no stacks are registered; create one with `holo stack new <name>` or register one \
+             with `holo stack add <dir>`"
+        );
     }
     config
         .stacks()
@@ -119,7 +122,8 @@ fn registered(config: &Config, name: &str) -> Result<Selected> {
 fn registered_hint(config: &Config) -> String {
     let names: Vec<&str> = config.stacks().keys().map(String::as_str).collect();
     if names.is_empty() {
-        "register stacks with `holo stack add <dir>`".to_owned()
+        "create a stack with `holo stack new <name>` or register one with `holo stack add <dir>`"
+            .to_owned()
     } else {
         format!(
             "use --stack <name> or --all (registered: {})",

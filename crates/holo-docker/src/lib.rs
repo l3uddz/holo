@@ -177,9 +177,7 @@ pub fn run(args: &DockerArgs, config: &Config) -> Result<()> {
     let selected = args.target.resolve(config, &cwd)?;
 
     match &args.command {
-        DockerCommand::Up => each(selected, |stack| {
-            Deployment::new(stack, config).with_dns().up()
-        }),
+        DockerCommand::Up => each(selected, |stack| up(stack, config)),
         DockerCommand::Down => each(selected, |stack| {
             Deployment::new(stack, config).with_dns().down()
         }),
@@ -398,6 +396,21 @@ fn single(selected: Vec<Selected>) -> Result<Stack> {
 
 /// Runs `step` for each stack in turn, opening each when its turn comes and
 /// stopping at the first failure.
+/// Deploys `stack`. A stack with no services yet, such as a new one, has
+/// nothing to start: Compose would refuse it, and `--all` would stop there.
+/// An empty directory, such as a mount point that is down, is no such
+/// stack, so `up` still fails there.
+fn up(stack: &Stack, config: &Config) -> Result<()> {
+    if stack.has_group_dir() && !stack.has_base_file() && stack.services()?.is_empty() {
+        note!(
+            "the stack has no services, so nothing starts; `holo docker down` stops the \
+             containers of removed services"
+        );
+        return Ok(());
+    }
+    Deployment::new(stack, config).with_dns().up()
+}
+
 fn each(selected: Vec<Selected>, step: impl Fn(&Stack) -> Result<()>) -> Result<()> {
     let several = selected.len() > 1;
     for stack in selected {

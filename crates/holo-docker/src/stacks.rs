@@ -1,13 +1,14 @@
 //! `holo stack`: register Docker stacks so commands can target them by name.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
-use holo_log::done;
+use holo_log::{done, note};
 use tracing::debug;
 
 use crate::stack::{Group, SERVICE_FILE, Stack, clean, logical_cwd};
@@ -96,9 +97,9 @@ fn dir_name(path: &Path) -> String {
 }
 
 /// The service directory names of the stack at `path`, read strictly. A
-/// stack that is missing, has an entry holo cannot read, or has neither a
-/// service nor a base `compose.yml`, such as an empty mount point, cannot
-/// be read. A directory in `core` or `app` counts also without its
+/// stack that is missing, has an entry holo cannot read, or has no service,
+/// no group directory and no base `compose.yml`, such as an empty mount
+/// point, cannot be read. A directory in `core` or `app` counts also without its
 /// `compose.yml`, such as one that is being restored.
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let stack = Stack::locate(Some(path), path).map_err(drop)?;
@@ -114,7 +115,7 @@ pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
     readable_services(stack)?;
     let mut unfinished = BTreeSet::new();
     for (name, dir) in group_dirs(stack.root()).ok()? {
-        if !std::fs::exists(dir.join(SERVICE_FILE)).ok()? {
+        if !fs::exists(dir.join(SERVICE_FILE)).ok()? {
             unfinished.insert(name);
         }
     }
@@ -126,7 +127,7 @@ pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
 fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
     let mut names = Vec::new();
     for group in Group::ALL {
-        let entries = match std::fs::read_dir(root.join(group.as_str())) {
+        let entries = match fs::read_dir(root.join(group.as_str())) {
             Ok(entries) => entries,
             Err(err)
                 if matches!(
@@ -144,7 +145,7 @@ fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
             let path = entry.path();
             // Follows a link, so a link whose target cannot be read, such
             // as one on a mount that is down, is an error.
-            if !name.starts_with('.') && std::fs::metadata(&path).map_err(drop)?.is_dir() {
+            if !name.starts_with('.') && fs::metadata(&path).map_err(drop)?.is_dir() {
                 names.push((name, path));
             }
         }
@@ -153,10 +154,11 @@ fn group_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
 }
 
 /// The service directory names of `stack`, or `None` when it cannot be read
-/// strictly or is empty.
+/// strictly or is not a stack, such as an empty mount point. A new stack
+/// with only its group directories has none.
 pub(crate) fn readable_services(stack: &Stack) -> Option<Vec<String>> {
     let services = stack.services_strictly().ok()?;
-    if services.is_empty() && !stack.has_base_file() {
+    if services.is_empty() && !stack.is_stack() {
         return None;
     }
     Some(
@@ -176,9 +178,15 @@ pub struct StackArgs {
 
 #[derive(Debug, Subcommand)]
 enum StackCommand {
+    /// Create a stack in `stacks_dir` and register it
+    New {
+        /// Name of the stack and of its folder: lowercase letters, digits,
+        /// '-' and '_'
+        name: String,
+    },
     /// Register a stack directory
     Add {
-        /// Stack directory
+        /// A stack's name in `stacks_dir`, or a path such as `./media`
         #[arg(default_value = ".")]
         dir: PathBuf,
         /// Name to register it as [default: the directory name]
@@ -202,18 +210,128 @@ enum StackCommand {
 /// taken or unknown, or the config file cannot be saved.
 pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
     match &args.command {
+        StackCommand::New { name } => new_stack(&mut config, name),
         StackCommand::Add { dir, name } => add(&mut config, dir, name.as_deref()),
         StackCommand::Ls => list(&config),
         StackCommand::Rm { name } => remove(&mut config, name),
     }
 }
 
-fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
-    let stack = Stack::locate(Some(&clean(&logical_cwd()?.join(dir))), dir)?;
+/// The error when `stacks_dir` has no value.
+const NO_STACKS_DIR: &str = "stacks_dir has no value because HOME is not set; set it with `holo config set stacks_dir <dir>`";
+
+/// Creates the stack `name` in `stacks_dir`, with empty group directories,
+/// and registers it. It never uses an existing path, and leaves no stack
+/// directory behind when it fails.
+fn new_stack(config: &mut Config, name: &str) -> Result<()> {
+    check_new_name(name)?;
+    let home = config.stacks_dir().context(NO_STACKS_DIR)?;
+    check_free(config, name)?;
+    let path = home.join(name);
+    fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
+    let created = create_stack_dirs(&path, name)?;
+    if let Err(err) = config.add_stack(name, &path) {
+        remove_created(&created);
+        return Err(err);
+    }
+    done!(
+        "created and registered stack `{name}` at {}",
+        path.display()
+    );
+    note!("add a service with `holo docker new app <service> --image <image> --stack {name}`");
+    Ok(())
+}
+
+/// A new stack's name is its directory name, and so its Compose project:
+/// Compose takes it unchanged only when it has lowercase letters, digits,
+/// `-` and `_`, and starts with a letter or digit.
+fn check_new_name(name: &str) -> Result<()> {
+    let allowed = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let mut chars = name.chars();
     ensure!(
-        stack.has_base_file() || !stack.services()?.is_empty(),
-        "{} is not a stack: it has no core/<service>/compose.yml, app/<service>/compose.yml \
-         or compose.yml",
+        chars.next().is_some_and(allowed) && chars.all(|c| allowed(c) || matches!(c, '-' | '_')),
+        "stack name `{name}` must start with a lowercase letter or digit and use only lowercase \
+         letters, digits, '-' and '_'"
+    );
+    Ok(())
+}
+
+/// Checks the registry before anything is created; registering checks
+/// again under the lock.
+fn check_free(config: &Config, name: &str) -> Result<()> {
+    ensure!(
+        !config.stacks().contains_key(name),
+        "a stack named `{name}` is already registered"
+    );
+    if let Some((other, path)) = config
+        .stacks()
+        .iter()
+        .find(|(_, path)| path.file_name().is_some_and(|file| file == name))
+    {
+        bail!(
+            "stack `{other}` ({}) is already Compose project `{name}`; choose another name",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Creates `path` and its group directories, and returns them in the
+/// order they were made. `path` must not exist yet, not even as a link.
+fn create_stack_dirs(path: &Path, name: &str) -> Result<Vec<PathBuf>> {
+    fs::create_dir(path).map_err(|err| match err.kind() {
+        io::ErrorKind::AlreadyExists => anyhow!(
+            "{} already exists; to register a stack that is there, run `holo stack add {name}`",
+            path.display()
+        ),
+        _ => anyhow!(err).context(format!("failed to create {}", path.display())),
+    })?;
+    let mut created = vec![path.to_path_buf()];
+    for group in Group::ALL {
+        let dir = path.join(group.as_str());
+        if let Err(err) = fs::create_dir(&dir) {
+            remove_created(&created);
+            return Err(err).with_context(|| format!("failed to create {}", dir.display()));
+        }
+        created.push(dir);
+    }
+    Ok(created)
+}
+
+/// Removes the empty directories that `holo stack new` created, newest
+/// first. Never removes anything else, so a directory that is no longer
+/// empty stays.
+fn remove_created(created: &[PathBuf]) {
+    for dir in created.iter().rev() {
+        if let Err(err) = fs::remove_dir(dir) {
+            debug!("could not remove {}: {err}", dir.display());
+        }
+    }
+}
+
+/// The directory `holo stack add <dir>` means: a bare name, without `/`
+/// and not `.` or `..`, is a stack in `stacks_dir`, and anything else a
+/// path from the current directory.
+fn add_target(config: &Config, dir: &Path) -> Result<PathBuf> {
+    let Some(name) = bare_name(dir) else {
+        return Ok(clean(&logical_cwd()?.join(dir)));
+    };
+    let home = config
+        .stacks_dir()
+        .with_context(|| format!("{NO_STACKS_DIR}, or give a path such as `./{name}`"))?;
+    Ok(home.join(name))
+}
+
+fn bare_name(dir: &Path) -> Option<&str> {
+    dir.to_str()
+        .filter(|dir| !dir.is_empty() && !dir.contains('/') && !matches!(*dir, "." | ".."))
+}
+
+fn add(config: &mut Config, dir: &Path, name: Option<&str>) -> Result<()> {
+    let stack = Stack::locate(Some(&add_target(config, dir)?), dir)?;
+    ensure!(
+        stack.is_stack(),
+        "{} is not a stack: it has no core/ or app/ folder and no compose.yml",
         stack.root().display()
     );
 
@@ -383,6 +501,123 @@ mod tests {
         let tmp = tree(&["s/app/web"]);
         std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app/plex")).unwrap();
         assert_eq!(unfinished_services(&located(&tmp, "s")), None);
+    }
+
+    #[test]
+    fn a_new_stack_with_only_group_directories_is_readable() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("s/app")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "s")), Some(Vec::new()));
+        assert_eq!(
+            unfinished_services(&located(&tmp, "s")),
+            Some(BTreeSet::new())
+        );
+        // An empty root, such as a mount point that is down, is not.
+        fs::create_dir_all(tmp.path().join("empty")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "empty")), None);
+    }
+
+    #[test]
+    fn a_group_directory_link_to_nothing_is_not_a_stack() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir_all(tmp.path().join("s")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("s/app")).unwrap();
+        assert_eq!(readable_services(&located(&tmp, "s")), None);
+    }
+
+    #[test]
+    fn registry_reads_a_new_stack_as_one_without_services() {
+        let tmp = tree(&["here/app/web"]);
+        fs::create_dir_all(tmp.path().join("media/core")).unwrap();
+        fs::create_dir_all(tmp.path().join("media/app")).unwrap();
+        let config = config_with(&tmp, &[("here", "here"), ("media", "media")]);
+        let found = registry(&config, &located(&tmp, "here"), "here");
+        assert_eq!(found.elsewhere, Ok(BTreeMap::new()));
+    }
+
+    #[test]
+    fn a_new_stack_name_is_a_compose_project_name() {
+        for ok in ["media", "edge-1", "0x", "a_b"] {
+            assert!(check_new_name(ok).is_ok(), "{ok}");
+        }
+        for bad in ["", "Media", "-media", "_media", "a.b", "a b", "a/b", "é"] {
+            assert!(check_new_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_a_bare_name_is_read_from_stacks_dir() {
+        for name in ["base", "media.old"] {
+            assert_eq!(bare_name(Path::new(name)), Some(name));
+        }
+        for path in [".", "..", "./base", "base/", "/srv/base", "../base", ""] {
+            assert_eq!(bare_name(Path::new(path)), None, "{path}");
+        }
+    }
+
+    #[test]
+    fn stack_dirs_are_new_and_a_failed_registration_removes_them() {
+        let tmp = tree(&["one/media/app/web"]);
+        let path = tmp.path().join("home/media");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let created = create_stack_dirs(&path, "media").unwrap();
+        assert_eq!(created, [path.clone(), path.join("core"), path.join("app")]);
+        // Another stack with the directory name won the race.
+        let mut config = config_with(&tmp, &[("media", "one/media")]);
+        assert!(config.add_stack("other", &path).is_err());
+        remove_created(&created);
+        assert!(!path.exists());
+        assert!(path.parent().unwrap().is_dir());
+    }
+
+    #[test]
+    fn new_stack_removes_its_folders_when_another_command_registered_the_name() {
+        let tmp = tree(&["srv/media/app/web"]);
+        let home = tmp.path().join("home");
+        let mut first = config_with(&tmp, &[]);
+        first
+            .set(holo_config::Key::StacksDir, home.to_str().unwrap())
+            .unwrap();
+        // Another holo registers `media` after the first loaded its config.
+        let mut second = config_with(&tmp, &[]);
+        second
+            .add_stack("media", &tmp.path().join("srv/media"))
+            .unwrap();
+        let err = new_stack(&mut first, "media").unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Compose project `media`"),
+            "{err:#}"
+        );
+        assert!(!home.join("media").exists());
+        assert!(home.is_dir());
+    }
+
+    #[test]
+    fn stack_dirs_never_take_an_existing_path() {
+        let tmp = TempDir::new().unwrap();
+        fs::create_dir(tmp.path().join("dir")).unwrap();
+        fs::write(tmp.path().join("file"), "").unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("gone"), tmp.path().join("link")).unwrap();
+        for name in ["dir", "file", "link"] {
+            let err = create_stack_dirs(&tmp.path().join(name), name).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("already exists"),
+                "{name}: {err:#}"
+            );
+        }
+        assert!(!tmp.path().join("gone").exists());
+        assert!(!tmp.path().join("dir/core").exists());
+    }
+
+    #[test]
+    fn removing_created_dirs_keeps_one_that_is_no_longer_empty() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("media");
+        let created = create_stack_dirs(&path, "media").unwrap();
+        fs::write(path.join("app/notes"), "").unwrap();
+        remove_created(&created);
+        assert!(path.join("app/notes").is_file());
+        assert!(!path.join("core").exists());
     }
 
     #[test]

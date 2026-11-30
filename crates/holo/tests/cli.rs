@@ -716,7 +716,10 @@ fn docker_finds_the_stack_from_a_service_dir_or_dir_flag() {
         .args(["docker", "ls"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no stack found"));
+        .stderr(predicate::str::contains("no stack found"))
+        .stderr(predicate::str::contains(
+            "create a stack with `holo stack new <name>` or register one with `holo stack add <dir>`",
+        ));
     fx.holo()
         .current_dir(fx.tmp.path())
         .args(["docker", "--dir", "stack", "ls"])
@@ -919,6 +922,43 @@ fn docker_receives_preferences_and_environment_overrides_them() {
         fx.read("docker.env")
             .contains("HOLO_PUBLIC_DOMAIN=override.test\n")
     );
+}
+
+#[test]
+fn stacks_dir_defaults_to_holo_in_the_home_folder() {
+    let fx = Fixture::new();
+    let home = fx.path("home");
+    let default = format!("{}/holo", home.display());
+    fx.holo()
+        .env("HOME", &home)
+        .arg("config")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(format!(
+            "stacks_dir               HOLO_STACKS_DIR               {default} (default)"
+        )));
+    fx.holo()
+        .env("HOME", &home)
+        .args(["docker", "config"])
+        .assert()
+        .success();
+    assert!(
+        fx.read("docker.env")
+            .contains(&format!("HOLO_STACKS_DIR={default}\n"))
+    );
+    // Without HOME it has no value, and nothing fails.
+    fx.holo()
+        .args(["config", "get", "stacks_dir"])
+        .assert()
+        .failure();
+    fx.holo()
+        .env("HOME", &home)
+        .args(["config", "set", "stacks_dir", "stacks"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "stacks_dir must be an absolute path",
+        ));
 }
 
 #[test]
@@ -1251,6 +1291,14 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .failure()
         .stderr(predicate::str::contains("is not a stack"));
 
+    // A new stack with only its group folders counts.
+    fs::create_dir_all(fx.path("media/app")).unwrap();
+    fx.holo()
+        .args(["stack", "add", "../media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("registered stack `media`"));
+
     fx.holo().args(["stack", "rm", "second"]).assert().success();
     fx.holo()
         .args(["stack", "rm", "second"])
@@ -1393,6 +1441,186 @@ fn up_all_stops_at_a_moved_stack_after_earlier_stacks() {
     assert!(fx.path("other/compose.auto.yml").is_file());
 }
 
+/// `holo` with `HOME` set to `home` in the fixture.
+fn holo_at_home(fx: &Fixture) -> Command {
+    let mut cmd = fx.holo();
+    cmd.env("HOME", fx.path("home"));
+    cmd
+}
+
+#[test]
+fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
+    let fx = Fixture::new();
+    let root = fx.path("home/holo/media");
+    holo_at_home(&fx)
+        .args(["stack", "new", "media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "created and registered stack `media` at {}",
+            root.display()
+        )))
+        .stderr(predicate::str::contains(
+            "holo docker new app <service> --image <image> --stack media",
+        ));
+    assert!(root.join("core").is_dir() && root.join("app").is_dir());
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("media  {}\n", root.display()));
+    holo_at_home(&fx)
+        .args(["docker", "new", "app", "web", "--image", "example/web"])
+        .args(["--stack", "media"])
+        .assert()
+        .success();
+    assert!(root.join("app/web/compose.yml").is_file());
+
+    // An explicit stacks_dir wins over HOME.
+    fx.set("stacks_dir", &fx.path("srv").display().to_string());
+    holo_at_home(&fx)
+        .args(["stack", "new", "edge"])
+        .assert()
+        .success();
+    assert!(fx.path("srv/edge/app").is_dir());
+}
+
+#[test]
+fn stack_new_refuses_and_leaves_nothing_behind() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("home/holo/dir")).unwrap();
+    fx.write("home/holo/file", "");
+    std::os::unix::fs::symlink(fx.path("gone"), fx.path("home/holo/link")).unwrap();
+    for name in ["dir", "file", "link"] {
+        holo_at_home(&fx)
+            .args(["stack", "new", name])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("already exists"))
+            .stderr(predicate::str::contains(format!("holo stack add {name}")));
+    }
+    assert!(!fx.path("gone").exists());
+    assert!(!fx.path("home/holo/dir/core").exists());
+
+    // The fixture's stack, at stack/, is Compose project `stack`.
+    fx.holo()
+        .args(["stack", "add", ".", "--name", "media"])
+        .assert()
+        .success();
+    let refused = [
+        ("media", "a stack named `media` is already registered"),
+        ("stack", "is already Compose project `stack`"),
+        ("Media", "must start with a lowercase letter or digit"),
+    ];
+    for (name, error) in refused {
+        holo_at_home(&fx)
+            .args(["stack", "new", name])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(error));
+        assert!(!fx.path("home/holo").join(name).exists(), "{name}");
+    }
+    fx.holo()
+        .args(["stack", "new", "web"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "set it with `holo config set stacks_dir <dir>`",
+        ));
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("media  {}\n", fx.path("stack").display()));
+}
+
+#[test]
+fn stack_add_reads_a_bare_name_from_stacks_dir() {
+    let fx = Fixture::new();
+    fx.write("home/holo/base/core/web/compose.yml", "services: {}\n");
+    fx.write("stack/../base/app/db/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["stack", "add", "base"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("or give a path such as `./base`"));
+    holo_at_home(&fx)
+        .args(["stack", "add", "base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("base  {}\n", fx.path("home/holo/base").display()));
+    holo_at_home(&fx)
+        .args(["stack", "rm", "base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "add", "../base"])
+        .assert()
+        .success();
+    holo_at_home(&fx)
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("base  {}\n", fx.path("base").display()));
+}
+
+#[test]
+fn up_skips_a_stack_with_no_services_and_all_goes_on() {
+    let fx = Fixture::new();
+    for group in ["core", "app"] {
+        fs::create_dir_all(fx.path("media").join(group)).unwrap();
+    }
+    for dir in ["../media", "."] {
+        fx.holo().args(["stack", "add", dir]).assert().success();
+    }
+    fx.holo()
+        .args(["docker", "ls", "--stack", "media"])
+        .assert()
+        .success()
+        .stdout("");
+    fx.holo()
+        .args(["docker", "up", "--stack", "media"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("the stack has no services"));
+    assert!(!fx.path("docker.log").exists());
+    assert!(!fx.path("media/compose.auto.yml").exists());
+
+    fx.holo()
+        .args(["docker", "up", "--all"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("the stack has no services"));
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
+#[test]
+fn up_does_not_skip_an_empty_directory() {
+    let fx = Fixture::new();
+    fs::create_dir_all(fx.path("empty")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "--dir", "../empty"])
+        .assert()
+        .stderr(predicate::str::contains("the stack has no services").not());
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
+#[test]
+fn up_still_runs_compose_when_every_service_is_disabled() {
+    let fx = Fixture::new();
+    fx.write("off/app/web/compose.yml", "services: {}\n");
+    fx.write("off/app/web/.disabled", "");
+    fx.holo()
+        .args(["docker", "up", "--dir", "../off"])
+        .assert()
+        .success();
+    assert!(fx.read("docker.log").contains("up -d --remove-orphans"));
+}
+
 #[test]
 fn stacks_with_the_same_directory_name_cannot_both_register() {
     let fx = Fixture::new();
@@ -1420,7 +1648,10 @@ fn all_without_registered_stacks_explains_how_to_add_one() {
         .args(["docker", "up", "--all"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no stacks are registered"));
+        .stderr(predicate::str::contains(
+            "no stacks are registered; create one with `holo stack new <name>` or register one \
+             with `holo stack add <dir>`",
+        ));
     fx.holo()
         .args(["docker", "--all", "disable", "redis"])
         .assert()
@@ -1470,7 +1701,9 @@ fn a_bad_dir_is_reported_without_registry_hints() {
         .args(["docker", "ls"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("use --dir, or register stacks"));
+        .stderr(predicate::str::contains(
+            "use --dir, or create a stack with `holo stack new <name>`",
+        ));
 }
 
 /// A fixture whose fake `docker` resolves `services` as the configuration,

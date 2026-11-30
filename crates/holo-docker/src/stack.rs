@@ -108,6 +108,21 @@ impl Stack {
         self.root.join(BASE_FILE).is_file()
     }
 
+    /// Whether the root has a `core/` or `app/` directory, following links.
+    /// A new stack has them before it has any service.
+    pub(crate) fn has_group_dir(&self) -> bool {
+        Group::ALL
+            .iter()
+            .any(|group| self.root.join(group.as_str()).is_dir())
+    }
+
+    /// Whether the root is a stack: it has a group directory, which every
+    /// service lives in, or a base `compose.yml`. An empty directory, such
+    /// as a mount point whose mount is not up, is not.
+    pub(crate) fn is_stack(&self) -> bool {
+        self.has_group_dir() || self.has_base_file()
+    }
+
     /// All services: `core` before `app`, each sorted by the byte order of
     /// their Compose path.
     pub(crate) fn services(&self) -> Result<Vec<Service>> {

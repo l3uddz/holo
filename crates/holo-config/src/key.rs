@@ -13,6 +13,8 @@ use clap::builder::PossibleValue;
 pub enum Key {
     /// Host directory for persistent app data.
     DataDir,
+    /// Directory in which `holo stack new` creates stacks.
+    StacksDir,
     /// Docker network that stack containers join.
     DockerNetwork,
     /// Public DNS domain for service hostnames.
@@ -47,8 +49,9 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 16] = [
+    pub const ALL: [Self; 17] = [
         Self::DataDir,
+        Self::StacksDir,
         Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
@@ -71,6 +74,7 @@ impl Key {
     pub fn name(self) -> &'static str {
         match self {
             Self::DataDir => "data_dir",
+            Self::StacksDir => "stacks_dir",
             Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
@@ -92,6 +96,7 @@ impl Key {
     fn description(self) -> &'static str {
         match self {
             Self::DataDir => "Host directory for persistent app data",
+            Self::StacksDir => "Directory in which holo stack new creates stacks",
             Self::DockerNetwork => "Docker network that stack containers join",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
@@ -150,19 +155,7 @@ impl Key {
             "{name} cannot contain whitespace"
         );
         match self {
-            Self::DataDir => {
-                let path = Path::new(value);
-                ensure!(path.is_absolute(), "{name} must be an absolute path");
-                ensure!(
-                    path.parent().is_some(),
-                    "{name} cannot be the filesystem root"
-                );
-                ensure!(
-                    path.components()
-                        .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-                    "{name} cannot contain `..`"
-                );
-            }
+            Self::DataDir | Self::StacksDir => check_host_dir(name, value)?,
             Self::AutohealLabel => {
                 ensure!(
                     is_simple_name(value),
@@ -200,6 +193,23 @@ impl Key {
         }
         Ok(())
     }
+}
+
+/// Checks a host directory: absolute, not the filesystem root, and
+/// without `.` or `..`.
+fn check_host_dir(name: &str, value: &str) -> Result<()> {
+    let path = Path::new(value);
+    ensure!(path.is_absolute(), "{name} must be an absolute path");
+    ensure!(
+        path.parent().is_some(),
+        "{name} cannot be the filesystem root"
+    );
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
+        "{name} cannot contain `..`"
+    );
+    Ok(())
 }
 
 /// Docker network and stack names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
@@ -249,9 +259,17 @@ mod tests {
     }
 
     #[test]
+    fn stacks_dir_has_no_static_default() {
+        assert_eq!(Key::StacksDir.env_var(), "HOLO_STACKS_DIR");
+        // Its default comes from `HOME`, so the config computes it.
+        assert_eq!(Key::StacksDir.default_value(), None);
+    }
+
+    #[test]
     fn validates_values() {
         let valid = [
             (Key::DataDir, "/srv/data"),
+            (Key::StacksDir, "/home/alice/holo"),
             (Key::DockerNetwork, "cloud_flared.net-1"),
             (Key::PublicIp, "203.0.113.7"),
             (Key::LanIp, "fd00::1"),
@@ -275,6 +293,9 @@ mod tests {
             (Key::DockerNetwork, "-net"),
             (Key::DockerNetwork, "net:x"),
             (Key::DataDir, "/opt/.."),
+            (Key::StacksDir, "stacks"),
+            (Key::StacksDir, "/"),
+            (Key::StacksDir, "/home/a b/holo"),
             (Key::PublicIp, "nope"),
             (Key::PublicDomain, "bad_domain.com"),
             (Key::PublicDomain, "a..b"),
