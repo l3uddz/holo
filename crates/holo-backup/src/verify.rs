@@ -194,3 +194,41 @@ pub(crate) fn free_space(path: &Path) -> Result<u64> {
         }
     }
 }
+
+/// Formats a byte count in binary units with one decimal, such as
+/// `38.2 GiB`, or in bytes below 1 KiB.
+pub(crate) fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let bytes = u128::from(bytes);
+    let mut unit = 1024_u128;
+    let mut names = UNITS.iter().peekable();
+    loop {
+        let tenths = (bytes * 10 + unit / 2) / unit;
+        let name = names.next().copied().unwrap_or("TiB");
+        // Rounding up to 1024.0 moves on to the next unit.
+        if tenths < 10240 || names.peek().is_none() {
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+        unit *= 1024;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::size;
+
+    #[test]
+    fn sizes_use_binary_units_with_one_decimal() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size(1536), "1.5 KiB");
+        assert_eq!(size(1024 * 1024 - 1), "1.0 MiB");
+        assert_eq!(size(41_016_316_723), "38.2 GiB");
+        assert_eq!(size(5 << 40), "5.0 TiB");
+        assert_eq!(size(u64::MAX), "16777216.0 TiB");
+    }
+}

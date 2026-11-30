@@ -853,7 +853,12 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         cmd.assert()
             .success()
             .stdout("")
-            .stderr(predicate::str::contains("bytes free"))
+            .stderr(
+                predicate::str::is_match(
+                    r"\d+\.\d (KiB|MiB|GiB|TiB) free at \S+/backups \(created by the run\)",
+                )
+                .unwrap(),
+            )
             .stderr(predicate::str::contains("exclude cache from --exclude"))
             .stderr(predicate::str::contains(if snapshot {
                 "would take one read-only btrfs snapshot"
@@ -874,6 +879,22 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         assert!(!fx.path("backups").exists());
         assert!(!fx.path("btrfs.log").exists());
     }
+}
+
+#[test]
+fn backup_dry_run_says_nothing_of_creating_an_existing_backup_dir() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::create_dir(fx.path("backups")).unwrap();
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "free at {}\n",
+            fx.path("backups").display()
+        )))
+        .stderr(predicate::str::contains("created by the run").not());
 }
 
 fn backed_up() -> Fixture {
@@ -998,12 +1019,9 @@ fn restore_refuses_when_the_data_dir_has_too_little_space() {
     let end = start + input[start..].find('\n').unwrap();
     input.replace_range(start..end, "9223372036854775807");
     fs::write(path, input).unwrap();
-    restore(&fx)
-        .arg("alpha")
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains("need 9223372036854775807 bytes"))
-        .stderr(predicate::str::contains("bytes free"));
+    restore(&fx).arg("alpha").assert().code(1).stderr(
+        predicate::str::is_match(r"need 8388608\.0 TiB, \d+\.\d (KiB|MiB|GiB|TiB) free").unwrap(),
+    );
     assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 

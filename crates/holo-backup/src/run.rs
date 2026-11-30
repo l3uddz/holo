@@ -314,11 +314,7 @@ fn preview(
     let mut manifest = Manifest::new(config, version, manifest::now()?);
     let apps = plan.resolve(config, &mut manifest)?;
     let snapshot = preview_mode(host, live);
-    note!(
-        "{} bytes free at {}",
-        verify::free_space(base)?,
-        base.display()
-    );
+    note_free_space(base)?;
     let jobs = apps
         .iter()
         .map(|app| {
@@ -350,6 +346,20 @@ fn preview(
         }
     }
     Ok(preview_status(&manifest))
+}
+
+fn note_free_space(base: &Path) -> Result<()> {
+    let created = if base.exists() {
+        ""
+    } else {
+        " (created by the run)"
+    };
+    note!(
+        "{} free at {}{created}",
+        verify::size(verify::free_space(base)?),
+        base.display()
+    );
+    Ok(())
 }
 
 fn report_kept(names: &[String]) {

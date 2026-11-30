@@ -320,8 +320,10 @@ fn plan_apps(
     let free = verify::free_space(data)?;
     ensure!(
         free >= needed,
-        "not enough free space in data_dir {}: need {needed} bytes, {free} bytes free",
-        data.display()
+        "not enough free space in data_dir {}: need {}, {} free",
+        data.display(),
+        verify::size(needed),
+        verify::size(free)
     );
     Ok(apps)
 }
