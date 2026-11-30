@@ -97,10 +97,41 @@ fn dir_name(path: &Path) -> String {
 /// The service directory names of the stack at `path`, read strictly. A
 /// stack that is missing, has an entry holo cannot read, or has neither a
 /// service nor a base `compose.yml`, such as an empty mount point, cannot
-/// be read.
+/// be read. A directory in `core` or `app` counts also without its
+/// `compose.yml`, such as one that is being restored.
 fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let stack = Stack::locate(Some(path), path).map_err(drop)?;
-    readable_services(&stack).ok_or(())
+    let mut names = readable_services(&stack).ok_or(())?;
+    names.extend(group_dirs(stack.root())?);
+    Ok(names)
+}
+
+/// The names of the visible directories in the group directories of the
+/// stack at `root`. Any entry that cannot be read is an error.
+fn group_dirs(root: &Path) -> Result<Vec<String>, ()> {
+    let mut names = Vec::new();
+    for group in Group::ALL {
+        let entries = match std::fs::read_dir(root.join(group.as_str())) {
+            Ok(entries) => entries,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                continue;
+            }
+            Err(_) => return Err(()),
+        };
+        for entry in entries {
+            let entry = entry.map_err(drop)?;
+            let name = entry.file_name().into_string().map_err(drop)?;
+            if !name.starts_with('.') && entry.path().is_dir() {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
 }
 
 /// The service directory names of `stack`, or `None` when it cannot be read
@@ -303,6 +334,17 @@ mod tests {
         // A link named after another registered stack.
         std::os::unix::fs::symlink(tmp.path().join("here"), tmp.path().join("other/link")).unwrap();
         assert!(registry(&config, &located(&tmp, "other/link"), "link").clash);
+    }
+
+    #[test]
+    fn a_service_directory_without_its_file_still_counts_elsewhere() {
+        let tmp = tree(&["here/app/web", "there/app/db"]);
+        fs::create_dir_all(tmp.path().join("there/app/plex")).unwrap();
+        fs::create_dir_all(tmp.path().join("there/app/.hidden")).unwrap();
+        let config = config_with(&tmp, &[("here", "here"), ("there", "there")]);
+        let found = registry(&config, &located(&tmp, "here"), "here");
+        let names: Vec<String> = found.elsewhere.unwrap().into_keys().collect();
+        assert_eq!(names, ["db", "plex"]);
     }
 
     #[test]
