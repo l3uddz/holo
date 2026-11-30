@@ -16,14 +16,14 @@ Cargo workspace; run commands from the repository root.
   `src/save.rs` saves either file through a new temporary file.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the stacks a command acts on (`--dir`, `--stack`, `--all`), `stacks.rs` is
-  the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates in `templates/`,
+  the `holo stack` registry command, `scaffold.rs` is `holo docker new`, with its built-in templates (`dockflare`, `caddy` and `autoheal`) in `templates/`,
   `managed.rs` reads and checks the managed files those
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
   `stack.rs` finds a stack and its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `images.rs` removes the images that `up` replaced,
   `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` labels override, `ingress.rs` plans tunnel routes (Dockflare
+  `holo.*` and autoheal labels override, `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` labels), attaches containers
   labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
   direct network, and writes `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
@@ -126,7 +126,11 @@ reconciles, which `dns.rs` relies on for a switch between Caddy and the
 tunnel. A change of the Caddy template's image must recheck, against that
 version's source, the Docker calls of caddy-docker-proxy against the socket
 proxy's allow-list, its label matcher for `CADDY_DOCKER_LABEL_PREFIX`, and
-how `CADDY_ADMIN: "off"` loads the configuration.
+how `CADDY_ADMIN: "off"` loads the configuration. A change of the autoheal
+template's digest must recheck the Docker API calls in `docker-entrypoint`
+on autoheal's `main` against the socket proxy's allow-list, and how
+`DOCKER_SOCK` takes a TCP address. The image names no source revision, and
+the repository rebuilds `latest` from `main` every night.
 
 ## Specs
 

@@ -40,10 +40,10 @@ Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`
 
 ## 5. Documentation — `docs(docker): describe autoheal support`
 
-- [ ] 5.1 README:
+- [x] 5.1 README:
   - the `autoheal_label` row in the preferences table;
   - a short "Autoheal" section: the template; the preference, and that setting, unsetting or renaming it recreates the containers on the next `up`; opting a service out, and a helper service with `--compose-service`; and that only containers with a healthcheck are restarted.
-- [ ] 5.2 AGENTS.md:
+- [x] 5.2 AGENTS.md:
   - in "Compatibility", a change of the autoheal template's digest must recheck the Docker API calls in `docker-entrypoint` on autoheal's `main` against the proxy's allow-list, and how `DOCKER_SOCK` takes a TCP address. The image names no source revision, and the repository rebuilds `latest` from `main` every night;
   - mention the autoheal template in the layout.
 

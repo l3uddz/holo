@@ -143,6 +143,7 @@ holo config path
 | `direct_network` | `HOLO_DIRECT_NETWORK` | `holo_direct` | Docker network that direct services and Caddy share |
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
+| `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](#autoheal-holo-docker-new---template-autoheal) |
 
 Values are validated when set. Every command that holo runs (`docker` and
 plugins) receives them as the variables above. A non-empty variable that is
@@ -256,7 +257,8 @@ or `--stack <name>` / `--all` for registered stacks (see below).
   `docker ps --filter label=holo.stack=mystack`. The labels cover every
   service Compose resolves, including those behind any profile; if they
   cannot be listed, holo warns and continues without labels. Stack directory
-  names must be UTF-8.
+  names must be UTF-8. While `autoheal_label` is set, services also get
+  that label, set to `true` (see [Autoheal](#autoheal-holo-docker-new---template-autoheal)).
 - **Base file.** A `compose.yml` in the stack root is optional. When present it
   is loaded first (`-f compose.yml -f compose.auto.yml`), so it can add shared
   settings while the generated network still applies. It must not configure
@@ -323,8 +325,10 @@ holo docker override web --env TZ=UTC --unset-label holo.port
   holo creates the file when it is missing.
 - holo changes only the lines of those entries, and keeps every other line,
   comments included. Entries go under the Compose service whose name is the
-  service directory's name. To change another one, such as
-  `<name>-cloudflared` of the Dockflare template, use the editor.
+  service directory's name. To change another one in the same directory,
+  such as `<name>-redis` of the Dockflare template, add
+  `--compose-service <name>`. A name the stack doesn't define fails the
+  check, and holo puts the file back.
 - **An unset removes only holo's entry.** A label or variable that the
   service's `compose.yml` sets stays. To change it, set it to another value,
   or reset it in the editor with `!reset`.
@@ -1157,6 +1161,37 @@ need a hand-written override or tunnel rule:
   advice of version 2. holo now plans no route from them, because the
   template's own `dockflare.*` labels win, but it still puts Dockflare on
   `tunnel_network`. Remove both, and use the UI route above.
+
+### Autoheal: `holo docker new --template autoheal`
+
+Docker restarts a container when it exits, but not when its healthcheck
+says `unhealthy`. [autoheal](https://github.com/willfarrell/docker-autoheal)
+does that, for containers that carry its label.
+
+```sh
+holo docker new core autoheal --template autoheal
+holo config set autoheal_label autoheal
+holo docker up
+```
+
+- **The label.** While `autoheal_label` is set, holo gives every service of
+  every stack the label `<autoheal_label>: "true"` when it deploys. Setting,
+  unsetting or renaming the preference changes every service, so the next
+  `holo docker up` of each stack recreates its containers.
+- **Opting out.** A service that sets the label itself keeps its own value:
+  `holo docker override web --label autoheal=false`. For a helper service of
+  a template, name it:
+  `holo docker override dockflare --compose-service dockflare-redis --label autoheal=false`.
+- **Only containers with a healthcheck** are ever restarted. holo does not
+  check which services have one.
+- **The template** runs autoheal as `65534:65534`, read-only and without
+  capabilities. It reaches Docker only through a socket proxy that allows
+  two calls: the container list and a restart. So it can restart any
+  container on the host, but read or change nothing else. Both sit on an
+  internal network with no way out, so webhook notifications need a network
+  of your own in `compose.local.yml`.
+- autoheal publishes no versioned image, so the template pins `latest` by
+  its digest, and a template update moves it.
 
 ### Several stacks: `holo stack`
 
