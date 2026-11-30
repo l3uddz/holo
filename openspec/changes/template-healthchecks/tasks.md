@@ -2,9 +2,9 @@
 
 ## 1. Templates — `feat(docker): add healthchecks to the template services`
 
-- [ ] 1.1 Add the healthchecks and flags of design §1 to `crates/holo-docker/src/templates/dockflare.yml`, `caddy.yml` (its socket proxy only) and `autoheal.yml`. Raise the versions to 5, 3 and 2, and pin the new hashes in `template_versions_match_their_text`.
-- [ ] 1.2 Tests in `scaffold.rs` (design §4), and update the tests in `crates/holo/tests/cli.rs` that name a template version.
-- [ ] 1.3 A read-only `docker compose config` of each rendered template, in a throwaway directory with a unique name. Run nothing else.
+- [x] 1.1 Add the healthchecks and flags of design §1 to `crates/holo-docker/src/templates/dockflare.yml`, `caddy.yml` (its socket proxy only) and `autoheal.yml`. Raise the versions to 5, 3 and 2, and pin the new hashes in `template_versions_match_their_text`.
+- [x] 1.2 Tests in `scaffold.rs` (design §4), and update the tests in `crates/holo/tests/cli.rs` that name a template version.
+- [x] 1.3 A read-only `docker compose config` of each rendered template, in a throwaway directory with a unique name. Run nothing else.
 
 Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`.
 
