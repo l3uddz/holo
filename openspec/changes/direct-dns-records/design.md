@@ -75,7 +75,7 @@ Each list request sends one filter only, so that Cloudflare's default for combin
   - it carries a controller label;
   - it is behind a Compose profile that is not active.
 
-Holo deletes records only when it read the kept set successfully, and only when that output has a `services` object. When the read fails, or `services` is missing or is not an object, holo deletes nothing for that run and warns. Compose always prints `services`, also as `{}` for a stack whose services are all disabled, so such a stack has an empty kept set, and its candidates are deleted. When the active configuration cannot be read, holo skips DNS completely, as it skips the host checks. The deployment keeps that outcome apart from a configuration that it read and that has no routes. Only the second one lets holo delete records.
+Holo deletes records only when it read the kept set successfully, and only when that output has a `services` object. When the read fails, or `services` is missing or is not an object, holo deletes nothing for that run. It warns when the stack has marked records, else it logs at `debug`, because `--profile *` fails for some stacks with an incomplete template service behind a profile. Compose always prints `services`, also as `{}` for a stack whose services are all disabled, so such a stack has an empty kept set, and its candidates are deleted. When the active configuration cannot be read, holo skips DNS completely, as it skips the host checks. The deployment keeps that outcome apart from a configuration that it read and that has no routes. Only the second one lets holo delete records.
 
 "The stack has direct services" means that the kept set, or the active configuration's direct routes, is not empty.
 
@@ -107,19 +107,19 @@ Holo lists the records whose comment starts with `holo: stack=<stack> service=` 
 
 1. its comment is exactly this stack's marker, for a service name that is a DNS label;
 2. that service is not in the kept set;
-3. no other registered stack has a service directory of that name, so that a service that moved to another stack on this host keeps its record. When holo cannot read the services of every registered stack, it deletes nothing;
+3. no other registered stack has a service directory of that name, so that a service that moved to another stack on this host keeps its record. Holo reads each other registered stack strictly: its directory must exist and every entry must be readable. When one cannot be read, holo deletes nothing and warns once;
 4. its type is `A` or `AAAA`, and it is not proxied;
 5. its name equals `<service>.<public_domain>`, ignoring ASCII case;
 6. its content is `public_ip`, compared as an IP address.
 
 Two more checks apply before any delete:
 
-- **Duplicate stack names.** When another registered stack has the same directory name, holo cannot tell their records apart. It creates and deletes nothing for the stack, and warns once.
+- **Duplicate stack names.** The registry refuses two stacks with one directory name, but a stack run with `--dir` that is not registered can share its directory name with a registered one. Then holo cannot tell their records apart. It creates and deletes nothing for the unregistered stack, and warns once.
 - **Read again before each delete.** Right before a delete, holo reads the record again by its ID (`GET …/dns_records/<id>`) and checks rules 1, 4, 5, and 6 once more. A record that changed in the meantime stays. Cloudflare has no conditional delete, so this narrows the race but cannot close it.
 
 After the delete, holo logs `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route`.
 
-When a record fails rule 3, holo keeps it and logs `info`. When it fails rule 4, 5, or 6, holo keeps it and logs at `debug` only: another host may run a stack with the same name, and its records point at its own address.
+When a record fails rule 3, holo keeps it and logs `info`. When the read again shows a change, holo keeps the record and logs `info` that it changed. When it fails rule 4, 5, or 6, holo keeps it and logs at `debug` only: another host may run a stack with the same name, and its records point at its own address.
 
 Holo never deletes a record that it did not mark for this stack, and never changes a record's type, name, or content.
 
@@ -130,13 +130,13 @@ When a service moves from stack `a` to stack `b` on this host, its record still 
 - `a` keeps it, because of rule 3;
 - `b` sees a record that points here, and creates nothing.
 
-Holo never changes the marker. `a` deletes the record only once no other registered stack has a service directory of that name.
+Holo never changes the marker. `a` deletes the record only once no other registered stack has a service directory of that name. Holo names stacks by their directory name here, never by the name they are registered under.
 
-When `b` later switches the service to a tunnel route, `a`'s record blocks Dockflare. Holo then warns, as described under "Switching". The user deletes the record by hand, then restarts the service. Rule 3 compares service directory names with Compose service names. A directory that holds services with other names, such as a template with several services, does not protect their records.
+When `b` later switches the service to a tunnel route, `a`'s record blocks Dockflare. Holo then warns, as described under "Switching". The user deletes the record by hand, then restarts the service. Rule 3 compares service directory names with Compose service names. A directory that holds services with other names, such as a template with several services, does not protect their records. When such a service moves and `a` runs first, `a` deletes the record and `b` creates a new one: the name is gone for a moment, and resolvers may cache that.
 
 ### Switching between Caddy and Dockflare
 
-- **Direct to tunnel.** The service now has another `holo.ingress`, or its own `dockflare.*` labels, and its record is a candidate. Dockflare creates its `CNAME` when the new container starts, so holo deletes every candidate whose service is in the active configuration right before `docker compose up -d`. Holo logs `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route; Dockflare creates its record when <service> starts`.
+- **Direct to tunnel.** The service now has another `holo.ingress`, or its own `dockflare.*` labels, and its record is a candidate. Dockflare creates its `CNAME` when the new container starts, so holo deletes every candidate whose service is in the active configuration right before `docker compose up -d`. Holo logs `info`: `deleted DNS record <hostname> of <service>, which is no longer a direct route; if <service> is not recreated, restart it or start a reconciliation in Dockflare`.
   - If the delete fails, holo warns that Dockflare cannot create its record while this one exists, and tells the user to delete it, then restart `<service>` or start a reconciliation in Dockflare.
   - If `up -d` fails after the delete, the next successful `up` starts the new container, and Dockflare creates its record then.
 - **Tunnel to direct.** The service now has `holo.ingress: direct`. Its name may still hold Dockflare's `CNAME`. Holo never changes that record: it may belong to a rule that holo cannot see, such as one added by hand in Dockflare, a path rule, or another host on the same tunnel. Holo warns with the hint described under "Creating", and creates its record on the first `up` after the `CNAME` is gone. A direct route has no Cloudflare Access, and the README says so.
@@ -146,11 +146,13 @@ When `b` later switches the service to a tunnel route, `a`'s record blocks Dockf
   - a record that changed between the phases;
   - a delete that failed or ran out of time.
 
+  A service with its own `dockflare.*` labels gets no tunnel route from holo, so holo does not know its hostname and does not check it, as with own `holo.caddy` labels. The README states this limit.
+
 ### Order
 
 `up` has three DNS phases:
 
-1. **After the host checks and the networks, before the GHCR login.** Holo reads the kept set, creates the records of names that have none, and lists the records at the tunnel routes' names. Caddy can then get its certificate as soon as it starts.
+1. **After the host checks and the networks, before the GHCR login.** Holo reads the kept set (`--profile *`), creates the records of names that have none, and lists the records at the tunnel routes' names. Caddy can then get its certificate as soon as it starts.
 2. **After `pull`, right before `up -d`.** Holo deletes the candidates whose service is in the active configuration. These are the switches to a tunnel route, and services that are no longer routed. Then it warns about blocked tunnel routes.
 3. **After `up -d` succeeds.** Holo deletes the other candidates: removed and disabled services.
 
@@ -168,6 +170,7 @@ If a step fails, holo runs no later DNS phase. A failed login or pull leaves eve
 Limits, which the README states:
 
 - Two hosts behind one public address, with stacks of the same directory name, can delete each other's records.
+- Two hosts behind one public address, with stacks of the same directory name, also see each other's records as their own on a switch to the tunnel.
 - A renamed stack directory, a changed `public_ip`, or a changed `public_domain` leaves the old records for the user to delete.
 - Dockflare overwrites any `CNAME` at the name of a tunnel route, including one that points at another host's tunnel.
 
@@ -206,12 +209,12 @@ Secrets:
   - `ingress.rs`: a pass that returns the services labelled `holo.ingress: direct`, and `Plan` access to the tunnel routes and their hostnames.
   - New `dns_plan.rs`, pure. From these inputs:
     - the marker, the routes, the kept set, the active services;
-    - the other registered stacks' names and service directory names;
+    - for each other registered stack, the file name of its path and its service directory names, or that it could not be read;
     - `public_domain`, `public_ip`, and the listed records;
 
     it returns the records to create, the records to delete in phases 2 and 3, the tunnel routes to check, and the log lines. All rules above live here and have unit tests.
   - New `dns.rs`: the gate, the deadline per phase, the client calls in the order above, and the logs. It turns every error into a warning.
-  - `deploy.rs`: a DNS mode that only the `up` and `down` commands set, the `--profile *` read of the kept set, and the hooks described in "Order".
+  - `deploy.rs`: a DNS mode that is off in `Deployment::new` and that only the `up` and `down` commands turn on, the `--profile *` read of the kept set, and the hooks described in "Order".
 - The Caddy template and `caddy_next_steps`: step 3 says that holo creates the records when `public_ip` is set and the token has `Zone: DNS: Edit`, and how to create them by hand otherwise. The template goes to version 2, with a new pinned hash.
 
 Each function keeps a cognitive complexity below 10, returns `anyhow` errors with context, and never panics.

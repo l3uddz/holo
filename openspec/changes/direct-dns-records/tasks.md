@@ -36,7 +36,7 @@
   - case, another stack, and another host;
   - a `.cfargotunnel.com` `CNAME`, another `CNAME`, and a `TXT`;
   - a moved service, a registered stack that cannot be read, and a moved service in a directory of another name;
-  - duplicate stack names, for creates and deletes;
+  - an unregistered stack that shares its directory name with a registered one, for creates and deletes;
   - an IPv6 address, and the other address family;
   - a proxied record, and a marker over 100 characters;
   - a service part that is not a DNS label, and a stack name with other characters.
@@ -68,7 +68,13 @@
   - no request without `public_ip` or a token, from `config`, from `access`, or after a failed `config --format json`;
   - no delete after a failed `pull`, and none after a failed `--profile *` read on `down`;
   - a slow fake `pull` that does not use up a phase's deadline;
-  - duplicate stack directory names;
+  - `up -d` that fails after a delete in phase 2;
+  - a delete in phase 2 that fails, with the Dockflare warning;
+  - a record that changes before the read again;
+  - a failed `--profile *` read with and without marked records;
+  - a registered stack whose directory is missing;
+  - a stack registered under a name other than its directory name;
+  - a stack run with `--dir` that shares its directory name with a registered stack;
   - a 403 at `debug` for a stack with tunnel routes only;
   - an inactive profile that keeps its record;
   - `up --all` with a service that moved between two stacks, in both orders;

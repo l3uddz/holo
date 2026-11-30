@@ -115,7 +115,7 @@ When the record that points elsewhere is a `CNAME` to a `.cfargotunnel.com` name
 
 ### Requirement: Direct services
 
-A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL warn and delete no record. When the active configuration cannot be read, holo SHALL create and delete no record.
+A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL delete no record, and warn when the stack has marked records. When the active configuration cannot be read, holo SHALL create and delete no record.
 
 #### Scenario: Route skipped for a bad port
 
@@ -269,7 +269,7 @@ A failed Cloudflare request SHALL give a warning that names the step, and holo S
 
 ### Requirement: DNS records of several stacks
 
-holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service that another registered stack has SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. When another registered stack has the same directory name, holo SHALL warn and create and delete no record for the stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
+holo SHALL read all records at a route's name to decide what to create, and delete only records with its own stack's marker. A record of a service that another registered stack has SHALL stay, with an `info` line, and holo SHALL delete nothing when it cannot read every registered stack. `holo docker up --all` and `down --all` SHALL handle each stack's records on their own.
 
 #### Scenario: Service moved to another stack
 
@@ -283,14 +283,18 @@ holo SHALL read all records at a route's name to decide what to create, and dele
 - **WHEN** the user runs `holo docker up` for `b`
 - **THEN** holo keeps the record, and warns that it blocks Dockflare's `CNAME`
 
-#### Scenario: Two stacks with one directory name
-
-- **GIVEN** the registered stacks `/srv/one/media` and `/srv/two/media`, and a record with the marker of `media` for a removed service
-- **WHEN** the user runs `holo docker up --all`
-- **THEN** holo warns that two stacks have the name `media`, and creates and deletes no record for them
-
 #### Scenario: Same stack name on two hosts
 
 - **GIVEN** a record with the marker of the stack `media` for `plex`, pointing at another host's address, and this host's stack `media` has no service `plex`
 - **WHEN** the user runs `holo docker up` on this host
 - **THEN** holo keeps the record
+
+### Requirement: A stack that shares a registered name
+
+When a stack that is not registered has the directory name of a registered stack, holo SHALL warn and create and delete no record for it.
+
+#### Scenario: Two stacks with one directory name
+
+- **GIVEN** the registered stack `/srv/one/media`, and a record with the marker of `media` for a removed service
+- **WHEN** the user runs `holo docker up --dir /srv/two/media`, a stack that is not registered
+- **THEN** holo warns that another stack has the name `media`, and creates and deletes no record

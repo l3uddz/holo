@@ -10,7 +10,7 @@ This is the second half of issue #6. The first half, `direct-routes`, wired the 
 
 - **`holo docker up` creates missing records.** For each direct route that holo wires, `up` creates a DNS-only `A` record (or `AAAA`, for an IPv6 `public_ip`) from `<service>.<public_domain>` to `public_ip`, unless a `CNAME` or a record of that type already holds the name. holo marks each record it creates with the comment `holo: stack=<stack> service=<service>`.
 - **Switching between Caddy and Dockflare.**
-  - Direct to tunnel: `up` deletes holo's record right before it starts the containers, so Dockflare can create its `CNAME` when the container starts. Dockflare tries that only once.
+  - Direct to tunnel: `up` deletes holo's record right before it starts the containers, so Dockflare can create its `CNAME` when the container starts. Dockflare does not retry until its next reconciliation.
   - Tunnel to direct: holo never changes Dockflare's `CNAME`, because it may belong to a rule that holo cannot see. `up` warns that the name still points at the tunnel, and says to delete the rule in Dockflare or wait for its grace period (8 hours by default). The first `up` after that creates the record.
   - A tunnel route whose name still holds an `A` or `AAAA` record that holo will not delete, such as one made by hand, gets a warning: Dockflare cannot create its `CNAME` until that record goes.
 - **`holo docker up` and `down` delete records they no longer need.** A record is deleted only when all of these hold:

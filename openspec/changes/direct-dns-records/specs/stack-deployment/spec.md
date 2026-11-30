@@ -29,7 +29,8 @@
 
 - **GIVEN** a stack with a direct route, a stored token, and `public_ip` set
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo also runs `docker compose … --profile * config --format json` after step 3, and creates the record before step 6
+- **THEN** holo runs `docker compose … --profile * config --format json` after the `docker network` commands
+- **AND** holo creates the record before `docker compose … pull`
 
 ### Requirement: Host checks are optional on up
 
