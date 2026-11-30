@@ -379,6 +379,7 @@ dependencies = [
  "flate2",
  "holo-config",
  "holo-docker",
+ "holo-log",
  "holo-update",
  "predicates",
  "serde_json",
@@ -386,7 +387,6 @@ dependencies = [
  "tar",
  "tempfile",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]
@@ -408,6 +408,7 @@ version = "0.5.2"
 dependencies = [
  "anyhow",
  "clap",
+ "holo-log",
  "rpassword",
  "rustix",
  "tempfile",
@@ -424,6 +425,7 @@ dependencies = [
  "dotenvy",
  "holo-cloudflare",
  "holo-config",
+ "holo-log",
  "rustix",
  "serde_json",
  "sha2",
@@ -443,6 +445,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-log"
+version = "0.5.2"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "holo-update"
 version = "0.5.2"
 dependencies = [
@@ -452,6 +462,7 @@ dependencies = [
  "holo-config",
  "holo-docker",
  "holo-http",
+ "holo-log",
  "serde_json",
  "sha2",
  "tar",

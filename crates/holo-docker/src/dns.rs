@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use holo_cloudflare::{ApiError, Client, NewRecord, Record};
 use holo_config::{Config, Key};
+use holo_log::{done, note};
 use serde_json::Value;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::dns_plan::{self, Candidate, Facts, Level, Line, Outcome, Ownership, Phase};
 use crate::ingress::{self, Kind, Plan, Services};
@@ -42,7 +43,7 @@ pub(crate) fn gate(config: &Config, stack: &Stack, routes: bool) -> Option<Ready
         Err(line) => {
             let line = match line.level {
                 Level::Warn => line,
-                _ if routes => Line::info(line.text),
+                _ if routes => Line::note(line.text),
                 _ => Line::debug(line.text),
             };
             emit(&line);
@@ -229,7 +230,7 @@ impl Session {
             comment: &marker,
         };
         match self.client.create_record(&self.zone, &record) {
-            Ok(_) => info!("created DNS record {hostname} for {service}"),
+            Ok(_) => done!("created DNS record {hostname} for {service}"),
             Err(err) => warn!("{service}: could not create the DNS record {hostname}: {err:#}"),
         }
     }
@@ -402,7 +403,8 @@ fn failure(step: &str, err: &anyhow::Error, has_direct: bool) -> Line {
 fn emit(line: &Line) {
     match line.level {
         Level::Debug => debug!("{}", line.text),
-        Level::Info => info!("{}", line.text),
+        Level::Note => note!("{}", line.text),
+        Level::Done => done!("{}", line.text),
         Level::Warn => warn!("{}", line.text),
     }
 }

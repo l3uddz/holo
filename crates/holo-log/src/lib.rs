@@ -1,0 +1,286 @@
+//! How holo shows its messages on stderr.
+//!
+//! At the default level and with `-q`, each line starts with an icon for its
+//! kind: `→` a step that starts, `✓` a step that finished, `·` a note, `!` a
+//! warning and `✗` an error. A detail has no icon and is indented. Only the
+//! icon is coloured, and only when stderr is a terminal and `NO_COLOR` is
+//! unset or empty. `-v` and `-vv` keep the detailed format, with timestamps,
+//! targets and level names.
+//!
+//! Messages pick their kind with [`step!`], [`done!`], [`note!`] and
+//! [`detail!`], which log at `info` with a `kind` field. Warnings and errors
+//! keep `warn!` and `error!`.
+
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
+use std::io::{self, IsTerminal as _};
+
+use tracing::field::{Field, Visit};
+use tracing::level_filters::LevelFilter;
+use tracing::{Event, Level, Subscriber};
+use tracing_subscriber::fmt::format::Writer;
+use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
+use tracing_subscriber::registry::LookupSpan;
+
+#[doc(hidden)]
+pub mod __private {
+    pub use tracing;
+}
+
+/// Logs a step that starts, such as `pulling images`. Takes the arguments
+/// of `tracing::info!`.
+#[macro_export]
+macro_rules! step {
+    ($($arg:tt)+) => {
+        $crate::__private::tracing::event!(
+            $crate::__private::tracing::Level::INFO, kind = "step", $($arg)+
+        )
+    };
+}
+
+/// Logs a step that finished, such as `stack is up`.
+#[macro_export]
+macro_rules! done {
+    ($($arg:tt)+) => {
+        $crate::__private::tracing::event!(
+            $crate::__private::tracing::Level::INFO, kind = "done", $($arg)+
+        )
+    };
+}
+
+/// Logs a note: information, a skipped step, or nothing to do.
+#[macro_export]
+macro_rules! note {
+    ($($arg:tt)+) => {
+        $crate::__private::tracing::event!(
+            $crate::__private::tracing::Level::INFO, kind = "note", $($arg)+
+        )
+    };
+}
+
+/// Logs a detail of the line before it, such as one item of a list.
+#[macro_export]
+macro_rules! detail {
+    ($($arg:tt)+) => {
+        $crate::__private::tracing::event!(
+            $crate::__private::tracing::Level::INFO, kind = "detail", $($arg)+
+        )
+    };
+}
+
+/// Sends holo's logs to stderr at `level`: with icons at `info` and below,
+/// in the detailed format at `debug` and `trace`.
+pub fn init(level: LevelFilter) {
+    let colour = colour(io::stderr().is_terminal(), std::env::var_os("NO_COLOR"));
+    let builder = tracing_subscriber::fmt()
+        .with_max_level(level)
+        .with_writer(io::stderr)
+        .with_ansi(colour);
+    if level >= LevelFilter::DEBUG {
+        builder.init();
+    } else {
+        builder.event_format(Icons { colour }).init();
+    }
+}
+
+/// Whether to colour: only on a terminal, and only when `NO_COLOR` is unset
+/// or empty (no-color.org).
+#[must_use]
+pub fn colour(is_terminal: bool, no_color: Option<OsString>) -> bool {
+    is_terminal && no_color.is_none_or(|value| value.is_empty())
+}
+
+/// The event format of the default level: an icon, then the message.
+#[derive(Debug, Clone, Copy)]
+pub struct Icons {
+    /// Whether the icon is coloured.
+    pub colour: bool,
+}
+
+impl<S, N> FormatEvent<S, N> for Icons
+where
+    S: Subscriber + for<'a> LookupSpan<'a>,
+    N: for<'a> FormatFields<'a> + 'static,
+{
+    fn format_event(
+        &self,
+        _ctx: &FmtContext<'_, S, N>,
+        mut writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let mark = Mark::of(*event.metadata().level(), fields.kind.as_deref());
+        writeln!(
+            writer,
+            "{}{}{}",
+            mark.prefix(self.colour),
+            fields.message,
+            fields.rest
+        )
+    }
+}
+
+/// What a line starts with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mark {
+    Step,
+    Done,
+    Note,
+    Detail,
+    Warning,
+    Error,
+}
+
+impl Mark {
+    fn of(level: Level, kind: Option<&str>) -> Self {
+        match level {
+            Level::ERROR => Self::Error,
+            Level::WARN => Self::Warning,
+            _ => match kind {
+                Some("step") => Self::Step,
+                Some("done") => Self::Done,
+                Some("detail") => Self::Detail,
+                _ => Self::Note,
+            },
+        }
+    }
+
+    /// The icon and the ANSI colour of the mark.
+    fn icon(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Step => ("→", "\x1b[36m"),
+            Self::Done => ("✓", "\x1b[32m"),
+            Self::Note => ("·", "\x1b[2m"),
+            Self::Detail => ("", ""),
+            Self::Warning => ("!", "\x1b[33m"),
+            Self::Error => ("✗", "\x1b[31m"),
+        }
+    }
+
+    /// The text before the message: the icon and a space, or the indent of
+    /// a detail.
+    fn prefix(self, colour: bool) -> String {
+        match (self.icon(), colour) {
+            (("", _), _) => "    ".to_owned(),
+            ((icon, code), true) => format!("{code}{icon}\x1b[0m "),
+            ((icon, _), false) => format!("{icon} "),
+        }
+    }
+}
+
+/// The fields of one event: its kind, its message, and any other fields
+/// as ` key=value`.
+#[derive(Debug, Default)]
+struct Fields {
+    kind: Option<String>,
+    message: String,
+    rest: String,
+}
+
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "kind" => self.kind = Some(value.to_owned()),
+            "message" => self.message.push_str(value),
+            name => {
+                let _ = write!(self.rest, " {name}={value:?}");
+            }
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+        match field.name() {
+            "message" => {
+                let _ = write!(self.message, "{value:?}");
+            }
+            name => {
+                let _ = write!(self.rest, " {name}={value:?}");
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tracing::{error, warn};
+
+    /// Logs through [`Icons`] into a buffer, and returns what it wrote.
+    fn logged(colour: bool, log: impl FnOnce()) -> String {
+        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let writer = Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || Buffer(Arc::clone(&writer)))
+            .event_format(Icons { colour })
+            .finish();
+        tracing::subscriber::with_default(subscriber, log);
+        let bytes = buffer.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Buffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn every_kind() {
+        step!("pulling images");
+        done!("stack is up");
+        note!("skipping {}", "login");
+        detail!("1. run `holo docker up`");
+        tracing::event!(Level::INFO, "no kind");
+        warn!("keeping the images");
+        error!("`docker compose up -d` failed");
+    }
+
+    #[test]
+    fn each_kind_has_its_icon() {
+        assert_eq!(
+            logged(false, every_kind),
+            "→ pulling images\n\
+             ✓ stack is up\n\
+             · skipping login\n\
+             \x20   1. run `holo docker up`\n\
+             · no kind\n\
+             ! keeping the images\n\
+             ✗ `docker compose up -d` failed\n"
+        );
+    }
+
+    #[test]
+    fn colour_paints_only_the_icon() {
+        assert_eq!(
+            logged(true, every_kind),
+            "\x1b[36m→\x1b[0m pulling images\n\
+             \x1b[32m✓\x1b[0m stack is up\n\
+             \x1b[2m·\x1b[0m skipping login\n\
+             \x20   1. run `holo docker up`\n\
+             \x1b[2m·\x1b[0m no kind\n\
+             \x1b[33m!\x1b[0m keeping the images\n\
+             \x1b[31m✗\x1b[0m `docker compose up -d` failed\n"
+        );
+    }
+
+    #[test]
+    fn other_fields_follow_the_message() {
+        let text = logged(false, || done!(count = 2, name = "redis", "pulled"));
+        assert_eq!(text, "✓ pulled count=2 name=\"redis\"\n");
+    }
+
+    #[test]
+    fn colour_needs_a_terminal_and_no_no_color() {
+        assert!(colour(true, None));
+        assert!(colour(true, Some(OsString::new())));
+        assert!(!colour(true, Some(OsString::from("1"))));
+        assert!(!colour(false, None));
+    }
+}

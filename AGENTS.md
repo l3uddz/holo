@@ -40,7 +40,10 @@ Cargo workspace; run commands from the repository root.
   `state.json` for `--group`, `dns.rs` creates and deletes the DNS records
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
   decisions (marker, what to create, what to delete, the warnings), and
-  `exec.rs` runs `docker`.
+  `exec.rs` runs `docker` and shows its output indented under the step.
+- `crates/holo-log`: how messages look on stderr: the icon of each kind,
+  colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
+  macros.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and the debug-only test origins.
 - `crates/holo-cloudflare`: the Cloudflare API client for
@@ -142,7 +145,10 @@ holo runs. The specs follow the code, not the archived designs.
 
 ## Logging and output
 
-Use `tracing`: `info!` for each user-visible step, `debug!` for commands and
+Use `tracing`, with `holo_log`'s macros for each user-visible message:
+`step!` for a step that starts, `done!` for a finished one, `note!` for
+information or a skipped step, and `detail!` for an item of the list above
+it. clippy disallows a plain `info!`. Use `debug!` for commands and
 decisions, `trace!` for detail such as exported variables, `warn!` for
 recoverable problems. Logs go to stderr. Only command results (such as
 `holo docker ls` or `holo config get`) go to stdout. Never log secrets: the

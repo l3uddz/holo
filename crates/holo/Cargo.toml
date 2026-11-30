@@ -20,9 +20,9 @@ clap.workspace = true
 clap-verbosity-flag.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
+holo-log.workspace = true
 holo-update.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
 
 [dev-dependencies]
 assert_cmd.workspace = true

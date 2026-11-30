@@ -6,7 +6,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use holo_config::Config;
-use tracing::{error, info, warn};
+use holo_log::{done, note};
+use tracing::{error, warn};
 
 use crate::managed::{self, Action, Inspected};
 use crate::scaffold::Template;
@@ -117,7 +118,7 @@ fn update_stack(name: &str, path: &Path, mode: Mode, report: &mut TemplateReport
         report.services.push(row);
     }
     if changed {
-        info!("run `holo docker up --stack {name}` to deploy the updated templates");
+        note!("run `holo docker up --stack {name}` to deploy the updated templates");
     }
 }
 
@@ -148,7 +149,7 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
     let (template, version) = (&file.header.template, file.header.version);
     match managed::plan(&file.header, file.edited) {
         Action::Current => {
-            info!("template of {id}: {template} {version} is up to date");
+            note!("template of {id}: {template} {version} is up to date");
             TemplateStatus::UpToDate
         }
         Action::Unknown => {
@@ -181,7 +182,7 @@ fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateS
     let contents = managed::managed(template, &file.header.service);
     match managed::replace(file, &contents) {
         Ok(()) => {
-            info!(
+            done!(
                 "updated the {} template of {id} from {} to {to}",
                 template.name(),
                 file.header.version

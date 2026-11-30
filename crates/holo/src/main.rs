@@ -7,7 +7,6 @@
 mod plugin;
 
 use std::ffi::OsString;
-use std::io::{self, IsTerminal as _};
 use std::process::ExitCode;
 
 use anyhow::Result;
@@ -59,7 +58,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let level = cli.verbosity.tracing_level_filter();
-    init_logging(level);
+    holo_log::init(level);
     run(cli.command, level).unwrap_or_else(|err| {
         error!("{err:#}");
         ExitCode::FAILURE
@@ -93,20 +92,4 @@ fn builtins() -> Vec<String> {
         .get_subcommands()
         .map(|subcommand| subcommand.get_name().to_owned())
         .collect()
-}
-
-/// Logs go to stderr so stdout stays clean for command output. Timestamps
-/// and targets are shown only at debug and trace.
-fn init_logging(level: LevelFilter) {
-    let detailed = level >= LevelFilter::DEBUG;
-    let builder = tracing_subscriber::fmt()
-        .with_max_level(level)
-        .with_writer(io::stderr)
-        .with_ansi(io::stderr().is_terminal())
-        .with_target(detailed);
-    if detailed {
-        builder.init();
-    } else {
-        builder.without_time().init();
-    }
 }

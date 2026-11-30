@@ -5,8 +5,9 @@ use std::path::PathBuf;
 
 use anyhow::Result;
 use holo_config::{Config, Key};
+use holo_log::{done, note, step};
 use serde_json::Value;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::compose;
 use crate::dns::{self, Active, Session, Start};
@@ -184,7 +185,7 @@ impl<'a> Deployment<'a> {
         let mut records = self.start_dns(prepared.inspected.as_ref());
         self.login(&dotenv)?;
 
-        info!("pulling images");
+        step!("pulling images");
         self.compose(["pull"])?;
         if let Some(records) = records.as_mut() {
             records.run(Phase::BeforeStart);
@@ -192,7 +193,7 @@ impl<'a> Deployment<'a> {
 
         let images = self.note_images(prepared.inspected.as_ref());
 
-        info!("starting containers");
+        step!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"])?;
         for net in prepared.wired.routes {
             self.check_controller(net);
@@ -206,7 +207,7 @@ impl<'a> Deployment<'a> {
             images::remove_replaced(&docker, &project, &before, config);
         }
 
-        info!("stack is up");
+        done!("stack is up");
         Ok(())
     }
 
@@ -216,13 +217,13 @@ impl<'a> Deployment<'a> {
         self.generate()?;
         let records = self.dns_for_down();
 
-        info!("stopping containers");
+        step!("stopping containers");
         self.compose(["down", "--remove-orphans"])?;
         if let Some(mut records) = records {
             records.run(Phase::AfterStart);
         }
 
-        info!("stack is down");
+        done!("stack is down");
         Ok(())
     }
 
@@ -274,16 +275,16 @@ impl<'a> Deployment<'a> {
         self.check_env_file();
         self.generate()?;
 
-        info!("validating configuration");
+        step!("validating configuration");
         self.compose(["config", "--quiet"])?;
         let resolved = self.inspect()?;
         compose::check_default_network(&resolved)?;
         if !self.wire_ingress(&resolved)?.is_empty() {
-            info!("validating configuration with routes");
+            step!("validating configuration with routes");
             self.compose(["config", "--quiet"])?;
         }
 
-        info!("configuration is valid");
+        done!("configuration is valid");
         Ok(())
     }
 
@@ -291,7 +292,7 @@ impl<'a> Deployment<'a> {
         // A stale ingress file would feed holo's own labels back to it.
         ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
-        info!(
+        done!(
             "generated {} for network {} with {} service(s)",
             compose::AUTO_FILE,
             self.network,
@@ -371,7 +372,7 @@ impl<'a> Deployment<'a> {
                 debug!("docker network {network} exists");
                 continue;
             }
-            info!("creating docker network {network}");
+            step!("creating docker network {network}");
             let label = format!("{}=true", labels::MANAGED);
             self.run(Cmd::new(
                 "docker",
@@ -408,7 +409,7 @@ impl<'a> Deployment<'a> {
                 .collect(),
         };
 
-        info!(
+        step!(
             "ensuring bind-mount paths under {} exist",
             self.data_dir.display()
         );
@@ -569,11 +570,11 @@ impl<'a> Deployment<'a> {
         };
 
         let Some(credentials) = Credentials::resolve(dotenv, vars, current_user)? else {
-            info!("GHCR_TOKEN not set; skipping GHCR login");
+            note!("GHCR_TOKEN not set; skipping GHCR login");
             return Ok(());
         };
 
-        info!(
+        step!(
             "logging in to ghcr.io as {}",
             holo_config::mask(credentials.user())
         );
@@ -605,7 +606,7 @@ fn in_environment(name: &str) -> bool {
 /// Logs each route, each problem, and a missing domain once.
 fn report(plan: &Plan) {
     for route in plan.routes() {
-        info!(
+        note!(
             "{} route for {}: {} ({})",
             route.kind.net().as_str(),
             route.service,
@@ -617,6 +618,6 @@ fn report(plan: &Plan) {
         warn!("{warning}");
     }
     if plan.needs_domain {
-        info!("public_domain is not set; skipping routes");
+        note!("public_domain is not set; skipping routes");
     }
 }

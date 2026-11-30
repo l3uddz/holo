@@ -21,6 +21,7 @@ flate2.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-http.workspace = true
+holo-log.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true

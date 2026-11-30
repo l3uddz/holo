@@ -5,8 +5,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
+use holo_log::step;
 use serde_json::Value;
-use tracing::{debug, info};
+use tracing::debug;
 
 /// Bind-mount sources strictly inside `data_dir`, from the resolved
 /// configuration (`docker compose config --format json`).
@@ -41,7 +42,7 @@ pub(crate) fn ensure(paths: &BTreeSet<PathBuf>) -> Result<()> {
             path
         };
         if !dir.is_dir() {
-            info!("creating {}", dir.display());
+            step!("creating {}", dir.display());
             fs::create_dir_all(dir)
                 .with_context(|| format!("failed to create {}", dir.display()))?;
         }

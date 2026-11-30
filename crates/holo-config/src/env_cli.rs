@@ -8,7 +8,8 @@ use std::io::{self, IsTerminal as _, Read as _, Write as _};
 
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
-use tracing::{info, warn};
+use holo_log::{done, note};
+use tracing::warn;
 
 use crate::env::{check_name, mask};
 use crate::{Config, Source};
@@ -95,7 +96,7 @@ fn set(config: &mut Config, name: &str, value: Option<&str>) -> Result<()> {
         None => read_value(name)?,
     };
     config.set_variable(name, &value)?;
-    info!("stored {name} in {}", config.env_path().display());
+    done!("stored {name} in {}", config.env_path().display());
     warn_if_overridden(name);
     Ok(())
 }
@@ -103,9 +104,9 @@ fn set(config: &mut Config, name: &str, value: Option<&str>) -> Result<()> {
 fn unset(config: &mut Config, name: &str) -> Result<()> {
     check_name(name)?;
     if config.unset_variable(name)? {
-        info!("removed {name} from {}", config.env_path().display());
+        done!("removed {name} from {}", config.env_path().display());
     } else {
-        info!("{name} was not stored in {}", config.env_path().display());
+        note!("{name} was not stored in {}", config.env_path().display());
     }
     warn_if_overridden(name);
     Ok(())

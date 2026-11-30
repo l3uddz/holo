@@ -121,6 +121,21 @@ echo "Cannot connect to the Docker daemon" >&2
 exit 1
 "#;
 
+/// Fake `docker` whose `pull` prints `first`, waits for the test's `go`
+/// file (30 seconds at most), then prints `second` on stderr. Every other
+/// command goes to [`FAKE_DOCKER`].
+const SLOW_PULL_DOCKER: &str = r#"#!/bin/sh
+case "$*" in
+  *" pull")
+    echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+    echo first
+    i=0
+    while [ ! -e "$HOLO_TEST_DIR/go" ] && [ "$i" -lt 300 ]; do sleep 0.1; i=$((i + 1)); done
+    echo second >&2 ;;
+  *) exec "$(dirname "$0")/../default/docker" "$@" ;;
+esac
+"#;
+
 /// `PATH` directories of fake programs, by name.
 const BINS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -139,6 +154,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("failing-pull", &[("docker", FAILING_DOCKER)]),
     ("ingress", &[("docker", INGRESS_DOCKER)]),
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
+    ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
     (
         "override",
         &[
@@ -499,8 +515,12 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .assert()
         .success()
         .stdout("")
-        .stderr(predicate::str::contains("skipping GHCR login"))
-        .stderr(predicate::str::contains("Pulled"));
+        .stderr(predicate::str::contains(
+            "\n· GHCR_TOKEN not set; skipping GHCR login\n",
+        ))
+        // docker's output sits under the step that ran it.
+        .stderr(predicate::str::contains("\n→ pulling images\n    Pulled\n"))
+        .stderr(predicate::str::ends_with("\n✓ stack is up\n"));
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
@@ -608,13 +628,49 @@ fn docker_works_in_a_stack_without_services() {
 #[test]
 fn docker_up_stops_when_a_command_fails() {
     let fx = Fixture::new().with_bin("failing-pull");
-    fx.holo()
-        .args(["docker", "up"])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains("skipping host checks"))
-        .stderr(predicate::str::contains("pull` failed"));
+    let output = fx.holo().args(["docker", "up"]).output().unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    // The warning and the error carry their icons.
+    assert!(
+        stderr
+            .lines()
+            .any(|line| line.starts_with("! ") && line.contains("skipping host checks")),
+        "{stderr}"
+    );
+    let last = stderr.lines().last().unwrap();
+    assert!(
+        last.starts_with("✗ ") && last.contains("pull` failed"),
+        "{stderr}"
+    );
     assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
+fn docker_output_streams_under_its_step() {
+    let fx = Fixture::new().with_bin("slow-pull");
+    let mut up = fx.spawn(&["docker", "up"], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    // The first line shows while `docker` still runs.
+    up.wait_for("\n→ pulling images\n    first\n", deadline);
+    assert!(!up.stderr().contains("second"), "{}", up.stderr());
+    fx.write("go", "");
+    let (success, stderr) = up.finish(deadline);
+    assert!(success, "{stderr}");
+    assert!(
+        stderr.contains("\n→ pulling images\n    first\n    second\n"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn quiet_still_shows_docker_output_indented() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["-q", "docker", "up"])
+        .assert()
+        .success()
+        .stderr("    Pulled\n");
 }
 
 #[test]
@@ -857,17 +913,26 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
 #[test]
 fn verbosity_flags_adjust_logging() {
     let fx = Fixture::new();
-    fx.holo()
-        .args(["docker", "config"])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains("configuration is valid"))
-        .stderr(predicate::str::contains("running `docker").not());
+    let output = fx.holo().args(["docker", "config"]).output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.ends_with("\n✓ configuration is valid\n"), "{stderr}");
+    assert!(!stderr.contains("running `docker"), "{stderr}");
+    // No level names and no colour codes at the default level.
+    assert!(!stderr.contains('\x1b'), "{stderr}");
+    for line in stderr.lines() {
+        let level = ["INFO", "WARN", "ERROR"]
+            .iter()
+            .any(|level| line.trim_start().starts_with(level));
+        assert!(!level, "{stderr}");
+    }
     fx.holo()
         .args(["-v", "docker", "config"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("running `docker compose"));
+        .stderr(predicate::str::contains("running `docker compose"))
+        .stderr(predicate::str::contains(" INFO "))
+        .stderr(predicate::str::contains("DEBUG "));
     fx.holo()
         .args(["-vv", "docker", "config"])
         .assert()
@@ -1640,6 +1705,11 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .args(["docker", "new", "core", "caddy", "--template", "caddy"])
         .assert()
         .success()
+        // The numbered next steps are details of the line before them.
+        .stderr(predicate::str::contains(
+            "\n· next steps for caddy:\n    1. allow TCP 80",
+        ))
+        .stderr(predicate::str::contains("\n    4. run `holo docker up`\n"))
         .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
         .stderr(predicate::str::contains(
             "install -d -o <uid> -g <gid> <data_dir>/caddy",
