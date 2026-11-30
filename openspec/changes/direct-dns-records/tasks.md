@@ -2,8 +2,8 @@
 
 ## 1. Cloudflare DNS records — `feat(cloudflare): read, create and delete dns records`
 
-- [ ] 1.1 `client.rs`: a `Method` enum for `send`, with `delete`, sent through `request` like GET and POST, with the same origin check and no redirects. Add unit tests with the local test server.
-- [ ] 1.2 New `dns.rs`: `Record` (with `proxied`), with these methods:
+- [x] 1.1 `client.rs`: a `Method` enum for `send`, with `delete`, sent through `request` like GET and POST, with the same origin check and no redirects. Add unit tests with the local test server.
+- [x] 1.2 New `dns.rs`: `Record` (with `proxied`), with these methods:
   - list by exact name;
   - list by comment prefix, with one filter per request;
   - read by ID;
@@ -13,7 +13,7 @@
   Query values are percent-encoded. Add unit tests for:
   - parsing, the encoding, and the request paths;
   - empty, multi-page, and failed second-page lists in the DNS answer shape.
-- [ ] 1.3 `token.rs`:
+- [x] 1.3 `token.rs`:
   - add `Zone: DNS: Edit` to `PERMISSIONS`;
   - add `has_token(config)`, sharing the lookup with `Client::new`;
   - update the tests that list the permissions.
