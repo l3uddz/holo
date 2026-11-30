@@ -34,7 +34,7 @@ const WEB: &str = r#"{"networks":{"default":null}}"#;
 /// directory, `.test-resolved.json` answers `config --format json`, and
 /// `.test-all.json`, when it exists, answers the read with every profile.
 /// A file in `$HOLO_TEST_DIR` makes a step fail or wait: `pull-fails`,
-/// `pull-sleeps`, `up-fails`, `profile-fails`, `config-fails`.
+/// `pull-sleeps`, `up-fails`, `down-fails`, `profile-fails`, `config-fails`.
 const DOCKER: &str = r#"#!/bin/sh
 echo "$(basename "$PWD"): $*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -50,6 +50,7 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/pull-sleeps" ] && sleep 11
     [ -e "$HOLO_TEST_DIR/pull-fails" ] && exit 1; true ;;
   *" up -d"*) [ -e "$HOLO_TEST_DIR/up-fails" ] && exit 1; true ;;
+  *" down"*) [ -e "$HOLO_TEST_DIR/down-fails" ] && exit 1; true ;;
   *) true ;;
 esac
 "#;
@@ -87,7 +88,7 @@ struct Cloudflare {
     /// Methods that get a 403 on DNS records.
     refused: Vec<&'static str>,
     /// What a record becomes right before it is read by its ID, as if the
-    /// user changed it after the list.
+    /// user changed it after the list; `"gone": true` deletes it.
     changes: Vec<Value>,
     requests: Vec<Request>,
 }
@@ -115,7 +116,9 @@ impl Cloudflare {
                 if let Some(at) = self.changes.iter().position(|change| change["id"] == id) {
                     let change = self.changes.remove(at);
                     self.records.retain(|record| record["id"] != id);
-                    self.records.push(change);
+                    if change["gone"] != true {
+                        self.records.push(change);
+                    }
                 }
                 self.records
                     .iter()
@@ -505,7 +508,7 @@ fn up_sends_no_request_without_public_ip_or_token() {
 }
 
 #[test]
-fn config_access_and_disable_send_no_dns_request() {
+fn config_and_disable_send_no_dns_request() {
     let fx = Fixture::new();
     fx.holo().args(["docker", "config"]).assert().success();
     fx.holo()
@@ -517,10 +520,6 @@ fn config_access_and_disable_send_no_dns_request() {
         .assert()
         .success();
     assert!(fx.requests().is_empty(), "{:?}", fx.requests());
-    let _ = run(fx
-        .holo()
-        .args(["docker", "access", "plex", "--email", "me@example.com"]));
-    assert!(fx.dns_requests("GET").is_empty() && fx.dns_requests("POST").is_empty());
 }
 
 #[test]
@@ -624,6 +623,54 @@ fn a_record_changed_after_the_list_is_kept() {
         assert!(fx.dns_requests("DELETE").is_empty(), "{change}: {stderr}");
         assert_eq!(fx.records(), [changed], "{change}");
     }
+}
+
+#[test]
+fn a_record_gone_before_the_read_again_gives_no_warning() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fx.change_on_read(json!({"id": "r1", "gone": true}));
+    fx.resolve("media", &[("plex", PUBLIC), ("web", WEB)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    let dns: Vec<&str> = warnings(&stderr)
+        .into_iter()
+        .filter(|line| line.contains("DNS") || line.contains("CNAME"))
+        .collect();
+    assert_eq!(dns, Vec::<&str>::new());
+}
+
+#[test]
+fn a_failed_profile_read_still_switches_active_services() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fx.record(marked("r2", "media", "old"));
+    fx.resolve("media", &[("plex", PUBLIC), ("web", WEB)]);
+    fx.write("profile-fails", "");
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    let deletes = fx.dns_requests("DELETE");
+    assert_eq!(deletes.len(), 1, "{stderr}");
+    assert!(deletes[0].target.ends_with("/r1"));
+    assert!(!deletes[0].started);
+    assert!(
+        stderr.contains("only services of the active configuration were checked"),
+        "{stderr}"
+    );
+    assert_eq!(fx.records(), [marked("r2", "media", "old")]);
+}
+
+#[test]
+fn a_service_directory_without_its_file_keeps_its_record() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fs::remove_file(fx.path("media/app/plex/compose.yml")).unwrap();
+    fx.resolve("media", &[("web", WEB)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert!(stderr.contains("has no compose.yml"), "{stderr}");
 }
 
 #[test]
@@ -739,6 +786,19 @@ fn down_all_deletes_the_disabled_records_of_each_stack() {
     deleted.sort();
     assert_eq!(deleted, ["r1", "r2"], "{stderr}");
     assert_eq!(fx.records(), [marked("r3", "tools", "radarr")]);
+}
+
+#[test]
+fn a_failed_down_deletes_nothing() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fx.write("media/app/plex/.disabled", "");
+    fx.resolve("media", &[("web", WEB)]);
+    fx.write("down-fails", "");
+    let (ok, stderr) = fx.down();
+    assert!(!ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert_eq!(fx.records().len(), 1);
 }
 
 #[test]

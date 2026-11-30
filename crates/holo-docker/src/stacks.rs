@@ -1,6 +1,6 @@
 //! `holo stack`: register Docker stacks so commands can target them by name.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -104,6 +104,19 @@ fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
     let mut names = readable_services(&stack).ok_or(())?;
     names.extend(group_dirs(stack.root())?);
     Ok(names)
+}
+
+/// The directories in `core` and `app` of `stack` that hold no
+/// `compose.yml`, or `None` when the stack cannot be read strictly or is
+/// empty.
+pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
+    let services = readable_services(stack)?;
+    let dirs = group_dirs(stack.root()).ok()?;
+    Some(
+        dirs.into_iter()
+            .filter(|dir| !services.contains(dir))
+            .collect(),
+    )
 }
 
 /// The names of the visible directories in the group directories of the
@@ -345,6 +358,15 @@ mod tests {
         let found = registry(&config, &located(&tmp, "here"), "here");
         let names: Vec<String> = found.elsewhere.unwrap().into_keys().collect();
         assert_eq!(names, ["db", "plex"]);
+    }
+
+    #[test]
+    fn unfinished_services_are_directories_without_their_file() {
+        let tmp = tree(&["s/app/web"]);
+        fs::create_dir_all(tmp.path().join("s/core/plex")).unwrap();
+        fs::write(tmp.path().join("s/app/notes.txt"), "").unwrap();
+        let found = unfinished_services(&located(&tmp, "s")).unwrap();
+        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["plex"]);
     }
 
     #[test]

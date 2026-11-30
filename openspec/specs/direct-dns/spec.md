@@ -121,7 +121,7 @@ When the record that points elsewhere is a `CNAME` to a `.cfargotunnel.com` name
 
 ### Requirement: Direct services
 
-A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL delete no record, and warn when the stack has marked records. When the active configuration cannot be read, holo SHALL create and delete no record.
+A service SHALL count as direct when its label `holo.ingress` is `direct` in `docker compose … --profile * config --format json`, also when holo wires no route for it. A service that is not in that output, because it is disabled or removed, SHALL not count as direct. When that command fails, or its output has no `services` object, holo SHALL delete only as "Without the read of every profile" says. When the active configuration cannot be read, holo SHALL create and delete no record.
 
 #### Scenario: Route skipped for a bad port
 
@@ -140,6 +140,32 @@ A service SHALL count as direct when its label `holo.ingress` is `direct` in `do
 - **GIVEN** a record with this stack's marker for a service that was removed, and `docker compose config --format json` fails
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo sends no Cloudflare request, and keeps the record
+
+### Requirement: Without the read of every profile
+
+When `docker compose … --profile * config --format json` fails on `up`, holo SHALL still delete the records of services that are in the active configuration and not labelled `holo.ingress: direct` there, as the other rules allow, because a service has the same labels with every profile. It SHALL delete no other record, and warn when it keeps one for this reason. On `down`, it SHALL delete no record.
+
+#### Scenario: Switch to the tunnel while a profile cannot be read
+
+- **GIVEN** records with this stack's marker for `plex` and for the removed service `old`, `plex` changed to `holo.ingress: public`, and `docker compose … --profile * config --format json` fails
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deletes the record of `plex` before `docker compose up -d`, keeps the record of `old`, and warns that it checked only the services of the active configuration
+
+### Requirement: A service directory without its compose.yml
+
+A directory in `core` or `app` of a stack SHALL count as a service directory for the DNS records also when it holds no `compose.yml`, such as while it is being restored. holo SHALL keep the record of a service with such a directory in this stack, with an `info` line, or in another registered stack.
+
+#### Scenario: Own directory being restored
+
+- **GIVEN** a record with this stack's marker for `plex`, and `app/plex` exists without its `compose.yml`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the record, and logs that the service directory has no `compose.yml`
+
+#### Scenario: Directory in another stack being restored
+
+- **GIVEN** a record with this stack's marker for `plex`, which this stack no longer has, and the registered stack `b` has `app/plex` without its `compose.yml`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo keeps the record
 
 ### Requirement: Delete records that are no longer needed
 

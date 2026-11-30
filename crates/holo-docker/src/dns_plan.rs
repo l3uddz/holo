@@ -192,9 +192,13 @@ fn pointing_here(service: &str, hostname: &str, here: &Record, counting: &[&Reco
         "DNS record {hostname} points at this host"
     ))];
     if here.proxied != Some(false) {
+        let state = if here.proxied == Some(true) {
+            "is proxied"
+        } else {
+            "may be proxied, as Cloudflare did not say"
+        };
         lines.push(Line::warn(format!(
-            "{service}: the DNS record {hostname} is proxied; a direct route needs a DNS-only \
-             record"
+            "{service}: the DNS record {hostname} {state}; a direct route needs a DNS-only record"
         )));
     }
     for record in counting.iter().filter(|record| record.id != here.id) {
@@ -253,8 +257,13 @@ pub(crate) struct Candidate {
 pub(crate) struct Ownership<'a> {
     /// The services labelled `holo.ingress: direct` with every profile.
     pub(crate) kept: Result<&'a BTreeSet<String>, String>,
-    /// Whether the stack itself could be read strictly.
-    pub(crate) own: Result<(), String>,
+    /// The services labelled `holo.ingress: direct` in the active
+    /// configuration; empty on `down`.
+    pub(crate) active_direct: &'a BTreeSet<String>,
+    /// The stack's own directories in `core` and `app` that hold no
+    /// `compose.yml`, such as one being restored, when the stack itself
+    /// could be read strictly.
+    pub(crate) own: Result<&'a BTreeSet<String>, String>,
     /// Service directory names of the other registered stacks, each with
     /// its stack's directory name.
     pub(crate) elsewhere: Result<&'a BTreeMap<String, String>, String>,
@@ -273,6 +282,37 @@ pub(crate) fn candidates(
     ownership: &Ownership<'_>,
 ) -> (Vec<Candidate>, Vec<Line>) {
     let mut lines = Vec::new();
+    let found = unneeded(facts, marked, ownership, &mut lines);
+    if let Some(reason) = cannot_tell(ownership) {
+        lines.push(not_deleting(reason, found.is_empty()));
+        return (Vec::new(), lines);
+    }
+    // Without the read of every profile, only a service in the active
+    // configuration is known: its labels are the same with every profile.
+    let (known, unknown): (Vec<_>, Vec<_>) = found
+        .into_iter()
+        .partition(|(_, service)| ownership.kept.is_ok() || ownership.active.contains(service));
+    if let Err(reason) = &ownership.kept {
+        lines.push(not_deleting(
+            &format!("{reason}; only services of the active configuration were checked"),
+            unknown.is_empty(),
+        ));
+    }
+    let picked = known
+        .into_iter()
+        .filter_map(|(record, service)| pick(record, service, ownership, &mut lines))
+        .collect();
+    (picked, lines)
+}
+
+/// The marked records, with their services, that this stack no longer
+/// needs.
+fn unneeded<'r>(
+    facts: &Facts<'_>,
+    marked: &'r [Record],
+    ownership: &Ownership<'_>,
+    lines: &mut Vec<Line>,
+) -> Vec<(&'r Record, String)> {
     let mut found = Vec::new();
     for record in marked {
         let Some(service) = facts.owner(record) else {
@@ -284,35 +324,31 @@ pub(crate) fn candidates(
                  this host",
                 record.name
             )));
-            continue;
+        } else if unfinished(&service, ownership) {
+            lines.push(Line::info(format!(
+                "keeping DNS record {} of {service}: its service directory has no compose.yml",
+                record.name
+            )));
+        } else if !still_direct(&service, ownership) {
+            found.push((record, service));
         }
-        if still_direct(&service, ownership) {
-            continue;
-        }
-        found.push((record, service));
     }
-    if let Some(reason) = cannot_tell(ownership) {
-        let level = if found.is_empty() {
-            Level::Debug
-        } else {
-            Level::Warn
-        };
-        lines.push(Line {
-            level,
-            text: format!("not deleting DNS records: {reason}"),
-        });
-        return (Vec::new(), lines);
-    }
-    let picked = found
-        .into_iter()
-        .filter_map(|(record, service)| pick(record, service, ownership, &mut lines))
-        .collect();
-    (picked, lines)
+    found
+}
+
+/// Whether the stack has a directory for `service` without its
+/// `compose.yml`.
+fn unfinished(service: &str, ownership: &Ownership<'_>) -> bool {
+    ownership
+        .own
+        .as_ref()
+        .is_ok_and(|dirs| dirs.contains(service))
 }
 
 /// Whether `service` is direct, or wired as a direct route in this run.
 fn still_direct(service: &str, ownership: &Ownership<'_>) -> bool {
     ownership.routed.contains(service)
+        || ownership.active_direct.contains(service)
         || ownership
             .kept
             .as_ref()
@@ -320,14 +356,20 @@ fn still_direct(service: &str, ownership: &Ownership<'_>) -> bool {
 }
 
 /// Why holo cannot tell which records it may delete, if it cannot.
-fn cannot_tell(ownership: &Ownership<'_>) -> Option<String> {
-    if let Err(reason) = &ownership.kept {
-        return Some(reason.clone());
-    }
+fn cannot_tell<'o>(ownership: &'o Ownership<'_>) -> Option<&'o str> {
     if let Err(reason) = &ownership.own {
-        return Some(reason.clone());
+        return Some(reason);
     }
-    ownership.elsewhere.as_ref().err().cloned()
+    ownership.elsewhere.as_ref().err().map(String::as_str)
+}
+
+/// The line for records holo does not delete for `reason`: a warning when
+/// some would have been deleted.
+fn not_deleting(reason: &str, none: bool) -> Line {
+    Line {
+        level: if none { Level::Debug } else { Level::Warn },
+        text: format!("not deleting DNS records: {reason}"),
+    }
 }
 
 /// The candidate for `record`, unless another registered stack has the
@@ -650,6 +692,8 @@ mod tests {
 
     struct Own {
         kept: BTreeSet<String>,
+        active_direct: BTreeSet<String>,
+        unfinished: BTreeSet<String>,
         elsewhere: BTreeMap<String, String>,
         routed: BTreeSet<String>,
         active: BTreeSet<String>,
@@ -660,6 +704,8 @@ mod tests {
         fn new() -> Self {
             Self {
                 kept: set(&["jelly"]),
+                active_direct: BTreeSet::new(),
+                unfinished: BTreeSet::new(),
                 elsewhere: BTreeMap::new(),
                 routed: BTreeSet::new(),
                 active: BTreeSet::new(),
@@ -670,7 +716,8 @@ mod tests {
         fn ownership(&self) -> Ownership<'_> {
             Ownership {
                 kept: Ok(&self.kept),
-                own: Ok(()),
+                active_direct: &self.active_direct,
+                own: Ok(&self.unfinished),
                 elsewhere: Ok(&self.elsewhere),
                 routed: &self.routed,
                 active: &self.active,
@@ -769,6 +816,36 @@ mod tests {
             assert_eq!(texts(&quiet, Level::Warn), Vec::<&str>::new());
             assert_eq!(texts(&quiet, Level::Debug).len(), 1);
         }
+    }
+
+    #[test]
+    fn without_every_profile_checks_only_active_services() {
+        let mut own = Own::new();
+        own.active = set(&["plex", "jelly"]);
+        own.active_direct = set(&["jelly"]);
+        let mut ownership = own.ownership();
+        ownership.kept = Err("could not read which services are direct".to_owned());
+        let records = [
+            marked("1", "plex"),
+            marked("2", "jelly"),
+            marked("3", "old"),
+        ];
+        let (picked, lines) = candidates(&facts(), &records, &ownership);
+        let ids: Vec<&str> = picked.iter().map(|c| c.record.id.as_str()).collect();
+        assert_eq!(ids, ["1"]);
+        assert_eq!(picked[0].phase, Phase::BeforeStart);
+        let warned = texts(&lines, Level::Warn);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(warned[0].contains("only services of the active configuration"));
+    }
+
+    #[test]
+    fn keeps_the_record_of_a_directory_without_its_file() {
+        let mut own = Own::new();
+        own.unfinished = set(&["plex"]);
+        let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &own.ownership());
+        assert_eq!(picked, Vec::new());
+        assert!(texts(&lines, Level::Info)[0].contains("has no compose.yml"));
     }
 
     #[test]

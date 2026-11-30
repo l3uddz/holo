@@ -130,9 +130,9 @@ pub(crate) struct Start<'a> {
 }
 
 impl Session {
-    /// Phase 1: finds the zone, creates the missing records of direct
-    /// routes, lists the tunnel routes' names and the marked records, and
-    /// picks the records to delete. `None` when holo cannot go on.
+    /// Phase 1: finds the zone, lists the marked records and picks the
+    /// records to delete, creates the missing records of direct routes, and
+    /// lists the tunnel routes' names. `None` when holo cannot go on.
     pub(crate) fn start(start: Start<'_>) -> Option<Self> {
         let kept = start.kept.and_then(|value| ingress::services(&value));
         let (direct, tunnels) = start
@@ -166,25 +166,27 @@ impl Session {
             listed: BTreeMap::new(),
             candidates: Vec::new(),
         };
-        for (service, hostname) in &direct {
-            session.create(service, hostname);
-        }
-        session.list_tunnels(has_direct);
+        // The marked list comes first, so a slow API leaves the creates
+        // short of time rather than the deletes.
         let tunnel = tunnel_services(start.active.as_ref());
-        let active = start
+        let (active, active_direct) = start
             .active
             .as_ref()
-            .map_or_default(|active| active.services.all.clone());
+            .map_or_default(|active| (active.services.all.clone(), active.services.direct.clone()));
         let routed = direct.iter().map(|(service, _)| service.clone()).collect();
-        let picked = session.pick(&Picking {
+        session.candidates = session.pick(&Picking {
             stack: start.stack,
             kept: &kept,
+            active_direct: &active_direct,
             routed: &routed,
             active: &active,
             tunnel: &tunnel,
             has_direct,
         });
-        session.candidates = picked;
+        for (service, hostname) in &direct {
+            session.create(service, hostname);
+        }
+        session.list_tunnels(has_direct);
         session.client.set_deadline(None);
         Some(session)
     }
@@ -258,8 +260,9 @@ impl Session {
                 return Vec::new();
             }
         };
-        let own = stacks::readable_services(picking.stack)
-            .map(drop)
+        let unfinished = stacks::unfinished_services(picking.stack);
+        let own = unfinished
+            .as_ref()
             .ok_or_else(|| "the stack has no service or cannot be read".to_owned());
         let elsewhere = self
             .ready
@@ -273,6 +276,7 @@ impl Session {
                 .as_ref()
                 .map(|kept| &kept.direct)
                 .map_err(|err| format!("could not read which services are direct: {err:#}")),
+            active_direct: picking.active_direct,
             own,
             elsewhere,
             routed: picking.routed,
@@ -338,6 +342,7 @@ impl Session {
 struct Picking<'a> {
     stack: &'a Stack,
     kept: &'a Result<Services>,
+    active_direct: &'a BTreeSet<String>,
     routed: &'a BTreeSet<String>,
     active: &'a BTreeSet<String>,
     tunnel: &'a BTreeSet<String>,
