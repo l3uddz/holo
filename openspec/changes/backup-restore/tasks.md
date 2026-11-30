@@ -273,7 +273,7 @@ Commit: `feat(restore): rebuild the config and stacks on a new host`
 
 Commit: `docs(readme): describe holo backup and holo restore`
 
-- [ ] 12.1 README:
+- [x] 12.1 README:
   - a backup and restore section: run layout, modes, `backup.toml`, labels, `--exclude`, `.gitignore` syntax and the `!` limit;
   - the snapshot host setup, and that a snapshot holds the state after a power cut;
   - the stop per app and network namespaces;

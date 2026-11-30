@@ -9,6 +9,8 @@ holo stack new media                        # create ~/holo/media and register i
 holo docker new whoami --image traefik/whoami:v1.10 --public 80   # add a service
 holo docker up media                        # deploy one stack
 holo docker up                              # deploy every registered stack
+holo backup create                          # save the configuration, stacks and app data
+holo backup verify latest                   # check the newest finished run
 holo update                                 # update holo, its plugins and templates
 holo plugin add health example/holo-health  # install a plugin from its releases
 holo <name> ...                             # runs the holo-<name> plugin
@@ -51,6 +53,9 @@ holo update --force   # also rewrite template files that were edited by hand
 A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the installed version. holo skips any other tag with a warning, and it never downgrades. When one plugin fails, holo logs an error for it, continues with the others, and exits with 1.
 
 **The new binary finishes the update.** After holo replaces itself, it runs the new binary in its place, with the same arguments, so the plugins and templates are updated by the new holo and its newer templates. The new holo sends no second request for its own release. It stops with an error if its version is not the one that was installed. If the new binary can't start, holo says so: run `holo update` again. `--check` installs nothing, so it never hands off.
+
+Backups, restores and updates share a lock. If the lock is held, an update
+exits before it installs anything. `holo update --check` can still run.
 
 **Templates.** For each registered stack, `holo update` looks at every service whose `compose.yml` is a managed template file. When the file is at an older template version, holo rewrites it with the current template, for the service name in its header. Then it says to run `holo docker up <stack>`. holo never deploys by itself, and never changes `compose.local.yml`, `.disabled` or a file without a header.
 
@@ -130,6 +135,7 @@ holo config path
 | --- | --- | --- | --- |
 | `data_dir` | `HOLO_DATA_DIR` | `/opt` | Host directory for persistent app data |
 | `stacks_dir` | `HOLO_STACKS_DIR` | `$HOME/holo` | Directory in which `holo stack new` creates stacks |
+| `backup_dir` | `HOLO_BACKUP_DIR` | `$HOME/holo-backups` | Directory that holds backup runs |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |
@@ -1359,6 +1365,144 @@ for `include`. Every such version supports `!reset` in a local override;
 service directory. Before upgrading, rename or remove such files that are not
 meant for holo, for example ones kept for local development.
 
+## Back up and restore a host
+
+Run these commands with the [static release binary](#install) and a local
+Docker daemon. The helper container runs the same binary as root to read and
+write app files that belong to other users.
+
+```sh
+holo backup create --dry-run
+holo backup create
+holo backup create media/plex --exclude '/cache/'
+holo backup ls
+holo backup verify latest
+holo restore latest media/plex --dry-run
+holo restore latest media/plex
+```
+
+The example address assumes that you registered a stack named `media` with
+a service named `plex`. You can use the service name alone when it identifies
+the app. Use a real directory at `<data_dir>/<name>` for each app. Backup
+includes disabled services when they have a data folder. It reports named volumes and bind
+sources under `data_dir` that lie outside the app folders.
+
+### Backup runs
+
+Each run contains a full copy of the selected apps, the configuration, and
+the stacks. The default destination is `$HOME/holo-backups`.
+Set `backup_dir` to use another directory. Keep it outside `data_dir`, the
+registered stacks and the configuration directory.
+
+```text
+<backup_dir>/<YYYYMMDDTHHMMSSZ>/
+  manifest.toml
+  holo.tar.zst
+  apps/
+    plex.tar.zst
+```
+
+The run name uses UTC. The manifest lists the files, modes, hashes and
+failures. `holo.tar.zst` contains the configuration, any stored variables
+from `env.toml`, and every registered stack. It includes local Compose
+overrides and leaves out the generated `compose.auto*.yml` files. holo
+reports unreadable stack files in the manifest.
+
+Run directories use mode 0700 and their files use mode 0600. Keep copies
+private because they contain secrets. Use `holo backup ls` to see which runs are available. Remove unwanted run directories yourself to free space.
+holo keeps interrupted runs with a `.partial` suffix. `latest` selects the
+newest finished run, which can contain failed apps.
+
+### Backup modes
+
+A snapshot records a filesystem at one moment. A btrfs snapshot captures
+the state after a power cut. A database can use its journal to recover when
+it starts from that state.
+
+To use snapshots, set `data_dir` to the root of a btrfs subvolume that your
+user owns. Install `btrfs-progs` on the host. Add
+`user_subvol_rm_allowed` to the filesystem's mount options and apply the
+mount change. Run `holo backup create --dry-run` to see whether holo can use
+a snapshot. The dry run can regenerate the Compose files that holo uses to
+read backup labels.
+
+When the host supports snapshots, holo makes one read-only snapshot and
+uses it for the apps that it contains. Apps on separate mounts or
+subvolumes use the stop-per-app mode. A deeper subvolume inside a snapshot
+app fails that app. If holo cannot use a snapshot, it reports the reason
+and stops containers per app.
+
+In stop-per-app mode, holo stops the containers that have a writable bind
+mount into the app folder. A bind mount exposes a host path in a container.
+It stops containers that share a provider's network namespace first, then
+starts those containers after the provider. The namespace is the
+provider's network environment. A container that mounts all of `data_dir`
+stays running. Use `--live` to read the app folders while the containers run.
+A live backup can contain files from different moments.
+
+### Backup rules
+
+Put `backup.toml` next to an app's `compose.yml` to set its rules.
+
+```toml
+skip = false
+exclude = ["/cache/", "*.tmp", "logs/**/debug.log"]
+```
+
+You can also set these labels on a Compose service that binds one app folder.
+
+```yaml
+labels:
+  holo.backup.skip: "false"
+  holo.backup.exclude: |
+    /cache/
+    *.tmp
+  holo.backup.stop: "false"
+```
+
+The file and the labels can set `skip` to true. An explicit app address
+overrides that choice. Use `holo.backup.stop: "false"` to keep a container
+running during a backup. Restore stops containers that bind the app data
+even when they have that label. Disabled services use their
+`backup.toml` instead of Compose labels.
+
+Use `--exclude` more than once to add patterns for a run. Patterns use
+`.gitignore` syntax relative to the app folder. A name without a slash
+matches at any depth. A leading slash starts at the app folder. A trailing
+slash matches a folder. Use `**` to match across folders. Use `!` to keep a
+path that an earlier pattern excludes. An excluded folder stays in the
+archive as an empty folder, so `!` cannot keep a file inside it.
+
+### Restore on a new host
+
+Copy a finished run to the new host and install holo and Docker. Use the run
+folder path if it is outside the new host's `backup_dir`.
+
+```sh
+holo restore /srv/backups/20261130T010000Z --dry-run
+holo restore /srv/backups/20261130T010000Z
+holo config
+```
+
+With no app addresses, restore writes the configuration and stacks first,
+then restores the app data. Use `--config` for the configuration and stacks
+alone or `--apps` for all app data alone. When the original stack was under
+the default `stacks_dir`, holo can map it to the new home directory.
+A full restore uses `data_dir` from the restored configuration. Set
+`HOLO_DATA_DIR` for the command if you need a different path on the new host.
+Set the target `uid` and `gid` before restoring if the containers use
+different IDs from your user. Restore maps the recorded IDs to the target
+IDs and keeps root and other owners.
+
+If a configuration file or stack folder differs, restore stops during its
+checks. Use `--overwrite-config` to keep the existing copy under a
+`.replaced-<time>` name and install the archived copy. An app restore keeps
+the previous app folder as `.<name>.replaced-<time>`. Use `--discard-old`
+to delete it after the containers restart.
+
+Review the restored host preferences before you deploy. When the host
+preferences match the new host, run `holo docker up` to deploy the stacks.
+
 ## Plugins
 
 `holo <name> [args...]` runs `holo-<name> [args...]` when `<name>` is not a
@@ -1398,9 +1542,7 @@ The asset names must carry no version, so that the latest release is always foun
 ## Roadmap
 
 - `holo server up`: host maintenance such as package updates.
-- `holo backup`: btrfs snapshot of `data_dir`, archive to tar, upload to
-  Google Drive and remove the snapshot, with no container downtime.
-- `holo restore`: restore from such a backup.
+- Backup upload, scheduling, retention and encryption.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
 
@@ -1418,7 +1560,7 @@ mise run ci      # all of the above
 mise run dist    # release archive and SHA256SUMS in dist/
 ```
 
-`build-musl` and `dist` need a C compiler for musl, because `ring` compiles C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
+`build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
 **Releasing.** Set the new `version` under `[workspace.package]` in `Cargo.toml` through a PR. After it merges, tag that commit on `main` as `v<version>` and push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, runs `mise run ci` and `mise run dist`, and publishes the archive and `SHA256SUMS` as a GitHub Release.
 
