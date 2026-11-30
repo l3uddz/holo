@@ -21,7 +21,13 @@ Verify: `cargo test -p holo-docker labels` and `cargo test -p holo --test cli`.
   - the template's rendering and pin in `scaffold.rs`;
   - `holo docker new core autoheal --template autoheal` and its next steps in `cli.rs`;
   - the unknown-template error, which names `autoheal`.
-- [ ] 3.3 A read-only check with a real `docker compose config` of the rendered template in a throwaway directory with a unique name, with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set, and again with `HOLO_AUTOHEAL_LABEL` unset (expect the hint). Run nothing else.
+- [ ] 3.3 A read-only check with a real `docker compose config` in a throwaway directory with a unique name:
+  - the rendered template with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set;
+  - again with `HOLO_AUTOHEAL_LABEL` unset (expect the hint);
+  - `config --format json` of a service with `labels` as a list (`- autoheal=false`), which must resolve to a map of the user's keys only.
+
+  Run nothing else.
+- [ ] 3.4 A test in `crates/holo/tests/images.rs` that a service image declared as `repo:tag@sha256:…` is handled by the replaced-image step.
 
 Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`.
 
@@ -29,9 +35,9 @@ Verify: `cargo test -p holo-docker scaffold` and `cargo test -p holo --test cli`
 
 - [ ] 4.1 README:
   - the `autoheal_label` row in the preferences table;
-  - a short "Autoheal" section: the template, the preference, opting a service out, and that only containers with a healthcheck are restarted.
+  - a short "Autoheal" section: the template; the preference, and that setting, unsetting or renaming it recreates the containers on the next `up`; opting a service out, and a helper service by hand; and that only containers with a healthcheck are restarted.
 - [ ] 4.2 AGENTS.md:
-  - in "Compatibility", a change of the autoheal template's image must recheck, against that image's `docker-entrypoint`, the Docker API calls against the proxy's allow-list and how `DOCKER_SOCK` takes a TCP address;
+  - in "Compatibility", a change of the autoheal template's digest must recheck the Docker API calls in `docker-entrypoint` on autoheal's `main` against the proxy's allow-list, and how `DOCKER_SOCK` takes a TCP address. The image names no source revision, and the repository rebuilds `latest` from `main` every night;
   - mention the autoheal template in the layout.
 
 Verify: the README matches the specs.
@@ -44,4 +50,8 @@ Verify: the README matches the specs.
 ## Workflow follow-up
 
 - Open the PR into `main` that delivers #37.
-- After the merge and a go for a release, with the maintainer's go-ahead only: on the test server, add the autoheal template to the `holo` stack, set `autoheal_label`, deploy, and check that the labels arrive and that autoheal starts and reaches the proxy.
+- After the merge and a go for a release, with the maintainer's go-ahead only: on the test server, add the autoheal template to the `holo` stack, set `autoheal_label`, and deploy. Check that:
+  - the labels arrive;
+  - the containers are recreated as expected;
+  - autoheal starts as non-root and reaches the proxy;
+  - the proxy refuses any other call.

@@ -43,7 +43,7 @@ The `autoheal` template SHALL define the services `<name>`, which runs autoheal,
 
 ### Requirement: Autoheal service
 
-The `<name>` service SHALL run `willfarrell/autoheal` pinned by digest, as `65534:65534`, with a read-only root filesystem, no capabilities, `no-new-privileges`, and no bind mount. It SHALL set `AUTOHEAL_CONTAINER_LABEL` from `HOLO_AUTOHEAL_LABEL`, and SHALL stop Compose with the hint `run holo config set autoheal_label autoheal` while that is unset. It SHALL reach Docker only as `DOCKER_SOCK=tcp://<name>-socket-proxy:2375`, and SHALL set `TZ` from `HOLO_TIMEZONE` with `UTC` as the fallback.
+The `<name>` service SHALL run `willfarrell/autoheal` pinned by digest, as `65534:65534`, with a read-only root filesystem, no capabilities, `no-new-privileges`, and no bind mount. It SHALL set `AUTOHEAL_CONTAINER_LABEL` from `HOLO_AUTOHEAL_LABEL`, and SHALL stop Compose with the hint `run holo config set autoheal_label autoheal` while that is unset. It SHALL reach Docker only as `DOCKER_SOCK=tcp://<name>-socket-proxy:2375`.
 
 #### Scenario: Preference unset
 
@@ -62,7 +62,7 @@ The `<name>-socket-proxy` service SHALL run `wollomatic/socket-proxy` as `65534:
 
 ### Requirement: Next steps after an autoheal template
 
-After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`, run `holo docker up` for each stack so its containers get the label, opt a service out with `holo docker override <service> --label autoheal=false`, and keep in mind that autoheal restarts only containers with a healthcheck.
+After `holo docker new` with the `autoheal` template, holo SHALL log the next steps as a note and its details: set `holo config set autoheal_label autoheal`; run `holo docker up` for each stack, which recreates its containers with the label; opt a service out with `holo docker override <service> --label autoheal=false`; and note that autoheal restarts only containers with a healthcheck.
 
 #### Scenario: Next steps
 

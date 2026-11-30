@@ -15,7 +15,11 @@
   - every `AUTOHEAL_INTERVAL` it calls `GET /containers/json?filters={"health":["unhealthy"],"label":["<label>=true"]}`, then `POST /containers/<id>/restart?t=<timeout>` for each unhealthy container;
   - it makes no other Docker call;
   - its image's healthcheck is `pgrep -f autoheal`;
-  - its numbered tags on Docker Hub are from 2021, and only `latest` is current.
+  - its numbered tags on Docker Hub are from 2021. Only `latest` is current: the repository's workflow rebuilds it from `main` every night, and the image has no label that names the source revision. The pinned digest was built on 2026-11-30, and its environment matches the `Dockerfile` on `main`.
+- **`wollomatic/socket-proxy` 1.14.0** (`handlehttprequest.go`, `config.go`):
+  - it refuses a method that has no `-allow<METHOD>` rule;
+  - it matches the rule against `URL.Path`, without the query string;
+  - it wraps each rule in `^…$`.
 
 See proposal.md for the user's choices: a preference that names the label, a template with a socket proxy, and no healthcheck report.
 
@@ -57,7 +61,7 @@ Alternative: a second pass after `inspect`, like `compose.auto.ingress.yml`. Rej
 - **`<name>`:**
   - image `willfarrell/autoheal:latest@sha256:068de6f13cd02e010ca8f06b0d34ef81db2b4ec392475e16433a9bcde6603884`, the manifest list built on 2026-11-30;
   - `user: "65534:65534"`, `read_only: true`, `cap_drop: ["ALL"]`, `no-new-privileges`, no volumes;
-  - environment: `AUTOHEAL_CONTAINER_LABEL: "${HOLO_AUTOHEAL_LABEL:?run holo config set autoheal_label autoheal}"`, `DOCKER_SOCK: "tcp://<name>-socket-proxy:2375"`, `TZ: "${HOLO_TIMEZONE:-UTC}"`;
+  - environment: `AUTOHEAL_CONTAINER_LABEL: "${HOLO_AUTOHEAL_LABEL:?run holo config set autoheal_label autoheal}"` and `DOCKER_SOCK: "tcp://<name>-socket-proxy:2375"`. There is no `TZ`, because the image has no time zone data;
   - `depends_on` the proxy, on `<name>_internal` only.
 - **`<name>-socket-proxy`:** as in the Caddy template, with:
   - `-allowfrom=<name>`;
@@ -79,11 +83,16 @@ The next steps go in `lib.rs`, beside those of the other templates. They are a `
   - the `config --format json` listing while it is set, and `config --services` while it is unset;
   - the existing `docker.log` sequence stays the same while it is unset.
 - **`scaffold.rs`:** the version and hash pin, rendering with a name, and `holo docker new … --template autoheal` end to end, with its next steps.
-- **A real `docker compose config`** of the rendered template in a throwaway directory, with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set and unset. This is read-only.
+- **A real `docker compose config`** of the rendered template in a throwaway directory, with `HOLO_AUTOHEAL_LABEL` and `HOLO_DOCKER_GID` set and unset. Also a `config --format json` of a service that writes `labels` as a list (`- autoheal=false`), to confirm that Compose resolves the list to a map that holds only the user's keys. This is read-only.
+- **`crates/holo/tests/images.rs`:** a service image declared as `repo:tag@sha256:…`, as the template's is, passes through the step that removes replaced images like other images.
 
 No secret is involved. The JSON listing may hold resolved secrets and goes through `Cmd::output` only, like `inspect`.
 
 ## Risks / Trade-offs
+
+- [Setting, unsetting or renaming `autoheal_label` recreates every container on the next `up` of each stack] → This is said in the README and in the next steps. The server check confirms it.
+- [The opt-out of `holo docker override` reaches only the service named after its directory] → Helper services of a template are opted out by hand in the same `compose.local.yml`, as the README says.
+- [Nothing has run the template yet: non-root, read-only, over TCP] → The read-only `docker compose config` checks run before the merge. The first real run is the server check, with the maintainer's go-ahead.
 
 - [The `latest` digest pins an image without a version name] → Pinning by digest still fixes the exact image. A template update moves the digest, and AGENTS.md asks to recheck autoheal's API calls against the allow-list with each move.
 - [autoheal may restart any unhealthy container that has the label, also of another stack] → That is what the user turns on with the preference. The label decides, and a service can opt out.
