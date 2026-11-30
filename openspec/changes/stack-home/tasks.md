@@ -20,7 +20,7 @@
 
 ## 4. Hints
 
-- [ ] 4.1 Change the two `holo stack add <dir>` hints in `target.rs` to also name `holo stack new <name>`. Update the end-to-end tests in `cli.rs` that check the hint when nothing is registered. Commit: `feat(docker): suggest holo stack new when no stack is registered`.
+- [x] 4.1 Change the two `holo stack add <dir>` hints in `target.rs` to also name `holo stack new <name>`. Update the end-to-end tests in `cli.rs` that check the hint when nothing is registered. Commit: `feat(docker): suggest holo stack new when no stack is registered`.
 
 ## 5. Integration
 

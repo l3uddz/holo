@@ -716,7 +716,10 @@ fn docker_finds_the_stack_from_a_service_dir_or_dir_flag() {
         .args(["docker", "ls"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no stack found"));
+        .stderr(predicate::str::contains("no stack found"))
+        .stderr(predicate::str::contains(
+            "create a stack with `holo stack new <name>` or register one with `holo stack add <dir>`",
+        ));
     fx.holo()
         .current_dir(fx.tmp.path())
         .args(["docker", "--dir", "stack", "ls"])
@@ -1645,7 +1648,10 @@ fn all_without_registered_stacks_explains_how_to_add_one() {
         .args(["docker", "up", "--all"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("no stacks are registered"));
+        .stderr(predicate::str::contains(
+            "no stacks are registered; create one with `holo stack new <name>` or register one \
+             with `holo stack add <dir>`",
+        ));
     fx.holo()
         .args(["docker", "--all", "disable", "redis"])
         .assert()
@@ -1695,7 +1701,9 @@ fn a_bad_dir_is_reported_without_registry_hints() {
         .args(["docker", "ls"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("use --dir, or register stacks"));
+        .stderr(predicate::str::contains(
+            "use --dir, or create a stack with `holo stack new <name>`",
+        ));
 }
 
 /// A fixture whose fake `docker` resolves `services` as the configuration,
