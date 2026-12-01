@@ -35,8 +35,8 @@ impl BackupLock {
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
             Err(TryLockError::WouldBlock) => bail!(
-                "another holo command holds the backup lock (backup, restore, update, or plugin change). \
-                 Try again when it finishes"
+                "another holo command holds the backup lock (a backup, restore, update or plugin \
+                 change); try again when it ends"
             ),
             Err(TryLockError::Error(err)) => {
                 Err(err).with_context(|| format!("failed to lock {}", path.display()))
