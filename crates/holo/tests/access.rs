@@ -34,7 +34,8 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 /// as Dockflare would record the route it applied; `up` then fails with
 /// `up-fails`. The image step lists `image-containers` and `image-inspect`,
 /// which `up` replaces with their `-after` files, finds the images and
-/// their tags in `image-tags`, and `image rm` always fails.
+/// their tags in `image-tags`, and `image rm` always fails. The project
+/// folder check lists `project-folders`.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -46,6 +47,7 @@ case "$*" in
   *"{{json .RepoTags}}"*) cat "$HOLO_TEST_DIR/image-tags" ;;
   "image ls"*) cut -d' ' -f1 "$HOLO_TEST_DIR/image-tags" 2>/dev/null; true ;;
   "image rm"*) exit 1 ;;
+  "ps -a --no-trunc --filter"*) cat "$HOLO_TEST_DIR/project-folders" 2>/dev/null; true ;;
   ps*) case "$*" in *"compose.project=$(cat "$HOLO_TEST_DIR/project")"*) cat "$HOLO_TEST_DIR/running" 2>/dev/null ;; esac; true ;;
   stop*) [ -e "$HOLO_TEST_DIR/stop-fails" ] && exit 1; rm -f "$HOLO_TEST_DIR/running" ;;
   *"config --services"*) printf 'dockflare\n' ;;
@@ -953,6 +955,28 @@ fn refuses_another_route_to_the_ui() {
         "{err}"
     );
     assert!(!fx.docker_log().contains(" up -d"));
+    assert_eq!(fx.local(), None);
+}
+
+#[test]
+fn refuses_a_project_that_another_folder_uses() {
+    let fx = Fixture::new();
+    let other = fx.path("other/stack");
+    fs::create_dir_all(&other).unwrap();
+    fs::write(
+        fx.path("project-folders"),
+        format!("c1 {}\n", other.display()),
+    )
+    .unwrap();
+    let err = fails(&mut fx.access(&["--yes"]));
+    assert!(
+        err.contains(&format!("containers of {}", other.display()))
+            && err.contains("started nothing"),
+        "{err}"
+    );
+    let log = fx.docker_log();
+    assert!(log.contains("ps -a --no-trunc --filter"), "{log}");
+    assert!(!log.contains(" up -d") && !log.contains("stop"), "{log}");
     assert_eq!(fx.local(), None);
 }
 
