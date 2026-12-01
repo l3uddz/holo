@@ -32,7 +32,7 @@ holo config path
 | `direct_network` | `HOLO_DIRECT_NETWORK` | `holo_direct` | Docker network that direct services and Caddy share |
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
-| `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](#autoheal-holo-docker-new---template-autoheal) |
+| `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](autoheal.md) |
 
 Values are validated when set. Every command that holo runs (`docker` and
 plugins) receives them as the variables above. A non-empty variable that is

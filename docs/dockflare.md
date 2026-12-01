@@ -16,7 +16,7 @@ service with four containers:
   container list and container inspect. Every other request is refused,
   including container logs, file archives and every write.
 - **cloudflared**, which runs the tunnel and carries the
-  [controller label](#tunnel-controllers).
+  [controller label](routes.md#tunnel-controllers).
 
 Redis and the proxy sit on a network with no route outside the host.
 Dockflare shares no network with the services on `docker_network` or
@@ -77,7 +77,7 @@ Limits:
 - The tunnel token is in cloudflared's environment. Anyone who can run
   `docker inspect` on the host can read it, and so can Dockflare, through the
   proxy's inspect calls.
-- The socket proxy runs as `65534` with the socket's group, [`docker_gid`](#host-preferences-holo-config), which holo
+- The socket proxy runs as `65534` with the socket's group, [`docker_gid`](configuration.md#host-preferences-holo-config), which holo
   detects on a usual rootful host. Where it cannot, Compose stops with
   `run holo config set docker_gid <gid>`. A service created before this
   change keeps `user: "0:0"` until you edit it.
@@ -121,7 +121,7 @@ holo docker access dockflare --email me@example.com
 the account of your zone, with these permissions:
 
 - `Zone: Zone: Read`
-- `Zone: DNS: Edit`, for the [DNS records](#dns-records) of direct routes;
+- `Zone: DNS: Edit`, for the [DNS records](caddy.md#dns-records) of direct routes;
   `holo docker access` does not need it
 - `Zone: Access: Apps and Policies: Read`
 - `Account: Access: Apps and Policies: Edit`

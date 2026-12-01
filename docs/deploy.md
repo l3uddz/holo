@@ -11,13 +11,13 @@
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
-| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](#reaching-the-ui-through-the-tunnel)) |
+| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](dockflare.md#reaching-the-ui-through-the-tunnel)) |
 
-holo works only on registered stacks ([Several stacks](#several-stacks)),
+holo works only on registered stacks ([Several stacks](stacks.md#several-stacks-holo-stack)),
 never on the current folder, so every command works the same from any folder.
 `up`, `down`, `config` and `ls` act on the stacks you name, in that order, or
 on every registered stack when you name none, with the
-[infra stack](#the-infra-stack) first (last for `down`). A `<service>` is its
+[infra stack](stacks.md#the-infra-stack) first (last for `down`). A `<service>` is its
 name, such as `plex`, or, when two stacks have that name, `media/plex`. holo
 finds it in whichever registered stack has it.
 
@@ -40,7 +40,7 @@ finds it in whichever registered stack has it.
   service Compose resolves, including those behind any profile; if they
   cannot be listed, holo warns and continues without labels. Stack directory
   names must be UTF-8. While `autoheal_label` is set, services also get
-  that label, set to `true` (see [Autoheal](#autoheal-holo-docker-new---template-autoheal)).
+  that label, set to `true` (see [Autoheal](autoheal.md)).
 
 - **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
   are created. A missing path whose last component contains a dot is treated

@@ -100,16 +100,16 @@ first: `holo docker new media/whoami …`. Without a name, holo never picks
 
 Add `--public <port>` or `--private <port>` to give the new service a
 tunnel route on that container port, or `--direct <port>` for a
-[direct route](#direct-routes-holo-docker-new---template-caddy):
+[direct route](routes.md#direct-routes-holo-docker-new---template-caddy):
 `holo docker new whoami --image traefik/whoami:v1.10 --public 80`
 writes the `holo.ingress` and `holo.port` labels described below.
 
 Instead of `--image`, `--template <template>` creates the service from a
-built-in template: `dockflare` ([below](#dockflare-holo-docker-new---template-dockflare)),
-`caddy` ([below](#direct-routes-holo-docker-new---template-caddy)) or
-`autoheal` ([below](#autoheal-holo-docker-new---template-autoheal)).
+built-in template: `dockflare` ([below](dockflare.md)),
+`caddy` ([below](caddy.md)) or
+`autoheal` ([below](autoheal.md)).
 These three are infra templates: each makes a host-wide service, which
-goes to the [infra stack](#the-infra-stack). A template takes no `--public`,
+goes to the [infra stack](stacks.md#the-infra-stack). A template takes no `--public`,
 `--private` or `--direct`, and the same name rules apply.
 
 #### Managed template files
@@ -123,7 +123,7 @@ SHA-256 checksum of the rest of the file:
 ```
 
 When a newer holo has a newer version of the template, `holo update` rewrites
-the file ([Updating](#updating-holo-update)). Leave the file and its first
+the file ([Updating](updating.md)). Leave the file and its first
 line as they are, and put your changes in `compose.local.yml` next to it,
 which holo never changes. A file whose first line is removed is no longer
 managed, and `holo update` leaves it alone.

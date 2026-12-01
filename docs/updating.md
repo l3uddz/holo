@@ -9,7 +9,7 @@ holo update --check   # only show what is installed and what would change
 holo update --force   # also rewrite template files that were edited by hand
 ```
 
-`holo update` checks holo first, then each plugin installed with `holo plugin add`, in name order, then the [managed template files](#managed-template-files). For each newer release, it does three things:
+`holo update` checks holo first, then each plugin installed with `holo plugin add`, in name order, then the [managed template files](services.md#managed-template-files). For each newer release, it does three things:
 
 1. It downloads the archive and `SHA256SUMS`, and checks the checksum.
 2. It takes only the binary out of the archive.

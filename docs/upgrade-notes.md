@@ -39,13 +39,13 @@ the new file.
 **Updating.** A token made for `holo docker access` before this release lacks
 `Zone: DNS: Edit`. Add it in the Cloudflare dashboard, or `up` warns on each
 run of a stack with direct routes. `holo update` raises the Caddy template to
-version 3. Its socket proxy gets a [healthcheck](#healthchecks-of-the-templates),
+version 3. Its socket proxy gets a [healthcheck](autoheal.md#healthchecks-of-the-templates),
 so the next `holo docker up` recreates the proxy.
 
 #### Updating from template version 4
 
 `holo update` rewrites an unedited version 4 file to version 5. Version 5
-adds a [healthcheck](#healthchecks-of-the-templates) to each service, and
+adds a [healthcheck](autoheal.md#healthchecks-of-the-templates) to each service, and
 starts cloudflared and the socket proxy with the flags the checks need. The
 next `holo docker up` recreates all four containers, so every tunnel route
 drops for a moment. An override of `command` in `compose.local.yml`
@@ -93,7 +93,7 @@ need a hand-written override or tunnel rule:
      `<name>:5000`.
 
   If you cannot wait, first add the wildcard Access application and make the
-  checks of [Reaching the UI through the tunnel](#reaching-the-ui-through-the-tunnel),
+  checks of [Reaching the UI through the tunnel](dockflare.md#reaching-the-ui-through-the-tunnel),
   steps 2 and 3, so that Access protects the rule.
 - **`network_mode` in an override of `<name>-cloudflared`.** Version 3 lists
   networks for cloudflared, and Compose refuses both together. Remove it.

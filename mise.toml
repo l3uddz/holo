@@ -2,6 +2,9 @@
 [tools]
 actionlint = "1.7.12"
 cargo-deny = "0.22.1"
+# The musl build of lychee runs on any glibc; its default asset needs glibc 2.38
+# or newer. The pattern pins x86_64 Linux, the only platform holo builds for.
+"github:lycheeverse/lychee" = { version = "0.24.2", version_prefix = "lychee-v", asset_pattern = "lychee-x86_64-unknown-linux-musl.tar.gz" }
 taplo = "0.10.0"
 typos = "1.52.2"
 
@@ -34,6 +37,10 @@ run = "cargo deny check"
 description = "Check spelling"
 run = "typos"
 
+[tasks.links]
+description = "Check the links and heading anchors of the docs, offline"
+run = "lychee --offline --include-fragments --no-progress README.md AGENTS.md docs/"
+
 [tasks.actionlint]
 description = "Lint GitHub Actions workflows"
 run = "actionlint"
@@ -49,8 +56,8 @@ cargo "+$msrv" check --workspace --all-targets --locked
 '''
 
 [tasks.check]
-description = "Static checks: format, lint, docs, spelling, workflows"
-depends = ["fmt:check", "lint", "doc", "typos", "actionlint"]
+description = "Static checks: format, lint, docs, spelling, links, workflows"
+depends = ["fmt:check", "lint", "doc", "typos", "links", "actionlint"]
 
 [tasks.ci]
 description = "Everything CI runs"

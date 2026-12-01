@@ -2,7 +2,7 @@
 
 ## Back up and restore a host
 
-Run these commands with the [static release binary](#install) and a local
+Run these commands with the [static release binary](../README.md#install) and a local
 Docker daemon. The helper container runs the same binary as root to read and
 write app files that belong to other users.
 

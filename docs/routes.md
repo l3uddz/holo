@@ -30,7 +30,7 @@ each such service:
   `dockflare_private_group` for `private`. The defaults are Dockflare's
   built-in `public-default-bypass` and `authenticated-default` groups. Any
   group must exist in Dockflare, or the route has no Access
-  ([below](#access-groups));
+  ([below](dockflare.md#access-groups));
 - the service joins `tunnel_network` (default `holo_tunnel`), which `up`
   creates if it is missing, and keeps its default network. If
   `tunnel_network` is the same as `docker_network`, holo uses the stack's
@@ -55,7 +55,7 @@ The container that serves the routes, cloudflared, carries the label
 `holo.ingress.controller: tunnel`. holo attaches it to `tunnel_network` the
 same way as a routed service, and gives it no route of its own. So `up`
 creates the tunnel network even in a stack whose only tunnel user is
-cloudflared. The [Dockflare template](#dockflare-holo-docker-new---template-dockflare)
+cloudflared. The [Dockflare template](dockflare.md)
 sets this label for you.
 
 After a `holo docker up` that wired at least one route, holo looks for a

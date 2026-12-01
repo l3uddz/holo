@@ -51,7 +51,7 @@ From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`,
 Tasks are defined in [mise.toml](mise.toml) and CI runs the same ones:
 
 ```sh
-mise run check   # fmt, clippy, docs, typos, actionlint
+mise run check   # fmt, clippy, docs, typos, links, actionlint
 mise run test
 mise run deny    # advisories, licenses, bans, sources
 mise run msrv    # build on the minimum supported Rust version
