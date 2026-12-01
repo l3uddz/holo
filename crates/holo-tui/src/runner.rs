@@ -11,6 +11,7 @@ use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 
 const BATCH_SIZE: usize = 256;
+const MAX_LINE_BYTES: usize = 8 * 1024;
 /// How long a Docker deployment gets to stop its own Docker group after the
 /// screen closes, before holo kills the pane's process group.
 const DEPLOYMENT_EXIT_WAIT: Duration = Duration::from_millis(800);
@@ -19,13 +20,53 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 pub(crate) struct Runner {
     child: Child,
     output: BufReader<PipeReader>,
-    pending: Vec<u8>,
+    pending: PendingLine,
     exited: Option<ExitStatus>,
     /// The pane has finished reading the output pipe.
     drained: bool,
     interrupted: bool,
     /// Docker deployment commands stop their own subprocess groups.
     docker_deployment: bool,
+}
+
+#[derive(Default)]
+struct PendingLine {
+    bytes: Vec<u8>,
+    trailing_cr: bool,
+}
+
+impl PendingLine {
+    fn append(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        // A CR at the end of a chunk could be the first byte of CRLF.
+        if self.trailing_cr {
+            self.bytes.clear();
+        }
+        self.trailing_cr = chunk.ends_with(b"\r");
+        let mut segment = chunk.strip_suffix(b"\r").unwrap_or(chunk);
+        if let Some(cr) = segment.iter().rposition(|&byte| byte == b'\r') {
+            self.bytes.clear();
+            segment = &segment[cr + 1..];
+        }
+        let keep = segment.len().min(MAX_LINE_BYTES - self.bytes.len());
+        self.bytes.extend_from_slice(&segment[..keep]);
+    }
+
+    fn take(&mut self) -> String {
+        let text = String::from_utf8_lossy(&self.bytes).into_owned();
+        self.bytes.clear();
+        self.trailing_cr = false;
+        text
+    }
+
+    fn finish(&mut self) -> Option<String> {
+        if self.trailing_cr {
+            self.bytes.clear();
+        }
+        (self.trailing_cr || !self.bytes.is_empty()).then(|| self.take())
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,7 +98,7 @@ impl Runner {
         Ok(Self {
             child,
             output: BufReader::new(read),
-            pending: Vec::new(),
+            pending: PendingLine::default(),
             exited: None,
             drained: false,
             interrupted: false,
@@ -108,19 +149,17 @@ impl Runner {
             };
             if chunk.is_empty() {
                 self.drained = true;
-                if !self.pending.is_empty() {
-                    line(String::from_utf8_lossy(&self.pending).into_owned());
+                if let Some(text) = self.pending.finish() {
+                    line(text);
                 }
                 return Ok(());
             }
             let consumed = if let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
-                self.pending.extend_from_slice(&chunk[..end]);
-                let bytes = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
-                line(String::from_utf8_lossy(bytes).into_owned());
-                self.pending.clear();
+                self.pending.append(&chunk[..end]);
+                line(self.pending.take());
                 end + 1
             } else {
-                self.pending.extend_from_slice(chunk);
+                self.pending.append(chunk);
                 chunk.len()
             };
             self.output.consume(consumed);
@@ -227,6 +266,35 @@ mod tests {
         let exit = finish(&mut runner, &mut lines);
         assert_eq!(exit, Outcome::Failed(7));
         assert_eq!(lines, ["one two words", "two", "three"]);
+    }
+
+    #[test]
+    fn truncates_long_output_lines_and_keeps_the_lines_after_them() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "printf 'start%*sdiscard\\n\\nnext line' \"$1\" ''",
+            &[(MAX_LINE_BYTES * 3).to_string()],
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Done);
+        let clipped = format!("start{}", " ".repeat(MAX_LINE_BYTES - "start".len()));
+        assert_eq!(lines, [clipped.as_str(), "", "next line"]);
+    }
+
+    #[test]
+    fn long_progress_output_keeps_the_latest_text_before_crlf() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "printf 'first%*s\\rsecond%*s\\rlatest\\r\\nnext\\n' \"$1\" '' \"$1\" ''",
+            &[(MAX_LINE_BYTES * 3).to_string()],
+        )
+        .unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Done);
+        assert_eq!(lines, ["latest", "next"]);
     }
 
     #[test]
