@@ -1918,10 +1918,13 @@ fn docker_receives_preferences_and_environment_overrides_them() {
     let fx = Fixture::new();
     fx.set("public_domain", "example.com");
     fx.set("lan_ip", "192.0.2.10");
+    fx.set("backup_remote", "holo_backup:");
     fx.holo().args(["docker", "config"]).assert().success();
     assert_eq!(
         fx.read("docker.env"),
-        "HOLO_BACKUP_KEEP_LOCAL=2\nHOLO_BACKUP_KEEP_REMOTE=14\nHOLO_CONFIG=".to_owned()
+        "HOLO_BACKUP_KEEP_LOCAL=2\nHOLO_BACKUP_KEEP_REMOTE=14\n\
+         HOLO_BACKUP_REMOTE=holo_backup:\nHOLO_CONFIG="
+            .to_owned()
             + &fx.path("config.toml").display().to_string()
             + "\nHOLO_DATA_DIR=/opt\nHOLO_DIRECT_NETWORK=holo_direct\nHOLO_DOCKER_NETWORK=holo\n\
                HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default\n\

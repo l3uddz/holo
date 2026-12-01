@@ -18,6 +18,7 @@ use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
 use crate::verify;
+use crate::{rclone, remote};
 
 pub(crate) fn create(
     config: &Config,
@@ -92,10 +93,14 @@ fn execute(
     } else {
         done!("backup run {}", manifest.time);
     }
-    let local = read_local_runs(base)?;
-    let keep = keep_count(config, Key::BackupKeepLocal)?;
-    let plan = retention::local_plan(&local, &manifest.host, keep, None);
-    let retention_failed = delete_local_runs(base, &plan, interrupt)?;
+    let retention_failed = if config.get(Key::BackupRemote).is_some() {
+        remote::maintain(config, base, &manifest.host, interrupt)?
+    } else {
+        let local = read_local_runs(base)?;
+        let keep = keep_count(config, Key::BackupKeepLocal)?;
+        let plan = retention::local_plan(&local, &manifest.host, keep, None);
+        delete_local_runs(base, &plan, interrupt)?
+    };
     Ok(ExitCode::from(u8::from(failed || retention_failed)))
 }
 
@@ -420,6 +425,11 @@ fn preview(
 }
 
 fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Result<()> {
+    if let Some(remote) = config.get(Key::BackupRemote) {
+        let path = rclone::host_path(remote, &manifest.host)?;
+        note!("would upload the run to {path}");
+        return Ok(());
+    }
     let mut local = read_local_runs(base)?;
     if !local.iter().any(|run| run.name == manifest.time) {
         local.push(LocalRun {

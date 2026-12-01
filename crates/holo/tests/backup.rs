@@ -110,6 +110,101 @@ case "$1 $2" in
 esac
 "#;
 
+const RCLONE: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$FAKE_ROOT/rclone.log"
+[ -z "${TOKEN-}" ]
+operation=$1
+[ "$2" = --log-level ]
+shift 3
+
+path() {
+    case "$1" in
+        copy:*) printf '%s/%s\n' "$FAKE_ROOT/remote" "${1#copy:}" ;;
+        /*) printf '%s\n' "$1" ;;
+        *) exit 2 ;;
+    esac
+}
+
+within_max_size() {
+    [ -z "${RCLONE_MAX_SIZE-}" ] && return 0
+    limit=$(numfmt --from=iec "$RCLONE_MAX_SIZE")
+    [ "$(stat -c %s -- "$1")" -le "$limit" ]
+}
+
+transfer_files() {
+    find "$source" -type f -printf '%P\n' | while IFS= read -r relative; do
+        if [ "$exclusion" = --exclude ] && [ "$relative" = manifest.toml ]; then continue; fi
+        if ! within_max_size "$source/$relative"; then continue; fi
+        case "$operation" in
+            copy)
+                output="$target/$relative"
+                mkdir -p "$(dirname "$output")"
+                cp --sparse=always -- "$source/$relative" "$output"
+                ;;
+            check) cmp -s -- "$source/$relative" "$target/$relative" ;;
+        esac
+    done
+}
+
+case "$operation" in
+    lsf)
+        [ "$2 $3 $4" = "-R --format ps" ]
+        [ "${FAKE_RCLONE_LIST_FAILURE-}" != 1 ]
+        folder=$(path "$1")
+        [ -d "$folder" ] || exit 3
+        find "$folder" -mindepth 1 -type d -printf '%P/;-1\n'
+        find "$folder" -type f -printf '%P\n' | while IFS= read -r relative; do
+            if within_max_size "$folder/$relative"; then
+                printf '%s;%s\n' "$relative" "$(stat -c %s -- "$folder/$relative")"
+            fi
+        done
+        ;;
+    cat) cat -- "$(path "$1")" ;;
+    copy)
+        source=$(path "$1")
+        target=$(path "$2")
+        exclusion=${3-}
+        if [ "$exclusion" = --exclude ]; then [ "$4" = /manifest.toml ]; fi
+        case "${FAKE_RCLONE_FAIL_COPY-}" in
+            all|"${target##*/}") echo 'fake copy failed' >&2; exit 1 ;;
+        esac
+        echo 'fake rclone notice' >&2
+        mkdir -p "$target"
+        if [ "${FAKE_RCLONE_BLOCK-}" = 1 ]; then
+            trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
+            sleep 60 &
+            touch "$FAKE_ROOT/rclone-ready"
+            wait "$!"
+        fi
+        transfer_files
+        case "${FAKE_RCLONE_DAMAGE-}" in
+            size) truncate -s 1 "$target/holo.tar.zst" ;;
+            hash) dd if=/dev/zero of="$target/holo.tar.zst" bs=1 count=1 conv=notrunc status=none ;;
+        esac
+        ;;
+    check)
+        [ "$1" = --one-way ] && [ "$4 $5" = "--exclude /manifest.toml" ]
+        source=$(path "$2")
+        target=$(path "$3")
+        exclusion=$4
+        transfer_files
+        ;;
+    copyto)
+        source=$(path "$1")
+        target=$(path "$2")
+        if within_max_size "$source"; then cp -- "$source" "$target"; fi
+        ;;
+    deletefile) rm -- "$(path "$1")" ;;
+    purge) rm -r -- "$(path "$1")" ;;
+    *) exit 2 ;;
+esac
+"#;
+
+const FIRST_RUN: &str = "20000101T000000Z";
+const SECOND_RUN: &str = "20000102T000000Z";
+const THIRD_RUN: &str = "20000103T000000Z";
+
 fn bin() -> &'static Path {
     static BIN: OnceLock<TempDir> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -156,11 +251,30 @@ impl Fixture {
         self.write(&format!("data/{name}/data"), "app data\n");
     }
 
+    fn with_rclone() -> Self {
+        let fx = Self::new();
+        fx.app("alpha");
+        fs::create_dir(fx.path("bin")).unwrap();
+        executable(&fx.path("bin/rclone"), RCLONE);
+        fx.holo()
+            .args(["config", "set", "hostname", "host"])
+            .assert()
+            .success();
+        fx
+    }
+
     fn holo(&self) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
         command
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bin().display()))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    self.path("bin").display(),
+                    bin().display()
+                ),
+            )
             .env("HOLO_CONFIG", self.path("config/config.toml"))
             .env("DOCKER_LOG", self.path("docker.log"))
             .env("FAKE_ROOT", self.0.path());
@@ -171,6 +285,34 @@ impl Fixture {
         let mut cmd = self.holo();
         cmd.args(["backup", "create"]);
         cmd
+    }
+
+    fn remote(&self) -> Command {
+        let mut cmd = self.holo();
+        cmd.env("HOLO_BACKUP_REMOTE", "copy:servers");
+        cmd
+    }
+
+    fn remote_create(&self) -> Command {
+        let mut cmd = self.remote();
+        cmd.args(["backup", "create"]);
+        cmd
+    }
+
+    fn remote_host(&self, host: &str) -> PathBuf {
+        self.path("remote/servers").join(host)
+    }
+
+    fn move_to_remote(&self, name: &str, host: &str) -> PathBuf {
+        let folder = self.remote_host(host);
+        fs::create_dir_all(&folder).unwrap();
+        let remote = folder.join(name);
+        fs::rename(self.path("backups").join(name), &remote).unwrap();
+        remote
+    }
+
+    fn rclone_log(&self) -> String {
+        fs::read_to_string(self.path("rclone.log")).unwrap()
     }
 
     fn run(&self) -> PathBuf {
@@ -1128,6 +1270,342 @@ fn failed_retention_returns_one_and_still_removes_other_old_runs() {
         .stderr(predicate::str::contains("· removed run 20000101T000000Z"));
     assert!(protected.exists());
     assert!(!removable.exists());
+}
+
+#[test]
+fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("→ uploading "))
+        .stderr(predicate::str::contains("    fake rclone notice"))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    let local = fx.run();
+    let remote = fx.remote_host("host").join(local.file_name().unwrap());
+    for file in ["holo.tar.zst", "apps/alpha.tar.zst", "manifest.toml"] {
+        assert_eq!(
+            fs::read(local.join(file)).unwrap(),
+            fs::read(remote.join(file)).unwrap()
+        );
+    }
+    let log = fx.rclone_log();
+    let operations: Vec<_> = log
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(operations, ["lsf", "copy", "lsf", "check", "copyto"]);
+    assert!(log.starts_with("lsf --log-level NOTICE copy:servers/host -R --format ps\n"));
+}
+
+#[test]
+fn without_a_remote_or_in_a_dry_run_holo_does_not_call_rclone() {
+    let fx = Fixture::with_rclone();
+    fx.create().assert().success();
+    fx.remote_create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "would upload the run to copy:servers/host",
+        ));
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
+fn remote_listing_failure_keeps_local_and_remote_runs() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let local = fx.seed_run(SECOND_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_LIST_FAILURE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("cannot list backup remote"));
+    assert!(local.join("manifest.toml").is_file());
+    assert!(remote.join("manifest.toml").is_file());
+    assert_eq!(
+        fx.rclone_log(),
+        "lsf --log-level NOTICE copy:servers/host -R --format ps\n"
+    );
+}
+
+#[test]
+fn a_later_create_catches_up_failed_uploads_oldest_first() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("fake copy failed"));
+    fx.move_latest_run(FIRST_RUN);
+    let output = fx.remote_create().output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let completed: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("✓ uploaded "))
+        .collect();
+    assert_eq!(completed.len(), 2, "{stderr}");
+    assert_eq!(completed[0], format!("✓ uploaded {FIRST_RUN}"));
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
+    output.assert().success();
+}
+
+#[test]
+fn two_catchups_upload_each_run_once_and_keep_one_local_and_two_remote() {
+    let fx = Fixture::with_rclone();
+    for run in [FIRST_RUN, SECOND_RUN, THIRD_RUN] {
+        fx.seed_run(run);
+    }
+    let create = || {
+        fx.remote_create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "2")
+            .assert()
+            .success()
+    };
+    create();
+    let newest = fx.run();
+    let host = fx.remote_host("host");
+    assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
+    // Run names use the UTC second. Let the next create get a new name.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    create();
+
+    let latest = fx.run();
+    assert_ne!(newest, latest);
+    assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
+    assert!(!host.join(THIRD_RUN).exists());
+    assert!(
+        host.join(newest.file_name().unwrap())
+            .join("manifest.toml")
+            .is_file()
+    );
+    assert!(
+        host.join(latest.file_name().unwrap())
+            .join("manifest.toml")
+            .is_file()
+    );
+    let log = fx.rclone_log();
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("copy ")).count(),
+        3
+    );
+}
+
+#[test]
+fn a_failed_upload_keeps_an_older_candidate_and_later_uploads_continue() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", FIRST_RUN)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "kept 1 local run(s) not on the remote",
+        ))
+        .stderr(predicate::str::contains("Run holo backup upload"))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    assert!(old.is_dir());
+    assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
+    assert_eq!(fs::read_dir(fx.remote_host("host")).unwrap().count(), 1);
+}
+
+#[test]
+fn mismatching_remote_archives_never_get_a_manifest() {
+    for (mode, error) in [
+        ("size", "remote file holo.tar.zst"),
+        ("hash", "rclone check failed"),
+    ] {
+        let fx = Fixture::with_rclone();
+        fx.remote_create()
+            .env("FAKE_RCLONE_DAMAGE", mode)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(error));
+        let run = fx.remote_host("host").join(fx.run().file_name().unwrap());
+        assert!(run.join("holo.tar.zst").is_file());
+        assert!(!run.join("manifest.toml").exists());
+        assert!(!fx.rclone_log().contains("copyto "));
+    }
+}
+
+#[test]
+fn upload_refuses_a_missing_local_archive_and_a_foreign_remote_file() {
+    for (missing, error) in [
+        (true, "local archive apps/alpha.tar.zst"),
+        (false, "foreign file notes.txt"),
+    ] {
+        let fx = Fixture::with_rclone();
+        let old = fx.seed_run(FIRST_RUN);
+        if missing {
+            fs::remove_file(old.join("apps/alpha.tar.zst")).unwrap();
+        } else {
+            fx.write(
+                &format!("remote/servers/host/{FIRST_RUN}/notes.txt"),
+                "foreign",
+            );
+        }
+        fx.remote_create()
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(error));
+        let dest = fx.remote_host("host").join(FIRST_RUN);
+        assert!(!dest.join("manifest.toml").exists());
+        assert!(!dest.join("holo.tar.zst").exists());
+    }
+}
+
+#[test]
+fn a_newer_failed_upload_does_not_expire_an_uploaded_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1);
+    assert!(old.join("manifest.toml").is_file());
+    let log = fx.rclone_log();
+    assert!(log.contains(&format!(
+        "cat --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml"
+    )));
+    assert!(!log.contains("deletefile "));
+    assert!(!log.contains("purge "));
+}
+
+#[test]
+fn runs_with_another_host_in_the_manifest_stay_local() {
+    let fx = Fixture::with_rclone();
+    fx.create().env("HOLO_HOSTNAME", "old").assert().success();
+    let old = fx.move_latest_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "keeping run {FIRST_RUN}: it belongs to the host old"
+        )));
+    assert!(old.is_dir());
+    assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
+}
+
+#[test]
+fn a_shell_size_filter_cannot_skip_an_archive() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let size = 100 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(old.join("holo.tar.zst"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let manifest = old.join("manifest.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    let size_line = contents
+        .lines()
+        .find(|line| line.starts_with("size = "))
+        .unwrap();
+    fs::write(
+        &manifest,
+        contents.replacen(size_line, &format!("size = {size}"), 1),
+    )
+    .unwrap();
+
+    fx.remote_create()
+        .env("RCLONE_MAX_SIZE", "50M")
+        .assert()
+        .success();
+    let remote = fx.remote_host("host").join(FIRST_RUN);
+    assert_eq!(
+        fs::metadata(remote.join("holo.tar.zst")).unwrap().len(),
+        size
+    );
+    assert!(remote.join("manifest.toml").is_file());
+}
+
+#[test]
+fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folders() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    let partial = format!("remote/servers/host/{SECOND_RUN}/holo.tar.zst");
+    let foreign = format!("remote/servers/other/{FIRST_RUN}/manifest.toml");
+    fx.write(&partial, "unfinished archive");
+    fx.write(&foreign, "other host");
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "removed run {FIRST_RUN} from the remote"
+        )));
+    assert!(!old.exists());
+    assert!(fx.path(&partial).is_file());
+    assert!(fx.path(&foreign).is_file());
+    let log = fx.rclone_log();
+    assert!(log.contains(&format!(
+        "deletefile --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml\n\
+         purge --log-level NOTICE copy:servers/host/{FIRST_RUN}\n"
+    )));
+}
+
+#[test]
+fn term_during_upload_reaps_rclone_and_leaves_local_and_remote_runs_alone() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let local = fx.seed_run(SECOND_RUN);
+    let child = fx
+        .remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_BLOCK", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    terminate_rclone(&fx, child);
+
+    assert!(remote.join("manifest.toml").is_file());
+    assert!(local.join("manifest.toml").is_file());
+    assert!(!fx.rclone_log().contains("copyto "));
+    assert!(!fx.rclone_log().contains("deletefile "));
+}
+
+fn terminate_rclone(fx: &Fixture, child: std::process::Child) {
+    wait_for(&fx.path("rclone-ready"));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    child.wait_with_output().unwrap().assert().code(130);
+    assert!(fx.path("rclone-terminated").is_file());
+}
+
+#[test]
+fn a_missing_rclone_is_reported_after_the_run_is_written() {
+    let fx = Fixture::new();
+    fs::create_dir(fx.path("data")).unwrap();
+    fx.remote_create()
+        .env("PATH", bin())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Install rclone or unset backup_remote",
+        ));
+    assert!(fx.run().join("manifest.toml").is_file());
 }
 
 #[test]

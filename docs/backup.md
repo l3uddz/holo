@@ -106,6 +106,32 @@ Use `holo backup create --dry-run` to see which folders a healthy new run
 would remove. If you no longer need a run whose manifest names another host,
 remove its folder by hand. holo keeps it and reports its host.
 
+## Copy runs to another place
+
+A remote is a storage location that rclone can reach, such as Google
+Drive. Install rclone and run `rclone config` as the user who runs holo.
+Follow the Google Drive setup and name the remote `holo_backup`. See
+[Google Drive configuration](https://rclone.org/drive/#configuration).
+
+```sh
+holo config set backup_remote holo_backup:
+holo backup create
+```
+
+holo copies runs into the host's folder on the remote. If you want to use
+a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
+If several hosts share a remote, set a different `hostname` on each host.
+
+If you want to encrypt the copies, set `backup_remote` to an rclone
+`crypt` remote. rclone encrypts files before it sends them. See
+[rclone crypt](https://rclone.org/crypt/).
+
+holo keeps the newest 14 healthy runs and all newer runs on the remote by
+default. Use `holo config set backup_keep_remote <count>` to change the
+count. When an upload fails, holo keeps the local runs that still belong
+on the remote and tries again after the next backup. If an upload or
+removal fails, the command exits with 1 after it tries the other runs.
+
 ## Backup modes
 
 holo backs up each app in one of three modes:

@@ -17,6 +17,8 @@ pub enum Key {
     StacksDir,
     /// Directory that holds backup runs.
     BackupDir,
+    /// rclone remote where holo copies backup runs.
+    BackupRemote,
     /// Number of healthy backup runs to keep locally.
     BackupKeepLocal,
     /// Number of healthy backup runs to keep on the remote.
@@ -55,10 +57,11 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
+        Self::BackupRemote,
         Self::BackupKeepLocal,
         Self::BackupKeepRemote,
         Self::DockerNetwork,
@@ -85,6 +88,7 @@ impl Key {
             Self::DataDir => "data_dir",
             Self::StacksDir => "stacks_dir",
             Self::BackupDir => "backup_dir",
+            Self::BackupRemote => "backup_remote",
             Self::BackupKeepLocal => "backup_keep_local",
             Self::BackupKeepRemote => "backup_keep_remote",
             Self::DockerNetwork => "docker_network",
@@ -110,6 +114,7 @@ impl Key {
             Self::DataDir => "Host directory for persistent app data",
             Self::StacksDir => "Directory in which holo stack new creates stacks",
             Self::BackupDir => "Directory that holds backup runs",
+            Self::BackupRemote => "rclone remote where holo copies backup runs",
             Self::BackupKeepLocal => "Number of healthy backup runs to keep locally",
             Self::BackupKeepRemote => "Number of healthy backup runs to keep on the remote",
             Self::DockerNetwork => "Docker network that stack containers join",
@@ -175,6 +180,7 @@ impl Key {
         }
         match self {
             Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
+            Self::BackupRemote => check_backup_remote(value)?,
             Self::BackupKeepLocal | Self::BackupKeepRemote => ensure!(
                 value.bytes().all(|byte| byte.is_ascii_digit())
                     && value
@@ -219,6 +225,22 @@ impl Key {
         }
         Ok(())
     }
+}
+
+fn check_backup_remote(value: &str) -> Result<()> {
+    ensure!(
+        value.split_once(':').is_some_and(|(name, path)| {
+            let remote_path = Path::new(path);
+            is_simple_name(name)
+                && !path.contains('\0')
+                && !remote_path.is_absolute()
+                && !remote_path
+                    .components()
+                    .any(|part| part == Component::ParentDir)
+        }),
+        "backup_remote must be an rclone remote such as name: or name:path"
+    );
+    Ok(())
 }
 
 /// Checks a host directory: absolute, not the filesystem root, and
@@ -303,6 +325,28 @@ mod tests {
                     format!("{} must be a number from 1 to 1000", key.name())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn backup_remote_requires_a_remote_name_and_a_relative_path() {
+        assert_eq!(Key::BackupRemote.default_value(), None);
+        for name in ["holo_backup:", "name:servers", "1-a.b_c:servers/host/"] {
+            assert!(Key::BackupRemote.validate(name).is_ok(), "{name}");
+        }
+        for name in [
+            "/srv/copy",
+            ":copy",
+            "-name:",
+            "name,x=y:",
+            "name:/servers",
+            "name:../other",
+            "name:a/../b",
+        ] {
+            assert_eq!(
+                Key::BackupRemote.validate(name).unwrap_err().to_string(),
+                "backup_remote must be an rclone remote such as name: or name:path"
+            );
         }
     }
 

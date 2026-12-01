@@ -10,6 +10,7 @@ use holo_config::{Config, Key, Source};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONFIG_ARCHIVE: &str = "holo.tar.zst";
+pub(crate) const MANIFEST_FILE: &str = "manifest.toml";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Manifest {
@@ -138,15 +139,19 @@ impl Manifest {
     }
 
     pub(crate) fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join(MANIFEST_FILE);
+        let input =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Self::parse(&input)
+    }
+
+    pub(crate) fn parse(input: &str) -> Result<Self> {
         #[derive(Deserialize)]
         struct Format {
             format: u32,
         }
-        let path = dir.join("manifest.toml");
-        let input =
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let format: Format =
-            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+            toml::from_str(input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
         ensure!(
             format.format <= 1,
             "a newer holo wrote this run (format {})",
@@ -158,7 +163,7 @@ impl Manifest {
             format.format
         );
         let manifest: Self =
-            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+            toml::from_str(input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
         manifest.validate()?;
         Ok(manifest)
     }
@@ -233,7 +238,7 @@ impl Run {
     }
 
     pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
-        let mut file = private_file(&self.partial.join("manifest.toml"))?;
+        let mut file = private_file(&self.partial.join(MANIFEST_FILE))?;
         manifest.validate()?;
         file.write_all(toml::to_string(manifest)?.as_bytes())?;
         file.sync_all()?;

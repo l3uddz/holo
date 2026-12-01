@@ -15,9 +15,9 @@ you create a backup. This example keeps ten healthy runs.
 holo config set backup_keep_local 10
 ```
 
-If you return to an older version of holo, unset `backup_keep_local` and
-`backup_keep_remote` first. Older versions reject these keys in the
-configuration file.
+If you return to an older version of holo, unset `backup_keep_local`,
+`backup_keep_remote` and `backup_remote` first. Older versions reject
+these keys in the configuration file.
 
 ## Hidden Compose files
 
