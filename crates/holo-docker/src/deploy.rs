@@ -243,7 +243,13 @@ impl<'a> Deployment<'a> {
     /// Fails when containers of another folder use the Compose project
     /// `project`, so that Compose never removes or stops them.
     pub(crate) fn check_project(&self, project: &str) -> Result<()> {
-        project::check(&self.env, self.stack.root(), self.name, project)
+        project::check(
+            &self.env,
+            self.stack.root(),
+            self.name,
+            project,
+            self.config.stacks(),
+        )
     }
 
     /// The project folder check of `down`. Without the project name it only

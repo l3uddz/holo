@@ -7,6 +7,7 @@
 //! folder Compose started each one from, and refuses a folder outside the
 //! stack folder.
 
+use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -21,12 +22,14 @@ const FOLDER_LABEL: &str = "com.docker.compose.project.working_dir";
 
 /// Fails when a container of `project` comes from a folder outside `root`,
 /// the folder of the registered stack `stack`. `env` is the environment of
-/// `docker compose`.
+/// `docker compose`, and `registry` holds every registered stack, for the
+/// hint.
 pub(crate) fn check(
     env: &[(String, String)],
     root: &Path,
     stack: &str,
     project: &str,
+    registry: &BTreeMap<String, PathBuf>,
 ) -> Result<()> {
     let own = root
         .canonicalize()
@@ -54,7 +57,13 @@ pub(crate) fn check(
         .map(|(_, folder)| folder)
         .find(|folder| another_folder(folder, Path::new(folder).canonicalize(), &own));
     if let Some(folder) = other {
-        bail!(clash(stack, project, folder));
+        bail!(clash(&Clash {
+            stack,
+            project,
+            folder,
+            named: folder_project(root).is_some_and(|name| name != project),
+            registered: registered(folder, registry, stack),
+        }));
     }
     debug!("no other folder uses the Compose project {project}");
     Ok(())
@@ -92,28 +101,85 @@ fn another_folder(label: &str, resolved: io::Result<PathBuf>, own: &Path) -> boo
     }
 }
 
-/// The error for a clash with `folder`, with the fix that fits the stack.
-fn clash(stack: &str, project: &str, folder: &str) -> String {
+/// The project name that Compose derives from the folder `root`: its name
+/// in lowercase, without any character other than `a-z`, `0-9`, `_` and
+/// `-`, and without a leading `_` or `-`.
+fn folder_project(root: &Path) -> Option<String> {
+    let name = root.file_name()?.to_str()?.to_lowercase();
+    let kept: String = name
+        .chars()
+        .filter(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || matches!(ch, '_' | '-'))
+        .collect();
+    Some(kept.trim_start_matches(['_', '-']).to_owned())
+}
+
+/// The registered stack other than `stack` whose folder is `folder`. A
+/// folder that holo can't resolve is no registered stack.
+fn registered<'a>(
+    folder: &str,
+    registry: &'a BTreeMap<String, PathBuf>,
+    stack: &str,
+) -> Option<&'a str> {
+    let folder = Path::new(folder).canonicalize().ok()?;
+    registry
+        .iter()
+        .find(|(name, path)| *name != stack && path.canonicalize().is_ok_and(|path| path == folder))
+        .map(|(name, _)| name.as_str())
+}
+
+/// A clash with the containers of `folder`, and what decides the hint.
+struct Clash<'a> {
+    stack: &'a str,
+    project: &'a str,
+    folder: &'a str,
+    /// Whether `name:` or `COMPOSE_PROJECT_NAME`, not the folder name, gave
+    /// the project its name.
+    named: bool,
+    /// The registered stack that `folder` holds, if any.
+    registered: Option<&'a str>,
+}
+
+/// The error for a clash, with the fix that fits the stack.
+fn clash(clash: &Clash<'_>) -> String {
+    let Clash {
+        stack,
+        project,
+        folder,
+        ..
+    } = *clash;
     let head = format!(
         "containers of {folder} also use the Compose project {project}, and Compose would \
          remove or stop them as this stack's own"
     );
-    let old_copy = format!(
-        "if {folder} is an old copy of this stack, run `docker compose -p {project} down` first"
-    );
-    if stack == infra::NAME {
+    let fix = if stack == infra::NAME {
         format!(
-            "{head}; the host-wide services run once per host, so only one user keeps an infra \
-             stack: unregister this one with `holo stack rm {stack}`, or, {old_copy}; a rename \
-             doesn't help, because the template containers and networks have fixed names"
+            "the host-wide services run once per host, so only one user keeps an infra stack: \
+             unregister this one with `holo stack rm {stack}`; a rename doesn't help, because \
+             the template containers and networks have fixed names"
+        )
+    } else if clash.named {
+        format!(
+            "the project name {project} comes from `name:` in the stack's compose.yml or from \
+             COMPOSE_PROJECT_NAME, not from its folder, so change it to a name that no other \
+             folder uses"
         )
     } else {
         format!(
-            "{head}; give this stack another folder name (`holo stack rm {stack}`, move the \
-             folder, then `holo stack add <new path>`), or set `name:` in the stack's \
-             compose.yml; {old_copy}"
+            "give this stack another folder name (`holo stack rm {stack}`, move the folder, \
+             then `holo stack add <new path>`), or set `name:` in the stack's compose.yml to a \
+             name that no other folder uses"
         )
-    }
+    };
+    let other = clash.registered.map_or_else(
+        || {
+            format!(
+                "if {folder} is an old copy of this stack, run `docker compose -p {project} \
+                 down` first"
+            )
+        },
+        |other| format!("{folder} is the registered stack `{other}`, so keep its containers"),
+    );
+    format!("{head}; {fix}; {other}")
 }
 
 #[cfg(test)]
@@ -182,11 +248,62 @@ mod tests {
         assert!(check(dir.path()));
     }
 
+    fn hint(stack: &str, named: bool, registered: Option<&str>) -> String {
+        clash(&Clash {
+            stack,
+            project: stack,
+            folder: "/srv/other/x",
+            named,
+            registered,
+        })
+    }
+
+    #[test]
+    fn derives_the_project_name_from_the_folder_as_compose_does() {
+        // Checked against Docker Compose 5.8.1.
+        for (folder, project) in [
+            ("/srv/My.Stack", "mystack"),
+            ("/srv/_lead", "lead"),
+            ("/srv/-dash", "dash"),
+            ("/srv/Ünï Côde", "ncde"),
+            ("/srv/a b_c-D9", "ab_c-d9"),
+            ("/srv/123", "123"),
+        ] {
+            assert_eq!(
+                folder_project(Path::new(folder)).as_deref(),
+                Some(project),
+                "{folder}"
+            );
+        }
+        assert_eq!(folder_project(Path::new("/")), None);
+    }
+
+    #[test]
+    fn finds_the_registered_stack_of_a_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let (one, two) = (dir.path().join("a/media"), dir.path().join("b/media"));
+        std::fs::create_dir_all(&one).unwrap();
+        std::fs::create_dir_all(&two).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&two, &link).unwrap();
+        let registry = BTreeMap::from([
+            ("media".to_owned(), one.clone()),
+            ("copy".to_owned(), link),
+            ("gone".to_owned(), dir.path().join("gone")),
+        ]);
+        let found = |folder: &Path, stack| registered(folder.to_str().unwrap(), &registry, stack);
+        assert_eq!(found(&two, "media"), Some("copy"));
+        // The stack itself, a folder holo can't resolve, and an unknown one.
+        assert_eq!(found(&one, "media"), None);
+        assert_eq!(found(&dir.path().join("gone"), "media"), None);
+        assert_eq!(found(dir.path(), "media"), None);
+    }
+
     #[test]
     fn says_how_to_fix_a_clash() {
-        let message = clash("media", "media", "/srv/other/media");
+        let message = hint("media", false, None);
         for part in [
-            "containers of /srv/other/media also use the Compose project media",
+            "containers of /srv/other/x also use the Compose project media",
             "`holo stack rm media`",
             "`holo stack add <new path>`",
             "set `name:`",
@@ -194,7 +311,7 @@ mod tests {
         ] {
             assert!(message.contains(part), "{part}: {message}");
         }
-        let message = clash("infra", "infra", "/srv/other/infra");
+        let message = hint("infra", false, None);
         for part in [
             "only one user keeps an infra stack",
             "`holo stack rm infra`",
@@ -204,5 +321,29 @@ mod tests {
             assert!(message.contains(part), "{part}: {message}");
         }
         assert!(!message.contains("holo stack add"), "{message}");
+    }
+
+    #[test]
+    fn a_name_set_by_hand_asks_for_another_name() {
+        let named = hint("media", true, None);
+        for part in ["comes from `name:`", "COMPOSE_PROJECT_NAME", "change it"] {
+            assert!(named.contains(part), "{part}: {named}");
+        }
+        assert!(!named.contains("holo stack add"), "{named}");
+        assert!(named.contains("`docker compose -p media down`"), "{named}");
+    }
+
+    #[test]
+    fn a_registered_stack_gets_no_down_offer() {
+        let live = hint("media", false, Some("copy"));
+        assert!(
+            live.contains("/srv/other/x is the registered stack `copy`, so keep its containers"),
+            "{live}"
+        );
+        assert!(!live.contains("docker compose -p"), "{live}");
+        assert!(live.contains("holo stack add"), "{live}");
+        let infra = hint("infra", false, Some("copy"));
+        assert!(!infra.contains("docker compose -p"), "{infra}");
+        assert!(infra.contains("a rename doesn't help"), "{infra}");
     }
 }
