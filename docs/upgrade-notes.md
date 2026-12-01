@@ -7,9 +7,10 @@ describe only the current behavior. For other terms, see
 
 ## Backup retention
 
-The next `holo backup create` removes runs older than the two newest healthy
-runs by default. If you want to keep more, set `backup_keep_local` before
-you create a backup. This example keeps ten healthy runs.
+The next `holo backup create` removes runs older than the newest healthy
+run by default. holo 0.15.0 kept the two newest. If you want to keep more,
+set `backup_keep_local` before you create a backup. This example keeps ten
+healthy runs.
 
 ```sh
 holo config set backup_keep_local 10

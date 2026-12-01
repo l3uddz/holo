@@ -103,6 +103,13 @@ impl<'a> RemotePlan<'a> {
         !self.uploaded.contains_key(time) && in_window(time, self.oldest.as_deref())
     }
 
+    pub(crate) fn pending_count(&self) -> usize {
+        self.uploads
+            .iter()
+            .filter(|run| !self.uploaded.contains_key(&run.name))
+            .count()
+    }
+
     pub(crate) fn expiries(&self, keep: usize) -> Vec<&str> {
         // Count only confirmed uploads. A newer run that failed to upload
         // cannot push a healthy remote copy out.

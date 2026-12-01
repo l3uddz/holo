@@ -1922,7 +1922,7 @@ fn docker_receives_preferences_and_environment_overrides_them() {
     fx.holo().args(["docker", "config"]).assert().success();
     assert_eq!(
         fx.read("docker.env"),
-        "HOLO_BACKUP_KEEP_LOCAL=2\nHOLO_BACKUP_KEEP_REMOTE=14\n\
+        "HOLO_BACKUP_KEEP_LOCAL=1\nHOLO_BACKUP_KEEP_REMOTE=14\n\
          HOLO_BACKUP_REMOTE=holo_backup:\nHOLO_CONFIG="
             .to_owned()
             + &fx.path("config.toml").display().to_string()
