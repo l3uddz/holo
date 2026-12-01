@@ -53,12 +53,13 @@ fn draw_confirmation(frame: &mut Frame<'_>, theme: Theme, action: &Action, scrol
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
-    let popup = centered(area, area.width.saturating_sub(2).min(66), 15);
+    let popup = centered(area, area.width.saturating_sub(2).min(66), 16);
     let body = Paragraph::new(
         [
-            "↑/k, ↓/j    Move or scroll the focused pane",
+            "↑/k, ↓/j   Move or scroll   Tab/Shift-Tab   Cycle panes",
             "←/h, →/l    Focus stacks or services",
-            "Tab/Shift-Tab    Cycle pane focus",
+            "Wheel   Scroll under pointer   Click   Focus or select",
+            "Copy text    Shift-drag (Option-drag on some Macs)",
             "Home/g, End/G    First/last row (End follows output)",
             "PgUp/PgDn   Scroll output from any pane",
             "r Refresh    : Commands    ? Help",

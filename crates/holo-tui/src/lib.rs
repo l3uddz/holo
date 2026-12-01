@@ -54,11 +54,10 @@ pub fn run(command: clap::Command) -> Result<()> {
     let default_signals = terminal::register_signals()?;
     let catalog = palette::Catalog::new(&command);
     drop(command);
-    let screen = ratatui::try_init()
-        .context("failed to open the terminal screen")
+    let screen = terminal::open_screen()
         .and_then(|mut terminal| interact(&mut terminal, &program, catalog, &default_signals));
-    // Initialization can fail after enabling raw mode or entering the screen.
-    let restore = ratatui::try_restore().context("failed to restore the terminal");
+    // Opening the screen can fail after changing the terminal modes.
+    let restore = terminal::leave_screen();
     screen.and(restore)
 }
 
@@ -142,6 +141,7 @@ fn next_effect(app: &mut App) -> Result<Effect> {
     }
     match event::read().context("failed to read from the terminal")? {
         Event::Key(key) => Ok(state::key(app, key)),
+        Event::Mouse(mouse) => Ok(state::mouse(app, mouse)),
         _ => Ok(Effect::None),
     }
 }

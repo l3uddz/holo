@@ -592,6 +592,7 @@ dependencies = [
  "holo-tui",
  "holo-update",
  "predicates",
+ "rustix",
  "serde_json",
  "sha2",
  "tar",

@@ -8,13 +8,40 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+};
 use ratatui::crossterm::execute;
 use ratatui::crossterm::terminal::{EnterAlternateScreen, disable_raw_mode, enable_raw_mode};
 use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
 use signal_hook::consts::{SIGINT, SIGQUIT};
 
 use crate::action::{Action, Destination};
+
+pub(crate) fn open_screen() -> Result<DefaultTerminal> {
+    let mut terminal = ratatui::try_init().context("failed to open the terminal screen")?;
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_mouse_capture();
+        hook(info);
+    }));
+    enable_mouse_capture(&mut terminal)?;
+    Ok(terminal)
+}
+
+fn enable_mouse_capture(terminal: &mut DefaultTerminal) -> Result<()> {
+    execute!(terminal.backend_mut(), EnableMouseCapture).context("failed to enable mouse capture")
+}
+
+fn disable_mouse_capture() -> io::Result<()> {
+    execute!(io::stdout(), DisableMouseCapture)
+}
+
+pub(crate) fn leave_screen() -> Result<()> {
+    let mouse = disable_mouse_capture().context("failed to disable mouse capture");
+    let restore = ratatui::try_restore().context("failed to restore the terminal");
+    mouse.and(restore)
+}
 
 pub(crate) fn register_signals() -> Result<Arc<AtomicBool>> {
     let default_signals = Arc::new(AtomicBool::new(true));
@@ -34,7 +61,7 @@ pub(crate) fn handoff(
     terminal
         .show_cursor()
         .context("failed to show the terminal cursor")?;
-    ratatui::try_restore().context("failed to leave the terminal screen")?;
+    leave_screen()?;
     let result = run_in_terminal(program, action, default_signals);
     default_signals.store(true, Ordering::SeqCst);
     let restart = result?;
@@ -47,7 +74,8 @@ pub(crate) fn handoff(
         .context("failed to return to the terminal screen")?;
     terminal
         .clear()
-        .context("failed to clear the terminal screen")
+        .context("failed to clear the terminal screen")?;
+    enable_mouse_capture(terminal)
 }
 
 fn run_in_terminal(program: &Path, action: &Action, default_signals: &AtomicBool) -> Result<bool> {
@@ -100,6 +128,7 @@ fn wait_for_enter() -> io::Result<()> {
 }
 
 fn restart_tui(program: &Path) -> Result<()> {
+    // Capture is still off from the hand-off.
     disable_raw_mode().context("failed to restore the terminal before restart")?;
     Err(Command::new(program).arg("tui").exec()).context("failed to start the updated holo tui")
 }
