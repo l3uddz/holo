@@ -681,7 +681,8 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
     std::thread::sleep(Duration::from_millis(150));
     kill_process(Pid::from_child(&tui.child), Signal::TERM).unwrap();
     let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
-    assert_tui_shutdown(&mut tui, deadline);
+    // Issue #148. The terminal is still open, so holo names the signal.
+    assert_tui_exit_reason(&mut tui, deadline, "received SIGTERM");
     group.assert_gone(deadline);
 
     let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
@@ -692,9 +693,14 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
 
 #[cfg(target_os = "linux")]
 fn assert_tui_shutdown(tui: &mut Running, deadline: Instant) {
+    assert_tui_exit_reason(tui, deadline, "terminal");
+}
+
+#[cfg(target_os = "linux")]
+fn assert_tui_exit_reason(tui: &mut Running, deadline: Instant, reason: &str) {
     let (success, stderr) = tui.finish(deadline);
     assert!(!success, "{stderr}");
-    assert!(stderr.contains("terminal"), "{stderr}");
+    assert!(stderr.contains(reason), "{stderr}");
     assert!(!stderr.contains("panicked"), "{stderr}");
 }
 
