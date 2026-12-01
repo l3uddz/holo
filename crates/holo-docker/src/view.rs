@@ -71,8 +71,9 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
     })
 }
 
-/// Regenerates and resolves each registered stack quietly, keeping only
-/// backup labels and mounts. A Compose error belongs to its stack.
+/// Resolves each registered stack quietly, without changing its generated
+/// files, keeping only backup labels and mounts. A Compose error belongs to
+/// its stack.
 ///
 /// # Errors
 ///
@@ -86,7 +87,7 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             let services = backup_services(root)?;
             let compose = Deployment::new(name, &stack, config)
                 .quiet()
-                .resolved()
+                .resolved_for_backup()
                 .and_then(|value| {
                     compose::check_default_network(&value)?;
                     Ok(project(&value))

@@ -249,6 +249,39 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     assert!(!line.contains("backups"));
 }
 
+// A backup reads each stack's Compose configuration, but must leave the
+// stack's generated files as they are, in a dry run and in a real run.
+#[test]
+fn a_backup_leaves_the_generated_files_alone() {
+    for dry_run in [true, false] {
+        let fx = Fixture::new();
+        fx.app("media");
+        fx.write("stack/.compose.auto.yml", "# published by up\n");
+        let mut create = fx.create();
+        if dry_run {
+            create.arg("--dry-run");
+        }
+        create.assert().success();
+        assert_eq!(
+            fs::read_to_string(fx.path("stack/.compose.auto.yml")).unwrap(),
+            "# published by up\n"
+        );
+        for file in [
+            ".compose.auto.labels.yml",
+            ".compose.auto.next.yml",
+            ".compose.auto.view.yml",
+        ] {
+            assert!(!fx.path("stack").join(file).exists(), "{dry_run}: {file}");
+        }
+        assert!(
+            fx.log()
+                .contains("compose -f .compose.auto.view.yml config --format json\n"),
+            "{dry_run}: {}",
+            fx.log()
+        );
+    }
+}
+
 fn check_config_members(fx: &Fixture, run: &Path) {
     assert!(fx.path("stack/media/compose.auto.ingress.yml").is_file());
     let config = members(&run.join("holo.tar.zst"));
@@ -1020,7 +1053,7 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
             .stdout("")
             .stderr(
                 predicate::str::is_match(
-                    r"\d+\.\d (KiB|MiB|GiB|TiB) free at \S+/backups \(created by the run\)",
+                    r"\d+\.\d (KiB|MiB|GiB|TiB) free at \S+/backups \(the run creates it\)",
                 )
                 .unwrap(),
             )
@@ -1059,7 +1092,7 @@ fn backup_dry_run_says_nothing_of_creating_an_existing_backup_dir() {
             "free at {}\n",
             fx.path("backups").display()
         )))
-        .stderr(predicate::str::contains("created by the run").not());
+        .stderr(predicate::str::contains("the run creates it").not());
 }
 
 #[test]

@@ -407,6 +407,21 @@ impl<'a> Deployment<'a> {
         self.inspect(IngressFile::Include)
     }
 
+    /// The configuration of the stack's services as Compose resolves them,
+    /// for backups. It changes none of the generated files: it resolves from
+    /// a temporary auto file, without the labels and ingress files, which
+    /// add nothing a backup reads. It may hold secrets, so it is never shown.
+    pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
+        interrupt::check()?;
+        let (staged, _) = compose::stage_as(self.stack, &self.network, compose::VIEW_AUTO_FILE)?;
+        let json = compose::command_for_view(self.stack, ["config", "--format", "json"])
+            .own_group(self.quiet)
+            .envs(&self.env)
+            .output(self.stack.root());
+        drop(staged);
+        compose::parse_config(&json?)
+    }
+
     /// Stops the running containers of `service` in the Compose project
     /// `project`, found by their Compose labels, so it works without a
     /// valid Compose file. Succeeds only when none of them is still running.

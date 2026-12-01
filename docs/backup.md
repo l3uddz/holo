@@ -44,8 +44,9 @@ app.
 - holo notes the folders in `data_dir` that belong to no registered
   service, and a service that has no data folder. They are not in the
   backup.
-- `--dry-run` shows the backup plan without writing a backup run. holo can
-  regenerate the Compose files it uses to read backup labels.
+- `--dry-run` shows the backup plan without writing a backup run.
+- holo reads the backup labels of each stack without changing the stack's
+  generated Compose files.
 
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with
@@ -130,8 +131,7 @@ To use snapshots, do these steps:
 
 6. Reboot to apply the mount options.
 7. Run `holo backup create --dry-run` to see whether holo can use a
-   snapshot. The dry run can regenerate the Compose files that holo uses to
-   read backup labels.
+   snapshot.
 
 See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
 
