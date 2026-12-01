@@ -257,6 +257,9 @@ impl Backup<'_> {
     ) -> Result<()> {
         for job in jobs {
             self.interrupt.check()?;
+            // Announce the app first, so its container stops and starts show
+            // as details of this step.
+            job.announce();
             let stopped = self.stop(job, warned);
             let archive = match stopped {
                 Ok(mut guard) => {
@@ -265,7 +268,9 @@ impl Backup<'_> {
                         .check()
                         .and_then(|()| job.archive(helper, &self.run.partial, workers(1)));
                     guard.start()?;
-                    result?
+                    let archive = result?;
+                    job.report(&archive);
+                    archive
                 }
                 // The guard restarted what it stopped. If that failed, its
                 // journal remains, and the run must end as it does above.
@@ -307,7 +312,11 @@ impl Backup<'_> {
                     .iter()
                     .map(|job| {
                         scope.spawn(move || {
+                            job.announce();
                             let result = job.archive(helper, &self.run.partial, workers);
+                            if let Ok(archive) = &result {
+                                job.report(archive);
+                            }
                             if result.as_ref().is_err_and(storage_full) {
                                 self.interrupt.abort_helpers(self.config);
                             }
@@ -358,10 +367,19 @@ impl Job<'_> {
         self.mode == "stopped"
     }
 
+    fn announce(&self) {
+        step!("archiving {} ({})", self.app.name, self.mode);
+    }
+
+    fn report(&self, archive: &Archive) {
+        if archive.status == Status::Complete {
+            done!("archived {} ({})", self.app.name, size(archive.size));
+        }
+    }
+
     fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
         let app = self.app;
         let mut archive = self.record();
-        step!("archiving {} ({})", app.name, archive.mode);
         let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
         match helper.archive(app, &self.source, &path, workers, self.total) {
             Ok(result) => {
@@ -370,7 +388,6 @@ impl Job<'_> {
                 archive.bytes_read = result.stats.bytes_read;
                 archive.files = result.stats.files;
                 archive.warnings = result.stats.warnings;
-                done!("archived {} ({})", app.name, size(archive.size));
             }
             Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
         }

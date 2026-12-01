@@ -221,8 +221,8 @@ print(json.dumps([
                 exit 1
                 ;;
             all|"${target##*/}")
-                echo '{"level":"error","msg":"first copy attempt failed"}' >&2
                 echo '{"level":"error","msg":"fake copy failed"}' >&2
+                echo '{"level":"error","msg":"failed to set directory modtime"}' >&2
                 echo '{"level":"notice","msg":"copy retries finished"}' >&2
                 exit 1
                 ;;
@@ -1039,6 +1039,17 @@ fn check_stop_order(log: &str) {
     assert!(archive < start_provider && start_provider < start_dependent);
 }
 
+fn check_stops_under_step(stderr: &str, kept: usize) {
+    // The stops and starts are details of the app's archiving step.
+    let announced = stderr.find("→ archiving alpha (stopped)").unwrap();
+    let archived = stderr.find("✓ archived alpha").unwrap();
+    assert!(announced < kept, "{stderr}");
+    assert!(
+        stderr.find("starting dependent").unwrap() < archived,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     let fx = stop_fixture();
@@ -1057,6 +1068,7 @@ fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     assert!(kept < stop && stop < stderr.find("stopping provider").unwrap());
     let start = stderr.find("starting provider").unwrap();
     assert!(start < stderr.find("starting dependent").unwrap());
+    check_stops_under_step(&stderr, kept);
     assert!(!stderr.contains(" aa"), "{stderr}");
     let log = fx.log();
     check_stop_order(&log);
@@ -1726,9 +1738,10 @@ fn a_later_create_catches_up_failed_uploads_oldest_first() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "rclone copy failed (exit status: 1): fake copy failed",
+            "rclone copy failed (exit status: 1): fake copy failed; \
+             run with -v to see every rclone message",
         ))
-        .stderr(predicate::str::contains("first copy attempt failed").not())
+        .stderr(predicate::str::contains("failed to set directory modtime").not())
         .stderr(predicate::str::contains("copy retries finished").not())
         .stderr(predicate::str::contains(
             "1 local run is not on the remote yet. Run `holo backup upload`",

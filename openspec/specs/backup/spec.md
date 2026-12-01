@@ -178,6 +178,12 @@ Without a snapshot, holo SHALL stop, archive and restart one app at a time. It S
 - **WHEN** the user runs `holo backup create plex`
 - **THEN** holo runs `docker stop` for `plex`, writes `apps/plex.tar.zst`, runs `docker start` for `plex`, and records the mode `stopped`
 
+#### Scenario: Stop and start under the step
+
+- **GIVEN** no usable snapshot and the running container `plex` binds `/opt/plex/config`
+- **WHEN** holo backs up `plex`
+- **THEN** it logs `→ archiving plex (stopped)`, then the `stopping` and `starting` detail lines under it, then `✓ archived plex (<size>)`
+
 #### Scenario: Shared network namespace
 
 - **GIVEN** the container `vpn` binds `/opt/vpn` and the container `client` uses `network_mode: service:vpn`
