@@ -530,6 +530,89 @@ fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
     assert!(!fx.path("docker.log").exists());
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+
+    let fx = Fixture::new();
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+    unlockpt(&master).unwrap();
+    let slave = ioctl_tiocgptpeer(
+        &master,
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )
+    .unwrap();
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
+    let mut master = fs::File::from(master);
+    let slave = fs::File::from(slave);
+    let stderr = fx.path("tui-stderr");
+    let child = fx
+        .std_holo()
+        .env("HOME", fx.tmp.path())
+        .env("XDG_CONFIG_HOME", fx.path("settings"))
+        .arg("tui")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let mut command = Running { child, stderr };
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let output = read_pty_until(&mut master, b"q quit", deadline);
+    let capture_on = b"\x1b[?1000h";
+    assert!(
+        output
+            .windows(capture_on.len())
+            .any(|bytes| bytes == capture_on)
+    );
+    master.write_all(b"q").unwrap();
+    // Keep the slave open until after reading the last terminal codes.
+    let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
+    drop(slave);
+    let (success, stderr) = command.finish(deadline);
+    assert!(success, "{stderr}");
+    let capture_off = b"\x1b[?1000l";
+    assert!(
+        output
+            .windows(capture_off.len())
+            .any(|bytes| bytes == capture_off)
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn read_pty_until(master: &mut fs::File, marker: &[u8], deadline: Instant) -> Vec<u8> {
+    use std::io::{ErrorKind, Read as _};
+
+    let mut output = Vec::new();
+    loop {
+        if let Err(error) = master.read_to_end(&mut output) {
+            assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error}");
+        }
+        if output.windows(marker.len()).any(|bytes| bytes == marker) {
+            return output;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "missing {marker:?} in {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn tui_ctrl_c_returns_from_the_env_set_form() {
     let fx = Fixture::new();

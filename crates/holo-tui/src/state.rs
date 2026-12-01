@@ -1,5 +1,8 @@
 use holo_docker::overview::{Overview, ServiceRow, StackOverview};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 
 use crate::action::{Action, CHECK_ID, Destination};
@@ -7,7 +10,7 @@ use crate::form::{FieldValue, Form, edit_text};
 use crate::output::Output;
 use crate::palette::Catalog;
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pane {
     #[default]
     Stacks,
@@ -16,7 +19,7 @@ pub(crate) enum Pane {
 }
 
 impl Pane {
-    fn cycle(&self, backwards: bool) -> Self {
+    fn cycle(self, backwards: bool) -> Self {
         match (self, backwards) {
             (Self::Stacks, false) | (Self::Output, true) => Self::Services,
             (Self::Services, false) | (Self::Stacks, true) => Self::Output,
@@ -42,6 +45,40 @@ pub(crate) struct Palette {
 }
 
 #[derive(Default)]
+pub(crate) struct PaneArea {
+    pub(crate) bounds: Rect,
+    pub(crate) content: Rect,
+    pub(crate) offset: usize,
+    pub(crate) row_count: usize,
+}
+
+impl PaneArea {
+    fn row_at(&self, position: Position) -> Option<usize> {
+        let index = self.offset + usize::from(position.y - self.content.y);
+        (index < self.row_count).then_some(index)
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct PaneAreas {
+    pub(crate) stacks: PaneArea,
+    pub(crate) services: PaneArea,
+    pub(crate) output: PaneArea,
+}
+
+impl PaneAreas {
+    fn at(&self, position: Position) -> Option<(Pane, &PaneArea)> {
+        [
+            (Pane::Stacks, &self.stacks),
+            (Pane::Services, &self.services),
+            (Pane::Output, &self.output),
+        ]
+        .into_iter()
+        .find(|(_, pane)| pane.bounds.contains(position))
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct App {
     pub(crate) catalog: Catalog,
     pub(crate) palette: Option<Palette>,
@@ -49,6 +86,7 @@ pub(crate) struct App {
     pub(crate) view: Option<Overview>,
     pub(crate) config_error: Option<String>,
     pub(crate) focus: Pane,
+    pub(crate) pane_areas: PaneAreas,
     pub(crate) stacks: ListState,
     pub(crate) services: TableState,
     pub(crate) output: Output,
@@ -119,18 +157,22 @@ impl App {
         Some(Form::new(index, entry, stack, service.as_deref()))
     }
 
-    fn move_selection(&mut self, movement: Move) {
-        match self.focus {
+    fn select_stack(&mut self, next: Option<usize>) {
+        if next != self.stacks.selected() {
+            self.stacks.select(next);
+            self.services = TableState::new().with_selected(clamp(
+                None,
+                self.selected_stack().map_or(0, |stack| stack.rows.len()),
+            ));
+        }
+    }
+
+    fn move_selection(&mut self, pane: Pane, movement: Move) {
+        match pane {
             Pane::Stacks => {
                 let len = self.view.as_ref().map_or(0, |view| view.stacks.len());
                 let next = movement.index(self.stacks.selected(), len);
-                if next != self.stacks.selected() {
-                    self.stacks.select(next);
-                    self.services = TableState::new().with_selected(clamp(
-                        None,
-                        self.selected_stack().map_or(0, |stack| stack.rows.len()),
-                    ));
-                }
+                self.select_stack(next);
             }
             Pane::Services => {
                 let len = self.selected_stack().map_or(0, |stack| stack.rows.len());
@@ -170,6 +212,72 @@ impl Move {
         };
         clamp(Some(next), len)
     }
+}
+
+enum MouseEffect {
+    None,
+    Scroll(Pane, Move),
+    Click(Pane, Option<usize>),
+    Dialog(KeyCode),
+}
+
+fn mouse_effect(app: &App, event: MouseEvent) -> MouseEffect {
+    if app.too_small {
+        return MouseEffect::None;
+    }
+    let position = Position::new(event.column, event.row);
+    let dialog_open =
+        app.help || app.pending.is_some() || app.form.is_some() || app.palette.is_some();
+    match event.kind {
+        MouseEventKind::ScrollUp if dialog_open => MouseEffect::Dialog(KeyCode::Up),
+        MouseEventKind::ScrollDown if dialog_open => MouseEffect::Dialog(KeyCode::Down),
+        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+            let movement = if event.kind == MouseEventKind::ScrollUp {
+                Move::Up
+            } else {
+                Move::Down
+            };
+            app.pane_areas
+                .at(position)
+                .map_or(MouseEffect::None, |(pane, _)| {
+                    MouseEffect::Scroll(pane, movement)
+                })
+        }
+        MouseEventKind::Down(MouseButton::Left) if !dialog_open => app
+            .pane_areas
+            .at(position)
+            .filter(|(_, area)| area.content.contains(position))
+            .map_or(MouseEffect::None, |(pane, area)| {
+                MouseEffect::Click(pane, area.row_at(position))
+            }),
+        _ => MouseEffect::None,
+    }
+}
+
+pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
+    match mouse_effect(app, event) {
+        MouseEffect::Scroll(Pane::Output, Move::Up) => app.output.scroll(-3),
+        MouseEffect::Scroll(Pane::Output, Move::Down) => app.output.scroll(3),
+        MouseEffect::Scroll(pane, movement) => app.move_selection(pane, movement),
+        MouseEffect::Click(pane, row) => {
+            app.focus = pane;
+            if let Some(index) = row {
+                match pane {
+                    Pane::Stacks => app.select_stack(Some(index)),
+                    Pane::Services => app.services.select(Some(index)),
+                    Pane::Output => {}
+                }
+            }
+        }
+        MouseEffect::Dialog(code) => {
+            // A dialog is open, so `dialog_key` handles the key.
+            return dialog_key(app, KeyEvent::new(code, KeyModifiers::NONE))
+                .unwrap_or(Effect::None);
+        }
+        MouseEffect::None => return Effect::None,
+    }
+    app.hint = None;
+    Effect::None
 }
 
 pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
@@ -321,10 +429,10 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::Right | KeyCode::Char('l') => app.focus = Pane::Services,
         KeyCode::Tab => app.focus = app.focus.cycle(key.modifiers.contains(KeyModifiers::SHIFT)),
         KeyCode::BackTab => app.focus = app.focus.cycle(true),
-        KeyCode::Up | KeyCode::Char('k') => app.move_selection(Move::Up),
-        KeyCode::Down | KeyCode::Char('j') => app.move_selection(Move::Down),
-        KeyCode::Home | KeyCode::Char('g') => app.move_selection(Move::First),
-        KeyCode::End | KeyCode::Char('G') => app.move_selection(Move::Last),
+        KeyCode::Up | KeyCode::Char('k') => app.move_selection(app.focus, Move::Up),
+        KeyCode::Down | KeyCode::Char('j') => app.move_selection(app.focus, Move::Down),
+        KeyCode::Home | KeyCode::Char('g') => app.move_selection(app.focus, Move::First),
+        KeyCode::End | KeyCode::Char('G') => app.move_selection(app.focus, Move::Last),
         KeyCode::PageUp => app.output.page(false),
         KeyCode::PageDown => app.output.page(true),
         KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v'))

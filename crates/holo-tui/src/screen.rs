@@ -10,11 +10,12 @@ use ratatui::widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState, 
 
 use crate::dialogs;
 use crate::output::Output;
-use crate::state::{App, Pane};
+use crate::state::{App, Pane, PaneArea, PaneAreas};
 use crate::theme::Theme;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     let area = frame.area();
+    app.pane_areas = PaneAreas::default();
     app.too_small = area.width < 60 || area.height < 16;
     if app.too_small {
         frame.render_widget(Paragraph::new("Terminal too small (need 60x16)"), area);
@@ -31,7 +32,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     .areas(area);
     draw_header(frame, header, app, theme);
     draw_body(frame, body, app, theme);
-    draw_output(
+    app.pane_areas.output = draw_output(
         frame,
         output,
         &mut app.output,
@@ -48,7 +49,7 @@ fn draw_output(
     output: &mut Output,
     theme: Theme,
     focused: bool,
-) {
+) -> PaneArea {
     let mut block = theme.pane(focused);
     block = block.title(output.action.as_ref().map_or_else(
         || " Output ".into(),
@@ -64,6 +65,11 @@ fn draw_output(
         .collect();
     frame.render_widget(block, area);
     frame.render_widget(Paragraph::new(lines), inner);
+    PaneArea {
+        bounds: area,
+        content: inner,
+        ..PaneArea::default()
+    }
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
@@ -137,15 +143,23 @@ fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
     let width = stacks_width(view);
     let [stacks, services] =
         Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(area);
-    let selected = app
+    let focused = app.focus == Pane::Stacks;
+    let block = theme.pane(focused).title(" Stacks ");
+    let content = block.inner(stacks);
+    let list = stack_list(content.width, view, focused).block(block);
+    frame.render_stateful_widget(list, stacks, &mut app.stacks);
+    app.pane_areas.stacks = PaneArea {
+        bounds: stacks,
+        content,
+        offset: app.stacks.offset(),
+        row_count: view.stacks.len(),
+    };
+    if let Some(stack) = app
         .stacks
         .selected()
-        .and_then(|index| view.stacks.get(index));
-    let focused = app.focus == Pane::Stacks;
-    let list = stack_list(stacks, view, theme, focused);
-    frame.render_stateful_widget(list, stacks, &mut app.stacks);
-    if let Some(stack) = selected {
-        draw_services(
+        .and_then(|index| view.stacks.get(index))
+    {
+        app.pane_areas.services = draw_services(
             frame,
             services,
             stack,
@@ -169,18 +183,15 @@ fn stacks_width(view: &Overview) -> u16 {
     u16::try_from((longest + 11).clamp(18, 28)).unwrap_or(28)
 }
 
-fn stack_list(area: Rect, view: &Overview, theme: Theme, focused: bool) -> List<'static> {
-    let block = theme.pane(focused).title(" Stacks ");
-    let width = usize::from(block.inner(area).width);
+fn stack_list(width: u16, view: &Overview, focused: bool) -> List<'static> {
+    let width = usize::from(width);
     let rows = view.stacks.iter().map(|stack| {
         let (status, style) = stack_status(stack, view.docker_available);
         let name_width = width.saturating_sub(status.chars().count() + 1);
         let name: String = stack.name.chars().take(name_width).collect();
         ListItem::new(format!("{name:<name_width$} {status}")).style(style)
     });
-    List::new(rows)
-        .block(block)
-        .highlight_style(Theme::selection(focused))
+    List::new(rows).highlight_style(Theme::selection(focused))
 }
 
 fn stack_status(stack: &StackOverview, docker: bool) -> (String, Style) {
@@ -224,7 +235,7 @@ fn draw_services(
     stack: &StackOverview,
     state: &mut TableState,
     style: ServiceStyle,
-) {
+) -> PaneArea {
     let title = format!(" {} · {} ", stack.name, stack.path.display());
     let block = style.theme.pane(style.focused).title(title);
     let inner = block.inner(area);
@@ -249,6 +260,14 @@ fn draw_services(
         table_area,
         state,
     );
+    let [_, content] =
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table_area);
+    PaneArea {
+        bounds: area,
+        content,
+        offset: state.offset(),
+        row_count: stack.rows.len(),
+    }
 }
 
 const SERVICE_HEADER: &str = "SERVICE";
@@ -486,7 +505,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     use crate::state::{self, Effect};
     use ratatui::style::{Color, Modifier};
@@ -704,11 +725,164 @@ mod tests {
             "holo docker up/down <stack>",
             "holo update --check",
             "Enter No change",
+            "Wheel   Scroll under pointer",
+            "Click   Focus or select",
+            "Shift-drag (Option-drag on some Macs)",
             "Esc/Ctrl-C   Close a dialog",
             "On the main screen, Ctrl-C interrupts or quits when idle",
         ] {
             assert!(text.contains(command), "{command}\n{text}");
         }
+    }
+
+    #[test]
+    fn wheel_moves_the_rows_under_the_pointer_without_changing_focus() {
+        let mut app = mouse_example();
+        app.focus = Pane::Output;
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
+        assert_eq!(app.stacks.selected(), Some(1));
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 20, 3);
+        assert_eq!(app.services.selected(), Some(1));
+        assert_eq!(app.focus, Pane::Output);
+    }
+
+    #[test]
+    fn output_wheel_scrolls_three_lines_and_end_follows_again() {
+        let mut app = mouse_example();
+        for index in 0..10 {
+            app.output.push(&format!("line {index}"));
+        }
+        render(&mut app, 80, 24, Theme::plain());
+
+        mouse(&mut app, MouseEventKind::ScrollUp, 1, 16);
+        app.output.push("new output");
+        assert_eq!(app.output.visible(6).next(), Some("line 1"));
+        assert_eq!(app.focus, Pane::Services);
+
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 16);
+        assert_eq!(app.output.visible(6).next(), Some("line 4"));
+        click(&mut app, 1, 16);
+        send(&mut app, KeyCode::End);
+        app.output.push("more output");
+        assert_eq!(app.output.visible(6).last(), Some("more output"));
+    }
+
+    #[test]
+    fn clicks_focus_panes_and_select_rows_at_the_drawn_offsets() {
+        let mut app = mouse_example();
+        app.focus = Pane::Stacks;
+        app.stacks.select(Some(19));
+        app.services.select(Some(19));
+        let screen = screen_text(&render(&mut app, 80, 24, Theme::plain()));
+        assert!(screen.lines().nth(2).unwrap().contains("stack-8"));
+        assert!(screen.lines().nth(3).unwrap().contains("service-9"));
+
+        click(&mut app, 20, 3);
+        assert_eq!(app.focus, Pane::Services);
+        assert_eq!(app.services.selected(), Some(9));
+
+        click(&mut app, 1, 16);
+        assert_eq!(app.focus, Pane::Output);
+
+        click(&mut app, 1, 2);
+        assert_eq!(app.focus, Pane::Stacks);
+        assert_eq!(app.stacks.selected(), Some(8));
+        assert_eq!(app.services.selected(), Some(0));
+    }
+
+    #[test]
+    fn clicks_ignore_the_header_borders_and_hidden_panes() {
+        let mut app = mouse_example();
+        app.focus = Pane::Output;
+        render(&mut app, 80, 24, Theme::plain());
+        for (x, y) in [(20, 2), (19, 3), (1, 1), (0, 3), (1, 15)] {
+            click(&mut app, x, y);
+            assert_eq!(app.focus, Pane::Output);
+            assert_eq!(app.stacks.selected(), Some(0));
+            assert_eq!(app.services.selected(), Some(0));
+        }
+        render(&mut app, 59, 24, Theme::plain());
+        click(&mut app, 1, 3);
+        assert_eq!(app.focus, Pane::Output);
+        assert_eq!(app.stacks.selected(), Some(0));
+    }
+
+    #[test]
+    fn dialog_wheel_uses_the_arrow_keys_without_reaching_the_panes() {
+        let mut app = mouse_example();
+        send(&mut app, KeyCode::Char(':'));
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
+        assert_eq!(app.palette.as_ref().unwrap().selection.selected(), Some(1));
+        mouse(&mut app, MouseEventKind::ScrollUp, 1, 2);
+        for ch in "restore".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        send(&mut app, KeyCode::Enter);
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
+        assert_eq!(app.form.as_ref().unwrap().selection.selected(), Some(1));
+        send(&mut app, KeyCode::Esc);
+        send(&mut app, KeyCode::Esc);
+
+        send(&mut app, KeyCode::Char('u'));
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
+        assert_eq!(app.confirmation_scroll, 1);
+        click(&mut app, 1, 3);
+        assert!(app.pending.is_some());
+        send(&mut app, KeyCode::Esc);
+
+        send(&mut app, KeyCode::Char('?'));
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
+        assert!(app.help);
+        assert_eq!(app.focus, Pane::Services);
+        assert_eq!(app.stacks.selected(), Some(0));
+    }
+
+    fn click(app: &mut App, column: u16, row: u16) {
+        mouse(app, MouseEventKind::Down(MouseButton::Left), column, row);
+    }
+
+    fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
+        assert_eq!(
+            state::mouse(
+                app,
+                MouseEvent {
+                    kind,
+                    column,
+                    row,
+                    modifiers: KeyModifiers::NONE,
+                },
+            ),
+            Effect::None
+        );
+    }
+
+    fn mouse_example() -> App {
+        let mut app = example();
+        let mut view = app.view.take().unwrap();
+        let stack = view.stacks.pop().unwrap();
+        view.stacks = (0..20)
+            .map(|index| StackOverview {
+                name: format!("stack-{index}"),
+                path: stack.path.clone(),
+                enabled: true,
+                issue: None,
+                rows: (0..20)
+                    .map(|index| ServiceRow {
+                        name: format!("service-{index}"),
+                        directory: None,
+                        containers: None,
+                    })
+                    .collect(),
+            })
+            .collect();
+        app.refresh(Ok(view));
+        app
     }
 
     #[test]
