@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read as _;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use rustix::io::retry_on_intr;
-use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use tracing::warn;
@@ -61,6 +61,7 @@ struct State {
     cancelled: AtomicBool,
     aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
+    rclone: Mutex<Option<Pid>>,
 }
 
 impl Interrupt {
@@ -72,8 +73,9 @@ impl Interrupt {
         let thread_state = Arc::clone(&state);
         let env = config.exports();
         let thread = std::thread::spawn(move || {
-            if signals.forever().next().is_some() {
+            if let Some(signal) = signals.forever().next() {
                 thread_state.cancelled.store(true, Ordering::Release);
+                cancel_rclone(&thread_state, signal);
                 cancel_helpers(&env, &thread_state);
             }
         });
@@ -129,9 +131,42 @@ impl Interrupt {
             child,
             Ticket {
                 interrupt: self,
-                name,
+                child: TrackedChild::Helper(name),
             },
         ))
+    }
+
+    pub(crate) fn spawn_rclone(&self, command: &mut Command) -> Result<(Child, Ticket<'_>)> {
+        let mut tracked = self
+            .state
+            .rclone
+            .lock()
+            .map_err(|_| anyhow::anyhow!("rclone tracker failed"))?;
+        self.check()?;
+        let child = command.spawn().map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                anyhow::anyhow!("rclone is missing. Install rclone or unset backup_remote")
+            } else {
+                anyhow::Error::new(err).context("run rclone")
+            }
+        })?;
+        *tracked = Some(Pid::from_child(&child));
+        Ok((
+            child,
+            Ticket {
+                interrupt: self,
+                child: TrackedChild::Rclone,
+            },
+        ))
+    }
+}
+
+fn cancel_rclone(state: &State, signal: i32) {
+    if let Ok(tracked) = state.rclone.lock()
+        && let Some(pid) = *tracked
+        && let Some(signal) = Signal::from_named_raw(signal)
+    {
+        let _ = kill_process_group(pid, signal);
     }
 }
 
@@ -144,7 +179,7 @@ fn cancel_helpers(env: &[(String, String)], state: &State) {
                 if let Ok(raw) = i32::try_from(pid)
                     && let Some(pid) = Pid::from_raw(raw)
                 {
-                    let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                    let _ = kill_process_group(pid, Signal::KILL);
                 }
             }
         }
@@ -164,7 +199,12 @@ impl Drop for Interrupt {
 
 pub(crate) struct Ticket<'a> {
     interrupt: &'a Interrupt,
-    name: &'a str,
+    child: TrackedChild<'a>,
+}
+
+enum TrackedChild<'a> {
+    Helper(&'a str),
+    Rclone,
 }
 
 impl Ticket<'_> {
@@ -177,8 +217,22 @@ impl Ticket<'_> {
             .take()
             .context("the backup helper stderr is missing")
             .and_then(|mut pipe| Ok(pipe.read_to_end(&mut stderr)?));
-        // Keep the PID reserved until cancel_helpers releases the registry
-        // lock and this ticket removes the helper from the registry.
+        let status = self.wait(child)?;
+        read.context("read backup helper stderr")?;
+        Ok(Output {
+            status,
+            stdout: Vec::new(),
+            stderr,
+        })
+    }
+
+    pub(crate) fn wait(self, mut child: Child) -> Result<ExitStatus> {
+        let name = match self.child {
+            TrackedChild::Helper(_) => "the backup helper",
+            TrackedChild::Rclone => "rclone",
+        };
+        // Keep the PID reserved until the signal handler releases the
+        // tracker lock and this ticket removes the child.
         let exited = retry_on_intr(|| {
             waitid(
                 WaitId::Pid(Pid::from_child(&child)),
@@ -187,20 +241,24 @@ impl Ticket<'_> {
         });
         drop(self);
         let status = child.wait();
-        exited.context("wait for the backup helper to exit")?;
-        read.context("read backup helper stderr")?;
-        Ok(Output {
-            status: status.context("reap the backup helper")?,
-            stdout: Vec::new(),
-            stderr,
-        })
+        exited.with_context(|| format!("wait for {name} to exit"))?;
+        status.with_context(|| format!("reap {name}"))
     }
 }
 
 impl Drop for Ticket<'_> {
     fn drop(&mut self) {
-        if let Ok(mut children) = self.interrupt.state.children.lock() {
-            children.remove(self.name);
+        match self.child {
+            TrackedChild::Helper(name) => {
+                if let Ok(mut children) = self.interrupt.state.children.lock() {
+                    children.remove(name);
+                }
+            }
+            TrackedChild::Rclone => {
+                if let Ok(mut tracked) = self.interrupt.state.rclone.lock() {
+                    *tracked = None;
+                }
+            }
         }
     }
 }

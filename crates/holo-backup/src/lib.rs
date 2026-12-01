@@ -7,9 +7,13 @@ mod extract;
 mod helper;
 mod manifest;
 mod proc;
+mod rclone;
+mod remote;
 mod restore;
+mod retention;
 mod rules;
 mod run;
+mod schedule;
 mod signals;
 mod snapshot;
 mod stops;
@@ -53,7 +57,29 @@ enum BackupCommand {
         exclude: Vec<String>,
     },
     /// List backup runs, newest first.
-    Ls,
+    Ls {
+        /// List runs on the backup remote.
+        #[arg(long)]
+        remote: bool,
+        /// List the remote runs of this host.
+        #[arg(long, requires = "remote")]
+        host: Option<String>,
+    },
+    /// Upload missing runs and apply retention without writing a new run.
+    Upload,
+    /// Download and verify an uploaded run.
+    Download {
+        /// Run name or latest.
+        run: String,
+        /// Read runs from this host's folder on the remote.
+        #[arg(long)]
+        host: Option<String>,
+    },
+    /// Set, remove or show the backup schedule.
+    Schedule {
+        #[command(subcommand)]
+        command: schedule::ScheduleCommand,
+    },
     /// Check the hashes and compressed archives of a run.
     Verify {
         /// Run name, run folder, or latest.
@@ -107,7 +133,11 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
             live,
             dry_run,
         } => run::create(config, version, addresses, exclude, *live, *dry_run),
-        BackupCommand::Ls => verify::ls(config),
+        BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
+        BackupCommand::Ls { .. } => verify::ls(config),
+        BackupCommand::Upload => remote::upload(config),
+        BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
+        BackupCommand::Schedule { command } => schedule::run(config, command),
         BackupCommand::Verify { run } => verify::verify(config, run),
     }
 }

@@ -507,7 +507,7 @@ mod tests {
     fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned());
+        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned()).unwrap();
         for (name, status) in [
             ("zeta", Status::Complete),
             ("beta", Status::Failed),

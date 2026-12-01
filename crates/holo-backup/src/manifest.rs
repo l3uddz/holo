@@ -10,6 +10,7 @@ use holo_config::{Config, Key, Source};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const CONFIG_ARCHIVE: &str = "holo.tar.zst";
+pub(crate) const MANIFEST_FILE: &str = "manifest.toml";
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Manifest {
@@ -73,7 +74,7 @@ pub(crate) enum Status {
 }
 
 impl Manifest {
-    pub(crate) fn new(config: &Config, version: &str, time: String) -> Self {
+    pub(crate) fn new(config: &Config, version: &str, time: String) -> Result<Self> {
         let stacks_dir = config.stacks_dir();
         let stacks = config
             .stacks()
@@ -88,22 +89,13 @@ impl Manifest {
                 labels_unread: false,
             })
             .collect();
-        let host = config.get(Key::Hostname).map_or_else(
-            || {
-                fs::read_to_string("/proc/sys/kernel/hostname")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            },
-            str::to_owned,
-        );
         let uid = owner(config, Key::Uid, rustix::process::geteuid().as_raw());
         let gid = owner(config, Key::Gid, rustix::process::getegid().as_raw());
-        Self {
+        Ok(Self {
             format: 1,
             version: version.to_owned(),
             time,
-            host,
+            host: host_name(config)?,
             data_dir: config.data_dir(),
             stacks_dir,
             default_stacks_dir: config.source(Key::StacksDir) == Some(Source::Default),
@@ -111,7 +103,13 @@ impl Manifest {
             gid,
             stacks,
             archives: Vec::new(),
-        }
+        })
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        self.archives
+            .iter()
+            .all(|archive| archive.status == Status::Complete)
     }
 
     fn validate(&self) -> Result<()> {
@@ -141,15 +139,19 @@ impl Manifest {
     }
 
     pub(crate) fn read(dir: &Path) -> Result<Self> {
+        let path = dir.join(MANIFEST_FILE);
+        let input =
+            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
+        Self::parse(&input)
+    }
+
+    pub(crate) fn parse(input: &str) -> Result<Self> {
         #[derive(Deserialize)]
         struct Format {
             format: u32,
         }
-        let path = dir.join("manifest.toml");
-        let input =
-            fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
         let format: Format =
-            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+            toml::from_str(input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
         ensure!(
             format.format <= 1,
             "a newer holo wrote this run (format {})",
@@ -161,10 +163,30 @@ impl Manifest {
             format.format
         );
         let manifest: Self =
-            toml::from_str(&input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
+            toml::from_str(input).map_err(|_| anyhow::anyhow!("invalid run manifest"))?;
         manifest.validate()?;
         Ok(manifest)
     }
+}
+
+pub(crate) fn host_name(config: &Config) -> Result<String> {
+    let host = match config.get(Key::Hostname) {
+        Some(host) => host.to_owned(),
+        None => fs::read_to_string("/proc/sys/kernel/hostname")
+            .context("read the host name. Set the hostname preference")?
+            .trim()
+            .to_owned(),
+    };
+    check_host_name(&host)?;
+    Ok(host)
+}
+
+pub(crate) fn check_host_name(host: &str) -> Result<()> {
+    ensure!(
+        !host.is_empty() && !matches!(host, "." | "..") && !host.contains(['/', '\0']),
+        "the host name must be one path component. Set the hostname preference"
+    );
+    Ok(())
 }
 
 fn owner(config: &Config, key: Key, fallback: u32) -> u32 {
@@ -201,27 +223,58 @@ pub(crate) struct Run {
 
 impl Run {
     pub(crate) fn start(base: &Path, time: &str) -> Result<Self> {
-        let final_path = base.join(time);
-        let partial = base.join(format!("{time}.partial"));
+        let run = Self::paths(base, time);
         ensure!(
-            !final_path.try_exists()?,
+            !run.final_path.try_exists()?,
             "backup run {time} already exists; try again in a second"
         );
-        private_dir(&partial)?;
-        private_dir(&partial.join("apps"))?;
-        Ok(Self {
-            partial,
-            final_path,
-        })
+        private_dir(&run.partial)?;
+        private_dir(&run.partial.join("apps"))?;
+        Ok(run)
+    }
+
+    pub(crate) fn start_download(base: &Path, time: &str) -> Result<Self> {
+        let run = Self::paths(base, time);
+        match fs::symlink_metadata(&run.final_path) {
+            Ok(_) => anyhow::bail!("backup run {time} already exists in backup_dir"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("check {}", run.final_path.display()));
+            }
+        }
+        if let Err(err) = private_dir(&run.partial) {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::AlreadyExists)
+            {
+                anyhow::bail!(
+                    "{} already exists. Remove it before downloading again",
+                    run.partial.display()
+                );
+            }
+            return Err(err);
+        }
+        Ok(run)
+    }
+
+    fn paths(base: &Path, time: &str) -> Self {
+        Self {
+            partial: base.join(format!("{time}.partial")),
+            final_path: base.join(time),
+        }
     }
 
     pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
-        let mut file = private_file(&self.partial.join("manifest.toml"))?;
+        let mut file = private_file(&self.partial.join(MANIFEST_FILE))?;
         manifest.validate()?;
         file.write_all(toml::to_string(manifest)?.as_bytes())?;
         file.sync_all()?;
         Manifest::read(&self.partial)?;
         File::open(self.partial.join("apps"))?.sync_all()?;
+        self.publish()
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
         File::open(&self.partial)?.sync_all()?;
         rustix::fs::renameat_with(
             rustix::fs::CWD,
@@ -397,7 +450,7 @@ mod tests {
     fn reads_its_own_manifest_and_refuses_future_and_unsafe_names() {
         let dir = tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0));
+        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0)).unwrap();
         let path = dir.path().join("manifest.toml");
         fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
         assert_eq!(Manifest::read(dir.path()).unwrap().time, manifest.time);

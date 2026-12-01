@@ -77,13 +77,124 @@ folder of the configuration file.
 Run folders use mode 0700, and their files use mode 0600. Keep copies
 private, because they contain secrets.
 
-`holo backup ls` shows the runs. holo never deletes a run. To free space,
-remove the run folders that you do not want. holo keeps an interrupted run
-with a `.partial` suffix. `latest` selects the newest finished run, which
-can contain failed apps.
+`holo backup ls` shows the runs. An interrupted run has a `.partial`
+suffix. `latest` selects the newest finished run, which can contain failed
+apps.
 
 `holo backup verify` compares the hash of each archive with the manifest,
 and reads every archive to its end.
+
+## Keep the newest runs
+
+After it writes a run, holo keeps the two newest healthy runs by default.
+A healthy run has every archive marked complete in its manifest. A run
+of one app counts the same as a full run.
+
+To keep more healthy runs on this host, set `backup_keep_local`.
+
+```sh
+holo config set backup_keep_local 5
+```
+
+holo keeps all runs and `.partial` folders newer than the oldest healthy
+run it keeps. It removes older run folders and reports each removal. If
+there are fewer healthy runs than the count you set, holo keeps all of them.
+If a removal fails, holo warns and exits with 1 after trying the other
+removals.
+
+Use `holo backup create --dry-run` to see which folders a healthy new run
+would remove. If you no longer need a run whose manifest names another host,
+remove its folder by hand. holo keeps it and reports its host.
+
+## Copy runs to another place
+
+A remote is a storage location that rclone can reach, such as Google
+Drive. Install rclone and run `rclone config` as the user who runs holo.
+Follow the Google Drive setup and name the remote `holo_backup`. See
+[Google Drive configuration](https://rclone.org/drive/#configuration).
+
+```sh
+holo config set backup_remote holo_backup:
+holo backup create
+```
+
+holo copies runs into the host's folder on the remote. If you want to use
+a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
+If several hosts share a remote, set a different `hostname` on each host.
+
+If you want to encrypt the copies, set `backup_remote` to an rclone
+`crypt` remote. rclone encrypts files before it sends them. See
+[rclone crypt](https://rclone.org/crypt/).
+
+holo keeps the newest 14 healthy runs and all newer runs on the remote by
+default. Use `holo config set backup_keep_remote <count>` to change the
+count. When an upload fails, holo keeps the local runs that still belong
+on the remote and tries again after the next backup. If an upload or
+removal fails, the command exits with 1 after it tries the other runs.
+
+To retry uploads without writing a new run, use `holo backup upload`.
+It also removes old runs under the same rules as `holo backup create`.
+
+```sh
+holo backup upload
+holo backup ls --remote
+holo backup ls --remote --host old-host
+```
+
+The remote list shows each run's size and marks it `uploaded` or
+`incomplete`. An incomplete remote run has no manifest. Use `--host`
+to list runs in another host's folder on the same remote.
+
+## Restore a run from the remote
+
+Choose an uploaded run from the remote list. To copy the newest uploaded
+run, use `latest`. If the run belongs to another host, pass `--host`.
+
+```sh
+holo backup ls --remote --host old-host
+holo backup download 20261201T030000Z --host old-host
+holo restore 20261201T030000Z --dry-run
+holo restore 20261201T030000Z
+```
+
+holo downloads the run to `backup_dir` and checks each archive that the
+manifest marks complete. It reports the download when the checks pass.
+If the download fails, holo leaves a `.partial` folder. Remove that folder
+before you download the same run again.
+
+If you download an old run of this host outside the local limit, restore
+it before the next `holo backup create`. Retention removes that run. holo
+keeps runs whose manifests name another host.
+
+## Back up on a schedule
+
+Use a systemd user session to run backups daily or weekly. A systemd user
+timer starts a command at a set time. Use one of these commands to set
+the timer.
+
+```sh
+holo backup schedule daily
+holo backup schedule weekly --day sat --at 02:30
+holo backup schedule show
+holo backup schedule off
+```
+
+The default time is 03:00. For a weekly schedule, the default day is
+`sun`. If the `timezone` preference is set, the timer uses that time zone.
+Otherwise, it uses the host's local time. If you set a schedule again,
+it replaces the previous schedule.
+
+The timer runs `holo backup create` for all apps. The run uses the usual
+upload and retention rules. If another command holds the backup lock,
+the run fails. The timer tries again at the next scheduled time.
+
+holo tries to enable lingering so the timer runs after you log out. If
+that fails, follow the command in the warning. Use `holo backup schedule show`
+to see the next run time and the result of the last run. To read a
+scheduled run's log, use `journalctl --user -u holo-backup`.
+
+If you move the holo binary, set the schedule again from the new location.
+The timer's service stores the path to the binary.
 
 ## Backup modes
 

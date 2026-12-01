@@ -60,7 +60,8 @@ Cargo workspace; run commands from the repository root.
   command-line exclusions. `run.rs` plans or writes one backup.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
   `stops.rs` plans the order of container stops and starts and writes
-  the recovery journal. `signals.rs` tracks helpers during interruptions.
+  the recovery journal. `signals.rs` tracks helpers and rclone process
+  groups during interruptions.
   `proc.rs` runs Docker commands in their own process groups.
   `helper.rs` runs only holo's own static binary in the helper container.
   Keep the archive stream on stdout and away from container logs.
@@ -69,6 +70,10 @@ Cargo workspace; run commands from the repository root.
   `config_archive.rs` saves and restores host preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
   `verify.rs` lists and verifies runs. `restore.rs` checks and applies a restore.
+  `retention.rs` decides which runs to keep, upload and remove.
+  `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
+  uploads, downloads and removes runs on the backup remote.
+  `schedule.rs` writes, removes and shows the systemd user timer.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros.
@@ -264,6 +269,8 @@ needs no Docker:
   against local servers in place of the GitHub API, and in
   `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
   helper with the same arguments and streams. A fake `btrfs` copies folders.
+  Fake `rclone`, `systemctl`, `systemd-analyze` and `loginctl` cover remote
+  backups and schedules in temporary folders.
   Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
   mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
