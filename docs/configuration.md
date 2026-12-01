@@ -94,8 +94,8 @@ A name is for the whole host: one value for every stack. A name uses
 uppercase letters, digits and `_`. holo refuses names that change
 holo, Docker or how programs start:
 
-- names that start with `HOLO_` (use `holo config` for these), `COMPOSE_`,
-  `DOCKER_`, `BUILDKIT_`, `LC_` or `LD_`;
+- Names that start with `HOLO_` (use `holo config` for these), `COMPOSE_`,
+  `DOCKER_`, `BUILDKIT_`, `LC_` or `LD_`.
 - `PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`, `PWD`, `TMPDIR`, `LANG`,
   `TERM`, `BASH_ENV` and `ENV`.
 

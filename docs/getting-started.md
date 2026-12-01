@@ -147,3 +147,19 @@ These options change how much holo shows:
 With `-v` and `-vv`, lines show timestamps, targets and level names instead
 of icons. Trace output masks the value of every variable that is not a
 `HOLO_*` preference.
+
+## If something goes wrong
+
+- If holo says `no stacks are registered`, make a stack first. See [Make a stack](#make-a-stack).
+- If Compose stops with `run holo config set uid <uid>` or
+  `gid <gid>`, set those preferences. See
+  [Set the user that containers run as](#set-the-user-that-containers-run-as).
+- If `holo docker up` fails with `failed to create` and a folder in
+  `data_dir`, your user cannot write to `data_dir`. Set `data_dir` to a folder that your
+  user can write to, such as `holo config set data_dir /srv/apps`, or create
+  the folder of the service yourself.
+- If `holo docker up` fails with an error of Compose, run
+  `holo docker config <stack>`. It shows the error of Compose, so that you
+  can fix the file.
+- If you want more detail, add `-v` to the command. holo then shows every
+  command that it runs.

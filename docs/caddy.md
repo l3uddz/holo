@@ -245,5 +245,5 @@ services, a token without DNS permissions logs only at `debug`.
   token in the Cloudflare dashboard.
 - If Caddy gets no certificate, make sure that the name points at the host,
   and that TCP 80 and TCP 443 reach it.
-- If Caddy cannot save its certificates, its data folder has the wrong
-  owner. See step 3 of [Set up Caddy](#set-up-caddy).
+- If the data folder of Caddy is not owned by `uid`:`gid`, change its
+  owner as in step 3 of [Set up Caddy](#set-up-caddy).

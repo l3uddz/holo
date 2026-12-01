@@ -19,12 +19,12 @@ names do not depend on the name of the stack. Before Dockflare 6, Caddy 4
 and autoheal 3, Compose named these networks after the stack, such as
 `base_dockflare_internal`.
 
-After `holo update` to these versions, run these commands. The routes are
-down between the two commands.
+After `holo update` to these versions, run these commands for the stack
+that holds the service. The routes are down between the two commands.
 
 ```sh
-holo docker down infra
-holo docker up infra
+holo docker down <stack>
+holo docker up <stack>
 ```
 
 A plain `up` is not enough. Compose keeps the containers, removes their old
@@ -88,7 +88,7 @@ needs an override or a tunnel rule that you wrote by hand.
   `network_mode`.
 - Networks in an override of `<name>-cloudflared`. Compose merges them with
   the networks of the template. So cloudflared now also joins `default` and
-  `<name>_egress`, which version 6 renames to `holo_<name>_egress`.
+  `<name>_egress`.
 - `dockflare.*` labels in an override of `<name>`. They merge with the
   labels of the template. With `dockflare.enable: "true"`, indexed routes
   such as `dockflare.0.hostname` now come with the route of the template to

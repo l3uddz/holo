@@ -33,9 +33,13 @@ The line of a template file shows `<stack>/<name>`, the template and its
 version, and then one of these:
 
 - `-> <version>`: `holo update` rewrites the file to that version.
-- `up to date`: the file is at the current version.
-- `edited`: somebody edited the file by hand.
-- `unknown template`: this holo does not know the template.
+- `up to date`: the file is at the current version. holo does not rewrite
+  it, edited or not.
+- `edited`: the file is at an older version, and somebody edited it by
+  hand. `holo update` leaves it alone. See
+  [If something goes wrong](#if-something-goes-wrong).
+- `unknown template`: this holo does not know the template that the file
+  names.
 - `failed`: the check of the file failed. A stack that holo cannot scan
   shows as `<stack>  failed`.
 
