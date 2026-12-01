@@ -1,8 +1,9 @@
 # Upgrade notes
 
 This page helps you move an older host or service to the current version of
-holo. Each note says what changed and what you do. The other pages describe
-only the current behavior.
+holo. Each note explains what changed and what you must do. The other pages
+describe only the current behavior. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
 
 ## Template versions
 
@@ -49,10 +50,9 @@ Dockflare. What the next `holo docker up` does depends on
 - No route labels: the route goes up at `dockflare.<public_domain>` with
   `public-default-bypass`. To keep it off, first run
   `holo docker override dockflare --label dockflare.enable=false`.
-- Only `dockflare.enable: "true"`, from the steps of version 3 that turned
-  the route on by hand: the route moves from `authenticated-default` to
-  `public-default-bypass`, so it becomes public. To keep it private, first
-  run
+- Only `dockflare.enable: "true"`, from the version 3 steps that turned the
+  route on by hand: the route moves from `authenticated-default` to
+  `public-default-bypass` and becomes public. To keep it private, first run
   `holo docker override dockflare --label dockflare.access.groups=authenticated-default`.
 - Labels from `holo docker access`: they set the policy and win over the
   labels of the template, so the route stays as it is.
@@ -75,10 +75,10 @@ needs an override or a tunnel rule that you wrote by hand.
      It can be a manual rule in the Dockflare UI, or the `dockflare.*` or
      `holo.ingress` labels of a container. Apply a change of labels with
      `holo docker up`, so that the running container loses the labels too.
-  2. Wait until Dockflare drops the rule after its grace period. Then, in
-     the Cloudflare dashboard, delete any entry that is left in the public
-     hostnames of the tunnel, also one that you made there by hand. No
-     hostname must point to `<name>:5000`.
+  2. Wait until Dockflare drops the rule after its grace period. Then delete
+     any remaining entry in the tunnel public hostnames in the Cloudflare
+     dashboard, including entries that you created by hand. No hostname must
+     point to `<name>:5000`.
 
   If you cannot wait, first add the wildcard Access application. Then do
   steps 2 and 3 of [Do it by hand](dockflare.md#do-it-by-hand), so that
@@ -103,7 +103,7 @@ needs an override or a tunnel rule that you wrote by hand.
 
 ### The Dockflare socket proxy as root
 
-A Dockflare service that an older holo made before the socket proxy ran
+A Dockflare service that an older holo created before the socket proxy ran
 without root keeps `user: "0:0"` until you edit it. The current template
 runs the proxy as `65534` with the group of the socket, `docker_gid`. Such a
 service is older than managed template files, so `holo update` does not
@@ -116,7 +116,7 @@ change it. To get the current file, see
 a [healthcheck](autoheal.md#healthchecks-of-the-templates), so the next
 `holo docker up` recreates the proxy.
 
-A token that you made for `holo docker access` before holo created DNS
+A token that you created for `holo docker access` before holo created DNS
 records lacks `Zone: DNS: Edit`. Add it in the Cloudflare dashboard. If you
 do not, `up` warns on each run of a stack with direct routes. See
 [DNS records](caddy.md#dns-records).
@@ -127,7 +127,7 @@ Version 2 of the autoheal template gives the socket proxy a healthcheck.
 
 ## Adopt a template service made before managed files
 
-A service that an older holo made with `--template` has no
+A service that an older holo created with `--template` has no
 `# holo-template:` first line, so `holo update` does not update it. These
 steps replace only its `compose.yml`:
 
@@ -156,7 +156,7 @@ the new file.
 ## Move to the flat layout and the infra stack
 
 Older holo versions kept services in `core/<name>` and `app/<name>`, and
-template services could be in any stack. holo now refuses a stack that still
+allowed template services in any stack. holo now refuses a stack that still
 has a `core/` or `app/` folder, with a hint to move its services. Move each
 stack once:
 
@@ -164,17 +164,17 @@ stack once:
    `app/<name>` up one level to `<name>`. Then remove `core/` and `app/`.
    The stack keeps its Compose project, so its containers stay.
 2. Run `holo docker down <stack>` for each stack that holds a Dockflare,
-   Caddy or autoheal service. Do this before you move those folders, because
-   their containers and networks have fixed names.
-3. Run `holo stack new infra`, and move the Dockflare, Caddy and autoheal
+   Caddy, or autoheal service. Do this before you move those folders,
+   because their containers and networks use fixed names.
+3. Run `holo stack new infra`. Move the Dockflare, Caddy, and autoheal
    folders into `<stacks_dir>/infra/`. If a stack is now empty, unregister
    it with `holo stack rm`.
 4. Run `holo update`, which rewrites the template files. Then run
-   `holo docker up`. It starts `infra` first, and writes `.holo-stack` into
+   `holo docker up`. It starts `infra` first and writes `.holo-stack` into
    the stacks that lack it.
 
 The data in `data_dir`, the `compose.local.yml` overrides, the container
-names and the networks stay the same. No DNS record changes. Compose
+names, and the networks stay the same. No DNS record changes. Compose
 recreates a container whose configuration names a path relative to its
 service folder.
 
@@ -186,12 +186,12 @@ lists it among any other unused volumes. Remove only that one, with
 ## Local overrides
 
 holo loads any `compose.local.yml` in a service folder. Before you upgrade
-to a holo with local overrides, rename or remove such files that are not
-for holo, for example files for local development.
+to a holo with local overrides, rename or remove any `compose.local.yml`
+that is not for holo, such as a file for local development.
 
 ## The old image prune
 
 Older holo versions ran `docker image prune -a -f` for the whole host on
 each `up`. holo now removes only the images that the stack replaced. See
-[Replaced images](deploy.md). To remove the images that holo now leaves, run
-`docker image prune -a` by hand when nothing needs them.
+[Replaced images](deploy.md). To remove the images that holo leaves behind,
+run `docker image prune -a` by hand when nothing needs them.
