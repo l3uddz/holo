@@ -95,9 +95,12 @@ and reads every archive to its end.
 
 ## Keep the newest runs
 
-After it writes a run, holo keeps the two newest healthy runs by default.
-A healthy run has every archive marked complete in its manifest. A run
-of one app counts the same as a full run.
+After it writes a run, holo keeps the newest healthy run by default. A
+healthy run has every archive marked complete in its manifest. A run of
+one app counts the same as a full run.
+
+holo removes the old run only after the new run is complete. So
+`backup_dir` needs room for two runs while a backup runs.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 

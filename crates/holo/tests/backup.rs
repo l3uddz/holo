@@ -1262,7 +1262,10 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
     fx.app("alpha");
     fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
     fs::rename(fx.run(), fx.path("backups/20260101T000000Z")).unwrap();
-    fx.create().assert().success();
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .assert()
+        .success();
     let complete = fs::read_dir(fx.path("backups"))
         .unwrap()
         .map(Result::unwrap)
@@ -1307,6 +1310,7 @@ fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
     std::os::unix::fs::symlink(fx.path("backups/keep-me"), &link).unwrap();
 
     fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
         .assert()
         .success()
         .stderr(predicate::str::contains("· removed run 20000102T000000Z"))
@@ -1317,6 +1321,22 @@ fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
     assert!(link.is_symlink());
     assert!(fx.path("backups/keep-me/file").is_file());
     assert!(fx.path("backups/notes.txt").is_file());
+}
+
+#[test]
+fn by_default_only_the_newest_healthy_run_stays() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let first = fx.seed_run("20000101T000000Z");
+    let second = fx.seed_run("20000102T000000Z");
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· removed run 20000101T000000Z"))
+        .stderr(predicate::str::contains("· removed run 20000102T000000Z"));
+    assert!(!first.exists());
+    assert!(!second.exists());
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 1);
 }
 
 #[test]
@@ -1341,6 +1361,7 @@ fn dry_run_reports_what_retention_would_remove_after_a_healthy_run() {
     let third = fx.seed_run("20000103T000000Z");
 
     fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
         .arg("--dry-run")
         .assert()
         .success()
