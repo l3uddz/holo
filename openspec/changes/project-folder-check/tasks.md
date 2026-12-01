@@ -5,4 +5,4 @@
 ## 2. Docs and checks
 
 - [x] 2.1 Add a short "Shared hosts" note to the README section "Several stacks", and `project.rs` to the module list in `AGENTS.md`. Commit: `docs(readme): describe stacks on a shared host`.
-- [ ] 2.2 Run `openspec validate --all --strict` and `mise run ci`.
+- [x] 2.2 Run `openspec validate --all --strict` and `mise run ci`.
