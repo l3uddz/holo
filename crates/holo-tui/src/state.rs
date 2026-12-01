@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use holo_docker::overview::{Overview, ServiceRow, StackOverview};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -6,25 +8,28 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 
 use crate::action::{Action, CHECK_ID, Destination};
+use crate::backups::Backups;
 use crate::form::{FieldValue, Form, edit_text};
 use crate::menu::{self, Menu};
 use crate::output::Output;
 use crate::palette::Catalog;
+use crate::refresh::Snapshot;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pane {
     #[default]
     Stacks,
     Services,
+    Backups,
     Output,
 }
 
 impl Pane {
-    fn cycle(self, backwards: bool) -> Self {
+    fn cycle_stacks(self, backwards: bool) -> Self {
         match (self, backwards) {
             (Self::Stacks, false) | (Self::Output, true) => Self::Services,
             (Self::Services, false) | (Self::Stacks, true) => Self::Output,
-            (Self::Output, false) | (Self::Services, true) => Self::Stacks,
+            (Self::Output, false) | (Self::Services, true) | (Self::Backups, _) => Self::Stacks,
         }
     }
 }
@@ -34,6 +39,7 @@ pub(crate) enum Effect {
     None,
     Quit,
     Refresh,
+    BackupsToggled,
     Run(Action),
     Handoff(Action),
     Interrupt,
@@ -77,6 +83,7 @@ impl PaneArea {
 pub(crate) struct PaneAreas {
     pub(crate) stacks: PaneArea,
     pub(crate) services: PaneArea,
+    pub(crate) backups: PaneArea,
     pub(crate) output: PaneArea,
 }
 
@@ -85,6 +92,7 @@ impl PaneAreas {
         [
             (Pane::Stacks, &self.stacks),
             (Pane::Services, &self.services),
+            (Pane::Backups, &self.backups),
             (Pane::Output, &self.output),
         ]
         .into_iter()
@@ -104,6 +112,8 @@ pub(crate) struct App {
     pub(crate) form: Option<Form>,
     pub(crate) menu: Option<Menu>,
     pub(crate) view: Option<Overview>,
+    pub(crate) backups: Backups,
+    pub(crate) show_backups: bool,
     pub(crate) config_error: Option<String>,
     pub(crate) focus: Pane,
     pub(crate) pane_areas: PaneAreas,
@@ -118,11 +128,51 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn apply_refresh(&mut self, view: Result<Snapshot, String>) {
+        match view {
+            Ok(snapshot) => {
+                self.refresh(Ok(snapshot.stacks));
+                if let Some(facts) = snapshot.backups {
+                    self.backups.refresh(facts);
+                }
+            }
+            Err(err) => self.refresh(Err(err)),
+        }
+    }
+
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {
         match view {
             Ok(view) => self.replace_view(view),
             Err(err) => self.config_error = Some(err),
         }
+    }
+
+    fn toggle_backups(&mut self) -> Effect {
+        self.show_backups = !self.show_backups;
+        self.focus = if self.show_backups {
+            self.backups.open(Instant::now());
+            Pane::Backups
+        } else {
+            Pane::Stacks
+        };
+        self.hint = None;
+        Effect::BackupsToggled
+    }
+
+    fn refresh_now(&mut self) -> Effect {
+        if self.show_backups {
+            self.backups.request_remote();
+            self.hint = None;
+        }
+        Effect::Refresh
+    }
+
+    fn cycle_focus(&mut self, backwards: bool) {
+        self.focus = match (self.show_backups, self.focus) {
+            (true, Pane::Output) => Pane::Backups,
+            (true, _) => Pane::Output,
+            (false, pane) => pane.cycle_stacks(backwards),
+        };
     }
 
     fn replace_view(&mut self, view: Overview) {
@@ -191,6 +241,7 @@ impl App {
         match pane {
             Pane::Stacks => self.select_stack(Some(index)),
             Pane::Services => self.services.select(Some(index)),
+            Pane::Backups => self.backups.selection.select(Some(index)),
             Pane::Output => {}
         }
     }
@@ -225,6 +276,10 @@ impl App {
                 self.services
                     .select(movement.index(self.services.selected(), len));
             }
+            Pane::Backups => self
+                .backups
+                .selection
+                .select(movement.index(self.backups.selection.selected(), self.backups.rows.len())),
             Pane::Output => match movement {
                 Move::Up => self.output.scroll(-1),
                 Move::Down => self.output.scroll(1),
@@ -235,7 +290,7 @@ impl App {
     }
 }
 
-fn clamp(index: Option<usize>, len: usize) -> Option<usize> {
+pub(crate) fn clamp(index: Option<usize>, len: usize) -> Option<usize> {
     len.checked_sub(1).map(|last| index.unwrap_or(0).min(last))
 }
 
@@ -369,7 +424,7 @@ fn open_selected_menu(app: &mut App) -> Effect {
             .services
             .selected()
             .and_then(|index| app.pane_areas.services.beside_row(index)),
-        Pane::Output => None,
+        Pane::Backups | Pane::Output => None,
     };
     if let Some(anchor) = anchor {
         open_menu(app, anchor);
@@ -392,7 +447,7 @@ fn open_menu(app: &mut App, anchor: Position) {
             };
             Some(row)
         }
-        Pane::Output => return,
+        Pane::Backups | Pane::Output => return,
     };
     app.menu = Some(Menu::new(stack, service, anchor, |path| {
         app.form_for_path(path)?.submit(&app.catalog).ok()
@@ -582,12 +637,13 @@ fn confirm(app: &mut App, key: KeyEvent) -> Effect {
 
 fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     match key.code {
-        KeyCode::Char('r') => return Effect::Refresh,
+        KeyCode::Char('r') => return app.refresh_now(),
+        KeyCode::Char('b') if key.kind == KeyEventKind::Press => return app.toggle_backups(),
         KeyCode::Char('?') if key.kind == KeyEventKind::Press => app.help = true,
-        KeyCode::Left | KeyCode::Char('h') => app.focus = Pane::Stacks,
-        KeyCode::Right | KeyCode::Char('l') => app.focus = Pane::Services,
-        KeyCode::Tab => app.focus = app.focus.cycle(key.modifiers.contains(KeyModifiers::SHIFT)),
-        KeyCode::BackTab => app.focus = app.focus.cycle(true),
+        KeyCode::Left | KeyCode::Char('h') if !app.show_backups => app.focus = Pane::Stacks,
+        KeyCode::Right | KeyCode::Char('l') if !app.show_backups => app.focus = Pane::Services,
+        KeyCode::Tab => app.cycle_focus(key.modifiers.contains(KeyModifiers::SHIFT)),
+        KeyCode::BackTab => app.cycle_focus(true),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(app.focus, Move::Up),
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(app.focus, Move::Down),
         KeyCode::Home | KeyCode::Char('g') => app.move_selection(app.focus, Move::First),
@@ -650,6 +706,9 @@ fn dispatch(app: &mut App, action: Action) -> Effect {
 }
 
 fn shortcut(app: &App, code: char) -> Option<Action> {
+    if app.show_backups {
+        return None;
+    }
     let mut form = app.form_for_path(shortcut_path(app, code)?)?;
     if code == 'v' {
         let check = form.fields.iter_mut().find(|field| field.id == CHECK_ID)?;

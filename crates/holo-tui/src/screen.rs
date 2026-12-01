@@ -1,3 +1,4 @@
+use holo_backup::overview::{ScheduleStatus, size};
 use holo_docker::overview::{
     ContainerState, EMPTY_HINT, Overview, ServiceRow, StackIssue, StackOverview, Template,
 };
@@ -8,8 +9,10 @@ use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
 
+use crate::backups::{Backups, RunRow};
 use crate::dialogs;
-use crate::output::Output;
+use crate::output::{Output, clean};
+use crate::refresh::BackupFacts;
 use crate::state::{App, Pane, PaneArea, PaneAreas};
 use crate::theme::Theme;
 
@@ -31,7 +34,11 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     ])
     .areas(area);
     draw_header(frame, header, app, theme);
-    draw_body(frame, body, app, theme);
+    if app.show_backups {
+        app.pane_areas.backups = draw_backups(frame, body, app, theme);
+    } else {
+        draw_body(frame, body, app, theme);
+    }
     app.pane_areas.output = draw_output(
         frame,
         output,
@@ -73,16 +80,181 @@ fn draw_output(
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let keys = if area.width >= 106 {
-        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  : commands  ? help  q quit"
-    } else {
-        " ↑↓ move  tab pane  space toggle  : commands  ? help  q quit"
+    let keys = match (app.show_backups, area.width >= 109) {
+        (true, true) => {
+            " ↑↓ move  tab pane  b stacks  r refresh  c create  u upload  v verify  d download  : commands  ? help  q quit"
+        }
+        (true, false) => " ↑↓ move  tab pane  b stacks  r refresh  ? help  q quit",
+        (false, true) => {
+            " ↑↓ move  tab pane  b backups  space toggle  c validate  u up  d down  v updates  : commands  ? help  q quit"
+        }
+        (false, false) => " ↑↓ move  tab pane  b backups  space  : cmds  ? help  q quit",
     };
     let text = app
         .hint
         .as_ref()
         .map_or_else(|| keys.into(), |hint| format!(" {hint}"));
     frame.render_widget(Line::styled(text, Theme::DIM), area);
+}
+
+fn draw_backups(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) -> PaneArea {
+    let focused = app.focus == Pane::Backups;
+    let block = theme.pane(focused).title(" Backups ");
+    let [summary, table] =
+        Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(block.inner(area));
+    frame.render_widget(block, area);
+    let backups = &mut app.backups;
+    let facts = backups.facts.as_ref();
+    let lines: Vec<_> = [
+        ("Local", local_summary(facts)),
+        ("Remote", remote_summary(backups)),
+        ("Schedule", schedule_summary(facts)),
+    ]
+    .into_iter()
+    .map(|(label, status)| summary_line(label, status, summary.width, theme))
+    .collect();
+    frame.render_widget(Paragraph::new(lines), summary);
+    let content = draw_backup_table(frame, table, backups, focused);
+    PaneArea {
+        bounds: area,
+        content,
+        offset: backups.selection.offset(),
+        row_count: backups.rows.len(),
+    }
+}
+
+fn summary_line(
+    label: &str,
+    summary: Result<String, String>,
+    width: u16,
+    theme: Theme,
+) -> Line<'static> {
+    let (text, style) = match summary {
+        Ok(text) => (text, Style::new()),
+        Err(error) => (error, theme.error),
+    };
+    Line::styled(fit_cell(&format!("{label}  {text}"), width), style)
+}
+
+fn local_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
+    let Some(facts) = facts else {
+        return Ok("loading…".into());
+    };
+    let runs = facts.local.as_ref().map_err(|err| clean(err))?;
+    let total = runs
+        .iter()
+        .map(|run| run.bytes)
+        .fold(0, u64::saturating_add);
+    let folder = facts
+        .folder
+        .as_ref()
+        .map_or_else(String::new, |folder| clean(&folder.to_string_lossy()));
+    Ok(format!(
+        "{} · {} · {folder}",
+        run_count(runs.len()),
+        size(total)
+    ))
+}
+
+fn remote_summary(backups: &Backups) -> Result<String, String> {
+    if backups.listing() {
+        return Ok("listing…".into());
+    }
+    let Some(report) = &backups.last_remote else {
+        return Ok("loading…".into());
+    };
+    let Some(list) = report
+        .list
+        .as_ref()
+        .map_err(|err| format!("cannot list · {}", clean(err)))?
+    else {
+        return Ok("not set".into());
+    };
+    let minutes = report.at.elapsed().as_secs() / 60;
+    let when = if minutes == 0 {
+        "just now".into()
+    } else {
+        format!("{minutes} min ago")
+    };
+    let total = list
+        .runs
+        .iter()
+        .map(|run| run.bytes)
+        .fold(0, u64::saturating_add);
+    Ok(format!(
+        "{} · {} · listed {when} · {}",
+        run_count(list.runs.len()),
+        size(total),
+        clean(&list.location)
+    ))
+}
+
+fn schedule_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
+    let Some(facts) = facts else {
+        return Ok("loading…".into());
+    };
+    let status = facts.schedule.as_ref().map_err(|err| clean(err))?;
+    Ok(match status {
+        ScheduleStatus::Off => "off".into(),
+        ScheduleStatus::On {
+            text,
+            next_run,
+            last_start,
+            last_result,
+        } => {
+            format!(
+                "{text} · next {} · last {} {last_result}",
+                clean(next_run),
+                clean(last_start)
+            )
+        }
+    })
+}
+
+fn run_count(count: usize) -> String {
+    let noun = if count == 1 { "run" } else { "runs" };
+    format!("{count} {noun}")
+}
+
+fn draw_backup_table(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    backups: &mut Backups,
+    focused: bool,
+) -> Rect {
+    let area = Rect {
+        width: area.width.saturating_sub(1),
+        ..area
+    };
+    // Leave room for a full timestamp with .partial, and one cell between columns.
+    let widths = [
+        24,
+        10,
+        4,
+        area.width.saturating_sub(24 + 10 + 4 + 6 + 4).min(14),
+        6,
+    ];
+    let rows = backups.rows.iter().map(|row| backup_row(row, widths));
+    let header = Row::new(["RUN", "STATE", "APPS", "SIZE", "WHERE"]).style(Theme::DIM);
+    let table = Table::new(rows, widths.map(Constraint::Length))
+        .header(header)
+        .row_highlight_style(Theme::selection(focused));
+    frame.render_stateful_widget(table, area, &mut backups.selection);
+    let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
+    content
+}
+
+fn backup_row(row: &RunRow, widths: [u16; 5]) -> Row<'static> {
+    let apps = row
+        .apps
+        .map_or_else(|| "–".into(), |count| count.to_string());
+    Row::new([
+        fit_cell(&row.name, widths[0]),
+        fit_cell(&row.state, widths[1]),
+        fit_cell(&apps, widths[2]),
+        fit_cell(&size(row.bytes), widths[3]),
+        row.place.label().into(),
+    ])
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
@@ -538,6 +710,7 @@ fn template_text(template: &Template) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun};
     use holo_docker::overview::{Containers, Directory, Route};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -561,6 +734,175 @@ mod tests {
         assert!(screen_text(&medium).contains("ROUTE"));
         assert!(!screen_text(&medium).contains("TEMPLATE"));
         assert!(!screen_text(&render(&mut app, 79, 24, Theme::color())).contains("ROUTE"));
+    }
+
+    fn backup_facts(runs: Vec<LocalRun>) -> BackupFacts {
+        BackupFacts {
+            folder: Some("/srv/backups".into()),
+            local: Ok(runs),
+            schedule: Ok(ScheduleStatus::Off),
+        }
+    }
+
+    fn toggle_backups(app: &mut App) {
+        let event = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
+        assert_eq!(state::key(app, event), Effect::BackupsToggled);
+    }
+
+    const NEWEST_RUN: &str = "20261202T030000Z";
+    const SHARED_RUN: &str = "20261201T030000Z";
+    const OLDEST_RUN: &str = "20261120T030000Z";
+
+    fn local_run(name: &str, state: LocalRunState) -> LocalRun {
+        LocalRun {
+            name: name.into(),
+            state,
+            apps: 2,
+            bytes: 1536,
+            modes: "snapshot".into(),
+        }
+    }
+
+    fn remote_run(name: &str, uploaded: bool) -> RemoteRun {
+        RemoteRun {
+            name: name.into(),
+            uploaded,
+            bytes: 2048,
+        }
+    }
+
+    #[test]
+    fn backups_shows_pending_unset_failed_and_finished_remote_summaries() {
+        type List = fn() -> anyhow::Result<Option<RemoteList>>;
+        let cases: [(List, &str); 3] = [
+            (|| Ok(None), "Remote  not set"),
+            (
+                || anyhow::bail!("permission denied"),
+                "Remote  cannot list · permission denied",
+            ),
+            (
+                || {
+                    Ok(Some(RemoteList {
+                        location: "example:backups/host".into(),
+                        runs: vec![remote_run(OLDEST_RUN, true)],
+                    }))
+                },
+                "Remote  1 run · 2.0 KiB · listed just now · example:backups/host",
+            ),
+        ];
+        for (list, expected) in cases {
+            let mut app = App {
+                backups: Backups::new(list),
+                ..example()
+            };
+            app.backups.refresh(backup_facts(vec![local_run(
+                NEWEST_RUN,
+                LocalRunState::Complete,
+            )]));
+            toggle_backups(&mut app);
+            let pending = screen_text(&render(&mut app, 100, 24, Theme::plain()));
+            assert!(pending.contains("Remote  listing…"), "{pending}");
+            app.backups.wait_for_remote();
+            let screen = screen_text(&render(&mut app, 100, 24, Theme::plain()));
+            for text in [
+                "Local  1 run · 1.5 KiB · /srv/backups",
+                expected,
+                "Schedule  off",
+                NEWEST_RUN,
+                " Output ",
+            ] {
+                assert!(screen.contains(text), "{text}\n{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn backups_table_merges_runs_newest_first_and_uses_local_facts() {
+        let mut app = App {
+            backups: Backups::new(|| {
+                Ok(Some(RemoteList {
+                    location: "example:backups/host".into(),
+                    runs: vec![
+                        remote_run(NEWEST_RUN, false),
+                        remote_run(SHARED_RUN, true),
+                        remote_run(OLDEST_RUN, true),
+                    ],
+                }))
+            }),
+            ..example()
+        };
+        let mut facts = backup_facts(vec![
+            local_run(NEWEST_RUN, LocalRunState::Complete),
+            local_run(SHARED_RUN, LocalRunState::Failed(1)),
+        ]);
+        facts.schedule = Ok(ScheduleStatus::On {
+            text: "weekly sun 03:00".into(),
+            next_run: "Sun 2026-12-06 03:00:00 UTC".into(),
+            last_start: "Sun 2026-11-29 03:00:00 UTC".into(),
+            last_result: "success",
+        });
+        app.backups.refresh(facts);
+        toggle_backups(&mut app);
+        app.backups.wait_for_remote();
+
+        let wide = screen_text(&render(&mut app, 110, 24, Theme::plain()));
+        assert!(wide.contains("Schedule  weekly sun 03:00 · next Sun 2026-12-06 03:00:00 UTC · last Sun 2026-11-29 03:00:00 UTC success"), "{wide}");
+        let narrow = screen_text(&render(&mut app, 60, 20, Theme::plain()));
+        let table: Vec<_> = narrow
+            .lines()
+            .filter(|line| line.contains("T030000Z") || line.contains("WHERE"))
+            .map(|line| {
+                line.trim_matches('│')
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        assert_eq!(
+            table,
+            [
+                vec!["RUN", "STATE", "APPS", "SIZE", "WHERE"],
+                vec![NEWEST_RUN, "complete", "2", "1.5", "KiB", "local"],
+                vec![SHARED_RUN, "failed:", "1", "2", "1.5", "KiB", "both"],
+                vec![OLDEST_RUN, "uploaded", "–", "2.0", "KiB", "remote"],
+            ],
+            "{narrow}"
+        );
+    }
+
+    #[test]
+    fn backups_toggle_keeps_the_stack_and_cycles_between_two_panes() {
+        let mut app = mouse_example();
+        app.backups = Backups::new(|| {
+            Ok(Some(RemoteList {
+                location: "example:backups/host".into(),
+                runs: Vec::new(),
+            }))
+        });
+        app.focus = Pane::Stacks;
+        send(&mut app, KeyCode::Down);
+        let before = app.stacks.selected();
+        assert_eq!(before, Some(1));
+        toggle_backups(&mut app);
+        assert_eq!(app.focus, Pane::Backups);
+        app.backups.wait_for_remote();
+        let view = screen_text(&render(&mut app, 80, 24, Theme::plain()));
+        assert!(
+            view.contains(" Backups ") && view.contains(" Output "),
+            "{view}"
+        );
+        assert!(!view.contains(" Stacks "), "{view}");
+        send(&mut app, KeyCode::Tab);
+        assert_eq!(app.focus, Pane::Output);
+        send(&mut app, KeyCode::BackTab);
+        assert_eq!(app.focus, Pane::Backups);
+
+        toggle_backups(&mut app);
+        let view = screen_text(&render(&mut app, 80, 24, Theme::plain()));
+        assert!(
+            view.contains(" Stacks ") && !view.contains(" Backups "),
+            "{view}"
+        );
+        assert_eq!(app.stacks.selected(), before);
     }
 
     #[test]
@@ -875,6 +1217,8 @@ mod tests {
             "holo docker config <stack>",
             "holo docker up/down <stack>",
             "holo update --check",
+            "b Switch view",
+            "In Backups, c Create  u Upload  v Verify  d Download",
             "Enter No change",
             "Wheel   Scroll under pointer",
             "Click   Focus or select",
