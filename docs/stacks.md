@@ -31,7 +31,7 @@ media/
   applies. It must not set anything in `networks.default` other than its
   name. holo reports such settings as an error.
 - `compose.local.yml` changes a service on this host only. See
-  [Services](services.md).
+  [Local overrides](services.md#local-overrides).
 
 ## Manage stacks: `holo stack`
 

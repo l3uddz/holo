@@ -1,129 +1,194 @@
 # Services
 
-- **Local overrides.** A regular `compose.local.yml` in a service directory
-  changes that service on this host without editing its `compose.yml`, for
-  example one that came from a template or a shared stack repository. holo
-  includes it after `compose.yml` as one entry
-  (`- path: [./web/compose.yml, ./web/compose.local.yml]`), so
-  Compose merges the two with its usual rules for multiple files, where
-  `!reset` removes a setting (`labels: !reset {}`) and `!override` replaces
-  one. Relative paths in it resolve from the service
-  directory. holo does not load `compose.override.yml` for services. If
-  several hosts deploy the stack from one repository, add
-  `compose.local.yml` to its `.gitignore`. `holo -v docker config` shows
-  each include that has an override.
+This page helps you add a service to a stack, change a service on one host,
+and keep the files of template services as holo made them.
 
-### Changing a service on one host: `holo docker override`
+A service is a folder in a stack that holds a `compose.yml`. You name a
+service by its address: its name, such as `plex`, or `<stack>/<name>`, such
+as `media/plex`, when two stacks have that name.
 
-`holo docker override <service>` changes the service's `compose.local.yml`
-(see local overrides above). The service is given as for `enable`.
+## Add a service: `holo docker new`
 
-**With flags**, holo sets or removes labels and environment variables
-without an editor:
+```sh
+holo docker new whoami --image traefik/whoami:v1.10
+```
+
+holo makes `whoami/compose.yml` from its own template for images:
+
+- The container runs as `uid` and `gid` from `holo config`.
+- It uses the time zone from `timezone`.
+- It keeps its data in `${HOLO_DATA_DIR}/whoami`.
+- It restarts unless you stop it.
+- Its hostname is `whoami.internal`. Other containers on the network of the
+  stack reach it by this name.
+
+Until you set `uid` and `gid`, Compose stops with a hint such as
+`run holo config set uid <uid>`. The file is yours to edit afterwards. holo
+still adds its labels and network when it deploys. To change the service on
+one host only, use a [local override](#local-overrides).
+
+### Names
+
+A service name must be a lowercase DNS label: letters, digits and `-`, at
+most 63 characters, with a letter or digit at the start and at the end. So
+`<name>.internal` is a valid hostname. holo refuses the names `core` and
+`app`, because older holo versions used folders of these names. holo never
+overwrites a service that exists.
+
+### Which stack
+
+If more than one stack other than `infra` is registered, name the stack
+first:
+
+```sh
+holo docker new media/whoami --image traefik/whoami:v1.10
+```
+
+Without a stack name, holo never picks `infra`.
+
+### Give the service a route
+
+Add `--public <port>` or `--private <port>` to give the new service a tunnel
+route on that container port. Add `--direct <port>` for a direct route
+through Caddy. For example:
+
+```sh
+holo docker new whoami --image traefik/whoami:v1.10 --public 80
+```
+
+holo writes the labels `holo.ingress` and `holo.port`. See
+[Routes](routes.md).
+
+### Use a built-in template
+
+Instead of `--image`, `--template <template>` makes the service from a
+built-in template:
+
+- `dockflare`: see [Dockflare](dockflare.md).
+- `caddy`: see [Caddy](caddy.md).
+- `autoheal`: see [Autoheal](autoheal.md).
+
+These three are infra templates. Each makes a service for the whole host,
+which goes to the [infra stack](stacks.md#the-infra-stack). A template takes
+no `--public`, `--private` or `--direct`. The same name rules apply.
+
+## Local overrides
+
+A local override is the file `compose.local.yml` in a service folder. It
+changes that service on this host, and you do not edit its `compose.yml`.
+Use it, for example, for a service from a template or from a stack
+repository that several hosts share.
+
+- holo includes it after `compose.yml`, as one entry:
+  `- path: [./web/compose.yml, ./web/compose.local.yml]`. So Compose merges
+  the two files with its usual rules for more than one file.
+- `!reset` removes a setting, as in `labels: !reset {}`. `!override`
+  replaces one.
+- Relative paths in it start from the service folder.
+- holo does not load `compose.override.yml` for services.
+- If several hosts deploy the stack from one repository, add
+  `compose.local.yml` to the `.gitignore` of the repository.
+- `holo -v docker config` shows each include that has an override.
+
+To change the file, use `holo docker override`.
+
+## Change a service on one host: `holo docker override`
+
+`holo docker override <service>` changes the `compose.local.yml` of the
+service. Give the service by its address.
+
+### With flags
+
+With flags, holo sets or removes labels and environment variables, and opens
+no editor:
 
 ```sh
 holo docker override web --label holo.ingress=private
 holo docker override web --env TZ=UTC --unset-label holo.port
 ```
 
-- `--label KEY=VALUE` and `--env KEY=VALUE` set an entry, and
-  `--unset-label KEY` and `--unset-env KEY` remove one. Each flag may repeat.
-  holo creates the file when it is missing.
+- `--label KEY=VALUE` and `--env KEY=VALUE` set an entry. `--unset-label KEY`
+  and `--unset-env KEY` remove one. You can give each flag more than once.
+  holo makes the file if it is missing.
 - holo changes only the lines of those entries, and keeps every other line,
-  comments included. Entries go under the Compose service whose name is the
-  service directory's name. To change another one in the same directory,
+  also comments.
+- holo writes the entries under the Compose service that has the name of
+  the service folder. To change another Compose service in the same folder,
   such as `<name>-redis` of the Dockflare template, add
-  `--compose-service <name>`. A name the stack doesn't define fails the
-  check, and holo puts the file back.
-- **An unset removes only holo's entry.** A label or variable that the
-  service's `compose.yml` sets stays. To change it, set it to another value,
-  or reset it in the editor with `!reset`.
-- When an unset removes a service's last entry, holo also removes the
-  service from the file, and deletes the file when nothing else is left in
-  it. A comment keeps it.
-- A value is written exactly as given, in double quotes, so Compose still
-  reads `${NAME}` in it. Write `$$` for a literal `$`.
-- **Secrets** don't belong in `compose.local.yml`, which is plain text. Store
-  them with `holo env set NAME`, and write `--env NAME='${NAME}'`.
+  `--compose-service <name>`. If the stack does not define that name, the
+  check fails, and holo puts the file back.
+- An unset removes only the entry of holo. A label or variable that the
+  `compose.yml` of the service sets stays. To change it, set it to another
+  value, or reset it in the editor with `!reset`.
+- If an unset removes the last entry of a service, holo also removes the
+  service from the file. If nothing else is left, holo deletes the file. A
+  comment keeps the file.
+- holo writes a value exactly as you give it, in double quotes. So Compose
+  still reads `${NAME}` in it. Write `$$` for a literal `$`.
+- holo rewrites a plain value such as `A: 001` as the string `"001"`, also
+  when its text stays the same. Compose can read the plain value as another
+  type.
 - holo never logs a value, only the keys.
-- A plain value such as `A: 001` is rewritten as the string `"001"`, even
-  when its text is the same, because Compose may read the plain value as
-  another type.
-- holo refuses a file it can't edit line by line, and changes nothing. That
-  includes:
-  - a link to the file or its directory;
-  - labels written as a list (`- a=1`) or a flow map (`{a: 1}`);
-  - `!reset`, and inherited entries (`<<: *defaults`);
-  - a `|+` or `>+` block scalar anywhere in the file.
 
-  The error names the line, and says to use the editor.
-- Then holo validates the stack, as `holo docker config` does. **If that
-  fails, holo puts the file back as it was** and checks the stack again, so
-  the generated `compose.auto*.yml` files match it. The error says whether
-  the stack also fails without the change. Validation covers the whole
-  stack, so a stack that is already invalid refuses every edit. Run
-  `holo docker config` to see why.
+Do not put secrets in `compose.local.yml`, because it is plain text. Store
+a secret with `holo env set NAME`, and write `--env NAME='${NAME}'`.
 
-**Without flags**, holo opens the file in your editor: the one `VISUAL`
+### Without flags
+
+Without flags, holo opens the file in your editor: the one that `VISUAL`
 names, else `EDITOR`, else `vi`.
 
-- If the file is missing, holo first creates it with a commented starting
-  point. When you save nothing, holo removes it again.
-- holo runs the variable as shell text, so it may hold options. A graphical
+- If the file is missing, holo first makes it with a commented starting
+  point. If you save nothing, holo removes it again.
+- holo runs the variable as shell text, so it can hold options. A graphical
   editor must wait until you close the file, for example `code --wait`.
 - After the editor exits, holo validates the stack. It keeps your edit even
-  when validation fails, and says to run the command again to fix it.
+  when the stack is not valid, and says to run the command again to fix it.
+
+### After the change
+
+With flags, holo then validates the stack, as `holo docker config` does. If
+the stack is not valid, holo puts the file back as it was. Then it validates
+the stack again, so that the generated `compose.auto*.yml` files match it.
+The error says whether the stack also fails without the change.
 
 Then run `holo docker up <stack>` to apply the change.
 
-### Adding a service: `holo docker new`
+## Managed template files
 
-`holo docker new whoami --image traefik/whoami:v1.10` creates
-`whoami/compose.yml` from holo's opinionated template: the container runs
-as `uid`/`gid` from `holo config`, uses `timezone`, keeps its data in
-`${HOLO_DATA_DIR}/whoami`, and restarts unless stopped. Its hostname is
-`whoami.internal`, the name other containers on the stack's network use to
-reach it. Compose stops with a hint such as `run holo config set uid <uid>`
-until those preferences are set. The file is yours to edit afterwards; holo
-still adds its labels and network when it deploys. For changes on one host
-only, use a `compose.local.yml` next to it (see local overrides above).
-
-Names must be lowercase DNS labels (letters, digits and `-`, at most 63
-characters, starting and ending with a letter or digit), so `<name>.internal`
-is a valid hostname. `core` and `app` are not allowed, because older holo
-versions used folders of these names. An existing service is never
-overwritten.
-
-When more than one stack other than `infra` is registered, name the stack
-first: `holo docker new media/whoami …`. Without a name, holo never picks
-`infra`.
-
-Add `--public <port>` or `--private <port>` to give the new service a
-tunnel route on that container port, or `--direct <port>` for a
-[direct route](routes.md#direct-routes-holo-docker-new---template-caddy):
-`holo docker new whoami --image traefik/whoami:v1.10 --public 80`
-writes the `holo.ingress` and `holo.port` labels described below.
-
-Instead of `--image`, `--template <template>` creates the service from a
-built-in template: `dockflare` ([below](dockflare.md)),
-`caddy` ([below](caddy.md)) or
-`autoheal` ([below](autoheal.md)).
-These three are infra templates: each makes a host-wide service, which
-goes to the [infra stack](stacks.md#the-infra-stack). A template takes no `--public`,
-`--private` or `--direct`, and the same name rules apply.
-
-#### Managed template files
-
-A `compose.yml` made with `--template` is managed by holo. Its first line
-records the template, the template's version, the service name, and the
-SHA-256 checksum of the rest of the file:
+A `compose.yml` that `--template` made is a managed template file. Its first
+line records the template, the version of the template, the service name,
+and the SHA-256 checksum of the rest of the file:
 
 ```text
 # holo-template: template=dockflare version=1 service=dockflare sha256=<64 hex digits>
 ```
 
-When a newer holo has a newer version of the template, `holo update` rewrites
-the file ([Updating](updating.md)). Leave the file and its first
-line as they are, and put your changes in `compose.local.yml` next to it,
-which holo never changes. A file whose first line is removed is no longer
-managed, and `holo update` leaves it alone.
+When a newer holo has a newer version of the template, `holo update`
+rewrites the file. See [Updating holo](updating.md).
+
+- Keep the file and its first line as they are.
+- Put your changes in `compose.local.yml` next to it. holo never changes
+  that file.
+- If you remove the first line, the file is no longer managed, and
+  `holo update` leaves it alone.
+
+A service that an older holo made with `--template` has no first line of
+this kind. To make it managed, see
+[Upgrade notes](upgrade-notes.md).
+
+## If something goes wrong
+
+- If holo refuses to edit `compose.local.yml` with flags, the file has
+  something that holo cannot edit line by line. holo changes nothing. The
+  error names the line, and says to use the editor. holo refuses:
+  - A link to the file or its folder.
+  - Labels written as a list (`- a=1`) or a flow map (`{a: 1}`).
+  - `!reset`, and inherited entries (`<<: *defaults`).
+  - A `|+` or `>+` block scalar anywhere in the file.
+- If every edit fails the check, the stack was already not valid. The check
+  covers the whole stack. Run `holo docker config` to see why.
+- If Compose stops with `run holo config set uid <uid>` or `gid <gid>`, set
+  those preferences.
+- If `holo docker new` refuses a name, the name breaks the name rules above,
+  another registered stack uses it, or the service exists already.
