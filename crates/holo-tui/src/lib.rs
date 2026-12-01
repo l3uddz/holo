@@ -133,7 +133,7 @@ fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) ->
 
 fn refresh_after_command(app: &mut App, refresh: &Refresh) {
     refresh.request();
-    app.backups.request_remote();
+    app.backups.after_command(app.show_backups);
 }
 
 fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {

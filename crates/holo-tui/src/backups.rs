@@ -25,6 +25,7 @@ pub(crate) struct Backups {
     list_remote: Arc<ListRemote>,
     remote_job: Option<Receiver<RemoteReport>>,
     rerun: bool,
+    stale: bool,
 }
 
 pub(crate) struct RemoteReport {
@@ -59,6 +60,7 @@ impl Backups {
             list_remote: Arc::new(list_remote),
             remote_job: None,
             rerun: false,
+            stale: false,
         }
     }
 
@@ -71,11 +73,23 @@ impl Backups {
         self.rows.get(self.selection.selected()?)
     }
 
+    /// A command may have changed the remote. List it now while the view
+    /// shows, or when the view opens next, so other commands cost no
+    /// `rclone` call.
+    pub(crate) fn after_command(&mut self, showing: bool) {
+        if showing {
+            self.request_remote();
+        } else {
+            self.stale = true;
+        }
+    }
+
     pub(crate) fn open(&mut self, now: Instant) {
-        let due = self.last_remote.as_ref().is_none_or(|last| {
-            !matches!(&last.list, Ok(Some(_)))
-                || now.saturating_duration_since(last.at) > REMOTE_MAX_AGE
-        });
+        let due = self.stale
+            || self.last_remote.as_ref().is_none_or(|last| {
+                !matches!(&last.list, Ok(Some(_)))
+                    || now.saturating_duration_since(last.at) > REMOTE_MAX_AGE
+            });
         if due {
             self.request_remote();
         }
@@ -123,6 +137,7 @@ impl Backups {
 
     fn finish_remote(&mut self, report: RemoteReport) {
         self.remote_job = None;
+        self.stale = false;
         self.last_remote = Some(report);
         self.rebuild_rows();
         if std::mem::take(&mut self.rerun) {
@@ -301,6 +316,23 @@ mod tests {
         assert_eq!(state::key(&mut app, refresh), Effect::Refresh);
         assert!(app.backups.listing());
         app.backups.wait_for_remote();
+    }
+
+    #[test]
+    fn a_command_lists_at_once_only_while_the_view_shows() {
+        let mut backups = Backups::new(|| Ok(Some(empty_remote())));
+        backups.open(Instant::now());
+        backups.wait_for_remote();
+
+        backups.after_command(false);
+        assert!(!backups.listing());
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
+
+        backups.after_command(true);
+        assert!(backups.listing());
+        backups.wait_for_remote();
     }
 
     #[test]

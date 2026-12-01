@@ -13,7 +13,7 @@
   - Schedule: `daily 03:00`, `weekly sun 03:00` or `off`, with the next run and the last result, as `holo backup schedule show` prints them.
   - A table of runs, newest first, from `backup_dir` and the remote together: run name, state, number of apps, size, and where the run is (`local`, `remote` or `both`).
 - Keys in the backups view: `c` runs `holo backup create`, `u` runs `holo backup upload`, `v` runs `holo backup verify <run>`, `d` runs `holo backup download <run>`, and Enter opens an action menu for the selected run with verify, restore dry run, restore, download, and more commands. Create, upload and restore ask for confirmation, as they do from the command list.
-- The local runs and the schedule refresh with the screen every three seconds while the view shows. The remote list runs `rclone` only when the view opens and its last list is older than five minutes or failed, when the user presses `r`, and after a command ends.
+- The local runs and the schedule refresh with the screen every three seconds while the view shows. The remote list runs `rclone` only when the view opens and its last list is older than five minutes or failed, when the user presses `r`, and after a command ends while the view shows.
 - `holo backup ls`, `holo backup ls --remote` and `holo backup schedule show` print the same facts from shared code. Their output does not change.
 
 No new command, option, preference or generated file. No `HOLO_*` variable changes.

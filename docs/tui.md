@@ -115,7 +115,9 @@ and Restore ask for confirmation. See [Backup and restore](backup.md).
 While the view is open, holo reads the local runs and the schedule every
 three seconds. When you open the view, holo lists the remote if the last
 list failed, is missing, or is more than five minutes old. It also lists
-the remote when you press `r` in this view or when a command ends. If you
+the remote when you press `r` in this view, and when a command ends while
+the view is open. A command that ends in the stacks view makes the next
+opening of the view list the remote. If you
 request another list while one runs, holo lists the remote once more when
 it finishes.
 

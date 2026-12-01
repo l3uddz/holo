@@ -49,7 +49,22 @@ Below the summary, the Backups pane SHALL show one row per run name from `backup
 
 ### Requirement: Backups refresh
 
-While the backups view shows, each refresh SHALL also read the runs in `backup_dir` and the schedule, without the backup lock and without changing any file. The screen SHALL list the remote with `rclone lsf` only when the view opens and the last list is older than five minutes or failed, when the user presses `r`, and when a command ends. At most one list SHALL run at a time. A list SHALL never block the screen, and nothing from `rclone` SHALL reach the terminal.
+While the backups view shows, each refresh SHALL also read the runs in `backup_dir` and the schedule, without the backup lock and without changing any file. At most one remote list SHALL run at a time. A list SHALL never block the screen, and nothing from `rclone` SHALL reach the terminal.
+
+#### Scenario: Slow remote
+
+- **GIVEN** `rclone lsf` takes a minute
+- **WHEN** the backups view lists the remote
+- **THEN** the Remote line shows `listing…`, and keys and refreshes keep working
+
+### Requirement: When the remote is listed
+
+The screen SHALL list the remote with `rclone lsf` only when the view opens and the last list is missing, failed or older than five minutes, when the user presses `r` in the view, and when a command ends while the view shows. A command that ends in the stacks view SHALL make the next opening of the view list the remote.
+
+#### Scenario: Command in the stacks view
+
+- **WHEN** a command ends while the stacks view shows
+- **THEN** the screen runs no `rclone` command, and lists the remote when the user opens the backups view
 
 #### Scenario: No list on every refresh
 
