@@ -4,7 +4,7 @@ holo runs `docker compose` from the stack folder, so the folder name is the Comp
 
 ## What Changes
 
-- **`holo docker up` and `holo docker down`** list the containers of the stack's Compose project, with their folder label, before they change anything. When a container comes from a folder outside the stack folder, holo fails for that stack:
+- **`holo docker up` and `holo docker down`** list the containers of the stack's Compose project, with their folder label, before they change Docker. When a container comes from a folder outside the stack folder, holo fails for that stack:
   - it names the project and the other folder, and says how to fix it;
   - it runs no further `docker` command for that stack;
   - a run over several stacks stops there, as on any failure.

@@ -2,7 +2,7 @@
 
 ### Requirement: One folder for each Compose project
 
-Before `up` and `down` change anything, holo SHALL list the containers of the stack's Compose project and their folder labels, with the environment of `docker compose`. When a label names a folder outside the stack folder, or one holo can't read, holo SHALL fail for the stack, name the project and that folder, say how to fix it, and run no further `docker` command for the stack. A missing label or a folder that no longer exists SHALL not count. A failed listing SHALL fail the command.
+Before `up` and `down` change Docker, holo SHALL list the containers of the stack's Compose project and their folder labels, with the environment of `docker compose`. When a label names a folder outside the stack folder, or one holo can't read, holo SHALL fail for the stack, name the project and that folder, say how to fix it, and run no further `docker` command for the stack. A missing label or a folder that no longer exists SHALL not count. A failed listing SHALL fail the command.
 
 #### Scenario: Containers of another folder on up
 
