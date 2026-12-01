@@ -68,8 +68,8 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
             "u/d     holo docker up/down <stack> (confirm)",
             "v       holo update --check",
             "y Confirm    n/Esc Cancel    Enter No change",
-            "Esc Close help    q Quit when idle",
-            "Ctrl-C Interrupt the action or quit when idle",
+            "Esc/Ctrl-C   Close a dialog    q   Quit when idle",
+            "On the main screen, Ctrl-C interrupts or quits when idle",
         ]
         .map(Line::from)
         .to_vec(),

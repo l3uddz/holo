@@ -19,7 +19,9 @@ Give operators one terminal screen to see registered stacks and their services a
 
 - **WHEN** the window is narrower than 60 columns or shorter than 16 rows
 - **THEN** the screen shows only `Terminal too small (need 60x16)`
-- **AND** the user can quit or interrupt an action but cannot confirm a hidden prompt
+- **AND** the user can quit or interrupt an action from the main screen
+- **AND** Esc or Ctrl-C can dismiss a hidden dialog
+- **AND** the user cannot confirm a hidden prompt
 
 ### Requirement: Stack and service overview
 
@@ -82,7 +84,7 @@ The screen SHALL reload configuration and refresh every three seconds. It SHALL 
 
 ### Requirement: Keyboard navigation
 
-The screen SHALL support keyboard movement and focus in the stacks, services, and output panes. It SHALL show keys and the holo version with `?` and close help with Esc.
+The screen SHALL support keyboard movement and focus in the stacks, services, and output panes. It SHALL show keys and the holo version with `?`. A Ctrl-C press SHALL dismiss the current dialog as Esc does. Ctrl-C releases and repeats SHALL have no effect.
 
 #### Scenario: Move and focus
 
@@ -97,7 +99,13 @@ The screen SHALL support keyboard movement and focus in the stacks, services, an
 
 - **WHEN** the palette or form is open
 - **THEN** printable keys act as text inputs, subject to the focused control's keys
-- **AND** Ctrl-C quits
+
+#### Scenario: Dismiss a dialog
+
+- **WHEN** the user presses Ctrl-C in the palette, a form, a confirmation, or help
+- **THEN** the screen stays open and dismisses the current dialog
+- **AND** a form returns to the palette and a confirmation cancels the command
+- **AND** any running action continues
 
 ### Requirement: Stack actions
 
@@ -107,7 +115,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 - **WHEN** the user presses `u` or `d`
 - **THEN** the screen shows the exact command and runs it only after `y`
-- **AND** `n` or `Esc` cancels and Enter has no effect
+- **AND** `n` or Esc cancels and Enter has no effect
 
 #### Scenario: Toggle a service
 
@@ -118,12 +126,17 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 - **WHEN** an action is running and the user presses another action key or `q`
 - **THEN** a footer hint explains that an action is running
-- **AND** Ctrl-C sends SIGINT to the action's process group
-- **AND** a second Ctrl-C while the action still runs sends SIGKILL to that group
+
+#### Scenario: Interrupt an action from the main screen
+
+- **WHEN** an action is running and the user presses Ctrl-C with no dialog open
+- **THEN** the screen sends SIGINT to the action's process group
+- **AND** a second Ctrl-C with no dialog open while the action still runs sends SIGKILL to that group
 
 #### Scenario: Leave the screen
 
-- **WHEN** no action runs and the user presses `q` or Ctrl-C
+- **WHEN** no action runs
+- **AND** the user presses `q` outside text entry or Ctrl-C with no dialog open
 - **THEN** the screen closes
 
 ### Requirement: Action output
