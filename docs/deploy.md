@@ -263,7 +263,9 @@ those messages can quote values.
   the containers, holo puts back the generated files as they were. Once
   Compose has started to change the containers, holo keeps the new files,
   because they describe what Docker runs. A second signal forces the
-  active Docker command to stop and ends holo at once.
+  active Docker command to stop, prints
+  `interrupted by SIGTERM; stopped at once` (with the name of that
+  signal), and ends holo at once.
 - If `up` warns `skipping host checks`, holo cannot read the resolved
   configuration. Run `holo docker config <stack>` for details.
 - If `up` stops with a hint such as `run holo config set uid <uid>`, set

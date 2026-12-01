@@ -84,6 +84,15 @@ pub fn init(level: LevelFilter) {
     }
 }
 
+/// `message` as an error line on stderr at the default level: the icon,
+/// coloured when stderr is a terminal and `NO_COLOR` allows it, the
+/// message and a newline. For a writer that must bypass the logger.
+#[must_use]
+pub fn error_line(message: &str) -> String {
+    let colour = colour(io::stderr().is_terminal(), std::env::var_os("NO_COLOR"));
+    format!("{}{message}\n", Mark::Error.prefix(colour))
+}
+
 /// Whether to colour: only on a terminal, and only when `NO_COLOR` is unset
 /// or empty (no-color.org).
 #[must_use]

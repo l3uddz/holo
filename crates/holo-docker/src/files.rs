@@ -40,6 +40,13 @@ impl Snapshot {
             .map(Self)
     }
 
+    /// Records `path` as missing whatever it holds now, so [`Self::restore`]
+    /// removes it. Restoring stops at the first error, so add it last.
+    pub(crate) fn and_missing(mut self, path: PathBuf) -> Self {
+        self.0.push((path, None));
+        self
+    }
+
     /// Puts each file back as it was, and removes one that was missing.
     pub(crate) fn restore(&self) -> Result<()> {
         for (path, contents) in &self.0 {
@@ -62,11 +69,15 @@ pub(crate) fn is_regular(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
+    remove_existing(path).map(drop)
+}
+
+/// Removes the file at `path`. Returns whether there was one.
+pub(crate) fn remove_existing(path: &Path) -> Result<bool> {
     match fs::remove_file(path) {
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {
-            Err(err).with_context(|| format!("failed to remove {}", path.display()))
-        }
-        _ => Ok(()),
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
     }
 }
 

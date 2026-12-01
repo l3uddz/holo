@@ -84,7 +84,7 @@ impl Cmd {
         // pipe only once they are closed.
         drop(command);
         let input = self.feed_stdin(&mut child);
-        copy_indented(BufReader::new(reader), out);
+        copy_indented(BufReader::new(reader), out, interrupt::stopping);
         let status =
             interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
         input?;
@@ -175,9 +175,15 @@ const INDENT: &[u8] = b"    ";
 /// it is complete. A last line without a newline gets one. Bytes pass
 /// through unchanged. When `output` fails, the rest of `input` is still
 /// read, so the command never blocks on a full pipe.
-fn copy_indented(mut input: impl BufRead, mut output: impl Write) {
+///
+/// A signal that reaches `docker` while it starts the Compose plugin can
+/// make it print a flag error and its usage text, which reads as if holo
+/// passed a wrong flag. Once `stopping` says that holo forwarded a signal,
+/// that error and every line after it are dropped.
+fn copy_indented(mut input: impl BufRead, mut output: impl Write, stopping: impl Fn() -> bool) {
     let mut line = Vec::new();
     let mut writable = true;
+    let mut dropping = false;
     loop {
         line.clear();
         match input.read_until(b'\n', &mut line) {
@@ -188,10 +194,19 @@ fn copy_indented(mut input: impl BufRead, mut output: impl Write) {
                 return;
             }
         }
-        if writable {
+        if !dropping && is_flag_error(&line) && stopping() {
+            debug!("dropping Docker's usage text after the interrupt");
+            dropping = true;
+        }
+        if writable && !dropping {
             writable = write_indented(&mut output, &line).is_ok();
         }
     }
+}
+
+/// The first line of the Docker CLI's error for an unknown flag.
+fn is_flag_error(line: &[u8]) -> bool {
+    line.starts_with(b"unknown shorthand flag: ") || line.starts_with(b"unknown flag: ")
 }
 
 /// Writes one indented line with a single write, so no other line of
@@ -228,9 +243,46 @@ mod tests {
     use tempfile::TempDir;
 
     fn indented(input: &[u8]) -> Vec<u8> {
+        copy(input, false)
+    }
+
+    fn copy(input: &[u8], stopping: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        copy_indented(input, &mut out);
+        copy_indented(input, &mut out, || stopping);
         out
+    }
+
+    const USAGE: &[u8] = b"Image busybox:1.36 Interrupted\n\
+        unknown shorthand flag: 'f' in -f\n\
+        \n\
+        Usage:  docker [OPTIONS] COMMAND [ARG...]\n\
+        \n\
+        Run 'docker --help' for more information\n";
+
+    #[test]
+    fn drops_the_usage_text_once_holo_forwarded_a_signal() {
+        assert_eq!(copy(USAGE, true), b"    Image busybox:1.36 Interrupted\n");
+    }
+
+    #[test]
+    fn keeps_a_flag_error_without_a_signal() {
+        let out = String::from_utf8(copy(USAGE, false)).unwrap();
+        assert!(
+            out.contains("    unknown shorthand flag: 'f' in -f\n"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("    Run 'docker --help' for more information\n"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn keeps_output_after_a_signal_without_a_flag_error() {
+        assert_eq!(
+            copy(b"Container a Stopping\nContainer a Stopped\n", true),
+            b"    Container a Stopping\n    Container a Stopped\n"
+        );
     }
 
     #[test]
@@ -264,7 +316,7 @@ mod tests {
     #[test]
     fn a_failing_output_still_drains_the_input() {
         let mut input = Cursor::new(b"a\nb\nc\n".to_vec());
-        copy_indented(&mut input, Failing);
+        copy_indented(&mut input, Failing, || false);
         assert_eq!(input.position(), 6);
     }
 

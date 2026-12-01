@@ -13,7 +13,7 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::{SigId, flag, low_level};
@@ -28,6 +28,13 @@ pub struct Interrupted {
 }
 
 impl Interrupted {
+    const fn new(signal: Signal) -> Self {
+        Self {
+            signal,
+            report: None,
+        }
+    }
+
     /// The shell exit status for the signal.
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(u8::try_from(128 + self.signal.as_raw()).unwrap_or(1))
@@ -88,6 +95,18 @@ pub(crate) fn check() -> Result<()> {
             let mut state = lock(&session.state);
             session.receive(&mut state);
             state.check()
+        })
+    })
+}
+
+/// Whether holo has forwarded a signal to the active Docker command and
+/// is waiting for it to stop. Recovery commands are not stopping.
+pub(crate) fn stopping() -> bool {
+    SESSION.with_borrow(|session| {
+        session.as_ref().is_some_and(|session| {
+            let mut state = lock(&session.state);
+            session.receive(&mut state);
+            state.check_child().is_err()
         })
     })
 }
@@ -180,13 +199,8 @@ struct State {
 
 impl State {
     fn check(&self) -> Result<()> {
-        self.first.map_or(Ok(()), |signal| {
-            Err(Interrupted {
-                signal,
-                report: None,
-            }
-            .into())
-        })
+        self.first
+            .map_or(Ok(()), |signal| Err(Interrupted::new(signal).into()))
     }
 
     fn check_child(&self) -> Result<()> {
@@ -206,12 +220,28 @@ impl State {
     fn interrupt(&mut self, signal: Signal) {
         if self.first.is_some() {
             self.signal_group(Signal::KILL);
+            stopped_at_once(signal);
             low_level::exit(128 + signal.as_raw());
         }
         self.first = Some(signal);
         if !self.recovering {
             self.signal_group(signal);
         }
+    }
+}
+
+/// Tells the user that a second signal stopped holo at once. The command
+/// thread may hold the lock of stderr while it waits on a full pipe, so
+/// this writes to the descriptor itself, and only when it can take the
+/// line without waiting. holo exits right after, written or not.
+fn stopped_at_once(signal: Signal) {
+    let line = holo_log::error_line(&format!("{}; stopped at once", Interrupted::new(signal)));
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&Timespec::default()))
+        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+    if ready {
+        let _ = rustix::io::write(&stderr, line.as_bytes());
     }
 }
 

@@ -779,3 +779,33 @@ During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL sto
 - **GIVEN** the active Docker command is still running after the first signal
 - **WHEN** holo receives a second signal
 - **THEN** holo force-stops the active Docker command and exits at once
+
+### Requirement: Message on a second signal
+
+When a second signal ends `holo docker up`, `down` or `config` at once, holo SHALL first write `interrupted by <signal>; stopped at once` to stderr, with the name of the second signal, and exit with 128 plus its number. holo SHALL skip the line rather than wait when stderr can't take it, such as a full pipe that nobody reads.
+
+#### Scenario: Two SIGTERMs
+
+- **GIVEN** the active Docker command is still running after a first SIGTERM
+- **WHEN** holo receives a second SIGTERM
+- **THEN** holo writes `✗ interrupted by SIGTERM; stopped at once` and exits with 143
+
+### Requirement: No Docker usage text after an interrupt
+
+Once holo has forwarded a signal to the active Docker command, it SHALL drop the Docker CLI's error for an unknown flag (a line that starts with `unknown flag:` or `unknown shorthand flag:`) and every later line of that command's output. It SHALL keep the lines before that error, and SHALL show such an error in full when no signal came.
+
+#### Scenario: Docker prints its usage text after the signal
+
+- **GIVEN** holo forwarded SIGTERM to `docker compose pull`
+- **WHEN** the command prints `Image busybox:1.36 Interrupted`, then `unknown shorthand flag: 'f' in -f` and Docker's usage text
+- **THEN** holo shows `Image busybox:1.36 Interrupted` under the step and none of the usage text
+
+### Requirement: Staged auto file after a refusal or interrupt
+
+holo SHALL never put back the staged auto file `.compose.auto.next.yml`. `up` and `config` SHALL remove a staged file that an earlier run left before their first interrupt check. When a refused or interrupted run puts back the generated files, it SHALL remove the staged file and put back the other generated files byte for byte.
+
+#### Scenario: A leftover staged file
+
+- **GIVEN** a killed run left `.compose.auto.next.yml` in the stack root
+- **WHEN** a signal interrupts `holo docker up` before Compose starts to change the containers
+- **THEN** holo puts back the other generated files and no `.compose.auto.next.yml` remains

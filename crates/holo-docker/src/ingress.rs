@@ -536,16 +536,19 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
 }
 
 /// Replaces the ingress file for `plan`. An empty plan removes it.
-pub(crate) fn write(stack: &Stack, plan: &Plan, settings: &Settings<'_>) -> Result<()> {
+/// Returns whether it removed an existing file because the plan is empty.
+pub(crate) fn write(stack: &Stack, plan: &Plan, settings: &Settings<'_>) -> Result<bool> {
     if plan.is_empty() {
         return remove(stack);
     }
-    files::write_atomic(&stack.root().join(FILE), render(plan, settings))
+    files::write_atomic(&stack.root().join(FILE), render(plan, settings))?;
+    Ok(false)
 }
 
 /// Removes old ingress after an empty plan, failed resolution, or `down`.
-pub(crate) fn remove(stack: &Stack) -> Result<()> {
-    files::remove_if_present(&stack.root().join(FILE))
+/// Returns whether there was a file.
+pub(crate) fn remove(stack: &Stack) -> Result<bool> {
+    files::remove_existing(&stack.root().join(FILE))
 }
 
 #[cfg(test)]

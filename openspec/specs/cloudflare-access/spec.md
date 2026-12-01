@@ -575,7 +575,7 @@ The error SHALL give the cause and each step's result, and say the UI is stopped
 
 ### Requirement: Deployment interruption
 
-If holo receives SIGINT, SIGTERM, or SIGHUP during deployment or verification, it SHALL run the same cleanup as for a failed run and exit with 128 plus the signal number. A second signal SHALL end the run immediately.
+If holo receives SIGINT, SIGTERM, or SIGHUP during deployment or verification, it SHALL run the same cleanup as for a failed run and exit with 128 plus the signal number. A second signal SHALL end the run immediately, after writing `interrupted by <signal>; stopped at once` to stderr when stderr can take the line without waiting.
 
 #### Scenario: Interruption while waiting for verification
 

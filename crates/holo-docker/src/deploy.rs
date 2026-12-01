@@ -206,6 +206,7 @@ impl<'a> Deployment<'a> {
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// removes the images the stack replaced.
     pub(crate) fn up(&self) -> Result<()> {
+        self.remove_leftover_staging()?;
         interrupt::check()?;
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
@@ -307,18 +308,25 @@ impl<'a> Deployment<'a> {
     /// The generated files as they are now, to put back when a check
     /// before any change to Docker refuses the stack.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
-        Snapshot::take(self.generated_paths()?)
+        self.snapshot(self.generated_paths()?)
+    }
+
+    /// Removes a staged auto file that a killed run left, so even a run
+    /// that a signal stops before it starts leaves none.
+    fn remove_leftover_staging(&self) -> Result<()> {
+        files::remove_if_present(&self.stack.root().join(compose::STAGED_AUTO_FILE))
+    }
+
+    /// The files of `paths` as they are now. The staged auto file is only
+    /// ever a leftover of a killed run, so holo never puts it back.
+    fn snapshot(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<Snapshot> {
+        let staged = self.stack.root().join(compose::STAGED_AUTO_FILE);
+        Ok(Snapshot::take(paths)?.and_missing(staged))
     }
 
     fn generated_paths(&self) -> Result<impl Iterator<Item = PathBuf>> {
         let root = self.stack.root();
-        let current = [
-            compose::AUTO_FILE,
-            labels::FILE,
-            ingress::FILE,
-            compose::STAGED_AUTO_FILE,
-        ]
-        .map(|file| root.join(file));
+        let current = [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file));
         let legacy = self.legacy_files()?.into_iter().map(|(path, _, _)| path);
         Ok(current.into_iter().chain(legacy))
     }
@@ -332,7 +340,7 @@ impl<'a> Deployment<'a> {
         changing: &Cell<bool>,
         action: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        interrupt::check()?;
+        interrupt::check().map_err(|err| put_back(before, err))?;
         let result = action();
         let put_back_unchanged = |err| {
             if changing.get() {
@@ -432,6 +440,7 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        self.remove_leftover_staging()?;
         interrupt::check()?;
         self.warn_about_duplicates()?;
         self.check_env_file();
@@ -440,7 +449,7 @@ impl<'a> Deployment<'a> {
         }
         // A directory at a generated path cannot be replaced. Let the
         // publication step report that error, as it does without a snapshot.
-        let before = Snapshot::take(self.generated_paths()?.filter(|path| !path.is_dir()))?;
+        let before = self.snapshot(self.generated_paths()?.filter(|path| !path.is_dir()))?;
         Self::keep_files_on_interrupt(&before, &Cell::new(false), || self.validate())
     }
 
@@ -852,7 +861,14 @@ impl<'a> Deployment<'a> {
             report(&plan);
         }
         interrupt::check()?;
-        ingress::write(self.stack, &plan, &settings)?;
+        if ingress::write(self.stack, &plan, &settings)? {
+            let removed = format!("removed {}: no service has a route", ingress::FILE);
+            if self.quiet {
+                debug!("{removed}");
+            } else {
+                note!("{removed}");
+            }
+        }
         Ok(plan)
     }
 
