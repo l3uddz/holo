@@ -9,10 +9,12 @@ use holo_config::{BackupLock, Config, Key};
 use holo_log::{Total, detail, done, note, step};
 use tracing::warn;
 
+use crate::CreateArgs;
 use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
+use crate::notify::{Notification, Summary};
 use crate::overview::{is_partial, run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
 use crate::signals::{Cancelled, Interrupt};
@@ -21,31 +23,127 @@ use crate::stops::{self, Containers, Stopped};
 use crate::verify;
 use crate::{rclone, remote};
 
-pub(crate) fn create(
-    config: &Config,
-    version: &str,
-    addresses: &[String],
-    exclude: &[String],
-    live: bool,
-    dry_run: bool,
-) -> Result<ExitCode> {
-    let _lock = BackupLock::take(config.path())?;
-    let host = prepare(config, dry_run)?;
-    let base = manifest::backup_dir(config)?;
-    let plan = Plan::load(config, host.data(), addresses, exclude)?;
-    if dry_run {
-        return preview(config, version, &base, plan, &host, live);
+pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Result<ExitCode> {
+    let request = Create {
+        config,
+        version,
+        args,
+    };
+    if args.dry_run {
+        let Prepared {
+            _lock,
+            base,
+            host,
+            plan,
+        } = request.prepare()?;
+        return preview(config, version, &base, plan, &host, args.live);
     }
-    let interrupt = Interrupt::new(config)?;
-    let (manifest, failed) = write_run(config, version, &base, plan, &host, live, &interrupt)
-        .or_else(|err| interrupt.finish("backup", Err(err)))?;
-    let status = |retention_failed| ExitCode::from(u8::from(failed || retention_failed));
-    if config.get(Key::BackupRemote).is_some() {
-        let maintenance = remote::maintain(config, &base, &manifest.host, &interrupt);
-        return interrupt.finish_upload(maintenance.map(status));
+
+    let interrupt = Interrupt::new(config);
+    let mut notification = if args.scheduled {
+        Notification::scheduled(config)
+    } else {
+        None
+    };
+    let outcome = match interrupt {
+        Ok(ref interrupt) => request.run_backup(interrupt, notification.as_mut()),
+        Err(err) => Err(err),
+    };
+    if let Some(notification) = notification {
+        notification.finish(&outcome);
     }
-    let retention = retain_local(config, &base, &manifest.host, &interrupt);
-    interrupt.finish("backup", retention.map(status))
+    outcome
+}
+
+struct Create<'a> {
+    config: &'a Config,
+    version: &'a str,
+    args: &'a CreateArgs,
+}
+
+struct Prepared {
+    _lock: BackupLock,
+    base: PathBuf,
+    host: Host,
+    plan: Plan,
+}
+
+impl Create<'_> {
+    fn prepare(&self) -> Result<Prepared> {
+        let lock = BackupLock::take(self.config.path())?;
+        let host = prepare(self.config, self.args.dry_run)?;
+        let base = manifest::backup_dir(self.config)?;
+        let plan = Plan::load(
+            self.config,
+            host.data(),
+            &self.args.addresses,
+            &self.args.exclude,
+        )?;
+        Ok(Prepared {
+            _lock: lock,
+            base,
+            host,
+            plan,
+        })
+    }
+
+    fn run_backup(
+        &self,
+        interrupt: &Interrupt,
+        mut notification: Option<&mut Notification>,
+    ) -> Result<ExitCode> {
+        let Prepared {
+            _lock,
+            base,
+            host,
+            plan,
+        } = interrupt.finish("backup", self.prepare())?;
+        let archive = ArchiveRun {
+            config: self.config,
+            base: &base,
+            host: &host,
+            live: self.args.live,
+            interrupt,
+        };
+        let archived = archive.write(self.version, plan, notification.as_deref_mut());
+        let summary = notification.map(|notification| &mut notification.summary);
+        match archived {
+            Ok((manifest, failed)) => self
+                .maintain(&base, &manifest.host, interrupt, summary)
+                .map(|maintenance_failed| ExitCode::from(u8::from(failed || maintenance_failed))),
+            Err(err) => interrupt.finish("backup", Err(err)),
+        }
+    }
+
+    fn maintain(
+        &self,
+        base: &Path,
+        host: &str,
+        interrupt: &Interrupt,
+        mut summary: Option<&mut Summary>,
+    ) -> Result<bool> {
+        if self.config.get(Key::BackupRemote).is_some() {
+            let maintenance =
+                remote::maintain(self.config, base, host, interrupt, summary.as_deref_mut());
+            record_free_space(base, summary);
+            return interrupt.finish_upload(maintenance);
+        }
+        let retention = retain_local(self.config, base, host, interrupt, summary.as_deref_mut());
+        record_free_space(base, summary);
+        interrupt.finish("backup", retention)
+    }
+}
+
+fn record_free_space(base: &Path, summary: Option<&mut Summary>) {
+    if let Some(summary) = summary {
+        summary.free = match verify::free_space(base) {
+            Ok(free) => Some(free),
+            Err(err) => {
+                tracing::debug!("cannot read free space for the backup notification: {err:#}");
+                None
+            }
+        };
+    }
 }
 
 pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
@@ -58,60 +156,95 @@ pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
     Ok(host)
 }
 
-fn write_run(
-    config: &Config,
-    version: &str,
-    base: &Path,
-    plan: Plan,
-    host: &Host,
+struct ArchiveRun<'a> {
+    config: &'a Config,
+    base: &'a Path,
+    host: &'a Host,
     live: bool,
-    interrupt: &Interrupt,
-) -> Result<(Manifest, bool)> {
-    let mut manifest = Manifest::new(config, version, manifest::now()?)?;
-    let apps = plan.resolve(config, &mut manifest)?;
-    let estimate = Estimate::read(base)?;
-    check_free_space(base, estimate.run_size(&apps))?;
-    interrupt.check()?;
-    manifest::create_backup_dir(base)?;
-    let run = Run::start(base, &manifest.time)?;
-    step!("archiving the config and stacks");
-    manifest
-        .archives
-        .push(config_archive::write(config, &run.partial)?);
-    interrupt.check()?;
-    let mut snapshot = take_snapshot(host, live, apps.is_empty(), &manifest.time);
-    let backup = Backup {
-        config,
-        interrupt,
-        host,
-        run: &run,
-        estimate: &estimate,
-    };
-    backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
-    let delete_failed = snapshot.as_mut().is_some_and(|snapshot| {
-        if let Err(err) = snapshot.clean() {
-            warn!("{err:#}");
-            true
-        } else {
-            false
-        }
-    });
-    interrupt.check()?;
-    let failed = delete_failed || !manifest.healthy();
-    run.finish(&manifest)?;
-    if failed {
-        warn!("backup run {} finished with failures", manifest.time);
-    } else {
-        done!("backup run {}", manifest.time);
-    }
-    Ok((manifest, failed))
+    interrupt: &'a Interrupt,
 }
 
-fn retain_local(config: &Config, base: &Path, host: &str, interrupt: &Interrupt) -> Result<bool> {
+impl ArchiveRun<'_> {
+    fn write(
+        &self,
+        version: &str,
+        plan: Plan,
+        mut notification: Option<&mut Notification>,
+    ) -> Result<(Manifest, bool)> {
+        let mut manifest = Manifest::new(self.config, version, manifest::now()?)?;
+        let apps = plan.resolve(self.config, &mut manifest)?;
+        self.interrupt.check()?;
+        if let Some(notification) = notification.as_deref_mut() {
+            notification.start(&manifest.time, &apps);
+        }
+        let outcome = self.archive(&apps, &mut manifest);
+        if let Some(notification) = notification {
+            let summary = &mut notification.summary;
+            summary.record_archives(&manifest.archives);
+            if outcome.is_ok() {
+                summary.published();
+            } else {
+                record_free_space(self.base, Some(summary));
+            }
+        }
+        Ok((manifest, outcome?))
+    }
+
+    fn archive(&self, apps: &[App], manifest: &mut Manifest) -> Result<bool> {
+        self.interrupt.check()?;
+        let estimate = Estimate::read(self.base)?;
+        check_free_space(self.config, self.base, estimate.run_size(apps))?;
+        self.interrupt.check()?;
+        manifest::create_backup_dir(self.base)?;
+        let run = Run::start(self.base, &manifest.time)?;
+        step!("archiving the config and stacks");
+        manifest
+            .archives
+            .push(config_archive::write(self.config, &run.partial)?);
+        self.interrupt.check()?;
+        let mut snapshot = take_snapshot(self.host, self.live, apps.is_empty(), &manifest.time);
+        let backup = Backup {
+            config: self.config,
+            interrupt: self.interrupt,
+            host: self.host,
+            run: &run,
+            estimate: &estimate,
+        };
+        backup.write_apps(apps, self.live, snapshot.as_ref(), manifest)?;
+        let delete_failed = clean_snapshot(snapshot.as_mut());
+        self.interrupt.check()?;
+        let failed = delete_failed || !manifest.healthy();
+        run.finish(manifest)?;
+        if failed {
+            warn!("backup run {} finished with failures", manifest.time);
+        } else {
+            done!("backup run {}", manifest.time);
+        }
+        Ok(failed)
+    }
+}
+
+fn clean_snapshot(snapshot: Option<&mut Snapshot>) -> bool {
+    if let Some(snapshot) = snapshot
+        && let Err(err) = snapshot.clean()
+    {
+        warn!("{err:#}");
+        return true;
+    }
+    false
+}
+
+fn retain_local(
+    config: &Config,
+    base: &Path,
+    host: &str,
+    interrupt: &Interrupt,
+    summary: Option<&mut Summary>,
+) -> Result<bool> {
     let local = read_local_runs(base)?;
     let keep = keep_count(config, Key::BackupKeepLocal)?;
     let plan = retention::local_plan(&local, host, keep, None);
-    delete_local_runs(base, &plan, interrupt)
+    delete_local_runs(base, &plan, interrupt, summary)
 }
 
 pub(crate) fn keep_count(config: &Config, key: Key) -> Result<usize> {
@@ -161,6 +294,7 @@ pub(crate) fn delete_local_runs(
     base: &Path,
     plan: &LocalPlan<'_>,
     interrupt: &Interrupt,
+    mut summary: Option<&mut Summary>,
 ) -> Result<bool> {
     for (name, host) in &plan.other_hosts {
         note!("keeping run {name}: it belongs to the host {host}");
@@ -169,7 +303,12 @@ pub(crate) fn delete_local_runs(
     for name in &plan.delete {
         interrupt.check()?;
         match fs::remove_dir_all(base.join(name)) {
-            Ok(()) => note!("removed run {name}"),
+            Ok(()) => {
+                if let Some(summary) = summary.as_deref_mut() {
+                    summary.removed_local += 1;
+                }
+                note!("removed run {name}");
+            }
             Err(err) => {
                 warn!("cannot remove run {name}: {err}");
                 failed = true;
@@ -282,6 +421,7 @@ impl Backup<'_> {
                 Err(err) => {
                     let mut archive = job.record();
                     record_failure(&job.app.name, &mut archive, &err);
+                    archive.failure_stage = Some("stop");
                     archive
                 }
             };
@@ -445,9 +585,11 @@ fn preview(
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
-    let snapshot = preview_mode(host, live);
     let estimate = Estimate::read(base)?;
-    note_free_space(base, estimate.run_size(&apps))?;
+    if preview_space(config, base, estimate.run_size(&apps))? {
+        return Ok(preview_status(&manifest));
+    }
+    let snapshot = preview_mode(host, live);
     let jobs = apps
         .iter()
         .map(|app| {
@@ -551,43 +693,124 @@ impl Estimate {
     }
 }
 
-fn check_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
-    let Some(estimate) = estimate else {
+/// A run that would leave less than the configured free-space minimum.
+#[derive(Debug)]
+pub struct Skipped {
+    space: FreeSpace,
+    minimum: u64,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "skipped the backup: {}. Free space, or lower backup_min_free",
+            self.space.shortfall(self.minimum)
+        )
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+#[derive(Debug, Clone, Copy)]
+struct FreeSpace {
+    free: u64,
+    estimate: Option<u64>,
+}
+
+impl FreeSpace {
+    fn read(base: &Path, estimate: Option<u64>) -> Result<Self> {
+        Ok(Self {
+            free: verify::free_space(base)?,
+            estimate,
+        })
+    }
+
+    fn after(self) -> Option<u64> {
+        self.free.checked_sub(self.estimate.unwrap_or_default())
+    }
+
+    fn skipped(self, minimum: u64) -> Option<Skipped> {
+        self.after().filter(|&after| after < minimum)?;
+        Some(Skipped {
+            space: self,
+            minimum,
+        })
+    }
+
+    fn shortfall(self, minimum: u64) -> String {
+        let estimate = self.estimate.unwrap_or_default();
+        format!(
+            "backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free {}",
+            size(self.free),
+            size(estimate),
+            size(self.free.saturating_sub(estimate)),
+            size(minimum)
+        )
+    }
+}
+
+fn check_free_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<()> {
+    let minimum = config.backup_min_free();
+    if estimate.is_none() {
         note!("no earlier run to estimate the size of this run");
-        return Ok(());
-    };
-    let free = verify::free_space(base)?;
+        if minimum == 0 {
+            return Ok(());
+        }
+    }
+    let space = FreeSpace::read(base, estimate)?;
     ensure!(
-        free >= estimate,
+        space.after().is_some(),
         "{}. Free space or set backup_dir to a larger disk",
-        insufficient_space(free, estimate)
+        insufficient_space(space.free, estimate.unwrap_or_default())
     );
+    if let Some(skip) = space.skipped(minimum) {
+        return Err(skip.into());
+    }
     Ok(())
 }
 
-fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
-    let free = verify::free_space(base)?;
+fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<bool> {
+    let space = FreeSpace::read(base, estimate)?;
+    let minimum = config.backup_min_free();
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
-    let estimated = estimate.map_or_else(String::new, |bytes| {
-        format!(", estimated run size {}", size(bytes))
-    });
+    let estimated = estimate
+        .or(config.get(Key::BackupMinFree).map(|_| 0))
+        .map_or_else(String::new, |bytes| {
+            format!(", estimated run size {}", size(bytes))
+        });
+    let remaining = config
+        .get(Key::BackupMinFree)
+        .map_or_else(String::new, |_| {
+            format!(
+                ", {} left after the run",
+                size(space.after().unwrap_or_default())
+            )
+        });
     note!(
-        "{} free at {}{created}{estimated}",
-        size(free),
+        "{} free at {}{created}{estimated}{remaining}",
+        size(space.free),
         base.display()
     );
     match estimate {
-        Some(estimate) if free < estimate => {
-            warn!("the run would fail: {}", insufficient_space(free, estimate));
+        Some(estimate) if space.after().is_none() => {
+            warn!(
+                "the run would fail: {}",
+                insufficient_space(space.free, estimate)
+            );
         }
         None => note!("no earlier run to estimate the size of this run"),
         Some(_) => {}
     }
-    Ok(())
+    if space.skipped(minimum).is_some() {
+        warn!("the run would be skipped: {}", space.shortfall(minimum));
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn insufficient_space(free: u64, estimate: u64) -> String {

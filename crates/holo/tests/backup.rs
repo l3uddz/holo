@@ -250,7 +250,7 @@ print(json.dumps([
         if within_max_size "$source"; then cp -- "$source" "$target"; fi
         ;;
     deletefile) block_if_requested; rm -- "$(path "$1")" ;;
-    purge) rm -r -- "$(path "$1")" ;;
+    purge) [ "${FAKE_RCLONE_PURGE_FAILURE-}" != 1 ]; rm -r -- "$(path "$1")" ;;
     *) exit 2 ;;
 esac
 "#;
@@ -270,6 +270,9 @@ case "$*" in
     '--user disable --now holo-backup.timer') rm -f "$FAKE_ROOT/timer-enabled" ;;
     '--user show holo-backup.timer --property=NextElapseUSecRealtime')
         printf 'NextElapseUSecRealtime=%s\n' "${FAKE_NEXT_RUN-}"
+        ;;
+    '--user show holo-backup.service -p ExecStart')
+        printf 'ExecStart=%s\n' "${FAKE_EXEC_START-/usr/bin/holo backup create --scheduled}"
         ;;
     '--user show holo-backup.service --property=ExecMainStartTimestamp,Result,ActiveState,ExecMainExitTimestamp')
         printf 'ExecMainStartTimestamp=%s\n' "${FAKE_STARTED-}"
@@ -2465,7 +2468,7 @@ fn daily_schedule_writes_both_units_and_enables_the_timer() {
         .schedule_files()
         .map(|path| fs::read_to_string(path).unwrap());
     assert!(service.contains("Type=oneshot\n"));
-    assert!(service.contains(" backup create\n"));
+    assert!(service.contains(" backup create --scheduled\n"));
     assert!(service.contains(&format!(
         "Environment=\"HOLO_CONFIG={}\"\n",
         fx.path("config/config.toml").display()
@@ -2623,7 +2626,10 @@ fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
 #[test]
 fn show_and_off_handle_an_unset_schedule() {
     let fx = Fixture::with_systemd();
-    fx.schedule("show").assert().success().stdout("off\n");
+    fx.schedule("show")
+        .assert()
+        .success()
+        .stdout("off\nnotify: off\n");
     assert!(!fx.path("schedule.log").exists());
     fx.schedule("off")
         .env("FAKE_NO_USER_SYSTEMD", "1")
@@ -2678,8 +2684,35 @@ fn schedule_show_maps_systemd_start_time_and_result() {
             .assert()
             .success()
             .stdout(format!(
-                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\n"
+                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\nnotify: off\n"
             ));
+    }
+}
+
+#[test]
+fn schedule_show_points_out_an_old_service_when_notifications_are_enabled() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("weekly").assert().success();
+    for (command, old) in [
+        ("{ argv[]=/usr/bin/holo backup create ; }", true),
+        (
+            "{ argv[]=/usr/bin/holo backup create --scheduled ; }",
+            false,
+        ),
+    ] {
+        let output = fx
+            .schedule("show")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("FAKE_EXEC_START", command)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("notify: pushover\n"));
+        let message = predicate::str::contains("run holo backup schedule weekly again");
+        if old {
+            output.stderr(message);
+        } else {
+            output.stderr(message.not());
+        }
     }
 }
 
@@ -2735,6 +2768,7 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.create()
         .arg("alpha")
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
         .env("HOLO_TEST_FREE_SPACE", "0")
         .assert()
         .failure()
@@ -2750,6 +2784,70 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
         .assert()
         .success();
     assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn backup_checks_the_space_remaining_before_stopping_containers() {
+    let minimum = 1 << 30;
+    for (remaining, skipped) in [(minimum - 1, true), (minimum, false), (2 * minimum, false)] {
+        let fx = stop_fixture();
+        let previous = fx.seed_run(FIRST_RUN);
+        let estimate: u64 = ["holo.tar.zst", "apps/alpha.tar.zst"]
+            .iter()
+            .map(|archive| fs::metadata(previous.join(archive)).unwrap().len())
+            .sum();
+        fs::remove_file(fx.path("docker.log")).unwrap();
+        let run = fx
+            .create()
+            .env("HOLO_BACKUP_MIN_FREE", "1G")
+            .env("HOLO_TEST_FREE_SPACE", (estimate + remaining).to_string())
+            .assert();
+        if skipped {
+            run.code(1).stderr(predicate::str::contains(format!(
+                "! skipped the backup: backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free 1.0 GiB",
+                holo_log::size(estimate + remaining), holo_log::size(estimate), holo_log::size(remaining)
+            )));
+            assert_eq!(fx.run(), previous);
+            assert!(!fx.log().contains("stop aa"));
+        } else {
+            run.success();
+            assert_ne!(fx.run(), previous);
+            assert!(fx.log().contains("stop aa"));
+        }
+    }
+}
+
+#[test]
+fn first_backup_compares_current_free_space_with_the_minimum() {
+    let fx = stop_fixture();
+    fx.create().env("HOLO_BACKUP_MIN_FREE", "100G")
+        .env("HOLO_TEST_FREE_SPACE", (60_u64 << 30).to_string())
+        .assert().code(1).stderr(predicate::str::contains(
+            "! skipped the backup: backup_dir has 60.0 GiB free, the new run needs about 0 B, which would leave 60.0 GiB, less than backup_min_free 100.0 GiB"
+        ));
+    assert!(!fx.path("backups").exists());
+    assert!(!fx.log().contains("stop aa"));
+}
+
+#[test]
+fn a_dry_run_below_the_minimum_lists_no_actions() {
+    let fx = stop_fixture();
+    let previous = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_MIN_FREE", "2G")
+        .env("HOLO_TEST_FREE_SPACE", (1_u64 << 30).to_string())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("1.0 GiB left after the run"))
+        .stderr(
+            predicate::str::contains("! the run would be skipped:")
+                .and(predicate::str::contains("would stop").not())
+                .and(predicate::str::contains("would upload").not())
+                .and(predicate::str::contains("would remove").not()),
+        );
+    assert_eq!(fx.run(), previous);
+    assert!(!fx.path("rclone.log").exists());
 }
 
 #[test]
@@ -4145,4 +4243,576 @@ fn hangup_with_closed_stderr_still_deletes_the_snapshot() {
     );
     assert_eq!(child.wait().unwrap().code(), Some(130));
     assert_eq!(stale_snapshots(&fx), 0);
+}
+
+#[cfg(debug_assertions)]
+mod notifications {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::process::Stdio;
+    use std::sync::{Arc, Mutex};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use rustix::process::{Pid, Signal, kill_process};
+
+    use super::*;
+
+    const APP: &str = "fake-application-secret+marker";
+    const USER: &str = "fake-user-secret&marker";
+    const OK: &str = r#"{"status":1}"#;
+
+    struct Request {
+        headers: String,
+        form: BTreeMap<String, String>,
+    }
+
+    impl Request {
+        fn read(stream: &TcpStream) -> Option<Self> {
+            let mut reader = BufReader::new(stream);
+            let mut headers = String::new();
+            if reader.read_line(&mut headers).unwrap() == 0 {
+                return None;
+            }
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                let (name, setting) = line.split_once(':').unwrap();
+                if name.eq_ignore_ascii_case("content-length") {
+                    length = setting.trim().parse().unwrap();
+                }
+                headers.push_str(&line);
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let form = String::from_utf8(body)
+                .unwrap()
+                .split('&')
+                .filter_map(|field| field.split_once('='))
+                .map(|(key, setting)| (key.to_owned(), decode(setting)))
+                .collect();
+            Some(Self { headers, form })
+        }
+
+        fn assert_message(&self, title: &str, priority: &str) -> &str {
+            assert!(
+                self.headers
+                    .starts_with("POST /1/messages.json HTTP/1.1\r\n")
+            );
+            assert!(
+                self.headers
+                    .to_ascii_lowercase()
+                    .contains("content-type: application/x-www-form-urlencoded\r\n")
+            );
+            for secret in [APP, USER] {
+                assert!(!self.headers.contains(secret));
+            }
+            assert_eq!(self.form["token"], APP);
+            assert_eq!(self.form["user"], USER);
+            assert_eq!(self.form["priority"], priority);
+            assert_eq!(self.form["title"], title);
+            &self.form["message"]
+        }
+    }
+
+    fn decode(encoded: &str) -> String {
+        let mut input = encoded.bytes();
+        let mut bytes = Vec::new();
+        while let Some(byte) = input.next() {
+            bytes.push(match byte {
+                b'+' => b' ',
+                b'%' => {
+                    let hex = |byte: u8| char::from(byte).to_digit(16).unwrap();
+                    u8::try_from(hex(input.next().unwrap()) * 16 + hex(input.next().unwrap()))
+                        .unwrap()
+                }
+                byte => byte,
+            });
+        }
+        String::from_utf8(bytes).unwrap()
+    }
+
+    struct Server {
+        addr: SocketAddr,
+        requests: Arc<Mutex<Vec<Request>>>,
+        worker: Option<JoinHandle<()>>,
+    }
+
+    impl Server {
+        fn start(reply: impl Fn(&Request) -> String + Send + 'static) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let requests = Arc::new(Mutex::new(Vec::new()));
+            let pending = Arc::clone(&requests);
+            let worker = thread::spawn(move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(5)))
+                        .unwrap();
+                    let Some(request) = Request::read(&stream) else {
+                        break;
+                    };
+                    let response = reply(&request);
+                    pending.lock().unwrap().push(request);
+                    let _ = stream.write_all(response.as_bytes());
+                }
+            });
+            Self {
+                addr,
+                requests,
+                worker: Some(worker),
+            }
+        }
+
+        fn accepting() -> Self {
+            Self::start(|_| response(200, "", OK))
+        }
+
+        fn origin(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn received(&self, count: usize) -> Vec<Request> {
+            let received = std::mem::take(&mut *self.requests.lock().unwrap());
+            assert_eq!(received.len(), count);
+            received
+        }
+    }
+
+    impl Drop for Server {
+        fn drop(&mut self) {
+            let _ = TcpStream::connect(self.addr);
+            if let Some(worker) = self.worker.take() {
+                worker.join().unwrap();
+            }
+        }
+    }
+
+    fn response(status: u16, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} Test\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
+            body.len()
+        )
+    }
+
+    fn credentials(fx: &Fixture) {
+        fx.write(
+            "config/env.toml",
+            &format!("PUSHOVER_APP_TOKEN = \"{APP}\"\nPUSHOVER_USER_KEY = \"{USER}\"\n"),
+        );
+    }
+
+    fn notify<'a>(command: &'a mut Command, origin: &str) -> &'a mut Command {
+        command
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("HOLO_HOSTNAME", "server1")
+            .env("HOLO_PUSHOVER_API", origin)
+    }
+
+    fn scheduled<'a>(command: &'a mut Command, server: &Server) -> &'a mut Command {
+        notify(command, &server.origin()).arg("--scheduled")
+    }
+
+    fn no_secrets(output: &std::process::Output) {
+        for secret in ["fake-application-secret", "fake-user-secret"] {
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(secret));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(secret));
+        }
+    }
+
+    fn backup_result(requests: &[Request], action: &str, priority: &str) -> String {
+        let start = requests[0].assert_message("Backup started on server1", "0");
+        let (run, apps) = start.split_once(" · ").unwrap();
+        assert_eq!(apps, "1 app: alpha");
+        let end = requests[1].assert_message(&format!("Backup {action} on server1"), priority);
+        if action != "skipped" {
+            assert!(end.contains(&format!("{run} in ")), "{end}");
+        }
+        end.to_owned()
+    }
+
+    #[test]
+    fn scheduled_backup_sends_start_and_finish_with_credentials_from_env_toml() {
+        let fx = stop_fixture();
+        credentials(&fx);
+        let server = Server::accepting();
+        let output = scheduled(fx.create().arg("-vv"), &server)
+            .env("HOLO_TEST_FREE_SPACE", (12_u64 << 30).to_string())
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        no_secrets(&output);
+        let end = backup_result(&server.received(2), "finished", "0");
+        let archive = fs::metadata(fx.run().join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len();
+        let config = fs::metadata(fx.run().join("holo.tar.zst")).unwrap().len();
+        assert!(
+            end.contains(&format!(
+                "1 app, {}: alpha {}",
+                holo_log::size(archive + config),
+                holo_log::size(archive)
+            )),
+            "{end}"
+        );
+        assert!(end.contains(
+            "\nno remote\nremoved 0 local runs, 0 remote runs\nbackup_dir has 12.0 GiB free"
+        ));
+    }
+
+    #[test]
+    fn scheduled_backup_reports_a_failed_app_once_without_raw_errors() {
+        let fx = stop_fixture();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .env("FAKE_FAILED_APP", "alpha")
+            .assert()
+            .code(1);
+        let end = backup_result(&server.received(2), "failed", "1");
+        assert!(end.contains("failed: alpha (archive)"), "{end}");
+        assert!(!end.contains("test archive failure"), "{end}");
+    }
+
+    #[test]
+    fn scheduled_backup_sends_one_skip_with_the_space_margin() {
+        let fx = stop_fixture();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .env("HOLO_BACKUP_MIN_FREE", "100G")
+            .env("HOLO_TEST_FREE_SPACE", (60_u64 << 30).to_string())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("! skipped the backup"));
+        let end = backup_result(&server.received(2), "skipped", "1");
+        assert!(end.contains("60.0 GiB free, the new run needs about 0 B, which would leave 60.0 GiB, less than backup_min_free 100.0 GiB"), "{end}");
+        assert!(!fx.path("backups").exists());
+    }
+
+    #[test]
+    fn a_run_that_cannot_fit_sends_one_failure_after_start() {
+        let fx = stop_fixture();
+        let previous = fx.seed_run(FIRST_RUN);
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .env("HOLO_TEST_FREE_SPACE", "0")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "Free space or set backup_dir to a larger disk",
+            ));
+        let end = backup_result(&server.received(2), "failed", "1");
+        assert!(end.contains("backup_dir has 0 B free"), "{end}");
+        assert_eq!(fx.run(), previous);
+    }
+
+    #[test]
+    fn a_failure_before_start_sends_only_one_message() {
+        for held in [true, false] {
+            let fx = stop_fixture();
+            credentials(&fx);
+            let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
+            let server = Server::accepting();
+            let mut command = fx.create();
+            let reason = if held {
+                lock.try_lock().unwrap();
+                "another backup command holds the lock"
+            } else {
+                command.arg("unknown-service");
+                "planning failed"
+            };
+            scheduled(&mut command, &server).assert().code(1);
+            let requests = server.received(1);
+            assert_eq!(
+                requests[0].assert_message("Backup failed on server1", "1"),
+                reason
+            );
+        }
+    }
+
+    #[test]
+    fn scheduled_interrupt_notifies_after_container_cleanup() {
+        let fx = stop_fixture();
+        credentials(&fx);
+        let journal = fx.path("config/backup-stopped");
+        let server = Server::start(move |request| {
+            if request.form["title"] == "Backup interrupted on server1" {
+                assert!(!journal.exists(), "the containers have not been restarted");
+            }
+            response(200, "", OK)
+        });
+        let child = scheduled(&mut fx.create(), &server)
+            .env("FAKE_HANG_OP", "archive")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.path("ready"));
+        kill_process(Pid::from_child(&child), Signal::INT).unwrap();
+        child.wait_with_output().unwrap().assert().code(130);
+        check_stop_order(&fx.log());
+        let end = backup_result(&server.received(2), "interrupted", "1");
+        assert!(end.starts_with("the run was not saved\n"), "{end}");
+    }
+
+    #[test]
+    fn scheduled_interrupt_during_upload_reports_the_saved_run_after_rclone_exits() {
+        let fx = Fixture::with_rclone();
+        credentials(&fx);
+        let terminated = fx.path("rclone-terminated");
+        let server = Server::start(move |request| {
+            if request.form["title"] == "Backup interrupted on server1" {
+                assert!(terminated.is_file(), "rclone has not stopped");
+            }
+            response(200, "", OK)
+        });
+        let child = scheduled(&mut fx.remote_create(), &server)
+            .env("FAKE_RCLONE_BLOCK", "copy")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.path("rclone-ready"));
+        kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
+        child.wait_with_output().unwrap().assert().code(130);
+        assert!(fx.run().join("manifest.toml").is_file());
+        let end = backup_result(&server.received(2), "interrupted", "1");
+        assert!(
+            end.starts_with("the run was saved; the upload was interrupted\n"),
+            "{end}"
+        );
+    }
+
+    #[test]
+    fn scheduled_backup_distinguishes_this_upload_from_older_uploads_and_retention() {
+        for (failure, upload, older_pending) in [
+            ("current", "upload failed", false),
+            ("older", "uploaded", true),
+            ("retention", "uploaded", false),
+        ] {
+            let fx = Fixture::with_rclone();
+            credentials(&fx);
+            let mut command = fx.remote_create();
+            command.env("HOLO_HOSTNAME", "server1");
+            if failure != "current" {
+                fx.create()
+                    .env("HOLO_HOSTNAME", "server1")
+                    .assert()
+                    .success();
+                fx.move_latest_run(FIRST_RUN);
+            }
+            match failure {
+                "current" => {
+                    command.env("FAKE_RCLONE_FAIL_COPY", "all");
+                }
+                "older" => {
+                    command.env("FAKE_RCLONE_FAIL_COPY", FIRST_RUN);
+                }
+                _ => {
+                    command
+                        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+                        .env("FAKE_RCLONE_PURGE_FAILURE", "1");
+                    fx.move_to_remote(FIRST_RUN, "server1");
+                }
+            }
+            let server = Server::accepting();
+            scheduled(&mut command, &server).assert().code(1);
+            let end = backup_result(&server.received(2), "failed", "1");
+            assert!(end.lines().any(|line| line == upload), "{failure}: {end}");
+            assert_eq!(
+                end.contains("1 older run is not on the remote yet"),
+                older_pending,
+                "{end}"
+            );
+            assert!(end.contains("removed 0 local runs, 0 remote runs"), "{end}");
+        }
+    }
+
+    #[test]
+    fn scheduled_backup_counts_only_retention_deletions_that_succeed() {
+        let fx = Fixture::with_rclone();
+        for run in [FIRST_RUN, SECOND_RUN] {
+            fx.create()
+                .env("HOLO_HOSTNAME", "server1")
+                .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+                .assert()
+                .success();
+            fx.move_latest_run(run);
+        }
+        fx.move_to_remote(FIRST_RUN, "server1");
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.remote_create(), &server)
+            .env("HOLO_BACKUP_KEEP_REMOTE", "2")
+            .assert()
+            .success();
+        let end = backup_result(&server.received(2), "finished", "0");
+        assert!(end.contains("removed 1 local run, 1 remote run"), "{end}");
+        assert!(!fx.path(&format!("backups/{SECOND_RUN}")).exists());
+        assert!(!fx.remote_host("server1").join(FIRST_RUN).exists());
+    }
+
+    #[test]
+    fn a_loopback_test_origin_ignores_every_proxy_and_never_follows_redirects() {
+        let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_origin = format!("http://{}", proxy.local_addr().unwrap());
+        proxy.set_nonblocking(true).unwrap();
+        let target = Server::accepting();
+        let to = target.origin();
+        let redirect = Server::start(move |_| {
+            response(
+                302,
+                &format!("Location: {to}/1/messages.json?echo={APP}\r\n"),
+                "",
+            )
+        });
+        let fx = stop_fixture();
+        credentials(&fx);
+        let output = scheduled(fx.create().arg("-vv"), &redirect)
+            .env("HTTP_PROXY", &proxy_origin)
+            .env("HTTPS_PROXY", &proxy_origin)
+            .env("ALL_PROXY", &proxy_origin)
+            .output()
+            .unwrap();
+        no_secrets(&output);
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            diagnostic
+                .matches("could not send the Pushover notification: HTTP status 302")
+                .count(),
+            2,
+            "{diagnostic}"
+        );
+        output.assert().success();
+        redirect.received(2);
+        target.received(0);
+        assert_eq!(
+            proxy.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+    }
+
+    #[test]
+    fn an_unreachable_server_warns_twice_without_failing_the_backup() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let fx = stop_fixture();
+        credentials(&fx);
+        let output = notify(&mut fx.create(), &origin)
+            .arg("--scheduled")
+            .output()
+            .unwrap();
+        let diagnostic = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(
+            diagnostic
+                .matches("could not send the Pushover notification:")
+                .count(),
+            2,
+            "{diagnostic}"
+        );
+        output.assert().success();
+        assert!(fx.run().join("manifest.toml").is_file());
+    }
+
+    #[test]
+    fn a_missing_stored_credential_warns_once_and_a_manual_run_sends_nothing() {
+        let server = Server::accepting();
+        let fx = stop_fixture();
+        fx.write(
+            "config/env.toml",
+            &format!("PUSHOVER_APP_TOKEN = \"{APP}\"\n"),
+        );
+        scheduled(&mut fx.create(), &server)
+            .env("PUSHOVER_USER_KEY", USER)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("set them with holo env set").count(1));
+        server.received(0);
+        let fx = stop_fixture();
+        credentials(&fx);
+        notify(&mut fx.create(), &server.origin())
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("Pushover").not());
+        server.received(0);
+    }
+
+    #[test]
+    fn scheduling_sends_a_test_after_installing_and_an_api_rejection_only_warns() {
+        for (action, status, payload, reason) in [
+            ("daily", 200, OK, None),
+            (
+                "weekly",
+                200,
+                r#"{"status":0}"#,
+                Some("Pushover did not accept the message"),
+            ),
+            ("daily", 403, APP, Some("HTTP status 403")),
+        ] {
+            let fx = Fixture::with_systemd();
+            credentials(&fx);
+            let installed = fx.path("timer-enabled");
+            let server = Server::start(move |_| {
+                assert!(installed.is_file());
+                response(status, &format!("Server: {USER}\r\n"), payload)
+            });
+            let output = notify(fx.schedule(action).arg("-vv"), &server.origin())
+                .output()
+                .unwrap();
+            no_secrets(&output);
+            let diagnostic = String::from_utf8_lossy(&output.stderr);
+            if let Some(reason) = reason {
+                assert!(
+                    diagnostic.contains(&format!(
+                        "could not send the Pushover test notification: {reason}"
+                    )),
+                    "{diagnostic}"
+                );
+            } else {
+                assert!(!diagnostic.contains("could not send"), "{diagnostic}");
+            }
+            output.assert().success();
+            let messages = server.received(1);
+            assert_eq!(
+                messages[0].assert_message("holo notifications work on server1", "0"),
+                "The backup schedule is installed."
+            );
+            let service = fs::read_to_string(&fx.schedule_files()[0]).unwrap();
+            for secret in [APP, USER, "PUSHOVER_APP_TOKEN", "PUSHOVER_USER_KEY"] {
+                assert!(!service.contains(secret));
+            }
+        }
+    }
+
+    #[test]
+    fn notification_titles_and_bodies_end_in_an_ellipsis_at_the_limit() {
+        let fx = stop_fixture();
+        credentials(&fx);
+        let host = "server.".repeat(50) + "example";
+        for number in 0..14 {
+            fx.app(&format!("app-{number}-{}", "é".repeat(60)));
+        }
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .arg("--live")
+            .env("HOLO_HOSTNAME", &host)
+            .assert()
+            .success();
+        let requests = server.received(2);
+        for message in &requests {
+            let title = &message.form["title"];
+            assert_eq!(title.chars().count(), 250);
+            assert!(title.ends_with('…'));
+        }
+        let end = &requests[1].form["message"];
+        assert_eq!(end.chars().count(), 1024);
+        assert!(end.ends_with('…'));
+    }
 }

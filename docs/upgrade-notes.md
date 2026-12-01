@@ -5,6 +5,18 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Notifications for scheduled backups
+
+Schedules set by older versions still run backups and send no messages. To
+turn on notifications, [set up Pushover](backup.md#get-backup-notifications)
+and run `holo backup schedule daily` or `holo backup schedule weekly` again.
+Use your usual day and time. holo sends a test message when it installs the
+timer.
+
+If you return to a version that does not support notifications, run
+`holo backup schedule off` first. Unset `backup_notify` and `backup_min_free`
+with `holo config unset`. Set the schedule again after you switch versions.
+
 ## Backup retention
 
 The next `holo backup create` removes runs older than the newest healthy

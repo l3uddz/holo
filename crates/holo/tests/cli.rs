@@ -1862,6 +1862,35 @@ fn config_set_get_list_unset_and_path() {
 }
 
 #[test]
+fn backup_preferences_keep_the_input_and_reject_invalid_values() {
+    let fx = Fixture::unregistered();
+    for (key, setting) in [("backup_min_free", "100GiB"), ("backup_notify", "pushover")] {
+        fx.set(key, setting);
+        fx.holo()
+            .args(["config", "get", key])
+            .assert()
+            .success()
+            .stdout(format!("{setting}\n"));
+    }
+    let config = fx.read("config.toml");
+    for invalid in ["lots", "1.5G", "16777216T"] {
+        fx.holo()
+            .args(["config", "set", "backup_min_free", invalid])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "K, M, G or T (optionally followed by iB)",
+            ));
+    }
+    fx.holo()
+        .args(["config", "set", "backup_notify", "email"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("only supports pushover"));
+    assert_eq!(fx.read("config.toml"), config);
+}
+
+#[test]
 fn config_set_never_writes_through_a_link() {
     use std::os::unix::fs::symlink;
     let fx = Fixture::unregistered();

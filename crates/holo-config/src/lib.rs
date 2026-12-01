@@ -29,7 +29,7 @@ pub use crate::env::{mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 pub use crate::file::default_path;
 pub use crate::key::Key;
-pub use crate::lock::BackupLock;
+pub use crate::lock::{BackupLock, BackupLockHeld};
 
 /// Whether a name can identify a stack in the registry.
 #[must_use]
@@ -260,6 +260,14 @@ impl Config {
     #[must_use]
     pub fn backup_dir(&self) -> Option<PathBuf> {
         self.get(Key::BackupDir).map(PathBuf::from)
+    }
+
+    /// Minimum free space to leave after a backup, in bytes.
+    #[must_use]
+    pub fn backup_min_free(&self) -> u64 {
+        self.get(Key::BackupMinFree)
+            .and_then(key::parse_size)
+            .unwrap_or_default()
     }
 
     /// Docker network that stack containers join.

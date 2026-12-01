@@ -76,6 +76,7 @@ Cargo workspace; run commands from the repository root.
   `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
   uploads, downloads and removes runs on the backup remote.
   `schedule.rs` writes, removes and shows the systemd user timer.
+  `notify.rs` sends scheduled backup summaries and test messages to Pushover.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros. `progress.rs` draws the progress line for long steps and writes
@@ -245,7 +246,10 @@ release binary can't be pointed at another API. In the same way, the
 Cloudflare token goes only to `https://api.cloudflare.com`, never on a
 redirect, and holo never logs it, a `Location` value or an email in clear
 (`mask_email`). Only debug builds read `HOLO_CLOUDFLARE_API` and
-`HOLO_CLOUDFLARE_PROBE`.
+`HOLO_CLOUDFLARE_PROBE`. For notifications, Pushover credentials travel in
+POST request bodies to `https://api.pushover.net` with no redirects. holo
+never logs the credentials or the response body. Only debug builds read
+`HOLO_PUSHOVER_API`, which accepts a local test server and bypasses proxies.
 
 ## Privacy
 

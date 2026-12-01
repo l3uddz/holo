@@ -13,6 +13,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
+use crate::notify::Summary;
 use crate::overview::{RemoteRun as RunSummary, size};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
@@ -225,7 +226,7 @@ impl<'a> Remote<'a> {
         Ok(failed)
     }
 
-    fn expire(&self, names: Vec<&str>) -> Result<bool> {
+    fn expire(&self, names: Vec<&str>, mut summary: Option<&mut Summary>) -> Result<bool> {
         let mut failed = false;
         for name in names {
             self.interrupt.check()?;
@@ -237,7 +238,12 @@ impl<'a> Remote<'a> {
             )
             .and_then(|_| rclone::run(self.interrupt, "purge", [path]));
             match removed {
-                Ok(_) => note!("removed run {name} from the remote"),
+                Ok(_) => {
+                    if let Some(summary) = summary.as_deref_mut() {
+                        summary.removed_remote += 1;
+                    }
+                    note!("removed run {name} from the remote");
+                }
                 Err(err) => {
                     self.interrupt.check()?;
                     warn!("cannot remove run {name} from the remote: {err:#}");
@@ -248,7 +254,12 @@ impl<'a> Remote<'a> {
         Ok(failed)
     }
 
-    fn maintain(&self, config: &Config, base: &Path) -> Result<bool> {
+    fn maintain(
+        &self,
+        config: &Config,
+        base: &Path,
+        mut summary: Option<&mut Summary>,
+    ) -> Result<bool> {
         let local = run::read_local_runs(base)?;
         let keep = run::keep_count(config, Key::BackupKeepRemote)?;
         let listing = self.runs().and_then(|runs| {
@@ -259,12 +270,16 @@ impl<'a> Remote<'a> {
             return Ok(true);
         };
         let mut plan = RemotePlan::new(&local, uploaded, self.host, keep);
-        let upload_failed = self.upload_missing(base, &runs, &mut plan)?;
-        let expiry_failed = self.expire(plan.expiries(keep))?;
+        let upload = self.upload_missing(base, &runs, &mut plan);
+        if let Some(summary) = summary.as_deref_mut() {
+            summary.record_uploads(&plan);
+        }
+        let upload_failed = upload?;
+        let expiry_failed = self.expire(plan.expiries(keep), summary.as_deref_mut())?;
         let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
         let local_plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
         warn_pending(plan.pending_count(), local_plan.kept_not_uploaded);
-        let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt)?;
+        let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt, summary)?;
         Ok(upload_failed || expiry_failed || local_failed)
     }
 }
@@ -291,7 +306,7 @@ pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
     let _lock = BackupLock::take(config.path())?;
     let base = manifest::backup_dir(config)?;
     let uploaded = remote
-        .maintain(config, &base)
+        .maintain(config, &base, None)
         .map(|failed| ExitCode::from(u8::from(failed)));
     interrupt.finish("backup upload", uploaded)
 }
@@ -321,8 +336,9 @@ pub(crate) fn maintain(
     base: &Path,
     host: &str,
     interrupt: &Interrupt,
+    summary: Option<&mut Summary>,
 ) -> Result<bool> {
-    Remote::new(config, host, interrupt)?.maintain(config, base)
+    Remote::new(config, host, interrupt)?.maintain(config, base, summary)
 }
 
 pub(crate) fn quiet_runs(address: &str, path: &str) -> Result<Vec<RunSummary>> {

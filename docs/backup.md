@@ -122,10 +122,23 @@ holo removes the old run only after the new run is complete. So
 Before holo writes a run or stops any containers, it checks the free space
 in `backup_dir`. It uses the newest healthy run to estimate the space for
 `holo.tar.zst` and any selected app archives in that run. If holo has no
-earlier archive to estimate from, it says so and continues. A dry run
+earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
 If the estimate exceeds the free space, the dry run warns that the real
 run will fail. The warning includes both sizes, and the preview continues.
+
+To leave free space for apps, set a minimum before you run a backup.
+
+```sh
+holo config set backup_min_free 100G
+```
+
+holo subtracts the estimated run size from the free space. If the space left
+would be less than the minimum, holo skips the backup. If it would equal the
+minimum, the backup runs. The estimate comes from an earlier run, so a new
+run can use more than the estimate. A dry run shows the space left. If the
+backup would skip, the dry run warns and lists no stops, uploads or removals.
+Use `0` or unset `backup_min_free` to turn off the minimum.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -245,14 +258,15 @@ The default time is 03:00. For a weekly schedule, the default day is
 Otherwise, it uses the host's local time. If you set a schedule again,
 it replaces the previous schedule.
 
-The timer runs `holo backup create` for all apps. The run uses the usual
+The timer starts a backup of all apps. The run uses the usual
 upload and retention rules. If another command holds the backup lock,
 the run fails. The timer tries again at the next scheduled time.
 
 holo tries to enable lingering so the timer runs after you log out. If
 that fails, follow the command in the warning. Use `holo backup schedule show`
-to see the next run time and the result of the last run. To read a
-scheduled run's log, use `journalctl --user -u holo-backup`. The journal
+to see the next run time, the result of the last run, and the notification
+preference. To read a scheduled run's log, use
+`journalctl --user -u holo-backup`. The journal
 shows one progress line for each long step every 30 seconds and includes
 the name of each step when steps overlap.
 
@@ -263,6 +277,36 @@ The service gets only `PATH` and `HOLO_CONFIG` from the shell where you set
 the schedule. If rclone or Docker needs another variable, such as
 `RCLONE_CONFIG` or `DOCKER_HOST`, keep it in that tool's own configuration
 file instead. A scheduled run does not see variables of your shell.
+
+### Get backup notifications
+
+Pushover sends messages to your devices. On the host that runs backups,
+enter your Pushover application token and user key when holo asks for them.
+
+```sh
+holo env set PUSHOVER_APP_TOKEN
+holo env set PUSHOVER_USER_KEY
+holo config set backup_notify pushover
+holo backup schedule daily
+```
+
+If you use a weekly schedule, run `holo backup schedule weekly` with your
+usual day and time. When holo installs the timer, it sends a test message.
+Use `holo backup schedule show` to see `notify: pushover`.
+
+Like other `holo env` variables, the credentials sit in `env.toml`, go into
+the configuration archive, and reach stacks and plugins. Manual backups
+send no messages.
+
+The start message names the host, the run, and the apps. The end message
+shows the result, duration, archive sizes, and any app failures. It also
+reports this run's upload, older runs still waiting for upload, the number
+of runs removed, and the free space in `backup_dir`. An interrupted run
+reports whether holo saved it. If `backup_min_free` skips a scheduled run,
+Pushover shows `skipped` and lists the free space, the estimate, the space
+left, and the minimum. `holo backup schedule show` reports the run as `failed`.
+
+To turn off notifications, run `holo config unset backup_notify`.
 
 ## Backup modes
 
@@ -448,13 +492,19 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports `backup_dir has <free> free, and the new run needs about <estimate>`,
   free space or set `backup_dir` to a larger disk. holo stops before it writes
   the run or stops any containers.
+- If holo reports `skipped the backup`, free space or lower `backup_min_free`.
+  holo reports the free space, estimated run size, space left and minimum.
+  It exits with 1 before stopping containers, writing, uploading or removing
+  a run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
-  stopped. It reports any other error before it exits with status 130.
+  stopped. It reports any other error before it exits. After one signal,
+  a manual command exits with 130. A scheduled backup exits with 128 plus
+  the signal number, such as 143 for SIGTERM.
   If something kills holo while it has containers stopped, the next backup
   or restore starts them first. It notes
   `recovering containers for <app>`. If Docker cannot start one, holo stops
@@ -492,5 +542,12 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   session, log in to the host as that user, or run the command in a session
   that has `XDG_RUNTIME_DIR` set. On a host without systemd, run
   `holo backup create` from another scheduler.
+- If `holo backup schedule show` says an older schedule sends no
+  notifications, set the schedule again with `holo backup schedule daily`
+  or `holo backup schedule weekly`.
+- If the test message fails or a scheduled run sends no messages, read the
+  warning in the command output or the journal. If a credential is missing,
+  store it with `holo env set`. Set the schedule again to send another test.
+  A notification failure does not change the result of a backup.
 - If `holo backup schedule show` shows `failed`, read the log with
   `journalctl --user -u holo-backup`.

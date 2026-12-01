@@ -7,10 +7,11 @@
 //! file would let two commands lock different files), and is never reached
 //! through a link. The kernel releases the lock when its process ends.
 
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use holo_log::note;
 use rustix::fs::{Mode, OFlags};
 
@@ -34,16 +35,25 @@ impl BackupLock {
         let file = open(&path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => bail!(
-                "another holo command holds the backup lock (a backup, restore, update or plugin \
-                 change); try again when it ends"
-            ),
+            Err(TryLockError::WouldBlock) => Err(BackupLockHeld.into()),
             Err(TryLockError::Error(err)) => {
                 Err(err).with_context(|| format!("failed to lock {}", path.display()))
             }
         }
     }
 }
+
+/// Another command already holds the backup lock.
+#[derive(Debug)]
+pub struct BackupLockHeld;
+
+impl fmt::Display for BackupLockHeld {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("another holo command holds the backup lock (a backup, restore, update or plugin change); try again when it ends")
+    }
+}
+
+impl std::error::Error for BackupLockHeld {}
 
 /// Holds the lock until it is dropped.
 #[derive(Debug)]
