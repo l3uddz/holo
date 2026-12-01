@@ -67,8 +67,15 @@ name.
 ### List and unregister stacks
 
 `holo stack ls` shows each stack as `enabled` or `disabled`, with its name
-and path. `holo stack rm <name>` unregisters a stack, and leaves its files
-alone.
+and path. If the folder of a stack no longer exists, the line ends with
+`(missing)`. `holo stack rm <name>` unregisters a stack, and leaves its
+files alone.
+
+```text
+enabled   infra  /home/alice/holo/infra
+disabled  media  /home/alice/holo/media
+enabled   old    /srv/old (missing)
+```
 
 holo stores the registered stacks in the `[stacks]` table of the
 configuration file.
@@ -77,14 +84,23 @@ configuration file.
 
 `holo stack disable <name>` parks a stack. It writes a `.disabled` file in
 the stack folder, and changes nothing else. So the containers of the stack
-keep running until you run `holo docker down <name>`.
+keep running until you run `holo docker down <name>`. holo says so when it
+disables the stack.
 
 - Without stack names, `holo docker up` and `config` skip a disabled stack
-  with a note. `down` still stops it.
+  with a note that names `holo stack enable <name>`. `down` still stops it.
 - `holo docker up <name>` refuses a disabled stack.
+- `holo docker config <name>` and `holo docker ls` note that the stack is
+  disabled, and run.
 - Each service keeps its own enabled state.
 
-`holo stack enable <name>` brings the stack back.
+`holo stack enable <name>` brings the stack back, and says to run
+`holo docker up <name>`. If the stack is already in the state that you ask
+for, holo notes it and changes nothing.
+
+If you disable `infra`, holo warns. While `infra` is disabled,
+`holo docker up` does not start or update the tunnel, the proxy or
+autoheal.
 
 ## Several stacks
 
