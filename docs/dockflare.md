@@ -243,6 +243,15 @@ holo restores the old file. Then it says whether it stopped the container
 and restored the file. If holo cannot confirm that the container stopped,
 it says so. In that case, run `docker stop dockflare`.
 
+If you press Ctrl-C during deployment or during the checks that follow it,
+holo runs the same cleanup. It also does this if it receives SIGTERM or
+SIGHUP. holo exits with 128 plus the signal number. A second signal ends
+the command immediately.
+
+If a signal stops the checks before deployment, holo puts back the local
+files and leaves the container alone. If holo already created the wildcard
+Access application, that application stays in place.
+
 You can run the command again safely. It leaves labels that are already set,
 reuses a safe backstop, and runs every check again.
 

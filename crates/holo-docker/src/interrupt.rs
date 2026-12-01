@@ -7,8 +7,10 @@ use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitCode, ExitStatus};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -20,19 +22,26 @@ const SIGNALS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
 /// A Docker deployment command stopped by a signal.
 #[derive(Debug)]
-pub struct Interrupted(Signal);
+pub struct Interrupted {
+    signal: Signal,
+    report: Option<String>,
+}
 
 impl Interrupted {
     /// The shell exit status for the signal.
     pub fn exit_code(&self) -> ExitCode {
-        ExitCode::from(u8::try_from(128 + self.0.as_raw()).unwrap_or(1))
+        ExitCode::from(u8::try_from(128 + self.signal.as_raw()).unwrap_or(1))
     }
 }
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let name = low_level::signal_name(self.0.as_raw()).unwrap_or("a signal");
-        write!(out, "interrupted by {name}")
+        let name = low_level::signal_name(self.signal.as_raw()).unwrap_or("a signal");
+        write!(out, "interrupted by {name}")?;
+        if let Some(report) = &self.report {
+            write!(out, ": {report}")?;
+        }
+        Ok(())
     }
 }
 
@@ -101,6 +110,58 @@ pub(crate) fn step<T>(operation: impl FnOnce() -> T) -> Result<T> {
     Ok(result)
 }
 
+/// A verification request can block in the HTTP client. Let the command
+/// thread start recovery without waiting for these read-only checks to finish.
+pub(crate) fn wait_for_read_only(
+    action: impl FnOnce() -> Result<()> + Send + 'static,
+) -> Result<()> {
+    let Some(session) = SESSION.with_borrow(Clone::clone) else {
+        return action();
+    };
+    check()?;
+    let (send, receive) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("docker-access-verify".to_owned())
+        .spawn(move || {
+            SESSION.with_borrow_mut(|active| *active = Some(session));
+            let _ = send.send(check().and_then(|()| action()));
+        })
+        .context("cannot start the access verification worker")?;
+    loop {
+        match step(|| receive.recv_timeout(Duration::from_millis(50)))? {
+            Ok(checked) => return checked,
+            Err(RecvTimeoutError::Timeout) => (),
+            Err(err) => return Err(err).context("the access verification worker exited"),
+        }
+    }
+}
+
+/// Recovery must be able to run Docker after the first signal. A second
+/// signal can still kill the recovery child and exit holo immediately.
+pub(crate) fn recover<T>(action: impl FnOnce() -> T) -> T {
+    let session = SESSION.with_borrow(Clone::clone);
+    if let Some(session) = &session {
+        lock(&session.state).recovering = true;
+    }
+    let outcome = action();
+    if let Some(session) = &session {
+        lock(&session.state).recovering = false;
+    }
+    outcome
+}
+
+/// Keeps the interruption's exit code and shows the recovery report.
+pub(crate) fn recovery_report(err: anyhow::Error, report: String) -> anyhow::Error {
+    let err = check().err().unwrap_or(err);
+    match err.downcast::<Interrupted>() {
+        Ok(mut interrupted) => {
+            interrupted.report = Some(report);
+            interrupted.into()
+        }
+        Err(err) => err.context(report),
+    }
+}
+
 /// The worker and command thread share the signal sockets. The worker
 /// wakes during blocking I/O. The command thread drains pending messages
 /// itself before a decision, so a child that signals holo and immediately
@@ -114,12 +175,26 @@ struct Session {
 struct State {
     first: Option<Signal>,
     group: Option<Pid>,
+    recovering: bool,
 }
 
 impl State {
     fn check(&self) -> Result<()> {
-        self.first
-            .map_or(Ok(()), |signal| Err(Interrupted(signal).into()))
+        self.first.map_or(Ok(()), |signal| {
+            Err(Interrupted {
+                signal,
+                report: None,
+            }
+            .into())
+        })
+    }
+
+    fn check_child(&self) -> Result<()> {
+        if self.recovering {
+            Ok(())
+        } else {
+            self.check()
+        }
     }
 
     fn signal_group(&self, signal: Signal) {
@@ -134,7 +209,9 @@ impl State {
             low_level::exit(128 + signal.as_raw());
         }
         self.first = Some(signal);
-        self.signal_group(signal);
+        if !self.recovering {
+            self.signal_group(signal);
+        }
     }
 }
 
@@ -256,7 +333,7 @@ pub(crate) fn spawn(command: &mut Command) -> Result<Child> {
         // group. Check for signals again before starting a new child.
         let mut state = lock(&session.state);
         session.receive(&mut state);
-        state.check()?;
+        state.check_child()?;
         let child = command.spawn()?;
         state.group = Some(Pid::from_child(&child));
         Ok(child)
@@ -279,12 +356,13 @@ pub(crate) fn wait(mut child: Child) -> Result<ExitStatus> {
         });
         let mut state = lock(&session.state);
         session.receive(&mut state);
-        if state.first.is_some() || exited.is_err() {
+        let interrupted = state.check_child();
+        if interrupted.is_err() || exited.is_err() {
             state.signal_group(Signal::KILL);
         }
         state.group = None;
         let status = child.wait();
-        state.check()?;
+        interrupted?;
         Ok(status?)
     })
 }
