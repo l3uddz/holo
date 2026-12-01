@@ -22,6 +22,7 @@ holo-backup.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-log.workspace = true
+holo-tui.workspace = true
 holo-update.workspace = true
 tracing.workspace = true
 

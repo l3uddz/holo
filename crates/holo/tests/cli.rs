@@ -21,7 +21,8 @@ use tempfile::TempDir;
 /// lists no containers of the project, and answers
 /// `compose config --format json` with the project `stack`, a resolved
 /// secret, a diagnostic quoting it, and one bind mount inside and one
-/// outside the data directory.
+/// outside the data directory. The project's folder listing prints the
+/// test's `project-containers`, or fails when `project-ps-fails` exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -31,6 +32,9 @@ case "$*" in
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   "ps -a -q --no-trunc"*) true ;;
+  "ps -a --no-trunc"*)
+    [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
+    cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull") echo Pulled ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *"config --format json"*)
@@ -52,12 +56,16 @@ esac
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
-/// it lists no containers of the project.
+/// it lists no containers of the project for the image step, and the
+/// folder listing as [`FAKE_DOCKER`] does.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
   "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   "ps -a -q --no-trunc"*) true ;;
+  "ps -a --no-trunc"*)
+    [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
+    cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
@@ -457,6 +465,53 @@ fn help_lists_docker_and_plugins() {
 }
 
 #[test]
+fn help_lists_tui() {
+    Fixture::new()
+        .holo()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  tui "));
+}
+
+#[test]
+fn tui_help_describes_command_access_without_requiring_a_terminal() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["tui", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "View stacks and run holo commands in a terminal UI",
+        ))
+        .stderr("");
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
+    let fx = Fixture::new();
+    let plugin = fx.path("bin/holo-tui");
+    fx.write("bin/holo-tui", "#!/bin/sh\necho 'plugin ran'\n");
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fx.holo()
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fx.path("bin").display(),
+                path_with(&bins().join(fx.bin))
+            ),
+        )
+        .arg("tui")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("✗ holo tui requires a terminal on stdin and stdout\n");
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn docker_ls_shows_state_in_path_order() {
     Fixture::new()
         .holo()
@@ -564,6 +619,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml pull\n\
@@ -733,8 +789,166 @@ fn docker_down_removes_orphans() {
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f compose.auto.yml --profile * config --services\n\
+         compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml down --remove-orphans\n"
     );
+}
+
+/// The folder listing of the project `stack`, as holo runs it.
+const PROJECT_PS: &str = "ps -a --no-trunc --filter label=com.docker.compose.project=stack \
+     --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n";
+
+impl Fixture {
+    /// Makes a container of the project come from the folder `other`, which
+    /// exists, and returns that folder.
+    fn other_folder(&self) -> String {
+        let other = self.path("other/stack");
+        fs::create_dir_all(&other).unwrap();
+        let other = other.display().to_string();
+        self.write("project-containers", &format!("c1 {other}\nc2 \n"));
+        other
+    }
+}
+
+#[test]
+fn docker_up_refuses_a_project_that_another_folder_uses() {
+    let fx = Fixture::new();
+    fx.set("data_dir", fx.path("appdata").to_str().unwrap());
+    let other = fx.other_folder();
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    for part in [
+        format!("containers of {other} also use the Compose project stack"),
+        "`holo stack rm stack`".to_owned(),
+        "set `name:`".to_owned(),
+        "`docker compose -p stack down`".to_owned(),
+    ] {
+        assert!(stderr.contains(&part), "{part}: {stderr}");
+    }
+    assert!(!stderr.contains("json-s3cret"), "{stderr}");
+    // The check runs after the configuration, before anything changes.
+    let log = fx.read("docker.log");
+    assert!(
+        log.ends_with(&format!("config --format json\n{PROJECT_PS}")),
+        "{log}"
+    );
+    assert!(!fx.path("appdata/a").exists());
+    // Without the clash, the same run creates the bind-mount path.
+    fs::remove_file(fx.path("project-containers")).unwrap();
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(fx.path("appdata/a").is_dir());
+}
+
+#[test]
+fn docker_down_refuses_a_project_that_another_folder_uses() {
+    let fx = Fixture::new();
+    let other = fx.other_folder();
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "containers of {other} also use the Compose project stack"
+        )))
+        .stderr(predicate::str::contains("json-s3cret").not());
+    let log = fx.read("docker.log");
+    assert!(log.ends_with(PROJECT_PS), "{log}");
+    assert!(!log.contains(" down"), "{log}");
+}
+
+#[test]
+fn docker_up_keeps_the_stacks_own_gone_and_unlabelled_containers() {
+    let fx = Fixture::new();
+    let stack = fx.path("stack").display().to_string();
+    let link = fx.path("link");
+    std::os::unix::fs::symlink(fx.path("stack"), &link).unwrap();
+    fx.write(
+        "project-containers",
+        &format!(
+            "c1 {stack}\nc2 {stack}/redis\nc3 {}\nc4 {}\nc5 \nc6\n",
+            link.display(),
+            fx.path("gone").display()
+        ),
+    );
+    fx.holo().args(["docker", "up"]).assert().success();
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert_eq!(fx.read("docker.log").matches(PROJECT_PS).count(), 2);
+}
+
+#[test]
+fn docker_up_and_down_fail_when_the_folder_listing_fails() {
+    let fx = Fixture::new();
+    fx.write("project-ps-fails", "");
+    for command in ["up", "down"] {
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "could not list the containers of the Compose project stack",
+            ));
+    }
+    let log = fx.read("docker.log");
+    assert!(!log.contains(" pull") && !log.contains(" down"), "{log}");
+}
+
+#[test]
+fn docker_up_and_down_skip_the_folder_check_without_a_project() {
+    // No `resolved.json`: the configuration cannot be read. Then one
+    // without a project name.
+    for resolved in [None, Some(r#"{"services":{}}"#)] {
+        let fx = Fixture::new().with_bin("ingress");
+        if let Some(resolved) = resolved {
+            fx.write("resolved.json", resolved);
+        }
+        fx.other_folder();
+        fx.holo()
+            .args(["docker", "up"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("skipping host checks"));
+        fx.holo()
+            .args(["docker", "down"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "not checking the folders of the stack's Compose project",
+            ));
+        let log = fx.read("docker.log");
+        assert!(!log.contains("ps -a --no-trunc"), "{log}");
+        assert!(log.contains(" up -d") && log.contains(" down"), "{log}");
+    }
+}
+
+#[test]
+fn docker_up_stops_a_run_over_several_stacks_at_the_clash() {
+    let fx = Fixture::new();
+    fx.write("tools/web/compose.yml", "services: {}\n");
+    fx.register("tools");
+    fx.other_folder();
+    fx.holo().args(["docker", "up"]).assert().failure();
+    let log = fx.read("docker.log");
+    assert!(log.ends_with(PROJECT_PS), "{log}");
+    assert_eq!(log.matches("config --format json").count(), 1, "{log}");
+}
+
+#[test]
+fn docker_up_gives_the_infra_stack_its_own_hint() {
+    let fx = Fixture::unregistered();
+    fx.write("infra/web/compose.yml", "services: {}\n");
+    fx.register("infra");
+    fx.other_folder();
+    fx.holo()
+        .args(["docker", "up", "infra"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "only one user keeps an infra stack: unregister this one with `holo stack rm infra`",
+        ))
+        .stderr(predicate::str::contains("a rename doesn't help"))
+        .stderr(predicate::str::contains("holo stack add").not());
 }
 
 #[test]
@@ -2162,6 +2376,7 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_tunnel\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\
@@ -2263,6 +2478,7 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f compose.auto.yml --profile * config --services\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml config --format json\n\
+         ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_direct\n\
          compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull\n\

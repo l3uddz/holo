@@ -3,3 +3,5 @@
 flate2 = "flate2"
 # The open(2) flag O_WRONLY.
 WRONLY = "WRONLY"
+# The terminal UI crate.
+ratatui = "ratatui"

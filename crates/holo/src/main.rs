@@ -57,6 +57,9 @@ enum Command {
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
+    /// View stacks and run holo commands in a terminal UI
+    Tui,
+
     /// Update holo and its plugins to their latest releases
     Update(holo_update::UpdateArgs),
 
@@ -79,34 +82,45 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         return holo_backup::run_helper(args);
     }
     let config = Config::load()?;
+    let success = |()| ExitCode::SUCCESS;
     match command {
-        Command::Backup(args) => {
-            return holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION"));
-        }
-        Command::Helper(_) => return Ok(ExitCode::FAILURE),
-        Command::Config(args) => holo_config::run(&args, config)?,
-        Command::Docker(args) => holo_docker::run(&args, config)?,
-        Command::Env(args) => holo_config::run_env(&args, config)?,
+        Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
+        Command::Helper(_) => Ok(ExitCode::FAILURE),
+        Command::Config(args) => holo_config::run(&args, config).map(success),
+        Command::Docker(args) => holo_docker::run(&args, config).map(success),
+        Command::Env(args) => holo_config::run_env(&args, config).map(success),
         Command::Plugin(args) => {
-            holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())?;
+            holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())
+                .map(success)
         }
-        Command::Restore(args) => return holo_backup::run_restore(&args, &config),
-        Command::Stack(args) => holo_docker::run_stack(&args, config)?,
-        Command::Update(args) => {
-            return holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION"));
-        }
-        Command::External(command_line) => return plugin::run(&command_line, &config, level),
+        Command::Restore(args) => holo_backup::run_restore(&args, &config),
+        Command::Stack(args) => holo_docker::run_stack(&args, config).map(success),
+        Command::Tui => holo_tui::run(command_tree()).map(success),
+        Command::Update(args) => holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")),
+        Command::External(command_line) => plugin::run(&command_line, &config, level),
     }
-    Ok(ExitCode::SUCCESS)
+}
+
+fn command_tree() -> clap::Command {
+    let mut command = Cli::command();
+    command.build();
+    command
 }
 
 /// The names of the built-in commands, including clap's `help`, which a
 /// plugin may not take.
 fn builtins() -> Vec<String> {
-    let mut command = Cli::command();
-    command.build();
-    command
+    command_tree()
         .get_subcommands()
         .map(|subcommand| subcommand.get_name().to_owned())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn palette_covers_the_cli() {
+        let errors = holo_tui::check(&super::command_tree());
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
 }

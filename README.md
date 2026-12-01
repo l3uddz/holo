@@ -9,6 +9,7 @@ holo stack new media                        # create ~/holo/media and register i
 holo docker new whoami --image traefik/whoami:v1.10 --public 80   # add a service
 holo docker up media                        # deploy one stack
 holo docker up                              # deploy every registered stack
+holo tui                                    # view stacks in a terminal
 holo backup create                          # save the configuration, stacks and app data
 holo backup verify latest                   # check the newest finished run
 holo update                                 # update holo, its plugins and templates
@@ -74,6 +75,8 @@ mise run build-musl  # build the static release target
 mise run ci      # all of the above
 mise run dist    # release archive and SHA256SUMS in dist/
 ```
+
+`mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon. It creates and removes containers, images and networks on that host, so only the [docker.yml](.github/workflows/docker.yml) workflow runs it, on throwaway CI runners.
 
 `build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 

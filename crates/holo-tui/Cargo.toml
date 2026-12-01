@@ -1,0 +1,30 @@
+[package]
+name = "holo-tui"
+description = "Terminal interface for holo stacks and services"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "tui", "docker", "compose"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+holo-config.workspace = true
+holo-docker.workspace = true
+holo-log.workspace = true
+holo-update.workspace = true
+ratatui.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

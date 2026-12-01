@@ -11,7 +11,7 @@
 //! only keep the images and log why.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_log::{detail, done, note, step};
@@ -20,11 +20,10 @@ use tracing::{debug, warn};
 
 use crate::exec::Cmd;
 
-/// One line per container: ID, image ID, `oneoff` label, image reference,
-/// and last the working directory, which may hold spaces.
+/// One line per container: ID, image ID, `oneoff` label and image
+/// reference.
 const PROJECT_FORMAT: &str = "{{.Id}} {{.Image}} \
-     {{index .Config.Labels \"com.docker.compose.oneoff\"}} {{.Config.Image}} \
-     {{index .Config.Labels \"com.docker.compose.project.working_dir\"}}";
+     {{index .Config.Labels \"com.docker.compose.oneoff\"}} {{.Config.Image}}";
 
 /// One line per container: ID, then the type of each mount.
 const MOUNTS_FORMAT: &str = "{{.Id}}{{range .Mounts}} {{.Type}}{{end}}";
@@ -64,7 +63,6 @@ struct Row {
     image: String,
     oneoff: bool,
     reference: String,
-    working_dir: String,
 }
 
 /// The images of the stack's service containers right before `up -d`: each
@@ -134,18 +132,12 @@ impl<'a> Docker<'a> {
         Ok((ids, out))
     }
 
-    /// The stack's containers, checked to belong to the stack's directory.
+    /// The containers of the stack's project. `up` checked their folders
+    /// before the pull.
     fn project_rows(&self, project: &str) -> Result<Vec<Row>> {
         let filter = format!("label=com.docker.compose.project={project}");
         let (ids, out) = self.inspect_containers(Some(&filter), PROJECT_FORMAT)?;
-        let rows = parse_rows(&out, &ids)?;
-        if let Some(row) = foreign(&rows, self.root) {
-            bail!(
-                "the container {} of the Compose project {project} belongs to another directory",
-                short(&row.container)
-            );
-        }
-        Ok(rows)
+        parse_rows(&out, &ids)
     }
 }
 
@@ -460,7 +452,7 @@ fn parse_rows(out: &str, ids: &[String]) -> Result<Vec<Row>> {
 }
 
 fn parse_row(line: &str) -> Result<Row> {
-    let mut fields = line.splitn(5, ' ');
+    let mut fields = line.splitn(4, ' ');
     let mut next = || fields.next().context("a container line has too few fields");
     let container = next()?.to_owned();
     let image = next()?.to_owned();
@@ -470,14 +462,12 @@ fn parse_row(line: &str) -> Result<Row> {
         _ => bail!("a container has no valid com.docker.compose.oneoff label"),
     };
     let reference = next()?.to_owned();
-    let working_dir = next()?.to_owned();
     ensure!(is_image_id(&image), "a container has no valid image ID");
     Ok(Row {
         container,
         image,
         oneoff,
         reference,
-        working_dir,
     })
 }
 
@@ -529,16 +519,6 @@ fn parse_tags(out: &str, candidates: &[String]) -> Result<BTreeMap<String, Vec<S
     Ok(tags)
 }
 
-/// The first container whose working directory is not the stack root. Both
-/// sides are made canonical; a path that does not resolve is foreign.
-fn foreign<'r>(rows: &'r [Row], root: &Path) -> Option<&'r Row> {
-    let root = root.canonicalize().ok();
-    rows.iter().find(|row| {
-        let dir = PathBuf::from(&row.working_dir).canonicalize().ok();
-        dir.is_none() || dir != root
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -547,8 +527,8 @@ mod tests {
         format!("sha256:{}", digit.to_string().repeat(64))
     }
 
-    fn line(container: &str, image: &str, oneoff: &str, reference: &str, dir: &str) -> String {
-        format!("{container} {image} {oneoff} {reference} {dir}\n")
+    fn line(container: &str, image: &str, oneoff: &str, reference: &str) -> String {
+        format!("{container} {image} {oneoff} {reference}\n")
     }
 
     fn ids(list: &[&str]) -> Vec<String> {
@@ -556,18 +536,18 @@ mod tests {
     }
 
     #[test]
-    fn parses_a_listing_with_spaces_in_the_directory() {
-        let out = line("c1", &id('1'), "False", "example/app:1", "/srv/my stack");
+    fn parses_a_listing() {
+        let out = line("c1", &id('1'), "False", "example/app:1");
         let rows = parse_rows(&out, &ids(&["c1"])).unwrap();
-        assert_eq!(rows[0].working_dir, "/srv/my stack");
+        assert_eq!(rows[0].image, id('1'));
         assert_eq!(rows[0].reference, "example/app:1");
         assert!(!rows[0].oneoff);
     }
 
     #[test]
     fn refuses_an_incomplete_or_odd_listing() {
-        let good = line("c1", &id('1'), "False", "app", "/srv/a");
-        let other = line("c2", &id('2'), "False", "app", "/srv/a");
+        let good = line("c1", &id('1'), "False", "app");
+        let other = line("c2", &id('2'), "False", "app");
         // A missing line, an extra line, a duplicate, an unknown ID.
         assert!(parse_rows(&good, &ids(&["c1", "c2"])).is_err());
         assert!(parse_rows(&format!("{good}{other}"), &ids(&["c1"])).is_err());
@@ -575,37 +555,15 @@ mod tests {
         assert!(parse_rows(&other, &ids(&["c1"])).is_err());
         // An image ID that is not sha256 and 64 lowercase hex characters.
         for image in ["1111", "sha256:1111", &id('1').to_uppercase(), "sha256:"] {
-            let bad = line("c1", image, "False", "app", "/srv/a");
+            let bad = line("c1", image, "False", "app");
             assert!(parse_rows(&bad, &ids(&["c1"])).is_err(), "{image}");
         }
         // A missing oneoff label.
-        let bad = format!("c1 {}  app /srv/a\n", id('1'));
+        let bad = format!("c1 {}  app\n", id('1'));
         assert!(parse_rows(&bad, &ids(&["c1"])).is_err());
-    }
-
-    #[test]
-    fn checks_the_working_directory_on_both_sides() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("stack");
-        std::fs::create_dir(&root).unwrap();
-        let link = dir.path().join("link");
-        std::os::unix::fs::symlink(&root, &link).unwrap();
-        let row = |wd: &Path| Row {
-            container: "c1".into(),
-            image: id('1'),
-            oneoff: false,
-            reference: "app".into(),
-            working_dir: wd.display().to_string(),
-        };
-        assert_eq!(foreign(&[row(&root)], &root), None);
-        assert_eq!(foreign(&[row(&root)], &link), None);
-        assert_eq!(foreign(&[row(&link)], &root), None);
-        for other in [dir.path(), Path::new(""), &dir.path().join("gone")] {
-            let rows = [row(&root), row(other)];
-            assert_eq!(foreign(&rows, &root), Some(&rows[1]), "{}", other.display());
-        }
-        // A stack root that does not resolve owns nothing.
-        assert!(foreign(&[row(&root)], &dir.path().join("gone")).is_some());
+        // A missing reference.
+        let bad = format!("c1 {} False\n", id('1'));
+        assert!(parse_rows(&bad, &ids(&["c1"])).is_err());
     }
 
     fn rows(list: &[(&str, bool, &str)]) -> Vec<Row> {
@@ -616,7 +574,6 @@ mod tests {
                 image: (*image).to_owned(),
                 oneoff: *oneoff,
                 reference: (*reference).to_owned(),
-                working_dir: "/srv/a".into(),
             })
             .collect()
     }

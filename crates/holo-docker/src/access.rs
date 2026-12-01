@@ -483,8 +483,8 @@ fn ensure_backstop(run: &mut Run<'_>, answers: &mut Answers) -> Result<bool> {
     Ok(true)
 }
 
-/// Writes the labels, checks the resolved configuration, deploys and
-/// verifies. From the deployment on, a failure stops the UI.
+/// Writes the labels, checks the resolved configuration and the project's
+/// folders, deploys and verifies. From the deployment on, a failure stops the UI.
 fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Result<()> {
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
     let deployment = Deployment::new(&run.stack_name, &run.stack, run.config);
@@ -494,7 +494,9 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
         if let Some(group) = &run.group {
             check_state_mount(&config, run.service.name(), &group.dir)?;
         }
-        Ok((compose::project_name(&config)?, config))
+        let project = compose::project_name(&config)?;
+        deployment.check_project(&project)?;
+        Ok((project, config))
     });
     let (project, config) = match checked {
         Ok(checked) => checked,

@@ -27,7 +27,8 @@ Cargo workspace; run commands from the repository root.
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
   `stack.rs` opens a stack and finds its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `images.rs` removes the images that `up` replaced,
+  bind-mount paths, `project.rs` refuses a Compose project whose containers
+  come from another folder, `images.rs` removes the images that `up` replaced,
   `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` and autoheal labels override, `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` labels), attaches containers
@@ -48,7 +49,9 @@ Cargo workspace; run commands from the repository root.
   decisions (marker, what to create, what to delete, the warnings), and
   `exec.rs` runs `docker` and shows its output indented under the step.
   `view.rs` resolves Compose quietly for backups and exposes only backup
-  labels and mounts from the resolved configuration.
+  labels and mounts from the resolved configuration. `overview.rs` reads
+  stack and service files and joins them to one host-wide `docker ps`
+  query for the terminal UI.
 - `crates/holo-backup`: `holo backup`, `holo restore` and the hidden
   `__helper` entry point. `apps.rs` selects registered apps and reports
   uncovered mounts. `rules.rs` combines backup files, Compose labels and
@@ -85,12 +88,20 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
+- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
+  gets the overview in the background. `state.rs` handles keys and selection.
+  `palette.rs` reads the CLI tree, and `form.rs` turns field values into
+  arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
+  and `theme.rs` holds the styles. `action.rs` chooses where commands run
+  and when they need confirmation. `runner.rs` captures pane output,
+  `output.rs` cleans and keeps the last 2,000 lines, and `terminal.rs`
+  gives interactive commands direct terminal access.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access`, `direct-dns`, `backup` and `restore`.
+  `cloudflare-access`, `direct-dns`, `backup`, `restore` and `terminal-ui`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -98,7 +109,7 @@ Cargo workspace; run commands from the repository root.
   `docs/README.md` as the list of pages and the words holo uses. See
   [Docs](#docs).
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
-  calls them. `.github/workflows/release.yml` runs on a `v<version>` tag: it
+  calls them, and `.github/workflows/docker.yml` calls `test:docker`. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
   publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
   asset names carry no version, so `holo update` can always fetch `latest`.
@@ -231,7 +242,8 @@ Use documentation values such as `example.com` and `192.0.2.0/24`.
 
 ## Checks
 
-Run `mise run ci` before pushing; it runs exactly what CI runs:
+Run `mise run ci` before pushing; it runs exactly what `ci.yml` runs, and
+needs no Docker:
 
 - `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
   (`-D warnings`, pedantic and cargo groups, and cognitive complexity
@@ -254,12 +266,23 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
   mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
   one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
-  `/dev/full` and exercise disk-full cleanup.
+  `/dev/full` and exercise disk-full cleanup. The `holo-tui` tests use
+  the `ratatui` test backend and shell scripts. They need no terminal or Docker.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.
 - `mise run build-musl`: builds the static release target, which needs
   `musl-tools` for `ring`.
+
+`.github/workflows/docker.yml` runs `mise run test:docker` against real
+daemons: the newest Docker release, once with the classic image store and
+once with the containerd one, on every PR, on `main` and weekly. It runs
+the ignored tests in `crates/holo/tests/docker_real.rs`, which drive the
+`holo` binary with real Compose and a test registry. They change Docker on
+the host, so each fails at once unless `HOLO_TEST_REAL_DOCKER=1`, which
+only the workflow sets. Never run them on a machine with real containers.
+Every name they make starts with `holo-it-<random>`, and they remove only
+such names.
 
 Add or update tests with every behavior change. Keep `Cargo.lock` committed.
 

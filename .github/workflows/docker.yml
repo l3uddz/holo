@@ -1,0 +1,123 @@
+# Contract tests of holo's Docker calls against a real daemon, on the
+# newest Docker release and both image stores. A failure on a pull request
+# together with one on `main` means Docker changed; the weekly run catches
+# a change in a quiet week.
+name: Docker
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  docker:
+    name: docker (${{ matrix.store }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        store: [classic, containerd]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The runner's Docker lags behind real hosts, so install the newest
+      # stable release from Docker's own repository.
+      - name: Install the newest Docker
+        run: |
+          set -eu
+          sudo grep -l download.docker.com /etc/apt/sources.list.d/* 2>/dev/null |
+            xargs -r sudo rm -f
+          sudo install -m 0755 -d /etc/apt/keyrings
+          sudo curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+          sudo chmod a+r /etc/apt/keyrings/docker.asc
+          codename=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $codename stable" |
+            sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+
+      # Merge the store into the runner's daemon.json, restart Docker, and
+      # check that it uses that store: a changed default would otherwise
+      # make both legs test one store.
+      - name: Use the ${{ matrix.store }} image store
+        env:
+          STORE: ${{ matrix.store }}
+        run: |
+          set -eu
+          if [ "$STORE" = containerd ]; then snapshotter=true; else snapshotter=false; fi
+          file=/etc/docker/daemon.json
+          current=$(sudo cat "$file" 2>/dev/null || true)
+          [ -n "$current" ] || current='{}'
+          sudo install -m 0755 -d /etc/docker
+          echo "$current" |
+            jq --argjson on "$snapshotter" '.features["containerd-snapshotter"] = $on' |
+            sudo tee "$file"
+          # The apt install restarts Docker several times; clear systemd's
+          # start limit so this restart isn't refused as too frequent.
+          sudo systemctl reset-failed docker.service docker.socket || true
+          sudo systemctl restart docker
+          drivers=$(docker info --format '{{.DriverStatus}}')
+          echo "DriverStatus: $drivers"
+          case "$drivers" in
+            *io.containerd.snapshotter.v1*) actual=containerd ;;
+            *) actual=classic ;;
+          esac
+          if [ "$actual" != "$STORE" ]; then
+            echo "::error::wanted the $STORE image store, but Docker uses the $actual one"
+            exit 1
+          fi
+
+      - name: Show the Docker versions
+        run: |
+          docker version
+          docker compose version
+          docker buildx version
+
+      - uses: jdx/mise-action@924e7c586e33d7d4bae9c14e26c5d22e2beb6e78 # v5.3.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: docker
+
+      - name: Test against the real daemon
+        env:
+          HOLO_TEST_REAL_DOCKER: "1"
+        run: mise run test:docker
+
+      # The tests must remove everything they made.
+      - name: Check that the tests left nothing behind
+        run: |
+          set -eu
+          containers=$(docker ps -a -q --filter name=holo-it-)
+          networks=$(docker network ls -q --filter name=holo-it-)
+          images=$(docker image ls -a -q --filter label=holo.it)
+          if [ -n "$containers$networks$images" ]; then
+            docker ps -a --filter name=holo-it-
+            docker network ls --filter name=holo-it-
+            docker image ls -a --filter label=holo.it
+            echo "::error::the tests left containers, networks or images behind"
+            exit 1
+          fi
+
+      - name: Show Docker's state
+        if: failure()
+        run: |
+          docker ps -a --no-trunc || true
+          docker image ls -a --digests || true
+          docker network ls || true
+          sudo journalctl -u docker --no-pager -n 200 || true
