@@ -175,7 +175,7 @@ rewrites the file. See [Updating holo](updating.md).
 
 A service that an older holo made with `--template` has no first line of
 this kind. To make it managed, see
-[Upgrade notes](upgrade-notes.md).
+[Upgrade notes](upgrade-notes.md#adopt-a-template-service-made-before-managed-files).
 
 ## If something goes wrong
 
