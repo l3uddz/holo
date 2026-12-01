@@ -365,6 +365,17 @@ mod tests {
     }
 
     #[test]
+    fn asks_docker_for_the_fields_that_parse_reads() {
+        // Eight fields, so seven tabs; the last two are Dockflare's labels.
+        assert_eq!(FORMAT.matches(r#"{{"\t"}}"#).count(), 7);
+        assert!(
+            FORMAT.ends_with(
+                r#"{{.Label "dockflare.enable"}}{{"\t"}}{{.Label "dockflare.hostname"}}"#
+            )
+        );
+    }
+
+    #[test]
     fn parses_an_enabled_dockflare_route() {
         let projects = parse("infra\tdockflare\trunning\tUp\t\t\ttrue\tdockflare.example.com\n");
         assert_eq!(
