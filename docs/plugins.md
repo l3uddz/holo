@@ -1,6 +1,7 @@
 # Plugins
 
-This page helps you run, install and publish plugins.
+This page helps you run, install, and publish plugins. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
 
 A plugin is a separate program named `holo-<name>`. It adds the command
 `holo <name>` to holo, as `git` and `cargo` do with their subcommands. You
@@ -14,20 +15,20 @@ holo <name> [args...]
 
 If `<name>` is not a built-in command, holo runs `holo-<name> [args...]`.
 The built-in commands are `backup`, `config`, `docker`, `env`, `help`,
-`plugin`, `restore`, `stack`, `tui` and `update`.
+`plugin`, `restore`, `stack`, `tui`, and `update`.
 holo looks for the plugin in two places:
 
 1. A plugin that you installed with `holo plugin add`.
 2. If there is none, `holo-<name>` on `PATH`.
 
 holo exits with the exit code of the plugin. Plugin names can contain only
-ASCII letters, digits, `-` and `_`.
+ASCII letters, digits, `-`, and `_`.
 
-A plugin gets the environment of holo, and also:
+A plugin gets the environment of holo, plus:
 
 - The `HOLO_*` preferences. See [Configuration](configuration.md#preferences).
-- The variables that you stored with `holo env`.
-- `HOLO_LOG`: the log level of holo (`off`, `error`, `warn`, `info`, `debug`
+- The key settings that you stored with `holo env`.
+- `HOLO_LOG`: the log level of holo (`off`, `error`, `warn`, `info`, `debug`,
   or `trace`).
 
 ## Install a plugin: `holo plugin`
@@ -60,6 +61,6 @@ release.
 ## If something goes wrong
 
 If the folder of a plugin is damaged, `holo plugin ls` lists the plugin as
-`broken`. Then `holo <name>` and `holo update` fail for it, and do not run
-another program of the same name. Run `holo plugin rm <name>`, then
+`broken`. `holo <name>` and `holo update` then fail for it, and do not run
+another program of the same name. Run `holo plugin rm <name>`. Then run
 `holo plugin add` again.
