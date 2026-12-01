@@ -80,7 +80,7 @@ pub(crate) fn skeleton(service: &str) -> String {
     format!(
         "# Changes to the service {service} on this host. holo merges this file over\n\
          # compose.yml next to it, and `holo update` never changes it. See \"Local\n\
-         # overrides\" in holo's README for the merge rules.\n\
+         # overrides\" in holo's docs/services.md for the merge rules.\n\
          services:\n  \"{service}\":\n    # labels:\n    #   holo.ingress: \"private\"\n\
          \x20   # environment:\n    #   TZ: \"UTC\"\n"
     )

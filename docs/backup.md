@@ -1,0 +1,266 @@
+# Backup and restore
+
+This page helps you back up a host and check that a backup is intact.
+It also helps you restore a backup on the same host or on a new host. For
+other terms, see [Words holo uses](README.md#words-holo-uses).
+
+A backup run is one folder that `holo backup create` writes. It holds the
+configuration, the stacks, and the app data of the apps that it covers. An
+app is one service with its data in `<data_dir>/<name>`.
+
+Run these commands with the [static release binary](../README.md#install)
+and a local Docker daemon (background service). holo reads and writes app
+files in a helper container. That container runs the same binary as root,
+so that it can read and write files that belong to other users.
+
+## Back up and restore
+
+```sh
+holo backup create --dry-run
+holo backup create
+holo backup create media/plex --exclude '/cache/'
+holo backup ls
+holo backup verify latest
+holo restore latest media/plex --dry-run
+holo restore latest media/plex
+```
+
+The example address assumes a registered stack named `media` with a service
+named `plex`. You can use the service name alone when it identifies the
+app.
+
+- Use a real folder at `<data_dir>/<name>` for each app.
+- Without an address, a backup covers every service of every registered
+  stack. It includes disabled services when they have a data folder.
+- holo warns about named volumes, and about bind sources under `data_dir`
+  that lie outside the app folders. They are not in the backup.
+- holo notes the folders in `data_dir` that belong to no registered
+  service, and a service that has no data folder. They are not in the
+  backup.
+- `--dry-run` shows the plan of a backup, and changes nothing.
+
+A backup ends with `✓ backup run <time>`. If an app failed, holo warns
+`app <name> failed`, backs up the other apps, ends with
+`backup run <time> finished with failures`, and exits with 1.
+
+## Backup runs
+
+The default folder for runs is `$HOME/holo-backups`. Set `backup_dir` to use
+another folder. Keep it outside `data_dir`, the registered stacks and the
+folder of the configuration file.
+
+```text
+<backup_dir>/<YYYYMMDDTHHMMSSZ>/
+  manifest.toml
+  holo.tar.zst
+  apps/
+    plex.tar.zst
+```
+
+- The name of a run is its start time in UTC.
+- `manifest.toml` lists the files, modes, hashes and failures.
+- `holo.tar.zst` holds the configuration, any key settings from `env.toml`,
+  and every registered stack. It includes the local Compose overrides, and
+  leaves out the generated `compose.auto*.yml` files. holo reports stack
+  files that it cannot read in the manifest.
+- Each run holds a full copy of the apps that it covers.
+
+Run folders use mode 0700, and their files use mode 0600. Keep copies
+private, because they contain secrets.
+
+`holo backup ls` shows the runs. holo never deletes a run. To free space,
+remove the run folders that you do not want. holo keeps an interrupted run
+with a `.partial` suffix. `latest` selects the newest finished run, which
+can contain failed apps.
+
+`holo backup verify` compares the hash of each archive with the manifest,
+and reads every archive to its end.
+
+## Backup modes
+
+holo backs up each app in one of three modes:
+
+- Snapshot: holo makes one read-only btrfs snapshot of `data_dir`, and reads
+  the apps from it. The containers keep running.
+- Stop per app: holo stops the containers of one app, reads its folder, and
+  starts them again.
+- Live: holo reads the folders while the containers run.
+
+### Snapshot mode
+
+A snapshot records a filesystem at one moment. A btrfs snapshot captures the
+disk state as if power cut out at that moment. A database can use its
+journal to recover when it starts from that state.
+
+To use snapshots, do these steps:
+
+1. Install `btrfs-progs` on the host.
+2. Make `data_dir` a btrfs subvolume (a folder that btrfs can snapshot on
+   its own) that your user owns. For example, if `/srv/storage` is a btrfs
+   mount and `/srv/storage/apps` is a new path:
+
+   ```sh
+   sudo btrfs subvolume create /srv/storage/apps
+   sudo chown "$(id -u):$(id -g)" /srv/storage/apps
+   ```
+
+3. If you already have app data, stop those apps. Then move their data into
+   the subvolume.
+4. Set the path in holo:
+
+   ```sh
+   holo config set data_dir /srv/storage/apps
+   ```
+
+5. Edit the entry for the btrfs filesystem in `/etc/fstab`. Add
+   `user_subvol_rm_allowed` to its options, and keep your other mount
+   options. This example uses a filesystem labeled `example-data`:
+
+   ```fstab
+   LABEL=example-data /srv/storage btrfs defaults,user_subvol_rm_allowed 0 0
+   ```
+
+6. Reboot to apply the mount options.
+7. Run `holo backup create --dry-run` to see whether holo can use a
+   snapshot. The dry run can regenerate the Compose files that holo uses to
+   read backup labels.
+
+See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
+
+When the host supports snapshots, holo makes one read-only snapshot, and
+uses it for the apps that it contains. Apps on separate mounts or
+subvolumes use the stop-per-app mode. A deeper subvolume inside a snapshot
+app fails that app. If holo cannot use a snapshot, it reports the reason and
+stops containers for each app.
+
+Before backup and restore, holo removes stale snapshots in `data_dir`. It
+stops if that cleanup fails. A dry run reports stale snapshots and leaves
+them in place.
+
+### Stop-per-app mode
+
+holo stops the containers that have a writable bind mount into the app
+folder. A bind mount makes a host path visible in a container.
+
+Some containers share the network of another container, the provider.
+holo stops those containers first. It starts them again after the provider.
+
+A container that mounts all of `data_dir` stays running.
+
+### Live mode
+
+Use `--live` to read the app folders while the containers run. A live backup
+can contain files from different moments.
+
+## Backup rules
+
+Put `backup.toml` next to the `compose.yml` of an app to set its rules:
+
+```toml
+skip = false
+exclude = ["/cache/", "*.tmp", "logs/**/debug.log"]
+```
+
+You can also set these labels on a Compose service that binds one app
+folder:
+
+```yaml
+labels:
+  holo.backup.skip: "false"
+  holo.backup.exclude: |
+    /cache/
+    *.tmp
+  holo.backup.stop: "false"
+```
+
+- The file and the labels can set `skip` to true. An app address on the
+  command line overrides that choice.
+- Use `holo.backup.stop: "false"` to keep a container running during a
+  backup. A restore stops containers that bind the app data, even when they
+  have that label.
+- Disabled services use their `backup.toml`, not the Compose labels.
+
+Use `--exclude` more than once to add patterns for one run. Patterns use
+`.gitignore` syntax, relative to the app folder:
+
+- A name without a slash matches at any depth.
+- A leading slash starts at the app folder.
+- A trailing slash matches a folder.
+- `**` matches across folders.
+- `!` keeps a path that an earlier pattern excludes.
+
+An excluded folder stays in the archive as an empty folder. So `!` cannot
+keep a file inside it.
+
+## Restore on a new host
+
+1. Copy a finished run to the new host.
+2. Install holo and Docker.
+3. Restore the run. If the run folder is outside the `backup_dir` of the new
+   host, give its path:
+
+   ```sh
+   holo restore /srv/backups/20261130T010000Z --dry-run
+   holo restore /srv/backups/20261130T010000Z
+   holo config
+   ```
+
+4. Review the restored host preferences. holo notes this too. When they
+   match the new host, run `holo docker up` to deploy the stacks. holo
+   starts no stack by itself after it restores the configuration.
+
+With no app addresses, restore writes the configuration and stacks first,
+then restores the app data.
+
+- Use `--config` for the configuration and stacks alone, or `--apps` for the
+  app data alone.
+- When the original stack was under the default `stacks_dir`, holo can map
+  it to the new home folder.
+- A full restore uses `data_dir` from the restored configuration. If you
+  need another path on the new host, set `HOLO_DATA_DIR` for the command.
+- If the containers use other IDs than your user, set the target `uid` and
+  `gid` before you restore. Restore maps the recorded IDs to the target IDs,
+  and keeps root and other owners.
+- Restore skips the `security.selinux` extended attribute, so that the new
+  host can apply its own SELinux labels.
+
+## Replace files that exist
+
+If a configuration file or stack folder differs, restore stops during its
+checks. To keep the existing copy under a `.replaced-<time>` name and
+install the archived copy, pass `--overwrite-config`.
+
+An app restore keeps the previous app folder as `.<name>.replaced-<time>`,
+and notes `old data is in <path>`. To delete it after the containers
+restart, pass `--discard-old`.
+
+A restore stops the containers of the app, and starts them again after it.
+If no container of an app ran, holo starts nothing. Then it says which
+stacks to start, as in ``run `holo docker up media` to start plex``.
+
+Each restore lists the folders that earlier restores left in `data_dir`:
+
+- `.<name>.replaced-<time>` holds the old data of an earlier restore.
+  Remove it when you no longer need it.
+- An interrupted restore leaves a folder with `.restore-` in its name.
+  Remove it.
+
+## If something goes wrong
+
+- If a run has failed apps, a whole restore or `--apps` skips their
+  archives. It warns about each one, restores the rest, and exits with 1. If
+  you name a failed app, the restore stops during its checks.
+- If restore stops because a configuration file or stack folder differs,
+  see [Replace files that exist](#replace-files-that-exist).
+- If holo stops because of an interrupt, it starts the containers that it
+  stopped. If something kills holo while it has containers stopped, the next
+  backup or restore starts them first. It notes
+  `recovering containers for <app>`. If Docker cannot start one, holo stops
+  and names the file `backup-stopped` next to the configuration file. Fix
+  the Docker error. Then run the command again.
+- If a backup or restore fails at once because of the lock, another backup,
+  restore, or update runs. Wait until it ends.
+- If holo cannot use a snapshot, the dry run says why. Compare the host with
+  the steps in [Snapshot mode](#snapshot-mode).
+- If holo stops because it cannot remove a stale snapshot, remove it with
+  the `btrfs` commands that holo prints. Then run the command again.

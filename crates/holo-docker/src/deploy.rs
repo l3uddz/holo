@@ -601,7 +601,7 @@ impl<'a> Deployment<'a> {
         match cmd.envs(&self.env).output(self.stack.root()) {
             Ok(ids) if ids.trim().is_empty() => warn!(
                 "found no running container with the label {}={kind}, which serves {kind} \
-                 routes; see the README on {kind} controllers",
+                 routes; see {kind} controllers in docs/routes.md",
                 ingress::CONTROLLER,
             ),
             Ok(_) => debug!("a {kind} controller is running"),

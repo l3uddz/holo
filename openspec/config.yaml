@@ -22,7 +22,7 @@ rules:
     - Name the GitHub issue that the change delivers, or say that there is none.
     - State the non-goals.
     - Say which commands, options, preferences (`holo config` keys and their HOLO_* variables), and generated files the change adds, changes, or removes.
-    - Say whether existing stacks deploy the same way after the change. If they do not, describe the migration note for the README.
+    - Say whether existing stacks deploy the same way after the change. If they do not, describe the migration note for docs/upgrade-notes.md.
   specs:
     - Describe observable behaviour only, such as command output on stdout, log lines on stderr, exit codes, the files holo writes, and the `docker` commands it runs. Do not name Rust functions, types, or modules.
     - Give preferences with their defaults and HOLO_* variables, as the key list in holo-config sets them.
@@ -33,7 +33,7 @@ rules:
   tasks:
     - 'Plan one commit for each task, with a subject in the Conventional Commits format of AGENTS.md: `<type>(<scope>)[!]: <summary>`, for example `fix(docker): keep the network on down`. Mark a breaking change with `!` and explain it in a `BREAKING CHANGE:` footer.'
     - Add or update unit tests and the end-to-end tests in crates/holo/tests/cli.rs for every behaviour change.
-    - Include the updates of README.md for user-facing changes, and of AGENTS.md for new crates, modules, or rules.
+    - Include the updates of the pages in docs/ for user-facing changes, and of AGENTS.md for new crates, modules, or rules.
     - End with `mise run ci`.
 
 # Per-operation guidance.

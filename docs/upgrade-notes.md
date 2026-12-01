@@ -1,0 +1,197 @@
+# Upgrade notes
+
+This page helps you move an older host or service to the current version of
+holo. Each note explains what changed and what you must do. The other pages
+describe only the current behavior. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
+
+## Template versions
+
+`holo update` rewrites a managed template file that nobody edited to the
+current version of its template. The rewrite can pass more than one version.
+Then the notes of each version that it passes apply. See
+[Updating holo](updating.md).
+
+### Template networks: Dockflare 6, Caddy 4 and autoheal 3
+
+The private networks of the `dockflare`, `caddy` and `autoheal` templates are
+named `holo_<name>_internal`. Dockflare also has `holo_<name>_egress`. The
+names do not depend on the name of the stack. Before Dockflare 6, Caddy 4
+and autoheal 3, Compose named these networks after the stack, such as
+`base_dockflare_internal`.
+
+After `holo update` to these versions, run these commands for the stack
+that holds the service. The routes are down between the two commands.
+
+```sh
+holo docker down <stack>
+holo docker up <stack>
+```
+
+A plain `up` is not enough. Compose keeps the containers, removes their old
+networks, and then cannot start them. `down` removes the old networks too.
+
+### Dockflare template version 5
+
+Version 5 adds a [healthcheck](autoheal.md#healthchecks-of-the-templates) to
+each service. It starts cloudflared and the socket proxy with the flags that
+the checks need. The next `holo docker up` recreates all four containers, so
+every tunnel route drops for a moment.
+
+An override of `command` in `compose.local.yml` replaces the whole list. If
+you have one, copy the new flags into it.
+
+### Dockflare template version 4
+
+Version 4 turns the UI route on and makes it public, behind the login of
+Dockflare. What the next `holo docker up` does depends on
+`compose.local.yml`:
+
+- No route labels: the route goes up at `dockflare.<public_domain>` with
+  `public-default-bypass`. To keep it off, first run
+  `holo docker override dockflare --label dockflare.enable=false`.
+- Only `dockflare.enable: "true"`, from the version 3 steps that turned the
+  route on by hand: the route moves from `authenticated-default` to
+  `public-default-bypass` and becomes public. To keep it private, first run
+  `holo docker override dockflare --label dockflare.access.groups=authenticated-default`.
+- Labels from `holo docker access`: they set the policy and win over the
+  labels of the template, so the route stays as it is.
+- `public_domain` unset: `holo docker up`, `config` and `down` stop for the
+  whole stack until you run `holo config set public_domain <domain>`.
+
+### Dockflare template version 3
+
+The next `holo docker up` after the update from version 2 recreates
+Dockflare and cloudflared. So every tunnel route drops for a moment while
+cloudflared restarts. Dockflare keeps its data.
+
+Before the first `holo docker up` with version 3, look for these cases. Each
+needs an override or a tunnel rule that you wrote by hand.
+
+- A tunnel rule to `<name>:5000`. Version 3 lets cloudflared reach the UI
+  even while the route is off, so such a rule starts to work. While version 2
+  still runs, do these steps:
+  1. Remove the rule where it comes from, or Dockflare publishes it again.
+     It can be a manual rule in the Dockflare UI, or the `dockflare.*` or
+     `holo.ingress` labels of a container. Apply a change of labels with
+     `holo docker up`, so that the running container loses the labels too.
+  2. Wait until Dockflare drops the rule after its grace period. Then delete
+     any remaining entry in the tunnel public hostnames in the Cloudflare
+     dashboard, including entries that you created by hand. No hostname must
+     point to `<name>:5000`.
+
+  If you cannot wait, first add the wildcard Access application. Then do
+  steps 2 and 3 of [Do it by hand](dockflare.md#do-it-by-hand), so that
+  Access protects the rule.
+- `network_mode` in an override of `<name>-cloudflared`. Version 3 lists
+  networks for cloudflared, and Compose refuses both together. Remove
+  `network_mode`.
+- Networks in an override of `<name>-cloudflared`. Compose merges them with
+  the networks of the template. So cloudflared now also joins `default` and
+  `<name>_egress`.
+- `dockflare.*` labels in an override of `<name>`. They merge with the
+  labels of the template. With `dockflare.enable: "true"`, indexed routes
+  such as `dockflare.0.hostname` now come with the route of the template to
+  the UI. A singular `dockflare.access.group` loses to the
+  `dockflare.access.groups` of the template, so set
+  `dockflare.access.groups` instead.
+- `holo.ingress` and `holo.port` in an override of `<name>`, from the advice
+  of version 2. holo now plans no route from them, because the
+  `dockflare.*` labels of the template win. But holo still puts Dockflare on
+  `tunnel_network`. Remove both labels, and use the
+  [UI route](dockflare.md#reach-the-ui-through-the-tunnel).
+
+### The Dockflare socket proxy as root
+
+A Dockflare service that an older holo created before the socket proxy ran
+without root keeps `user: "0:0"` until you edit it. The current template
+runs the proxy as `65534` with the group of the socket, `docker_gid`. Such a
+service is older than managed template files, so `holo update` does not
+change it. To get the current file, see
+[Adopt a template service made before managed files](#adopt-a-template-service-made-before-managed-files).
+
+### Caddy template version 3 and the DNS token
+
+`holo update` raises the Caddy template to version 3. Its socket proxy gets
+a [healthcheck](autoheal.md#healthchecks-of-the-templates), so the next
+`holo docker up` recreates the proxy.
+
+A token that you created for `holo docker access` before holo created DNS
+records lacks `Zone: DNS: Edit`. Add it in the Cloudflare dashboard. If you
+do not, `up` warns on each run of a stack with direct routes. See
+[DNS records](caddy.md#dns-records).
+
+### Autoheal template version 2
+
+Version 2 of the autoheal template gives the socket proxy a healthcheck.
+
+## Adopt a template service made before managed files
+
+A service that an older holo created with `--template` has no
+`# holo-template:` first line, so `holo update` does not update it. These
+steps replace only its `compose.yml`:
+
+1. Move your changes from `compose.yml` to `compose.local.yml`. Keep a copy
+   of `compose.yml`.
+2. Generate the managed file in a scratch stack, with its own configuration
+   file. Then the names of the registered stacks do not get in the way. Use
+   the template of the service, such as `dockflare`:
+
+   ```sh
+   mkdir -p /tmp/adopt && touch /tmp/adopt/.holo-stack
+   export HOLO_CONFIG=/tmp/adopt/config.toml
+   holo config set public_domain example.com   # any domain: the file reads it at deploy time
+   holo stack add /tmp/adopt --name infra
+   holo docker new <name> --template dockflare
+   unset HOLO_CONFIG
+   ```
+
+3. Copy `/tmp/adopt/<name>/compose.yml` over the `compose.yml` of the
+   service. Then delete `/tmp/adopt`.
+
+`.disabled`, `compose.local.yml`, the other files of the service, and its
+data in `data_dir` stay as they are. Run `holo docker up <stack>` to deploy
+the new file.
+
+## Move to the flat layout and the infra stack
+
+Older holo versions kept services in `core/<name>` and `app/<name>`, and
+allowed template services in any stack. holo now refuses a stack that still
+has a `core/` or `app/` folder, with a hint to move its services. Move each
+stack once:
+
+1. In each stack, move every service folder from `core/<name>` or
+   `app/<name>` up one level to `<name>`. Then remove `core/` and `app/`.
+   The stack keeps its Compose project, so its containers stay.
+2. Run `holo docker down <stack>` for each stack that holds a Dockflare,
+   Caddy, or autoheal service. Do this before you move those folders,
+   because their containers and networks use fixed names.
+3. Run `holo stack new infra`. Move the Dockflare, Caddy, and autoheal
+   folders into `<stacks_dir>/infra/`. If a stack is now empty, unregister
+   it with `holo stack rm`.
+4. Run `holo update`, which rewrites the template files. Then run
+   `holo docker up`. It starts `infra` first and writes `.holo-stack` into
+   the stacks that lack it.
+
+The data in `data_dir`, the `compose.local.yml` overrides, the container
+names, and the networks stay the same. No DNS record changes. Compose
+recreates a container whose configuration names a path relative to its
+service folder.
+
+The Redis container of Dockflare starts with a new anonymous volume, which
+holds only a cache. The old volume stays. `docker volume ls -f dangling=true`
+lists it among any other unused volumes. Remove only that one, with
+`docker volume rm <id>`.
+
+## Local overrides
+
+holo loads any `compose.local.yml` in a service folder. Before you upgrade
+to a holo with local overrides, rename or remove any unrelated
+`compose.local.yml`, such as a local development file.
+
+## The old image prune
+
+Older holo versions ran `docker image prune -a -f` for the whole host on
+each `up`. holo now removes only the images that the stack replaced. See
+[Replaced images](deploy.md). To remove the images that holo leaves behind,
+run `docker image prune -a` by hand when nothing needs them.

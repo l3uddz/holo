@@ -21,6 +21,6 @@ Docker, and acceptance that is still open apart.
 <!--
 - Branches: source -> target (`main`).
 - Issues: `Closes #<id>` for issues this PR delivers; other related issues; or "No issue".
-- Compatibility: impact on existing stacks, and the README migration note if any.
+- Compatibility: impact on existing stacks, and the migration note in docs/upgrade-notes.md if any.
 - Review findings, remaining limitations, and the action needed from the maintainer.
 -->
