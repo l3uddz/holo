@@ -198,6 +198,9 @@ enum StackCommand {
         name: String,
     },
     /// Keep a stack out of `holo docker up`; its containers keep running
+    ///
+    /// Disabling `infra` also keeps `holo docker up` from starting or
+    /// updating the host-wide services: the tunnel, the proxy and autoheal.
     Disable {
         /// Registered name
         name: String,

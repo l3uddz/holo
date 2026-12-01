@@ -475,6 +475,25 @@ fn help_lists_tui() {
 }
 
 #[test]
+fn stack_disable_long_help_names_the_infra_effect() {
+    let fx = Fixture::new();
+    let note = "Disabling `infra` also keeps `holo docker up` from starting or";
+    fx.holo()
+        .args(["stack", "disable", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(note))
+        .stdout(predicate::str::contains(
+            "the tunnel, the proxy and autoheal",
+        ));
+    fx.holo()
+        .args(["stack", "disable", "-h"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(note).not());
+}
+
+#[test]
 fn tui_help_describes_command_access_without_requiring_a_terminal() {
     let fx = Fixture::new();
     fx.holo()
