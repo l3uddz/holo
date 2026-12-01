@@ -21,6 +21,12 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 description = "Run all tests"
 run = "cargo test --workspace --locked"
 
+[tasks."test:docker"]
+description = "Run the tests against a real Docker daemon; they change Docker on this host"
+# Not part of `test` or `ci`: only the docker.yml workflow runs it. One test
+# at a time, because holo reads every container on the host.
+run = "cargo test -p holo --test docker_real --locked -- --ignored --test-threads=1"
+
 [tasks.doc]
 description = "Build docs with warnings as errors"
 env = { RUSTDOCFLAGS = "-D warnings" }

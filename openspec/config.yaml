@@ -10,7 +10,7 @@ context: |
   Ingress is optional and chosen per service with the `holo.ingress` label. `public` and `private` routes go through a Cloudflare tunnel run by Dockflare and differ only in their Access group. `direct` routes, for traffic that must not pass through Cloudflare such as media streaming, go through Caddy. Cloudflare is the DNS provider. A host may offer any of these or none, so a plan never assumes one of them or makes it required.
   Service names are lowercase DNS labels and unique across registered stacks, because stacks share their networks. Containers reach each other as `<name>.internal`.
   holo drives the `docker` CLI and `docker compose` as subprocesses. It does not talk to the Docker API.
-  Tests need no Docker daemon and no network. The end-to-end tests put fake `docker` and plugin scripts on PATH and use a temporary HOLO_CONFIG.
+  `mise run test` needs no Docker daemon and no network; `mise run test:docker` runs in CI against a real daemon. The end-to-end tests put fake `docker` and plugin scripts on PATH and use a temporary HOLO_CONFIG.
   Build what a current command needs. Future commands, such as `holo update`, `holo server up`, `holo backup`, and `holo restore`, stay on the README roadmap until a change plans them.
   openspec/specs describes the current behaviour and follows the code. The designs in changes/archive are history and can be out of date.
   Track work in GitHub issues of l3uddz/holo. Reference only real issues, and never invent an issue number.
