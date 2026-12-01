@@ -2897,7 +2897,7 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
     let compose = fx.read("stack/media/compose.yml");
     assert!(
         compose.contains(
-            "      # Direct route through Caddy; see the README. To turn it off on one\n"
+            "      # Direct route through Caddy; see holo's docs/routes.md. To turn it\n"
         ) && compose.contains("      holo.ingress: \"direct\"\n      holo.port: \"32400\"\n"),
         "{compose}"
     );

@@ -127,7 +127,7 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 
 ### Requirement: Ingress options for new services
 
-`holo docker new` SHALL accept one of `--public <port>`, `--private <port>`, and `--direct <port>`, where the port is a number from 1 to 65535. With one of them, the template SHALL also hold the labels `holo.ingress` and `holo.port`, quoted, and a comment that points to the README and to `compose.local.yml`. holo SHALL refuse two of these options together, and any of them without a port. Without them the template SHALL stay as it is.
+`holo docker new` SHALL accept one of `--public <port>`, `--private <port>`, and `--direct <port>`, where the port is a number from 1 to 65535. With one of them, the template SHALL also hold the labels `holo.ingress` and `holo.port`, quoted, and a comment that points to `docs/routes.md` and to `compose.local.yml`. holo SHALL refuse two of these options together, and any of them without a port. Without them the template SHALL stay as it is.
 
 #### Scenario: New public service
 

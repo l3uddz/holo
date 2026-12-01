@@ -363,8 +363,8 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
     let before = run.scan.clone();
     verify(run, &before).with_context(|| {
         format!(
-            "the route may be open; stop the UI with `docker stop {}` and see the README's steps \
-             for stopping the route at once",
+            "the route may be open; stop the UI with `docker stop {}` and see the steps for \
+             stopping the route at once in docs/dockflare.md",
             run.service.name()
         )
     })?;
@@ -572,8 +572,8 @@ fn fail_closed(
         Err(restore) => format!("could not restore {}: {restore:#}", write.path().display()),
     };
     err.context(format!(
-        "{stop}, and {restore}; see the README's steps for stopping the route at once, and run \
-         `holo docker up {}` once the cause is fixed",
+        "{stop}, and {restore}; see the steps for stopping the route at once in \
+         docs/dockflare.md, and run `holo docker up {}` once the cause is fixed",
         run.stack_name
     ))
 }

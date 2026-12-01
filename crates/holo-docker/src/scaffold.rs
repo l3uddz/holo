@@ -232,8 +232,8 @@ fn ingress_labels(ingress: Ingress) -> String {
     };
     format!(
         "    labels:\n      \
-         # {how}; see the README. To turn it off on one\n      \
-         # host, set holo.ingress: \"none\" in compose.local.yml.\n      \
+         # {how}; see holo's docs/routes.md. To turn it\n      \
+         # off on one host, set holo.ingress: \"none\" in compose.local.yml.\n      \
          holo.ingress: {}\n      holo.port: \"{}\"\n",
         yaml_string(ingress.kind.as_str()),
         ingress.port
