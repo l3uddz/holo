@@ -208,7 +208,7 @@ print(json.dumps([
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
-        [ "$1 $2 $3 $4" = "--stats 5s --stats-log-level NOTICE" ]
+        [ "$1 $2 $3 $4" = "--stats 1s --stats-log-level NOTICE" ]
         shift 4
         source=$(path "$1")
         target=$(path "$2")
@@ -1588,7 +1588,7 @@ fn rclone_copy_stats_show_progress_during_upload_and_download() {
 
     for line in fx.rclone_log().lines() {
         assert_eq!(
-            line.contains("--stats 5s --stats-log-level NOTICE"),
+            line.contains("--stats 1s --stats-log-level NOTICE"),
             line.starts_with("copy "),
             "{line}"
         );
@@ -1609,6 +1609,22 @@ fn rclone_stats_never_appear_in_verbose_messages_or_replace_the_last_diagnostic(
             "rclone copy failed (exit status: 1): fake copy stopped",
         ))
         .stderr(predicate::str::contains("fake transfer statistics").not());
+}
+
+#[test]
+fn verbose_rclone_failure_shows_follow_on_errors_without_the_verbose_hint() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "rclone copy failed (exit status: 1): fake copy failed",
+        ))
+        .stderr(predicate::str::contains("failed to set directory modtime"))
+        .stderr(predicate::str::contains("run with -v to see every rclone message").not());
 }
 
 #[test]
@@ -1696,17 +1712,38 @@ fn a_broken_remote_path_stops_upload_and_retention() {
 }
 
 #[test]
-fn without_a_remote_or_in_a_dry_run_holo_does_not_call_rclone() {
+fn remote_dry_run_previews_conditional_local_removal_without_calling_rclone() {
     let fx = Fixture::with_rclone();
-    fx.create().assert().success();
+    let old = fx.seed_run(FIRST_RUN);
+    assert!(!fx.path("rclone.log").exists());
     fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
         .arg("--dry-run")
         .assert()
         .success()
         .stderr(predicate::str::contains(
             "would upload the run to copy:servers/host",
-        ));
+        ))
+        .stderr(predicate::str::contains(format!(
+            "would remove run {FIRST_RUN} locally if the remote listing and uploads succeed",
+        )));
     assert!(!fx.path("rclone.log").exists());
+    assert_eq!(fx.run(), old);
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "· removed run {FIRST_RUN}",
+        )));
+    assert!(!old.exists());
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
 }
 
 #[test]
@@ -2690,6 +2727,9 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
         .stderr(predicate::str::contains(format!(
             "0 B free at {}, estimated run size {needed}",
             fx.path("backups").display()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "! the run would fail: backup_dir has 0 B free, and the new run needs about {needed}",
         )));
 
     fs::remove_file(fx.path("docker.log")).unwrap();
