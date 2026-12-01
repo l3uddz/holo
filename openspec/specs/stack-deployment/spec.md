@@ -782,7 +782,7 @@ During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL sto
 
 ### Requirement: Message on a second signal
 
-When a second signal ends `holo docker up`, `down` or `config` at once, holo SHALL first write `interrupted by <signal>; stopped at once` to stderr, with the name of the second signal, and exit with 128 plus its number.
+When a second signal ends `holo docker up`, `down` or `config` at once, holo SHALL first write `interrupted by <signal>; stopped at once` to stderr, with the name of the second signal, and exit with 128 plus its number. holo SHALL skip the line rather than wait when stderr can't take it, such as a full pipe that nobody reads.
 
 #### Scenario: Two SIGTERMs
 
@@ -802,7 +802,7 @@ Once holo has forwarded a signal to the active Docker command, it SHALL drop the
 
 ### Requirement: Staged auto file after a refusal or interrupt
 
-holo SHALL never put back the staged auto file `.compose.auto.next.yml`. When a refused or interrupted run puts back the generated files, it SHALL remove the staged file, also when an earlier run left it, and put back the other generated files byte for byte.
+holo SHALL never put back the staged auto file `.compose.auto.next.yml`. `up` and `config` SHALL remove a staged file that an earlier run left before their first interrupt check. When a refused or interrupted run puts back the generated files, it SHALL remove the staged file and put back the other generated files byte for byte.
 
 #### Scenario: A leftover staged file
 

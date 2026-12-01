@@ -206,6 +206,7 @@ impl<'a> Deployment<'a> {
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// removes the images the stack replaced.
     pub(crate) fn up(&self) -> Result<()> {
+        self.remove_leftover_staging()?;
         interrupt::check()?;
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
@@ -308,6 +309,12 @@ impl<'a> Deployment<'a> {
     /// before any change to Docker refuses the stack.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
         self.snapshot(self.generated_paths()?)
+    }
+
+    /// Removes a staged auto file that a killed run left, so even a run
+    /// that a signal stops before it starts leaves none.
+    fn remove_leftover_staging(&self) -> Result<()> {
+        files::remove_if_present(&self.stack.root().join(compose::STAGED_AUTO_FILE))
     }
 
     /// The files of `paths` as they are now. The staged auto file is only
@@ -433,6 +440,7 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        self.remove_leftover_staging()?;
         interrupt::check()?;
         self.warn_about_duplicates()?;
         self.check_env_file();

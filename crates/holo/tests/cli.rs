@@ -25,15 +25,19 @@ use tempfile::TempDir;
 /// outside the data directory. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 /// For service listing, it records the directory and uses `service-list` if
-/// present. With `terminate-listing`, `terminate-pull` or `terminate-up`, it
+/// present. With `terminate-inspect`, `terminate-listing`, `terminate-pull`
+/// or `terminate-up`, it
 /// sends SIGTERM to holo during that step. With `usage-after-signal`, `pull`
 /// sends SIGTERM to holo, waits for holo to forward it, then prints a
-/// Compose line and the Docker CLI's usage text.
+/// Compose line and the Docker CLI's usage text. With `flood-pull`, `pull`
+/// writes 200,000 bytes, records each SIGTERM and never ends.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
-  "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
+  "context inspect"*)
+    [ -e "$HOLO_TEST_DIR/terminate-inspect" ] && { kill -s TERM "$PPID"; exit 1; }
+    [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
@@ -43,6 +47,12 @@ case "$*" in
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull")
     [ -e "$HOLO_TEST_DIR/terminate-pull" ] && { kill -s TERM "$PPID"; exit 1; }
+    if [ -e "$HOLO_TEST_DIR/flood-pull" ]; then
+      trap 'printf "TERM\n" >> "$HOLO_TEST_DIR/docker-signals"' TERM
+      printf '%s\n' "$$" > "$HOLO_TEST_DIR/docker-pid"
+      head -c 200000 /dev/zero | tr '\0' 'x'
+      while :; do sleep 0.02; done
+    fi
     if [ -e "$HOLO_TEST_DIR/usage-after-signal" ]; then
       trap 'got=1' TERM
       kill -s TERM "$PPID"
@@ -1455,7 +1465,7 @@ fn an_interrupted_up_drops_dockers_usage_text() {
 
 #[test]
 fn an_interrupted_run_never_puts_back_a_leftover_staged_file() {
-    for marker in ["terminate-listing", "terminate-pull"] {
+    for marker in ["terminate-inspect", "terminate-listing", "terminate-pull"] {
         let fx = Fixture::new();
         fx.holo().args(["docker", "config"]).assert().success();
         let read = || {
@@ -2446,6 +2456,49 @@ fn docker_a_second_signal_forces_exit_while_the_child_is_still_running() {
             "Docker survived the second signal"
         );
         std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+// holo's command thread can wait on a full stderr pipe while it shows
+// Docker's output. A second signal must still end holo.
+#[test]
+fn docker_a_second_signal_exits_while_stderr_is_full() {
+    use rustix::process::{Pid, Signal, kill_process};
+
+    let fx = Fixture::new();
+    fx.write("flood-pull", "");
+    let (_unread, stderr) = std::io::pipe().unwrap();
+    let mut holo = fx
+        .std_holo()
+        .args(["docker", "up"])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(stderr)
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while !fx.path("docker-pid").is_file() {
+        assert!(Instant::now() < deadline, "pull did not start");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    // Let the output fill the pipe.
+    std::thread::sleep(Duration::from_millis(200));
+    let holo_pid = Pid::from_child(&holo);
+    kill_process(holo_pid, Signal::TERM).unwrap();
+    wait_for_docker_signal(&fx, "TERM");
+    kill_process(holo_pid, Signal::TERM).unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(status) = holo.try_wait().unwrap() {
+            assert_eq!(status.code(), Some(143));
+            break;
+        }
+        if Instant::now() > deadline {
+            let _ = holo.kill();
+            panic!("holo did not exit with a full stderr");
+        }
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 

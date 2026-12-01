@@ -13,11 +13,10 @@ use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
-use rustix::event::{PollFd, PollFlags, poll};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::{SigId, flag, low_level};
-use tracing::error;
 
 const SIGNALS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
@@ -220,17 +219,29 @@ impl State {
 
     fn interrupt(&mut self, signal: Signal) {
         if self.first.is_some() {
-            // Stop the group first, so a slow stderr cannot delay it.
             self.signal_group(Signal::KILL);
-            // Signals arrive through sockets, so this runs on an ordinary
-            // thread, never in a signal handler, and may log.
-            error!("{}; stopped at once", Interrupted::new(signal));
+            stopped_at_once(signal);
             low_level::exit(128 + signal.as_raw());
         }
         self.first = Some(signal);
         if !self.recovering {
             self.signal_group(signal);
         }
+    }
+}
+
+/// Tells the user that a second signal stopped holo at once. The command
+/// thread may hold the lock of stderr while it waits on a full pipe, so
+/// this writes to the descriptor itself, and only when it can take the
+/// line without waiting. holo exits right after, written or not.
+fn stopped_at_once(signal: Signal) {
+    let line = holo_log::error_line(&format!("{}; stopped at once", Interrupted::new(signal)));
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&Timespec::default()))
+        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+    if ready {
+        let _ = rustix::io::write(&stderr, line.as_bytes());
     }
 }
 
