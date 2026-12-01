@@ -3,11 +3,16 @@
 //! holo writes `.compose.auto.yml` with the stack's default network and one
 //! `include` per enabled service. An optional hand-written `compose.yml` in
 //! the stack root is loaded first, so the generated file has the final say
-//! on the network, and the generated labels file (see [`crate::labels`]) is
-//! loaded last.
+//! on the network. The generated labels and ingress files follow the auto
+//! file when the command uses them.
+
+use std::fs::{self, File};
+use std::io::Write as _;
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
+use tracing::warn;
 
 use crate::exec::Cmd;
 use crate::files;
@@ -17,6 +22,9 @@ use crate::stack::{BASE_FILE, Service, Stack};
 
 /// Generated file; keep it out of version control.
 pub(crate) const AUTO_FILE: &str = ".compose.auto.yml";
+
+/// Sibling of the final auto file so listing uses the same project directory.
+pub(crate) const STAGED_AUTO_FILE: &str = ".compose.auto.next.yml";
 
 /// First line of every generated file.
 pub(crate) const HEADER: &str =
@@ -54,18 +62,52 @@ fn include_entry(service: &Service) -> String {
     }
 }
 
-/// Writes the generated file for `network` and the enabled services, and
-/// returns the included services.
-pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<Service>> {
+/// A staged auto file, removed if publishing does not consume it.
+pub(crate) struct StagedAuto {
+    path: PathBuf,
+    published: bool,
+}
+
+impl StagedAuto {
+    pub(crate) fn publish(mut self) -> Result<()> {
+        let final_path = self.path.with_file_name(AUTO_FILE);
+        fs::rename(&self.path, &final_path)
+            .with_context(|| format!("failed to replace {}", final_path.display()))?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedAuto {
+    fn drop(&mut self) {
+        if !self.published
+            && let Err(err) = files::remove_if_present(&self.path)
+        {
+            warn!("could not clean up the staged auto file: {err:#}");
+        }
+    }
+}
+
+/// Stages the generated file for `network` and returns the included services.
+pub(crate) fn stage(stack: &Stack, network: &str) -> Result<(StagedAuto, Vec<Service>)> {
+    let path = stack.root().join(STAGED_AUTO_FILE);
+    // A killed run may leave this file. Start fresh without following a link.
+    files::remove_if_present(&path)?;
     let enabled: Vec<Service> = stack
         .services()?
         .into_iter()
         .filter(Service::is_enabled)
         .collect();
 
-    files::write_atomic(&stack.root().join(AUTO_FILE), render(network, &enabled))?;
-
-    Ok(enabled)
+    let mut file =
+        File::create_new(&path).with_context(|| format!("failed to create {}", path.display()))?;
+    let staged = StagedAuto {
+        path,
+        published: false,
+    };
+    file.write_all(render(network, &enabled).as_bytes())
+        .with_context(|| format!("failed to write {}", staged.path.display()))?;
+    Ok((staged, enabled))
 }
 
 /// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
@@ -112,36 +154,53 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// `docker compose [-f compose.yml] -f .compose.auto.yml
-/// [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`, with
-/// each optional file included when it exists.
-pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
-    command_with_labels_file(stack, args, Some(labels::FILE))
+/// Whether to use the ingress file that this run generated.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum IngressFile {
+    #[default]
+    Omit,
+    Include,
 }
 
-/// Builds a Compose command that omits the labels file during service listing.
-pub(crate) fn command_without_labels<'a>(
+/// Builds a Compose command with the labels file, and the ingress file only
+/// after this run has written it. Optional files must also exist on disk.
+pub(crate) fn command<'a>(
+    stack: &Stack,
+    args: impl IntoIterator<Item = &'a str>,
+    ingress_file: IngressFile,
+) -> Cmd {
+    let overrides: &[_] = match ingress_file {
+        IngressFile::Omit => &[labels::FILE],
+        IngressFile::Include => &[labels::FILE, ingress::FILE],
+    };
+    command_with_files(stack, args, AUTO_FILE, overrides)
+}
+
+/// Lists from the staged auto file without either generated override.
+pub(crate) fn command_for_listing<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
 ) -> Cmd {
-    command_with_labels_file(stack, args, None)
+    command_with_files(stack, args, STAGED_AUTO_FILE, &[])
 }
 
-fn command_with_labels_file<'a>(
+fn command_with_files<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
-    labels_file: Option<&'a str>,
+    auto_file: &'static str,
+    overrides: &[&'static str],
 ) -> Cmd {
     let mut base = vec!["compose"];
     if stack.has_base_file() {
         base.extend(["-f", BASE_FILE]);
     }
-    base.extend(["-f", AUTO_FILE]);
-    if let Some(file) = labels_file.filter(|file| stack.root().join(file).is_file()) {
+    base.extend(["-f", auto_file]);
+    for file in overrides
+        .iter()
+        .copied()
+        .filter(|file| stack.root().join(file).is_file())
+    {
         base.extend(["-f", file]);
-    }
-    if stack.root().join(ingress::FILE).is_file() {
-        base.extend(["-f", ingress::FILE]);
     }
 
     Cmd::new("docker", base.into_iter().chain(args))
@@ -162,7 +221,6 @@ pub(crate) fn project_name(config: &Value) -> Result<String> {
 mod tests {
     use super::*;
     use crate::stack::{LOCAL_FILE, SERVICE_FILE};
-    use std::fs;
     use tempfile::TempDir;
 
     fn stack_with(services: &[&str], disabled: &[&str]) -> (TempDir, Stack) {
@@ -191,11 +249,9 @@ mod tests {
     fn renders_network_and_enabled_includes_in_order() {
         let (tmp, stack) = stack_with(&["redis", "cloudflared", "plex", "dozzle"], &["plex"]);
 
-        let ids: Vec<String> = generate(&stack, "holo")
-            .unwrap()
-            .iter()
-            .map(Service::id)
-            .collect();
+        let (auto, included) = stage(&stack, "holo").unwrap();
+        auto.publish().unwrap();
+        let ids: Vec<String> = included.iter().map(Service::id).collect();
 
         assert_eq!(ids, ["cloudflared", "dozzle", "redis"]);
         assert_eq!(
@@ -211,7 +267,9 @@ mod tests {
     fn renders_only_the_network_when_nothing_is_enabled() {
         let (tmp, stack) = stack_with(&["plex"], &["plex"]);
 
-        assert!(generate(&stack, "edge").unwrap().is_empty());
+        let (auto, included) = stage(&stack, "edge").unwrap();
+        auto.publish().unwrap();
+        assert!(included.is_empty());
         assert_eq!(
             fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
             format!("{HEADER}networks:\n  default:\n    name: \"edge\"\n    external: true\n")
@@ -224,7 +282,7 @@ mod tests {
         fs::write(tmp.path().join("web").join(LOCAL_FILE), "").unwrap();
         fs::write(tmp.path().join("off").join(LOCAL_FILE), "").unwrap();
 
-        generate(&stack, "holo").unwrap();
+        stage(&stack, "holo").unwrap().0.publish().unwrap();
 
         assert_eq!(
             fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap(),
@@ -269,33 +327,33 @@ mod tests {
     fn command_layers_an_existing_base_file_first() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(BASE_FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(labels::FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml up -d"
         );
     }
 
     #[test]
-    fn command_without_labels_keeps_the_other_compose_files() {
+    fn command_for_listing_omits_both_generated_overrides() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
         for file in [BASE_FILE, labels::FILE, ingress::FILE] {
             fs::write(tmp.path().join(file), "").unwrap();
         }
 
         assert_eq!(
-            command_without_labels(&stack, ["--profile", "*", "config", "--services"]).to_string(),
-            "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.ingress.yml --profile * config --services"
+            command_for_listing(&stack, ["--profile", "*", "config", "--services"]).to_string(),
+            "docker compose -f compose.yml -f .compose.auto.next.yml --profile * config --services"
         );
     }
 }

@@ -16,7 +16,7 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo runs, in this order:
   1. `docker context inspect --format {{.Endpoints.docker.Host}}`
-  2. `docker compose -f .compose.auto.yml --profile * config --services`
+  2. `docker compose -f .compose.auto.next.yml --profile * config --services`
   3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
   4. `docker ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label "com.docker.compose.project.working_dir"}}`
   5. `docker network ls --format {{.Name}}`
@@ -136,7 +136,7 @@ When `holo docker config` writes `.compose.auto.ingress.yml` from the resolved c
 - **GIVEN** a stack where one service asks for a public route and `public_domain` is set
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo runs, in this order:
-  1. `docker compose -f .compose.auto.yml --profile * config --services`
+  1. `docker compose -f .compose.auto.next.yml --profile * config --services`
   2. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet`
   3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
   4. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet`
@@ -699,7 +699,7 @@ Before `up` and `down` change Docker, holo SHALL list the containers of the stac
 
 ### Requirement: Generated files after a refused project
 
-When the project folder check of `up` or `down` refuses the stack, the stack's generated files under the hidden and former names SHALL be as they were before the command. holo SHALL put back each file it changed or removed and remove each file it created. When holo can't put a file back, it SHALL warn and still fail with the refusal.
+When the project folder check of `up` or `down` refuses the stack, the stack's generated files under the hidden, staged, and former names SHALL be as they were before the command. holo SHALL put back each file it changed or removed and remove each file it created. When holo can't put a file back, it SHALL warn and still fail with the refusal.
 
 #### Scenario: A refusal leaves the generated files
 

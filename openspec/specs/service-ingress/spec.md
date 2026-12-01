@@ -70,7 +70,7 @@ When holo adds labels or networks to at least one service, it SHALL write `.comp
 
 ### Requirement: Fresh ingress on every run
 
-Before it reads the resolved configuration, holo SHALL remove any old `.compose.auto.ingress.yml`, so its own earlier labels and networks never count as the service's own. `holo docker down` SHALL remove the file and SHALL NOT write a new one.
+holo SHALL keep the old ingress file while resolving the configuration and omit it from that resolution. It SHALL replace it atomically after planning when there is wiring, or remove it after an empty plan or failed resolution. `holo docker down` SHALL omit the ingress file throughout and remove it after Compose returns.
 
 #### Scenario: Generate twice
 
@@ -83,6 +83,24 @@ Before it reads the resolved configuration, holo SHALL remove any old `.compose.
 - **GIVEN** an earlier run wrote `.compose.auto.ingress.yml` for `web`
 - **WHEN** `web` changes to `holo.ingress: none` and the user runs `holo docker config`
 - **THEN** no `.compose.auto.ingress.yml` remains
+
+#### Scenario: Interrupted resolution
+
+- **GIVEN** a previous run wrote an ingress file
+- **WHEN** a signal stops holo during the Compose resolution used to plan routes
+- **THEN** the ingress file keeps its original bytes
+
+#### Scenario: Failed resolution
+
+- **GIVEN** a previous run wrote an ingress file
+- **WHEN** Compose cannot resolve the configuration used to plan routes
+- **THEN** holo removes the old ingress file
+
+#### Scenario: Down with an old ingress file
+
+- **GIVEN** a previous run wrote an ingress file
+- **WHEN** holo runs `docker compose down`
+- **THEN** the command omits the ingress file and holo removes it after the command returns
 
 ### Requirement: Route target
 

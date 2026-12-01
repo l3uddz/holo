@@ -24,7 +24,8 @@ use tempfile::TempDir;
 /// secret, a diagnostic quoting it, and one bind mount inside and one
 /// outside the data directory. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
-/// With `terminate-listing`, it sends SIGTERM to holo during service listing.
+/// For service listing, it records the directory and uses `service-list` if
+/// present. With `terminate-listing`, it sends SIGTERM to holo during listing.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -39,11 +40,16 @@ case "$*" in
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull") echo Pulled ;;
   *"config --services"*)
+    pwd > "$HOLO_TEST_DIR/listing-directory"
     if [ -e "$HOLO_TEST_DIR/terminate-listing" ]; then
       kill -s TERM "$PPID"
       exit 1
     fi
-    printf 'cloudflared\nredis\n' ;;
+    if [ -e "$HOLO_TEST_DIR/service-list" ]; then
+      cat "$HOLO_TEST_DIR/service-list"
+    else
+      printf 'cloudflared\nredis\n'
+    fi ;;
   *"config --format json"*)
     printf '{"name":"stack","services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
@@ -63,7 +69,8 @@ esac
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
 /// If the command includes the labels file, it uses
-/// `resolved-with-labels.json` when that fixture exists.
+/// `resolved-with-labels.json` when that fixture exists. With
+/// `terminate-route-inspection`, it sends SIGTERM before returning that JSON.
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
 /// it lists no containers of the project for the image step, and the
 /// folder listing as [`FAKE_DOCKER`] does.
@@ -80,6 +87,10 @@ case "$*" in
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *" -f .compose.auto.labels.yml "*"config --format json"*)
+    if [ -e "$HOLO_TEST_DIR/terminate-route-inspection" ]; then
+      kill -s TERM "$PPID"
+      exit 1
+    fi
     if [ -e "$HOLO_TEST_DIR/resolved-with-labels.json" ]; then
       cat "$HOLO_TEST_DIR/resolved-with-labels.json"
     else
@@ -969,7 +980,7 @@ fn docker_config_generates_includes_and_validates() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
     );
@@ -1009,9 +1020,12 @@ fn docker_uses_the_configured_network_and_an_existing_base_file() {
     );
     assert!(
         fx.read("docker.log").starts_with(
-            "context inspect --format {{.Endpoints.docker.Host}}\ncompose -f compose.yml -f .compose.auto.yml --profile * config --services\n"
+            "context inspect --format {{.Endpoints.docker.Host}}\ncompose -f compose.yml -f .compose.auto.next.yml --profile * config --services\n"
         )
     );
+    let listing_directory = fx.read("listing-directory");
+    assert_eq!(Path::new(listing_directory.trim_end()), fx.path("stack"));
+    assert!(!fx.path(STAGED_AUTO).exists());
 }
 
 #[test]
@@ -1031,7 +1045,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
@@ -1202,7 +1216,7 @@ fn docker_down_removes_orphans() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n"
@@ -1273,6 +1287,8 @@ fn docker_down_refuses_a_project_that_another_folder_uses() {
 }
 
 /// The files that `up` and `down` generate in the fixture's stack.
+const STAGED_AUTO: &str = "stack/.compose.auto.next.yml";
+
 const GENERATED: [&str; 3] = [
     "stack/.compose.auto.yml",
     "stack/.compose.auto.labels.yml",
@@ -1331,6 +1347,8 @@ fn migration_keeps_non_regular_and_unrelated_entries() {
 
 #[test]
 fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
+    let [auto, labels, ingress] = GENERATED;
+    let files = [auto, labels, ingress, STAGED_AUTO];
     for command in ["up", "down"] {
         let fx = Fixture::new();
         fx.other_folder();
@@ -1340,11 +1358,11 @@ fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
             .assert()
             .failure()
             .stderr(folder_clash());
-        for file in GENERATED {
+        for file in files {
             assert!(!fx.path(file).exists(), "{command}: {file}");
         }
-        let previous = GENERATED.map(|file| [b"\xff\n", file.as_bytes()].concat());
-        for (file, bytes) in GENERATED.into_iter().zip(&previous) {
+        let previous = files.map(|file| [b"\xff\n", file.as_bytes()].concat());
+        for (file, bytes) in files.into_iter().zip(&previous) {
             fs::write(fx.path(file), bytes).unwrap();
         }
         fx.holo()
@@ -1352,13 +1370,14 @@ fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
             .assert()
             .failure()
             .stderr(folder_clash());
-        for (file, bytes) in GENERATED.into_iter().zip(previous) {
+        for (file, bytes) in files.into_iter().zip(previous) {
             assert_eq!(fs::read(fx.path(file)).unwrap(), bytes, "{command}: {file}");
         }
         // Without the clash, the command writes them.
         fs::remove_file(fx.path("project-containers")).unwrap();
         fx.holo().args(["docker", command]).assert().success();
-        assert!(fx.read(GENERATED[0]).contains("./redis/compose.yml"));
+        assert!(fx.read(auto).contains("./redis/compose.yml"));
+        assert!(!fx.path(STAGED_AUTO).exists(), "{command}");
     }
 }
 
@@ -2020,7 +2039,7 @@ fn docker_labels_every_service_with_the_stack_name() {
     assert!(!labels.contains("removed"), "{labels}");
     let log = fx.read("docker.log");
     assert!(
-        log.contains("compose -f .compose.auto.yml --profile * config --services\n"),
+        log.contains("compose -f .compose.auto.next.yml --profile * config --services\n"),
         "{log}"
     );
 }
@@ -2056,7 +2075,7 @@ fn docker_labels_every_service_for_autoheal() {
     assert_eq!(labels.matches("holo.managed").count(), 2, "{labels}");
     let log = fx.read("docker.log");
     assert!(
-        log.contains("compose -f .compose.auto.yml --profile * config --format json\n"),
+        log.contains("compose -f .compose.auto.next.yml --profile * config --format json\n"),
         "{log}"
     );
     assert!(!log.contains("config --services"), "{log}");
@@ -2105,8 +2124,8 @@ fn docker_skips_labels_when_services_cannot_be_listed() {
     let log = fx.read("docker.log");
     assert!(
         log.contains(
-            "compose -f .compose.auto.yml --profile * config --services\n\
-             compose -f .compose.auto.yml config --services\n"
+            "compose -f .compose.auto.next.yml --profile * config --services\n\
+             compose -f .compose.auto.next.yml config --services\n"
         ),
         "{log}"
     );
@@ -2127,11 +2146,27 @@ fn docker_removes_the_labels_file_when_no_services_are_listed() {
 }
 
 #[test]
-fn docker_keeps_the_labels_file_when_a_signal_stops_service_listing() {
+fn docker_keeps_the_auto_and_labels_pair_when_a_signal_stops_service_listing() {
     let fx = Fixture::new();
-    let old = [0xff, b'\n'];
-    fs::write(fx.path(GENERATED[1]), old).unwrap();
+    let [auto, labels, _] = GENERATED;
+    fx.write(
+        "stack/redis/compose.yml",
+        "services:\n  redis:\n    image: redis:7\n",
+    );
+    fx.write(
+        "stack/cloudflared/compose.yml",
+        "services:\n  cloudflared:\n    image: alpine:3\n",
+    );
+    fx.holo().args(["docker", "config"]).assert().success();
+    let old_auto = fx.read(auto);
+    let old_labels = fx.read(labels);
+    assert!(old_auto.contains("./redis/compose.yml"));
+    assert!(old_labels.contains("\"redis\":"));
+
+    // Disabling redis leaves the old include readable until publication.
+    fx.write("stack/redis/.disabled", "");
     fx.write("terminate-listing", "");
+    fx.write("docker.log", "");
 
     let out = fx.holo().args(["docker", "config"]).output().unwrap();
 
@@ -2142,10 +2177,70 @@ fn docker_keeps_the_labels_file_when_a_signal_stops_service_listing() {
     );
     let log = fx.read("docker.log");
     assert!(
-        log.ends_with("compose -f .compose.auto.yml --profile * config --services\n"),
+        log.ends_with("compose -f .compose.auto.next.yml --profile * config --services\n"),
         "{log}"
     );
-    assert_eq!(fs::read(fx.path(GENERATED[1])).unwrap(), old);
+    assert_eq!(fx.read(auto), old_auto);
+    assert_eq!(fx.read(labels), old_labels);
+    assert!(!fx.read(STAGED_AUTO).contains("./redis/compose.yml"));
+}
+
+#[test]
+fn docker_replaces_leftover_staging_and_drops_removed_services_from_both_files() {
+    let fx = Fixture::new();
+    let [auto, labels, _] = GENERATED;
+    fx.holo().args(["docker", "config"]).assert().success();
+    fx.write("stack/redis/.disabled", "");
+    fx.write(STAGED_AUTO, "stale data");
+    fx.write("service-list", "cloudflared\n");
+    fx.write("docker.log", "");
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert!(!fx.read(auto).contains("redis"));
+    assert!(!fx.read(labels).contains("redis"));
+    assert!(fx.read(auto).contains("./cloudflared/compose.yml"));
+    assert!(fx.read(labels).contains("\"cloudflared\":"));
+    assert!(!fx.path(STAGED_AUTO).exists());
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(".compose.auto.next.yml")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn docker_cleans_up_staging_when_the_labels_write_fails() {
+    let fx = Fixture::new();
+    fx.write(GENERATED[0], "# old auto\n");
+    fs::create_dir(fx.path("stack/..compose.auto.labels.yml.tmp")).unwrap();
+
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to write"));
+
+    assert_eq!(fx.read(GENERATED[0]), "# old auto\n");
+    assert!(!fx.path(STAGED_AUTO).exists());
+}
+
+#[test]
+fn docker_restores_labels_and_cleans_up_staging_when_the_auto_rename_fails() {
+    let fx = Fixture::new();
+    let [auto, labels, _] = GENERATED;
+    fs::create_dir(fx.path(auto)).unwrap();
+    fx.write(labels, "# old labels\n");
+
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("failed to replace").and(predicate::str::contains(auto)));
+
+    assert_eq!(fx.read(labels), "# old labels\n");
+    assert!(!fx.path(STAGED_AUTO).exists());
 }
 
 #[test]
@@ -3045,24 +3140,78 @@ fn docker_config_writes_tunnel_routes_and_validates_them() {
          holo.ingress.hostname: \"redis.example.com\"\n"
     );
     assert_eq!(fx.read("stack/.compose.auto.ingress.yml"), expected);
-    assert_eq!(
-        fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+    let commands = "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet\n"
-    );
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet\n";
+    assert_eq!(fx.read("docker.log"), commands);
 
-    // A second run removes the old file before it reads the configuration,
-    // and writes the same file again.
+    // The old ingress file is on disk but only the second validation uses ingress.
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.holo().args(["docker", "config"]).assert().success();
-    assert_eq!(fx.read("stack/.compose.auto.ingress.yml"), expected);
-    assert!(
-        fx.read("docker.log")
-            .starts_with("context inspect --format {{.Endpoints.docker.Host}}\ncompose -f .compose.auto.yml --profile * config --services\n")
+    assert_eq!(fx.read(GENERATED[2]), expected);
+    assert_eq!(fx.read("docker.log"), commands);
+}
+
+#[test]
+fn docker_keeps_ingress_when_a_signal_stops_route_inspection() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write("controllers", "0123456789ab\n");
+    fx.holo().args(["docker", "up"]).assert().success();
+    let old = fs::read(fx.path(GENERATED[2])).unwrap();
+    fx.write("docker.log", "");
+    fx.write("terminate-route-inspection", "");
+
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
+
+    assert_eq!(
+        out.status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw()),
+        "{out:?}"
     );
+    assert_eq!(fs::read(fx.path(GENERATED[2])).unwrap(), old);
+    let log = fx.read("docker.log");
+    assert!(
+        log.ends_with(
+            "compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains(".compose.auto.ingress.yml"), "{log}");
+}
+
+#[test]
+fn docker_removes_old_ingress_when_the_plan_is_empty() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
+    fx.write(
+        "resolved.json",
+        r#"{"name":"stack","services":{"redis":{}}}"#,
+    );
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert!(!fx.path(GENERATED[2]).exists());
+}
+
+#[test]
+fn docker_removes_old_ingress_when_resolution_fails() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
+    fx.write("resolved.json", "");
+
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "failed to parse `docker compose config` output",
+        ));
+
+    assert!(!fx.path(GENERATED[2]).exists());
 }
 
 #[test]
@@ -3072,7 +3221,7 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
@@ -3174,7 +3323,7 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          network ls --format {{.Name}}\n\
@@ -3369,7 +3518,16 @@ fn docker_down_removes_the_ingress_file() {
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.holo().args(["docker", "down"]).assert().success();
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
-    assert!(!fx.read("docker.log").contains("ingress"));
+    let log = fx.read("docker.log");
+    assert!(!log.contains("ingress"), "{log}");
+    assert!(
+        log.ends_with(
+            "compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n"
+        ),
+        "{log}"
+    );
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
 }
 
 #[test]
@@ -3942,7 +4100,7 @@ fn service_names_must_be_unique_across_registered_stacks() {
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
-         compose -f .compose.auto.yml --profile * config --services\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
     );
