@@ -1,0 +1,264 @@
+# backup-remote Specification
+
+## Purpose
+
+Keeps a copy of each backup run on an rclone remote that the user sets up, such as Google Drive or S3, so the history survives the loss of the host, and lets the user list and download those runs.
+
+## Requirements
+
+### Requirement: Remote folder of a host
+
+holo SHALL keep the runs of a host in `<backup_remote>/<host>/<run>`, where `<host>` is the host name that holo records in `manifest.toml`. holo SHALL add a `/` between `backup_remote` and `<host>` unless `backup_remote` ends with `:` or `/`. When the host name is empty, `.`, `..`, or holds `/`, holo SHALL fail and say to set the `hostname` preference.
+
+#### Scenario: Remote at its root
+
+- **GIVEN** `backup_remote` is `holo_backup:` and the host name is `nuc`
+- **WHEN** holo uploads the run `20261201T030000Z`
+- **THEN** the run's files land in `holo_backup:nuc/20261201T030000Z`
+
+#### Scenario: Remote with a path
+
+- **GIVEN** `backup_remote` is `holo_backup:servers` and the host name is `nuc`
+- **WHEN** holo uploads the run `20261201T030000Z`
+- **THEN** the run's files land in `holo_backup:servers/nuc/20261201T030000Z`
+
+### Requirement: Uploaded and healthy runs
+
+A run folder on the remote SHALL count as uploaded only when its `manifest.toml` is there, with the size of the local manifest when the run is in `backup_dir`. A run SHALL count as healthy when its manifest marks every archive complete. holo SHALL read the manifest of an uploaded run that is not in `backup_dir` with `rclone cat`. When it cannot read that manifest, holo SHALL warn, name the run, and count it as not uploaded.
+
+#### Scenario: Folder without a manifest
+
+- **GIVEN** the host folder on the remote holds `20261201T030000Z` with archives but no `manifest.toml`
+- **WHEN** holo lists the remote
+- **THEN** that run counts as not uploaded
+
+#### Scenario: Manifest cut short
+
+- **GIVEN** a local run whose `manifest.toml` on the remote is shorter than the local one
+- **WHEN** `holo backup create` uploads what is missing
+- **THEN** holo uploads the run again and replaces the remote `manifest.toml`
+
+#### Scenario: Unreadable remote manifest
+
+- **GIVEN** a remote run that is not in `backup_dir` and whose `manifest.toml` is not a valid manifest
+- **WHEN** `holo backup create` lists the remote
+- **THEN** holo warns and names the run, still uploads the new run, and never deletes that folder
+
+### Requirement: Remote window
+
+The remote window SHALL be the newest `backup_keep_remote` healthy runs of the host, from the uploaded runs and the local runs whose manifest names this host, and every such run newer than the oldest of them. When there are fewer healthy runs, every run SHALL be in the window. Runs outside the window are expired.
+
+#### Scenario: Failed runs do not push out healthy ones
+
+- **GIVEN** `backup_keep_remote` is `2`, the healthy runs `20261201T030000Z` and `20261202T030000Z`, and the newer runs `20261203T030000Z` and `20261204T030000Z` with a failed app
+- **WHEN** holo works out the window
+- **THEN** the window holds all four runs, because only two of them are healthy
+
+### Requirement: Remote listing
+
+holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. A file whose size rclone does not know, such as a Google Doc, SHALL not fail the listing. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
+
+#### Scenario: First upload of a host
+
+- **GIVEN** the host folder doesn't exist on the remote
+- **WHEN** `holo backup create` writes a run
+- **THEN** holo uploads the run and exits with 0
+
+#### Scenario: Remote unreachable
+
+- **GIVEN** `rclone lsf` fails with exit 1
+- **WHEN** `holo backup create` writes a run
+- **THEN** the run stays in `backup_dir`, holo deletes no run, warns, and exits with 1
+
+### Requirement: rclone is needed
+
+Every command that uses the remote SHALL run `rclone` from `PATH`. When `rclone` is missing, holo SHALL fail with an error that says to install rclone or unset `backup_remote`. When `backup_remote` is unset, `holo backup create` SHALL run no `rclone` command, and `holo backup upload`, `download` and `ls --remote` SHALL fail and say to set `backup_remote`.
+
+#### Scenario: rclone missing
+
+- **GIVEN** `backup_remote` is set and no `rclone` is on `PATH`
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo fails and says to install rclone or unset `backup_remote`
+
+#### Scenario: No remote set
+
+- **WHEN** the user runs `holo backup create` without `backup_remote`
+- **THEN** holo writes the run, applies local retention, and runs no `rclone` command
+
+### Requirement: rclone settings that skip files
+
+holo SHALL remove from rclone's environment every `RCLONE_*` variable that selects which files rclone transfers or checks, such as `RCLONE_MAX_SIZE`, `RCLONE_EXCLUDE`, `RCLONE_HASH_FILTER` or `RCLONE_COMPARE_DEST`, and keep every other variable, such as the backend settings.
+
+#### Scenario: Size filter set
+
+- **GIVEN** `RCLONE_MAX_SIZE=50M` and a run with a 100 MiB archive
+- **WHEN** holo uploads the run
+- **THEN** the archive reaches the remote and the run counts as uploaded
+
+### Requirement: Checks before an upload
+
+Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded.
+
+#### Scenario: Archive missing locally
+
+- **GIVEN** `apps/plex.tar.zst` was deleted from a run by hand
+- **WHEN** holo uploads the run
+- **THEN** holo warns, names the archive, and uploads nothing of that run
+
+#### Scenario: Foreign file in the remote folder
+
+- **GIVEN** the remote folder of the run holds `notes.txt`
+- **WHEN** holo uploads the run
+- **THEN** holo warns, names `notes.txt`, and copies no `manifest.toml`
+
+### Requirement: Upload a run
+
+holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exclude /manifest.toml`. It SHALL then list the remote run folder and check that every file of the local run except `manifest.toml` is there with the same size, and run `rclone check --one-way <run folder> <remote run folder> --exclude /manifest.toml`. Only when both pass SHALL it run `rclone copyto <run folder>/manifest.toml <remote run folder>/manifest.toml`.
+
+#### Scenario: Run uploaded
+
+- **GIVEN** `backup_remote` is set
+- **WHEN** `holo backup create` writes the run `20261201T030000Z`
+- **THEN** holo copies the archives, checks them, copies `manifest.toml` last, and logs `✓ uploaded 20261201T030000Z`
+
+#### Scenario: Check fails
+
+- **GIVEN** an archive on the remote has another size than the local one
+- **WHEN** holo uploads the run
+- **THEN** holo does not copy `manifest.toml`, warns and names the archive, and the run stays not uploaded
+
+#### Scenario: Interrupted upload
+
+- **WHEN** a signal stops holo during the upload of a run, before the copy of `manifest.toml` has finished on the remote
+- **THEN** holo stops rclone, the run stays not uploaded, holo deletes no run, and exits with 130
+
+### Requirement: Manifest check after the upload
+
+After the copy of `manifest.toml`, holo SHALL list the remote run folder again. When `manifest.toml` is missing there or its size differs from the local one, the upload SHALL fail, and holo SHALL warn and name the run.
+
+#### Scenario: Manifest copy cut short
+
+- **GIVEN** the remote keeps only part of `manifest.toml`
+- **WHEN** holo uploads the run
+- **THEN** holo warns that the remote `manifest.toml` has the wrong size, and the run counts as not uploaded
+
+### Requirement: Upload output
+
+holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` after it, and show rclone's messages indented under the step: notices and errors by default, and more with `-v`.
+
+#### Scenario: Upload lines
+
+- **WHEN** holo uploads the run `20261201T030000Z`
+- **THEN** stderr shows `→ uploading 20261201T030000Z` and then `✓ uploaded 20261201T030000Z`
+
+### Requirement: Upload what is missing
+
+After `holo backup create` writes a run, and when the user runs `holo backup upload`, holo SHALL upload, oldest first, each local run in the remote window whose manifest names this host and that is not uploaded. It SHALL not upload expired runs, `.partial` folders, or runs of another host. When an upload fails, holo SHALL warn with the run and the error, go on with the next run, and exit with 1 at the end.
+
+#### Scenario: Catch up after a failed upload
+
+- **GIVEN** the upload of `20261201T030000Z` failed, and the remote works again
+- **WHEN** `holo backup create` writes `20261202T030000Z`
+- **THEN** holo uploads `20261201T030000Z`, then `20261202T030000Z`
+
+#### Scenario: Upload by hand
+
+- **GIVEN** two local runs in the window that are not uploaded
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo uploads both, makes no new run, applies remote expiry and local retention, and exits with 0
+
+#### Scenario: Nothing to upload
+
+- **WHEN** the user runs `holo backup upload` and every local run in the window is uploaded
+- **THEN** holo notes `· every run is on the remote` and exits with 0
+
+#### Scenario: Downloaded run of another host
+
+- **GIVEN** `backup_dir` holds a run that `holo backup download --host old` fetched
+- **WHEN** `holo backup create` uploads what is missing
+- **THEN** holo does not upload that run
+
+### Requirement: Remote expiry
+
+After the uploads, holo SHALL work out the window again from the runs that are uploaded now, and SHALL delete each uploaded run of its host outside it: first its `manifest.toml` with `rclone deletefile`, then its folder with `rclone purge`. It SHALL log `· removed run <name> from the remote` for each. holo SHALL never delete a remote folder without `manifest.toml`, or any folder outside the folder of its host, or a name that is not a run time.
+
+#### Scenario: Old remote runs removed
+
+- **GIVEN** `backup_keep_remote` is `14` and 15 healthy uploaded runs
+- **WHEN** `holo backup create` uploads a 16th healthy run
+- **THEN** holo deletes the two oldest runs of its host, manifest first, and no folder of another host
+
+#### Scenario: Newer upload failed
+
+- **GIVEN** `backup_keep_remote` is `1`, one healthy uploaded run, and a newer healthy local run whose upload fails
+- **WHEN** remote expiry runs
+- **THEN** holo keeps the uploaded run
+
+#### Scenario: Leftover upload
+
+- **GIVEN** an old folder without `manifest.toml` in the host folder
+- **WHEN** remote expiry runs
+- **THEN** holo leaves the folder in place
+
+### Requirement: List remote runs
+
+`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the run name, `uploaded` or `incomplete`, and the total size of its files. `--host` SHALL choose the folder of another host.
+
+#### Scenario: Remote runs listed
+
+- **GIVEN** two uploaded runs on the remote and one folder without `manifest.toml`
+- **WHEN** the user runs `holo backup ls --remote`
+- **THEN** stdout lists the three runs with their sizes, and marks the one without `manifest.toml` `incomplete`
+
+### Requirement: Download a run
+
+`holo backup download <run|latest> [--host <host>]` SHALL copy an uploaded run into `backup_dir`. `latest` SHALL mean the newest uploaded run. `--host` SHALL read the folder of another host, such as the old host before a restore on a new one. holo SHALL refuse a run that exists in `backup_dir`, and a run that is not uploaded.
+
+#### Scenario: Restore an older run
+
+- **GIVEN** the run `20261120T030000Z` is only on the remote
+- **WHEN** the user runs `holo backup download 20261120T030000Z`
+- **THEN** holo copies it into `backup_dir`, checks it, logs `✓ downloaded 20261120T030000Z`, and `holo restore 20261120T030000Z` can use it
+
+### Requirement: Private and checked downloads
+
+holo SHALL download into a new folder `<run>.partial` that it creates with mode 0700, set every file to mode 0600, check the SHA-256 and the contents of each archive that the manifest marks complete, and only then rename the folder to `<run>`. When `<run>.partial` exists already, holo SHALL fail, name it, and say to remove it. A failed check SHALL leave the `.partial` folder and name the archive.
+
+#### Scenario: Damaged download
+
+- **WHEN** a downloaded archive does not match its SHA-256 in the manifest
+- **THEN** holo fails, names the archive, and leaves the folder as `<run>.partial`
+
+#### Scenario: Run with a failed app
+
+- **GIVEN** an uploaded run whose manifest marks the app `plex` as failed
+- **WHEN** the user downloads it
+- **THEN** holo checks the other archives and publishes the run
+
+### Requirement: Remote commands take the backup lock
+
+`holo backup upload` and `holo backup download` SHALL take the backup lock as `holo backup create` does, and fail at once when another command holds it. `holo backup ls --remote` SHALL not take it.
+
+#### Scenario: Upload during a backup
+
+- **GIVEN** `holo backup create` is running
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo fails and reports that the backup lock is held
+
+### Requirement: Interrupted remote commands
+
+On SIGINT, SIGTERM or SIGHUP, holo SHALL send the signal to rclone's process group, wait for it, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`.
+
+#### Scenario: Signal during a download
+
+- **WHEN** the user presses Ctrl-C during `holo backup download`
+- **THEN** rclone stops, the folder stays `<run>.partial`, and holo exits with 130
+
+### Requirement: rclone credentials
+
+holo SHALL pass rclone only run folders and remote paths. It SHALL never run `rclone config` or print rclone's configuration, and SHALL leave credentials in rclone's own configuration.
+
+#### Scenario: Credentials stay in rclone
+
+- **WHEN** holo uploads a run
+- **THEN** no rclone command line that holo runs or logs holds a token or password
