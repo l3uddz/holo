@@ -1,8 +1,8 @@
 # Stacks
 
-This page helps you make and register stacks, park a stack, use the infra
-stack, share a host with other users, and bring a stack that you already
-have to holo.
+This page helps you create, register, and park stacks, and use the infra
+stack. It also explains how to share a host and adopt a stack that you
+already have. For other terms, see [Words holo uses](README.md#words-holo-uses).
 
 A stack is a folder with one folder for each service. Each stack is its own
 Docker Compose project, and the folder name is the project name. holo acts
@@ -24,13 +24,13 @@ media/
 - A folder is a service only when it holds a `compose.yml`. holo skips
   hidden folders and `lost+found`.
 - The empty file `.holo-stack` is the marker of a stack. It tells an empty
-  stack apart from an empty mount point. `holo stack new`, `holo stack add`
+  stack apart from an empty mount point. `holo stack new`, `holo stack add`,
   and `holo docker up` write it, and nothing removes it.
 - A `compose.yml` in the stack folder is the base file. It is optional. If
   it is there, holo loads it first (`-f compose.yml -f compose.auto.yml`).
-  So it can add shared settings, and the network that holo generates still
-  applies. It must not set anything in `networks.default` other than its
-  name. holo reports such settings as an error.
+  It can add shared configuration, and the network that holo generates still
+  applies. It must not set any field in `networks.default` other than its
+  name. holo reports other fields as an error.
 - `compose.local.yml` changes a service on this host only. See
   [Local overrides](services.md#local-overrides).
 
@@ -50,16 +50,16 @@ holo docker down                    # every registered stack
 
 ### Make a stack
 
-`holo stack new <name>` makes the folder `<name>` in `stacks_dir`, which is
-`~/holo` by default. The folder holds only the marker `.holo-stack`. The
-name uses lowercase letters, digits, `-` and `_`, because it is also the
+`holo stack new <name>` creates the folder `<name>` in `stacks_dir`, which
+is `~/holo` by default. The folder holds only the marker `.holo-stack`. The
+name uses lowercase letters, digits, `-`, and `_`, because it is also the
 Compose project name. Until the stack has a service, `holo docker up` skips
 it with a note.
 
 ### Register a folder that exists
 
 `holo stack add` registers a folder that has a service, a base
-`compose.yml` or the marker. It writes the marker. Give it a name in
+`compose.yml`, or the marker. It writes the marker. Give it a name in
 `stacks_dir`, or an absolute path. holo refuses a relative path. With
 `--name`, holo registers the stack under that name instead of the folder
 name.
@@ -68,8 +68,8 @@ name.
 
 `holo stack ls` shows each stack as `enabled` or `disabled`, with its name
 and path. If the folder of a stack no longer exists, the line ends with
-`(missing)`. `holo stack rm <name>` unregisters a stack, and leaves its
-files alone.
+`(missing)`. `holo stack rm <name>` unregisters a stack and leaves its files
+alone.
 
 ```text
 enabled   infra  /home/alice/holo/infra
@@ -82,10 +82,10 @@ configuration file.
 
 ### Park a stack: `holo stack disable`
 
-`holo stack disable <name>` parks a stack. It writes a `.disabled` file in
-the stack folder, and changes nothing else. So the containers of the stack
-keep running until you run `holo docker down <name>`. holo says so when it
-disables the stack.
+`holo stack disable <name>` parks (temporarily disables) a stack. It writes
+a `.disabled` file in the stack folder and changes nothing else. The
+containers of the stack keep running until you run `holo docker down <name>`.
+holo says so when it disables the stack.
 
 - Without stack names, `holo docker up` and `config` skip a disabled stack
   with a note that names `holo stack enable <name>`. `down` still stops it.
@@ -94,70 +94,70 @@ disables the stack.
   disabled, and run.
 - Each service keeps its own enabled state.
 
-`holo stack enable <name>` brings the stack back, and says to run
+`holo stack enable <name>` brings the stack back, and tells you to run
 `holo docker up <name>`. If the stack is already in the state that you ask
 for, holo notes it and changes nothing.
 
 If you disable `infra`, holo warns. While `infra` is disabled,
-`holo docker up` does not start or update the tunnel, the proxy or
+`holo docker up` does not start or update the tunnel, the proxy, or
 autoheal.
 
 ## Several stacks
 
-Without a stack name, `holo docker up`, `down`, `config` and `ls` run for
+Without a stack name, `holo docker up`, `down`, `config`, and `ls` run for
 every registered stack, one after another. They stop at the first failure.
 They run `infra` first (last for `down`), then the other stacks in name
 order. With several stacks, `ls` shows each service as `<stack>/<name>`.
 
-Stacks share `docker_network`, `tunnel_network`, `direct_network` and
-`data_dir`. So a service name must be unique across the registered stacks.
+Stacks share `docker_network`, `tunnel_network`, `direct_network`, and
+`data_dir`. A service name must be unique across all registered stacks.
 On a shared network, the same name leads to both containers.
 `holo docker new` refuses a name that another registered stack uses.
-`holo docker up` and `config` warn about such names in stacks that exist.
+`holo docker up` and `config` warn about duplicate names in existing stacks.
 
 ## Shared hosts
 
-Every user of one Docker shares its Compose project names. So if two users
-each have a stack folder named `media`, both stacks are the one project
-`media`. Then `holo docker up` or `down` of one stack can stop or remove
-the containers of the other.
+Every user on one Docker host shares the same Compose project names. If two
+users each have a stack folder named `media`, both stacks use the `media`
+project. Running `holo docker up` or `down` on one stack can then stop or
+remove the containers of the other.
 
-Before `holo docker up`, `holo docker down` and `holo docker access` change
-Docker, holo lists the containers of the stack's Compose project. Each
+Before `holo docker up`, `holo docker down`, and `holo docker access` change
+Docker, holo lists the containers of the stack Compose project. Each
 container has a label with the folder that it comes from. If a label names
 a folder outside the stack folder, or a folder that holo cannot read, holo
 refuses the stack. The error names the project and that folder, and holo
 changes nothing in Docker for the stack. A container with no folder label,
-or with a folder that no longer exists, does not count. So a stack that
-you moved still deploys.
+or with a folder that no longer exists, does not count. A stack that you
+moved still deploys.
 
 To fix the clash, do one of these:
 
-- Give your stack another folder name. Run `holo stack rm <name>`, move the
-  folder, then run `holo stack add <new path>`.
+- Give your stack another folder name. Run `holo stack rm <name>`. Move the
+  folder. Then run `holo stack add <new path>`.
 - Set `name:` in the `compose.yml` of the stack folder. Compose then uses
   that project name.
 - If the other folder is an old copy of your stack, run
   `docker compose -p <project> down` first.
 
 A host has one infra stack, so only one user keeps it. Another name does
-not help for `infra`, because its containers and networks have fixed
-names. Unregister your copy with `holo stack rm infra`, or stop an old copy
-with `docker compose -p infra down`.
+not help for `infra`, because its containers and networks use fixed names.
+Unregister your copy with `holo stack rm infra`, or stop an old copy with
+`docker compose -p infra down`.
 
 ## The infra stack
 
-The stack named `infra` holds the services for the whole host: the services
-from the `dockflare`, `caddy` and `autoheal` templates, with their helpers,
-such as the socket proxies, Redis and cloudflared. Each runs once on the
-host, and serves every stack.
+The stack named `infra` holds the services for the whole host. These come
+from the `dockflare`, `caddy`, and `autoheal` templates, together with their
+helper containers (such as the socket proxies, Redis, and cloudflared). Each
+runs once on the host and serves every stack.
 
 - `holo docker new <name> --template <template>` puts the service in
-  `infra`. If `infra` is not registered, holo makes `<stacks_dir>/infra` and
-  registers it, as `holo stack new infra` does. holo refuses an address that
-  names another stack.
+  `infra`. If `infra` is not registered, holo creates `<stacks_dir>/infra`
+  and registers it, as `holo stack new infra` does. holo refuses an address
+  that names another stack.
 - A host has one service of each of these templates. holo refuses a second
-  one, also while the first one is disabled.
+  one, even when the first one is disabled.
 - `holo docker up` runs `infra` first, so the tunnel and the proxy run
   before the apps that use them. `holo docker down` stops it last.
 - `holo docker up` and `holo docker access` refuse a stack other than
@@ -172,16 +172,15 @@ mean it.
 ## Adopt a stack that you already have
 
 A stack that already uses this layout needs no changes, other than
-preferences that match it. For example, its containers share a network
-named `edge` that exists already. Then run
-`holo config set docker_network edge`, and holo uses that network instead of
-`holo`.
+preferences that match it. For example, if its containers already share a
+network named `edge`, run `holo config set docker_network edge`. holo then
+uses that network instead of `holo`.
 
 - The Compose project name still comes from the stack folder.
 - The variables in `.env` keep working, because holo only adds `HOLO_*`
-  variables and the ones that you store with `holo env`.
-- With the default `data_dir` of `/opt`, holo prepares the bind mounts under
-  `/opt` as before.
+  preferences and key settings from `holo env`.
+- With the default `data_dir` of `/opt`, holo prepares the bind mounts
+  (host folders shared with containers) under `/opt` as before.
 
 Register the stack with `holo stack add`. Then run `holo docker config` to
 see the result before `holo docker up`.
@@ -201,9 +200,9 @@ If the stack still has `core/` or `app/` folders from an older holo, see
   layout of an older holo. See
   [Upgrade notes](upgrade-notes.md#move-to-the-flat-layout-and-the-infra-stack).
 - If `holo docker up` refuses a stack because it holds a service from the
-  `dockflare`, `caddy` or `autoheal` template, move that service to `infra`.
+  `dockflare`, `caddy`, or `autoheal` template, move that service to `infra`.
   The error says how.
-- If `holo docker up`, `down` or `access` says that containers of another
+- If `holo docker up`, `down`, or `access` says that containers of another
   folder also use the Compose project, another folder uses the same
   project name. See [Shared hosts](#shared-hosts).
 - If `holo docker up` skips a new stack with a note, the stack has no
