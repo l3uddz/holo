@@ -94,6 +94,9 @@ Cargo workspace; run commands from the repository root.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
+- `docs/`: the user documentation, one plain Markdown page per topic, with
+  `docs/README.md` as the list of pages and the words holo uses. See
+  [Docs](#docs).
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
   calls them. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
@@ -122,7 +125,7 @@ crate only when a command or a shared concern needs one.
 Existing stacks in the flat layout (`<stack>/<service>/compose.yml`) must
 keep deploying the same way once their preferences match (for example
 `docker_network` set to the network they already use). Keep these stable, and
-change them only with a migration note in the README:
+change them only with a migration note in `docs/upgrade-notes.md`:
 
 - the stack layout, the `.holo-stack` marker, the `.disabled` marker of a
   service and of a stack root, the per-service `compose.local.yml` override, and include order (byte order by
@@ -178,6 +181,27 @@ holo runs. The specs follow the code, not the archived designs.
 - `openspec validate --all --strict` must pass whenever you change
   `openspec/`.
 
+## Docs
+
+`docs/` holds the user documentation. The specs hold the exact behaviour;
+a page says what the user does and what they see.
+
+- If you change behaviour that a page describes, update that page in the
+  same branch.
+- The README keeps what holo is, the example, install, one link for each
+  page, the roadmap, development and the license. Put reference text in a
+  page, not in the README.
+- Migration notes and history go only in `docs/upgrade-notes.md`.
+- Write in plain English: short sentences, active voice and present tense.
+  Put the condition before the instruction, and use one term for one thing.
+- Each page opens with what it helps you do. Then come the tasks, each with
+  the command and what you see, then the details, then "If something goes
+  wrong".
+- Define each term at its first use on a page, or link to "Words holo uses"
+  in `docs/README.md`.
+- Use documentation values only, such as `example.com` and `192.0.2.0/24`.
+- `mise run links` must pass: fix a link when you rename a heading.
+
 ## Logging and output
 
 Use `tracing`, with `holo_log`'s macros for each user-visible message:
@@ -211,7 +235,9 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
 
 - `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
   (`-D warnings`, pedantic and cargo groups, and cognitive complexity
-  below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`.
+  below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`,
+  and `mise run links`, an offline `lychee` check of the links and heading
+  anchors in `README.md`, `AGENTS.md` and `docs/`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
@@ -269,7 +295,8 @@ commit subject for a reader of the release notes.
   - The summary is a short imperative phrase without a trailing period. Keep
     the whole subject to 72 characters at most.
   - Mark a breaking change with `!` before the colon, and explain its impact
-    and migration in a `BREAKING CHANGE:` footer and in the README.
+    and migration in a `BREAKING CHANGE:` footer and in
+    `docs/upgrade-notes.md`.
 - Put the reason in the commit body. Reference only real issues, and keep
   closing keywords such as `Closes #<id>` out of commit messages.
 - Keep the default merge commit title (`Merge pull request #<id> from
