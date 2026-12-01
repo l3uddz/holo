@@ -141,6 +141,17 @@ After the apps, even after failure or interruption, holo SHALL run `btrfs proper
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo leaves it alone
 
+### Requirement: Backup helper errors
+
+When the backup helper fails an app, the warning and the manifest's `error` SHALL hold the helper's message without holo's log icons, and SHALL name the folder in the app, never the path inside the temporary snapshot. For an empty subvolume folder, the error SHALL say that the folder is a nested subvolume that the snapshot can't read, and to exclude it with a backup rule or `--exclude`.
+
+#### Scenario: Nested subvolume
+
+- **GIVEN** a usable snapshot and an empty subvolume folder at `/opt/plex/cache` that no rule excludes
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo warns `! app plex failed: the backup helper failed (exit status: 1): /opt/plex/cache is a nested subvolume, which the snapshot can't read; exclude it with a backup rule or --exclude`
+- **AND** the manifest's `error` for `plex` ends with the same text
+
 ### Requirement: App on its own subvolume
 
 When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path. If an exclusion matches that folder, holo SHALL archive the folder empty and continue backing up the app.

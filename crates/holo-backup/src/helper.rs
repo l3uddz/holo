@@ -126,9 +126,12 @@ impl<'a> Helper<'a> {
         Ok(command)
     }
 
+    /// Archives `source` into `path`. Errors name the app folder `shown`
+    /// in place of `source`, which may be inside a temporary snapshot.
     pub(crate) fn archive(
         &self,
         source: &Path,
+        shown: &Path,
         path: &Path,
         workers: u32,
         rules: &[manifest::Rule],
@@ -171,7 +174,7 @@ impl<'a> Helper<'a> {
             Ok::<_, anyhow::Error>((output?, received))
         })?;
         self.interrupt.check()?;
-        let stats = result(&output, bytes)?;
+        let stats = result(&output, bytes).map_err(|err| shown_at(&err, source, shown))?;
         Ok(Archived { sha256, stats })
     }
 
@@ -291,8 +294,29 @@ fn without_icon(line: &str) -> &str {
         .unwrap_or(line)
 }
 
+/// The helper's error with `source` replaced by the app folder `shown`.
+fn shown_at(err: &anyhow::Error, source: &Path, shown: &Path) -> anyhow::Error {
+    let message = format!("{err:#}");
+    match (source.to_str(), shown.to_str()) {
+        (Some(source), Some(shown)) if source != shown => {
+            anyhow::anyhow!(message.replace(source, shown))
+        }
+        _ => anyhow::anyhow!(message),
+    }
+}
+
+/// The helper's stderr without the icons that holo adds to each line.
+fn helper_message(stderr: &[u8]) -> String {
+    String::from_utf8_lossy(stderr)
+        .trim()
+        .lines()
+        .map(without_icon)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 fn require_success(output: &Output, operation: &str) -> Result<()> {
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stderr = helper_message(&output.stderr);
     if output.status.code() == Some(255)
         && stderr.contains("exec ")
         && stderr.contains("no such file or directory")
@@ -303,7 +327,7 @@ fn require_success(output: &Output, operation: &str) -> Result<()> {
         output.status.success(),
         "{operation} failed ({}): {}",
         output.status,
-        stderr.trim()
+        stderr
     );
     Ok(())
 }
@@ -328,4 +352,28 @@ pub(crate) fn sweep(config: &Config) -> Result<()> {
         proc::docker_output(config, ["kill", id])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_message_has_no_icons() {
+        assert_eq!(
+            helper_message("✗ first\n! second\nplain\n".as_bytes()),
+            "first\nsecond\nplain"
+        );
+    }
+
+    #[test]
+    fn errors_name_the_app_folder() {
+        let err = anyhow::anyhow!("failed: /opt/.holo-snapshot-1/plex/cache is bad");
+        let shown = shown_at(
+            &err,
+            Path::new("/opt/.holo-snapshot-1/plex"),
+            Path::new("/opt/plex"),
+        );
+        assert_eq!(shown.to_string(), "failed: /opt/plex/cache is bad");
+    }
 }

@@ -140,8 +140,9 @@ uses it for the apps that it contains. Apps on separate mounts or
 subvolumes use the stop-per-app mode. To back up an app with a subvolume
 deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
 holo saves the excluded folder empty. If the snapshot shows an empty
-subvolume folder that you have not excluded, holo fails that app and names
-the folder. If holo cannot use a snapshot, it reports the reason and stops
+subvolume folder that you have not excluded, holo fails that app. The
+error names the folder, such as `/srv/storage/apps/plex/cache is a nested subvolume`, and
+says to exclude it with a backup rule or `--exclude`. If holo cannot use a snapshot, it reports the reason and stops
 containers for each app.
 
 Before backup and restore, holo removes stale snapshots in `data_dir`. It
@@ -228,7 +229,9 @@ With no app addresses, restore writes the configuration and stacks first,
 then restores the app data.
 
 - Use `--config` for the configuration and stacks alone, or `--apps` for the
-  app data alone.
+  app data alone. An address also restores only app data, so
+  `holo restore latest media/plex` and `holo restore latest media/plex --apps`
+  do the same.
 - When the original stack was under the default `stacks_dir`, holo can map
   it to the new home folder.
 - A full restore uses `data_dir` from the restored configuration. If you

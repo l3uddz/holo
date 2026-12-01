@@ -409,7 +409,7 @@ fn archive(
 ) -> Result<Archive> {
     step!("archiving {} ({})", app.name, archive.mode);
     let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-    match helper.archive(source, &path, workers, &app.rules.exclude) {
+    match helper.archive(source, &app.source, &path, workers, &app.rules.exclude) {
         Ok(result) => {
             archive.sha256 = Some(result.sha256);
             archive.size = result.stats.bytes;

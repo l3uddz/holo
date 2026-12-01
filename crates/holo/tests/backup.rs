@@ -1100,6 +1100,26 @@ fn restore(fx: &Fixture) -> Command {
 }
 
 #[test]
+fn restore_of_an_address_accepts_apps_and_refuses_config() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "changed after backup");
+    restore(&fx)
+        .args(["media/alpha", "--apps"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("old data is in"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+    restore(&fx)
+        .args(["media/alpha", "--config"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("cannot be used with"));
+}
+
+#[test]
 fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
     let fx = backed_up();
     fx.write("data/alpha/data", "changed after backup");
@@ -1912,12 +1932,37 @@ fn an_empty_subvolume_placeholder_fails_only_its_app() {
     let fx = stop_fixture();
     fx.app("beta");
     fs::create_dir(fx.path("data/alpha/placeholder")).unwrap();
-    fx.create()
+    let out = fx
+        .create()
         .env("HOLO_TEST_SNAPSHOT", "1")
         .env("FAKE_DOCKER_PLACEHOLDER", "alpha")
         .assert()
-        .code(1)
-        .stderr(predicate::str::contains("empty subvolume placeholder"));
+        .code(1);
+    // The error names the app folder, not the temporary snapshot, says what
+    // to do, and carries no icon of the helper's.
+    let error = format!(
+        "{} is a nested subvolume, which the snapshot can't read; exclude it with a \
+         backup rule or --exclude",
+        fx.path("data/alpha/placeholder").display()
+    );
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
+    let line = stderr
+        .lines()
+        .find(|line| line.starts_with("! app alpha failed: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    assert!(
+        line.ends_with(&format!("(exit status: 1): {error}")),
+        "{line}"
+    );
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(
+        manifest.contains(&format!("(exit status: 1): {error}\"")),
+        "{manifest}"
+    );
+    assert!(
+        !manifest.contains('✗') && !manifest.contains(".holo-snapshot-"),
+        "{manifest}"
+    );
     assert!(
         fx.log()
             .lines()
