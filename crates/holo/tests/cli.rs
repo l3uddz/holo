@@ -24,6 +24,7 @@ use tempfile::TempDir;
 /// secret, a diagnostic quoting it, and one bind mount inside and one
 /// outside the data directory. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
+/// With `terminate-listing`, it sends SIGTERM to holo during service listing.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -37,7 +38,12 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull") echo Pulled ;;
-  *"config --services"*) printf 'cloudflared\nredis\n' ;;
+  *"config --services"*)
+    if [ -e "$HOLO_TEST_DIR/terminate-listing" ]; then
+      kill -s TERM "$PPID"
+      exit 1
+    fi
+    printf 'cloudflared\nredis\n' ;;
   *"config --format json"*)
     printf '{"name":"stack","services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
@@ -56,6 +62,8 @@ esac
 
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
+/// If the command includes the labels file, it uses
+/// `resolved-with-labels.json` when that fixture exists.
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
 /// it lists no containers of the project for the image step, and the
 /// folder listing as [`FAKE_DOCKER`] does.
@@ -71,6 +79,12 @@ case "$*" in
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
+  *" -f .compose.auto.labels.yml "*"config --format json"*)
+    if [ -e "$HOLO_TEST_DIR/resolved-with-labels.json" ]; then
+      cat "$HOLO_TEST_DIR/resolved-with-labels.json"
+    else
+      cat "$HOLO_TEST_DIR/resolved.json"
+    fi ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
 esac
 "#;
@@ -1277,21 +1291,31 @@ fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
     for command in ["up", "down"] {
         let fx = Fixture::new();
         fx.other_folder();
-        fx.holo().args(["docker", command]).assert().failure();
+        let folder_clash = || predicate::str::contains("also use the Compose project stack");
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .failure()
+            .stderr(folder_clash());
         for file in GENERATED {
             assert!(!fx.path(file).exists(), "{command}: {file}");
         }
-        for file in GENERATED {
-            fx.write(file, &format!("# old {file}\n"));
+        let previous = GENERATED.map(|file| [b"\xff\n", file.as_bytes()].concat());
+        for (file, bytes) in GENERATED.into_iter().zip(&previous) {
+            fs::write(fx.path(file), bytes).unwrap();
         }
-        fx.holo().args(["docker", command]).assert().failure();
-        for file in GENERATED {
-            assert_eq!(fx.read(file), format!("# old {file}\n"), "{command}");
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .failure()
+            .stderr(folder_clash());
+        for (file, bytes) in GENERATED.into_iter().zip(previous) {
+            assert_eq!(fs::read(fx.path(file)).unwrap(), bytes, "{command}: {file}");
         }
         // Without the clash, the command writes them.
         fs::remove_file(fx.path("project-containers")).unwrap();
         fx.holo().args(["docker", command]).assert().success();
-        assert_ne!(fx.read(GENERATED[0]), format!("# old {}\n", GENERATED[0]));
+        assert!(fx.read(GENERATED[0]).contains("./redis/compose.yml"));
     }
 }
 
@@ -1928,6 +1952,10 @@ fn docker_up_fails_without_creating_a_network_when_docker_is_unreachable() {
 #[test]
 fn docker_labels_every_service_with_the_stack_name() {
     let fx = Fixture::new();
+    fx.write(
+        GENERATED[1],
+        "services:\n  removed:\n    labels:\n      holo.managed: \"true\"\n",
+    );
     fx.holo().args(["docker", "config"]).assert().success();
     let labels = fx.read("stack/.compose.auto.labels.yml");
     for service in ["cloudflared", "redis"] {
@@ -1946,6 +1974,12 @@ fn docker_labels_every_service_with_the_stack_name() {
         2,
         "{labels}"
     );
+    assert!(!labels.contains("removed"), "{labels}");
+    let log = fx.read("docker.log");
+    assert!(
+        log.contains("compose -f .compose.auto.yml --profile * config --services\n"),
+        "{log}"
+    );
 }
 
 /// A fixture whose fake `docker` resolves `services`, with `autoheal_label`
@@ -1963,6 +1997,12 @@ fn autoheal_fixture(services: &str) -> Fixture {
 #[test]
 fn docker_labels_every_service_for_autoheal() {
     let fx = autoheal_fixture(r#"{"redis":{"labels":{"other":"x"}},"web":{}}"#);
+    fx.holo().args(["docker", "config"]).assert().success();
+    fx.write("docker.log", "");
+    fx.write(
+        "resolved-with-labels.json",
+        r#"{"name":"stack","services":{"redis":{"labels":{"autoheal":"true","other":"x"}},"web":{"labels":{"autoheal":"true"}}}}"#,
+    );
     fx.holo().args(["docker", "config"]).assert().success();
     let labels = fx.read("stack/.compose.auto.labels.yml");
     assert_eq!(
@@ -2019,10 +2059,50 @@ fn docker_skips_labels_when_services_cannot_be_listed() {
         .success()
         .stderr(predicate::str::contains("not labelling containers"));
     assert!(!fx.path("stack/.compose.auto.labels.yml").exists());
+    let log = fx.read("docker.log");
     assert!(
-        fx.read("docker.log")
-            .ends_with("compose -f .compose.auto.yml down --remove-orphans\n")
+        log.contains(
+            "compose -f .compose.auto.yml --profile * config --services\n\
+             compose -f .compose.auto.yml config --services\n"
+        ),
+        "{log}"
     );
+    assert!(
+        log.ends_with("compose -f .compose.auto.yml down --remove-orphans\n"),
+        "{log}"
+    );
+}
+
+#[test]
+fn docker_removes_the_labels_file_when_no_services_are_listed() {
+    let fx = autoheal_fixture("{}");
+    fx.write(GENERATED[1], "stale");
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert!(!fx.path(GENERATED[1]).exists());
+}
+
+#[test]
+fn docker_keeps_the_labels_file_when_a_signal_stops_service_listing() {
+    let fx = Fixture::new();
+    let old = [0xff, b'\n'];
+    fs::write(fx.path(GENERATED[1]), old).unwrap();
+    fx.write("terminate-listing", "");
+
+    let out = fx.holo().args(["docker", "config"]).output().unwrap();
+
+    assert_eq!(
+        out.status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw()),
+        "{out:?}"
+    );
+    let log = fx.read("docker.log");
+    assert!(
+        log.ends_with("compose -f .compose.auto.yml --profile * config --services\n"),
+        "{log}"
+    );
+    assert_eq!(fs::read(fx.path(GENERATED[1])).unwrap(), old);
 }
 
 #[test]
