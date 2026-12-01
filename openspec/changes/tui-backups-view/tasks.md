@@ -4,7 +4,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 1. Shared backup summaries
 
-- [ ] 1.1 Add `crates/holo-backup/src/overview.rs` as in the design: `local_runs`, `remote_runs` (quiet `rclone lsf` without the signal tracker, stderr captured, filter variables removed), `schedule` and `size`. Make `verify::ls`, the remote listing of `holo backup ls --remote` and `holo backup schedule show` print from it, with unchanged output. Unit tests: an unreadable manifest gives `unreadable`, the merge-free remote parse, the schedule result mapping. The existing end-to-end tests in `crates/holo/tests/backup.rs` must pass unchanged. Add one end-to-end check that `remote_runs` keeps rclone's stderr off the terminal if a CLI path can show it; otherwise a unit test of the quiet command (stderr piped, filter variables removed). Commit: `refactor(backup): share run, remote and schedule summaries`.
+- [x] 1.1 Add `crates/holo-backup/src/overview.rs` as in the design: `local_runs`, `remote_runs` (quiet `rclone lsf` without the signal tracker, stderr captured, filter variables removed), `schedule` and `size`. Make `verify::ls`, the remote listing of `holo backup ls --remote` and `holo backup schedule show` print from it, with unchanged output. Unit tests: an unreadable manifest gives `unreadable`, the merge-free remote parse, the schedule result mapping. The existing end-to-end tests in `crates/holo/tests/backup.rs` must pass unchanged. Add one end-to-end check that `remote_runs` keeps rclone's stderr off the terminal if a CLI path can show it; otherwise a unit test of the quiet command (stderr piped, filter variables removed). Commit: `refactor(backup): share run, remote and schedule summaries`.
 
 ## 2. Backups view
 

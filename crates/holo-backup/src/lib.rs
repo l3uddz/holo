@@ -6,6 +6,7 @@ mod config_archive;
 mod extract;
 mod helper;
 mod manifest;
+pub mod overview;
 mod proc;
 mod rclone;
 mod remote;

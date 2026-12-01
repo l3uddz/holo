@@ -12,6 +12,7 @@ use holo_log::{done, note, step};
 use tracing::warn;
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
+use crate::overview::{RemoteRun as RunSummary, size};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
 use crate::{rclone, run, verify};
@@ -58,20 +59,7 @@ impl<'a> Remote<'a> {
     }
 
     fn runs(&self) -> Result<Runs> {
-        let listing = list(self.interrupt, &self.root)?;
-        let mut runs = Runs::new();
-        for line in listing.lines() {
-            let (path, size) = listing_entry(line)?;
-            let (name, relative) = path.split_once('/').unwrap_or((path, ""));
-            if !is_timestamp(name.as_bytes()) || (relative.is_empty() && size.is_some()) {
-                continue;
-            }
-            let run = runs.entry(name.to_owned()).or_default();
-            if let Some(size) = size {
-                add_file(&mut run.files, relative, size)?;
-            }
-        }
-        Ok(runs)
+        parse_runs(&list(self.interrupt, &self.root)?)
     }
 
     fn checked_listing<T>(&self, listing: Result<T>) -> Result<Option<T>> {
@@ -90,19 +78,13 @@ impl<'a> Remote<'a> {
             return Ok(ExitCode::FAILURE);
         };
         let mut stdout = io::stdout().lock();
-        for (name, run) in runs.iter().rev() {
-            let status = if run.uploaded() {
-                "uploaded"
-            } else {
-                "incomplete"
-            };
-            writeln!(stdout, "{name}  {status}  {}", verify::size(run.size()))?;
+        let mut total = 0_u64;
+        let count = runs.len();
+        for run in summaries(runs) {
+            writeln!(stdout, "{}  {}  {}", run.name, run.state(), size(run.bytes))?;
+            total = total.saturating_add(run.bytes);
         }
-        let total = runs
-            .values()
-            .map(RemoteRun::size)
-            .fold(0, u64::saturating_add);
-        verify::write_total(&mut stdout, runs.len(), total)?;
+        verify::write_total(&mut stdout, count, total)?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -321,7 +303,40 @@ pub(crate) fn maintain(
 }
 
 fn list(interrupt: &Interrupt, path: &str) -> Result<String> {
-    rclone::run(interrupt, "lsf", [path, "-R", "--format", "ps"])
+    rclone::run(interrupt, "lsf", list_args(path))
+}
+
+fn list_args(path: &str) -> [&str; 4] {
+    [path, "-R", "--format", "ps"]
+}
+
+pub(crate) fn quiet_runs(path: &str) -> Result<Vec<RunSummary>> {
+    let listing = rclone::quiet_list(list_args(path))?;
+    Ok(summaries(parse_runs(&listing)?).collect())
+}
+
+fn parse_runs(listing: &str) -> Result<Runs> {
+    let mut runs = Runs::new();
+    for line in listing.lines() {
+        let (path, size) = listing_entry(line)?;
+        let (name, relative) = path.split_once('/').unwrap_or((path, ""));
+        if !is_timestamp(name.as_bytes()) || (relative.is_empty() && size.is_some()) {
+            continue;
+        }
+        let run = runs.entry(name.to_owned()).or_default();
+        if let Some(size) = size {
+            add_file(&mut run.files, relative, size)?;
+        }
+    }
+    Ok(runs)
+}
+
+fn summaries(runs: Runs) -> impl Iterator<Item = RunSummary> {
+    runs.into_iter().rev().map(|(name, run)| RunSummary {
+        name,
+        uploaded: run.uploaded(),
+        bytes: run.size(),
+    })
 }
 
 fn listing_entry(line: &str) -> Result<(&str, Option<u64>)> {
@@ -497,5 +512,26 @@ mod tests {
             ("notes;x", Some(u64::MAX))
         );
         assert!(listing_entry("no size").is_err());
+    }
+
+    #[test]
+    fn remote_summaries_count_run_files_and_mark_uploaded_runs() {
+        let listing = "20261101T030000Z/;-1\n\
+                       20261101T030000Z/holo.tar.zst;128\n\
+                       20261201T030000Z/;-1\n\
+                       20261201T030000Z/manifest.toml;64\n\
+                       20261201T030000Z/apps/alpha.tar.zst;512\n\
+                       20261202T030000Z;12\n\
+                       other/manifest.toml;1024\n";
+        let runs: Vec<_> = summaries(parse_runs(listing).unwrap())
+            .map(|run| (run.state(), run.name, run.bytes))
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                ("uploaded", "20261201T030000Z".into(), 576),
+                ("incomplete", "20261101T030000Z".into(), 128),
+            ]
+        );
     }
 }
