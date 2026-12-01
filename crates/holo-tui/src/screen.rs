@@ -240,7 +240,7 @@ fn draw_services(
     let block = style.theme.pane(style.focused).title(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
-    let table_area = match &stack.issue {
+    let table_bounds = match &stack.issue {
         Some(StackIssue::Missing(error) | StackIssue::Unreadable(error)) => {
             let [notice, table] =
                 Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
@@ -248,6 +248,11 @@ fn draw_services(
             table
         }
         None => inner,
+    };
+    // Keep one blank cell before the border even when Fill columns use all available space.
+    let table_area = Rect {
+        width: table_bounds.width.saturating_sub(1),
+        ..table_bounds
     };
     let columns = Columns::new(frame.area().width, table_area.width, &stack.rows, &style);
     frame.render_stateful_widget(
@@ -261,7 +266,7 @@ fn draw_services(
         state,
     );
     let [_, content] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table_area);
+        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table_bounds);
     PaneArea {
         bounds: area,
         content,
@@ -573,8 +578,8 @@ mod tests {
         assert!(wide.contains("autoheal-socket-proxy"), "{wide}");
         assert!(wide.contains("direct plex.example.com"), "{wide}");
         for (width, name, route) in [
-            (100, "autoheal-socket-pro…", "direct plex.example.…"),
-            (80, "autoheal-socket-…", "direct plex.examp…"),
+            (100, "autoheal-socket-pro…", "direct plex.example…"),
+            (80, "autoheal-socket-…", "direct plex.exam…"),
         ] {
             let screen = screen_text(&render(&mut app, width, 30, Theme::plain()));
             for text in [name, route, "enabled local", "● healthy"] {
@@ -611,29 +616,59 @@ mod tests {
     }
 
     #[test]
+    fn services_table_leaves_a_gap_before_the_right_border() {
+        // Issue #158. Use status text that can reach the edge in both layouts.
+        let mut app = infra_app();
+        let dockflare = &mut app.view.as_mut().unwrap().stacks[0].rows[2];
+        let directory = dockflare.directory.as_mut().unwrap();
+        directory.template.as_mut().unwrap().edited = true;
+        let containers = dockflare.containers.as_mut().unwrap();
+        containers.state = ContainerState::Unhealthy;
+        containers.total = 2;
+
+        for width in [60, 79, 80, 100, 120, 160] {
+            let buffer = render(&mut app, width, 40, Theme::plain());
+            let pane = &app.pane_areas.services;
+            let gap = pane.bounds.right() - 2;
+            let header = pane.content.y - 1;
+            let end = pane.content.y + u16::try_from(pane.row_count).unwrap();
+            for y in header..end {
+                assert_eq!(
+                    buffer[(gap, y)].symbol(),
+                    " ",
+                    "Terminal width {width}, row {y}\n{}",
+                    screen_text(&buffer)
+                );
+            }
+        }
+    }
+
+    #[test]
     fn infra_table_marks_only_the_cells_that_do_not_fit() {
         // Regression for #124, where multiple Dockflare names had the same prefix.
         let mut app = infra_app();
-        let shortened = [
+        let mut at_100 = INFRA_NAMES;
+        at_100[5] = "dockflare-socket-pro…";
+        let at_80 = [
             "autoheal",
-            "autoheal-socket-pr…",
+            "autoheal-socket-p…",
             "dockflare",
-            "dockflare-cloudfla…",
+            "dockflare-cloudfl…",
             "dockflare-redis",
-            "dockflare-socket-p…",
+            "dockflare-socket-…",
         ];
         let narrow = [
             "autoheal",
-            "autoheal-…",
+            "autoheal…",
             "dockflare",
-            "dockflare…",
-            "dockflare…",
-            "dockflare…",
+            "dockflar…",
+            "dockflar…",
+            "dockflar…",
         ];
         for (width, names, route, template) in [
             (120, INFRA_NAMES, Some("tunnel dockflare.example.com"), true),
-            (100, INFRA_NAMES, Some("tunnel dockflare.example.…"), true),
-            (80, shortened, Some("tunnel dockflare.exam…"), false),
+            (100, at_100, Some("tunnel dockflare.example.…"), true),
+            (80, at_80, Some("tunnel dockflare.exam…"), false),
             (60, narrow, None, false),
         ] {
             let screen = screen_text(&render(&mut app, width, 24, Theme::plain()));

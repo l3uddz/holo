@@ -616,13 +616,17 @@ fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
 fn tui_shows_the_infra_helper_and_route_at_120_columns() {
     let fx = Fixture::unregistered().with_bin("ingress");
     fx.write("infra/dockflare/compose.yml", "services: {}\n");
-    fx.write("holo-check-12345/example/compose.yml", "services: {}\n");
+    fx.write(
+        "holo-check-1234567890/example/compose.yml",
+        "services: {}\n",
+    );
     fx.register("infra");
-    fx.register("holo-check-12345");
+    fx.register("holo-check-1234567890");
     fx.write(
         "controllers",
         concat!(
             "infra\tdockflare-socket-proxy\trunning\tUp (healthy)\t\t\t\t\n",
+            "infra\tdockflare-cloudflared\trunning\tUp (healthy)\t\t\t\t\n",
             "infra\tdockflare\trunning\tUp (healthy)\t\t\ttrue\tdockflare.example.com\n",
         ),
     );
@@ -633,6 +637,7 @@ fn tui_shows_the_infra_helper_and_route_at_120_columns() {
     let deadline = Instant::now() + CHILD_TIMEOUT;
     let output = read_pty_until(&mut master, b"dockflare-socket-proxy", deadline);
     let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("dockflare-cloudflared"), "{output}");
     assert!(output.contains("tunnel dockflare.example.com"), "{output}");
 
     master.write_all(b"q").unwrap();

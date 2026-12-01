@@ -55,7 +55,7 @@ that a service starts. It has no folder of its own.
 
 If the terminal is narrower than 100 columns, holo hides the TEMPLATE
 column. If the terminal is narrower than 80 columns, holo hides the ROUTE
-column too.
+column too. The table leaves a blank cell before the right border.
 
 When ROUTE is visible, SERVICE and ROUTE share space based on the longest
 text in each column, including the headings. SERVICE gets at least two
