@@ -143,7 +143,7 @@ When an app's folder is a mount point or a subvolume root of its own, holo SHALL
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. A container binding all of `data_dir` or a parent SHALL get one warning per run and stay running. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
+Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. A writable bind of all of `data_dir` or a parent SHALL get one warning per container per run when the container has no writable bind in the app folder. This broad bind alone SHALL leave the container running. A read-only broad bind SHALL get no warning. A writable bind in the app folder SHALL follow the normal stop rules even when the container also has a broad bind. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
 #### Scenario: Stop and start
 

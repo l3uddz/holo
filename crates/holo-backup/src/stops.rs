@@ -155,17 +155,25 @@ impl Container {
         warned: &mut BTreeSet<String>,
     ) -> Result<Choice> {
         let mut affected = false;
+        let mut broad = None;
         for mount in self.2.iter().filter(|mount| mount.kind == "bind") {
+            if !restore && !mount.writable {
+                continue;
+            }
             let source = crate::rules::bind_source(&mount.source, data)?;
             if !restore && data.starts_with(source.as_ref()) {
-                self.warn_broad(&source, warned);
-                return Ok(Choice::Ignore);
+                broad.get_or_insert(source);
+            } else {
+                affected |= source.starts_with(app);
             }
-            affected |= source.starts_with(app) && (restore || mount.writable);
         }
-        Ok(if !affected {
-            Choice::Ignore
-        } else if restore || self.4.as_deref() != Some("false") {
+        if !affected {
+            if let Some(source) = broad {
+                self.warn_broad(&source, warned);
+            }
+            return Ok(Choice::Ignore);
+        }
+        Ok(if restore || self.4.as_deref() != Some("false") {
             Choice::Stop
         } else {
             Choice::Keep

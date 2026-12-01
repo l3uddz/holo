@@ -145,7 +145,11 @@ folder. A bind mount makes a host path visible in a container.
 Some containers share the network of another container, the provider.
 holo stops those containers first. It starts them again after the provider.
 
-A container that mounts all of `data_dir` stays running.
+If a container has a writable bind of all of `data_dir` or a parent
+folder, holo warns once and keeps it running for apps where it has no
+writable bind inside the app folder. A read-only broad bind gives no
+warning. If the container has a writable bind into the app folder, holo
+follows the usual stop rules for that app.
 
 ### Live mode
 

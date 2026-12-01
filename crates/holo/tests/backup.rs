@@ -573,6 +573,44 @@ fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
 }
 
 #[test]
+fn writable_app_binds_take_priority_over_broad_binds() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("running", "aa\nbb\ncc\n");
+    fx.write(
+        "inspected",
+        &format!(
+            concat!(
+                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null"#,
+                "\n",
+                r#""bb" "/reader-writer" [{{"Type":"bind","Source":"/","RW":false}},"#,
+                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null"#,
+                "\n",
+                r#""cc" "/broad-writer" [{{"Type":"bind","Source":"{app}","RW":true}},"#,
+                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null"#,
+                "\n",
+            ),
+            app = fx.path("data/alpha").display(),
+            data = fx.path("data").display(),
+        ),
+    );
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("binds all of data_dir").not());
+    let log = fx.log();
+    assert!(!log.contains("stop aa\n"), "{log}");
+    assert!(
+        log.contains("stop bb\n") && log.contains("start bb\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("stop cc\n") && log.contains("start cc\n"),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_failed_helper_still_restarts_the_containers() {
     let fx = stop_fixture();
     fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
