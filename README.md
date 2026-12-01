@@ -1304,6 +1304,15 @@ you run `holo docker down <name>`. Without stack names, `holo docker up` and
 enabled state. `holo stack enable <name>` brings the stack back, and
 `holo stack ls` shows each stack as `enabled` or `disabled`.
 
+**Shared hosts.** Everyone on one Docker shares its Compose project names, so
+two users' stack folders named `media` are one project. Before `up` and
+`down` change anything, holo checks the project's containers and refuses
+when one comes from another folder, naming it. Give your stack another
+folder name (`holo stack rm`, move the folder, `holo stack add`), or set
+`name:` in its `compose.yml`. If the other folder is an old copy of your
+stack, run `docker compose -p <project> down` first. A host has one infra
+stack, so only one user keeps it.
+
 ### The infra stack
 
 The stack named `infra` holds the host-wide services: the ones from the
