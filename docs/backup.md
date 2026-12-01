@@ -196,6 +196,11 @@ scheduled run's log, use `journalctl --user -u holo-backup`.
 If you move the holo binary, set the schedule again from the new location.
 The timer's service stores the path to the binary.
 
+The service gets only `PATH` and `HOLO_CONFIG` from the shell where you set
+the schedule. If rclone or Docker needs another variable, such as
+`RCLONE_CONFIG` or `DOCKER_HOST`, keep it in that tool's own configuration
+file instead. A scheduled run does not see variables of your shell.
+
 ## Backup modes
 
 holo backs up each app in one of three modes:
@@ -395,3 +400,26 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with
   the `btrfs` commands that holo prints. Then run the command again.
+- If holo warns `kept <n> local run(s) not on the remote`, uploads failed.
+  Read the warnings above it, fix the remote, and run `holo backup upload`.
+  holo keeps these runs so that it never deletes the only copy.
+- If holo warns `cannot list backup remote`, check the remote with
+  `rclone lsf <backup_remote>`. holo deletes no run until the listing works.
+- If holo says that rclone is missing, install rclone, or run
+  `holo config unset backup_remote` to stop the uploads.
+- If holo warns `cannot read remote run <name>`, that remote folder has a
+  damaged `manifest.toml`. holo never deletes it. Remove the folder with
+  `rclone purge` if you do not need it.
+- If `holo backup ls --remote` shows a run as `incomplete`, an upload or a
+  removal stopped half way. holo never deletes such a folder. A later
+  upload of the same local run completes it. Otherwise remove it with
+  `rclone purge`.
+- If `holo backup schedule` says that holo did not write a unit file,
+  another tool owns `holo-backup.service` or `holo-backup.timer`. Move that
+  file away. Then set the schedule again.
+- If `holo backup schedule` says that scheduled backups need a systemd user
+  session, log in to the host as that user, or run the command in a session
+  that has `XDG_RUNTIME_DIR` set. On a host without systemd, run
+  `holo backup create` from another scheduler.
+- If `holo backup schedule show` shows `failed`, read the log with
+  `journalctl --user -u holo-backup`.
