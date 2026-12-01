@@ -84,11 +84,11 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
         (true, true) => {
             " ↑↓ move  tab pane  b stacks  r refresh  c create  u upload  v verify  d download  : commands  ? help  q quit"
         }
-        (true, false) => " ↑↓ move  tab pane  b stacks  r refresh  ? help  q quit",
+        (true, false) => " ↑↓ move  tab pane  b stacks  : commands  ? help  q quit",
         (false, true) => {
             " ↑↓ move  tab pane  b backups  space toggle  c validate  u up  d down  v updates  : commands  ? help  q quit"
         }
-        (false, false) => " ↑↓ move  tab pane  b backups  space  : cmds  ? help  q quit",
+        (false, false) => " ↑↓ move  tab pane  b backups  : commands  ? help  q quit",
     };
     let text = app
         .hint

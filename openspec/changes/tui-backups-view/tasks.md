@@ -13,5 +13,5 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 3. Docs and checks
 
-- [ ] 3.1 Add "Backups view" to `docs/tui.md` (what it shows, the keys, when the remote list runs) and list `b` in the keys table. Update `AGENTS.md`: `overview.rs` in `holo-backup`, `backups.rs` in `holo-tui`, and that `holo-tui` uses `holo-backup`. Verify with `mise run links`. Commit: `docs(tui): describe the backups view`.
-- [ ] 3.2 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
+- [x] 3.1 Add "Backups view" to `docs/tui.md` (what it shows, the keys, when the remote list runs) and list `b` in the keys table. Update `AGENTS.md`: `overview.rs` in `holo-backup`, `backups.rs` in `holo-tui`, and that `holo-tui` uses `holo-backup`. Verify with `mise run links`. Commit: `docs(tui): describe the backups view`.
+- [x] 3.2 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.

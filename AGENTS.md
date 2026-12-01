@@ -69,7 +69,9 @@ Cargo workspace; run commands from the repository root.
   `extract.rs` unpacks app data and exchanges folders.
   `config_archive.rs` saves and restores host preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
-  `verify.rs` lists and verifies runs. `restore.rs` checks and applies a restore.
+  `overview.rs` reads local runs, remote runs and the schedule without
+  printing. `verify.rs` lists and verifies runs. `restore.rs` checks and
+  applies a restore.
   `retention.rs` decides which runs to keep, upload and remove.
   `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
   uploads, downloads and removes runs on the backup remote.
@@ -95,8 +97,10 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
-- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
-  gets the overview in the background. `state.rs` handles keys and selection.
+- `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
+  `refresh.rs` reloads configuration and reads the stacks, local backup runs
+  and schedule in the background. `backups.rs` keeps the backup rows and
+  lists the remote on request. `state.rs` handles keys and selection.
   `palette.rs` reads the CLI tree, and `form.rs` turns field values into
   arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
   and `theme.rs` holds the styles. `action.rs` chooses where commands run
