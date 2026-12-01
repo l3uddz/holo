@@ -496,7 +496,7 @@ The dry run SHALL give the free space of `backup_dir` in binary units with one d
 
 ### Requirement: Local retention
 
-After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing. A dry run SHALL delete nothing.
+After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing.
 
 #### Scenario: Old runs removed
 
@@ -521,6 +521,16 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 - **GIVEN** `backup_dir` holds a folder `keep-me` and a file `notes.txt`
 - **WHEN** retention runs
 - **THEN** holo leaves both in place
+
+### Requirement: Local retention in the dry run
+
+A dry run SHALL list the local removals for a healthy new run and SHALL delete nothing. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command.
+
+#### Scenario: Preview local removals with a remote set
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and there is one older healthy local run of this host
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo names the older run as a local removal if the remote listing and uploads succeed, runs no rclone command, and leaves the older run in place
 
 ### Requirement: Runs that are not on the remote stay
 
@@ -562,11 +572,11 @@ When holo cannot delete a run, it SHALL warn with the run and the error, go on w
 
 ### Requirement: Progress line
 
-During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), the speed over about the last ten seconds, and `about <time> left` when the total and the speed are known. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
+During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), and the speed over about the last ten seconds. When the total is known and the speed covers at least three seconds of samples, it SHALL show `about <time> left` if at least one whole second remains. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
 
 #### Scenario: Known total
 
-- **GIVEN** an archive of 38.2 GiB, of which holo has handled 12.4 GiB at 480 MiB/s
+- **GIVEN** an archive of 38.2 GiB, of which holo has handled 12.4 GiB at 480 MiB/s measured over at least three seconds
 - **WHEN** the progress line updates
 - **THEN** it reads `12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:54 left`
 
@@ -586,7 +596,7 @@ During a long step, holo SHALL show progress. It gives the bytes done, ` of <tot
 
 ### Requirement: Progress on a terminal and in logs
 
-On a terminal, holo SHALL update one line for the oldest running step at most five times a second and clear it when all steps end. Holo SHALL erase and redraw it around other log lines. Without a terminal, holo SHALL log a detail line for each step every 30 seconds, starting 30 seconds after that step starts. While steps overlap, each progress line SHALL start with the app or run name followed by `: `.
+On a terminal, holo SHALL update one line for the oldest running step at most five times a second and clear it when all steps end. Holo SHALL erase and redraw it around other log lines. Without a terminal, holo SHALL log a detail line for each step every 30 seconds, starting 30 seconds after that step starts. While steps overlap, each progress line SHALL start with the app or run name followed by `: `. When only one step remains, the terminal SHALL drop the label before it redraws that step.
 
 #### Scenario: Scheduled run
 
@@ -615,6 +625,12 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 - **GIVEN** an earlier healthy run in `backup_dir`
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints the estimated size of the run next to the free space of `backup_dir`
+
+#### Scenario: Disk too small in a dry run
+
+- **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
+- **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
+- **THEN** holo warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
 
 ### Requirement: Archive progress
 

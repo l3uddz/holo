@@ -181,13 +181,19 @@ holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` a
 
 ### Requirement: rclone failure message
 
-When an rclone command fails, holo SHALL report the first error message, which names the cause, and point to `-v` when rclone logged other errors. Without an error message, it SHALL report the last message of any level.
+When an rclone command fails, holo SHALL report the first error message, which names the cause. When rclone logs other errors and holo has yet to show them, holo SHALL point to `-v`. Without an error message, holo SHALL report the last message of any level.
 
 #### Scenario: A failed rclone command
 
 - **GIVEN** rclone logs a failed folder creation, then a failed `chtimes` on that folder, then a notice
 - **WHEN** the copy fails
 - **THEN** the warning includes the folder creation error and says to run with `-v` to see every rclone message
+
+#### Scenario: A failed upload at the debug log level
+
+- **GIVEN** holo runs with `-v` and rclone logs a failed folder creation, then a failed `chtimes`
+- **WHEN** the copy fails
+- **THEN** holo shows both rclone messages as detail lines and warns about the folder creation error without a `-v` hint
 
 ### Requirement: Upload what is missing
 
@@ -309,7 +315,7 @@ holo SHALL pass rclone only run folders and remote paths. It SHALL never run `rc
 
 ### Requirement: Transfer progress
 
-During the `rclone copy` of an upload and of a download, holo SHALL pass `--stats 5s --stats-log-level NOTICE` and show the progress line of the `backup` capability from the `bytes` and `totalBytes` of rclone's stats. Stats SHALL never appear as rclone messages, also not with `-v`, and SHALL never be named in an error. Other rclone commands SHALL run without these flags.
+During the `rclone copy` of an upload and of a download, holo SHALL pass `--stats 1s --stats-log-level NOTICE` and show the progress line of the `backup` capability from the `bytes` and `totalBytes` of rclone's stats. Stats SHALL never appear as rclone messages, also not with `-v`, and SHALL never be named in an error. Other rclone commands SHALL run without these flags.
 
 #### Scenario: Long upload
 

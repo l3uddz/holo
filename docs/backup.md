@@ -52,6 +52,9 @@ At the default log level, holo shows progress during a long step. The
 line shows the bytes handled, the speed, and the total and time left
 when holo can work them out. On a terminal, holo updates one line for the
 oldest step still running and shows its name when steps overlap.
+The name drops as soon as only one step is running. holo shows the time
+left once its speed covers at least three seconds and at least one whole
+second remains.
 
 While holo archives an app, it counts the compressed bytes it writes.
 The size of that app's archive in the newest healthy run gives an estimate.
@@ -121,6 +124,8 @@ in `backup_dir`. It uses the newest healthy run to estimate the space for
 `holo.tar.zst` and any selected app archives in that run. If holo has no
 earlier archive to estimate from, it says so and continues. A dry run
 shows the estimate next to the free space when holo has one.
+If the estimate exceeds the free space, the dry run warns that the real
+run will fail. The warning includes both sizes, and the preview continues.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -135,7 +140,11 @@ If a removal fails, holo warns and exits with 1 after trying the other
 removals.
 
 Use `holo backup create --dry-run` to see which folders a healthy new run
-would remove. If you no longer need a run whose manifest names another host,
+can remove. If `backup_remote` is set, the preview lists the local folders
+that holo can remove after it lists the remote and completes the uploads.
+The preview uses only the local runs to make this list.
+
+If you no longer need a run whose manifest names another host,
 remove its folder by hand. holo keeps it and reports its host.
 
 ## Copy runs to another place
@@ -189,11 +198,12 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
-During a long upload or download, holo shows progress from the byte counts
-that rclone reports.
+During a long upload or download, rclone reports byte counts once a second.
+holo uses them to show progress.
 
-If rclone fails, holo reports the first error message it received from rclone, because that one usually names the cause. If rclone reported more errors, holo says so.
-To see rclone's diagnostic messages as they arrive, run the command with `-v`.
+If rclone fails, holo reports the first error message. That message usually
+names the cause. At the default log level, if rclone logs more errors, holo
+suggests `-v`. With `-v`, holo shows the diagnostic messages as they arrive.
 
 ## Restore a run from the remote
 

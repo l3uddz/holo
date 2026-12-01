@@ -13,6 +13,7 @@ use crate::Mark;
 const REDRAW: Duration = Duration::from_millis(200);
 const REPORT: Duration = Duration::from_secs(30);
 const WINDOW: Duration = Duration::from_secs(10);
+const MIN_TIME_LEFT_WINDOW: Duration = Duration::from_secs(3);
 const ERASE: &[u8] = b"\r\x1b[2K";
 
 // Progress takes ACTIVE before drawing or logging. The tracing writer only
@@ -34,10 +35,11 @@ impl Active {
     }
 
     fn finish(&mut self, id: u64, clear_screen: impl FnOnce()) {
-        self.steps.retain(|&step| step != id);
-        if self.steps.is_empty() {
+        // A log can redraw the cached line before the next progress sample.
+        if self.steps.first() == Some(&id) || self.steps.len() == 2 {
             clear_screen();
         }
+        self.steps.retain(|&step| step != id);
     }
 
     fn line(&self, id: u64, label: &str, text: String, terminal: bool) -> Option<String> {
@@ -231,18 +233,19 @@ impl Meter {
         }
         self.last_report = now;
         let (time, bytes) = *self.samples.front()?;
-        let elapsed = now.duration_since(time).as_nanos();
+        let elapsed = now.duration_since(time);
         let speed = u128::from(done.saturating_sub(bytes)) * 1_000_000_000;
-        let speed = speed.checked_div(elapsed).unwrap_or(0);
+        let speed = speed.checked_div(elapsed.as_nanos()).unwrap_or(0);
         Some(progress_text(
             done,
             total,
             u64::try_from(speed).unwrap_or(u64::MAX),
+            elapsed,
         ))
     }
 }
 
-fn progress_text(done: u64, total: Total, speed: u64) -> String {
+fn progress_text(done: u64, total: Total, speed: u64, elapsed: Duration) -> String {
     use std::fmt::Write as _;
 
     let mut line = crate::size(done);
@@ -251,9 +254,10 @@ fn progress_text(done: u64, total: Total, speed: u64) -> String {
         let _ = write!(line, " of {prefix}{}", crate::size(bytes));
     }
     let _ = write!(line, " · {}/s", crate::size(speed));
-    if let Some((_, bytes)) = total
-        && done < bytes
-        && let Some(seconds) = (bytes - done).checked_div(speed)
+    if elapsed >= MIN_TIME_LEFT_WINDOW
+        && let Some((_, bytes)) = total
+        && let Some(seconds) = bytes.saturating_sub(done).checked_div(speed)
+        && seconds > 0
     {
         let _ = write!(line, " · about {} left", time_left(seconds));
     }
@@ -408,8 +412,35 @@ mod tests {
                 "12.4 GiB of 12.4 GiB · 1 B/s · about 1:01:01 left",
             ),
         ] {
-            assert_eq!(progress_text(done, total, speed), expected);
+            assert_eq!(progress_text(done, total, speed, WINDOW), expected);
         }
+    }
+
+    #[test]
+    fn time_left_appears_after_three_seconds_of_samples() {
+        let start = Instant::now();
+        let mut meter = Meter::new(start, Duration::from_secs(1));
+        let total = Total::Exact(100);
+        assert_eq!(
+            meter
+                .sample(start + Duration::from_secs(2), 20, total)
+                .as_deref(),
+            Some("20 B of 100 B · 10 B/s")
+        );
+        assert_eq!(
+            meter
+                .sample(start + Duration::from_secs(3), 30, total)
+                .as_deref(),
+            Some("30 B of 100 B · 10 B/s · about 0:07 left")
+        );
+    }
+
+    #[test]
+    fn time_left_disappears_when_less_than_one_second_remains() {
+        assert_eq!(
+            progress_text(91, Total::Exact(100), 10, WINDOW),
+            "91 B of 100 B · 10 B/s"
+        );
     }
 
     #[test]
@@ -445,7 +476,7 @@ mod tests {
         screen.draw(&mut out, line, now).unwrap();
 
         active.finish(0, || screen.clear(&mut out).unwrap());
-        assert_eq!(out, b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B");
+        assert_eq!(out, b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B\r\x1b[2K");
         let line = active.line(1, "beta", "3 B".into(), true).unwrap();
         screen.draw(&mut out, line, now).unwrap();
         let line = active.line(1, "beta", "4 B".into(), true).unwrap();
@@ -453,7 +484,30 @@ mod tests {
         active.finish(1, || screen.clear(&mut out).unwrap());
         assert_eq!(
             out,
-            b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B\r\x1b[2K4 B\r\x1b[2K"
+            b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B\r\x1b[2K\r\x1b[2K4 B\r\x1b[2K"
+        );
+    }
+
+    #[test]
+    fn terminal_does_not_redraw_the_label_when_the_newer_step_finishes() {
+        let now = Instant::now();
+        let mut active = Active::new();
+        let mut screen = Screen::new();
+        let mut out = Vec::new();
+        active.steps.extend([0, 1]);
+        let line = active.line(0, "alpha", "20 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now).unwrap();
+
+        active.finish(1, || screen.clear(&mut out).unwrap());
+        screen
+            .log(&mut out, "✓ archived beta\n".as_bytes())
+            .unwrap();
+        let line = active.line(0, "alpha", "30 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now + REDRAW).unwrap();
+
+        assert_eq!(
+            out,
+            "\r\x1b[2Kalpha: 20 B\r\x1b[2K✓ archived beta\n\r\x1b[2K30 B".as_bytes()
         );
     }
 
@@ -488,7 +542,7 @@ mod tests {
             let second = beta.sample(now, 300, Total::Unknown).unwrap();
             emit(false, &active.line(0, "alpha", first, false).unwrap());
             emit(false, &active.line(1, "beta", second, false).unwrap());
-            active.finish(1, || unreachable!("alpha is still running"));
+            active.finish(1, || {});
             let now = now + REPORT;
             let first = alpha.sample(now, 1200, Total::Unknown).unwrap();
             emit(false, &active.line(0, "alpha", first, false).unwrap());

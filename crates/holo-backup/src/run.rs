@@ -483,11 +483,13 @@ fn preview(
 }
 
 fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Result<()> {
-    if let Some(remote) = config.get(Key::BackupRemote) {
+    let removal_condition = if let Some(remote) = config.get(Key::BackupRemote) {
         let path = rclone::host_path(remote, &manifest.host)?;
         note!("would upload the run to {path}");
-        return Ok(());
-    }
+        " locally if the remote listing and uploads succeed"
+    } else {
+        ""
+    };
     let mut local = read_local_runs(base)?;
     if !local.iter().any(|run| run.name == manifest.time) {
         local.push(LocalRun {
@@ -499,7 +501,7 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
     let keep = keep_count(config, Key::BackupKeepLocal)?;
     let plan = retention::local_plan(&local, &manifest.host, keep, None);
     for name in plan.delete {
-        note!("would remove run {name}");
+        note!("would remove run {name}{removal_condition}");
     }
     Ok(())
 }
@@ -557,14 +559,14 @@ fn check_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
     let free = verify::free_space(base)?;
     ensure!(
         free >= estimate,
-        "backup_dir has {} free, and the new run needs about {}. Free space or set backup_dir to a larger disk",
-        size(free),
-        size(estimate)
+        "{}. Free space or set backup_dir to a larger disk",
+        insufficient_space(free, estimate)
     );
     Ok(())
 }
 
 fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
+    let free = verify::free_space(base)?;
     let created = if base.exists() {
         ""
     } else {
@@ -575,13 +577,25 @@ fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
     });
     note!(
         "{} free at {}{created}{estimated}",
-        size(verify::free_space(base)?),
+        size(free),
         base.display()
     );
-    if estimate.is_none() {
-        note!("no earlier run to estimate the size of this run");
+    match estimate {
+        Some(estimate) if free < estimate => {
+            warn!("the run would fail: {}", insufficient_space(free, estimate));
+        }
+        None => note!("no earlier run to estimate the size of this run"),
+        Some(_) => {}
     }
     Ok(())
+}
+
+fn insufficient_space(free: u64, estimate: u64) -> String {
+    format!(
+        "backup_dir has {} free, and the new run needs about {}",
+        size(free),
+        size(estimate)
+    )
 }
 
 fn report_kept(names: &[String]) {
