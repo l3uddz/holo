@@ -130,6 +130,18 @@ holo config set backup_remote holo_backup:
 holo backup create
 ```
 
+Any rclone remote works, such as S3 or another object store, SFTP, an SMB
+network share, or a folder that is mounted on the host. For a mounted
+folder, create an rclone `alias` remote that points at it. See
+[rclone storage systems](https://rclone.org/overview/).
+
+Google Drive lets each account upload about 750 GB a day. When a Drive
+remote reaches that limit, holo stops the upload at once and keeps the
+run on this host. The next backup, or `holo backup upload`, uploads it
+later. holo sets `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` for this, and
+other remote types ignore it. To let rclone keep retrying instead, set
+`RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in the environment of holo.
+
 holo copies runs into the host's folder on the remote. If you want to use
 a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
 If several hosts share a remote, set a different `hostname` on each host.

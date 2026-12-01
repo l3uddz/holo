@@ -107,6 +107,22 @@ holo SHALL remove from rclone's environment every `RCLONE_*` variable that selec
 - **WHEN** holo uploads the run
 - **THEN** the archive reaches the remote and the run counts as uploaded
 
+### Requirement: Google Drive upload limit
+
+holo SHALL run rclone with `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` unless that variable is set in holo's environment, in which case holo SHALL keep the user's value. Only Google Drive remotes, also inside a `crypt` remote, read it. Other backends, such as S3, SFTP, SMB or a local folder, ignore it.
+
+#### Scenario: Daily limit reached
+
+- **GIVEN** a Google Drive remote that has reached its daily upload limit
+- **WHEN** holo uploads a run
+- **THEN** rclone stops at once, holo warns that the upload failed with rclone's error, keeps the run local, and exits with 1
+
+#### Scenario: User's own setting
+
+- **GIVEN** `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in holo's environment
+- **WHEN** holo runs rclone
+- **THEN** rclone gets `false`
+
 ### Requirement: Checks before an upload
 
 Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded.

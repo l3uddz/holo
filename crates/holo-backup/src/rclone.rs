@@ -67,7 +67,19 @@ fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command 
     for name in FILTERS {
         command.env_remove(name);
     }
+    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
+        command.env(DRIVE_UPLOAD_LIMIT, value);
+    }
     command
+}
+
+/// Makes Google Drive fail at once when it reaches its daily upload limit,
+/// instead of retrying for hours. Other backends ignore it.
+const DRIVE_UPLOAD_LIMIT: &str = "RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT";
+
+/// The value holo sets, or `None` to keep the user's own setting.
+fn drive_upload_limit(current: Option<&OsStr>) -> Option<&'static str> {
+    current.is_none().then_some("true")
 }
 
 pub(crate) fn run(
@@ -252,6 +264,13 @@ mod tests {
             assert!(removed.contains(variable));
         }
         assert!(!removed.contains("RCLONE_CONFIG"));
+    }
+
+    #[test]
+    fn drive_upload_limit_is_on_unless_the_user_set_it() {
+        assert_eq!(drive_upload_limit(None), Some("true"));
+        assert_eq!(drive_upload_limit(Some(OsStr::new("false"))), None);
+        assert_eq!(drive_upload_limit(Some(OsStr::new("true"))), None);
     }
 
     #[test]
