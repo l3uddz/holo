@@ -481,6 +481,18 @@ fn an_equal_release_changes_nothing() {
 }
 
 #[test]
+fn check_shows_an_equal_release_only_in_the_table() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("up to date"))
+        .stderr("· no plugins are installed\n");
+}
+
+#[test]
 fn an_empty_plugins_directory_reports_no_plugins() {
     let fx = Fixture::new();
     fx.current_holo();
@@ -1424,6 +1436,9 @@ fn check_lists_template_files() {
     let root = fx.stack("main", &files);
     let out = fx.holo().args(["update", "--check"]).assert().success();
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    // The table says what is up to date; stderr does not repeat it.
+    let stderr = String::from_utf8_lossy(&out.get_output().stderr);
+    assert!(!stderr.contains("is up to date"), "{stderr}");
     let rows: Vec<Vec<&str>> = stdout
         .lines()
         .map(|line| {

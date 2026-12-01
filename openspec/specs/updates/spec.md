@@ -38,6 +38,16 @@ Define how `holo update` finds, checks, and installs new releases of holo itself
 - **WHEN** the user runs `holo update --check`
 - **THEN** stdout is the line `holo  0.1.0  -> 0.1.1`, stderr includes the single note `· no plugins are installed`, and no file changes
 
+### Requirement: Each status once in a check
+
+With `--check`, holo SHALL show each status once: in the table on stdout. It SHALL log the "up to date" status of holo, a plugin or a template file only as a debug line, and SHALL keep warnings, errors and the note `no plugins are installed` on stderr. Without `--check`, holo SHALL log each "up to date" note as before.
+
+#### Scenario: Everything current in a check
+
+- **GIVEN** holo is current and no plugin is installed
+- **WHEN** the user runs `holo update --check`
+- **THEN** stdout shows `holo  <version>  up to date` and stderr is only `· no plugins are installed`
+
 ### Requirement: Continue after a failed plugin
 
 When checking or installing one plugin fails, `holo update` SHALL log an error that names the plugin, continue with the next one, and exit with 1 at the end. A failure for holo itself, or a rate limit, SHALL stop the command.
