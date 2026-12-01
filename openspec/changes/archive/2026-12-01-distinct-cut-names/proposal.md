@@ -8,6 +8,7 @@ In [issue #124](https://github.com/l3uddz/holo/issues/124), the services table c
 
 - When ROUTE is visible, `holo tui` shares the available space between SERVICE and ROUTE based on their text.
 - The table ends a shortened service name or route with `…`.
+- When every template entry leaves room in TEMPLATE, SERVICE and ROUTE may use the columns it has to spare. TEMPLATE text is never cut.
 
 ## Capabilities
 
