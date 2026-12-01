@@ -1,0 +1,740 @@
+//! Contract tests of holo's Docker calls against a real Docker daemon.
+//!
+//! The fakes of `images.rs` and `cli.rs` can't notice when Docker changes
+//! what a field means. These tests run the `holo` binary with real
+//! `docker compose`, against the daemon on this host, so they change
+//! containers, images and networks. Each test is ignored, and fails at once
+//! unless `HOLO_TEST_REAL_DOCKER=1`, which only the `docker.yml` workflow
+//! sets; run them with `mise run test:docker`, one at a time, because holo
+//! reads every container on the host.
+//!
+//! Every name they make starts with `holo-it-<random>`: stack folders (and
+//! so Compose projects), `docker_network`, image repositories and
+//! containers. Each image they build carries the label
+//! `holo.it=holo-it-<random>`. Cleanup removes only those. A `registry:3`
+//! container on a random port of 127.0.0.1 serves the images, because
+//! `up` always pulls first.
+#![cfg(unix)]
+// Test helpers outside #[test] functions also unwrap.
+#![allow(clippy::unwrap_used)]
+
+use std::cell::Cell;
+use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
+use std::fs;
+use std::hash::BuildHasher as _;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command as Process, Output, Stdio};
+use std::sync::OnceLock;
+use std::thread::sleep;
+use std::time::Duration;
+
+use assert_cmd::Command;
+use sha2::{Digest as _, Sha256};
+use tempfile::TempDir;
+
+/// The pinned base of every image the tests build.
+const BASE: &str = "busybox:1.37.0";
+
+/// The image of the test registry.
+const REGISTRY: &str = "registry:3";
+
+/// The manifest types the registry may hold for one tag.
+const MANIFEST_TYPES: &str = "application/vnd.oci.image.index.v1+json, \
+     application/vnd.docker.distribution.manifest.list.v2+json, \
+     application/vnd.oci.image.manifest.v1+json, \
+     application/vnd.docker.distribution.manifest.v2+json";
+
+/// What holo prints when it removed nothing.
+const NONE_REMOVED: &str = "no replaced images to remove";
+
+/// The image store of the daemon under test.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Store {
+    Classic,
+    Containerd,
+}
+
+/// The daemon's image store, from `docker info`.
+fn store() -> Store {
+    static STORE: OnceLock<Store> = OnceLock::new();
+    *STORE.get_or_init(|| {
+        if docker(&["info", "--format", "{{.DriverStatus}}"])
+            .contains("io.containerd.snapshotter.v1")
+        {
+            Store::Containerd
+        } else {
+            Store::Classic
+        }
+    })
+}
+
+fn run(program: &str, args: &[&str]) -> Output {
+    Process::new(program).args(args).output().unwrap()
+}
+
+/// Runs `docker` and returns its stdout; it must succeed.
+fn docker(args: &[&str]) -> String {
+    let out = run("docker", args);
+    assert!(
+        out.status.success(),
+        "docker {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Runs `docker` and returns its stdout, or nothing when it fails.
+fn docker_lenient(args: &[&str]) -> String {
+    String::from_utf8_lossy(&run("docker", args).stdout).into_owned()
+}
+
+/// Runs `curl` and returns its stdout; it must succeed.
+fn curl(args: &[&str]) -> String {
+    let out = run("curl", args);
+    assert!(
+        out.status.success(),
+        "curl {}: {}",
+        args.join(" "),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// The ID of the image that `reference` names, if any.
+fn image_id(reference: &str) -> Option<String> {
+    let out = run(
+        "docker",
+        &["image", "inspect", "--format", "{{.Id}}", reference],
+    );
+    out.status
+        .success()
+        .then(|| String::from_utf8(out.stdout).unwrap().trim().to_owned())
+}
+
+fn exists(id: &str) -> bool {
+    image_id(id).is_some()
+}
+
+/// Docker's containers and images, for a failure message.
+fn state() -> String {
+    format!(
+        "containers:\n{}\nimages:\n{}",
+        docker_lenient(&["ps", "-a", "--no-trunc"]),
+        docker_lenient(&["image", "ls", "-a", "--digests", "--no-trunc"])
+    )
+}
+
+/// One `holo` run.
+struct Run {
+    ok: bool,
+    stderr: String,
+}
+
+struct Fixture {
+    tmp: TempDir,
+    /// `holo-it-<random>`: the start of every name the test makes, and
+    /// `docker_network`.
+    prefix: String,
+    /// `127.0.0.1:<port>` of the test registry.
+    registry: String,
+    /// How many images the test built, which makes each build unique.
+    builds: Cell<u32>,
+}
+
+impl Fixture {
+    /// A temporary holo configuration, `config.toml`, and a running test
+    /// registry.
+    fn new() -> Self {
+        assert_eq!(
+            std::env::var("HOLO_TEST_REAL_DOCKER").as_deref(),
+            Ok("1"),
+            "these tests change Docker on this host; they run in CI through \
+             `mise run test:docker` with HOLO_TEST_REAL_DOCKER=1"
+        );
+        let random = RandomState::new().hash_one(std::process::id());
+        let mut fx = Self {
+            tmp: TempDir::new().unwrap(),
+            prefix: format!("holo-it-{:08x}", random & 0xffff_ffff),
+            registry: String::new(),
+            builds: Cell::new(0),
+        };
+        fx.configure("config.toml");
+        fx.start_registry();
+        fx
+    }
+
+    fn path(&self, relative: &str) -> PathBuf {
+        self.tmp.path().join(relative)
+    }
+
+    /// Sets the preferences of the holo configuration `config`.
+    fn configure(&self, config: &str) {
+        let stacks = self.path("stacks");
+        let data = self.path("appdata");
+        let settings = [
+            ("data_dir", data.to_str().unwrap()),
+            ("stacks_dir", stacks.to_str().unwrap()),
+            ("docker_network", self.prefix.as_str()),
+        ];
+        for (key, value) in settings {
+            self.holo(config)
+                .args(["config", "set", key, value])
+                .assert()
+                .success();
+        }
+    }
+
+    /// Starts the registry and waits until it answers.
+    fn start_registry(&mut self) {
+        let name = format!("{}-registry", self.prefix);
+        docker(&[
+            "run",
+            "-d",
+            "--name",
+            &name,
+            "-p",
+            "127.0.0.1::5000",
+            REGISTRY,
+        ]);
+        let port = docker(&["port", &name, "5000/tcp"]);
+        port.lines()
+            .next()
+            .unwrap()
+            .trim()
+            .clone_into(&mut self.registry);
+        let url = format!("http://{}/v2/", self.registry);
+        let answers = || {
+            run("curl", &["-fsS", "-o", "/dev/null", &url])
+                .status
+                .success()
+        };
+        let ready = (0..50).any(|_| {
+            let up = answers();
+            if !up {
+                sleep(Duration::from_millis(200));
+            }
+            up
+        });
+        assert!(ready, "the test registry did not answer\n{}", state());
+    }
+
+    /// `holo` with the configuration file `config`, outside every stack.
+    fn holo(&self, config: &str) -> Command {
+        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
+        cmd.current_dir(self.tmp.path())
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("HOLO_CONFIG", self.path(config))
+            .env("XDG_DATA_HOME", self.path("data"));
+        cmd
+    }
+
+    /// Runs `holo -v docker up <stack>` with the configuration `config`.
+    fn try_up_with(&self, config: &str, stack: &str) -> Run {
+        let out = self
+            .holo(config)
+            .args(["-v", "docker", "up", stack])
+            .output()
+            .unwrap();
+        Run {
+            ok: out.status.success(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        }
+    }
+
+    /// Runs `holo docker up <stack>`, which must succeed, and returns its
+    /// stderr.
+    fn up(&self, stack: &str) -> String {
+        let result = self.try_up_with("config.toml", stack);
+        assert!(result.ok, "up failed:\n{}\n{}", result.stderr, state());
+        expect_line(&result.stderr, "stack is up");
+        result.stderr
+    }
+
+    /// `<registry>/<prefix>/<repo>:<tag>`.
+    fn image(&self, repo: &str, tag: &str) -> String {
+        format!("{}/{}/{repo}:{tag}", self.registry, self.prefix)
+    }
+
+    /// The folder of the stack `name` under `parent`; its name, and so its
+    /// Compose project, is `<prefix>-<name>`.
+    fn stack_dir(&self, parent: &str, name: &str) -> PathBuf {
+        self.path(parent).join(format!("{}-{name}", self.prefix))
+    }
+
+    /// Writes the service `service` of the stack in `dir`, from `image`,
+    /// with `extra` lines for the service.
+    fn service(dir: &Path, service: &str, image: &str, extra: &str) {
+        let file = dir.join(service).join("compose.yml");
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let yaml = format!(
+            "services:\n  {service}:\n    image: \"{image}\"\n    stop_grace_period: 0s\n{extra}"
+        );
+        fs::write(file, yaml).unwrap();
+    }
+
+    /// Registers the stack in `dir` with the configuration `config`, under
+    /// its folder name.
+    fn add(&self, config: &str, dir: &Path) {
+        self.holo(config)
+            .args(["stack", "add"])
+            .arg(dir)
+            .assert()
+            .success();
+    }
+
+    /// The stack `<prefix>-<name>` in `stacks`, with one service `app` from
+    /// `image`, registered. Returns its name.
+    fn stack(&self, name: &str, image: &str) -> String {
+        let dir = self.stack_dir("stacks", name);
+        Self::service(&dir, "app", image, "");
+        self.add("config.toml", &dir);
+        format!("{}-{name}", self.prefix)
+    }
+
+    /// Builds a new image, different from every other, as `reference`.
+    fn build(&self, reference: &str) {
+        let build = self.builds.get() + 1;
+        self.builds.set(build);
+        let dockerfile = format!(
+            "FROM {BASE}\nLABEL holo.it=\"{}\" holo.it.build=\"{build}\"\nCMD [\"sleep\", \"86400\"]\n",
+            self.prefix
+        );
+        let mut child = Process::new("docker")
+            .args(["build", "--quiet", "--tag", reference, "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(dockerfile.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "docker build: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Puts a new image into the registry as `<repo>:<tag>` and returns its
+    /// digest, without moving any tag on the host: it builds and pushes a
+    /// staging tag, copies its manifest to `tag` in the registry, and
+    /// removes the staging image from the host.
+    fn publish(&self, repo: &str, tag: &str) -> String {
+        let stage = format!("stage-{}", self.builds.get() + 1);
+        let staged = self.image(repo, &stage);
+        self.build(&staged);
+        docker(&["push", "--quiet", &staged]);
+        let digest = self.copy_tag(repo, &stage, tag);
+        docker(&["image", "rm", &staged]);
+        digest
+    }
+
+    /// Copies the manifest of `<repo>:<from>` to `<repo>:<to>` in the
+    /// registry, byte for byte, and returns its digest.
+    fn copy_tag(&self, repo: &str, from: &str, to: &str) -> String {
+        let url = format!(
+            "http://{}/v2/{}/{repo}/manifests/",
+            self.registry, self.prefix
+        );
+        let body = self.path("manifest");
+        let body_arg = body.to_str().unwrap();
+        let content_type = curl(&[
+            "-fsS",
+            "-H",
+            &format!("Accept: {MANIFEST_TYPES}"),
+            "-o",
+            body_arg,
+            "-w",
+            "%{content_type}",
+            &format!("{url}{from}"),
+        ]);
+        curl(&[
+            "-fsS",
+            "-X",
+            "PUT",
+            "-H",
+            &format!("Content-Type: {}", content_type.trim()),
+            "--data-binary",
+            &format!("@{body_arg}"),
+            &format!("{url}{to}"),
+        ]);
+        let digest = Sha256::digest(fs::read(&body).unwrap());
+        let hex = digest.iter().fold(String::new(), |mut hex, byte| {
+            let _ = write!(hex, "{byte:02x}");
+            hex
+        });
+        format!("sha256:{hex}")
+    }
+
+    /// Runs a container `<prefix>-<name>` with `args` after `docker run -d`
+    /// or `docker create`.
+    fn other(&self, verb: &[&str], name: &str, args: &[&str]) -> String {
+        let name = format!("{}-{name}", self.prefix);
+        let mut all: Vec<&str> = verb.to_vec();
+        all.extend(["--name", &name]);
+        all.extend(args);
+        docker(&all).trim().to_owned()
+    }
+}
+
+/// The ID of the one container of `service` in the Compose project
+/// `project`.
+fn container(project: &str, service: &str) -> String {
+    let out = docker(&[
+        "ps",
+        "-a",
+        "-q",
+        "--no-trunc",
+        "--filter",
+        &format!("label=com.docker.compose.project={project}"),
+        "--filter",
+        &format!("label=com.docker.compose.service={service}"),
+    ]);
+    let ids: Vec<&str> = out.split_whitespace().collect();
+    assert_eq!(
+        ids.len(),
+        1,
+        "containers of {project}/{service}\n{}",
+        state()
+    );
+    ids[0].to_owned()
+}
+
+/// Whether the container `id` is running.
+fn running(id: &str) -> bool {
+    docker(&["container", "inspect", "--format", "{{.State.Running}}", id]).trim() == "true"
+}
+
+/// The image ID the container of `service` in `project` runs.
+fn image_of(project: &str, service: &str) -> String {
+    let container = container(project, service);
+    docker(&["container", "inspect", "--format", "{{.Image}}", &container])
+        .trim()
+        .to_owned()
+}
+
+/// Checks that the image `id` is on the host, or gone, after `up` printed
+/// `stderr`.
+fn expect_image(id: &str, kept: bool, stderr: &str) {
+    let what = if kept { "kept" } else { "removed" };
+    assert_eq!(
+        exists(id),
+        kept,
+        "image {id} should be {what}\n{stderr}\n{}",
+        state()
+    );
+}
+
+impl Drop for Fixture {
+    /// Removes the containers, images and network the test made, and only
+    /// those.
+    fn drop(&mut self) {
+        let containers = docker_lenient(&[
+            "ps",
+            "-a",
+            "-q",
+            "--filter",
+            &format!("name={}", self.prefix),
+        ]);
+        remove(&["rm", "-f", "-v"], &containers);
+        let images = docker_lenient(&[
+            "image",
+            "ls",
+            "-a",
+            "-q",
+            "--no-trunc",
+            "--filter",
+            &format!("label=holo.it={}", self.prefix),
+        ]);
+        remove(&["image", "rm", "-f"], &images);
+        docker_lenient(&["network", "rm", &self.prefix]);
+    }
+}
+
+/// Runs `docker <command> <ids>` for the distinct IDs in `listing`, if any.
+fn remove(command: &[&str], listing: &str) {
+    let mut ids: Vec<&str> = listing.split_whitespace().collect();
+    ids.sort_unstable();
+    ids.dedup();
+    if ids.is_empty() {
+        return;
+    }
+    let mut args = command.to_vec();
+    args.extend(ids);
+    docker_lenient(&args);
+}
+
+/// Checks that `up` closed the image step with `line`.
+fn expect_line(stderr: &str, line: &str) {
+    assert!(stderr.contains(line), "expected `{line}`:\n{stderr}");
+}
+
+/// A deployed stack `<prefix>-<name>` with the service `app` from
+/// `<repo>:1`, and the image it runs.
+fn deployed(fx: &Fixture, name: &str) -> (String, String) {
+    fx.publish("app", "1");
+    let stack = fx.stack(name, &fx.image("app", "1"));
+    fx.up(&stack);
+    let old = image_of(&stack, "app");
+    (stack, old)
+}
+
+/// Publishes a new image as `app:1` in the registry, while the host's
+/// `app:1` still names `old`.
+fn same_tag_update(fx: &Fixture, old: &str) {
+    fx.publish("app", "1");
+    assert_eq!(
+        image_id(&fx.image("app", "1")).as_deref(),
+        Some(old),
+        "the host's tag must still name the old image"
+    );
+}
+
+/// Points the service `app` of `stack` at `image`.
+fn switch_image(fx: &Fixture, stack: &str, image: &str) {
+    Fixture::service(&fx.path("stacks").join(stack), "app", image, "");
+}
+
+/// Checks that the container of `app` runs another image than `old`.
+fn expect_replaced(stack: &str, old: &str) {
+    assert_ne!(image_of(stack, "app"), old, "the container kept its image");
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_first_deploy_creates_the_network_and_removes_nothing() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let stack = fx.stack("first", &fx.image("app", "1"));
+    let stderr = fx.up(&stack);
+    assert!(!stderr.contains("removed image"), "{stderr}");
+    let managed = docker(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{index .Labels \"holo.managed\"}}",
+        &fx.prefix,
+    ]);
+    assert_eq!(managed.trim(), "true");
+    assert!(running(&container(&stack, "app")), "{stderr}");
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_new_image_under_the_same_tag_removes_the_old_one() {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "same-tag");
+    same_tag_update(&fx, &old);
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    expect_line(&stderr, "removed 1 replaced image(s)");
+    expect_image(&old, false, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_changed_tag_removes_the_old_image() {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "new-tag");
+    fx.publish("app", "2");
+    switch_image(&fx, &stack, &fx.image("app", "2"));
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    expect_line(&stderr, "removed 1 replaced image(s)");
+    expect_image(&old, false, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn an_old_image_with_a_second_tag_is_kept() {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "two-tags");
+    docker(&["tag", &old, &fx.image("app", "keep")]);
+    fx.publish("app", "2");
+    switch_image(&fx, &stack, &fx.image("app", "2"));
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    expect_line(&stderr, NONE_REMOVED);
+    expect_image(&old, true, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_changed_digest_removes_the_old_image_only_on_the_classic_store() {
+    let fx = Fixture::new();
+    let pinned = |digest: &str| format!("{}/{}/app@{digest}", fx.registry, fx.prefix);
+    let first = fx.publish("app", "1");
+    let stack = fx.stack("digest", &pinned(&first));
+    fx.up(&stack);
+    let old = image_of(&stack, "app");
+    let second = fx.publish("app", "2");
+    switch_image(&fx, &stack, &pinned(&second));
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    // The containerd store lists the digest reference among the tags.
+    match store() {
+        Store::Classic => expect_line(&stderr, "removed 1 replaced image(s)"),
+        Store::Containerd => expect_line(&stderr, NONE_REMOVED),
+    }
+    expect_image(&old, store() == Store::Containerd, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_service_scaled_to_zero_keeps_its_image() {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "scaled");
+    let dir = fx.path("stacks").join(&stack);
+    Fixture::service(&dir, "app", &fx.image("app", "1"), "    scale: 0\n");
+    let stderr = fx.up(&stack);
+    let left = docker(&[
+        "ps",
+        "-a",
+        "-q",
+        "--filter",
+        &format!("label=com.docker.compose.project={stack}"),
+    ]);
+    assert_eq!(left.trim(), "", "{stderr}");
+    expect_line(&stderr, NONE_REMOVED);
+    expect_image(&old, true, &stderr);
+}
+
+/// Another container, made with `verb`, uses the old image; it must keep
+/// the image and its state, and `up` must succeed.
+fn another_container_keeps_the_old_image(verb: &[&str], runs: bool) {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "shared");
+    let other = fx.other(verb, "other", &[&old]);
+    same_tag_update(&fx, &old);
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    expect_line(&stderr, NONE_REMOVED);
+    expect_image(&old, true, &stderr);
+    assert_eq!(running(&other), runs, "{stderr}");
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_running_container_of_another_project_keeps_the_old_image() {
+    another_container_keeps_the_old_image(&["run", "-d"], true);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_stopped_container_of_another_project_keeps_the_old_image() {
+    another_container_keeps_the_old_image(&["create"], false);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn an_image_mount_on_the_host_keeps_every_image() {
+    let fx = Fixture::new();
+    let (stack, old) = deployed(&fx, "mounted");
+    let mount = format!("type=image,source={BASE},destination=/mnt");
+    fx.other(
+        &["run", "-d"],
+        "mount",
+        &["--mount", &mount, BASE, "sleep", "86400"],
+    );
+    same_tag_update(&fx, &old);
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old);
+    expect_line(
+        &stderr,
+        "keeping the replaced images: a container on the host has an image mount",
+    );
+    expect_image(&old, true, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_local_build_that_moves_the_tag_still_removes_the_other_images() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    fx.publish("worker", "1");
+    let dir = fx.stack_dir("stacks", "build");
+    Fixture::service(&dir, "app", &fx.image("app", "1"), "");
+    Fixture::service(&dir, "worker", &fx.image("worker", "1"), "");
+    fx.add("config.toml", &dir);
+    let stack = format!("{}-build", fx.prefix);
+    fx.up(&stack);
+    let (old_app, old_worker) = (image_of(&stack, "app"), image_of(&stack, "worker"));
+
+    // The containerd store drops the old image as soon as the build moves
+    // its tag, even while a container runs from it.
+    fx.build(&fx.image("app", "1"));
+    assert_eq!(
+        exists(&old_app),
+        store() == Store::Classic,
+        "after the build\n{}",
+        state()
+    );
+    docker(&["push", "--quiet", &fx.image("app", "1")]);
+    fx.publish("worker", "1");
+
+    let stderr = fx.up(&stack);
+    expect_replaced(&stack, &old_app);
+    let removed = match store() {
+        Store::Classic => "removed 2 replaced image(s)",
+        Store::Containerd => "removed 1 replaced image(s)",
+    };
+    expect_line(&stderr, removed);
+    expect_image(&old_app, false, &stderr);
+    expect_image(&old_worker, false, &stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_second_folder_of_the_same_project_is_refused() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+    let (first, second) = (fx.stack_dir("a", "shared"), fx.stack_dir("b", "shared"));
+    Fixture::service(&first, "app", &image, "");
+    Fixture::service(&second, "app", &image, "");
+    // Two holo users on one host: each registers one folder.
+    fx.add("config.toml", &first);
+    fx.configure("other.toml");
+    fx.add("other.toml", &second);
+    let stack = format!("{}-shared", fx.prefix);
+    fx.up(&stack);
+    let first = container(&stack, "app");
+
+    let refused = fx.try_up_with("other.toml", &stack);
+    assert!(!refused.ok, "{}", refused.stderr);
+    expect_line(&refused.stderr, "also use the Compose project");
+    assert_eq!(container(&stack, "app"), first, "{}", refused.stderr);
+    assert!(running(&first), "{}", refused.stderr);
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_moved_stack_folder_deploys() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let (from, to) = (fx.stack_dir("a", "moved"), fx.stack_dir("b", "moved"));
+    Fixture::service(&from, "app", &fx.image("app", "1"), "");
+    fx.add("config.toml", &from);
+    let stack = format!("{}-moved", fx.prefix);
+    fx.up(&stack);
+
+    fx.holo("config.toml")
+        .args(["stack", "rm", &stack])
+        .assert()
+        .success();
+    fs::create_dir_all(to.parent().unwrap()).unwrap();
+    fs::rename(&from, &to).unwrap();
+    fx.add("config.toml", &to);
+    let stderr = fx.up(&stack);
+    assert!(running(&container(&stack, "app")), "{stderr}");
+}
