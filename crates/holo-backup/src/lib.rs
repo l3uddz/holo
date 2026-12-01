@@ -13,6 +13,8 @@ mod restore;
 mod retention;
 mod rules;
 mod run;
+#[cfg(test)]
+mod schedule;
 mod signals;
 mod snapshot;
 mod stops;
