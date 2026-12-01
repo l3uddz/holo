@@ -9,6 +9,7 @@ use crate::action::Action;
 use crate::form::{Field, FieldValue, Form};
 use crate::menu::{Command, Item, Menu};
 use crate::palette::Catalog;
+use crate::screen::fit_cell;
 use crate::state::{App, Palette};
 use crate::theme::Theme;
 
@@ -193,7 +194,9 @@ fn draw_palette(frame: &mut Frame<'_>, theme: Theme, catalog: &Catalog, palette:
     .areas(block.inner(popup));
     frame.render_widget(Clear, popup);
     frame.render_widget(block, popup);
-    frame.render_widget(Line::from(format!("Filter: {}", palette.query)), query);
+    let (line, column) = input_line("Filter: ", &palette.query, "", query.width);
+    frame.render_widget(line, query);
+    frame.set_cursor_position((query.x + column, query.y));
     let rows = catalog.matching(&palette.query).map(|(_, entry)| {
         Line::from(vec![
             Span::raw(&entry.path),
@@ -236,11 +239,7 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, catalog: &Catalog, form: &mut 
         Paragraph::new(one_line(&entry.usage)).wrap(Wrap { trim: true }),
         usage,
     );
-    frame.render_stateful_widget(
-        List::new(form.fields.iter().map(field_line)).highlight_style(Theme::selection(true)),
-        list,
-        &mut form.selection,
-    );
+    draw_fields(frame, list, form);
     if let Some(field) = form
         .selection
         .selected()
@@ -263,8 +262,43 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, catalog: &Catalog, form: &mut 
     frame.render_widget(footer_text, footer);
 }
 
-fn field_line(field: &Field) -> Line<'static> {
+fn draw_fields(frame: &mut Frame<'_>, area: Rect, form: &mut Form) {
+    let selected = form.selection.selected();
+    let mut cursor = None;
+    let rows = form.fields.iter().enumerate().map(|(index, field)| {
+        if selected == Some(index) && matches!(field.value, FieldValue::Text { .. }) {
+            let (line, column) = input_line(
+                &field_label(field),
+                &field.value.display(),
+                &field.default,
+                area.width,
+            );
+            cursor = Some((index, column));
+            line
+        } else {
+            field_line(field)
+        }
+    });
+    frame.render_stateful_widget(
+        List::new(rows).highlight_style(Theme::selection(true)),
+        area,
+        &mut form.selection,
+    );
+    if let Some((index, column)) = cursor
+        && let Some(row) = index.checked_sub(form.selection.offset())
+        && let Ok(row) = u16::try_from(row)
+        && row < area.height
+    {
+        frame.set_cursor_position((area.x + column, area.y + row));
+    }
+}
+
+fn field_label(field: &Field) -> String {
     let required = if field.required { "*" } else { "" };
+    format!("{}{required}  ", field.name())
+}
+
+fn field_line(field: &Field) -> Line<'static> {
     let shows_default = matches!(
         field.value,
         FieldValue::Text { .. } | FieldValue::Choice { .. }
@@ -274,10 +308,42 @@ fn field_line(field: &Field) -> Line<'static> {
     } else {
         Span::raw(field.value.display())
     };
-    Line::from(vec![
-        Span::raw(format!("{}{required}  ", field.name())),
-        value,
-    ])
+    Line::from(vec![Span::raw(field_label(field)), value])
+}
+
+fn input_line(label: &str, text: &str, default: &str, width: u16) -> (Line<'static>, u16) {
+    // Leave at least two cells for a wide character and one for the cursor.
+    let label = Span::raw(fit_cell(label, width.saturating_sub(3)));
+    let label_width = u16::try_from(label.width()).unwrap_or(u16::MAX);
+    if text.is_empty() {
+        let placeholder = Span::styled(default.to_owned(), Theme::DIM);
+        return (Line::from(vec![label, placeholder]), label_width);
+    }
+    let space = width.saturating_sub(label_width + 1);
+    let (visible, text_width) = input_suffix(text, space);
+    (
+        Line::from(vec![label, Span::raw(visible)]),
+        label_width + text_width,
+    )
+}
+
+fn input_suffix(text: &str, width: u16) -> (String, u16) {
+    let span = Span::raw(text);
+    let characters: Vec<_> = span.styled_graphemes(Style::new()).collect();
+    let mut remaining = width;
+    let mut start = characters.len();
+    for character in characters.iter().rev() {
+        let Some(left) = remaining.checked_sub(character.symbol.cell_width()) else {
+            break;
+        };
+        remaining = left;
+        start -= 1;
+    }
+    let visible = characters[start..]
+        .iter()
+        .map(|character| character.symbol)
+        .collect();
+    (visible, width - remaining)
 }
 
 fn one_line(text: &str) -> String {
