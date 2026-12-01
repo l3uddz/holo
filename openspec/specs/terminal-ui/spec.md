@@ -131,7 +131,9 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 - **WHEN** an action is running and the user presses Ctrl-C with no dialog open
 - **THEN** the screen sends SIGINT to the action's process group
-- **AND** a second Ctrl-C with no dialog open while the action still runs sends SIGKILL to that group
+- **AND** a second Ctrl-C with no dialog open while the action still runs stops the action at once
+- **AND** for `holo docker up`, `down` or `config`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
+- **AND** for other actions the screen sends SIGKILL to the action's process group
 
 #### Scenario: Leave the screen
 

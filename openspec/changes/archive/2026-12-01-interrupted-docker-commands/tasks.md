@@ -4,4 +4,4 @@
 
 ## 2. Archive
 
-- [ ] 2.1 Commit `chore(openspec): archive the interrupted docker change`. Sync the deployment spec, archive this change, and run `openspec validate --all --strict` and `mise run ci`.
+- [x] 2.1 Commit `chore(openspec): archive the interrupted docker change`. Sync the deployment spec, archive this change, and run `openspec validate --all --strict` and `mise run ci`.
