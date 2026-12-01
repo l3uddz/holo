@@ -84,6 +84,13 @@ case "$1" in
     if [ "$2" = archive ] && [ "${3##*/}" = "$FAKE_DOCKER_PLACEHOLDER" ]; then
         export HOLO_TEST_PLACEHOLDER="$3/placeholder"
     fi
+    if [ "$FAKE_SLOW_HELPER" = "$2" ]; then
+        "$exe" "$@"
+        status=$?
+        sleep 0.3
+        if [ "$2" = archive ] && [ "${3##*/}" = "$FAKE_SLOW_ARCHIVE_APP" ]; then sleep 0.6; fi
+        exit "$status"
+    fi
     exec "$exe" "$@"
     ;;
   *) exit 2 ;;
@@ -130,6 +137,13 @@ block_if_requested() {
         sleep 60 &
         touch "$FAKE_ROOT/rclone-ready"
         wait "$!"
+    fi
+}
+
+stats_if_requested() {
+    if [ "${FAKE_RCLONE_STATS-}" = 1 ]; then
+        echo '{"level":"notice","msg":"fake transfer statistics","stats":{"bytes":1048576,"totalBytes":4194304}}' >&2
+        sleep 0.3
     fi
 }
 
@@ -194,11 +208,18 @@ print(json.dumps([
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
+        [ "$1 $2 $3 $4" = "--stats 5s --stats-log-level NOTICE" ]
+        shift 4
         source=$(path "$1")
         target=$(path "$2")
         exclusion=${3-}
         if [ "$exclusion" = --exclude ]; then [ "$4" = /manifest.toml ]; fi
         case "${FAKE_RCLONE_FAIL_COPY-}" in
+            notice)
+                echo '{"level":"notice","msg":"fake copy stopped"}' >&2
+                stats_if_requested
+                exit 1
+                ;;
             all|"${target##*/}")
                 echo '{"level":"error","msg":"first copy attempt failed"}' >&2
                 echo '{"level":"error","msg":"fake copy failed"}' >&2
@@ -208,6 +229,7 @@ print(json.dumps([
         esac
         mkdir -p "$target"
         block_if_requested
+        stats_if_requested
         transfer_files
         case "${FAKE_RCLONE_DAMAGE-}" in
             size) truncate -s 1 "$target/holo.tar.zst" ;;
@@ -468,6 +490,100 @@ fn members(path: &Path) -> Vec<PathBuf> {
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn archive_progress_reports_bytes_and_uses_an_earlier_size_only_as_an_estimate() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("data/alpha/extra", "an extra file in the earlier run");
+
+    let first = fx
+        .create()
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success();
+    let previous = fx.move_latest_run(FIRST_RUN);
+    let total = holo_log::size(
+        fs::metadata(previous.join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    first
+        .stderr(predicate::str::contains(
+            "→ archiving alpha (stopped)\n    ",
+        ))
+        .stderr(predicate::str::contains(format!("    {total} · ")))
+        .stderr(predicate::str::contains(" of ~").not());
+    fs::remove_file(fx.path("data/alpha/extra")).unwrap();
+
+    let output = fx
+        .create()
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success();
+    let done = holo_log::size(
+        fs::metadata(fx.run().join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    output
+        .stderr(predicate::str::contains(
+            "→ archiving alpha (stopped)\n    ",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "    {done} of ~{total} · "
+        )));
+
+    fx.move_latest_run(SECOND_RUN);
+    fx.create()
+        .arg("-vv")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(" B/s").not());
+}
+
+#[test]
+fn parallel_archives_report_both_apps_and_keep_reporting_after_one_finishes() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    let output = fx
+        .create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_PARALLEL_ARCHIVES", "1")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .env("FAKE_SLOW_ARCHIVE_APP", "alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (snapshot)"))
+        .stderr(predicate::str::contains("archiving beta (snapshot)"));
+    let stderr = std::str::from_utf8(&output.get_output().stderr).unwrap();
+    let (overlap, after_beta) = stderr.split_once("✓ archived beta").unwrap();
+    let (alpha_only, _) = after_beta.split_once("✓ archived alpha").unwrap();
+    let alpha = overlap.lines().find(|line| line.starts_with("    alpha: "));
+    let beta = overlap.lines().find(|line| line.starts_with("    beta: "));
+    let solo = alpha_only.lines().find(|line| {
+        line.strip_prefix("    ").is_some_and(|text| {
+            text.starts_with(|c: char| c.is_ascii_digit()) && text.contains("/s")
+        })
+    });
+    assert!(
+        alpha.is_some() && beta.is_some() && solo.is_some(),
+        "{stderr}"
+    );
+    eprintln!(
+        "{}\n{}\n✓ archived beta{}\n{}",
+        alpha.unwrap(),
+        beta.unwrap(),
+        after_beta.lines().next().unwrap(),
+        solo.unwrap()
+    );
 }
 
 #[test]
@@ -1423,6 +1539,64 @@ fn retention_can_retry_when_a_failed_deletion_left_no_manifest() {
             "· removed run {FIRST_RUN}"
         )));
     assert!(!old.exists());
+}
+
+#[test]
+fn rclone_copy_stats_show_progress_during_upload_and_download() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    for (args, step, done) in [
+        (&["backup", "upload"][..], "uploading", "uploaded"),
+        (
+            &["backup", "download", FIRST_RUN][..],
+            "downloading",
+            "downloaded",
+        ),
+    ] {
+        let output = fx
+            .remote()
+            .args(args)
+            .env("FAKE_RCLONE_STATS", "1")
+            .env("HOLO_TEST_PROGRESS_MS", "20")
+            .assert()
+            .success();
+        let stderr = std::str::from_utf8(&output.get_output().stderr).unwrap();
+        let (_, after_step) = stderr
+            .split_once(&format!("→ {step} {FIRST_RUN}\n"))
+            .unwrap();
+        let (details, _) = after_step
+            .split_once(&format!("✓ {done} {FIRST_RUN}"))
+            .unwrap();
+        assert!(details.contains("    1.0 MiB of 4.0 MiB · "), "{stderr}");
+        if step == "uploading" {
+            fs::remove_dir_all(&local).unwrap();
+        }
+    }
+    assert!(local.join("manifest.toml").is_file());
+
+    for line in fx.rclone_log().lines() {
+        assert_eq!(
+            line.contains("--stats 5s --stats-log-level NOTICE"),
+            line.starts_with("copy "),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn rclone_stats_never_appear_in_verbose_messages_or_replace_the_last_diagnostic() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("FAKE_RCLONE_STATS", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", "notice")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "rclone copy failed (exit status: 1): fake copy stopped",
+        ))
+        .stderr(predicate::str::contains("fake transfer statistics").not());
 }
 
 #[test]
@@ -2485,6 +2659,60 @@ fn verify_reports_damage_and_refuses_a_newer_format() {
 }
 
 #[test]
+fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    let previous = fx.seed_run(FIRST_RUN);
+    let estimate: u64 = ["holo.tar.zst", "apps/alpha.tar.zst"]
+        .iter()
+        .map(|file| fs::metadata(previous.join(file)).unwrap().len())
+        .sum();
+    let needed = holo_log::size(estimate);
+
+    fx.create()
+        .args(["--dry-run", "alpha"])
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "0 B free at {}, estimated run size {needed}",
+            fx.path("backups").display()
+        )));
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.create()
+        .arg("alpha")
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "backup_dir has 0 B free, and the new run needs about {needed}. Free space or set backup_dir to a larger disk",
+        )));
+    assert_eq!(fx.run(), previous);
+    assert!(!fx.log().lines().any(|line| line.starts_with("stop ")));
+
+    fx.create()
+        .arg("alpha")
+        .env("HOLO_TEST_FREE_SPACE", estimate.to_string())
+        .assert()
+        .success();
+    assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn first_backup_proceeds_without_an_estimate() {
+    let fx = stop_fixture();
+    fx.create()
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "· no earlier run to estimate the size of this run",
+        ));
+    assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
 fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
     for snapshot in [false, true] {
         let fx = stop_fixture();
@@ -2573,6 +2801,67 @@ fn restore(fx: &Fixture) -> Command {
     let mut cmd = fx.holo();
     cmd.args(["restore", "latest"]);
     cmd
+}
+
+#[test]
+fn extract_progress_reports_the_exact_archive_size_and_restores_the_files() {
+    let fx = backed_up();
+    let total = holo_log::size(
+        fs::metadata(fx.run().join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    fx.write("data/alpha/data", "changed data after the backup");
+
+    restore(&fx)
+        .arg("alpha")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "extract")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("→ extracting alpha\n    "))
+        .stderr(predicate::str::contains(format!(
+            "    {total} of {total} · "
+        )));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn an_interrupt_during_extract_releases_a_blocked_pipe_writer() {
+    use std::io::Read as _;
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    // An incompressible archive is larger than the pipe and blocks the writer.
+    let mut source = fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(2 * 1024 * 1024);
+    let mut file = fs::File::create(fx.path("data/alpha/large")).unwrap();
+    std::io::copy(&mut source, &mut file).unwrap();
+    fx.create().assert().success();
+    let child = restore(&fx)
+        .arg("alpha")
+        .env("FAKE_HANG_OP", "extract")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    child
+        .wait_with_output()
+        .unwrap()
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("restore interrupted"));
 }
 
 #[test]

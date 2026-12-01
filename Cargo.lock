@@ -695,6 +695,7 @@ dependencies = [
 name = "holo-log"
 version = "0.15.1"
 dependencies = [
+ "rustix",
  "tracing",
  "tracing-subscriber",
 ]

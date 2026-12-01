@@ -15,5 +15,6 @@ publish = false
 workspace = true
 
 [dependencies]
+rustix.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
