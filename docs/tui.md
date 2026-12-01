@@ -106,6 +106,17 @@ commands, it changes no container. Press `u` to apply the change.
 `c`, `u`, and `d` act on the stack that is selected in the Stacks pane. They
 work while the Stacks pane or the services pane has the focus.
 
+## Use the mouse
+
+Roll the mouse wheel over a pane to scroll it. In the Stacks or services
+pane, the wheel moves the selection. In the Output pane, it scrolls the
+text and stops following new output. When a dialog is open, the wheel
+acts like ↑ and ↓ in that dialog.
+
+Left-click inside a pane to focus it. Click a stack or service row to
+focus its pane and select the row. To select text for copying, hold Shift
+while you drag. In some Mac terminals, hold Option instead.
+
 ## Run a command from the list
 
 Press `:` to open the command list. It holds every holo command except
