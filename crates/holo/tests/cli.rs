@@ -1727,19 +1727,58 @@ fn a_named_disabled_stack_is_refused_by_up_and_noted_by_config_and_ls() {
         .args(["docker", "ls", "second"])
         .assert()
         .success()
-        .stdout("enabled   web\n")
+        .stdout("disabled  web\n")
         .stderr(predicate::str::contains(noted));
     fx.holo()
         .args(["docker", "ls"])
         .assert()
         .success()
-        .stdout(predicate::str::contains("enabled   second/web\n"))
+        .stdout(predicate::str::contains("disabled  second/web\n"))
+        .stdout(predicate::str::contains("enabled   stack/"))
         .stderr(predicate::str::contains(noted));
     fx.holo()
         .args(["docker", "down", "second"])
         .assert()
         .success();
     assert_eq!(fx.read("docker.log").matches(" down").count(), 1);
+}
+
+#[test]
+fn toggling_a_service_of_a_disabled_stack_names_stack_enable() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["docker", "disable", "second/web"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "second/web disabled; stack `second` is disabled, so run `holo stack enable second`, \
+             then `holo docker up second`, to apply",
+        ));
+    fx.holo()
+        .args(["docker", "disable", "second/web"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("second/web is already disabled"))
+        .stderr(predicate::str::contains(
+            "stack `second` is disabled; `holo docker up` skips it",
+        ));
+    fx.holo()
+        .args(["stack", "enable", "second"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["docker", "enable", "second/web"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "second/web enabled; run `holo docker up second` to apply",
+        ));
+    assert!(!fx.path("docker.log").exists());
 }
 
 /// The order in which a `holo docker` command run on `fx` announces the

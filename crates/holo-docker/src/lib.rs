@@ -559,12 +559,14 @@ fn each(
 }
 
 /// Lists services; with several stacks each id starts with its stack, so
-/// that a line is an address.
+/// that a line is an address. Every service of a disabled stack shows as
+/// disabled, since `up` starts none of them.
 fn list(selected: &[Selected]) -> Result<()> {
     let several = selected.len() > 1;
     let mut out = io::stdout().lock();
     for stack in selected {
-        if !stack.is_enabled() {
+        let stack_enabled = stack.is_enabled();
+        if !stack_enabled {
             note_disabled(&stack.name);
         }
         let prefix = if several {
@@ -573,25 +575,33 @@ fn list(selected: &[Selected]) -> Result<()> {
             String::new()
         };
         for service in stack.open()?.services()? {
-            let state = state(service.is_enabled());
+            let state = state(stack_enabled && service.is_enabled());
             writeln!(out, "{state:<9} {prefix}{}", service.id())?;
         }
     }
     Ok(())
 }
 
+/// `holo docker enable` and `disable`. For a service of a disabled stack,
+/// the hint names `holo stack enable` first, since `up` refuses the stack.
 fn set_enabled(config: &Config, address: &str, enabled: bool) -> Result<()> {
     let found = address::find(config, &Address::parse(address)?)?;
     let state = state(enabled);
+    let (id, stack) = (found.id(), &found.stack_name);
+    let stack_enabled = target::is_enabled(found.stack.root());
 
-    if found.service.set_enabled(enabled)? {
-        done!(
-            "{} {state}; run `holo docker up {}` to apply",
-            found.id(),
-            found.stack_name
-        );
+    if !found.service.set_enabled(enabled)? {
+        note!("{id} is already {state}");
+        if !stack_enabled {
+            note_disabled(stack);
+        }
+    } else if stack_enabled {
+        done!("{id} {state}; run `holo docker up {stack}` to apply");
     } else {
-        note!("{} is already {state}", found.id());
+        done!(
+            "{id} {state}; stack `{stack}` is disabled, so run `holo stack enable {stack}`, then \
+             `holo docker up {stack}`, to apply"
+        );
     }
     Ok(())
 }
