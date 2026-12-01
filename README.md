@@ -37,7 +37,22 @@ From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`,
 
 ## Documentation
 
-- [The docs pages](docs/README.md)
+The [docs](docs/README.md) explain each task in plain English, and list
+the words holo uses.
+
+- [Getting started](docs/getting-started.md): install holo, make a first stack and service, and deploy it.
+- [Configuration](docs/configuration.md): host preferences with `holo config`, and key settings with `holo env`.
+- [Stacks](docs/stacks.md): make, register, enable and disable stacks, and use the infra stack.
+- [Deploying stacks](docs/deploy.md): `holo docker up`, `down`, `config` and `ls`, and what `up` does.
+- [Services](docs/services.md): add a service, change it on one host, and managed template files.
+- [Routes](docs/routes.md): reach a service through the tunnel or through Caddy.
+- [Dockflare](docs/dockflare.md): the tunnel, its UI, and Cloudflare Access.
+- [Caddy](docs/caddy.md): direct routes, their DNS records, and what they expose.
+- [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
+- [Backup and restore](docs/backup.md): back up a host, check a backup, and restore it.
+- [Updating holo](docs/updating.md): update holo, its plugins and its template files.
+- [Upgrade notes](docs/upgrade-notes.md): move an older host or service to the current version.
+- [Plugins](docs/plugins.md): run, install and publish plugins.
 
 ## Roadmap
 
