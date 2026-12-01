@@ -25,6 +25,9 @@ holo stores preferences in `~/.config/holo/config.toml`. If
 holo makes sure that a value is valid when you set it. `holo config unset`
 removes a key, so the key gets its default again.
 
+The values of `data_dir`, `stacks_dir`, and `backup_dir` must be absolute
+paths. Each path must name a folder below `/` and contain no `..` part.
+
 ## Preferences
 
 | Key | Variable | Default | Meaning |

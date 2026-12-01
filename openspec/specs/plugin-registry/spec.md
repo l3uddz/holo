@@ -12,8 +12,8 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 
 #### Scenario: Installed plugin
 
-- **GIVEN** the plugin `backup` was installed from `example/holo-backup` at `v1.2.0`
-- **THEN** `~/.local/share/holo/plugins/backup/` holds `holo-backup` and a `release.toml` with `repo = "example/holo-backup"` and `version = "1.2.0"`
+- **GIVEN** the plugin `health` was installed from `example/holo-health` at `v1.2.0`
+- **THEN** `~/.local/share/holo/plugins/health/` holds `holo-health` and a `release.toml` with `repo = "example/holo-health"` and `version = "1.2.0"`
 
 ### Requirement: Add a plugin
 
@@ -21,15 +21,15 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 
 #### Scenario: New plugin
 
-- **GIVEN** the latest release of `example/holo-backup` is `v1.2.0`, with the asset `holo-backup-x86_64-unknown-linux-musl.tar.gz`
-- **WHEN** the user runs `holo plugin add backup example/holo-backup`
-- **THEN** holo installs the plugin `backup` at version 1.2.0, logs that, and `holo backup` runs it
+- **GIVEN** the latest release of `example/holo-health` is `v1.2.0`, with the asset `holo-health-x86_64-unknown-linux-musl.tar.gz`
+- **WHEN** the user runs `holo plugin add health example/holo-health`
+- **THEN** holo installs the plugin `health` at version 1.2.0, logs that, and `holo health` runs it
 
 #### Scenario: Already installed
 
-- **GIVEN** the plugin `backup` is installed
-- **WHEN** the user runs `holo plugin add backup other/repo`
-- **THEN** holo fails with an error that `backup` is already installed, and changes nothing
+- **GIVEN** the plugin `health` is installed
+- **WHEN** the user runs `holo plugin add health other/repo`
+- **THEN** holo fails with an error that `health` is already installed, and changes nothing
 
 #### Scenario: Name of a built-in command
 
@@ -42,9 +42,9 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 
 #### Scenario: Two plugins
 
-- **GIVEN** the plugins `backup` (`example/holo-backup`, 1.2.0) and `dns` (`example/holo-dns`, 0.3.1)
+- **GIVEN** the plugins `health` (`example/holo-health`, 1.2.0) and `dns` (`example/holo-dns`, 0.3.1)
 - **WHEN** the user runs `holo plugin ls`
-- **THEN** stdout lists `backup` and then `dns`, each with its repository and version
+- **THEN** stdout lists `dns` and then `health`, each with its repository and version
 
 ### Requirement: Remove a plugin
 
@@ -52,9 +52,9 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 
 #### Scenario: Remove an installed plugin
 
-- **GIVEN** the plugin `backup` is installed, and no `holo-backup` is on `PATH`
-- **WHEN** the user runs `holo plugin rm backup`
-- **THEN** `holo plugin ls` no longer lists it, and `holo backup` fails as an unknown command
+- **GIVEN** the plugin `health` is installed, and no `holo-health` is on `PATH`
+- **WHEN** the user runs `holo plugin rm health`
+- **THEN** `holo plugin ls` no longer lists it, and `holo health` fails as an unknown command
 
 ### Requirement: Broken plugins
 
@@ -62,6 +62,6 @@ When a managed plugin is broken, `holo <name>` and `holo update` SHALL fail for 
 
 #### Scenario: Missing release record
 
-- **GIVEN** the directory of the plugin `backup` has no `release.toml`
-- **WHEN** the user runs `holo backup`
-- **THEN** holo fails with an error that `backup` is broken and suggests `holo plugin rm backup`, and runs nothing
+- **GIVEN** the directory of the plugin `health` has no `release.toml`
+- **WHEN** the user runs `holo health`
+- **THEN** holo fails with an error that `health` is broken and suggests `holo plugin rm health`, and runs nothing

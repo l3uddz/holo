@@ -44,7 +44,7 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `docker
 
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir` and `stacks_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
+Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`, and `backup_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
 
 #### Scenario: Invalid value
 
