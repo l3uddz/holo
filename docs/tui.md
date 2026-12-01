@@ -41,8 +41,8 @@ The screen has a header, three panes, and a footer:
   - CONTAINER: the state, such as `● running`, `● healthy`, `● unhealthy`,
     `○ exited`, or `– none`. When a service has more than one container, the
     row shows the worst state and the count, such as `● running ×2`.
-  - ROUTE: the kind and the hostname of the route, when it has one. See
-    [Routes](routes.md).
+  - ROUTE shows the holo route kind and hostname when set, or the kind
+    `tunnel` and the hostname for an enabled Dockflare [route](routes.md).
   - TEMPLATE: for a managed template file, the template and its version.
     `→ v6` means that `holo update` has a newer version. `edited` means
     that somebody edited the file by hand. See
