@@ -96,6 +96,21 @@ jobs:
           HOLO_TEST_REAL_DOCKER: "1"
         run: mise run test:docker
 
+      # The tests must remove everything they made.
+      - name: Check that the tests left nothing behind
+        run: |
+          set -eu
+          containers=$(docker ps -a -q --filter name=holo-it-)
+          networks=$(docker network ls -q --filter name=holo-it-)
+          images=$(docker image ls -a -q --filter label=holo.it)
+          if [ -n "$containers$networks$images" ]; then
+            docker ps -a --filter name=holo-it-
+            docker network ls --filter name=holo-it-
+            docker image ls -a --filter label=holo.it
+            echo "::error::the tests left containers, networks or images behind"
+            exit 1
+          fi
+
       - name: Show Docker's state
         if: failure()
         run: |
