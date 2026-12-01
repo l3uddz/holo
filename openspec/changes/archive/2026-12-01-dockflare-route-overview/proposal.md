@@ -11,6 +11,13 @@ column in `holo tui` leaves this route blank. This change delivers issue #123.
   the route and has no holo ingress hostname.
 - Give a holo ingress hostname and its route kind priority.
 
+**Non-goals:**
+- Dockflare's indexed labels, such as `dockflare.0.hostname`;
+- reading Dockflare's own state or its access groups;
+- any change to the templates or to the routes holo plans.
+
+Existing stacks deploy the same way.
+
 ## Capabilities
 
 ### New Capabilities
