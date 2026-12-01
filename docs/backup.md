@@ -253,7 +253,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
-  stopped. If something kills holo while it has containers stopped, the next
+  stopped. It reports any other error before it exits with status 130.
+  If something kills holo while it has containers stopped, the next
   backup or restore starts them first. It notes
   `recovering containers for <app>`. If Docker cannot start one, holo stops
   and names the file `backup-stopped` next to the configuration file. Fix

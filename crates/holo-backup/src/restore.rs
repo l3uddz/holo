@@ -109,11 +109,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     }
     let interrupt = Interrupt::new(config)?;
     let result = restore(args, config, &dir, &manifest, remap, &interrupt);
-    if interrupt.cancelled() {
-        note!("restore interrupted");
-        return Ok(ExitCode::from(130));
-    }
-    let (status, hint) = result?;
+    let (status, hint) = interrupt.finish("restore", result)?;
     print_hint(config, hint);
     Ok(status)
 }

@@ -76,6 +76,13 @@ fn main() -> ExitCode {
             error!("{interrupted}");
             return interrupted.exit_code();
         }
+        if let Some(interrupted) = err.downcast_ref::<holo_backup::Interrupted>() {
+            if let Some(failure) = interrupted.failure() {
+                error!("{failure:#}");
+            }
+            holo_log::note!("{interrupted}");
+            return ExitCode::from(130);
+        }
         error!("{err:#}");
         ExitCode::FAILURE
     })

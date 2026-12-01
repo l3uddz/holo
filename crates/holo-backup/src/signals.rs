@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::fmt;
 use std::process::{Child, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -11,6 +12,39 @@ use signal_hook::iterator::{Handle, Signals};
 use tracing::warn;
 
 use crate::proc;
+
+/// A backup or restore command stopped by a signal.
+#[derive(Debug)]
+pub struct Interrupted {
+    operation: &'static str,
+    failure: Option<anyhow::Error>,
+}
+
+impl Interrupted {
+    /// The operation error, if something other than the interruption failed.
+    pub fn failure(&self) -> Option<&anyhow::Error> {
+        self.failure.as_ref()
+    }
+}
+
+impl fmt::Display for Interrupted {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{} interrupted", self.operation)
+    }
+}
+
+impl std::error::Error for Interrupted {}
+
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+
+impl fmt::Display for Cancelled {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("backup or restore interrupted")
+    }
+}
+
+impl std::error::Error for Cancelled {}
 
 pub(crate) struct Interrupt {
     state: Arc<State>,
@@ -51,12 +85,22 @@ impl Interrupt {
     }
 
     pub(crate) fn check(&self) -> Result<()> {
-        ensure!(!self.cancelled(), "backup or restore interrupted");
+        if self.cancelled() {
+            return Err(Cancelled.into());
+        }
         ensure!(
             !self.state.aborted.load(Ordering::Acquire),
             "backup stopped after an archive write failed"
         );
         Ok(())
+    }
+
+    pub(crate) fn finish<T>(&self, operation: &'static str, result: Result<T>) -> Result<T> {
+        if !self.cancelled() {
+            return result;
+        }
+        let failure = result.err().filter(|err| !err.is::<Cancelled>());
+        Err(Interrupted { operation, failure }.into())
     }
 
     pub(crate) fn abort_helpers(&self, config: &Config) {

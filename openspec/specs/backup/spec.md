@@ -175,7 +175,7 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 ### Requirement: Containers come back
 
-holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. It SHALL exit with 130 on SIGINT, SIGTERM or SIGHUP. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
+holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. On SIGINT, SIGTERM or SIGHUP, it SHALL report any other error before it exits with 130. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 

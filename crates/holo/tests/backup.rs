@@ -667,6 +667,46 @@ fn signals_kill_the_helper_and_restart_the_containers() {
     }
 }
 
+#[test]
+fn an_interrupted_backup_or_restore_reports_restart_failure() {
+    for (operation, fx, helper_op) in [
+        ("backup", stop_fixture(), "archive"),
+        ("restore", backed_up(), "exchange"),
+    ] {
+        let mut command = if operation == "backup" {
+            fx.create()
+        } else {
+            let mut command = restore(&fx);
+            command.arg("alpha");
+            command
+        };
+        let child = command
+            .env("FAKE_HANG_OP", helper_op)
+            .env("FAKE_START_FAIL", "aa")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.path("ready"));
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = stderr
+            .find("containers could not be started; fix the Docker errors and rerun")
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(failure < stderr.find(&format!("{operation} interrupted")).unwrap());
+        assert!(stderr[failure..].contains("backup-stopped"), "{stderr}");
+        assert_eq!(output.status.code(), Some(130));
+        let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+        assert!(journal.contains("ids = [\"aa\"]"), "{journal}");
+    }
+}
+
 fn wait_for(path: &Path) {
     for _ in 0..500 {
         if path.exists() {
