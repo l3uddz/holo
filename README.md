@@ -1624,6 +1624,8 @@ mise run ci      # all of the above
 mise run dist    # release archive and SHA256SUMS in dist/
 ```
 
+`mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon. It creates and removes containers, images and networks on that host, so only the [docker.yml](.github/workflows/docker.yml) workflow runs it, on throwaway CI runners.
+
 `build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
 **Releasing.** Set the new `version` under `[workspace.package]` in `Cargo.toml` through a PR. After it merges, tag that commit on `main` as `v<version>` and push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, runs `mise run ci` and `mise run dist`, and publishes the archive and `SHA256SUMS` as a GitHub Release.

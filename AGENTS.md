@@ -103,7 +103,7 @@ Cargo workspace; run commands from the repository root.
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
-  calls them. `.github/workflows/release.yml` runs on a `v<version>` tag: it
+  calls them, and `.github/workflows/docker.yml` calls `test:docker`. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
   publishes the archive and `SHA256SUMS` that `mise run dist` builds. Release
   asset names carry no version, so `holo update` can always fetch `latest`.
@@ -215,7 +215,8 @@ Use documentation values such as `example.com` and `192.0.2.0/24`.
 
 ## Checks
 
-Run `mise run ci` before pushing; it runs exactly what CI runs:
+Run `mise run ci` before pushing; it runs exactly what `ci.yml` runs, and
+needs no Docker:
 
 - `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
   (`-D warnings`, pedantic and cargo groups, and cognitive complexity
@@ -243,6 +244,16 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   tracks a recent stable release.
 - `mise run build-musl`: builds the static release target, which needs
   `musl-tools` for `ring`.
+
+`.github/workflows/docker.yml` runs `mise run test:docker` against real
+daemons: the newest Docker release, once with the classic image store and
+once with the containerd one, on every PR, on `main` and weekly. It runs
+the ignored tests in `crates/holo/tests/docker_real.rs`, which drive the
+`holo` binary with real Compose and a test registry. They change Docker on
+the host, so each fails at once unless `HOLO_TEST_REAL_DOCKER=1`, which
+only the workflow sets. Never run them on a machine with real containers.
+Every name they make starts with `holo-it-<random>`, and they remove only
+such names.
 
 Add or update tests with every behavior change. Keep `Cargo.lock` committed.
 
