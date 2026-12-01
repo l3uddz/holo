@@ -531,6 +531,45 @@ fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
 }
 
 #[test]
+fn tui_ctrl_c_returns_from_the_env_set_form() {
+    let fx = Fixture::new();
+    let holo = fx.std_holo();
+    let transcript = fx.path("tui.log");
+    let output = fs::File::create(&transcript).unwrap();
+    let mut tui = Running {
+        child: std::process::Command::new("script")
+            .args([
+                "--quiet",
+                "--return",
+                "--command",
+                "stty rows 24 cols 80 && exec \"$HOLO_TEST_EXE\" tui",
+                "/dev/null",
+            ])
+            .current_dir(holo.get_current_dir().unwrap())
+            .env_clear()
+            .envs(holo.get_envs().map(|(key, value)| (key, value.unwrap())))
+            .env("HOLO_TEST_EXE", holo.get_program())
+            .env("TERM", "xterm")
+            .stdin(Stdio::piped())
+            .stdout(output.try_clone().unwrap())
+            .stderr(output)
+            .spawn()
+            .unwrap(),
+        stderr: transcript,
+    };
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let mut keys = tui.child.stdin.take().unwrap();
+    tui.wait_for(": commands", deadline);
+    keys.write_all(b":env set\r").unwrap();
+    tui.wait_for("Usage: holo env set", deadline);
+    keys.write_all(b"\x03\x03?").unwrap();
+    tui.wait_for("Help · holo", deadline);
+    keys.write_all(b"\x03\x03").unwrap();
+    let (success, transcript) = tui.finish(deadline);
+    assert!(success, "{transcript}");
+}
+
+#[test]
 fn docker_ls_shows_state_in_path_order() {
     Fixture::new()
         .holo()

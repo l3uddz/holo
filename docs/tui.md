@@ -19,8 +19,7 @@ Run it in a terminal that has at least 60 columns and 16 rows. Both the
 input and the output of holo must be a terminal, so you cannot pipe it.
 Press `q` to close the screen. holo puts your terminal back as it was.
 While the command list or a form is open, `q` types the letter `q` instead
-of closing. Press Esc to close the overlay first, or press Ctrl-C to close
-the screen.
+of closing. Press Esc or Ctrl-C to go back.
 
 ## What the screen shows
 
@@ -77,8 +76,8 @@ reverse text still show the focus and the selection.
 
 ## Keys
 
-Press `?` to see the keys and the version of holo. Press Esc to close the
-help.
+Press `?` to see the keys and the version of holo. Press Esc or Ctrl-C to
+close help.
 
 | Key | What it does |
 | --- | --- |
@@ -96,7 +95,8 @@ help.
 | `:` | Open the command list |
 | `?` | Show the help |
 | `q` | Close the screen |
-| Ctrl-C | Interrupt the running command, or close the screen when no command runs |
+| Esc or Ctrl-C | Close the current dialog |
+| Ctrl-C on the main screen | Interrupt the running command, or close the screen when idle |
 
 Space works in the services pane, on a row that has a folder. It runs
 `holo docker disable <stack>/<service>` for an enabled service, and
@@ -122,8 +122,8 @@ summary. It also holds `run a plugin`.
 2. Select a command with ↑ and ↓. Press Enter to open its form.
 3. Fill in the fields. Then press Enter to run the command.
 
-Press Esc to go back from the form to the list, and Esc again to close the
-list.
+Press Esc or Ctrl-C to go back from the form to the list. Press either
+key again to close the list.
 
 ### The form
 
@@ -204,9 +204,9 @@ The screen shows the full command and asks before it runs one of these:
 - `holo backup create` and `holo restore`, without `--dry-run`.
 - `holo update`, without `--check`.
 
-Press `y` to run the command. Press `n` or Esc to cancel. Enter does
-nothing here, so that a key that you pressed too early cannot start the
-command. Use ↑ and ↓ to scroll a long command.
+Press `y` to run the command. Press `n`, Esc, or Ctrl-C to cancel. Enter
+does nothing here, so that a key that you pressed too early cannot start
+the command. Use ↑ and ↓ to scroll a long command.
 
 ## Secrets
 
@@ -232,8 +232,8 @@ Compose configuration.
 - If holo stops with `holo tui requires a terminal on stdin and stdout`,
   run `holo tui` directly in a terminal, without a pipe or a redirect.
 - If the screen shows only `Terminal too small (need 60x16)`, make the
-  window larger. Until then, you can only close the screen or interrupt a
-  command.
+  window larger. You can still dismiss a dialog, close the screen, or
+  interrupt a command.
 - If the header shows `docker unavailable`, holo cannot ask Docker for the
   containers. The screen still shows the stacks and services from their
   files, with the state `unknown` and `?` for the counts. Make sure that
@@ -243,8 +243,9 @@ Compose configuration.
   with `holo config`, and the next refresh clears it.
 - If the footer says `Wait for the running action to finish.` or
   `An action is running. Press Ctrl-C to interrupt.`, a command still runs
-  in the Output pane. Wait for it, or press Ctrl-C to interrupt it.
-- If a command does not stop after Ctrl-C, press Ctrl-C again. holo then
-  stops the command and the programs that it started at once.
+  in the Output pane. From the main screen, press Ctrl-C to interrupt it.
+- If a command does not stop after Ctrl-C, press Ctrl-C again from the
+  main screen. holo then stops the command and the programs that it
+  started at once.
 - If `holo docker config` fails, the Output pane shows the Compose error
   under the step. See [Check a stack](deploy.md#check-a-stack).
