@@ -36,6 +36,16 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 - **WHEN** the user runs `holo plugin add docker example/holo-docker` or `holo plugin add help example/holo-help`
 - **THEN** holo fails with an error that the name is a built-in command
 
+### Requirement: Report plugin installation errors
+
+Only a not-found error when checking the target path SHALL count as an absent plugin. `holo plugin add` SHALL report an existing target as already installed and leave it in place. Other errors when checking the target path or renaming the directory SHALL report the target path and the cause.
+
+#### Scenario: An empty directory at the target
+
+- **GIVEN** an empty directory appears at the target path during a plugin download
+- **WHEN** holo tries to install the plugin
+- **THEN** holo reports that the plugin is already installed and leaves the directory empty
+
 ### Requirement: List plugins
 
 `holo plugin ls` SHALL print one line for each managed plugin on stdout, in name order and aligned columns: the name, its repository, and its version. A plugin directory without a valid `release.toml` or binary SHALL be listed as `broken`. With no plugin, it SHALL print nothing and log that none is installed.
@@ -55,6 +65,16 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 - **GIVEN** the plugin `health` is installed, and no `holo-health` is on `PATH`
 - **WHEN** the user runs `holo plugin rm health`
 - **THEN** `holo plugin ls` no longer lists it, and `holo health` fails as an unknown command
+
+### Requirement: Plugin changes share the backup lock
+
+`holo plugin add` and `holo plugin rm` SHALL take the exclusive `backup.lock` next to the configuration file before changing a plugin. If another command holds the lock, they SHALL fail at once and report that the backup lock is held. `holo plugin ls` SHALL run without taking the lock.
+
+#### Scenario: Backup running
+
+- **GIVEN** a backup holds the lock
+- **WHEN** the user runs `holo plugin add` or `holo plugin rm`
+- **THEN** the command fails, reports that the backup lock is held, and changes no plugin
 
 ### Requirement: Broken plugins
 

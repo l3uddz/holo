@@ -307,7 +307,9 @@ fn another_run_cannot_take_the_lock() {
     fx.create()
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("a backup or restore is running"));
+        .stderr(predicate::str::contains(
+            "another holo command holds the backup lock",
+        ));
     assert!(!fx.path("backups").exists());
 }
 

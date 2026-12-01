@@ -728,6 +728,7 @@ dependencies = [
  "holo-docker",
  "holo-http",
  "holo-log",
+ "rustix",
  "serde_json",
  "sha2",
  "tar",

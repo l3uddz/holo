@@ -76,9 +76,11 @@ newer templates, updates the plugins and templates.
   again.
 - `--check` installs nothing, so it never hands off.
 
-Backups, restores, and updates share a lock. If another command holds the
-lock, an update exits before it installs anything. `holo update --check` can
-still run.
+Backups, restores, updates, and commands that add or remove plugins share
+the `backup.lock` file next to the configuration file. If another command
+holds the lock, an update exits before it installs anything. The new
+binary takes the lock again before it reads the plugin list.
+`holo update --check` can still run while the lock is held.
 
 ## Template files
 
@@ -150,5 +152,5 @@ download URL.
   At the end, it exits with 1.
 - If holo stops because of the GitHub rate limit, wait until the time that
   holo names, or give a token. See [The GitHub token](#the-github-token).
-- If the update exits because another command holds the lock, a backup,
-  restore, or update is running. Run `holo update` again when it ends.
+- If the update exits because another command holds the backup lock, run
+  `holo update` again when that command finishes.

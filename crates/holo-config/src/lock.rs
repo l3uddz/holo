@@ -16,7 +16,7 @@ use rustix::fs::{Mode, OFlags};
 
 use crate::save;
 
-/// Exclusive lock shared by backups, restores, and updates.
+/// Exclusive lock shared by backups, restores, updates, and plugin changes.
 #[derive(Debug)]
 pub struct BackupLock {
     _file: File,
@@ -34,7 +34,10 @@ impl BackupLock {
         let file = open(&path)?;
         match file.try_lock() {
             Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => bail!("a backup or restore is running"),
+            Err(TryLockError::WouldBlock) => bail!(
+                "another holo command holds the backup lock (a backup, restore, update or plugin \
+                 change); try again when it ends"
+            ),
             Err(TryLockError::Error(err)) => {
                 Err(err).with_context(|| format!("failed to lock {}", path.display()))
             }
