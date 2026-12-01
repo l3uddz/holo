@@ -103,7 +103,7 @@ When `loginctl show-user <user> --property=Linger --value` does not print `yes`,
 
 ### Requirement: Show the schedule
 
-`holo backup schedule show` SHALL print to stdout the schedule (`daily 03:00`, `weekly sun 03:00`, or `off`), the next run time, and the start time and result of the last run. The result SHALL be `success` when systemd reports `success` for a run that started, `failed` for any other result, and `-` when no run has started. Any other value that systemd does not know SHALL print as `-`.
+`holo backup schedule show` SHALL print to stdout the schedule (`daily 03:00`, `weekly sun 03:00`, or `off`), the next run time, and the start time and result of the last run. The last run SHALL show `running` while the service is active, `success` when the last run ended with the systemd result `success`, `failed` when it ended with any other result, and `-` when no run has ended. Any other value that systemd does not know SHALL print as `-`.
 
 #### Scenario: Last run failed
 

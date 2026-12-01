@@ -44,7 +44,7 @@ The remote window SHALL be the newest `backup_keep_remote` healthy runs of the h
 
 ### Requirement: Remote listing
 
-holo SHALL list the host folder once per command with `rclone lsf -R --files-only --format ps`. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
+holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
 
 #### Scenario: First upload of a host
 
@@ -75,13 +75,29 @@ Every command that uses the remote SHALL run `rclone` from `PATH`. When `rclone`
 
 ### Requirement: rclone settings that skip files
 
-holo SHALL remove from rclone's environment every `RCLONE_*` variable that selects which files rclone transfers or checks, such as `RCLONE_MAX_SIZE`, `RCLONE_EXCLUDE` or `RCLONE_FILTER_FROM`, and keep every other variable, such as the backend settings.
+holo SHALL remove from rclone's environment every `RCLONE_*` variable that selects which files rclone transfers or checks, such as `RCLONE_MAX_SIZE`, `RCLONE_EXCLUDE`, `RCLONE_HASH_FILTER` or `RCLONE_COMPARE_DEST`, and keep every other variable, such as the backend settings.
 
 #### Scenario: Size filter set
 
 - **GIVEN** `RCLONE_MAX_SIZE=50M` and a run with a 100 MiB archive
 - **WHEN** holo uploads the run
 - **THEN** the archive reaches the remote and the run counts as uploaded
+
+### Requirement: Checks before an upload
+
+Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded.
+
+#### Scenario: Archive missing locally
+
+- **GIVEN** `apps/plex.tar.zst` was deleted from a run by hand
+- **WHEN** holo uploads the run
+- **THEN** holo warns, names the archive, and uploads nothing of that run
+
+#### Scenario: Foreign file in the remote folder
+
+- **GIVEN** the remote folder of the run holds `notes.txt`
+- **WHEN** holo uploads the run
+- **THEN** holo warns, names `notes.txt`, and copies no `manifest.toml`
 
 ### Requirement: Upload a run
 
@@ -101,8 +117,8 @@ holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exc
 
 #### Scenario: Interrupted upload
 
-- **WHEN** a signal stops holo during the upload of a run
-- **THEN** holo stops rclone, copies no `manifest.toml`, deletes no run, and exits with 130
+- **WHEN** a signal stops holo during the upload of a run, before the copy of `manifest.toml` has finished on the remote
+- **THEN** holo stops rclone, the run stays not uploaded, holo deletes no run, and exits with 130
 
 ### Requirement: Upload output
 
@@ -142,13 +158,19 @@ After `holo backup create` writes a run, and when the user runs `holo backup upl
 
 ### Requirement: Remote expiry
 
-After the uploads, holo SHALL delete each uploaded run of its host that is expired: first its `manifest.toml` with `rclone deletefile`, then its folder with `rclone purge`. It SHALL log `· removed run <name> from the remote` for each. holo SHALL never delete a remote folder without `manifest.toml`, or any folder outside the folder of its host, or a name that is not a run time.
+After the uploads, holo SHALL work out the window again from the runs that are uploaded now, and SHALL delete each uploaded run of its host outside it: first its `manifest.toml` with `rclone deletefile`, then its folder with `rclone purge`. It SHALL log `· removed run <name> from the remote` for each. holo SHALL never delete a remote folder without `manifest.toml`, or any folder outside the folder of its host, or a name that is not a run time.
 
 #### Scenario: Old remote runs removed
 
 - **GIVEN** `backup_keep_remote` is `14` and 15 healthy uploaded runs
 - **WHEN** `holo backup create` uploads a 16th healthy run
 - **THEN** holo deletes the two oldest runs of its host, manifest first, and no folder of another host
+
+#### Scenario: Newer upload failed
+
+- **GIVEN** `backup_keep_remote` is `1`, one healthy uploaded run, and a newer healthy local run whose upload fails
+- **WHEN** remote expiry runs
+- **THEN** holo keeps the uploaded run
 
 #### Scenario: Leftover upload
 

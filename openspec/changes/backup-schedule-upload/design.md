@@ -30,7 +30,7 @@ All new code lives in `crates/holo-backup`; no new crate.
 - `manifest.rs`: a shared `host_name(config)` for the manifest and the remote folder, with the single-path-component check. A run-directory verifier that `verify.rs` and the download share, so the download can check a `.partial` folder that the public `verify` refuses.
 - `signals.rs`: a second kind of tracked child, an rclone process group, which cancellation signals with the same signal and reaps, instead of the `docker kill` used for helpers.
 - `lib.rs`: the new subcommands, `ls --remote [--host]`, and `schedule show`.
-- `crates/holo-config/src/key.rs`: `BackupKeepLocal` and `BackupKeepRemote` in task 1, `BackupRemote` in task 3.1, so that local retention never runs with a remote it does not know how to check.
+- `crates/holo-config/src/key.rs`: `BackupKeepLocal` and `BackupKeepRemote` in task 1, `BackupRemote` in task 3.2, together with the code that protects runs that are not uploaded.
 - `crates/holo-tui/src/action.rs`: `backup upload` and `backup schedule off` join the confirmation list.
 
 ### Order in `holo backup create` and `holo backup upload`
@@ -39,24 +39,24 @@ All new code lives in `crates/holo-backup`; no new crate.
 2. With a remote: list the host folder once and read the manifests of uploaded runs that are not local. A listing failure ends the remote work and turns off every deletion in this command.
 3. Work out one plan with `retention.rs` from that state: the window, the uploads, the expiries.
 4. Upload the planned runs oldest first, and record which succeeded.
-5. Expire remote runs outside the window (manifest first, then purge).
+5. Work out the window again from the runs that are uploaded now, and expire uploaded runs outside it (manifest first, then purge). A planned upload that failed never pushes an uploaded run out.
 6. Local retention from the same plan, with this command's successful uploads counted as uploaded.
 
-One plan from one listing means a run that step 5 expires is outside the window, so step 6 may delete it locally and nothing uploads it again. Everything runs inside the backup lock and the interrupt scope. A signal stops the current rclone process group, and no later step runs. The exit code is 1 when the run, an upload, an expiry or a deletion failed, and 130 after a signal.
+One listing for the whole command, and step 5 counting only real uploads, mean that a run step 5 expires is outside the window, so step 6 may delete it locally, nothing uploads it again, and a failed upload never costs an uploaded run. Everything runs inside the backup lock and the interrupt scope. A signal stops the current rclone process group, and no later step runs. The exit code is 1 when the run, an upload, an expiry or a deletion failed, and 130 after a signal.
 
 ### What counts as uploaded
 
-The manifest is the commit marker, and holo copies it last, only after two checks: holo's own comparison of file names and sizes from a fresh `lsf` of the run folder, and `rclone check --one-way` for hashes. The own comparison catches files that a filter skipped, also on providers or `crypt` remotes where `rclone check` can only compare sizes. holo does not use `check --download`, which would download every archive again. Expiry deletes the manifest first, so an interrupted purge leaves a folder that counts as not uploaded, which holo then never deletes and which `ls --remote` shows as `incomplete`.
+The manifest is the commit marker. Before an upload, holo checks the local archives against the sizes in the manifest, and refuses a remote run folder that holds files the local run lacks, so a marker never vouches for another tool's files. holo copies the manifest last, only after two checks: holo's own comparison of file names and sizes from a fresh `lsf` of the run folder, and `rclone check --one-way` for hashes. The own comparison catches files that a filter skipped, also on providers or `crypt` remotes where `rclone check` can only compare sizes. holo does not use `check --download`, which would download every archive again. Expiry deletes the manifest first, so an interrupted purge leaves a folder that counts as not uploaded, which holo then never deletes and which `ls --remote` shows as `incomplete`.
 
 The alternative, uploading to `<run>.partial` and moving the folder, needs a server-side directory move, which S3-like providers do as copy and delete: slow, and not atomic.
 
 ### rclone environment
 
-rclone gets holo's environment without these variables, so that a user's shell setting cannot make rclone skip an archive: `RCLONE_INCLUDE`, `RCLONE_INCLUDE_FROM`, `RCLONE_EXCLUDE`, `RCLONE_EXCLUDE_FROM`, `RCLONE_EXCLUDE_IF_PRESENT`, `RCLONE_FILTER`, `RCLONE_FILTER_FROM`, `RCLONE_FILES_FROM`, `RCLONE_FILES_FROM_RAW`, `RCLONE_MIN_SIZE`, `RCLONE_MAX_SIZE`, `RCLONE_MIN_AGE`, `RCLONE_MAX_AGE`, `RCLONE_MAX_DEPTH`, `RCLONE_IGNORE_EXISTING`, `RCLONE_IGNORE_SIZE`, `RCLONE_IGNORE_CHECKSUM`, `RCLONE_SIZE_ONLY`, `RCLONE_MAX_TRANSFER` and `RCLONE_DRY_RUN`. Every other `RCLONE_*` variable, such as backend settings, passes through. The holo size check stays as the second line of defence.
+rclone gets holo's environment without these variables, so that a user's shell setting cannot make rclone skip an archive: `RCLONE_INCLUDE`, `RCLONE_INCLUDE_FROM`, `RCLONE_EXCLUDE`, `RCLONE_EXCLUDE_FROM`, `RCLONE_EXCLUDE_IF_PRESENT`, `RCLONE_FILTER`, `RCLONE_FILTER_FROM`, `RCLONE_FILES_FROM`, `RCLONE_FILES_FROM_RAW`, `RCLONE_MIN_SIZE`, `RCLONE_MAX_SIZE`, `RCLONE_MIN_AGE`, `RCLONE_MAX_AGE`, `RCLONE_MAX_DEPTH`, `RCLONE_IGNORE_EXISTING`, `RCLONE_IGNORE_SIZE`, `RCLONE_IGNORE_CHECKSUM`, `RCLONE_SIZE_ONLY`, `RCLONE_MAX_TRANSFER`, `RCLONE_DRY_RUN`, `RCLONE_HASH_FILTER`, `RCLONE_COMPARE_DEST` and `RCLONE_COPY_DEST`. Every other `RCLONE_*` variable, such as backend settings, passes through. The holo size check stays as the second line of defence.
 
 ### Retention rules
 
-Names sort as times, because a run's name is its UTC start time. Healthy means every archive complete in the manifest. Local: keep the newest `backup_keep_local` healthy runs and everything newer; older runs and `.partial` folders are candidates. With a remote, a candidate of this host is deleted only when it is uploaded or outside the window. A run of another host, such as a download, is deleted like any candidate. Only names that `manifest::is_timestamp` accepts are touched locally, and on the remote only folders with a `manifest.toml` in the folder of this host. The docs say that a run of one app counts as a healthy run, so frequent runs of one app can push the last full run out.
+Names sort as times, because a run's name is its UTC start time. Healthy means every archive complete in the manifest. Local: keep the newest `backup_keep_local` healthy runs and everything newer; older runs and `.partial` folders are candidates. With a remote, a candidate of this host is deleted only when it is uploaded or outside the window. A run whose manifest names another host, such as a download or a run from before a `hostname` change, is never deleted by retention; holo notes it, and the docs say to remove it by hand once it is not needed. Only names that `manifest::is_timestamp` accepts are touched locally, and on the remote only folders with a `manifest.toml` in the folder of this host. The docs say that a run of one app counts as a healthy run, so frequent runs of one app can push the last full run out.
 
 ### Downloads
 
@@ -66,11 +66,16 @@ holo creates `<run>.partial` with `mkdir` at mode 0700 and fails when it exists,
 
 The timer has `OnCalendar=*-*-* HH:MM:00` for daily and `OnCalendar=<Day> *-*-* HH:MM:00` for weekly, with ` <timezone>` added when the `timezone` preference is set, `Persistent=true`, `Unit=holo-backup.service`, and `[Install]` `WantedBy=timers.target`. `systemd-analyze calendar` checks the calendar first, because `timezone` accepts any text without whitespace. The service has `Type=oneshot`, `ExecStart=<current_exe> backup create`, and `Environment=` lines for `PATH` and `HOLO_CONFIG`, where `HOLO_CONFIG` is the absolute path of the loaded config file. holo quotes each value with double quotes, escapes `\`, `"` and `%` (as `%%`), and refuses newlines. Before writing or removing anything, holo checks the user bus with `systemctl --user show-environment` and checks both file headers, so a failure leaves the old schedule running. The files are written atomically through a temporary file.
 
-`holo backup schedule show` reads the schedule from the timer's `OnCalendar` line, the next run from `systemctl --user show holo-backup.timer --property=NextElapseUSecRealtime`, and the last run from `systemctl --user show holo-backup.service --property=ExecMainStartTimestamp,Result`. It prints `success` only for `Result=success` with a start time, `failed` for any other result with a start time, and `-` otherwise. It does not take the backup lock.
+`holo backup schedule show` reads the schedule from the timer's `OnCalendar` line, the next run from `systemctl --user show holo-backup.timer --property=NextElapseUSecRealtime`, and the last run from `systemctl --user show holo-backup.service --property=ExecMainStartTimestamp,Result`. It also reads `ActiveState` and `ExecMainExitTimestamp` of the service, because systemd sets `Result=success` when a run starts. It prints `running` while the service is active, `success` or `failed` from `Result` only when an exit time is set, and `-` otherwise. It does not take the backup lock.
 
 ### Secrets
 
 holo passes rclone only paths and remote names, never credentials, and never runs `rclone config`. The `holo env` variables are not exported to rclone. The unit files hold `PATH` and `HOLO_CONFIG` only. rclone runs with `--log-level NOTICE`, or `INFO` with `-v`; rclone does not print credentials at these levels.
+
+### Not covered
+
+- A remote that changes an archive but keeps its size, on a provider without hashes. rclone cannot see it without downloading, and holo leaves the provider's integrity to the provider.
+- A remote run folder with the same name as a local run but other contents. Only a hand edit of the remote makes that happen.
 
 ### Not changed: readers of `backup_dir`
 

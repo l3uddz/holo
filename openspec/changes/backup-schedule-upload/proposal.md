@@ -8,7 +8,7 @@
 
 - New preference `backup_remote` (`HOLO_BACKUP_REMOTE`), no default: an rclone remote, such as `holo_backup:` or `holo_backup:servers`. The user sets the remote up with `rclone config`, so any rclone provider works (Google Drive, S3, and others). When it is set, `holo backup create` uploads each finished run to `<backup_remote>/<host>/<run>`, where `<host>` is the host name that the manifest records. holo does not encrypt; an rclone `crypt` remote encrypts if the user wants that.
 - New preferences `backup_keep_local` (`HOLO_BACKUP_KEEP_LOCAL`, default `2`) and `backup_keep_remote` (`HOLO_BACKUP_KEEP_REMOTE`, default `14`): how many of the newest healthy runs (every archive complete) holo keeps in `backup_dir` and on the remote. Runs with a failed app never push a healthy run out. After each `holo backup create`, holo deletes older runs. While `backup_remote` is set, it never deletes a local run that should be on the remote but is not there yet. On the remote it only deletes runs of its own host that hold holo's `manifest.toml`.
-- `holo backup create` also uploads earlier local runs that are not on the remote yet, for example after a failed upload.
+- `holo backup create` also uploads earlier local runs that are not on the remote yet and that the remote should keep, for example after a failed upload.
 - New command `holo backup upload`: uploads every local run that is not on the remote yet, without making a new run.
 - New command `holo backup download <run|latest>`: copies a run from the remote into `backup_dir`, so that `holo restore` and `holo backup verify` can use it.
 - `holo backup ls --remote`: lists the runs on the remote, newest first.
