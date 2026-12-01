@@ -237,7 +237,7 @@ fn draw_services(
         }
         None => inner,
     };
-    let columns = Columns::new(frame.area().width);
+    let columns = Columns::new(frame.area().width, table_area.width, &stack.rows);
     frame.render_stateful_widget(
         Table::new(
             stack.rows.iter().map(|row| columns.row(row, &style)),
@@ -253,13 +253,37 @@ fn draw_services(
 struct Columns {
     route: bool,
     template: bool,
+    /// The width of the SERVICE column.
+    name: u16,
 }
 
 impl Columns {
-    const fn new(width: u16) -> Self {
+    /// The columns for a screen `width` columns wide, with a table
+    /// `table_width` wide. The SERVICE column fits the longest name in
+    /// `rows`. It takes at least the share it would get by ratio, and more
+    /// only while the other columns keep their room.
+    fn new(width: u16, table_width: u16, rows: &[ServiceRow]) -> Self {
+        let (route, template) = (width >= 80, width >= 100);
+        let longest = rows
+            .iter()
+            .map(|row| row.name.chars().count())
+            .max()
+            .unwrap_or_default();
+        // Fixed columns, spaces between columns, then the room the flexible
+        // columns other than SERVICE keep, and SERVICE's share by ratio.
+        let (fixed, gaps, keep) = match (route, template) {
+            (true, true) => (14 + 17 + 19, 4, 20),
+            (true, false) => (14 + 17, 3, 20),
+            _ => (0, 2, 28),
+        };
+        let free = usize::from(table_width).saturating_sub(fixed + gaps);
+        let share = if route { free * 2 / 5 } else { free / 4 };
+        let header = "SERVICE".len();
+        let most = share.max(free.saturating_sub(keep)).max(header);
         Self {
-            route: width >= 80,
-            template: width >= 100,
+            route,
+            template,
+            name: u16::try_from(longest.clamp(header, most)).unwrap_or(u16::MAX),
         }
     }
 
@@ -273,15 +297,15 @@ impl Columns {
     fn widths(&self) -> Vec<Constraint> {
         let mut widths = if self.route {
             vec![
-                Constraint::Fill(2),
+                Constraint::Length(self.name),
                 Constraint::Length(14),
                 Constraint::Length(17),
             ]
         } else {
             vec![
-                Constraint::Fill(2),
-                Constraint::Fill(3),
-                Constraint::Fill(3),
+                Constraint::Length(self.name),
+                Constraint::Fill(1),
+                Constraint::Fill(1),
             ]
         };
         widths.extend(self.route.then_some(Constraint::Fill(3)));
@@ -398,6 +422,29 @@ mod tests {
         assert!(screen_text(&medium).contains("ROUTE"));
         assert!(!screen_text(&medium).contains("TEMPLATE"));
         assert!(!screen_text(&render(&mut app, 79, 24, Theme::color())).contains("ROUTE"));
+    }
+
+    #[test]
+    fn service_names_fit_their_column() {
+        let mut app = example();
+        if let Some(view) = &mut app.view {
+            let rows = &mut view.stacks[0].rows;
+            rows.push(ServiceRow {
+                name: "autoheal-socket-proxy".into(),
+                directory: None,
+                containers: None,
+            });
+        }
+        let wide = screen_text(&render(&mut app, 120, 30, Theme::plain()));
+        assert!(wide.contains("autoheal-socket-proxy"), "{wide}");
+        assert!(wide.contains("direct plex.example.com"), "{wide}");
+        // At 100 columns, ROUTE keeps its room and SERVICE its old share.
+        let medium = screen_text(&render(&mut app, 100, 30, Theme::plain()));
+        assert!(medium.contains("direct plex.exam"), "{medium}");
+        assert!(medium.contains("autoheal-s"), "{medium}");
+        // A narrow table keeps room for the other columns.
+        let narrow = screen_text(&render(&mut app, 60, 24, Theme::plain()));
+        assert!(narrow.contains("ENABLED"), "{narrow}");
     }
 
     #[test]
