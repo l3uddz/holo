@@ -1388,7 +1388,8 @@ service to enable or disable it. Press `c` to validate the selected stack,
 or down command. Press `v` to check for updates.
 
 The output pane shows command progress and the result. Press Ctrl-C to
-interrupt a running command. Press `?` for all keys and `q` to quit.
+interrupt a running command, and Ctrl-C again to stop it at once. Press
+`?` for all keys and `q` to quit.
 Set `NO_COLOR=1` to use the screen without color.
 
 ## Back up and restore a host

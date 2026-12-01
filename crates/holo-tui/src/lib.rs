@@ -78,7 +78,7 @@ fn interact(terminal: &mut DefaultTerminal, program: &Path) -> Result<()> {
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
                     app.hint = Some(match runner.interrupt() {
-                        Ok(()) => "Interrupt requested.".into(),
+                        Ok(()) => "Interrupt sent. Press Ctrl-C again to stop it at once.".into(),
                         Err(error) => format!("{error:#}"),
                     });
                 }

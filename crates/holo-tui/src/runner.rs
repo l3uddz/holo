@@ -15,6 +15,8 @@ pub(crate) struct Runner {
     child: Child,
     lines: Receiver<io::Result<String>>,
     exited: Option<ExitStatus>,
+    /// The output pipe closed, so no process of the group holds it any more.
+    drained: bool,
     interrupted: bool,
 }
 
@@ -52,6 +54,7 @@ impl Runner {
             child,
             lines,
             exited: None,
+            drained: false,
             interrupted: false,
         })
     }
@@ -67,17 +70,29 @@ impl Runner {
             match self.lines.try_recv() {
                 Ok(text) => line(text.context("failed to read the holo command output")?),
                 Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => return Ok(self.outcome()),
+                Err(TryRecvError::Disconnected) => {
+                    self.drained = true;
+                    return Ok(self.outcome());
+                }
             }
         }
         Ok(None)
     }
 
+    /// Sends SIGINT to the command's process group, and SIGKILL on a later call.
+    ///
+    /// holo itself may exit at once while Compose in the same group keeps the
+    /// output open, or the group may ignore SIGINT; the second call ends both.
     pub(crate) fn interrupt(&mut self) -> Result<()> {
-        if self.exited.is_some() {
+        if self.drained {
             return Ok(());
         }
-        match kill_process_group(Pid::from_child(&self.child), Signal::INT) {
+        let signal = if self.interrupted {
+            Signal::KILL
+        } else {
+            Signal::INT
+        };
+        match kill_process_group(Pid::from_child(&self.child), signal) {
             Ok(()) => self.interrupted = true,
             Err(Errno::SRCH) => {}
             Err(err) => return Err(err).context("failed to interrupt the holo command"),
@@ -183,6 +198,24 @@ mod tests {
         let mut lines = Vec::new();
         assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
         assert!(lines.iter().any(|line| line == "interrupted"));
+    }
+
+    #[test]
+    fn a_second_interrupt_kills_a_group_that_ignores_sigint() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = Runner::start(
+            &program(&tmp, "trap '' INT\nsh -c 'echo ready; exec sleep 30'"),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            runner.lines.recv_timeout(TIMEOUT).unwrap().unwrap(),
+            "ready"
+        );
+        runner.interrupt().unwrap();
+        runner.interrupt().unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
     }
 
     fn program(tmp: &TempDir, body: &str) -> std::path::PathBuf {

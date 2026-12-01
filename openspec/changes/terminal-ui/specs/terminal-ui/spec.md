@@ -51,7 +51,7 @@ The screen SHALL reload configuration and refresh every three seconds. It SHALL 
 #### Scenario: Docker unavailable
 
 - **WHEN** Docker fails
-- **THEN** the screen still lists facts from files, shows `unknown` for container state, and shows `docker unavailable` in the header
+- **THEN** the screen still lists facts from files, shows `unknown` for container state and `?` for each stack's container count, and shows `docker unavailable` in the header
 
 #### Scenario: Configuration unavailable
 
@@ -97,6 +97,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 - **WHEN** an action is running and the user presses another action key or `q`
 - **THEN** a footer hint explains that an action is running
 - **AND** Ctrl-C sends SIGINT to the action's process group
+- **AND** a second Ctrl-C while the action still runs sends SIGKILL to that group
 
 #### Scenario: Leave the screen
 
@@ -105,7 +106,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL show the last 2,000 lines of the action's merged output in order. It SHALL show the action's final exit or interrupt status. It SHALL keep stored environment values, Compose environment values, and resolved Compose output out of the display.
+The screen SHALL show the last 2,000 lines of the action's merged output in order. It SHALL show the action's final exit or interrupt status. It SHALL show the same output as the command run in a terminal, so it never reads stored `holo env` values or prints resolved Compose configuration.
 
 #### Scenario: Output from a new action
 
@@ -116,8 +117,8 @@ The screen SHALL show the last 2,000 lines of the action's merged output in orde
 
 #### Scenario: Compose validation diagnostics
 
-- **WHEN** the user runs validation from the screen
-- **THEN** holo shows its own messages and hides the diagnostics from `docker compose config --quiet`
+- **WHEN** the user runs validation from the screen and `compose.yml` has an error
+- **THEN** the output pane shows Compose's message under the validation step, as `holo docker config` does in a terminal
 
 ### Requirement: Screen styles
 

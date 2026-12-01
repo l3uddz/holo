@@ -47,11 +47,6 @@ impl Output {
     }
 
     pub(crate) fn push(&mut self, line: &str) {
-        // In validation, holo indents diagnostics from `docker compose config --quiet`.
-        // They can quote resolved values. Keep holo's own result and error lines.
-        if self.action.as_ref().is_some_and(Action::validates) && line.starts_with("    ") {
-            return;
-        }
         if self.lines.len() == MAX_LINES {
             self.lines.pop_front();
             self.top = self.top.map(|top| top.saturating_sub(1));
@@ -148,7 +143,6 @@ fn skip_string(input: &mut Chars<'_>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::action::StackCommand;
 
     #[test]
     fn strips_escapes_and_controls_while_preserving_the_last_progress_text() {
@@ -178,24 +172,5 @@ mod tests {
         assert_eq!(output.visible(2).collect::<Vec<_>>(), ["3", "4"]);
         output.follow();
         assert_eq!(output.visible(2).collect::<Vec<_>>(), ["2000", "2001"]);
-    }
-
-    #[test]
-    fn keeps_holo_validation_lines_and_hides_compose_diagnostics() {
-        let mut output = Output::default();
-        output.start(Action::Stack {
-            name: "media".into(),
-            command: StackCommand::Config,
-        });
-        output.push("→ validating configuration");
-        output.push("    Compose expanded a value");
-        output.push("✗ docker compose config --quiet failed");
-        assert_eq!(
-            output.visible(3).collect::<Vec<_>>(),
-            [
-                "→ validating configuration",
-                "✗ docker compose config --quiet failed"
-            ]
-        );
     }
 }

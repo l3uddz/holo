@@ -35,16 +35,6 @@ impl Action {
             }
         )
     }
-
-    pub(crate) const fn validates(&self) -> bool {
-        matches!(
-            self,
-            Self::Stack {
-                command: StackCommand::Config,
-                ..
-            }
-        )
-    }
 }
 
 impl StackCommand {

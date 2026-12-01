@@ -230,7 +230,7 @@ fn stack_list(area: Rect, view: &Overview, theme: Theme, focused: bool) -> List<
     let block = theme.pane(focused).title(" Stacks ");
     let width = usize::from(block.inner(area).width);
     let rows = view.stacks.iter().map(|stack| {
-        let (status, style) = stack_status(stack);
+        let (status, style) = stack_status(stack, view.docker_available);
         let name_width = width.saturating_sub(status.chars().count() + 1);
         let name: String = stack.name.chars().take(name_width).collect();
         ListItem::new(format!("{name:<name_width$} {status}")).style(style)
@@ -240,7 +240,7 @@ fn stack_list(area: Rect, view: &Overview, theme: Theme, focused: bool) -> List<
         .highlight_style(Theme::selection(focused))
 }
 
-fn stack_status(stack: &StackOverview) -> (String, Style) {
+fn stack_status(stack: &StackOverview, docker: bool) -> (String, Style) {
     if let Some(issue) = &stack.issue {
         let label = match issue {
             StackIssue::Missing(_) => "missing",
@@ -250,6 +250,9 @@ fn stack_status(stack: &StackOverview) -> (String, Style) {
     }
     if !stack.enabled {
         return ("disabled".into(), Theme::DIM);
+    }
+    if !docker {
+        return ("?".into(), Theme::DIM);
     }
     let (running, total) = stack
         .rows
@@ -472,6 +475,21 @@ mod tests {
         assert!(selection("m", Modifier::BOLD));
         let color = render(&mut app, 80, 24, Theme::color());
         assert!(color.content.iter().any(|cell| cell.fg == Color::Green));
+    }
+
+    #[test]
+    fn docker_unavailable_shows_unknown_counts() {
+        let mut app = example();
+        if let Some(view) = &mut app.view {
+            view.docker_available = false;
+            for row in &mut view.stacks[0].rows {
+                row.containers = None;
+            }
+        }
+        let text = screen_text(&render(&mut app, 100, 24, Theme::plain()));
+        assert!(text.contains("docker unavailable"));
+        assert!(text.contains("media") && text.contains(" ?"));
+        assert!(!text.contains('–'));
     }
 
     #[test]
