@@ -84,7 +84,7 @@ impl Runner {
     /// holo itself may exit at once while Compose in the same group keeps the
     /// output open, or the group may ignore SIGINT; the second call ends both.
     pub(crate) fn interrupt(&mut self) -> Result<()> {
-        if self.drained {
+        if self.drained && self.exited.is_some() {
             return Ok(());
         }
         let signal = if self.interrupted {
@@ -120,8 +120,14 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        // A draw or input error can close the UI with an action still running.
-        let _ = self.interrupt();
+        if self.drained && self.exited.is_some() {
+            return;
+        }
+        // There is no second Ctrl-C after the terminal closes.
+        let stopped = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        if matches!(stopped, Ok(()) | Err(Errno::SRCH)) || self.child.kill().is_ok() {
+            let _ = self.child.wait();
+        }
     }
 }
 

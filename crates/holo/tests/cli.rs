@@ -164,6 +164,16 @@ case "$*" in
 esac
 "#;
 
+const SLOW_CONFIG_DOCKER: &str = r#"#!/bin/sh
+case "$*" in
+  *"config --quiet")
+    trap '' INT
+    echo "$PPID" > "$HOLO_TEST_DIR/pane-group"
+    exec sleep 30 ;;
+  *) exec "$(dirname "$0")/../default/docker" "$@" ;;
+esac
+"#;
+
 /// `PATH` directories of fake programs, by name.
 const BINS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -183,6 +193,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("ingress", &[("docker", INGRESS_DOCKER)]),
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
     ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
+    ("slow-config", &[("docker", SLOW_CONFIG_DOCKER)]),
     (
         "override",
         &[
@@ -553,43 +564,8 @@ fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
-    use rustix::fs::{OFlags, fcntl_setfl};
-    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
-    use rustix::termios::{Winsize, tcsetwinsize};
-
     let fx = Fixture::new();
-    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
-    unlockpt(&master).unwrap();
-    let slave = ioctl_tiocgptpeer(
-        &master,
-        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
-    )
-    .unwrap();
-    tcsetwinsize(
-        &slave,
-        Winsize {
-            ws_row: 24,
-            ws_col: 80,
-            ws_xpixel: 0,
-            ws_ypixel: 0,
-        },
-    )
-    .unwrap();
-    fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
-    let mut master = fs::File::from(master);
-    let slave = fs::File::from(slave);
-    let stderr = fx.path("tui-stderr");
-    let child = fx
-        .std_holo()
-        .env("HOME", fx.tmp.path())
-        .env("XDG_CONFIG_HOME", fx.path("settings"))
-        .arg("tui")
-        .stdin(slave.try_clone().unwrap())
-        .stdout(slave.try_clone().unwrap())
-        .stderr(fs::File::create(&stderr).unwrap())
-        .spawn()
-        .unwrap();
-    let mut command = Running { child, stderr };
+    let (mut master, slave, mut command) = start_tui_pty(&fx, false);
     let deadline = Instant::now() + CHILD_TIMEOUT;
     // Wait for the overview so the first stack row is ready to receive input.
     let output = read_pty_until(&mut master, b"SERVICE", deadline);
@@ -619,6 +595,217 @@ fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
             .windows(capture_off.len())
             .any(|bytes| bytes == capture_off)
     );
+}
+
+#[cfg(target_os = "linux")]
+const TUI_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_hangup_exits_on_the_main_screen() {
+    // Issue #143. Without a controlling terminal, closing the master sends no SIGHUP.
+    for controlling in [true, false] {
+        let fx = Fixture::new();
+        let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
+        read_pty_until(&mut master, b"SERVICE", Instant::now() + CHILD_TIMEOUT);
+
+        drop(master);
+        assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_hangup_exits_in_a_dialog() {
+    let fx = Fixture::new();
+    // Lose stderr too, as when all three streams share an SSH terminal.
+    let (mut master, _slave, mut tui) =
+        start_tui_pty_with_stderr(&fx, false, |slave| slave.try_clone().unwrap().into());
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    read_pty_until(&mut master, b"SERVICE", deadline);
+    master.write_all(b"?").unwrap();
+    read_pty_until(&mut master, b"Help", deadline);
+
+    drop(master);
+    tui.finish(Instant::now() + TUI_EXIT_TIMEOUT);
+    assert_eq!(tui.child.try_wait().unwrap().unwrap().code(), Some(1));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_hangup_exits_at_the_handoff_return_prompt() {
+    for controlling in [true, false] {
+        let fx = Fixture::new();
+        let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
+        let deadline = Instant::now() + CHILD_TIMEOUT;
+        read_pty_until(&mut master, b"SERVICE", deadline);
+        master.write_all(b":env get\r").unwrap();
+        read_pty_until(&mut master, b"Usage: holo env get", deadline);
+        master.write_all(b"EXAMPLE\r").unwrap();
+        read_pty_until(&mut master, b"Press Enter to return to holo tui", deadline);
+
+        drop(master);
+        assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_hangup_stops_the_pane_process_group() {
+    for controlling in [true, false] {
+        let fx = Fixture::new().with_bin("slow-config");
+        let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
+        let group = start_slow_tui_pane(&fx, &mut master);
+
+        drop(master);
+        let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+        assert_tui_shutdown(&mut tui, deadline);
+        group.assert_gone(deadline);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    let fx = Fixture::new().with_bin("slow-config");
+    let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
+    let group = start_slow_tui_pane(&fx, &mut master);
+    let cooked = LocalModes::ICANON | LocalModes::ECHO;
+    assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
+
+    // Give the event reader an incomplete UTF-8 key before sending the signal.
+    master.write_all(b"\xc3").unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    kill_process(Pid::from_child(&tui.child), Signal::TERM).unwrap();
+    let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+    assert_tui_shutdown(&mut tui, deadline);
+    group.assert_gone(deadline);
+
+    let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
+    assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1000l"));
+    assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
+    assert!(tcgetattr(&slave).unwrap().local_modes.contains(cooked));
+}
+
+#[cfg(target_os = "linux")]
+fn assert_tui_shutdown(tui: &mut Running, deadline: Instant) {
+    let (success, stderr) = tui.finish(deadline);
+    assert!(!success, "{stderr}");
+    assert!(stderr.contains("terminal"), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File) -> PaneGroup {
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    read_pty_until(master, b"SERVICE", deadline);
+    master.write_all(b"c").unwrap();
+    let group_file = fx.path("pane-group");
+    loop {
+        if let Ok(group) = fs::read_to_string(&group_file)
+            && let Ok(pid) = group.trim().parse()
+        {
+            return PaneGroup(rustix::process::Pid::from_raw(pid).unwrap());
+        }
+        assert!(Instant::now() < deadline, "pane command did not start");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PaneGroup(rustix::process::Pid);
+
+#[cfg(target_os = "linux")]
+impl PaneGroup {
+    fn assert_gone(self, deadline: Instant) {
+        use rustix::io::Errno;
+        use rustix::process::test_kill_process_group;
+
+        while test_kill_process_group(self.0) != Err(Errno::SRCH) {
+            assert!(Instant::now() < deadline, "pane group {} survived", self.0);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for PaneGroup {
+    fn drop(&mut self) {
+        use rustix::process::{Signal, kill_process_group};
+
+        if std::thread::panicking() {
+            let _ = kill_process_group(self.0, Signal::KILL);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn start_tui_pty(fx: &Fixture, controlling: bool) -> (fs::File, fs::File, Running) {
+    start_tui_pty_with_stderr(fx, controlling, |_| {
+        fs::File::create(fx.path("tui-stderr")).unwrap().into()
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn start_tui_pty_with_stderr(
+    fx: &Fixture,
+    controlling: bool,
+    stderr: impl FnOnce(&fs::File) -> Stdio,
+) -> (fs::File, fs::File, Running) {
+    use rustix::fs::{OFlags, fcntl_setfl};
+    use rustix::pty::{OpenptFlags, ioctl_tiocgptpeer, openpt, unlockpt};
+    use rustix::termios::{Winsize, tcsetwinsize};
+
+    let master = openpt(OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC).unwrap();
+    unlockpt(&master).unwrap();
+    let slave = ioctl_tiocgptpeer(
+        &master,
+        OpenptFlags::RDWR | OpenptFlags::NOCTTY | OpenptFlags::CLOEXEC,
+    )
+    .unwrap();
+    tcsetwinsize(
+        &slave,
+        Winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        },
+    )
+    .unwrap();
+    fcntl_setfl(&master, OFlags::NONBLOCK).unwrap();
+    let master = fs::File::from(master);
+    let slave = fs::File::from(slave);
+    let holo = fx.std_holo();
+    let mut session = std::process::Command::new("setsid");
+    if controlling {
+        session.arg("--ctty");
+    }
+    let child = session
+        .arg(holo.get_program())
+        .arg("tui")
+        .current_dir(holo.get_current_dir().unwrap())
+        .env_clear()
+        .envs(holo.get_envs().map(|(key, value)| (key, value.unwrap())))
+        .env("HOME", fx.tmp.path())
+        .env("XDG_CONFIG_HOME", fx.path("settings"))
+        .env("TERM", "xterm")
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .stderr(stderr(&slave))
+        .spawn()
+        .unwrap();
+    (
+        master,
+        slave,
+        Running {
+            child,
+            stderr: fx.path("tui-stderr"),
+        },
+    )
 }
 
 #[cfg(target_os = "linux")]

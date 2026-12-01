@@ -15,21 +15,17 @@ mod theme;
 
 use std::io::{self, IsTerminal as _};
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event};
+use crossterm::event::Event;
 use tracing::subscriber::{NoSubscriber, set_default};
 
 use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
 use crate::state::{App, Effect};
+use crate::terminal::{Screen, SessionSignals};
 use crate::theme::Theme;
-
-const EVENT_WAIT: Duration = Duration::from_millis(100);
 
 /// Reports CLI entries, fields, or policy tables that the TUI cannot use.
 ///
@@ -52,21 +48,17 @@ pub fn run(command: clap::Command) -> Result<()> {
     );
     let program = std::env::current_exe().context("failed to find the holo executable")?;
     let _quiet = set_default(NoSubscriber::default());
-    let default_signals = terminal::register_signals()?;
+    let signals = terminal::register_signals()?;
     let catalog = palette::Catalog::new(&command);
     drop(command);
-    let screen = terminal::open_screen()
-        .and_then(|mut terminal| interact(&mut terminal, &program, catalog, &default_signals));
-    // Opening the screen can fail after changing the terminal modes.
-    let restore = terminal::leave_screen();
-    screen.and(restore)
+    terminal::with_screen(|terminal| interact(terminal, &program, catalog, &signals))
 }
 
 fn interact(
-    terminal: &mut DefaultTerminal,
+    terminal: &mut Screen,
     program: &Path,
     catalog: palette::Catalog,
-    default_signals: &AtomicBool,
+    signals: &SessionSignals,
 ) -> Result<()> {
     let refresh = Refresh::start()?;
     let theme = Theme::terminal();
@@ -83,12 +75,12 @@ fn interact(
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
             .context("failed to draw the terminal screen")?;
-        match next_effect(&mut app)? {
+        match next_effect(&mut app, signals)? {
             Effect::Quit => return Ok(()),
             Effect::Refresh => refresh.request(),
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
-                terminal::handoff(terminal, program, &action, default_signals)?;
+                terminal::handoff(terminal, program, &action, signals)?;
                 refresh.request();
             }
             Effect::Interrupt => {
@@ -136,13 +128,10 @@ fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) ->
     Ok(())
 }
 
-fn next_effect(app: &mut App) -> Result<Effect> {
-    if !event::poll(EVENT_WAIT).context("failed to poll the terminal")? {
-        return Ok(Effect::None);
-    }
-    match event::read().context("failed to read from the terminal")? {
-        Event::Key(key) => Ok(state::key(app, key)),
-        Event::Mouse(mouse) => Ok(state::mouse(app, mouse)),
+fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {
+    match terminal::next_event(signals, terminal::EVENT_WAIT)? {
+        Some(Event::Key(key)) => Ok(state::key(app, key)),
+        Some(Event::Mouse(mouse)) => Ok(state::mouse(app, mouse)),
         _ => Ok(Effect::None),
     }
 }

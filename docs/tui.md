@@ -213,6 +213,10 @@ then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. Press Enter t
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
+If the terminal disconnects or holo receives SIGTERM while it controls
+the screen or waits for Enter, holo exits with an error. It stops any
+command in the Output pane and restores the terminal if it can.
+
 When `holo update` without `--check` ends with `✓ done`, Enter starts
 `holo tui` again from the same path. If holo updated itself, this starts
 the new holo with its own command list.
