@@ -177,7 +177,7 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
         return Effect::None;
     }
     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-        return interrupt(app, key.kind);
+        return ctrl_c(app, key.kind);
     }
     if !accepts_key(app, key) {
         return Effect::None;
@@ -185,16 +185,20 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
     if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q') && !editing(app) {
         return quit(app);
     }
-    if app.too_small {
+    if app.too_small && (key.code != KeyCode::Esc || key.kind != KeyEventKind::Press) {
         return Effect::None;
     }
-    dialog_key(app, key)
+    dialog_key(app, key).unwrap_or_else(|| navigate(app, key))
 }
 
-fn interrupt(app: &App, kind: KeyEventKind) -> Effect {
+fn ctrl_c(app: &mut App, kind: KeyEventKind) -> Effect {
     if kind != KeyEventKind::Press {
-        Effect::None
-    } else if app.output.running() {
+        return Effect::None;
+    }
+    if let Some(effect) = dialog_key(app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)) {
+        return effect;
+    }
+    if app.output.running() {
         Effect::Interrupt
     } else {
         Effect::Quit
@@ -214,23 +218,23 @@ fn accepts_key(app: &App, key: KeyEvent) -> bool {
             && app.form.is_some())
 }
 
-fn dialog_key(app: &mut App, key: KeyEvent) -> Effect {
+fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
     if app.help {
         if key.code == KeyCode::Esc {
             app.help = false;
         }
-        return Effect::None;
+        return Some(Effect::None);
     }
     if app.pending.is_some() {
-        return confirm(app, key);
+        return Some(confirm(app, key));
     }
     if app.form.is_some() {
-        return form_key(app, key);
+        return Some(form_key(app, key));
     }
     if app.palette.is_some() {
-        return palette_key(app, key);
+        return Some(palette_key(app, key));
     }
-    navigate(app, key)
+    None
 }
 
 fn form_key(app: &mut App, key: KeyEvent) -> Effect {
@@ -413,6 +417,8 @@ mod tests {
     use super::*;
     use holo_docker::overview::{Directory, ServiceRow};
 
+    const CTRL_C: KeyEvent = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
+
     #[test]
     fn moves_between_rows_and_panes() {
         let mut app = example();
@@ -509,8 +515,7 @@ mod tests {
     #[test]
     fn only_ctrl_c_can_interrupt_a_running_action() {
         let mut app = example();
-        let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
-        assert_eq!(key(&mut app, interrupt), Effect::Quit);
+        assert_eq!(key(&mut app, CTRL_C), Effect::Quit);
         app.output
             .start(Action::builtin("update", vec!["--check".into()], vec![]));
         send(&mut app, KeyCode::Char('q'));
@@ -518,7 +523,58 @@ mod tests {
         send(&mut app, KeyCode::Char(':'));
         assert!(app.palette.is_none());
         assert!(app.hint.as_deref().unwrap().contains("Wait"));
-        assert_eq!(key(&mut app, interrupt), Effect::Interrupt);
+        assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
+        assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
+    }
+
+    #[test]
+    fn ctrl_c_returns_from_form_then_closes_palette() {
+        let mut app = example();
+        open_command(&mut app, "env set");
+
+        assert_eq!(key(&mut app, CTRL_C), Effect::None);
+        assert!(app.form.is_none());
+        assert_eq!(app.palette.as_ref().unwrap().query, "env set");
+
+        assert_eq!(key(&mut app, CTRL_C), Effect::None);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_cancels_confirmation() {
+        let mut app = example();
+        app.refresh(Ok(view(&["media"])));
+        send(&mut app, KeyCode::Char('u'));
+        assert!(app.pending.is_some());
+
+        assert_eq!(key(&mut app, CTRL_C), Effect::None);
+        assert!(app.pending.is_none());
+    }
+
+    #[test]
+    fn ctrl_c_closes_help_before_interrupting() {
+        let mut app = example();
+        app.output
+            .start(Action::builtin("update", vec!["--check".into()], vec![]));
+        send(&mut app, KeyCode::Char('?'));
+        assert!(app.help);
+
+        assert_eq!(key(&mut app, CTRL_C), Effect::None);
+        assert!(!app.help);
+        assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
+    }
+
+    #[test]
+    fn ctrl_c_releases_and_repeats_have_no_effect() {
+        let mut app = example();
+        for kind in [KeyEventKind::Release, KeyEventKind::Repeat] {
+            let event = KeyEvent { kind, ..CTRL_C };
+            assert_eq!(key(&mut app, event), Effect::None);
+            send(&mut app, KeyCode::Char(':'));
+            assert_eq!(key(&mut app, event), Effect::None);
+            assert!(app.palette.is_some());
+            send(&mut app, KeyCode::Esc);
+        }
     }
 
     #[test]
@@ -550,6 +606,20 @@ mod tests {
             ),
             Effect::Quit
         );
+    }
+
+    #[test]
+    fn esc_and_ctrl_c_can_dismiss_hidden_confirmations() {
+        for dismiss in [KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), CTRL_C] {
+            let mut app = example();
+            app.refresh(Ok(view(&["media"])));
+            send(&mut app, KeyCode::Char('u'));
+            assert!(app.pending.is_some());
+            app.too_small = true;
+
+            assert_eq!(key(&mut app, dismiss), Effect::None);
+            assert!(app.pending.is_none());
+        }
     }
 
     #[test]
@@ -593,13 +663,6 @@ mod tests {
             send(&mut app, KeyCode::Char(ch));
         }
         assert_eq!(app.palette.as_ref().unwrap().query, "qr?");
-        assert_eq!(
-            key(
-                &mut app,
-                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
-            ),
-            Effect::Quit
-        );
         send(&mut app, KeyCode::Esc);
         open_command(&mut app, "upd");
         send(&mut app, KeyCode::Esc);
