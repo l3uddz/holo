@@ -1238,19 +1238,27 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
         .unwrap()
         .path();
     fs::rename(complete, fx.path("backups/20260102T000000Z")).unwrap();
-    fs::create_dir(fx.path("backups/20260103T000000Z.partial")).unwrap();
+    fx.write(
+        "backups/20260103T000000Z.partial/holo.tar.zst",
+        &"x".repeat(1536),
+    );
     let output = fx.holo().args(["backup", "ls"]).output().unwrap();
     output.clone().assert().success();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3);
-    for (line, expected) in lines.iter().zip([
-        "20260103T000000Z.partial  incomplete",
-        "20260102T000000Z  complete  1 apps",
-        "20260101T000000Z  failed: 1  1 apps",
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0],
+        "20260103T000000Z.partial  incomplete  0 apps  1.5 KiB  -"
+    );
+    for (line, expected) in lines[1..].iter().zip([
+        "20260102T000000Z  complete  1 apps  ",
+        "20260101T000000Z  failed: 1  1 apps  ",
     ]) {
         assert!(line.starts_with(expected), "{line}");
+        assert!(!line.contains("bytes"), "{line}");
     }
+    assert!(lines[3].starts_with("total  3 runs  "), "{}", lines[3]);
 }
 
 #[test]
@@ -1856,12 +1864,17 @@ fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
         .args(["backup", "ls", "--remote"])
         .assert()
         .success()
-        .stdout(format!("{THIRD_RUN}  uploaded  10 bytes\n{SECOND_RUN}  incomplete  3 bytes\n{FIRST_RUN}  uploaded  6 bytes\n"));
+        .stdout(format!(
+            "{THIRD_RUN}  uploaded  10 B\n\
+             {SECOND_RUN}  incomplete  3 B\n\
+             {FIRST_RUN}  uploaded  6 B\n\
+             total  3 runs  19 B\n"
+        ));
     fx.remote()
         .args(["backup", "ls", "--remote", "--host", "old"])
         .assert()
         .success()
-        .stdout(format!("{FIRST_RUN}  uploaded  3 bytes\n"));
+        .stdout(format!("{FIRST_RUN}  uploaded  3 B\ntotal  1 run  3 B\n"));
 }
 
 #[test]

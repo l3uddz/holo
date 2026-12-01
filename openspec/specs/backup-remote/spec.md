@@ -202,13 +202,13 @@ After the uploads, holo SHALL work out the window again from the runs that are u
 
 ### Requirement: List remote runs
 
-`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the run name, `uploaded` or `incomplete`, and the total size of its files. `--host` SHALL choose the folder of another host.
+`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the run name, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
 
 #### Scenario: Remote runs listed
 
 - **GIVEN** two uploaded runs on the remote and one folder without `manifest.toml`
 - **WHEN** the user runs `holo backup ls --remote`
-- **THEN** stdout lists the three runs with their sizes, and marks the one without `manifest.toml` `incomplete`
+- **THEN** stdout lists the three runs with their sizes, marks the one without `manifest.toml` `incomplete`, and ends with `total  3 runs  <size>`
 
 ### Requirement: Download a run
 

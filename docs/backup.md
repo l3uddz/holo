@@ -77,8 +77,16 @@ folder of the configuration file.
 Run folders use mode 0700, and their files use mode 0600. Keep copies
 private, because they contain secrets.
 
-`holo backup ls` shows the runs. An interrupted run has a `.partial`
-suffix. `latest` selects the newest finished run, which can contain failed
+`holo backup ls` shows the runs, newest first, with the size of each run.
+The last line shows how many runs there are and the space they use:
+
+```text
+20261202T030000Z  complete  3 apps  1.7 GiB  snapshot
+20261201T030000Z  complete  3 apps  1.6 GiB  snapshot
+total  2 runs  3.3 GiB
+```
+
+An interrupted run has a `.partial` suffix. `latest` selects the newest finished run, which can contain failed
 apps.
 
 `holo backup verify` compares the hash of each archive with the manifest,
@@ -142,7 +150,7 @@ holo backup ls --remote --host old-host
 ```
 
 The remote list shows each run's size and marks it `uploaded` or
-`incomplete`. An incomplete remote run has no manifest. Use `--host`
+`incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
 ## Restore a run from the remote

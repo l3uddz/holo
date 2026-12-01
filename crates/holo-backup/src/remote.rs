@@ -96,8 +96,13 @@ impl<'a> Remote<'a> {
             } else {
                 "incomplete"
             };
-            writeln!(stdout, "{name}  {status}  {} bytes", run.size())?;
+            writeln!(stdout, "{name}  {status}  {}", verify::size(run.size()))?;
         }
+        let total = runs
+            .values()
+            .map(RemoteRun::size)
+            .fold(0, u64::saturating_add);
+        verify::write_total(&mut stdout, runs.len(), total)?;
         Ok(ExitCode::SUCCESS)
     }
 

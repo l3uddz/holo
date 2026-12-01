@@ -377,13 +377,23 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 
 ### Requirement: List runs
 
-`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the total size and the modes.
+`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the size and the modes. The size of a finished run SHALL be the sum of its archives, and that of an interrupted run the sum of the files in its folder. Sizes SHALL use binary units with one decimal, such as `1.5 GiB`, or bytes below 1 KiB, such as `512 B`.
 
 #### Scenario: Runs listed
 
 - **GIVEN** a complete run and an interrupted one
 - **WHEN** the user runs `holo backup ls`
 - **THEN** stdout lists both, and marks the interrupted one `incomplete`
+
+### Requirement: Total of the runs
+
+After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>`, with `1 run` for one run, and the sum of the sizes on the lines above. It SHALL print no total line when there is no run.
+
+#### Scenario: Total of the runs
+
+- **GIVEN** two runs of 1.0 GiB each in `backup_dir`
+- **WHEN** the user runs `holo backup ls`
+- **THEN** each line shows `1.0 GiB`, and the last line is `total  2 runs  2.0 GiB`
 
 ### Requirement: Verify a run
 

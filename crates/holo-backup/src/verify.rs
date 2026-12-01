@@ -16,19 +16,48 @@ use crate::{config_archive, helper, walk};
 pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let base = configured_dir(config)?;
     let mut stdout = io::stdout().lock();
-    for (name, dir) in runs(&base)? {
-        if is_partial(&dir) {
-            writeln!(stdout, "{name}  incomplete  0 apps  0 bytes  -")?;
+    let runs = runs(&base)?;
+    let mut total = 0_u64;
+    for (name, dir) in &runs {
+        let (summary, bytes) = if is_partial(dir) {
+            let bytes = folder_size(dir)?;
+            (format!("incomplete  0 apps  {}  -", size(bytes)), bytes)
         } else {
-            let summary =
-                summarize(&Manifest::read(&dir).with_context(|| format!("read run {name}"))?);
-            writeln!(stdout, "{name}  {summary}")?;
-        }
+            summarize(&Manifest::read(dir).with_context(|| format!("read run {name}"))?)
+        };
+        writeln!(stdout, "{name}  {summary}")?;
+        total = total.saturating_add(bytes);
     }
+    write_total(&mut stdout, runs.len(), total)?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn summarize(manifest: &Manifest) -> String {
+/// Writes the closing line of a run list: the number of runs and their
+/// size. An empty list gets no line.
+pub(crate) fn write_total(out: &mut impl io::Write, runs: usize, bytes: u64) -> io::Result<()> {
+    if runs == 0 {
+        return Ok(());
+    }
+    let noun = if runs == 1 { "run" } else { "runs" };
+    writeln!(out, "total  {runs} {noun}  {}", size(bytes))
+}
+
+/// Adds up the regular files in a folder, such as an interrupted run.
+fn folder_size(dir: &Path) -> Result<u64> {
+    let mut bytes = 0_u64;
+    for entry in ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .build()
+    {
+        let entry = entry.with_context(|| format!("read files in {}", dir.display()))?;
+        if entry.file_type().is_some_and(|kind| kind.is_file()) {
+            bytes = bytes.saturating_add(entry.metadata()?.len());
+        }
+    }
+    Ok(bytes)
+}
+
+fn summarize(manifest: &Manifest) -> (String, u64) {
     let apps: Vec<_> = manifest
         .archives
         .iter()
@@ -51,7 +80,8 @@ fn summarize(manifest: &Manifest) -> String {
     let modes: BTreeSet<_> = apps.iter().map(|archive| archive.mode.as_str()).collect();
     let modes = modes.into_iter().collect::<Vec<_>>().join(",");
     let modes = if modes.is_empty() { "-" } else { &modes };
-    format!("{state}  {} apps  {bytes} bytes  {modes}", apps.len())
+    let summary = format!("{state}  {} apps  {}  {modes}", apps.len(), size(bytes));
+    (summary, bytes)
 }
 
 fn configured_dir(config: &Config) -> Result<PathBuf> {
