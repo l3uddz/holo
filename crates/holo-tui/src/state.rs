@@ -1,3 +1,5 @@
+use std::time::Instant;
+
 use holo_docker::overview::{Overview, ServiceRow, StackOverview};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -6,25 +8,30 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 
 use crate::action::{Action, CHECK_ID, Destination};
+use crate::backups::Backups;
 use crate::form::{FieldValue, Form, edit_text};
-use crate::menu::{self, Menu};
+use crate::menu::{self, Menu, RunAction};
 use crate::output::Output;
 use crate::palette::Catalog;
+use crate::refresh::Snapshot;
+
+const SELECT_RUN: &str = "Select a backup run first.";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pane {
     #[default]
     Stacks,
     Services,
+    Backups,
     Output,
 }
 
 impl Pane {
-    fn cycle(self, backwards: bool) -> Self {
+    fn cycle_stacks(self, backwards: bool) -> Self {
         match (self, backwards) {
             (Self::Stacks, false) | (Self::Output, true) => Self::Services,
             (Self::Services, false) | (Self::Stacks, true) => Self::Output,
-            (Self::Output, false) | (Self::Services, true) => Self::Stacks,
+            (Self::Output, false) | (Self::Services, true) | (Self::Backups, _) => Self::Stacks,
         }
     }
 }
@@ -34,6 +41,7 @@ pub(crate) enum Effect {
     None,
     Quit,
     Refresh,
+    BackupsToggled,
     Run(Action),
     Handoff(Action),
     Interrupt,
@@ -77,6 +85,7 @@ impl PaneArea {
 pub(crate) struct PaneAreas {
     pub(crate) stacks: PaneArea,
     pub(crate) services: PaneArea,
+    pub(crate) backups: PaneArea,
     pub(crate) output: PaneArea,
 }
 
@@ -85,6 +94,7 @@ impl PaneAreas {
         [
             (Pane::Stacks, &self.stacks),
             (Pane::Services, &self.services),
+            (Pane::Backups, &self.backups),
             (Pane::Output, &self.output),
         ]
         .into_iter()
@@ -104,6 +114,8 @@ pub(crate) struct App {
     pub(crate) form: Option<Form>,
     pub(crate) menu: Option<Menu>,
     pub(crate) view: Option<Overview>,
+    pub(crate) backups: Backups,
+    pub(crate) show_backups: bool,
     pub(crate) config_error: Option<String>,
     pub(crate) focus: Pane,
     pub(crate) pane_areas: PaneAreas,
@@ -118,11 +130,51 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn apply_refresh(&mut self, view: Result<Snapshot, String>) {
+        match view {
+            Ok(snapshot) => {
+                self.refresh(Ok(snapshot.stacks));
+                if let Some(facts) = snapshot.backups {
+                    self.backups.refresh(facts);
+                }
+            }
+            Err(err) => self.refresh(Err(err)),
+        }
+    }
+
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {
         match view {
             Ok(view) => self.replace_view(view),
             Err(err) => self.config_error = Some(err),
         }
+    }
+
+    fn toggle_backups(&mut self) -> Effect {
+        self.show_backups = !self.show_backups;
+        self.focus = if self.show_backups {
+            self.backups.open(Instant::now());
+            Pane::Backups
+        } else {
+            Pane::Stacks
+        };
+        self.hint = None;
+        Effect::BackupsToggled
+    }
+
+    fn refresh_now(&mut self) -> Effect {
+        if self.show_backups {
+            self.backups.request_remote();
+            self.hint = None;
+        }
+        Effect::Refresh
+    }
+
+    fn cycle_focus(&mut self, backwards: bool) {
+        self.focus = match (self.show_backups, self.focus) {
+            (true, Pane::Output) => Pane::Backups,
+            (true, _) => Pane::Output,
+            (false, pane) => pane.cycle_stacks(backwards),
+        };
     }
 
     fn replace_view(&mut self, view: Overview) {
@@ -191,6 +243,7 @@ impl App {
         match pane {
             Pane::Stacks => self.select_stack(Some(index)),
             Pane::Services => self.services.select(Some(index)),
+            Pane::Backups => self.backups.selection.select(Some(index)),
             Pane::Output => {}
         }
     }
@@ -225,6 +278,10 @@ impl App {
                 self.services
                     .select(movement.index(self.services.selected(), len));
             }
+            Pane::Backups => self
+                .backups
+                .selection
+                .select(movement.index(self.backups.selection.selected(), self.backups.rows.len())),
             Pane::Output => match movement {
                 Move::Up => self.output.scroll(-1),
                 Move::Down => self.output.scroll(1),
@@ -235,7 +292,7 @@ impl App {
     }
 }
 
-fn clamp(index: Option<usize>, len: usize) -> Option<usize> {
+pub(crate) fn clamp(index: Option<usize>, len: usize) -> Option<usize> {
     len.checked_sub(1).map(|last| index.unwrap_or(0).min(last))
 }
 
@@ -369,6 +426,15 @@ fn open_selected_menu(app: &mut App) -> Effect {
             .services
             .selected()
             .and_then(|index| app.pane_areas.services.beside_row(index)),
+        Pane::Backups if app.backups.selected().is_none() => {
+            app.hint = Some(SELECT_RUN.into());
+            None
+        }
+        Pane::Backups => app
+            .backups
+            .selection
+            .selected()
+            .and_then(|index| app.pane_areas.backups.beside_row(index)),
         Pane::Output => None,
     };
     if let Some(anchor) = anchor {
@@ -381,23 +447,25 @@ fn open_menu(app: &mut App, anchor: Position) {
     if action_running(app) {
         return;
     }
-    let Some(stack) = app.selected_stack() else {
-        return;
+    app.menu = match app.focus {
+        Pane::Backups => app.backups.selected().map(|row| Menu::for_run(row, anchor)),
+        Pane::Stacks | Pane::Services => stack_menu(app, anchor),
+        Pane::Output => None,
     };
+    if app.menu.is_some() {
+        app.hint = None;
+    }
+}
+
+fn stack_menu(app: &App, anchor: Position) -> Option<Menu> {
+    let stack = app.selected_stack()?;
     let service = match app.focus {
-        Pane::Stacks => None,
-        Pane::Services => {
-            let Some(row) = app.selected_row() else {
-                return;
-            };
-            Some(row)
-        }
-        Pane::Output => return,
+        Pane::Services => Some(app.selected_row()?),
+        _ => None,
     };
-    app.menu = Some(Menu::new(stack, service, anchor, |path| {
+    Some(Menu::new(stack, service, anchor, |path| {
         app.form_for_path(path)?.submit(&app.catalog).ok()
-    }));
-    app.hint = None;
+    }))
 }
 
 pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
@@ -582,12 +650,13 @@ fn confirm(app: &mut App, key: KeyEvent) -> Effect {
 
 fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     match key.code {
-        KeyCode::Char('r') => return Effect::Refresh,
+        KeyCode::Char('r') => return app.refresh_now(),
+        KeyCode::Char('b') if key.kind == KeyEventKind::Press => return app.toggle_backups(),
         KeyCode::Char('?') if key.kind == KeyEventKind::Press => app.help = true,
-        KeyCode::Left | KeyCode::Char('h') => app.focus = Pane::Stacks,
-        KeyCode::Right | KeyCode::Char('l') => app.focus = Pane::Services,
-        KeyCode::Tab => app.focus = app.focus.cycle(key.modifiers.contains(KeyModifiers::SHIFT)),
-        KeyCode::BackTab => app.focus = app.focus.cycle(true),
+        KeyCode::Left | KeyCode::Char('h') if !app.show_backups => app.focus = Pane::Stacks,
+        KeyCode::Right | KeyCode::Char('l') if !app.show_backups => app.focus = Pane::Services,
+        KeyCode::Tab => app.cycle_focus(key.modifiers.contains(KeyModifiers::SHIFT)),
+        KeyCode::BackTab => app.cycle_focus(true),
         KeyCode::Up | KeyCode::Char('k') => app.move_selection(app.focus, Move::Up),
         KeyCode::Down | KeyCode::Char('j') => app.move_selection(app.focus, Move::Down),
         KeyCode::Home | KeyCode::Char('g') => app.move_selection(app.focus, Move::First),
@@ -626,7 +695,18 @@ fn request_shortcut(app: &mut App, code: char) -> Effect {
         app.hint = None;
         return Effect::None;
     }
-    shortcut(app, code).map_or(Effect::None, |action| request(app, action))
+    let action = if app.show_backups {
+        match backup_shortcut(app, code) {
+            Ok(action) => action,
+            Err(hint) => {
+                app.hint = Some(hint.into());
+                None
+            }
+        }
+    } else {
+        stack_shortcut(app, code)
+    };
+    action.map_or(Effect::None, |action| request(app, action))
 }
 
 fn request(app: &mut App, action: Action) -> Effect {
@@ -649,7 +729,24 @@ fn dispatch(app: &mut App, action: Action) -> Effect {
     }
 }
 
-fn shortcut(app: &App, code: char) -> Option<Action> {
+fn backup_shortcut(app: &App, code: char) -> Result<Option<Action>, &'static str> {
+    match code {
+        'c' => Ok(Some(Action::builtin("backup create", vec![], vec![]))),
+        'u' => Ok(Some(Action::builtin("backup upload", vec![], vec![]))),
+        'v' => selected_run_action(app, RunAction::Verify).map(Some),
+        'd' => selected_run_action(app, RunAction::Download).map(Some),
+        _ => Ok(None),
+    }
+}
+
+fn selected_run_action(app: &App, action: RunAction) -> Result<Action, &'static str> {
+    if app.focus != Pane::Backups {
+        return Err("Focus the Backups pane to choose a run.");
+    }
+    action.action(app.backups.selected().ok_or(SELECT_RUN)?)
+}
+
+fn stack_shortcut(app: &App, code: char) -> Option<Action> {
     let mut form = app.form_for_path(shortcut_path(app, code)?)?;
     if code == 'v' {
         let check = form.fields.iter_mut().find(|field| field.id == CHECK_ID)?;
@@ -684,7 +781,10 @@ fn shortcut_path(app: &App, code: char) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun, ScheduleStatus};
     use holo_docker::overview::{Directory, ServiceRow};
+
+    use crate::refresh::BackupFacts;
 
     const CTRL_C: KeyEvent = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
 
@@ -862,9 +962,13 @@ mod tests {
         );
     }
 
-    fn assert_menu_items(app: &mut App, title: &str, mut expected: Vec<MenuItem<'_>>) {
-        expected.push(("More commands…", Some(":"), ""));
+    fn assert_menu_items(app: &mut App, title: &str, expected: Vec<MenuItem<'_>>) {
         open_menu(app, Position::new(1, 2));
+        assert_open_menu(app, title, expected);
+    }
+
+    fn assert_open_menu(app: &mut App, title: &str, mut expected: Vec<MenuItem<'_>>) {
+        expected.push(("More commands…", Some(":"), ""));
         let menu = app.menu.take().unwrap();
         assert_eq!(menu.title, title);
         let items: Vec<_> = menu
@@ -883,6 +987,245 @@ mod tests {
             .map(|(name, key, command)| (name, key, command.to_owned()))
             .collect();
         assert_eq!(items, expected);
+    }
+
+    const LOCAL: &str = "20261203T030000Z";
+    const BOTH: &str = "20261202T030000Z";
+    const REMOTE: &str = "20261201T030000Z";
+    const PARTIAL: &str = "20261130T030000Z.partial";
+    const UNREADABLE: &str = "20261129T030000Z";
+    const NOT_UPLOADED: &str = "20261128T030000Z";
+
+    fn backup_example() -> App {
+        let backups = Backups::new(|| {
+            let runs =
+                [(BOTH, true), (REMOTE, true), (NOT_UPLOADED, false)].map(|(name, uploaded)| {
+                    RemoteRun {
+                        name: name.into(),
+                        uploaded,
+                        bytes: 1024,
+                    }
+                });
+            Ok(Some(RemoteList {
+                location: "example:backups/host".into(),
+                runs: runs.into(),
+            }))
+        });
+        let mut app = App {
+            show_backups: true,
+            focus: Pane::Backups,
+            backups,
+            ..example()
+        };
+        let runs = [
+            (LOCAL, LocalRunState::Complete),
+            (BOTH, LocalRunState::Failed(1)),
+            (PARTIAL, LocalRunState::Incomplete),
+            (
+                UNREADABLE,
+                LocalRunState::Unreadable(anyhow::anyhow!("invalid run manifest")),
+            ),
+        ]
+        .map(|(name, state)| LocalRun {
+            name: name.into(),
+            state,
+            apps: 1,
+            bytes: 1024,
+            modes: "snapshot".into(),
+        });
+        app.backups.refresh(BackupFacts {
+            folder: Some("/srv/backups".into()),
+            local: Ok(runs.into()),
+            schedule: Ok(ScheduleStatus::Off),
+        });
+        app.backups.request_remote();
+        app.backups.wait_for_remote();
+        app.pane_areas.backups = PaneArea {
+            bounds: Rect::new(0, 1, 80, 16),
+            content: Rect::new(1, 6, 77, 10),
+            offset: 0,
+            row_count: app.backups.rows.len(),
+        };
+        app
+    }
+
+    fn select_run(app: &mut App, name: &str) {
+        let index = app
+            .backups
+            .rows
+            .iter()
+            .position(|row| row.name == name)
+            .unwrap();
+        app.backups.selection.select(Some(index));
+    }
+
+    fn expected_action(args: &[&str], destination: Destination, confirm: bool) -> Action {
+        Action {
+            args: args.iter().map(|arg| (*arg).into()).collect(),
+            destination,
+            confirm,
+        }
+    }
+
+    #[test]
+    fn create_and_upload_ask_first_from_either_pane() {
+        let mut app = backup_example();
+        for (name, focus) in [
+            (LOCAL, Pane::Backups),
+            (BOTH, Pane::Backups),
+            (REMOTE, Pane::Output),
+        ] {
+            select_run(&mut app, name);
+            app.focus = focus;
+            for (code, command) in [('c', "create"), ('u', "upload")] {
+                send(&mut app, KeyCode::Char(code));
+                assert_eq!(
+                    app.pending,
+                    Some(expected_action(
+                        &["backup", command],
+                        Destination::Terminal,
+                        true
+                    ))
+                );
+                let confirmed = key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                );
+                assert_eq!(
+                    confirmed,
+                    Effect::Handoff(expected_action(
+                        &["backup", command],
+                        Destination::Terminal,
+                        true
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn verify_and_download_run_only_when_the_selected_run_applies() {
+        let mut app = backup_example();
+        for name in [LOCAL, BOTH] {
+            select_run(&mut app, name);
+            let verify = key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE),
+            );
+            assert_eq!(
+                verify,
+                Effect::Run(expected_action(
+                    &["backup", "verify", name],
+                    Destination::Pane,
+                    false
+                ))
+            );
+        }
+        select_run(&mut app, REMOTE);
+        let download = key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            download,
+            Effect::Handoff(expected_action(
+                &["backup", "download", REMOTE],
+                Destination::Terminal,
+                false
+            ))
+        );
+    }
+
+    #[test]
+    fn unavailable_run_keys_explain_why_and_run_nothing() {
+        let mut app = backup_example();
+        for (name, code, hint) in [
+            (LOCAL, 'd', "This run is already in backup_dir."),
+            (BOTH, 'd', "This run is already in backup_dir."),
+            (REMOTE, 'v', "This run is not in backup_dir."),
+            (PARTIAL, 'v', "This run is incomplete."),
+            (UNREADABLE, 'v', "The manifest for this run cannot be read."),
+            (NOT_UPLOADED, 'd', "This run is not uploaded."),
+        ] {
+            select_run(&mut app, name);
+            send(&mut app, KeyCode::Char(code));
+            assert_eq!(app.hint.as_deref(), Some(hint), "{name} {code}");
+            assert!(app.pending.is_none());
+        }
+    }
+
+    #[test]
+    fn enter_opens_the_commands_for_the_selected_run() {
+        let mut app = backup_example();
+        for name in [LOCAL, BOTH] {
+            select_run(&mut app, name);
+            send(&mut app, KeyCode::Enter);
+            assert_open_menu(
+                &mut app,
+                name,
+                vec![
+                    ("Verify", Some("v"), &format!("holo backup verify {name}")),
+                    (
+                        "Restore dry run",
+                        None,
+                        &format!("holo restore --dry-run {name}"),
+                    ),
+                    ("Restore", None, &format!("holo restore {name}")),
+                ],
+            );
+        }
+        select_run(&mut app, REMOTE);
+        send(&mut app, KeyCode::Enter);
+        assert_open_menu(
+            &mut app,
+            REMOTE,
+            vec![(
+                "Download",
+                Some("d"),
+                &format!("holo backup download {REMOTE}"),
+            )],
+        );
+    }
+
+    #[test]
+    fn restore_from_the_menu_asks_first_except_for_the_dry_run() {
+        let mut app = backup_example();
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            key(&mut app, enter),
+            Effect::Handoff(expected_action(
+                &["restore", "--dry-run", LOCAL],
+                Destination::Terminal,
+                false
+            ))
+        );
+
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.pending,
+            Some(expected_action(
+                &["restore", LOCAL],
+                Destination::Terminal,
+                true
+            ))
+        );
+        let confirmed = key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        assert_eq!(
+            confirmed,
+            Effect::Handoff(expected_action(
+                &["restore", LOCAL],
+                Destination::Terminal,
+                true
+            ))
+        );
     }
 
     #[test]

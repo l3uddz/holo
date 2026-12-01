@@ -54,13 +54,8 @@ pub(crate) fn host_path(remote: &str, host: &str) -> Result<String> {
     Ok(format!("{remote}{separator}{host}"))
 }
 
-fn command(operation: &str) -> Command {
-    let level = if tracing::enabled!(tracing::Level::DEBUG) {
-        "INFO"
-    } else {
-        "NOTICE"
-    };
-    let mut command = Command::new("rclone");
+fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command {
+    let mut command = Command::new(program);
     command
         .arg(operation)
         .args(["--log-level", level])
@@ -79,9 +74,33 @@ pub(crate) fn run(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String> {
-    let (child, ticket) = interrupt.spawn_rclone(command(operation).args(args))?;
+    let level = if tracing::enabled!(tracing::Level::DEBUG) {
+        "INFO"
+    } else {
+        "NOTICE"
+    };
+    let (child, ticket) = interrupt.spawn_rclone(command("rclone", operation, level).args(args))?;
     let (status, stdout) = collect(child, ticket)?;
     interrupt.check()?;
+    read_stdout(operation, status, stdout)
+}
+
+pub(crate) fn quiet_list(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String> {
+    quiet_output(command("rclone", "lsf", "NOTICE").args(args))
+}
+
+fn quiet_output(command: &mut Command) -> Result<String> {
+    let output = command.output().context("run rclone")?;
+    read_stdout("lsf", output.status, output.stdout).map_err(|err| {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        match stderr.trim_end().lines().last() {
+            Some(line) => anyhow::anyhow!("{err:#}: {line}"),
+            None => err,
+        }
+    })
+}
+
+fn read_stdout(operation: &str, status: ExitStatus, stdout: Vec<u8>) -> Result<String> {
     if operation == "lsf" && status.code() == Some(3) {
         return Ok(String::new());
     }
@@ -121,6 +140,7 @@ fn show_stderr(stderr: Option<ChildStderr>) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn remote_host_joins_to_root_or_subfolder() {
@@ -148,7 +168,7 @@ mod tests {
 
     #[test]
     fn rclone_removes_file_filters_and_inherits_backend_settings() {
-        let command = command("copy");
+        let command = command("rclone", "copy", "NOTICE");
         let removed: std::collections::BTreeSet<_> = command
             .get_envs()
             .filter_map(|(name, value)| value.is_none().then_some(name.to_str().unwrap()))
@@ -166,5 +186,28 @@ mod tests {
             assert!(removed.contains(variable));
         }
         assert!(!removed.contains("RCLONE_CONFIG"));
+    }
+
+    #[test]
+    fn quiet_list_captures_stderr_and_keeps_only_the_last_line_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("rclone");
+        std::fs::write(
+            &script,
+            "#!/bin/sh\n\
+             if [ \"$*\" != 'lsf --log-level NOTICE' ]; then exit 1; fi\n\
+             printf 'first diagnostic\\nlast diagnostic\\n' >&2\n\
+             exit 7\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let mut command = command(&script, "lsf", "NOTICE");
+        assert!(
+            command
+                .get_envs()
+                .any(|(key, value)| key == "RCLONE_FILTER" && value.is_none())
+        );
+        let error = quiet_output(&mut command).unwrap_err().to_string();
+        assert_eq!(error, "rclone lsf failed (exit status: 7): last diagnostic");
     }
 }

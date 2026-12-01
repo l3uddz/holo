@@ -89,7 +89,7 @@ impl Output {
     }
 }
 
-fn clean(line: &str) -> String {
+pub(crate) fn clean(line: &str) -> String {
     let mut input = line.rsplit('\r').next().unwrap_or_default().chars();
     let mut text = String::new();
     while let Some(ch) = input.next() {

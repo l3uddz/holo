@@ -13,6 +13,7 @@ use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
+use crate::overview::{run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
@@ -113,7 +114,7 @@ pub(crate) fn keep_count(config: &Config, key: Key) -> Result<usize> {
 }
 
 pub(crate) fn read_local_runs(base: &Path) -> Result<Vec<LocalRun>> {
-    verify::runs(base)?
+    run_folders(base)?
         .into_iter()
         .map(|(name, path)| read_local_run(name, &path))
         .collect()
@@ -457,7 +458,7 @@ fn note_free_space(base: &Path) -> Result<()> {
     };
     note!(
         "{} free at {}{created}",
-        verify::size(verify::free_space(base)?),
+        size(verify::free_space(base)?),
         base.display()
     );
     Ok(())

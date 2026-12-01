@@ -19,6 +19,7 @@ anyhow.workspace = true
 clap.workspace = true
 # The mio backend can retry EOF forever inside a timed poll.
 crossterm = { version = "0.29.0", default-features = false, features = ["use-dev-tty"] }
+holo-backup.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-log.workspace = true

@@ -14,6 +14,7 @@ use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::Helper;
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
+use crate::overview::size;
 use crate::signals::Interrupt;
 use crate::snapshot::Host;
 use crate::stops::{Containers, Stopped};
@@ -339,8 +340,8 @@ fn plan_apps(
         free >= needed,
         "not enough free space in data_dir {}: need {}, {} free",
         data.display(),
-        verify::size(needed),
-        verify::size(free)
+        size(needed),
+        size(free)
     );
     Ok(apps)
 }
