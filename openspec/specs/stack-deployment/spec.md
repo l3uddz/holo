@@ -682,3 +682,17 @@ Before `up` and `down` change Docker, holo SHALL list the containers of the stac
 
 - **WHEN** `docker compose … config --format json` fails during `down`
 - **THEN** holo warns that it can't check the project's folders, runs no `docker ps`, and still runs `docker compose … down --remove-orphans`
+
+#### Scenario: Project named by hand
+
+- **GIVEN** the stack `tools` in the folder `tools`, whose resolved configuration names the project `stack`, and a container of `stack` from another folder
+- **WHEN** the user runs `holo docker up tools`
+- **THEN** holo fails with an error that says the project name comes from `name:` or `COMPOSE_PROJECT_NAME` and to change it
+- **AND** the error does not suggest `holo stack add`
+
+#### Scenario: Other folder is a registered stack
+
+- **GIVEN** a container of the project from the folder of the registered stack `apps`
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo fails with an error that names the registered stack `apps`
+- **AND** the error does not suggest `docker compose -p`

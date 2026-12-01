@@ -954,6 +954,43 @@ fn docker_up_stops_a_run_over_several_stacks_at_the_clash() {
 }
 
 #[test]
+fn the_clash_hint_names_a_set_name_and_a_registered_stack() {
+    // The fake configuration names the project `stack`, not `tools`.
+    let fx = Fixture::new();
+    fx.write("tools/web/compose.yml", "services: {}\n");
+    fx.register("tools");
+    fx.other_folder();
+    fx.holo()
+        .args(["docker", "up", "tools"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the project name stack comes from `name:` in the stack's compose.yml or from \
+             COMPOSE_PROJECT_NAME",
+        ))
+        .stderr(predicate::str::contains("holo stack add").not())
+        .stderr(predicate::str::contains("`docker compose -p stack down`"));
+
+    // The other folder is a registered stack of this user, whose `name:`
+    // gives it the same project.
+    let apps = fx.path("other/apps");
+    fs::create_dir_all(&apps).unwrap();
+    let apps = apps.display().to_string();
+    fx.write("project-containers", &format!("c1 {apps}\n"));
+    let config = format!("{}apps = \"{apps}\"\n", fx.read("config.toml"));
+    fx.write("config.toml", &config);
+    fx.holo()
+        .args(["docker", "down", "stack"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "{apps} is the registered stack `apps`, so keep its containers"
+        )))
+        .stderr(predicate::str::contains("docker compose -p").not());
+    assert!(!fx.read("docker.log").contains(" down"));
+}
+
+#[test]
 fn docker_up_gives_the_infra_stack_its_own_hint() {
     let fx = Fixture::unregistered();
     fx.write("infra/web/compose.yml", "services: {}\n");
