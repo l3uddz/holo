@@ -51,7 +51,7 @@ missing. Other commands, such as `holo docker config`, `disable` and
 
 For DNS records, the token needs `Zone: Zone: Read` and `Zone: DNS: Edit`
 (see the token under
-[Reaching the UI through the tunnel](dockflare.md#reaching-the-ui-through-the-tunnel)).
+[The token](dockflare.md#the-token)).
 holo learns that a permission is missing only from Cloudflare's answer, and
 then warns.
 

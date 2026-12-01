@@ -11,7 +11,7 @@
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
-| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [below](dockflare.md#reaching-the-ui-through-the-tunnel)) |
+| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access)) |
 
 holo works only on registered stacks ([Several stacks](stacks.md#several-stacks-holo-stack)),
 never on the current folder, so every command works the same from any folder.

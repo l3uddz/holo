@@ -93,7 +93,7 @@ need a hand-written override or tunnel rule:
      `<name>:5000`.
 
   If you cannot wait, first add the wildcard Access application and make the
-  checks of [Reaching the UI through the tunnel](dockflare.md#reaching-the-ui-through-the-tunnel),
+  checks of [Do it by hand](dockflare.md#do-it-by-hand),
   steps 2 and 3, so that Access protects the rule.
 - **`network_mode` in an override of `<name>-cloudflared`.** Version 3 lists
   networks for cloudflared, and Compose refuses both together. Remove it.
