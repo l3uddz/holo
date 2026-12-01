@@ -130,6 +130,12 @@ holo writes `compose.auto.yml` and `compose.auto.labels.yml`. It also writes
 order. A regular `.disabled` file in a service folder leaves the service
 out. holo skips hidden folders.
 
+`holo docker config` logs the line `generated compose.auto.yml for network
+<network> with <n> service(s)`. `up` logs it once the stack passes the
+project folder check, so a refused `up` doesn't log it. `down` needs the
+files only so that Compose finds the stack's containers, so it logs the line
+only with `-v`.
+
 ### Networks
 
 The default network of the stack is the external network `docker_network`,

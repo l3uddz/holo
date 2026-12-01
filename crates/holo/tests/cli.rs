@@ -908,6 +908,42 @@ fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
 }
 
 #[test]
+fn only_a_deploying_up_and_config_log_the_generate_line() {
+    let line = "generated compose.auto.yml for network";
+    let fx = Fixture::new();
+    fx.other_folder();
+    for command in ["up", "down"] {
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(line).not());
+    }
+    fs::remove_file(fx.path("project-containers")).unwrap();
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(line));
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(line));
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(line).not())
+        .stderr(predicate::str::contains("stack is down"));
+    fx.holo()
+        .args(["-v", "docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(line));
+}
+
+#[test]
 fn docker_up_keeps_the_stacks_own_gone_and_unlabelled_containers() {
     let fx = Fixture::new();
     let stack = fx.path("stack").display().to_string();
