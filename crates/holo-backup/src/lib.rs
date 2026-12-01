@@ -31,6 +31,7 @@ use holo_config::Config;
 
 use crate::extract::{Owner, Remap};
 pub use crate::restore::RestoreArgs;
+pub use crate::run::Skipped;
 pub use crate::signals::Interrupted;
 
 /// Arguments for `holo backup`.

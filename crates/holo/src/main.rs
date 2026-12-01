@@ -87,6 +87,10 @@ fn main() -> ExitCode {
             }
             return ExitCode::from(130);
         }
+        if let Some(skipped) = err.downcast_ref::<holo_backup::Skipped>() {
+            tracing::warn!("{skipped}");
+            return ExitCode::FAILURE;
+        }
         error!("{err:#}");
         ExitCode::FAILURE
     })

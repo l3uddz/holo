@@ -70,7 +70,7 @@ fn write_run(
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     let estimate = Estimate::read(base)?;
-    check_free_space(base, estimate.run_size(&apps))?;
+    check_free_space(config, base, estimate.run_size(&apps))?;
     interrupt.check()?;
     manifest::create_backup_dir(base)?;
     let run = Run::start(base, &manifest.time)?;
@@ -445,9 +445,11 @@ fn preview(
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
-    let snapshot = preview_mode(host, live);
     let estimate = Estimate::read(base)?;
-    note_free_space(base, estimate.run_size(&apps))?;
+    if preview_space(config, base, estimate.run_size(&apps))? {
+        return Ok(preview_status(&manifest));
+    }
+    let snapshot = preview_mode(host, live);
     let jobs = apps
         .iter()
         .map(|app| {
@@ -551,43 +553,124 @@ impl Estimate {
     }
 }
 
-fn check_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
-    let Some(estimate) = estimate else {
+/// A run that would leave less than the configured free-space minimum.
+#[derive(Debug)]
+pub struct Skipped {
+    space: FreeSpace,
+    minimum: u64,
+}
+
+impl std::fmt::Display for Skipped {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "skipped the backup: {}. Free space, or lower backup_min_free",
+            self.space.shortfall(self.minimum)
+        )
+    }
+}
+
+impl std::error::Error for Skipped {}
+
+#[derive(Debug, Clone, Copy)]
+struct FreeSpace {
+    free: u64,
+    estimate: Option<u64>,
+}
+
+impl FreeSpace {
+    fn read(base: &Path, estimate: Option<u64>) -> Result<Self> {
+        Ok(Self {
+            free: verify::free_space(base)?,
+            estimate,
+        })
+    }
+
+    fn after(self) -> Option<u64> {
+        self.free.checked_sub(self.estimate.unwrap_or_default())
+    }
+
+    fn skipped(self, minimum: u64) -> Option<Skipped> {
+        self.after().filter(|&after| after < minimum)?;
+        Some(Skipped {
+            space: self,
+            minimum,
+        })
+    }
+
+    fn shortfall(self, minimum: u64) -> String {
+        let estimate = self.estimate.unwrap_or_default();
+        format!(
+            "backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free {}",
+            size(self.free),
+            size(estimate),
+            size(self.free.saturating_sub(estimate)),
+            size(minimum)
+        )
+    }
+}
+
+fn check_free_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<()> {
+    let minimum = config.backup_min_free();
+    if estimate.is_none() {
         note!("no earlier run to estimate the size of this run");
-        return Ok(());
-    };
-    let free = verify::free_space(base)?;
+        if minimum == 0 {
+            return Ok(());
+        }
+    }
+    let space = FreeSpace::read(base, estimate)?;
     ensure!(
-        free >= estimate,
+        space.after().is_some(),
         "{}. Free space or set backup_dir to a larger disk",
-        insufficient_space(free, estimate)
+        insufficient_space(space.free, estimate.unwrap_or_default())
     );
+    if let Some(skip) = space.skipped(minimum) {
+        return Err(skip.into());
+    }
     Ok(())
 }
 
-fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
-    let free = verify::free_space(base)?;
+fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<bool> {
+    let space = FreeSpace::read(base, estimate)?;
+    let minimum = config.backup_min_free();
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
-    let estimated = estimate.map_or_else(String::new, |bytes| {
-        format!(", estimated run size {}", size(bytes))
-    });
+    let estimated = estimate
+        .or(config.get(Key::BackupMinFree).map(|_| 0))
+        .map_or_else(String::new, |bytes| {
+            format!(", estimated run size {}", size(bytes))
+        });
+    let remaining = config
+        .get(Key::BackupMinFree)
+        .map_or_else(String::new, |_| {
+            format!(
+                ", {} left after the run",
+                size(space.after().unwrap_or_default())
+            )
+        });
     note!(
-        "{} free at {}{created}{estimated}",
-        size(free),
+        "{} free at {}{created}{estimated}{remaining}",
+        size(space.free),
         base.display()
     );
     match estimate {
-        Some(estimate) if free < estimate => {
-            warn!("the run would fail: {}", insufficient_space(free, estimate));
+        Some(estimate) if space.after().is_none() => {
+            warn!(
+                "the run would fail: {}",
+                insufficient_space(space.free, estimate)
+            );
         }
         None => note!("no earlier run to estimate the size of this run"),
         Some(_) => {}
     }
-    Ok(())
+    if space.skipped(minimum).is_some() {
+        warn!("the run would be skipped: {}", space.shortfall(minimum));
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 fn insufficient_space(free: u64, estimate: u64) -> String {

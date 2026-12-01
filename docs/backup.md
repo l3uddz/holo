@@ -122,10 +122,23 @@ holo removes the old run only after the new run is complete. So
 Before holo writes a run or stops any containers, it checks the free space
 in `backup_dir`. It uses the newest healthy run to estimate the space for
 `holo.tar.zst` and any selected app archives in that run. If holo has no
-earlier archive to estimate from, it says so and continues. A dry run
+earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
 If the estimate exceeds the free space, the dry run warns that the real
 run will fail. The warning includes both sizes, and the preview continues.
+
+To leave free space for apps, set a minimum before you run a backup.
+
+```sh
+holo config set backup_min_free 100G
+```
+
+holo subtracts the estimated run size from the free space. If the space left
+would be less than the minimum, holo skips the backup. If it would equal the
+minimum, the backup runs. The estimate comes from an earlier run, so a new
+run can use more than the estimate. A dry run shows the space left. If the
+backup would skip, the dry run warns and lists no stops, uploads or removals.
+Use `0` or unset `backup_min_free` to turn off the minimum.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -448,6 +461,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports `backup_dir has <free> free, and the new run needs about <estimate>`,
   free space or set `backup_dir` to a larger disk. holo stops before it writes
   the run or stops any containers.
+- If holo reports `skipped the backup`, free space or lower `backup_min_free`.
+  holo reports the free space, estimated run size, space left and minimum.
+  It exits with 1 before stopping containers, writing, uploading or removing
+  a run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.

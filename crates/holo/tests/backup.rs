@@ -2735,6 +2735,7 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.create()
         .arg("alpha")
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
         .env("HOLO_TEST_FREE_SPACE", "0")
         .assert()
         .failure()
@@ -2750,6 +2751,70 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
         .assert()
         .success();
     assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn backup_checks_the_space_remaining_before_stopping_containers() {
+    let minimum = 1 << 30;
+    for (remaining, skipped) in [(minimum - 1, true), (minimum, false), (2 * minimum, false)] {
+        let fx = stop_fixture();
+        let previous = fx.seed_run(FIRST_RUN);
+        let estimate: u64 = ["holo.tar.zst", "apps/alpha.tar.zst"]
+            .iter()
+            .map(|archive| fs::metadata(previous.join(archive)).unwrap().len())
+            .sum();
+        fs::remove_file(fx.path("docker.log")).unwrap();
+        let run = fx
+            .create()
+            .env("HOLO_BACKUP_MIN_FREE", "1G")
+            .env("HOLO_TEST_FREE_SPACE", (estimate + remaining).to_string())
+            .assert();
+        if skipped {
+            run.code(1).stderr(predicate::str::contains(format!(
+                "! skipped the backup: backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free 1.0 GiB",
+                holo_log::size(estimate + remaining), holo_log::size(estimate), holo_log::size(remaining)
+            )));
+            assert_eq!(fx.run(), previous);
+            assert!(!fx.log().contains("stop aa"));
+        } else {
+            run.success();
+            assert_ne!(fx.run(), previous);
+            assert!(fx.log().contains("stop aa"));
+        }
+    }
+}
+
+#[test]
+fn first_backup_compares_current_free_space_with_the_minimum() {
+    let fx = stop_fixture();
+    fx.create().env("HOLO_BACKUP_MIN_FREE", "100G")
+        .env("HOLO_TEST_FREE_SPACE", (60_u64 << 30).to_string())
+        .assert().code(1).stderr(predicate::str::contains(
+            "! skipped the backup: backup_dir has 60.0 GiB free, the new run needs about 0 B, which would leave 60.0 GiB, less than backup_min_free 100.0 GiB"
+        ));
+    assert!(!fx.path("backups").exists());
+    assert!(!fx.log().contains("stop aa"));
+}
+
+#[test]
+fn a_dry_run_below_the_minimum_lists_no_actions() {
+    let fx = stop_fixture();
+    let previous = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_MIN_FREE", "2G")
+        .env("HOLO_TEST_FREE_SPACE", (1_u64 << 30).to_string())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("1.0 GiB left after the run"))
+        .stderr(
+            predicate::str::contains("! the run would be skipped:")
+                .and(predicate::str::contains("would stop").not())
+                .and(predicate::str::contains("would upload").not())
+                .and(predicate::str::contains("would remove").not()),
+        );
+    assert_eq!(fx.run(), previous);
+    assert!(!fx.path("rclone.log").exists());
 }
 
 #[test]
