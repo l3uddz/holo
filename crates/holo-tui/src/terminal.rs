@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail};
 use crossterm::cursor::Show;
 use crossterm::event::{
     self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -29,7 +29,10 @@ pub(crate) type Screen = Terminal<CrosstermBackend<Box<dyn Write>>>;
 
 pub(crate) struct SessionSignals {
     default_interrupts: Arc<AtomicBool>,
-    ended: Arc<AtomicBool>,
+    /// Set by SIGHUP: the terminal hung up.
+    hangup: Arc<AtomicBool>,
+    /// Set by SIGTERM: something asked holo to stop while the terminal may still be open.
+    terminated: Arc<AtomicBool>,
 }
 
 pub(crate) fn with_screen(interact: impl FnOnce(&mut Screen) -> Result<()>) -> Result<()> {
@@ -93,7 +96,8 @@ fn enable_event_input() -> Result<()> {
 pub(crate) fn register_signals() -> Result<SessionSignals> {
     let signals = SessionSignals {
         default_interrupts: Arc::new(AtomicBool::new(true)),
-        ended: Arc::new(AtomicBool::new(false)),
+        hangup: Arc::new(AtomicBool::new(false)),
+        terminated: Arc::new(AtomicBool::new(false)),
     };
     for signal in [SIGINT, SIGQUIT] {
         signal_hook::flag::register_conditional_default(
@@ -102,8 +106,8 @@ pub(crate) fn register_signals() -> Result<SessionSignals> {
         )
         .context("failed to register terminal interrupt handler")?;
     }
-    for signal in [SIGHUP, SIGTERM] {
-        signal_hook::flag::register(signal, Arc::clone(&signals.ended))
+    for (signal, flag) in [(SIGHUP, &signals.hangup), (SIGTERM, &signals.terminated)] {
+        signal_hook::flag::register(signal, Arc::clone(flag))
             .context("failed to register terminal shutdown handler")?;
     }
     Ok(signals)
@@ -119,10 +123,13 @@ fn check_session(signals: &SessionSignals) -> Result<()> {
     ];
     retry_on_intr(|| poll(&mut fds, Some(&Timespec::default())))
         .context("failed to check the terminal connection")?;
-    ensure!(
-        !signals.ended.load(Ordering::SeqCst) && fds.iter().all(|fd| fd.revents().is_empty()),
-        "terminal session ended"
-    );
+    // A hangup explains a SIGTERM that comes with it, so it is named first.
+    if signals.hangup.load(Ordering::SeqCst) || fds.iter().any(|fd| !fd.revents().is_empty()) {
+        bail!("terminal session ended");
+    }
+    if signals.terminated.load(Ordering::SeqCst) {
+        bail!("received SIGTERM");
+    }
     Ok(())
 }
 

@@ -8,10 +8,8 @@
 //! share it.
 
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use serde_json::Value;
 
 use crate::compose::{HEADER, yaml_string as quote};
@@ -72,24 +70,18 @@ fn sets_label(service: &Value, label: &str) -> bool {
     }
 }
 
-/// Writes the override file labelling `services`. With no services there is
-/// nothing to label, so no file is written.
+/// Atomically replaces the override file labelling `services`, or removes it
+/// when the list is empty.
 pub(crate) fn write(stack: &Stack, services: &[Target]) -> Result<()> {
     if services.is_empty() {
-        return Ok(());
+        return remove(stack);
     }
     files::write_atomic(&stack.root().join(FILE), render(&stack.name()?, services))
 }
 
-/// Removes the override file, so a stale one never names removed services.
+/// Removes any old override file after an empty or failed service listing.
 pub(crate) fn remove(stack: &Stack) -> Result<()> {
-    let path = stack.root().join(FILE);
-    match fs::remove_file(&path) {
-        Err(err) if err.kind() != ErrorKind::NotFound => {
-            Err(err).with_context(|| format!("failed to remove {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    files::remove_if_present(&stack.root().join(FILE))
 }
 
 fn render(stack_name: &str, services: &[Target]) -> String {
@@ -145,7 +137,9 @@ mod tests {
         write(&stack, &plain(&["redis"])).unwrap();
         assert!(tmp.path().join(FILE).is_file());
 
-        remove(&stack).unwrap();
+        write(&stack, &[]).unwrap();
+        assert!(!tmp.path().join(FILE).exists());
+
         remove(&stack).unwrap();
         assert!(!tmp.path().join(FILE).exists());
     }

@@ -438,12 +438,10 @@ impl<'a> Deployment<'a> {
         }
     }
 
-    /// Regenerates the labels file from the services Compose resolves.
-    /// If they cannot be listed this only warns: commands still run, and
-    /// `config` then shows Compose's own error.
+    /// Keeps the old labels file while Compose lists services, then replaces
+    /// it atomically. An empty or failed listing removes the file. On failure
+    /// holo logs the error and continues.
     fn label_services(&self) -> Result<()> {
-        labels::remove(self.stack)?;
-
         let targets = match self.label_targets() {
             Ok(targets) => targets,
             Err(err) => {
@@ -452,7 +450,7 @@ impl<'a> Deployment<'a> {
                 } else {
                     warn!("not labelling containers: {err:#}");
                 }
-                return Ok(());
+                return labels::remove(self.stack);
             }
         };
 
@@ -461,9 +459,8 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    /// The services to label. While `autoheal_label` is set, holo reads each
-    /// service's own labels from the resolved configuration, which the
-    /// labels file, removed first, no longer adds to.
+    /// Lists the services to label with the generated labels file omitted.
+    /// While `autoheal_label` is set, holo also reads each service's own labels.
     fn label_targets(&self) -> Result<Vec<labels::Target>> {
         let Some(label) = self.config.get(Key::AutohealLabel) else {
             let names = self.list(&["config", "--services"])?;
@@ -486,7 +483,7 @@ impl<'a> Deployment<'a> {
     /// active by default.
     fn list(&self, args: &[&str]) -> Result<String> {
         let run = |args: &[&str]| {
-            compose::command(self.stack, args.iter().copied())
+            compose::command_without_labels(self.stack, args.iter().copied())
                 .own_group(self.quiet)
                 .envs(&self.env)
                 .output(self.stack.root())

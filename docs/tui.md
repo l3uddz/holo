@@ -219,7 +219,9 @@ command ran.
 
 If the terminal disconnects or holo receives SIGTERM while it controls
 the screen or waits for Enter, holo exits with an error. It stops any
-command in the Output pane and restores the terminal if it can.
+command in the Output pane and restores the terminal if it can. The error
+is `terminal session ended` when the terminal disconnects, and
+`received SIGTERM` when the terminal is still open.
 
 When `holo update` without `--check` ends with `✓ done`, Enter starts
 `holo tui` again from the same path. If holo updated itself, this starts

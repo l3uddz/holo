@@ -116,13 +116,29 @@ fn is_empty(value: &Value) -> bool {
 /// [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`, with
 /// each optional file included when it exists.
 pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
+    command_with_labels_file(stack, args, Some(labels::FILE))
+}
+
+/// Builds a Compose command that omits the labels file during service listing.
+pub(crate) fn command_without_labels<'a>(
+    stack: &Stack,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Cmd {
+    command_with_labels_file(stack, args, None)
+}
+
+fn command_with_labels_file<'a>(
+    stack: &Stack,
+    args: impl IntoIterator<Item = &'a str>,
+    labels_file: Option<&'a str>,
+) -> Cmd {
     let mut base = vec!["compose"];
     if stack.has_base_file() {
         base.extend(["-f", BASE_FILE]);
     }
     base.extend(["-f", AUTO_FILE]);
-    if stack.root().join(labels::FILE).is_file() {
-        base.extend(["-f", labels::FILE]);
+    if let Some(file) = labels_file.filter(|file| stack.root().join(file).is_file()) {
+        base.extend(["-f", file]);
     }
     if stack.root().join(ingress::FILE).is_file() {
         base.extend(["-f", ingress::FILE]);
@@ -267,6 +283,19 @@ mod tests {
         assert_eq!(
             command(&stack, ["up", "-d"]).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml up -d"
+        );
+    }
+
+    #[test]
+    fn command_without_labels_keeps_the_other_compose_files() {
+        let (tmp, stack) = stack_with(&["redis"], &[]);
+        for file in [BASE_FILE, labels::FILE, ingress::FILE] {
+            fs::write(tmp.path().join(file), "").unwrap();
+        }
+
+        assert_eq!(
+            command_without_labels(&stack, ["--profile", "*", "config", "--services"]).to_string(),
+            "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.ingress.yml --profile * config --services"
         );
     }
 }
