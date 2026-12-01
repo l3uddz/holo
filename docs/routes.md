@@ -41,7 +41,7 @@ holo docker new whoami --image traefik/whoami:v1.10 --public 80
 
 Then run `holo docker up <stack>`. holo reads the resolved configuration on
 `holo docker up` and `holo docker config`, and writes the route labels into
-`compose.auto.ingress.yml`.
+`.compose.auto.ingress.yml`.
 
 ## Tunnel routes: `public` and `private`
 
@@ -90,7 +90,7 @@ services:
 ```
 
 For such a service, holo writes these labels into
-`compose.auto.ingress.yml`:
+`.compose.auto.ingress.yml`:
 
 ```yaml
 holo.caddy: "media.example.com"

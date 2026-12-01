@@ -98,7 +98,7 @@ stack, see [Park a stack](stacks.md#park-a-stack-holo-stack-disable).
 3. It reads the resolved configuration of the stack.
 4. It stops if containers of another folder use the Compose project of the
    stack. See [Shared hosts](stacks.md#shared-hosts).
-5. It writes the routes into `compose.auto.ingress.yml`. See
+5. It writes the routes into `.compose.auto.ingress.yml`. See
    [Routes](routes.md).
 6. It creates the missing bind-mount paths under `data_dir`. See
    [Bind mounts](#bind-mounts).
@@ -121,16 +121,16 @@ paths, DNS records, and replaced-image removal, and continues.
 
 ### Generated files
 
-holo writes `compose.auto.yml` and `compose.auto.labels.yml`. It also writes
-`compose.auto.ingress.yml` when a service gets a route. Keep
-`compose.auto*.yml` out of version control.
+holo writes `.compose.auto.yml` and `.compose.auto.labels.yml`. It also writes
+`.compose.auto.ingress.yml` when a service gets a route. Keep
+`.compose.auto*.yml` out of version control.
 
-`compose.auto.yml` sets the default network of the stack to
+`.compose.auto.yml` sets the default network of the stack to
 `docker_network`. It includes every enabled service, sorted by path in byte
 order. A regular `.disabled` file in a service folder leaves the service
 out. holo skips hidden folders.
 
-`holo docker config` logs the line `generated compose.auto.yml for network
+`holo docker config` logs the line `generated .compose.auto.yml for network
 <network> with <n> service(s)`. `up` logs it once the stack passes the
 project folder check, so a refused `up` doesn't log it. `down` needs the
 files only so that Compose finds the stack's containers, so it logs the line

@@ -32,11 +32,11 @@ A service SHALL ask for a route with the label `holo.ingress` set to `public`, `
 
 - **GIVEN** no service sets `holo.ingress` or `holo.ingress.controller`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo writes no `compose.auto.ingress.yml`, and runs the same `docker` commands as without this feature
+- **THEN** holo writes no `.compose.auto.ingress.yml`, and runs the same `docker` commands as without this feature
 
 ### Requirement: Generated ingress file
 
-When holo adds labels or networks to at least one service, it SHALL write `compose.auto.ingress.yml` in the stack root, after the generated header, with those networks and labels. It SHALL declare `tunnel_network` as an external network under the key `holo_tunnel`, and `direct_network` under the key `holo_direct`, each only when a service joins it under that key. holo SHALL quote every name and value and write `$` as `$$`. Otherwise holo SHALL write no ingress file.
+When holo adds labels or networks to at least one service, it SHALL write `.compose.auto.ingress.yml` in the stack root, after the generated header, with those networks and labels. It SHALL declare `tunnel_network` as an external network under the key `holo_tunnel`, and `direct_network` under the key `holo_direct`, each only when a service joins it under that key. holo SHALL quote every name and value and write `$` as `$$`. Otherwise holo SHALL write no ingress file.
 
 #### Scenario: One public service
 
@@ -70,19 +70,19 @@ When holo adds labels or networks to at least one service, it SHALL write `compo
 
 ### Requirement: Fresh ingress on every run
 
-Before it reads the resolved configuration, holo SHALL remove any old `compose.auto.ingress.yml`, so its own earlier labels and networks never count as the service's own. `holo docker down` SHALL remove the file and SHALL NOT write a new one.
+Before it reads the resolved configuration, holo SHALL remove any old `.compose.auto.ingress.yml`, so its own earlier labels and networks never count as the service's own. `holo docker down` SHALL remove the file and SHALL NOT write a new one.
 
 #### Scenario: Generate twice
 
 - **GIVEN** a stack with one public service
 - **WHEN** the user runs `holo docker config` twice
-- **THEN** both runs write the same `compose.auto.ingress.yml`
+- **THEN** both runs write the same `.compose.auto.ingress.yml`
 
 #### Scenario: Route removed
 
-- **GIVEN** an earlier run wrote `compose.auto.ingress.yml` for `web`
+- **GIVEN** an earlier run wrote `.compose.auto.ingress.yml` for `web`
 - **WHEN** `web` changes to `holo.ingress: none` and the user runs `holo docker config`
-- **THEN** no `compose.auto.ingress.yml` remains
+- **THEN** no `.compose.auto.ingress.yml` remains
 
 ### Requirement: Route target
 
@@ -237,7 +237,7 @@ A container that serves tunnel routes, such as cloudflared, SHALL be marked with
 
 - **GIVEN** `holo_tunnel` does not exist, and the stack's only service with ingress labels is `cloudflared` with `holo.ingress.controller: tunnel`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo writes `compose.auto.ingress.yml` that attaches `cloudflared` to `holo_tunnel`
+- **THEN** holo writes `.compose.auto.ingress.yml` that attaches `cloudflared` to `holo_tunnel`
 - **AND** holo runs `docker network create --label holo.managed=true holo_tunnel`
 
 #### Scenario: Controller that also asks for a route
@@ -404,7 +404,7 @@ A container that serves direct routes, such as Caddy, SHALL be marked with the l
 
 - **GIVEN** `holo_direct` does not exist, and the stack's only service with ingress labels is `caddy` with `holo.ingress.controller: direct`
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo writes `compose.auto.ingress.yml` that attaches `caddy` to `holo_direct`, and runs `docker network create --label holo.managed=true holo_direct`
+- **THEN** holo writes `.compose.auto.ingress.yml` that attaches `caddy` to `holo_direct`, and runs `docker network create --label holo.managed=true holo_direct`
 
 #### Scenario: Direct controller that asks for a tunnel route
 

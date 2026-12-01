@@ -82,6 +82,7 @@ fn write_stack(
 
 fn generated(name: &OsStr) -> bool {
     name.to_str().is_some_and(|name| {
+        let name = name.strip_prefix('.').unwrap_or(name);
         name.starts_with("compose.auto")
             && Path::new(name).extension().is_some_and(|ext| ext == "yml")
     })

@@ -155,7 +155,8 @@ names, else `EDITOR`, else `vi`.
 
 With flags, holo then validates the stack, as `holo docker config` does. If
 the stack is not valid, holo restores the old file. Then it validates the
-stack again, so that the generated `compose.auto*.yml` files match it. The error says whether the stack also fails without the change.
+stack again so that the generated `.compose.auto*.yml` files match it.
+The error says whether the stack also fails without the change.
 
 Then run `holo docker up <stack>` to apply the change.
 

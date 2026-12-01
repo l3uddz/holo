@@ -14,7 +14,7 @@ use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
 use crate::exec::Cmd;
-use crate::files::Snapshot;
+use crate::files::{self, Snapshot};
 use crate::ghcr::Credentials;
 use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
@@ -24,6 +24,12 @@ use crate::project;
 use crate::socket;
 use crate::stack::{LOCAL_FILE, Stack};
 use crate::stacks;
+
+const LEGACY_FILES: [&str; 3] = [
+    "compose.auto.yml",
+    "compose.auto.labels.yml",
+    "compose.auto.ingress.yml",
+];
 
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
@@ -261,9 +267,20 @@ impl<'a> Deployment<'a> {
     /// before any change to Docker refuses the stack.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
         let root = self.stack.root();
-        Snapshot::take(
-            [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file)),
-        )
+        let current = [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file));
+        Snapshot::take(current.into_iter().chain(self.legacy_files()?))
+    }
+
+    /// Only regular files at the former generated paths can be migrated.
+    fn legacy_files(&self) -> Result<Vec<PathBuf>> {
+        let mut files = Vec::new();
+        for name in LEGACY_FILES {
+            let path = self.stack.root().join(name);
+            if files::is_regular(&path)? {
+                files.push(path);
+            }
+        }
+        Ok(files)
     }
 
     /// Like `check_project`, but puts back the generated files `before`
@@ -376,6 +393,9 @@ impl<'a> Deployment<'a> {
             debug!("  include {}{local}", service.id());
         }
         self.label_services()?;
+        for path in self.legacy_files()? {
+            files::remove_if_present(&path)?;
+        }
         Ok(summary)
     }
 

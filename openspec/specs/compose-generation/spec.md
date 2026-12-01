@@ -8,13 +8,13 @@ Define the Compose files that holo generates for a stack and how it calls `docke
 
 ### Requirement: Generated Compose file
 
-Before `up`, `down`, and `config`, holo SHALL write `compose.auto.yml` in the stack root, starting with a header comment that says holo generated it. The file SHALL make the stack's default network the external network named by `docker_network`, with the name quoted. It SHALL include each enabled service as `./<name>/compose.yml`, sorted by the byte order of that path. A local override SHALL keep the entry's position.
+Before `up`, `down`, and `config`, holo SHALL write `.compose.auto.yml` in the stack root, starting with a header comment that says holo generated it. The file SHALL make the stack's default network the external network named by `docker_network`, with the name quoted. It SHALL include each enabled service as `./<name>/compose.yml`, sorted by the byte order of that path. A local override SHALL keep the entry's position.
 
 #### Scenario: Two core services
 
 - **GIVEN** the stack `infra` with the enabled core services `redis` and `proxy`, and the default `docker_network`
 - **WHEN** the user runs `holo docker config`
-- **THEN** `compose.auto.yml` holds, after the header:
+- **THEN** `.compose.auto.yml` holds, after the header:
 
   ```yaml
   networks:
@@ -30,7 +30,7 @@ Before `up`, `down`, and `config`, holo SHALL write `compose.auto.yml` in the st
 
 - **GIVEN** every service is disabled
 - **WHEN** holo generates the file
-- **THEN** `compose.auto.yml` holds only the header and the network
+- **THEN** `.compose.auto.yml` holds only the header and the network
 
 #### Scenario: Configured network
 
@@ -40,13 +40,13 @@ Before `up`, `down`, and `config`, holo SHALL write `compose.auto.yml` in the st
 
 ### Requirement: Disabled services
 
-A service SHALL be disabled when its directory holds a regular file named `.disabled`. holo SHALL leave a disabled service out of `compose.auto.yml`. A `.disabled` directory or other non-regular entry SHALL NOT disable the service.
+A service SHALL be disabled when its directory holds a regular file named `.disabled`. holo SHALL leave a disabled service out of `.compose.auto.yml`. A `.disabled` directory or other non-regular entry SHALL NOT disable the service.
 
 #### Scenario: Disabled service
 
 - **GIVEN** `plex/.disabled` is a regular file
 - **WHEN** holo generates the file
-- **THEN** `compose.auto.yml` has no include for `plex`
+- **THEN** `.compose.auto.yml` has no include for `plex`
 
 ### Requirement: Local override file
 
@@ -56,7 +56,7 @@ When an enabled service's directory holds a regular file named `compose.local.ym
 
 - **GIVEN** the enabled services `redis` and `web`, where `web/compose.local.yml` is a regular file
 - **WHEN** the user runs `holo docker config`
-- **THEN** the include section of `compose.auto.yml` is:
+- **THEN** the include section of `.compose.auto.yml` is:
 
   ```yaml
   include:
@@ -76,7 +76,7 @@ When an enabled service's directory holds a regular file named `compose.local.ym
 
 - **GIVEN** `web/compose.yml` sets the label `tier: shared`, and `web/compose.local.yml` sets `labels: !reset {}`
 - **WHEN** Compose reads the generated files
-- **THEN** the `web` service has none of the labels from `compose.yml`, while holo's own labels from `compose.auto.labels.yml` still apply
+- **THEN** the `web` service has none of the labels from `compose.yml`, while holo's own labels from `.compose.auto.labels.yml` still apply
 
 #### Scenario: Relative paths in the override
 
@@ -88,19 +88,19 @@ When an enabled service's directory holds a regular file named `compose.local.ym
 
 - **GIVEN** `web` holds `compose.local.yml` and a `.disabled` file
 - **WHEN** holo generates the file
-- **THEN** `compose.auto.yml` includes neither of its files
+- **THEN** `.compose.auto.yml` includes neither of its files
 
 #### Scenario: Symlinked override
 
 - **GIVEN** `web/compose.local.yml` is a symbolic link to a regular file elsewhere in the stack
 - **WHEN** holo generates the file
-- **THEN** `compose.auto.yml` includes the link after `web/compose.yml`
+- **THEN** `.compose.auto.yml` includes the link after `web/compose.yml`
 
 #### Scenario: Override that is a directory
 
 - **GIVEN** `web/compose.local.yml` is a directory
 - **WHEN** holo generates the file
-- **THEN** `compose.auto.yml` includes `web` as `- ./web/compose.yml`
+- **THEN** `.compose.auto.yml` includes `web` as `- ./web/compose.yml`
 
 #### Scenario: Override in the debug log
 
@@ -110,19 +110,19 @@ When an enabled service's directory holds a regular file named `compose.local.ym
 
 ### Requirement: Compose invocation
 
-holo SHALL run every Compose command from the stack root as `docker compose [-f compose.yml] -f compose.auto.yml [-f compose.auto.labels.yml] [-f compose.auto.ingress.yml] <args>`. It SHALL add `-f compose.yml` only when the stack root has a base `compose.yml`, and each generated `-f` file only when that file exists. The Compose project name therefore stays the name of the stack directory.
+holo SHALL run every Compose command from the stack root as `docker compose [-f compose.yml] -f .compose.auto.yml [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`. It SHALL add `-f compose.yml` only when the stack root has a base `compose.yml`, and each generated `-f` file only when that file exists. The Compose project name therefore stays the name of the stack directory.
 
 #### Scenario: Stack with a base file
 
 - **GIVEN** the stack root has a `compose.yml`
 - **WHEN** holo runs a Compose command
-- **THEN** the command starts with `docker compose -f compose.yml -f compose.auto.yml`
+- **THEN** the command starts with `docker compose -f compose.yml -f .compose.auto.yml`
 
 #### Scenario: Stack with tunnel routes
 
-- **GIVEN** holo wrote `compose.auto.labels.yml` and `compose.auto.ingress.yml`
+- **GIVEN** holo wrote `.compose.auto.labels.yml` and `.compose.auto.ingress.yml`
 - **WHEN** holo runs `docker compose pull`
-- **THEN** the command is `docker compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull`
+- **THEN** the command is `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull`
 
 ### Requirement: Base file and the default network
 
@@ -136,13 +136,13 @@ A base `compose.yml` SHALL be optional. When it sets `networks.default` settings
 
 ### Requirement: Labels
 
-Each time it generates `compose.auto.yml`, holo SHALL also write `compose.auto.labels.yml`. That file SHALL give every service that Compose lists the labels `holo.managed: "true"` and `holo.stack: <stack directory name>`, merged with the service's own labels. holo SHALL quote service names and the stack name, and write `$` as `$$`, so Compose never substitutes a variable in them.
+Each time it generates `.compose.auto.yml`, holo SHALL also write `.compose.auto.labels.yml`. That file SHALL give every service that Compose lists the labels `holo.managed: "true"` and `holo.stack: <stack directory name>`, merged with the service's own labels. holo SHALL quote service names and the stack name, and write `$` as `$$`, so Compose never substitutes a variable in them.
 
 #### Scenario: Labels on every service
 
 - **GIVEN** a stack directory named `media` with the service `plex`, whose Compose name is `plex`
 - **WHEN** holo generates the files
-- **THEN** `compose.auto.labels.yml` gives `plex` the labels `holo.managed: "true"` and `holo.stack: "media"`
+- **THEN** `.compose.auto.labels.yml` gives `plex` the labels `holo.managed: "true"` and `holo.stack: "media"`
 - **AND** `docker ps --filter label=holo.stack=media` finds its container after `up`
 
 #### Scenario: Variable syntax in the stack name
@@ -174,7 +174,7 @@ holo SHALL remove the old labels file before it lists the services, so a stale f
 
 ### Requirement: Safe writes
 
-holo SHALL write `compose.auto.yml` and `compose.auto.labels.yml` atomically, through a temporary file and a rename, so Compose never reads a half-written file. A stack directory name that is not UTF-8 SHALL be an error, so two stacks never share a `holo.stack` label.
+holo SHALL write `.compose.auto.yml` and `.compose.auto.labels.yml` atomically, through a temporary file and a rename, so Compose never reads a half-written file. A stack directory name that is not UTF-8 SHALL be an error, so two stacks never share a `holo.stack` label.
 
 #### Scenario: Repeated generation
 
@@ -193,22 +193,38 @@ Generating the Compose files, `up`, `down`, and `config` SHALL never write or ch
 
 ### Requirement: Autoheal label
 
-While `autoheal_label` is set, `compose.auto.labels.yml` SHALL also give each service the label `<autoheal_label>: "true"`, unless the service sets that label itself in any file Compose merges for it. To read the services' own labels, holo SHALL list them with `config --format json` instead of `config --services`, with the same profile and fallback rules, and SHALL never show that output. While `autoheal_label` is unset, holo SHALL write and run the same as before.
+While `autoheal_label` is set, `.compose.auto.labels.yml` SHALL also give each service the label `<autoheal_label>: "true"`, unless the service sets that label itself in any file Compose merges for it. To read the services' own labels, holo SHALL list them with `config --format json` instead of `config --services`, with the same profile and fallback rules, and SHALL never show that output. While `autoheal_label` is unset, holo SHALL write and run the same as before.
 
 #### Scenario: Label on every service
 
 - **GIVEN** `autoheal_label` is `autoheal`, and the services `redis` and `web` set no `autoheal` label
 - **WHEN** holo generates the files
-- **THEN** `compose.auto.labels.yml` gives both `autoheal: "true"` besides `holo.managed` and `holo.stack`
+- **THEN** `.compose.auto.labels.yml` gives both `autoheal: "true"` besides `holo.managed` and `holo.stack`
 
 #### Scenario: A service opts out
 
 - **GIVEN** `autoheal_label` is `autoheal`, and `web/compose.local.yml` sets `autoheal: "false"` on `web`
 - **WHEN** holo generates the files
-- **THEN** `compose.auto.labels.yml` gives `web` no `autoheal` label, so `web` keeps `autoheal: "false"`
+- **THEN** `.compose.auto.labels.yml` gives `web` no `autoheal` label, so `web` keeps `autoheal: "false"`
 
 #### Scenario: Autoheal off
 
 - **GIVEN** `autoheal_label` is unset
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo lists the services with `config --services`, and `compose.auto.labels.yml` holds only `holo.managed` and `holo.stack`
+- **THEN** holo lists the services with `config --services`, and `.compose.auto.labels.yml` holds only `holo.managed` and `holo.stack`
+
+### Requirement: Remove former generated files
+
+When it generates a stack's Compose files, holo SHALL remove regular files named `compose.auto.yml`, `compose.auto.labels.yml` and `compose.auto.ingress.yml` from that stack root. It SHALL leave other entries in place, including directories and symbolic links with those names.
+
+#### Scenario: Migrate a stack on generation
+
+- **GIVEN** the stack root holds regular files under the three former names
+- **WHEN** the user runs `holo docker up`, `holo docker down` or `holo docker config` and generation succeeds
+- **THEN** holo removes those files and passes only the new generated names to Compose
+
+#### Scenario: Keep other stack entries
+
+- **GIVEN** the stack root holds a directory named `compose.auto.yml`, a symbolic link named `compose.auto.labels.yml` and a regular file named `compose.auto.extra.yml`
+- **WHEN** holo generates the stack's Compose files
+- **THEN** those three entries remain

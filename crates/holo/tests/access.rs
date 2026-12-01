@@ -980,9 +980,9 @@ fn refuses_a_project_that_another_folder_uses() {
     assert_eq!(fx.local(), None);
     // The generated files are as they were: here, missing.
     for file in [
-        "compose.auto.yml",
-        "compose.auto.labels.yml",
-        "compose.auto.ingress.yml",
+        ".compose.auto.yml",
+        ".compose.auto.labels.yml",
+        ".compose.auto.ingress.yml",
     ] {
         assert!(!fx.path("stack").join(file).exists(), "{file}");
     }
@@ -991,15 +991,20 @@ fn refuses_a_project_that_another_folder_uses() {
 #[test]
 fn a_refused_check_puts_back_the_generated_files() {
     let fx = Fixture::new();
-    fs::write(fx.path("stack/compose.auto.yml"), "# old\n").unwrap();
+    fs::write(fx.path("stack/.compose.auto.yml"), "# old\n").unwrap();
+    fs::write(fx.path("stack/compose.auto.yml"), "# former\n").unwrap();
     fx.resolve(&json!({"labels": {"dockflare.0.hostname": "admin.example.com"}}));
     let err = fails(&mut fx.access(&["--yes"]));
     assert!(err.contains("started nothing"), "{err}");
     assert_eq!(
-        fs::read_to_string(fx.path("stack/compose.auto.yml")).unwrap(),
+        fs::read_to_string(fx.path("stack/.compose.auto.yml")).unwrap(),
         "# old\n"
     );
-    assert!(!fx.path("stack/compose.auto.ingress.yml").exists());
+    assert_eq!(
+        fs::read_to_string(fx.path("stack/compose.auto.yml")).unwrap(),
+        "# former\n"
+    );
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
 }
 
 #[test]

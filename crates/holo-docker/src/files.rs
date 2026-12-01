@@ -17,21 +17,21 @@ use tracing::debug;
 
 /// Writes `contents` to a temporary file beside `path` and renames it into
 /// place, so readers never see a partly written file.
-pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     let tmp = temp_path(path);
     fs::write(&tmp, contents).with_context(|| format!("failed to write {}", tmp.display()))?;
     fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
 /// The contents of some generated files, to put back after a refusal.
-pub(crate) struct Snapshot(Vec<(PathBuf, Option<String>)>);
+pub(crate) struct Snapshot(Vec<(PathBuf, Option<Vec<u8>>)>);
 
 impl Snapshot {
     /// Reads each of `paths`. A missing file is recorded as missing.
     pub(crate) fn take(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
         paths
             .into_iter()
-            .map(|path| match fs::read_to_string(&path) {
+            .map(|path| match fs::read(&path) {
                 Ok(contents) => Ok((path, Some(contents))),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((path, None)),
                 Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
@@ -52,7 +52,15 @@ impl Snapshot {
     }
 }
 
-fn remove_if_present(path: &Path) -> Result<()> {
+pub(crate) fn is_regular(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+pub(crate) fn remove_if_present(path: &Path) -> Result<()> {
     match fs::remove_file(path) {
         Err(err) if err.kind() != io::ErrorKind::NotFound => {
             Err(err).with_context(|| format!("failed to remove {}", path.display()))

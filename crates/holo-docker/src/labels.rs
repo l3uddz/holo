@@ -1,7 +1,7 @@
 //! Labels holo puts on what it creates, so later commands can find it.
 //!
 //! Every service gets [`MANAGED`] and [`STACK`] through a generated override
-//! file, `compose.auto.labels.yml`, which Compose merges with the service's
+//! file, `.compose.auto.labels.yml`, which Compose merges with the service's
 //! own labels. While the `autoheal_label` preference is set, each service
 //! that does not set that label itself also gets it, set to `true`. The
 //! network holo creates gets [`MANAGED`] only, because several stacks may
@@ -19,7 +19,7 @@ use crate::files;
 use crate::stack::Stack;
 
 /// Generated override file; keep it out of version control.
-pub(crate) const FILE: &str = "compose.auto.labels.yml";
+pub(crate) const FILE: &str = ".compose.auto.labels.yml";
 
 /// Marks a container or network as created by holo.
 pub(crate) const MANAGED: &str = "holo.managed";
@@ -78,7 +78,7 @@ pub(crate) fn write(stack: &Stack, services: &[Target]) -> Result<()> {
     if services.is_empty() {
         return Ok(());
     }
-    files::write_atomic(&stack.root().join(FILE), &render(&stack.name()?, services))
+    files::write_atomic(&stack.root().join(FILE), render(&stack.name()?, services))
 }
 
 /// Removes the override file, so a stale one never names removed services.

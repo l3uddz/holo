@@ -248,7 +248,7 @@ The `<name>` service SHALL publish container port 5000 on host port 5000 at `127
 
 - **GIVEN** `public_domain` is `example.com`, and the UI route is turned on
 - **WHEN** the user runs `holo docker config` for a stack with `dockflare`
-- **THEN** `compose.auto.ingress.yml` gives `dockflare-cloudflared` the tunnel network, and has no entry for `dockflare`
+- **THEN** `.compose.auto.ingress.yml` gives `dockflare-cloudflared` the tunnel network, and has no entry for `dockflare`
 - **AND** holo logs no route for `dockflare`
 
 ### Requirement: Dockflare UI route
@@ -704,7 +704,7 @@ An edit flag SHALL refuse a file it cannot edit line by line, and write nothing.
 
 ### Requirement: Check after an edit flag
 
-After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `compose.auto*.yml` match the file as it is, and fail.
+After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `.compose.auto*.yml` match the file as it is, and fail.
 
 #### Scenario: The change breaks the stack
 
@@ -717,14 +717,14 @@ After an edit flag writes the file, holo SHALL validate the stack as `holo docke
 
 - **GIVEN** the stack has tunnel routes, and only the check of the edit fails
 - **WHEN** the user runs `holo docker override web --label a=1`
-- **THEN** holo restores the file, and `compose.auto.ingress.yml` again holds the stack's routes
+- **THEN** holo restores the file, and `.compose.auto.ingress.yml` again holds the stack's routes
 
 #### Scenario: The stack fails without the change too
 
 - **GIVEN** Compose rejects the stack with or without the change
 - **WHEN** the user runs `holo docker override web --label a=1`
 - **THEN** holo restores the file, and fails with an error that the stack's configuration is invalid also without the change, which says to run `holo docker config <stack>` to see why
-- **AND** the generated files are the ones that a failed `holo docker config` leaves, so `compose.auto.ingress.yml` may be missing
+- **AND** the generated files are the ones that a failed `holo docker config` leaves, so `.compose.auto.ingress.yml` may be missing
 
 ### Requirement: Edit that changes nothing
 

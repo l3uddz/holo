@@ -207,7 +207,10 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     fx.app("library");
     fx.write("stack/media/.disabled", "");
     fx.write("stack/.env", "KEY=sample-secret-value\n");
-    fx.write("stack/compose.auto.ingress.yml", "generated");
+    fx.write("stack/.compose.auto.ingress.yml", "generated");
+    // Generation only migrates the stack root. The former name must reach
+    // the archive filter to test that it is excluded there.
+    fx.write("stack/media/compose.auto.ingress.yml", "generated");
     fx.create()
         .assert()
         .success()
@@ -224,7 +227,7 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     ] {
         assert_eq!(mode(&run.join(file)), 0o600);
     }
-    check_config_members(&run);
+    check_config_members(&fx, &run);
     assert_eq!(
         members(&run.join("apps/media.tar.zst")),
         [PathBuf::from("./"), PathBuf::from("data")]
@@ -245,7 +248,8 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     assert!(!line.contains("backups"));
 }
 
-fn check_config_members(run: &Path) {
+fn check_config_members(fx: &Fixture, run: &Path) {
+    assert!(fx.path("stack/media/compose.auto.ingress.yml").is_file());
     let config = members(&run.join("holo.tar.zst"));
     for member in [
         "config/config.toml",
@@ -256,7 +260,13 @@ fn check_config_members(run: &Path) {
     ] {
         assert!(config.contains(&PathBuf::from(member)), "{config:?}");
     }
-    assert!(!config.contains(&PathBuf::from("stacks/0/compose.auto.ingress.yml")));
+    for member in [
+        "stacks/0/.compose.auto.yml",
+        "stacks/0/.compose.auto.ingress.yml",
+        "stacks/0/media/compose.auto.ingress.yml",
+    ] {
+        assert!(!config.contains(&PathBuf::from(member)), "{config:?}");
+    }
 }
 
 #[test]
@@ -1276,7 +1286,7 @@ fn check_new_host_files(fx: &Fixture, config_path: &Path, stack: &Path, uid: &st
     assert!(config.contains(&format!("uid = \"{uid}\"")));
     assert!(config.contains(&format!("gid = \"{gid}\"")));
     assert!(stack.join("alpha/compose.yml").is_file());
-    assert!(!stack.join("compose.auto.yml").exists());
+    assert!(!stack.join(".compose.auto.yml").exists());
     assert_eq!(mode(config_path), 0o600);
     assert_eq!(mode(&config_path.with_file_name("env.toml")), 0o600);
     assert_eq!(

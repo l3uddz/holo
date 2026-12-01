@@ -5,6 +5,20 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Hidden Compose files
+
+The Compose files that holo generates in each stack now start with a dot.
+
+| Former name | New name |
+| --- | --- |
+| `compose.auto.yml` | `.compose.auto.yml` |
+| `compose.auto.labels.yml` | `.compose.auto.labels.yml` |
+| `compose.auto.ingress.yml` | `.compose.auto.ingress.yml` |
+
+On the next `holo docker up`, `holo docker down` or `holo docker config` for
+the stack, holo removes regular files with the former names. You do not need
+to do anything.
+
 ## Template versions
 
 `holo update` rewrites a managed template file that nobody edited to the

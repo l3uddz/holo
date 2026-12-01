@@ -1,7 +1,7 @@
 //! `holo docker` and `holo stack`: manage Docker Compose stacks, one
 //! directory per service in the stack root.
 //!
-//! holo generates `compose.auto.yml` with the configured Docker network and an
+//! holo generates `.compose.auto.yml` with the configured Docker network and an
 //! include per enabled service, layered over an optional hand-written
 //! `compose.yml`, and labels every service and the network it creates with
 //! `holo.*` labels. `docker` runs with the host preferences from `holo config`
