@@ -17,7 +17,7 @@ use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
 use crate::notify::{Notification, Summary};
 use crate::overview::{is_partial, run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
-use crate::signals::{Cancelled, Interrupt, Interrupted};
+use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
 use crate::verify;
@@ -48,11 +48,6 @@ pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Resul
     let outcome = match interrupt {
         Ok(ref interrupt) => request.run_backup(interrupt, notification.as_mut()),
         Err(err) => Err(err),
-    };
-    let outcome = if args.scheduled {
-        outcome.map_err(Interrupted::exit_with_signal)
-    } else {
-        outcome
     };
     if let Some(notification) = notification {
         notification.finish(&outcome);

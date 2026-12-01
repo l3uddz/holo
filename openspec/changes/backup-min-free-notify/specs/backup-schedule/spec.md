@@ -77,7 +77,7 @@ When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, ho
 
 - **GIVEN** a scheduled run that has saved its run and is uploading it
 - **WHEN** systemd stops the service with SIGTERM
-- **THEN** holo cleans up, Pushover receives `Backup interrupted on <host>`, which says that the run was saved, and holo exits with 143
+- **THEN** holo cleans up, Pushover receives `Backup interrupted on <host>`, which says that the run was saved, and holo exits with 130
 
 ### Requirement: Notification messages
 

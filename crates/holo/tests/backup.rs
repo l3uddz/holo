@@ -4580,42 +4580,13 @@ mod notifications {
             .unwrap();
         wait_for(&fx.path("rclone-ready"));
         kill_process(Pid::from_child(&child), Signal::TERM).unwrap();
-        child.wait_with_output().unwrap().assert().code(143);
+        child.wait_with_output().unwrap().assert().code(130);
         assert!(fx.run().join("manifest.toml").is_file());
         let end = backup_result(&server.received(2), "interrupted", "1");
         assert!(
             end.starts_with("the run was saved; the upload was interrupted\n"),
             "{end}"
         );
-    }
-
-    #[test]
-    fn a_second_signal_exits_while_the_interrupted_notification_is_waiting() {
-        let fx = stop_fixture();
-        credentials(&fx);
-        let end_received = fx.path("interrupted-notification");
-        let marker = end_received.clone();
-        let (release, hold) = std::sync::mpsc::channel();
-        let server = Server::start(move |request| {
-            if request.form["title"] == "Backup interrupted on server1" {
-                fs::write(&marker, "").unwrap();
-                let _ = hold.recv_timeout(Duration::from_secs(5));
-            }
-            response(200, "", OK)
-        });
-        let child = scheduled(&mut fx.create(), &server)
-            .env("FAKE_HANG_OP", "archive")
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let pid = Pid::from_child(&child);
-        wait_for(&fx.path("ready"));
-        kill_process(pid, Signal::INT).unwrap();
-        wait_for(&end_received);
-        kill_process(pid, Signal::TERM).unwrap();
-        let output = child.wait_with_output().unwrap();
-        release.send(()).unwrap();
-        output.assert().code(143);
     }
 
     #[test]

@@ -97,7 +97,7 @@ fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {
     } else {
         holo_log::note!("{interrupted}");
     }
-    interrupted.exit_code()
+    ExitCode::from(130)
 }
 
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {

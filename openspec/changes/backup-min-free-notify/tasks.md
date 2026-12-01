@@ -15,7 +15,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
   - a failed app;
   - skip;
   - a held lock and a planning error (one failure message, exit 1);
-  - interrupt during archiving and during the upload (exit 130 or 143, the saved-run text);
+  - interrupt during archiving and during the upload (exit 130, the saved-run text);
   - this run's failed upload, an older failed upload, and failed retention after a good upload;
   - an unreachable server, a redirecting server, and a recording proxy that receives nothing;
   - missing credentials;

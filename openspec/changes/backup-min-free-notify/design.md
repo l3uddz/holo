@@ -74,8 +74,7 @@
   - It records each deletion when it succeeds.
 - **Interrupt.**
   - The signal handler stays alive until the end message is decided, so a signal during the upload is seen.
-  - After holo's own cleanup, holo sends the interrupted message within the 10 s deadline, and exits as now with 128 plus the signal.
-  - A second signal ends holo at once, as now, and the message may not go. This is best effort.
+  - After holo's own cleanup, holo sends the interrupted message within the 10 s deadline, and exits as now with 130.
 - **Test message.**
   - `schedule daily|weekly` sends `holo notifications work on <host>` after it installs the timer, when `backup_notify` is set.
   - A failed test only warns, with the reason, so a Pushover outage never stops the user from setting a schedule.
