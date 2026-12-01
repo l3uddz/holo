@@ -42,7 +42,6 @@ impl Field {
             value: FieldValue::Text {
                 input: String::new(),
                 multiple,
-                repeat: false,
             },
         }
     }
@@ -57,12 +56,6 @@ impl Field {
         match (&self.value, &self.long) {
             (FieldValue::Toggle(true), Some(long)) => vec![format!("--{long}")],
             (FieldValue::Count(count), Some(long)) => vec![format!("--{long}"); *count],
-            (FieldValue::Text { repeat: true, .. }, Some(long)) => self
-                .value
-                .values()
-                .into_iter()
-                .map(|value| format!("--{long}={value}"))
-                .collect(),
             (_, Some(long)) => self
                 .value
                 .values()
@@ -78,15 +71,8 @@ impl Field {
 pub(crate) enum FieldValue {
     Toggle(bool),
     Count(usize),
-    Choice {
-        choices: Vec<String>,
-        index: usize,
-    },
-    Text {
-        input: String,
-        multiple: bool,
-        repeat: bool,
-    },
+    Choice { choices: Vec<String>, index: usize },
+    Text { input: String, multiple: bool },
 }
 
 impl FieldValue {
@@ -109,7 +95,6 @@ impl FieldValue {
                     Some(Self::Text {
                         input: String::new(),
                         multiple: multiple || repeat,
-                        repeat,
                     })
                 } else {
                     Some(Self::Choice { choices, index: 0 })
@@ -127,7 +112,6 @@ impl FieldValue {
             Self::Text {
                 input,
                 multiple: true,
-                ..
             } => input.split_whitespace().map(str::to_owned).collect(),
             Self::Text { input, .. } if !input.is_empty() => vec![input.clone()],
             _ => Vec::new(),

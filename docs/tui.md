@@ -198,10 +198,10 @@ These commands run in the Output pane:
 - `holo update --check`.
 
 The pane clears, and its title shows the command. It shows the output as
-the command writes it, and keeps the last 2,000 lines. When the command
-ends, the title shows `done`, `failed (exit <code>)`, or `interrupted`. If
-holo cannot start the command, the title shows `failed to start`. These
-commands cannot read from the keyboard.
+the command writes it, keeps the last 2,000 lines, and cuts off long lines.
+When the command ends, the title shows `done`, `failed (exit <code>)`, or
+`interrupted`. If holo cannot start the command, the title shows
+`failed to start`. These commands cannot read from the keyboard.
 
 Every other command runs in the terminal itself, with your keyboard. Only
 the commands in the list above run in the Output pane. A command that asks
@@ -244,9 +244,8 @@ the command. Use ↑ and ↓ to scroll a long command.
 
 ## Secrets
 
-The screen shows the same output as the command shows in a shell. It shows
-a key setting from `holo env` only masked, and never shows the resolved
-Compose configuration.
+The screen shows a key setting from `holo env` only masked, and never
+shows the resolved Compose configuration.
 
 - The form of `holo env set` has no value field. The command runs in the
   terminal and asks for the value without showing it.

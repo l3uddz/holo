@@ -160,7 +160,7 @@ pub(crate) fn handoff(
     check_session(signals)?;
     enable_event_input()?;
     discard_pending_events(signals)?;
-    print_result(&status).context("failed to print the command result")?;
+    print_result(io::stdout().lock(), &status).context("failed to print the command result")?;
     wait_for_enter(signals)?;
 
     if action.destination == Destination::Restart && status.is_ok_and(|status| status.success()) {
@@ -191,20 +191,21 @@ fn run_in_terminal(
     Ok(status)
 }
 
-fn print_result(status: &io::Result<ExitStatus>) -> io::Result<()> {
-    let mut out = io::stdout().lock();
+fn print_result(mut out: impl Write, status: &io::Result<ExitStatus>) -> io::Result<()> {
+    // Raw mode does not translate line feeds to carriage returns and line feeds.
+    write!(out, "\r")?;
     match status {
-        Ok(status) if status.success() => writeln!(out, "✓ done")?,
-        Ok(status) if interrupted(*status) => writeln!(out, "✗ interrupted")?,
+        Ok(status) if status.success() => writeln!(out, "✓ done\r")?,
+        Ok(status) if interrupted(*status) => writeln!(out, "✗ interrupted\r")?,
         Ok(status) => {
             let code = status
                 .code()
                 .unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
-            writeln!(out, "✗ failed (exit {code})")?;
+            writeln!(out, "✗ failed (exit {code})\r")?;
         }
-        Err(error) => writeln!(out, "✗ failed to start: {error}")?,
+        Err(error) => writeln!(out, "✗ failed to start: {error}\r")?,
     }
-    writeln!(out, "Press Enter to return to holo tui")?;
+    writeln!(out, "Press Enter to return to holo tui\r")?;
     out.flush()
 }
 
@@ -235,4 +236,19 @@ fn restart_tui(program: &Path) -> Result<()> {
     // Capture is still off from the hand-off.
     disable_raw_mode().context("failed to restore the terminal before restart")?;
     Err(Command::new(program).arg("tui").exec()).context("failed to start the updated holo tui")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn result_and_prompt_start_at_column_zero_in_raw_mode() {
+        let mut output = Vec::new();
+        print_result(&mut output, &Ok(ExitStatus::from_raw(0))).unwrap();
+        assert_eq!(
+            output,
+            "\r✓ done\r\nPress Enter to return to holo tui\r\n".as_bytes()
+        );
+    }
 }

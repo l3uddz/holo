@@ -135,6 +135,12 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 - **AND** for `holo docker up`, `down` or `config`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
 - **AND** for other actions the screen sends SIGKILL to the action's process group
 
+#### Scenario: A deployment exits while another process holds its output pipe
+
+- **WHEN** `holo docker up`, `down` or `config` exits while another process keeps its output pipe open
+- **THEN** the pane shows the final status once it reads the available output
+- **AND** if output keeps coming, Ctrl-C stops reading and shows the final status
+
 #### Scenario: Leave the screen
 
 - **WHEN** no action runs
@@ -143,13 +149,14 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for config, stack, env list or unset or path, Docker up or down or config or ls or enable or disable or new, backup ls or verify, plugin ls or add or rm, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL show the same output as the command run in a terminal, so it never reads stored `holo env` values or prints resolved Compose configuration.
+The screen SHALL capture output only for config, stack, env list or unset or path, Docker up or down or config or ls or enable or disable or new, backup ls or verify, plugin ls or add or rm, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL keep stored `holo env` values and resolved Compose configuration out of the output pane.
 
 #### Scenario: Output from a new action
 
 - **WHEN** an action starts in the output pane
 - **THEN** the pane clears and shows the new command
-- **AND** the screen removes control sequences and keeps text after the last carriage return
+- **AND** the screen keeps the first 8 KiB of the latest text on each line, then removes control sequences
+- **AND** a carriage return starts the latest text, except when it is part of a line ending
 - **AND** End resumes following the latest output
 
 #### Scenario: Compose validation diagnostics
@@ -262,6 +269,7 @@ The screen SHALL run prompts, editors, env get and set, backup creation, restore
 - **WHEN** a command runs in the terminal
 - **THEN** it receives the normal terminal streams and job control
 - **AND** the screen restores terminal settings, shows the result, and waits for Enter before returning and refreshing
+- **AND** each line of the result and the prompt to press Enter start at the left edge
 - **AND** input queued during the command is discarded
 
 #### Scenario: Finish an update
