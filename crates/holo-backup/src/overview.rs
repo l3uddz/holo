@@ -228,7 +228,7 @@ pub fn remote_runs(config: &Config) -> Result<Option<RemoteList>> {
         return Ok(None);
     };
     let location = rclone::host_path(address, &manifest::host_name(config)?)?;
-    let runs = remote::quiet_runs(&location)?;
+    let runs = remote::quiet_runs(address, &location)?;
     Ok(Some(RemoteList { location, runs }))
 }
 

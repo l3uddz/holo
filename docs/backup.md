@@ -412,7 +412,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   Read the warnings above it, fix the remote, and run `holo backup upload`.
   holo keeps these runs so that it never deletes the only copy.
 - If holo warns `cannot list backup remote`, check the remote with
-  `rclone lsf <backup_remote>`. holo deletes no run until the listing works.
+  `rclone lsjson --stat <backup_remote>`. holo skips uploads and deletions
+  until the listing works.
 - If holo says that rclone is missing, install rclone, or run
   `holo config unset backup_remote` to stop the uploads.
 - If holo warns `cannot read remote run <name>`, that remote folder has a

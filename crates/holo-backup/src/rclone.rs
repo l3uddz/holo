@@ -1,9 +1,9 @@
 use std::ffi::OsStr;
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, ChildStderr, Command, Output, Stdio};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail};
 use holo_log::detail;
 
 use crate::manifest::check_host_name;
@@ -74,41 +74,52 @@ pub(crate) fn run(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String> {
-    let level = if tracing::enabled!(tracing::Level::DEBUG) {
+    read_stdout(operation, output(Some(interrupt), operation, args)?)
+}
+
+pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<Option<String>> {
+    let output = output(interrupt, "lsjson", args)?;
+    if output.status.code() == Some(3) {
+        return Ok(None);
+    }
+    read_stdout("lsjson", output).map(Some)
+}
+
+fn output(
+    interrupt: Option<&Interrupt>,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Output> {
+    let level = if interrupt.is_some() && tracing::enabled!(tracing::Level::DEBUG) {
         "INFO"
     } else {
         "NOTICE"
     };
-    let (child, ticket) = interrupt.spawn_rclone(command("rclone", operation, level).args(args))?;
-    let (status, stdout) = collect(child, ticket)?;
+    let mut command = command("rclone", operation, level);
+    command.args(args);
+    let Some(interrupt) = interrupt else {
+        return command.output().context("run rclone");
+    };
+    let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
+    let output = collect(child, ticket)?;
     interrupt.check()?;
-    read_stdout(operation, status, stdout)
+    Ok(output)
 }
 
-pub(crate) fn quiet_list(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String> {
-    quiet_output(command("rclone", "lsf", "NOTICE").args(args))
-}
-
-fn quiet_output(command: &mut Command) -> Result<String> {
-    let output = command.output().context("run rclone")?;
-    read_stdout("lsf", output.status, output.stdout).map_err(|err| {
+fn read_stdout(operation: &str, output: Output) -> Result<String> {
+    let status = output.status;
+    if !status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        match stderr.trim_end().lines().last() {
-            Some(line) => anyhow::anyhow!("{err:#}: {line}"),
-            None => err,
+        if let Some(line) = stderr.trim_end().lines().last() {
+            bail!("rclone {operation} failed ({status}): {line}");
         }
-    })
-}
-
-fn read_stdout(operation: &str, status: ExitStatus, stdout: Vec<u8>) -> Result<String> {
-    if operation == "lsf" && status.code() == Some(3) {
-        return Ok(String::new());
+        bail!("rclone {operation} failed ({status})");
     }
-    ensure!(status.success(), "rclone {operation} failed ({status})");
-    String::from_utf8(stdout).with_context(|| format!("rclone {operation} gave invalid UTF-8"))
+    String::from_utf8(output.stdout)
+        .with_context(|| format!("rclone {operation} gave invalid UTF-8"))
 }
 
-fn collect(mut child: Child, ticket: Ticket<'_>) -> Result<(ExitStatus, Vec<u8>)> {
+fn collect(mut child: Child, ticket: Ticket<'_>) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let captured = std::thread::scope(|scope| {
@@ -126,7 +137,11 @@ fn collect(mut child: Child, ticket: Ticket<'_>) -> Result<(ExitStatus, Vec<u8>)
         diagnostics.and(bytes)
     });
     let status = ticket.wait(child)?;
-    Ok((status, captured?))
+    Ok(Output {
+        status,
+        stdout: captured?,
+        stderr: Vec::new(),
+    })
 }
 
 fn show_stderr(stderr: Option<ChildStderr>) -> Result<()> {
@@ -195,19 +210,24 @@ mod tests {
         std::fs::write(
             &script,
             "#!/bin/sh\n\
-             if [ \"$*\" != 'lsf --log-level NOTICE' ]; then exit 1; fi\n\
+             if [ \"$*\" != 'lsjson --log-level NOTICE' ]; then exit 1; fi\n\
              printf 'first diagnostic\\nlast diagnostic\\n' >&2\n\
              exit 7\n",
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut command = command(&script, "lsf", "NOTICE");
+        let mut command = command(&script, "lsjson", "NOTICE");
         assert!(
             command
                 .get_envs()
                 .any(|(key, value)| key == "RCLONE_FILTER" && value.is_none())
         );
-        let error = quiet_output(&mut command).unwrap_err().to_string();
-        assert_eq!(error, "rclone lsf failed (exit status: 7): last diagnostic");
+        let error = read_stdout("lsjson", command.output().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            error,
+            "rclone lsjson failed (exit status: 7): last diagnostic"
+        );
     }
 }

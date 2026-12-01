@@ -148,17 +148,34 @@ transfer_files() {
 }
 
 case "$operation" in
-    lsf)
-        [ "$2 $3 $4" = "-R --format ps" ]
+    lsjson)
         [ "${FAKE_RCLONE_LIST_FAILURE-}" != 1 ]
-        folder=$(path "$1")
-        [ -d "$folder" ] || exit 3
-        find "$folder" -mindepth 1 -type d -printf '%P/;-1\n'
-        find "$folder" -type f -printf '%P\n' | while IFS= read -r relative; do
-            if within_max_size "$folder/$relative"; then
-                printf '%s;%s\n' "$relative" "$(stat -c %s -- "$folder/$relative")"
+        folder=$(path "$2")
+        if [ "$1" = --stat ]; then
+            if [ "${FAKE_RCLONE_UNREADABLE-}" = 1 ]; then
+                echo 'failed to open directory' >&2
+                exit 6
             fi
-        done
+            if [ -d "$folder" ]; then echo '{"IsDir":true}'
+            elif [ -f "$folder" ]; then echo null
+            else exit 3
+            fi
+            exit 0
+        fi
+        [ "$1" = -R ]
+        [ "${FAKE_RCLONE_UNREADABLE-}" != 1 ] || exit 3
+        [ -d "$folder" ] || exit 3
+        find "$folder" -mindepth 1 \( -type d -o -type f \) -printf '%P\0%s\0%y\0' |
+            python3 -c '
+import json
+import sys
+
+fields = iter(sys.stdin.read().split("\0")[:-1])
+print(json.dumps([
+    {"Path": path, "Size": -1 if kind == "d" else int(size), "IsDir": kind == "d"}
+    for path, size, kind in zip(fields, fields, fields)
+]))
+'
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
@@ -1375,6 +1392,7 @@ fn retention_can_retry_when_a_failed_deletion_left_no_manifest() {
 #[test]
 fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
     let fx = Fixture::with_rclone();
+    fs::create_dir_all(fx.path("remote/servers")).unwrap();
     fx.remote_create()
         .assert()
         .success()
@@ -1394,8 +1412,62 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
         .lines()
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(operations, ["lsf", "copy", "lsf", "check", "copyto", "lsf"]);
-    assert!(log.starts_with("lsf --log-level NOTICE copy:servers/host -R --format ps\n"));
+    assert_eq!(
+        operations,
+        [
+            "lsjson", "lsjson", "copy", "lsjson", "check", "copyto", "lsjson"
+        ]
+    );
+    assert!(log.starts_with(
+        "lsjson --log-level NOTICE -R copy:servers/host\n\
+         lsjson --log-level NOTICE --stat copy:servers\n"
+    ));
+}
+
+#[test]
+fn a_first_upload_creates_the_remote_path_if_needed() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    assert!(!fx.path("remote/servers").exists());
+
+    fx.remote().args(["backup", "upload"]).assert().success();
+
+    let remote = fx.remote_host("host").join(FIRST_RUN);
+    assert_eq!(
+        fs::read(remote.join("manifest.toml")).unwrap(),
+        fs::read(local.join("manifest.toml")).unwrap()
+    );
+}
+
+#[test]
+fn a_broken_remote_path_stops_upload_and_retention() {
+    for unreadable in [false, true] {
+        let fx = Fixture::with_rclone();
+        let first = fx.seed_run(FIRST_RUN);
+        let second = fx.seed_run(SECOND_RUN);
+        let reason = if unreadable {
+            fs::create_dir_all(fx.path("remote/servers")).unwrap();
+            "rclone lsjson failed (exit status: 6)"
+        } else {
+            fx.write("remote/servers", "file instead of folder");
+            "copy:servers is not a folder"
+        };
+        fx.remote()
+            .args(["backup", "upload"])
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("FAKE_RCLONE_UNREADABLE", u8::from(unreadable).to_string())
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("cannot list backup remote"))
+            .stderr(predicate::str::contains(reason));
+
+        assert!(first.join("manifest.toml").is_file() && second.join("manifest.toml").is_file());
+        assert_eq!(
+            fx.rclone_log(),
+            "lsjson --log-level NOTICE -R copy:servers/host\n\
+             lsjson --log-level NOTICE --stat copy:servers\n"
+        );
+    }
 }
 
 #[test]
@@ -1429,7 +1501,7 @@ fn remote_listing_failure_keeps_local_and_remote_runs() {
     assert!(remote.join("manifest.toml").is_file());
     assert_eq!(
         fx.rclone_log(),
-        "lsf --log-level NOTICE copy:servers/host -R --format ps\n"
+        "lsjson --log-level NOTICE -R copy:servers/host\n"
     );
 }
 
@@ -1808,7 +1880,7 @@ fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() 
     assert!(
         log[first_log.len()..]
             .lines()
-            .all(|line| line.starts_with("lsf ") || line.starts_with("cat "))
+            .all(|line| line.starts_with("lsjson ") || line.starts_with("cat "))
     );
 }
 

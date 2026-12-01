@@ -9,6 +9,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{done, note, step};
+use serde::Deserialize;
 use tracing::warn;
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
@@ -36,18 +37,20 @@ impl RemoteRun {
 }
 
 struct Remote<'a> {
+    address: &'a str,
     root: String,
     host: &'a str,
     interrupt: &'a Interrupt,
 }
 
 impl<'a> Remote<'a> {
-    fn new(config: &Config, host: &'a str, interrupt: &'a Interrupt) -> Result<Self> {
+    fn new(config: &'a Config, host: &'a str, interrupt: &'a Interrupt) -> Result<Self> {
         let address = config
             .get(Key::BackupRemote)
             .context("set backup_remote with holo config set backup_remote <remote>")?;
         let root = rclone::host_path(address, host)?;
         Ok(Self {
+            address,
             root,
             host,
             interrupt,
@@ -59,7 +62,7 @@ impl<'a> Remote<'a> {
     }
 
     fn runs(&self) -> Result<Runs> {
-        parse_runs(&list(self.interrupt, &self.root)?)
+        host_runs(Some(self.interrupt), self.address, &self.root)
     }
 
     fn checked_listing<T>(&self, listing: Result<T>) -> Result<Option<T>> {
@@ -302,23 +305,56 @@ pub(crate) fn maintain(
     Remote::new(config, host, interrupt)?.maintain(config, base)
 }
 
-fn list(interrupt: &Interrupt, path: &str) -> Result<String> {
-    rclone::run(interrupt, "lsf", list_args(path))
+pub(crate) fn quiet_runs(address: &str, path: &str) -> Result<Vec<RunSummary>> {
+    Ok(summaries(host_runs(None, address, path)?).collect())
 }
 
-fn list_args(path: &str) -> [&str; 4] {
-    [path, "-R", "--format", "ps"]
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct FolderStat {
+    is_dir: bool,
 }
 
-pub(crate) fn quiet_runs(path: &str) -> Result<Vec<RunSummary>> {
-    let listing = rclone::quiet_list(list_args(path))?;
-    Ok(summaries(parse_runs(&listing)?).collect())
+fn host_runs(interrupt: Option<&Interrupt>, address: &str, path: &str) -> Result<Runs> {
+    if let Some(listing) = rclone::lsjson(interrupt, ["-R", path])? {
+        return parse_runs(&listing);
+    }
+    if let Some(stat) = rclone::lsjson(interrupt, ["--stat", address])? {
+        let info: Option<FolderStat> = serde_json::from_str(&stat)
+            .with_context(|| format!("read rclone stat for {address}"))?;
+        ensure!(
+            info.is_some_and(|info| info.is_dir),
+            "{address} is not a folder"
+        );
+    }
+    Ok(Runs::new())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct ListingEntry {
+    path: String,
+    size: i64,
+    is_dir: bool,
+}
+
+impl ListingEntry {
+    fn file_size(&self) -> Option<u64> {
+        // rclone reports a negative size for files such as Google Docs.
+        // Such files must not match an archive in the size checks.
+        (!self.is_dir).then(|| u64::try_from(self.size).unwrap_or(u64::MAX))
+    }
+}
+
+fn listing_entries(listing: &str) -> Result<Vec<ListingEntry>> {
+    serde_json::from_str(listing).context("read rclone listing")
 }
 
 fn parse_runs(listing: &str) -> Result<Runs> {
     let mut runs = Runs::new();
-    for line in listing.lines() {
-        let (path, size) = listing_entry(line)?;
+    for entry in listing_entries(listing)? {
+        let path = entry.path.as_str();
+        let size = entry.file_size();
         let (name, relative) = path.split_once('/').unwrap_or((path, ""));
         if !is_timestamp(name.as_bytes()) || (relative.is_empty() && size.is_some()) {
             continue;
@@ -339,19 +375,6 @@ fn summaries(runs: Runs) -> impl Iterator<Item = RunSummary> {
     })
 }
 
-fn listing_entry(line: &str) -> Result<(&str, Option<u64>)> {
-    let (path, size) = line
-        .rsplit_once(';')
-        .context("rclone listing is missing a size")?;
-    if let Some(dir) = path.strip_suffix('/') {
-        return Ok((dir, None));
-    }
-    // rclone prints -1 for files without a size, such as Google Docs. Such a
-    // file never matches an archive, so it fails the size checks instead of
-    // the whole listing.
-    Ok((path, Some(size.parse().unwrap_or(u64::MAX))))
-}
-
 fn add_file(files: &mut Files, path: &str, size: u64) -> Result<()> {
     ensure!(
         files.insert(path.to_owned(), size).is_none(),
@@ -361,12 +384,12 @@ fn add_file(files: &mut Files, path: &str, size: u64) -> Result<()> {
 }
 
 fn run_files(interrupt: &Interrupt, path: &str) -> Result<Files> {
-    let listing = list(interrupt, path)?;
+    let listing = rclone::lsjson(Some(interrupt), ["-R", path])?
+        .with_context(|| format!("remote run folder {path} does not exist"))?;
     let mut files = Files::new();
-    for line in listing.lines() {
-        let (path, size) = listing_entry(line)?;
-        if let Some(size) = size {
-            add_file(&mut files, path, size)?;
+    for entry in listing_entries(&listing)? {
+        if let Some(size) = entry.file_size() {
+            add_file(&mut files, &entry.path, size)?;
         }
     }
     Ok(files)
@@ -501,28 +524,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn listing_entries_without_a_size_do_not_fail() {
-        assert_eq!(listing_entry("run/;-1").unwrap(), ("run", None));
-        assert_eq!(
-            listing_entry("run/holo.tar.zst;42").unwrap(),
-            ("run/holo.tar.zst", Some(42))
-        );
-        assert_eq!(
-            listing_entry("notes;x;-1").unwrap(),
-            ("notes;x", Some(u64::MAX))
-        );
-        assert!(listing_entry("no size").is_err());
+    fn listing_preserves_names_and_accepts_unknown_file_sizes() {
+        let runs =
+            parse_runs(r#"[{"Path":"20261201T030000Z/notes;\nexample","Size":-1,"IsDir":false}]"#)
+                .unwrap();
+        assert_eq!(runs["20261201T030000Z"].files["notes;\nexample"], u64::MAX);
     }
 
     #[test]
     fn remote_summaries_count_run_files_and_mark_uploaded_runs() {
-        let listing = "20261101T030000Z/;-1\n\
-                       20261101T030000Z/holo.tar.zst;128\n\
-                       20261201T030000Z/;-1\n\
-                       20261201T030000Z/manifest.toml;64\n\
-                       20261201T030000Z/apps/alpha.tar.zst;512\n\
-                       20261202T030000Z;12\n\
-                       other/manifest.toml;1024\n";
+        let listing = r#"[
+            {"Path":"20261101T030000Z","Size":-1,"IsDir":true},
+            {"Path":"20261101T030000Z/holo.tar.zst","Size":128,"IsDir":false},
+            {"Path":"20261201T030000Z","Size":-1,"IsDir":true},
+            {"Path":"20261201T030000Z/manifest.toml","Size":64,"IsDir":false},
+            {"Path":"20261201T030000Z/apps/alpha.tar.zst","Size":512,"IsDir":false},
+            {"Path":"20261202T030000Z","Size":12,"IsDir":false},
+            {"Path":"other/manifest.toml","Size":1024,"IsDir":false}
+        ]"#;
         let runs: Vec<_> = summaries(parse_runs(listing).unwrap())
             .map(|run| (run.state(), run.name, run.bytes))
             .collect();

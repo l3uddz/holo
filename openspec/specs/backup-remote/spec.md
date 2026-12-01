@@ -56,7 +56,7 @@ The remote window SHALL be the newest `backup_keep_remote` healthy runs of the h
 
 ### Requirement: Remote listing
 
-holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. A file whose size rclone does not know, such as a Google Doc, SHALL not fail the listing. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
+holo SHALL list the host folder once per command with `rclone lsjson -R`. It SHALL also use this command for run folders during upload. If the host listing exits with 3, holo SHALL run `rclone lsjson --stat <backup_remote>`. The host list SHALL count as empty only if the stat reports a folder or exits with 3. If the host listing fails, holo SHALL warn, skip uploads and deletions, and exit with 1.
 
 #### Scenario: First upload of a host
 
@@ -66,9 +66,21 @@ holo SHALL list the host folder once per command with `rclone lsf -R --format ps
 
 #### Scenario: Remote unreachable
 
-- **GIVEN** `rclone lsf` fails with exit 1
+- **GIVEN** `rclone lsjson -R` fails with exit 1
 - **WHEN** `holo backup create` writes a run
 - **THEN** the run stays in `backup_dir`, holo deletes no run, warns, and exits with 1
+
+#### Scenario: Broken backup remote path
+
+- **GIVEN** the host folder listing exits with 3 and the stat reports a file or fails with exit 6
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns `cannot list backup remote`, uploads nothing, deletes no run, and exits with 1
+
+#### Scenario: Unknown file size
+
+- **GIVEN** rclone reports a negative size for a file
+- **WHEN** holo reads the JSON listing
+- **THEN** the file does not fail the listing and its size never matches an archive
 
 ### Requirement: rclone is needed
 
