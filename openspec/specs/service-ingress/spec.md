@@ -102,6 +102,17 @@ holo SHALL keep the old ingress file while resolving the configuration and omit 
 - **WHEN** holo runs `docker compose down`
 - **THEN** the command omits the ingress file and holo removes it after the command returns
 
+### Requirement: Note on a removed ingress file
+
+When an empty plan removes an existing ingress file, holo SHALL log the note `removed .compose.auto.ingress.yml: no service has a route`, as a debug line when quiet. It SHALL log nothing when there was no file.
+
+#### Scenario: Last route removed
+
+- **GIVEN** an earlier run wrote `.compose.auto.ingress.yml` for `web`
+- **WHEN** `web` changes to `holo.ingress: none` and the user runs `holo docker config`
+- **THEN** holo logs `· removed .compose.auto.ingress.yml: no service has a route` once
+- **AND** a later `holo docker config` logs nothing about the file
+
 ### Requirement: Route target
 
 For a service on a Docker network, holo SHALL set `dockflare.service` to `http://<target>:<port>`. The target SHALL be the service's resolved `hostname` when it sets one, and the Compose service name otherwise. Docker resolves both on the tunnel network.

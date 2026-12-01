@@ -17,6 +17,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 use signal_hook::{SigId, flag, low_level};
+use tracing::error;
 
 const SIGNALS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
@@ -28,6 +29,13 @@ pub struct Interrupted {
 }
 
 impl Interrupted {
+    const fn new(signal: Signal) -> Self {
+        Self {
+            signal,
+            report: None,
+        }
+    }
+
     /// The shell exit status for the signal.
     pub fn exit_code(&self) -> ExitCode {
         ExitCode::from(u8::try_from(128 + self.signal.as_raw()).unwrap_or(1))
@@ -88,6 +96,18 @@ pub(crate) fn check() -> Result<()> {
             let mut state = lock(&session.state);
             session.receive(&mut state);
             state.check()
+        })
+    })
+}
+
+/// Whether holo has forwarded a signal to the active Docker command and
+/// is waiting for it to stop. Recovery commands are not stopping.
+pub(crate) fn stopping() -> bool {
+    SESSION.with_borrow(|session| {
+        session.as_ref().is_some_and(|session| {
+            let mut state = lock(&session.state);
+            session.receive(&mut state);
+            state.check_child().is_err()
         })
     })
 }
@@ -180,13 +200,8 @@ struct State {
 
 impl State {
     fn check(&self) -> Result<()> {
-        self.first.map_or(Ok(()), |signal| {
-            Err(Interrupted {
-                signal,
-                report: None,
-            }
-            .into())
-        })
+        self.first
+            .map_or(Ok(()), |signal| Err(Interrupted::new(signal).into()))
     }
 
     fn check_child(&self) -> Result<()> {
@@ -205,7 +220,11 @@ impl State {
 
     fn interrupt(&mut self, signal: Signal) {
         if self.first.is_some() {
+            // Stop the group first, so a slow stderr cannot delay it.
             self.signal_group(Signal::KILL);
+            // Signals arrive through sockets, so this runs on an ordinary
+            // thread, never in a signal handler, and may log.
+            error!("{}; stopped at once", Interrupted::new(signal));
             low_level::exit(128 + signal.as_raw());
         }
         self.first = Some(signal);

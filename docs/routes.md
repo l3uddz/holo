@@ -42,6 +42,8 @@ holo docker new whoami --image traefik/whoami:v1.10 --public 80
 Then run `holo docker up <stack>`. holo reads the resolved configuration on
 `holo docker up` and `holo docker config`, and writes the route labels into
 `.compose.auto.ingress.yml`.
+When no service has a route any more, holo removes that file and shows
+`· removed .compose.auto.ingress.yml: no service has a route`.
 
 ## Tunnel routes: `public` and `private`
 

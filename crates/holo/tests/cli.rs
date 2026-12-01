@@ -26,7 +26,9 @@ use tempfile::TempDir;
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 /// For service listing, it records the directory and uses `service-list` if
 /// present. With `terminate-listing`, `terminate-pull` or `terminate-up`, it
-/// sends SIGTERM to holo during that step.
+/// sends SIGTERM to holo during that step. With `usage-after-signal`, `pull`
+/// sends SIGTERM to holo, waits for holo to forward it, then prints a
+/// Compose line and the Docker CLI's usage text.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -41,6 +43,13 @@ case "$*" in
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull")
     [ -e "$HOLO_TEST_DIR/terminate-pull" ] && { kill -s TERM "$PPID"; exit 1; }
+    if [ -e "$HOLO_TEST_DIR/usage-after-signal" ]; then
+      trap 'got=1' TERM
+      kill -s TERM "$PPID"
+      while [ -z "$got" ]; do sleep 0.02; done
+      printf "Image busybox:1.36 Interrupted\nunknown shorthand flag: 'f' in -f\n\nUsage:  docker [OPTIONS] COMMAND [ARG...]\n\nRun 'docker --help' for more information\n"
+      exit 125
+    fi
     echo Pulled ;;
   *" up -d --remove-orphans")
     [ -e "$HOLO_TEST_DIR/terminate-up" ] && { kill -s TERM "$PPID"; exit 1; }
@@ -1424,40 +1433,89 @@ fn an_interrupted_up_keeps_the_new_files_once_containers_change() {
     }
 }
 
+// A signal that reaches `docker` while it starts the Compose plugin can make
+// it print its usage text. holo keeps Compose's own lines and drops that text.
+#[test]
+fn an_interrupted_up_drops_dockers_usage_text() {
+    let fx = Fixture::new();
+    fx.write("usage-after-signal", "");
+
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
+
+    assert_eq!(out.status.code(), Some(143), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("    Image busybox:1.36 Interrupted\n✗ interrupted by SIGTERM\n"),
+        "{stderr}"
+    );
+    for text in ["unknown shorthand flag", "Usage:", "docker --help"] {
+        assert!(!stderr.contains(text), "{text}: {stderr}");
+    }
+}
+
+#[test]
+fn an_interrupted_run_never_puts_back_a_leftover_staged_file() {
+    for marker in ["terminate-listing", "terminate-pull"] {
+        let fx = Fixture::new();
+        fx.holo().args(["docker", "config"]).assert().success();
+        let read = || {
+            GENERATED[..2]
+                .iter()
+                .map(|file| fs::read(fx.path(file)).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let old = read();
+        fx.write(STAGED_AUTO, "# left by a killed run\n");
+        fx.write(marker, "");
+
+        let out = fx.holo().args(["docker", "up"]).output().unwrap();
+
+        assert_eq!(out.status.code(), Some(143), "{marker}: {out:?}");
+        assert!(!fx.path(STAGED_AUTO).exists(), "{marker}");
+        assert_eq!(read(), old, "{marker}");
+    }
+}
+
 #[test]
 fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
+    for command in ["up", "down"] {
+        assert_refusal_keeps_the_generated_files(command);
+    }
+}
+
+fn assert_refusal_keeps_the_generated_files(command: &str) {
     let [auto, labels, ingress] = GENERATED;
     let files = [auto, labels, ingress, STAGED_AUTO];
-    for command in ["up", "down"] {
-        let fx = Fixture::new();
-        fx.other_folder();
-        let folder_clash = || predicate::str::contains("also use the Compose project stack");
-        fx.holo()
-            .args(["docker", command])
-            .assert()
-            .failure()
-            .stderr(folder_clash());
-        for file in files {
-            assert!(!fx.path(file).exists(), "{command}: {file}");
-        }
-        let previous = files.map(|file| [b"\xff\n", file.as_bytes()].concat());
-        for (file, bytes) in files.into_iter().zip(&previous) {
-            fs::write(fx.path(file), bytes).unwrap();
-        }
-        fx.holo()
-            .args(["docker", command])
-            .assert()
-            .failure()
-            .stderr(folder_clash());
-        for (file, bytes) in files.into_iter().zip(previous) {
-            assert_eq!(fs::read(fx.path(file)).unwrap(), bytes, "{command}: {file}");
-        }
-        // Without the clash, the command writes them.
-        fs::remove_file(fx.path("project-containers")).unwrap();
-        fx.holo().args(["docker", command]).assert().success();
-        assert!(fx.read(auto).contains("./redis/compose.yml"));
-        assert!(!fx.path(STAGED_AUTO).exists(), "{command}");
+    let fx = Fixture::new();
+    fx.other_folder();
+    let folder_clash = || predicate::str::contains("also use the Compose project stack");
+    fx.holo()
+        .args(["docker", command])
+        .assert()
+        .failure()
+        .stderr(folder_clash());
+    for file in files {
+        assert!(!fx.path(file).exists(), "{command}: {file}");
     }
+    let previous = files.map(|file| [b"\xff\n", file.as_bytes()].concat());
+    for (file, bytes) in files.into_iter().zip(&previous) {
+        fs::write(fx.path(file), bytes).unwrap();
+    }
+    fx.holo()
+        .args(["docker", command])
+        .assert()
+        .failure()
+        .stderr(folder_clash());
+    // A leftover staged file is never put back.
+    for (file, bytes) in GENERATED.into_iter().zip(previous) {
+        assert_eq!(fs::read(fx.path(file)).unwrap(), bytes, "{command}: {file}");
+    }
+    assert!(!fx.path(STAGED_AUTO).exists(), "{command}");
+    // Without the clash, the command writes them.
+    fs::remove_file(fx.path("project-containers")).unwrap();
+    fx.holo().args(["docker", command]).assert().success();
+    assert!(fx.read(auto).contains("./redis/compose.yml"));
+    assert!(!fx.path(STAGED_AUTO).exists(), "{command}");
 }
 
 #[test]
@@ -2376,6 +2434,12 @@ fn docker_a_second_signal_forces_exit_while_the_child_is_still_running() {
     kill_process(holo_pid, Signal::TERM).unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     assert_eq!(holo.exit_status(deadline).code(), Some(143));
+    assert!(
+        holo.stderr()
+            .ends_with("✗ interrupted by SIGTERM; stopped at once\n"),
+        "{}",
+        holo.stderr()
+    );
     while test_kill_process(docker.0) != Err(Errno::SRCH) {
         assert!(
             Instant::now() < deadline,
@@ -3424,9 +3488,20 @@ fn docker_removes_old_ingress_when_the_plan_is_empty() {
         r#"{"name":"stack","services":{"redis":{}}}"#,
     );
 
-    fx.holo().args(["docker", "config"]).assert().success();
+    let removed = "· removed .compose.auto.ingress.yml: no service has a route\n";
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(removed).count(1));
 
     assert!(!fx.path(GENERATED[2]).exists());
+    // Without a file to remove, holo says nothing about it.
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("removed").not());
 }
 
 #[test]
