@@ -119,3 +119,44 @@ impl fmt::Display for Action {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn routes_commands_and_confirms_only_when_required() {
+        use Destination::{Pane, Restart, Terminal};
+        for (path, options, destination, confirm) in [
+            ("docker up", &[][..], Pane, true),
+            ("docker down", &[], Pane, true),
+            ("docker config", &[], Pane, false),
+            ("stack rm", &[], Pane, true),
+            ("plugin rm", &[], Pane, true),
+            ("env unset", &[], Pane, true),
+            ("env get", &[], Terminal, false),
+            ("env set", &[], Terminal, false),
+            ("docker override", &[], Terminal, false),
+            ("docker access", &["--yes"], Terminal, false),
+            ("backup create", &[], Terminal, true),
+            ("backup create", &["--dry-run"], Terminal, false),
+            ("restore", &[], Terminal, true),
+            ("restore", &["--dry-run"], Terminal, false),
+            ("update", &[], Restart, true),
+            ("update", &["--check"], Pane, false),
+            ("future command", &[], Terminal, false),
+        ] {
+            // Even a positional named like a policy flag must not skip confirmation.
+            let action = Action::builtin(
+                path,
+                options.iter().map(|word| (*word).into()).collect(),
+                vec!["--dry-run".into()],
+            );
+            assert_eq!(
+                (action.destination, action.confirm),
+                (destination, confirm),
+                "{path} {options:?}"
+            );
+        }
+    }
+}

@@ -381,6 +381,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::state::{self, Effect};
     use ratatui::style::{Color, Modifier};
 
     #[test]
@@ -463,6 +466,69 @@ mod tests {
         ] {
             assert!(text.contains(command), "{command}\n{text}");
         }
+    }
+
+    #[test]
+    fn palette_and_form_render_at_normal_and_minimum_sizes() {
+        for (width, height) in [(80, 24), (60, 16)] {
+            let mut app = example();
+            send(&mut app, KeyCode::Char(':'));
+            for ch in "rst".chars() {
+                send(&mut app, KeyCode::Char(ch));
+            }
+            let palette = screen_text(&render(&mut app, width, height, Theme::plain()));
+            assert!(palette.contains("Filter: rst"));
+            assert!(palette.contains("restore  Restore a backup run"));
+            send(&mut app, KeyCode::Enter);
+            assert_form_scrolls(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn long_confirmation_keeps_the_keys_visible_and_can_scroll_to_the_end() {
+        let mut app = App {
+            pending: Some(crate::action::Action::builtin(
+                "docker up",
+                vec![],
+                std::iter::repeat_n("example-stack-name".into(), 24)
+                    .chain(["last-stack".into()])
+                    .collect(),
+            )),
+            ..example()
+        };
+        let before = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        assert!(before.contains("y confirm"));
+        assert!(!before.contains("last-stack"));
+        for _ in 0..5 {
+            send(&mut app, KeyCode::Down);
+        }
+        let after = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        assert!(after.contains("last-stack"));
+        assert!(after.contains("y confirm"));
+    }
+
+    fn assert_form_scrolls(app: &mut App, width: u16, height: u16) {
+        let form = screen_text(&render(app, width, height, Theme::plain()));
+        assert!(form.contains("Usage: holo restore"));
+        assert!(form.contains("run*"));
+        assert!(form.contains("Run name or latest"));
+        for _ in 0..4 {
+            send(app, KeyCode::Down);
+        }
+        let scrolled = screen_text(&render(app, width, height, Theme::plain()));
+        assert!(scrolled.contains("--quiet"));
+        // The preview stays below the scrolling fields.
+        assert!(scrolled.lines().any(|line| {
+            line.trim_start_matches(['│', ' '])
+                .starts_with("holo restore")
+        }));
+    }
+
+    fn send(app: &mut App, code: KeyCode) {
+        assert_eq!(
+            state::key(app, KeyEvent::new(code, KeyModifiers::NONE)),
+            Effect::None
+        );
     }
 
     fn render(app: &mut App, width: u16, height: u16, theme: Theme) -> Buffer {

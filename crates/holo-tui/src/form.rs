@@ -288,3 +288,177 @@ impl Form {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::palette::tests::fixture;
+    use clap::Command;
+
+    #[test]
+    fn form_words_round_trip_through_clap() {
+        let mut cli = Command::new("holo").subcommand(
+            Command::new("example")
+                .arg(Arg::new("first").required(true))
+                .arg(Arg::new("tail").action(ArgAction::Append))
+                .arg(Arg::new("switch").long("switch").action(ArgAction::SetTrue))
+                .arg(
+                    Arg::new("mode")
+                        .long("mode")
+                        .required(true)
+                        .value_parser(["one", "two"]),
+                )
+                .arg(Arg::new("option").long("option"))
+                .arg(
+                    Arg::new("repeated")
+                        .long("repeated")
+                        .action(ArgAction::Append),
+                )
+                .arg(
+                    Arg::new("verbose")
+                        .long("verbose")
+                        .action(ArgAction::Count)
+                        .global(true),
+                )
+                .arg(
+                    Arg::new("default")
+                        .long("default")
+                        .default_value("default value"),
+                ),
+        );
+        cli.build();
+        let catalog = Catalog::new(&cli);
+        let mut form = open(&catalog, "example");
+        set_text(&mut form, "first", "two words");
+        set_text(&mut form, "tail", "one -two");
+        assert_eq!(
+            form.submit(&catalog),
+            Err("Enter a value for --mode.".into())
+        );
+
+        edit(&mut form, "mode", KeyCode::Left);
+        edit(&mut form, "switch", KeyCode::Char(' '));
+        set_text(&mut form, "option", "-x");
+        set_text(&mut form, "repeated", "-a b");
+        for _ in 0..4 {
+            edit(&mut form, "verbose", KeyCode::Right);
+        }
+        let action = form.submit(&catalog).unwrap();
+        assert_eq!(
+            action.args,
+            [
+                "example",
+                "--switch",
+                "--mode=two",
+                "--option=-x",
+                "--repeated=-a",
+                "--repeated=b",
+                "--verbose",
+                "--verbose",
+                "--verbose",
+                "--",
+                "two words",
+                "one",
+                "-two"
+            ]
+        );
+        assert!(action.to_string().contains("\"two words\""));
+        let matches = cli
+            .try_get_matches_from(
+                std::iter::once("holo").chain(action.args.iter().map(String::as_str)),
+            )
+            .unwrap();
+        let command = matches.subcommand_matches("example").unwrap();
+        assert_eq!(
+            command.get_one::<String>("default").unwrap(),
+            "default value"
+        );
+        edit(&mut form, "verbose", KeyCode::Left);
+        assert_eq!(
+            form.submit(&catalog)
+                .unwrap()
+                .args
+                .iter()
+                .filter(|word| *word == "--verbose")
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn secret_arguments_never_appear_in_forms_or_previews() {
+        let catalog = fixture();
+        for (path, field, text, expected) in [
+            ("env set", "name", "TOKEN", "holo env set TOKEN"),
+            (
+                "docker override",
+                "service",
+                "media/app",
+                "holo docker override media/app",
+            ),
+        ] {
+            let mut form = open(&catalog, path);
+            let fields: Vec<_> = form.fields.iter().map(|field| field.id.as_str()).collect();
+            assert_eq!(fields, [field, "verbose", "quiet"]);
+            set_text(&mut form, field, text);
+            assert_eq!(form.preview(&catalog).to_string(), expected);
+        }
+    }
+
+    #[test]
+    fn plugin_requires_a_valid_external_name() {
+        let catalog = fixture();
+        let mut form = open(&catalog, "run a plugin");
+        for name in [
+            "",
+            "-foo",
+            "two words",
+            "restore",
+            "recover",
+            "help",
+            "__helper",
+        ] {
+            set_text(&mut form, "name", name);
+            assert!(form.submit(&catalog).is_err(), "{name}");
+        }
+        set_text(&mut form, "name", "my-plugin_2");
+        set_text(&mut form, "arguments", "--one   two");
+        assert_eq!(
+            form.submit(&catalog).unwrap().args,
+            ["my-plugin_2", "--one", "two"]
+        );
+    }
+
+    fn open(catalog: &Catalog, path: &str) -> Form {
+        let (index, entry) = catalog
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, entry)| entry.path == path)
+            .unwrap();
+        Form::new(index, entry, None, None)
+    }
+
+    fn set_text(form: &mut Form, name: &str, text: &str) {
+        let index = form
+            .fields
+            .iter()
+            .position(|field| field.id == name)
+            .unwrap();
+        form.selection.select(Some(index));
+        form.edit(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        for ch in text.chars() {
+            form.edit(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+        }
+    }
+
+    fn edit(form: &mut Form, name: &str, code: KeyCode) {
+        let index = form
+            .fields
+            .iter()
+            .position(|field| field.id == name)
+            .unwrap();
+        form.selection.select(Some(index));
+        form.edit(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+}

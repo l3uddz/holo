@@ -552,11 +552,108 @@ mod tests {
         );
     }
 
+    #[test]
+    fn terminal_action_waits_for_required_text_and_confirmation() {
+        let mut app = example();
+        open_command(&mut app, "RESTORE");
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.form.as_ref().unwrap().hint.as_deref(),
+            Some("Enter a value for run.")
+        );
+        for ch in "qr?".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.pending.as_ref().unwrap().to_string(),
+            "holo restore qr?"
+        );
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Esc);
+        assert!(app.pending.is_none());
+        assert!(app.form.is_some());
+        send(&mut app, KeyCode::Enter);
+        let effect = key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        let Effect::Handoff(action) = effect else {
+            panic!("expected terminal hand-off");
+        };
+        assert_eq!(action.args, ["restore", "qr?"]);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn palette_treats_printable_keys_as_text_and_esc_returns_to_previous_screen() {
+        let mut app = example();
+        send(&mut app, KeyCode::Char(':'));
+        for ch in "qr?".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.palette.as_ref().unwrap().query, "qr?");
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Effect::Quit
+        );
+        send(&mut app, KeyCode::Esc);
+        open_command(&mut app, "upd");
+        send(&mut app, KeyCode::Esc);
+        assert_eq!(app.palette.as_ref().unwrap().query, "upd");
+        assert!(app.form.is_none());
+        send(&mut app, KeyCode::Esc);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn prefill_uses_stack_or_focused_directory_without_narrowing_backups() {
+        let mut app = example();
+        let mut snapshot = view(&["media"]);
+        snapshot.stacks[0].rows[0].directory = Some(Directory {
+            enabled: true,
+            local: false,
+            template: None,
+        });
+        app.refresh(Ok(snapshot));
+        for (focus, path, expected) in [
+            (Pane::Stacks, "docker up", "holo docker up media"),
+            (Pane::Stacks, "docker new", "holo docker new media/"),
+            (Pane::Stacks, "docker override", "holo docker override"),
+            (
+                Pane::Services,
+                "docker override",
+                "holo docker override media/alpha",
+            ),
+            (Pane::Services, "backup create", "holo backup create"),
+            (Pane::Services, "restore", "holo restore"),
+        ] {
+            app.focus = focus;
+            open_command(&mut app, path);
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.preview(&app.catalog).to_string(), expected);
+            send(&mut app, KeyCode::Esc);
+            send(&mut app, KeyCode::Esc);
+        }
+    }
+
     fn example() -> App {
         App {
             catalog: crate::palette::tests::fixture(),
             ..App::default()
         }
+    }
+
+    fn open_command(app: &mut App, query: &str) {
+        send(app, KeyCode::Char(':'));
+        for ch in query.chars() {
+            send(app, KeyCode::Char(ch));
+        }
+        send(app, KeyCode::Enter);
+        assert!(app.form.is_some(), "{query}");
     }
 
     fn send(app: &mut App, code: KeyCode) {

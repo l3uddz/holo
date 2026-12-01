@@ -115,3 +115,12 @@ fn builtins() -> Vec<String> {
         .map(|subcommand| subcommand.get_name().to_owned())
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn palette_covers_the_cli() {
+        let errors = holo_tui::check(&super::command_tree());
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
+}

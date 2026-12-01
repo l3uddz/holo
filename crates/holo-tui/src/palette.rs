@@ -329,4 +329,44 @@ pub(crate) mod tests {
         Catalog::new(&cli)
     }
 
+    #[test]
+    fn finds_visible_leaves_and_plugins_by_subsequence() {
+        let catalog = fixture();
+        for (query, expected) in [
+            ("DCUP", &["docker up"][..]),
+            ("CFGLST", &["config list"]),
+            ("RAP", &["run a plugin"]),
+            ("help", &[]),
+            ("__helper", &[]),
+            ("tui", &[]),
+        ] {
+            let paths: Vec<_> = catalog
+                .matching(query)
+                .map(|(_, entry)| entry.path.as_str())
+                .collect();
+            assert_eq!(paths, expected, "query {query}");
+        }
+    }
+
+    #[test]
+    fn drift_check_reports_group_arguments_short_only_options_and_missing_rules() {
+        let mut cli = Command::new("holo").subcommand(
+            Command::new("docker")
+                .arg(Arg::new("group").long("group"))
+                .subcommand(Command::new("up").arg(Arg::new("up").short('u'))),
+        );
+        cli.build();
+
+        let errors = check(&cli);
+        for message in [
+            "Group has its own arguments: docker",
+            "Option needs a long name: docker up up",
+            "Unknown table argument: docker up stacks",
+            "Unknown policy command: docker down",
+            "Unknown policy flag: restore dry_run (--dry-run)",
+            "Unknown table argument: env set value",
+        ] {
+            assert!(errors.iter().any(|error| error == message), "{message}");
+        }
+    }
 }
