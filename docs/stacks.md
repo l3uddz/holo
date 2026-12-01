@@ -27,7 +27,7 @@ media/
   stack apart from an empty mount point. `holo stack new`, `holo stack add`,
   and `holo docker up` write it, and nothing removes it.
 - A `compose.yml` in the stack folder is the base file. It is optional. If
-  it is there, holo loads it first (`-f compose.yml -f compose.auto.yml`).
+  it is there, holo loads it first (`-f compose.yml -f .compose.auto.yml`).
   It can add shared configuration, and the network that holo generates still
   applies. It must not set any field in `networks.default` other than its
   name. holo reports other fields as an error.
@@ -131,7 +131,7 @@ Docker, holo lists the containers of the stack Compose project. Each
 container has a label with the folder that it comes from. If a label names
 a folder outside the stack folder, or a folder that holo cannot read, holo
 refuses the stack. The error names the project and that folder, and holo
-changes nothing in Docker for the stack. The generated `compose.auto*.yml`
+changes nothing in Docker for the stack. The generated `.compose.auto*.yml`
 files in the stack folder stay as they were. A container with no folder label,
 or with a folder that no longer exists, does not count. A stack that you
 moved still deploys.

@@ -26,14 +26,14 @@ Cargo workspace; run commands from the repository root.
   `managed.rs` reads and checks the managed files those
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
-  `stack.rs` opens a stack and finds its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
+  `stack.rs` opens a stack and finds its services, `compose.rs` writes `.compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `project.rs` refuses a Compose project whose containers
   come from another folder, `images.rs` removes the images that `up` replaced,
-  `ghcr.rs` handles GHCR login, `labels.rs` writes the
-  `holo.*` and autoheal labels override, `ingress.rs` plans tunnel routes (Dockflare
+  `ghcr.rs` handles GHCR login, `labels.rs` writes `.compose.auto.labels.yml`
+  with the `holo.*` and autoheal labels, `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` labels), attaches containers
   labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
-  direct network, and writes `compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  direct network, and writes `.compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
@@ -142,7 +142,7 @@ change them only with a migration note in `docs/upgrade-notes.md`:
   service and of a stack root, the per-service `compose.local.yml` override, and include order (byte order by
   path), pinned by the tests in `compose.rs` and `stack.rs`;
 - `docker compose` running from the stack root with `[-f compose.yml]
-  -f compose.auto.yml`, so the project name stays the same;
+  -f .compose.auto.yml`, so the project name stays the same;
 - holo only adding `HOLO_*` variables and the variables the user stored with
   `holo env`, never setting a stack's own variable names otherwise.
 

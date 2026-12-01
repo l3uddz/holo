@@ -6,7 +6,7 @@
 
 ## 2. Document the migration
 
-- [ ] 2.1 Commit as `docs(docker): name the hidden generated compose files`. Update the docs and agent guide, describe automatic migration in the upgrade notes, and verify links with `mise run links`.
+- [x] 2.1 Commit as `docs(docker): name the hidden generated compose files`. Update the docs and agent guide, describe automatic migration in the upgrade notes, and verify links with `mise run links`.
 
 ## Workflow follow-up
 
