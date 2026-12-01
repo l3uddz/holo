@@ -273,13 +273,23 @@ The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supp
 
 ### Requirement: Reading the stacks
 
-holo SHALL resolve each registered stack as `holo docker config` does, which rewrites the stack's generated Compose files, and log that only at debug level. When a stack doesn't resolve, holo SHALL warn with the stack and the error, back up its apps with only their `backup.toml` rules, and record in the manifest that its labels weren't read.
+holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -f .compose.auto.view.yml config --format json`, where `.compose.auto.view.yml` is the auto file that `holo docker config` would write. It SHALL log the resolution only at debug level. When a stack doesn't resolve, holo SHALL warn with the stack and the error, back up its apps with only their `backup.toml` rules, and record in the manifest that its labels weren't read.
 
 #### Scenario: Stack that doesn't resolve
 
 - **GIVEN** the stack `media` fails `docker compose config`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo warns and names `media`, still backs up its apps, and exits with 0 when they were written
+
+### Requirement: Backups leave generated files alone
+
+A backup and its dry run SHALL change none of a stack's generated files. holo SHALL remove `.compose.auto.view.yml` once Compose has read it.
+
+#### Scenario: Generated files stay as they are
+
+- **GIVEN** a registered stack whose `.compose.auto.yml` was written by an earlier `holo docker up`
+- **WHEN** the user runs `holo backup create` or `holo backup create --dry-run`
+- **THEN** that file keeps its bytes and modification time, and no `.compose.auto.view.yml` remains
 
 ### Requirement: Helper container
 

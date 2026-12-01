@@ -354,7 +354,7 @@ fn note_free_space(base: &Path) -> Result<()> {
     let created = if base.exists() {
         ""
     } else {
-        " (created by the run)"
+        " (the run creates it)"
     };
     note!(
         "{} free at {}{created}",
