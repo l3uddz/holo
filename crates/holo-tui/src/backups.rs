@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use holo_backup::overview::{LocalRun, RemoteList, RemoteRun, remote_runs};
+use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun, remote_runs};
 use holo_config::Config;
 use ratatui::widgets::TableState;
 use tracing::subscriber::{NoSubscriber, set_default};
@@ -65,6 +65,10 @@ impl Backups {
     pub(crate) fn refresh(&mut self, facts: BackupFacts) {
         self.facts = Some(facts);
         self.rebuild_rows();
+    }
+
+    pub(crate) fn selected(&self) -> Option<&RunRow> {
+        self.rows.get(self.selection.selected()?)
     }
 
     pub(crate) fn open(&mut self, now: Instant) {
@@ -134,8 +138,7 @@ impl Backups {
         let local = self
             .facts
             .as_ref()
-            .and_then(|facts| facts.local.as_deref().ok())
-            .unwrap_or_default();
+            .and_then(|facts| facts.local.as_deref().ok());
         let remote = self
             .last_remote
             .as_ref()
@@ -155,6 +158,8 @@ pub(crate) struct RunRow {
     pub(crate) apps: Option<usize>,
     pub(crate) bytes: u64,
     pub(crate) place: RunPlace,
+    pub(crate) read_local: Result<(), &'static str>,
+    pub(crate) download: Result<(), &'static str>,
 }
 
 impl RunRow {
@@ -165,16 +170,35 @@ impl RunRow {
             apps: Some(run.apps),
             bytes: run.bytes,
             place: RunPlace::Local,
+            read_local: match run.state {
+                LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
+                LocalRunState::Incomplete => Err("This run is incomplete."),
+                LocalRunState::Unreadable(_) => Err("The manifest for this run cannot be read."),
+            },
+            download: Err("This run is already in backup_dir."),
         }
     }
 
-    fn remote(run: &RemoteRun) -> Self {
+    fn remote(run: &RemoteRun, local_listed: bool) -> Self {
+        let (read_local, download) = if local_listed {
+            (
+                Err("This run is not in backup_dir."),
+                run.uploaded
+                    .then_some(())
+                    .ok_or("This run is not uploaded."),
+            )
+        } else {
+            let unavailable = Err("Cannot check backup_dir. Press r to refresh.");
+            (unavailable, unavailable)
+        };
         Self {
             name: run.name.clone(),
             state: run.state().into(),
             apps: None,
             bytes: run.bytes,
             place: RunPlace::Remote,
+            read_local,
+            download,
         }
     }
 }
@@ -196,8 +220,9 @@ impl RunPlace {
     }
 }
 
-fn merge(local: &[LocalRun], remote: &[RemoteRun]) -> Vec<RunRow> {
+fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
     let mut rows: BTreeMap<_, _> = local
+        .unwrap_or_default()
         .iter()
         .map(|run| (&run.name, RunRow::local(run)))
         .collect();
@@ -208,7 +233,7 @@ fn merge(local: &[LocalRun], remote: &[RemoteRun]) -> Vec<RunRow> {
                     row.place = RunPlace::Both;
                 }
             })
-            .or_insert_with(|| RunRow::remote(run));
+            .or_insert_with(|| RunRow::remote(run, local.is_some()));
     }
     rows.into_values().rev().collect()
 }

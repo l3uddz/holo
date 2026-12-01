@@ -84,7 +84,7 @@ fn interact(
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
                 terminal::handoff(terminal, program, &action, signals)?;
-                refresh.request();
+                refresh_after_command(&mut app, &refresh);
             }
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
@@ -126,9 +126,14 @@ fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) ->
         app.output.status = Some(Status::Finished(outcome));
         app.hint = None;
         *runner = None;
-        refresh.request();
+        refresh_after_command(app, refresh);
     }
     Ok(())
+}
+
+fn refresh_after_command(app: &mut App, refresh: &Refresh) {
+    refresh.request();
+    app.backups.request_remote();
 }
 
 fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {
