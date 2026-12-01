@@ -1415,6 +1415,100 @@ fn docker_up_all_deploys_each_registered_stack() {
     assert!(fx.path("stack/compose.auto.yml").is_file());
 }
 
+#[test]
+fn docker_up_and_config_skip_a_disabled_stack_and_down_still_runs_it() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .success();
+    let skipped = "skipping stack `second`: it is disabled; run `holo stack enable second` to \
+                   include it";
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack second"))
+        .stderr(predicate::str::contains(skipped));
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(" up -d --remove-orphans")
+            .count(),
+        1
+    );
+    assert!(!fx.path("other/compose.auto.yml").exists());
+    assert!(fx.path("stack/compose.auto.yml").is_file());
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(skipped));
+    assert!(!fx.path("other/compose.auto.yml").exists());
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert_eq!(fx.read("docker.log").matches(" down").count(), 2);
+
+    fx.holo()
+        .args(["stack", "enable", "second"])
+        .assert()
+        .success();
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(" up -d --remove-orphans")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_named_disabled_stack_is_refused_by_up_and_noted_by_config_and_ls() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["docker", "up", "stack", "second"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "stack `second` is disabled; run `holo stack enable second` first",
+        ));
+    assert!(!fx.path("docker.log").exists());
+
+    let noted = "stack `second` is disabled; `holo docker up` skips it";
+    fx.holo()
+        .args(["docker", "config", "second"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(noted));
+    assert!(fx.path("other/compose.auto.yml").is_file());
+    fx.holo()
+        .args(["docker", "ls", "second"])
+        .assert()
+        .success()
+        .stdout("enabled   web\n")
+        .stderr(predicate::str::contains(noted));
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   second/web\n"))
+        .stderr(predicate::str::contains(noted));
+    fx.holo()
+        .args(["docker", "down", "second"])
+        .assert()
+        .success();
+    assert_eq!(fx.read("docker.log").matches(" down").count(), 1);
+}
+
 /// The order in which a `holo docker` command run on `fx` announces the
 /// stacks `apps`, `infra` and `media`.
 fn stack_order(fx: &Fixture, args: &[&str]) -> Vec<&'static str> {

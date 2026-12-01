@@ -237,14 +237,22 @@ pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
             };
             new_service(&mut config, target, source)
         }
-        DockerCommand::Up { stacks } => each(&config, stacks, Order::InfraFirst, |name, stack| {
-            up(name, stack, &config)
-        }),
-        DockerCommand::Down { stacks } => each(&config, stacks, Order::InfraLast, |name, stack| {
-            Deployment::new(name, stack, &config).with_dns().down()
-        }),
+        DockerCommand::Up { stacks } => {
+            let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Refuse);
+            each(&config, stacks, Order::InfraFirst, rule, |name, stack| {
+                up(name, stack, &config)
+            })
+        }
+        DockerCommand::Down { stacks } => each(
+            &config,
+            stacks,
+            Order::InfraLast,
+            Disabled::Run,
+            |name, stack| Deployment::new(name, stack, &config).with_dns().down(),
+        ),
         DockerCommand::Config { stacks } => {
-            each(&config, stacks, Order::InfraFirst, |name, stack| {
+            let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Note);
+            each(&config, stacks, Order::InfraFirst, rule, |name, stack| {
                 // `config` still validates, so the user can see the stack
                 // before moving the service.
                 if let Some(message) = infra::misplaced_message(name, stack)? {
@@ -469,22 +477,79 @@ fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
     Deployment::new(name, stack, config).with_dns().up()
 }
 
+/// What a command does with a disabled stack.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disabled {
+    /// Leave it out, with a note.
+    Skip,
+    /// Fail before any stack runs.
+    Refuse,
+    /// Run it, after a note.
+    Note,
+    /// Run it like any other.
+    Run,
+}
+
+impl Disabled {
+    /// `every` when the command acts on every stack, else `given`.
+    fn for_names(names: &[String], every: Self, given: Self) -> Self {
+        if names.is_empty() { every } else { given }
+    }
+
+    /// Whether `stack` is left out, which this logs at the stack's turn.
+    fn skips(self, stack: &Selected, several: bool) -> bool {
+        if self != Self::Skip || stack.is_enabled() {
+            return false;
+        }
+        let name = &stack.name;
+        if several {
+            step!("stack {name}");
+        }
+        note!(
+            "skipping stack `{name}`: it is disabled; run `holo stack enable {name}` to include it"
+        );
+        true
+    }
+
+    /// Whether a note says that `stack` is disabled before it runs.
+    fn notes(self, stack: &Selected) -> bool {
+        self == Self::Note && !stack.is_enabled()
+    }
+}
+
+fn note_disabled(name: &str) {
+    note!("stack `{name}` is disabled; `holo docker up` skips it");
+}
+
 /// Runs `step` for each stack that `names` selects, in turn, opening each
-/// when its turn comes and stopping at the first failure.
+/// when its turn comes and stopping at the first failure. A disabled stack
+/// is handled by `disabled`; a refusal happens before any stack runs.
 fn each(
     config: &Config,
     names: &[String],
     order: Order,
+    disabled: Disabled,
     step: impl Fn(&str, &Stack) -> Result<()>,
 ) -> Result<()> {
     let selected = target::select(config, names, order)?;
+    if disabled == Disabled::Refuse
+        && let Some(stack) = selected.iter().find(|stack| !stack.is_enabled())
+    {
+        return Err(target::disabled(&stack.name));
+    }
     let several = selected.len() > 1;
     for stack in selected {
         let name = &stack.name;
+        if disabled.skips(&stack, several) {
+            continue;
+        }
         let opened = stack.open()?;
         debug!("stack {name} root: {}", opened.root().display());
         if several {
             step!("stack {name}");
+        }
+        if disabled.notes(&stack) {
+            note_disabled(name);
         }
         step(name, &opened).with_context(|| format!("stack {name}"))?;
     }
@@ -497,6 +562,9 @@ fn list(selected: &[Selected]) -> Result<()> {
     let several = selected.len() > 1;
     let mut out = io::stdout().lock();
     for stack in selected {
+        if !stack.is_enabled() {
+            note_disabled(&stack.name);
+        }
         let prefix = if several {
             format!("{}/", stack.name)
         } else {
