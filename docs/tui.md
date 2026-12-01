@@ -156,20 +156,27 @@ These commands run in the Output pane:
 
 The pane clears, and its title shows the command. It shows the output as
 the command writes it, and keeps the last 2,000 lines. When the command
-ends, the title shows `done`, `failed (exit <code>)` or `interrupted`.
-These commands cannot read from the keyboard.
+ends, the title shows `done`, `failed (exit <code>)` or `interrupted`. If
+holo cannot start the command, the title shows `failed to start`. These
+commands cannot read from the keyboard.
 
-Every other command runs in the terminal itself, because it asks you
-something, opens an editor or prints a secret. These are, for example,
-`holo env get`, `holo env set`, `holo docker override`,
-`holo docker access`, `holo backup create`, `holo restore`, `holo update`
-and every plugin. The screen closes, and the terminal shows the command,
-its output, and then `✓ done` or `✗ failed (exit <code>)`. Press Enter to
+Every other command runs in the terminal itself, with your keyboard. Only
+the commands in the list above run in the Output pane. So a command that
+asks you something, opens an editor or prints a secret always gets the
+terminal. These are, for example, `holo env get`, `holo env set`,
+`holo docker override`, `holo docker access`, `holo backup create`,
+`holo restore`, `holo update` and every plugin. `holo backup create` runs
+in the terminal, so that a second Ctrl-C cannot kill it while it starts
+the containers that it stopped.
+
+The screen closes, and the terminal shows the command, its output, and
+then `✓ done`, `✗ interrupted` or `✗ failed (exit <code>)`. Press Enter to
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
-After `holo update` installs a new holo, Enter opens the terminal UI of the
-new holo.
+When `holo update` without `--check` ends with `✓ done`, Enter starts
+`holo tui` again from the same path. After holo updated itself, this is
+the new holo, with its own command list.
 
 ## Commands that ask first
 
@@ -196,9 +203,14 @@ Compose configuration.
   terminal and asks for the value without showing it.
 - `holo env get` runs in the terminal, so its value never goes to the
   Output pane.
+- The form of `holo docker override` has only the service field. The
+  command opens `compose.local.yml` in your editor. To set a label or a
+  variable with `--label` or `--env`, run the command in a shell. See
+  [Change a service on one host](services.md#change-a-service-on-one-host-holo-docker-override).
 - The text that you type in a form shows in the form, in the question
-  before the command runs, and in the title of the Output pane. Do not put
-  a secret in a form field.
+  before the command runs, and in the title of the Output pane. For a
+  command that runs in the terminal, holo also prints the full command
+  there. Do not put a secret in a form field.
 
 ## If something goes wrong
 
