@@ -1,86 +1,229 @@
 # Deploying stacks
 
+This page helps you start, stop, check and list the stacks of a host, and
+turn a service on or off. It also says what `holo docker up` does, step by
+step.
+
+## The commands
+
 | Command | What it does |
 | --- | --- |
-| `holo docker up [<stack>…]` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, remove the images the stack replaced (see below) |
+| `holo docker up [<stack>…]` | Generate the Compose file, create the network and bind-mount paths, log in to GHCR, pull, `up -d --remove-orphans`, remove the images the stack replaced |
 | `holo docker down [<stack>…]` | Generate the Compose file and `down --remove-orphans` (the network is kept) |
 | `holo docker config [<stack>…]` | Generate the Compose file and validate with `docker compose config --quiet` |
 | `holo docker ls [<stack>…]` | List services and whether they are enabled |
 | `holo docker enable <service>` | Remove the service's `.disabled` marker |
 | `holo docker disable <service>` | Create the service's `.disabled` marker |
-| `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template |
-| `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template |
-| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
-| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access)) |
+| `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from holo's template. See [Services](services.md) |
+| `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template. See [Services](services.md) |
+| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
+| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it. See [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access) |
 
-holo works only on registered stacks ([Several stacks](stacks.md#several-stacks)),
-never on the current folder, so every command works the same from any folder.
-`up`, `down`, `config` and `ls` act on the stacks you name, in that order, or
-on every registered stack when you name none, with the
-[infra stack](stacks.md#the-infra-stack) first (last for `down`). A `<service>` is its
-name, such as `plex`, or, when two stacks have that name, `media/plex`. holo
-finds it in whichever registered stack has it.
+`up`, `down`, `config` and `ls` act on the stacks that you name, in that
+order. If you name none, they act on every registered stack, with the
+[infra stack](stacks.md#the-infra-stack) first (last for `down`). See
+[Several stacks](stacks.md#several-stacks).
 
-- **Generated files.** holo writes `compose.auto.yml` and
-  `compose.auto.labels.yml`, and `compose.auto.ingress.yml` when a service
-  gets a tunnel route (see below); keep `compose.auto*.yml` out of version
-  control.
-  `compose.auto.yml` sets the stack's default network to `docker_network` and
-  includes every enabled service, sorted by path in byte order. A regular `.disabled` file in a service directory
-  excludes it, and hidden directories are skipped.
+A `<service>` is its address: its name, such as `plex`, or `media/plex`
+when two stacks have that name. holo finds it in the registered stack that
+has it.
 
-- **Network.** The stack's default network is the external network
-  `docker_network` (default `holo`), so every service that does not declare
-  its own `networks` joins it. `holo docker up` creates it if it is missing;
-  `down` leaves it in place so other stacks and containers can share it.
-- **Labels.** Every service gets `holo.managed=true` and
-  `holo.stack=<stack directory name>`, merged with its own labels, and the
-  network holo creates gets `holo.managed=true`. Find them with, for example,
-  `docker ps --filter label=holo.stack=mystack`. The labels cover every
-  service Compose resolves, including those behind any profile; if they
-  cannot be listed, holo warns and continues without labels. Stack directory
-  names must be UTF-8. While `autoheal_label` is set, services also get
-  that label, set to `true` (see [Autoheal](autoheal.md)).
+## Start a stack
 
-- **Bind mounts.** Before `up`, missing bind-mount sources inside `data_dir`
-  are created. A missing path whose last component contains a dot is treated
-  as a file mount, so only its parent directory is created. New directories
-  get mode `0750`, so other users can't read a service's data. A stricter
-  umask narrows it. A default ACL on `data_dir` still applies, but grants no
-  more than read and enter. holo never
-  changes a directory that exists; tighten an older one with
+```sh
+holo docker up media
+```
+
+`up` makes the stack run as its files describe. It also stops the
+containers of services that you removed or disabled, because Compose runs
+with `--remove-orphans`. The last line is `✓ stack is up`.
+
+## Stop a stack
+
+```sh
+holo docker down media
+```
+
+`down` stops and removes the containers of the stack. It keeps the network,
+so that other stacks and containers can still use it.
+
+## Check a stack
+
+```sh
+holo docker config media
+```
+
+`config` writes the generated files, and asks Compose to read the stack.
+It starts nothing. It logs `configuration is valid` when every check passes.
+If Compose finds a problem, holo shows the error message of Compose, so that
+you can fix it.
+
+## List services
+
+```sh
+holo docker ls
+```
+
+`ls` shows one line for each service: `enabled` or `disabled`, then its
+name. With more than one stack, it shows each service as `<stack>/<name>`.
+
+## Turn a service on or off
+
+```sh
+holo docker disable plex
+holo docker up media
+holo docker enable plex
+holo docker up media
+```
+
+`holo docker disable` makes an empty `.disabled` file in the service folder.
+`holo docker enable` removes it. Neither command runs `docker`. The next
+`holo docker up` of the stack applies the change. To park a whole stack, see
+[Park a stack](stacks.md#park-a-stack-holo-stack-disable).
+
+## What `holo docker up` does
+
+`up` does these steps for each stack, in this order:
+
+1. It warns about service names that another registered stack also uses,
+   and about variables that are set in two places. See
+   [Variables in two places](#variables-in-two-places).
+2. It writes the generated Compose files. See
+   [Generated files](#generated-files).
+3. It reads the resolved configuration of the stack. It writes the routes
+   into `compose.auto.ingress.yml`. See [Routes](routes.md).
+4. It creates the missing bind-mount paths under `data_dir`. See
+   [Bind mounts](#bind-mounts).
+5. It creates the networks that are missing. See [Networks](#networks).
+6. It logs in to GHCR, if a token is set. See [GHCR login](#ghcr-login).
+7. It pulls the images.
+8. It creates the DNS records of direct routes. See
+   [DNS records](caddy.md#dns-records).
+9. It starts the containers with `docker compose up -d --remove-orphans`.
+10. It warns if no container serves the routes. See
+    [Tunnel controllers](routes.md#tunnel-controllers).
+11. It deletes the DNS records that holo no longer needs.
+12. It removes the images that the stack replaced. See
+    [Replaced images](#replaced-images).
+
+If holo cannot read the resolved configuration in step 3, it warns. Then it
+skips the routes, the bind-mount paths, the DNS records and the removal of
+replaced images, and continues.
+
+### Generated files
+
+holo writes `compose.auto.yml` and `compose.auto.labels.yml`. It also writes
+`compose.auto.ingress.yml` when a service gets a route. Keep
+`compose.auto*.yml` out of version control.
+
+`compose.auto.yml` sets the default network of the stack to
+`docker_network`. It includes every enabled service, sorted by path in byte
+order. A regular `.disabled` file in a service folder leaves the service
+out. holo skips hidden folders.
+
+### Networks
+
+The default network of the stack is the external network `docker_network`,
+which is `holo` by default. Every service that does not name its own
+`networks` joins it. `holo docker up` creates the network if it is missing.
+`down` keeps it, so that other stacks and containers can share it.
+
+### Labels
+
+Every service gets the labels `holo.managed=true` and
+`holo.stack=<stack folder name>`, merged with its own labels. The network
+that holo creates gets `holo.managed=true`. To find the containers of a
+stack, run, for example:
+
+```sh
+docker ps --filter label=holo.stack=mystack
+```
+
+The labels cover every service that Compose resolves, also those behind any
+profile. If holo cannot list the services, it warns and continues without
+labels. Stack folder names must be UTF-8.
+
+While `autoheal_label` is set, services also get that label, set to `true`.
+See [Autoheal](autoheal.md).
+
+### Bind mounts
+
+Before `up` starts containers, holo creates the missing bind-mount sources
+inside `data_dir`.
+
+- If the last part of a missing path contains a dot, holo treats it as a
+  file. It creates only the parent folder.
+- New folders get mode `0750`, so other users cannot read the data of a
+  service. A stricter umask narrows the mode. A default ACL on `data_dir`
+  still applies, but gives no more than read and enter.
+- holo never changes a folder that exists. To tighten an older one, run
   `chmod 750 <data_dir>/<name>`.
-- **Replaced images.** After `up -d`, holo removes the images that the
-  stack's containers used before it and that none of its containers use
-  now, one at a time with `docker image rm --no-prune`. Docker refuses an
-  image that any container still uses. holo removes an image only when it
-  has no tag, or when its one tag is the plain tag the stack used. A
-  service of the stack that still names an image, by its ID or by the
-  reference the stack used, keeps it, also with no containers. Another tag keeps an image, so
-  `docker tag` an image you want to keep. holo removes nothing while a
-  container on the host has an `image` mount, or when a listing or lookup
-  fails (the listing of the host's containers gets one retry), and this
-  step never fails `up`. Docker cannot show some needs: a
-  stack that is down and has no containers, or a service in an inactive
-  profile or a Dockerfile that names a local image. holo guards only
-  against what this host's own stacks do. Before this release, `up` ran
-  `docker image prune -a -f` for the whole host. To remove the images it
-  leaves now, run `docker image prune -a` by hand when nothing needs them.
-- **GHCR login.** When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io`
-  as `GHCR_USER` (default: the current user), passing the token on stdin and
-  showing the user masked. Each of the two names takes the first non-empty
-  value from holo's environment, then `holo env`, then the stack's `.env`, so
-  `holo env set GHCR_TOKEN` is enough. An empty variable in the environment
-  falls through to the next source here, while a Compose file that reads
-  `${GHCR_TOKEN}` sees it as empty.
-- **Variables in two places.** `up` and `config` warn about each name that
-  `holo env` stores and the stack's `.env` also sets, and say which value
-  `docker compose` uses. `config` reads `.env` only when variables are stored,
-  and `down` never reads it.
-- **Secrets.** holo never prints `docker compose config` output, discards its
-  diagnostics during bind-mount inspection, and never shows unparsable `.env`
-  lines. `holo docker config` passes Compose's own error messages through so
-  you can fix them; like `docker compose` itself, those can quote values.
-- **Variables.** Compose files and `.env` files can use the `HOLO_*`
-  preferences and the variables stored with `holo env`, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}` in `.env` or
-  `${HOLO_DATA_DIR}/redis:/data` in a volume.
+
+### Replaced images
+
+After `up -d`, holo removes the images that the containers of the stack used
+before, and that none of its containers use now. It removes them one at a
+time with `docker image rm --no-prune`. Docker refuses an image that any
+container still uses.
+
+holo removes an image only when it has no tag, or when its one tag is the
+plain tag that the stack used. holo keeps an image in these cases:
+
+- A service of the stack still names the image, by its ID or by the
+  reference that the stack used. This is also true when the service has no
+  containers.
+- The image has another tag. So, to keep an image, give it a tag with
+  `docker tag`.
+- A container on the host has an `image` mount.
+- A listing or a lookup fails. The listing of the containers of the host
+  gets one retry.
+
+This step never fails `up`. Docker cannot show some needs: a stack that is
+down and has no containers, a service in a profile that is not active, or a
+Dockerfile that names a local image. holo guards only against what the
+stacks of this host do. For the older behavior, see
+[The old image prune](upgrade-notes.md#the-old-image-prune).
+
+### GHCR login
+
+When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io` as `GHCR_USER`.
+`GHCR_USER` is the current user by default. holo gives the token on stdin,
+and shows the user masked.
+
+holo takes each of the two names from the first source that has a non-empty
+value: the environment of holo, then `holo env`, then the `.env` of the
+stack. So `holo env set GHCR_TOKEN` is enough. An empty variable in the
+environment falls through to the next source here. But a Compose file that
+reads `${GHCR_TOKEN}` sees it as empty.
+
+### Variables in two places
+
+`up` and `config` warn about each name that `holo env` stores and the `.env`
+of the stack also sets. The warning says which value `docker compose` uses.
+`config` reads `.env` only when variables are stored. `down` never reads it.
+
+Compose files and `.env` files can use the `HOLO_*` preferences and the
+variables that you store with `holo env`. See
+[Use a preference in a stack](configuration.md#use-a-preference-in-a-stack).
+
+### Secrets
+
+holo never prints the output of `docker compose config`. It discards the
+diagnostics of Compose while it reads the bind mounts, and it never shows a
+line of `.env` that it cannot parse. `holo docker config` shows the error
+messages of Compose, so that you can fix them. Like `docker compose` itself,
+those messages can quote values.
+
+## If something goes wrong
+
+- If `up` warns `skipping host checks`, holo could not read the resolved
+  configuration. Run `holo docker config <stack>` for details.
+- If `up` stops with a hint such as `run holo config set uid <uid>`, set
+  that preference. See [Configuration](configuration.md).
+- If holo reports that the base `compose.yml` sets `networks.default`,
+  remove those settings. It can set only the name. See
+  [What a stack holds](stacks.md#what-a-stack-holds).
+- If `up` refuses a stack because it is disabled, run
+  `holo stack enable <name>` first.
+- If an image stays after `up`, holo kept it for one of the reasons in
+  [Replaced images](#replaced-images). Its warning or note says why.
