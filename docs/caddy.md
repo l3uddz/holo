@@ -114,7 +114,8 @@ holo deletes a record only when all of these are true:
   `<service>.<public_domain>`, and it points at `public_ip`.
 
 holo reads the record again right before it deletes it. If its comment or
-name changed, or it no longer meets the last rule above, holo keeps it.
+name changed, or it no longer meets the last condition in the list above,
+holo keeps it.
 holo cannot see a change that happens between that read and the delete.
 
 holo never changes a record. It never deletes a record that has no marker,

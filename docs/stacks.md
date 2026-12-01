@@ -178,7 +178,7 @@ uses that network instead of `holo`.
 
 - The Compose project name still comes from the stack folder.
 - The variables in `.env` keep working, because holo only adds `HOLO_*`
-  preferences and key settings from `holo env`.
+  variables and key settings from `holo env`.
 - With the default `data_dir` of `/opt`, holo prepares the bind mounts
   (host folders shared with containers) under `/opt` as before.
 

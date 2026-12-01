@@ -1,8 +1,8 @@
 # Deploying stacks
 
-This page helps you start, stop, check and list the stacks of a host, and turn services on or off. It also explains what
-`holo docker up` does, step by step. For other terms, see
-[Words holo uses](README.md#words-holo-uses).
+This page helps you start, stop, check and list the stacks of a host, and
+turn services on or off. It also explains what `holo docker up` does, step
+by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 
 ## The commands
 

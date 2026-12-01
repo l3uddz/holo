@@ -143,16 +143,15 @@ names, else `EDITOR`, else `vi`.
   point. If you save nothing, holo removes it again.
 - holo runs the variable as shell text, so it can hold flags. A graphical
   editor must wait until you close the file, for example `code --wait`.
-- After the editor exits, holo validates the stack. It keeps
-  your edit even when the stack is not valid, and tells you to run the
-  command again to fix it.
+- After the editor exits, holo validates the stack. It keeps your edit even
+  when the stack is not valid, and tells you to run the command again to
+  fix it.
 
 ### After the change
 
-With flags, holo then validates the stack, as `holo docker config`
-does. If the stack is not valid, holo restores the old file. Then it validates
-the stack again, so that the generated `compose.auto*.yml` files match
-it. The error says whether the stack also fails without the change.
+With flags, holo then validates the stack, as `holo docker config` does. If
+the stack is not valid, holo restores the old file. Then it validates the
+stack again, so that the generated `compose.auto*.yml` files match it. The error says whether the stack also fails without the change.
 
 Then run `holo docker up <stack>` to apply the change.
 
