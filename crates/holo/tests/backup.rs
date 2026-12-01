@@ -115,8 +115,14 @@ set -eu
 printf '%s\n' "$*" >> "$FAKE_ROOT/rclone.log"
 [ -z "${TOKEN-}" ]
 operation=$1
-[ "$2" = --log-level ]
-shift 3
+[ "$2" = --log-level ] && [ "$4" = --use-json-log ]
+shift 4
+echo '{"level":"notice","msg":"Config file not found - using defaults"}' >&2
+
+missing_directory() {
+    echo '{"level":"error","msg":"directory not found"}' >&2
+    exit 3
+}
 
 path() {
     case "$1" in
@@ -153,18 +159,18 @@ case "$operation" in
         folder=$(path "$2")
         if [ "$1" = --stat ]; then
             if [ "${FAKE_RCLONE_UNREADABLE-}" = 1 ]; then
-                echo 'failed to open directory' >&2
+                echo '{"level":"error","msg":"failed to open directory"}' >&2
                 exit 6
             fi
             if [ -d "$folder" ]; then echo '{"IsDir":true}'
             elif [ -f "$folder" ]; then echo null
-            else exit 3
+            else missing_directory
             fi
             exit 0
         fi
         [ "$1" = -R ]
-        [ "${FAKE_RCLONE_UNREADABLE-}" != 1 ] || exit 3
-        [ -d "$folder" ] || exit 3
+        [ "${FAKE_RCLONE_UNREADABLE-}" != 1 ] || missing_directory
+        [ -d "$folder" ] || missing_directory
         find "$folder" -mindepth 1 \( -type d -o -type f \) -printf '%P\0%s\0%y\0' |
             python3 -c '
 import json
@@ -184,9 +190,13 @@ print(json.dumps([
         exclusion=${3-}
         if [ "$exclusion" = --exclude ]; then [ "$4" = /manifest.toml ]; fi
         case "${FAKE_RCLONE_FAIL_COPY-}" in
-            all|"${target##*/}") echo 'fake copy failed' >&2; exit 1 ;;
+            all|"${target##*/}")
+                echo '{"level":"error","msg":"first copy attempt failed"}' >&2
+                echo '{"level":"error","msg":"fake copy failed"}' >&2
+                echo '{"level":"notice","msg":"copy retries finished"}' >&2
+                exit 1
+                ;;
         esac
-        echo 'fake rclone notice' >&2
         mkdir -p "$target"
         if [ "${FAKE_RCLONE_BLOCK-}" = 1 ]; then
             trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
@@ -206,6 +216,7 @@ print(json.dumps([
         target=$(path "$3")
         exclusion=$4
         transfer_files
+        echo '{"level":"notice","msg":"2 matching files"}' >&2
         ;;
     copyto)
         source=$(path "$1")
@@ -1397,7 +1408,10 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
         .assert()
         .success()
         .stderr(predicate::str::contains("→ uploading "))
-        .stderr(predicate::str::contains("    fake rclone notice"))
+        .stderr(predicate::str::contains("Config file").not())
+        .stderr(predicate::str::contains("matching files").not())
+        .stderr(predicate::str::contains("directory not found").not())
+        .stderr(predicate::str::contains("NOTICE").not())
         .stderr(predicate::str::contains("✓ uploaded "));
     let local = fx.run();
     let remote = fx.remote_host("host").join(local.file_name().unwrap());
@@ -1419,8 +1433,8 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
         ]
     );
     assert!(log.starts_with(
-        "lsjson --log-level NOTICE -R copy:servers/host\n\
-         lsjson --log-level NOTICE --stat copy:servers\n"
+        "lsjson --log-level NOTICE --use-json-log -R copy:servers/host\n\
+         lsjson --log-level NOTICE --use-json-log --stat copy:servers\n"
     ));
 }
 
@@ -1447,7 +1461,7 @@ fn a_broken_remote_path_stops_upload_and_retention() {
         let second = fx.seed_run(SECOND_RUN);
         let reason = if unreadable {
             fs::create_dir_all(fx.path("remote/servers")).unwrap();
-            "rclone lsjson failed (exit status: 6)"
+            "rclone lsjson failed (exit status: 6): failed to open directory"
         } else {
             fx.write("remote/servers", "file instead of folder");
             "copy:servers is not a folder"
@@ -1464,8 +1478,8 @@ fn a_broken_remote_path_stops_upload_and_retention() {
         assert!(first.join("manifest.toml").is_file() && second.join("manifest.toml").is_file());
         assert_eq!(
             fx.rclone_log(),
-            "lsjson --log-level NOTICE -R copy:servers/host\n\
-             lsjson --log-level NOTICE --stat copy:servers\n"
+            "lsjson --log-level NOTICE --use-json-log -R copy:servers/host\n\
+             lsjson --log-level NOTICE --use-json-log --stat copy:servers\n"
         );
     }
 }
@@ -1501,7 +1515,7 @@ fn remote_listing_failure_keeps_local_and_remote_runs() {
     assert!(remote.join("manifest.toml").is_file());
     assert_eq!(
         fx.rclone_log(),
-        "lsjson --log-level NOTICE -R copy:servers/host\n"
+        "lsjson --log-level NOTICE --use-json-log -R copy:servers/host\n"
     );
 }
 
@@ -1512,7 +1526,11 @@ fn a_later_create_catches_up_failed_uploads_oldest_first() {
         .env("FAKE_RCLONE_FAIL_COPY", "all")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("fake copy failed"));
+        .stderr(predicate::str::contains(
+            "rclone copy failed (exit status: 1): fake copy failed",
+        ))
+        .stderr(predicate::str::contains("first copy attempt failed").not())
+        .stderr(predicate::str::contains("copy retries finished").not());
     fx.move_latest_run(FIRST_RUN);
     let output = fx.remote_create().output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1710,7 +1728,7 @@ fn a_newer_failed_upload_does_not_expire_an_uploaded_run() {
     assert!(old.join("manifest.toml").is_file());
     let log = fx.rclone_log();
     assert!(log.contains(&format!(
-        "cat --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml"
+        "cat --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml"
     )));
     assert!(!log.contains("deletefile "));
     assert!(!log.contains("purge "));
@@ -1788,8 +1806,8 @@ fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folde
     assert!(fx.path(&foreign).is_file());
     let log = fx.rclone_log();
     assert!(log.contains(&format!(
-        "deletefile --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml\n\
-         purge --log-level NOTICE copy:servers/host/{FIRST_RUN}\n"
+        "deletefile --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml\n\
+         purge --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}\n"
     )));
 }
 
@@ -1857,7 +1875,11 @@ fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() 
         .args(["-v", "backup", "upload"])
         .env("HOLO_BACKUP_KEEP_LOCAL", "1")
         .assert()
-        .success();
+        .success()
+        .stderr(predicate::str::contains("Config file not found"))
+        .stderr(predicate::str::contains("directory not found"))
+        .stderr(predicate::str::contains("2 matching files"))
+        .stderr(predicate::str::contains(r#""level":"notice""#).not());
     assert!(!old.exists());
     assert_eq!(fx.run(), recent);
     for name in [FIRST_RUN, SECOND_RUN] {
@@ -1869,7 +1891,7 @@ fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() 
         );
     }
     let first_log = fx.rclone_log();
-    assert!(first_log.contains("copy --log-level INFO "));
+    assert!(first_log.contains("copy --log-level INFO --use-json-log "));
 
     fx.remote()
         .args(["backup", "upload"])

@@ -153,6 +153,9 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
+If rclone fails, holo reports the last error message it received from rclone.
+To see each rclone message as it arrives, run the command with `-v`.
+
 ## Restore a run from the remote
 
 Choose an uploaded run from the remote list. To copy the newest uploaded
