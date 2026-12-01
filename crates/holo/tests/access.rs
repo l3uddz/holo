@@ -15,8 +15,10 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use assert_cmd::Command;
+use rustix::process::{Pid, Signal, kill_process};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
@@ -51,8 +53,11 @@ case "$*" in
   ps*) case "$*" in *"compose.project=$(cat "$HOLO_TEST_DIR/project")"*) cat "$HOLO_TEST_DIR/running" 2>/dev/null ;; esac; true ;;
   stop*) [ -e "$HOLO_TEST_DIR/stop-fails" ] && exit 1; rm -f "$HOLO_TEST_DIR/running" ;;
   *"config --services"*) printf 'dockflare\n' ;;
-  *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
+  *"config --format json"*)
+    [ -e "$HOLO_TEST_DIR/interrupt-config" ] && kill -HUP "$PPID"
+    cat "$HOLO_TEST_DIR/resolved.json" ;;
   *" up -d"*)
+    [ -e "$HOLO_TEST_DIR/interrupt-probe" ] && echo "$PPID" > "$HOLO_TEST_DIR/interrupt-probe"
     [ -e "$HOLO_TEST_DIR/touch-local" ] && echo "# theirs" >> "$HOLO_TEST_DIR/stack/dockflare/compose.local.yml"
     [ -e "$HOLO_TEST_DIR/resolved-later.json" ] && mv "$HOLO_TEST_DIR/resolved-later.json" "$HOLO_TEST_DIR/resolved.json"
     [ -e "$HOLO_TEST_DIR/state-later.json" ] && mv "$HOLO_TEST_DIR/state-later.json" "$HOLO_TEST_DIR/appdata/dockflare/state.json"
@@ -367,11 +372,23 @@ fn serve(stream: TcpStream, state: &Mutex<Cloudflare>) {
     let mut body = vec![0; length];
     reader.read_exact(&mut body).unwrap();
     let body = String::from_utf8(body).unwrap();
-    let answer = {
+    let (answer, interrupt) = {
         let mut state = state.lock().unwrap();
         state.requests.push((method.clone(), target.clone(), auth));
-        state.answer(&method, &target, &body)
+        let interrupt = (target == "/").then(|| state.dir.join("interrupt-probe"));
+        (state.answer(&method, &target, &body), interrupt)
     };
+    if let Some(pid) = interrupt
+        .and_then(|path| fs::read_to_string(path).ok())
+        .and_then(|text| text.trim().parse().ok())
+        .and_then(Pid::from_raw)
+    {
+        // Hold the HTTP response until holo exits. Recovery must not wait
+        // for the client to finish the request.
+        kill_process(pid, Signal::TERM).unwrap();
+        let _ = reader.read_to_end(&mut Vec::new());
+        return;
+    }
     let Some((status, location, value)) = answer else {
         return;
     };
@@ -874,6 +891,59 @@ fn stops_the_ui_when_the_deployment_fails_after_it_started() {
     assert!(err.contains("holo stopped the UI"), "{err}");
     assert!(fx.docker_log().contains("stop abc123"));
     assert_eq!(fx.local(), None);
+}
+
+#[test]
+fn stops_the_ui_and_restores_labels_when_interrupted_during_verification() {
+    let fx = Fixture::new();
+    let original = "services:\n  dockflare:\n    labels:\n      dockflare.enable: 'false'\n";
+    fx.write("stack/dockflare/compose.local.yml", original);
+    fx.write("interrupt-probe", "");
+    let output = fx
+        .access(&["--yes"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .code(143);
+    let err = stderr(output.get_output());
+    assert!(err.contains("interrupted by SIGTERM"), "{err}");
+    assert!(err.contains("holo stopped the UI (dockflare)"), "{err}");
+    assert!(
+        err.contains("restored") && err.contains("compose.local.yml"),
+        "{err}"
+    );
+    assert!(!err.contains("verified:"), "{err}");
+    assert!(fx.docker_log().contains("stop abc123"));
+    assert!(!fx.path("running").exists());
+    assert_eq!(fx.local().as_deref(), Some(original));
+}
+
+#[test]
+fn restores_files_without_stopping_the_ui_when_interrupted_before_deployment() {
+    let fx = Fixture::new();
+    fx.server.with(|cf| {
+        cf.account_apps
+            .push(app("wild", "*.example.com", &["idp-1"], &[EMAIL]));
+    });
+    let original = "# old generated file\n";
+    fx.write("stack/.compose.auto.yml", original);
+    fx.write("interrupt-config", "");
+    let output = fx
+        .access(&["--yes"])
+        .timeout(Duration::from_secs(10))
+        .assert()
+        .code(129);
+    let err = stderr(output.get_output());
+    assert!(err.contains("interrupted by SIGHUP"), "{err}");
+    assert!(err.contains("holo started nothing"), "{err}");
+    let log = fx.docker_log();
+    assert!(!log.contains(" up -d") && !log.contains("stop"), "{log}");
+    assert_eq!(fx.local(), None);
+    assert_eq!(
+        fs::read_to_string(fx.path("stack/.compose.auto.yml")).unwrap(),
+        original
+    );
+    assert!(!fx.path("stack/.compose.auto.labels.yml").exists());
+    assert_eq!(fx.server.posts(), Vec::<Value>::new());
 }
 
 #[test]

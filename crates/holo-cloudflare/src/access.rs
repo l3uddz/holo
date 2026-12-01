@@ -377,7 +377,11 @@ fn rules(item: &Value, key: &str) -> Vec<Rule> {
 }
 
 fn parse_rule(rule: &Value) -> Rule {
-    let Some((kind, body)) = rule.as_object().and_then(|map| map.iter().next()) else {
+    let Some((kind, body)) = rule
+        .as_object()
+        .filter(|map| map.len() == 1)
+        .and_then(|map| map.iter().next())
+    else {
         return Rule::Other(String::new());
     };
     match kind.as_str() {
@@ -579,6 +583,23 @@ mod tests {
         assert_eq!(odd.include, [Rule::Other(String::new())]);
         assert_eq!(odd.require, [Rule::Other(String::new())]);
         assert!(odd.excluded);
+    }
+
+    #[test]
+    fn reads_rules_with_multiple_keys_as_unknown() {
+        let policy = Policy::from_json(&json!({
+            "decision": "allow",
+            "include": [
+                {"email": {"email": "me@example.com"}, "everyone": {}},
+                {"everyone": {}, "group": {"id": "g"}}
+            ],
+            "require": [{"login_method": {"id": "idp-1"}, "unknown": {}}]
+        }));
+        assert_eq!(
+            policy.include,
+            [Rule::Other(String::new()), Rule::Other(String::new())]
+        );
+        assert_eq!(policy.require, [Rule::Other(String::new())]);
     }
 
     #[test]

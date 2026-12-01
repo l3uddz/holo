@@ -220,6 +220,8 @@ holo SHALL list the Access applications of the account and of the zone, each onc
 
 holo SHALL read the policies of each covering application from that application's policy list, with each policy's decision, its precedence when given, and its `include`, `exclude` and `require` rules. Every rule SHALL be read as an `email` rule with one address, an `everyone` rule, a `login_method` rule with one provider ID, or a rule of another kind.
 
+holo SHALL read a rule object with more than one key as a rule of another kind.
+
 #### Scenario: Reusable policy
 
 - **GIVEN** the application for `*.example.com` uses a reusable policy that includes `everyone`
@@ -571,6 +573,16 @@ The error SHALL give the cause and each step's result, and say the UI is stopped
 - **WHEN** a check fails
 - **THEN** holo leaves the file as it is, and the error says that it did not restore it
 
+### Requirement: Deployment interruption
+
+If holo receives SIGINT, SIGTERM, or SIGHUP during deployment or verification, it SHALL run the same cleanup as for a failed run and exit with 128 plus the signal number. A second signal SHALL end the run immediately.
+
+#### Scenario: Interruption while waiting for verification
+
+- **GIVEN** holo deployed the stack and is waiting for the login or application check
+- **WHEN** holo receives SIGTERM
+- **THEN** holo stops waiting, stops the container, restores `compose.local.yml`, reports both cleanup results, and exits with 143
+
 ### Requirement: Check only
 
 With `--check`, holo SHALL run only the read-only checks and log the changes it would make. When the local labels already are the ones it would write, with the route on, it SHALL also run the login and application checks. The route is on unless `compose.local.yml` sets `dockflare.enable` to `false`; another value than `true` or `false` SHALL be an error. It SHALL log `verified` only when they pass, else `not verified`. It SHALL change nothing, and exit 0 when every check it ran passes.
@@ -733,6 +745,8 @@ An application for the hostname SHALL offer only chosen login methods when its `
 ### Requirement: Generated files after a failed check
 
 When a check before the deployment fails, holo SHALL put back the stack's generated files under the hidden and former names as they were before the checks, and remove each one it created. It SHALL do this before it restores `compose.local.yml`.
+
+If holo receives SIGINT, SIGTERM, or SIGHUP during these checks, it SHALL restore the files in the same order, leave the containers alone, and exit with 128 plus the signal number. A wildcard Access application that holo already created stays in place.
 
 #### Scenario: A failed check puts back the generated files
 
