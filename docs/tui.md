@@ -236,6 +236,7 @@ The screen shows the full command and asks before it runs one of these:
 - `holo plugin rm`.
 - `holo env unset`.
 - `holo backup create` and `holo restore`, without `--dry-run`.
+- `holo backup upload` and `holo backup schedule off`.
 - `holo update`, without `--check`.
 
 Press `y` to run the command. Press `n`, Esc, or Ctrl-C to cancel. Enter

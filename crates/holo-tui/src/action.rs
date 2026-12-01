@@ -35,6 +35,8 @@ const CONFIRM_COMMANDS: &[&str] = &[
     "stack rm",
     "plugin rm",
     "env unset",
+    "backup upload",
+    "backup schedule off",
 ];
 
 const UPDATE: &str = "update";
@@ -140,6 +142,13 @@ mod tests {
             ("docker access", &["--yes"], Terminal, false),
             ("backup create", &[], Terminal, true),
             ("backup create", &["--dry-run"], Terminal, false),
+            ("backup upload", &[], Terminal, true),
+            ("backup download", &[], Terminal, false),
+            ("backup ls", &["--remote"], Pane, false),
+            ("backup schedule daily", &["--at=02:30"], Terminal, false),
+            ("backup schedule weekly", &["--day=sat"], Terminal, false),
+            ("backup schedule off", &[], Terminal, true),
+            ("backup schedule show", &[], Terminal, false),
             ("restore", &[], Terminal, true),
             ("restore", &["--dry-run"], Terminal, false),
             ("update", &[], Restart, true),

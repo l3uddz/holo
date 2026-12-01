@@ -372,6 +372,7 @@ pub(crate) mod tests {
         let stacks = |name| Command::new(name).arg(Arg::new("stacks").action(ArgAction::Append));
         let service = |name| Command::new(name).arg(Arg::new("service").required(true));
         let flag = |name, long| Arg::new(name).long(long).action(ArgAction::SetTrue);
+        let at = || Arg::new("at").long("at").default_value("03:00");
         let mut cli = Command::new("holo")
             .version("1.2.3")
             .arg(
@@ -421,11 +422,41 @@ pub(crate) mod tests {
             )
             .subcommand(Command::new("update").arg(flag("check", "check")))
             .subcommand(
-                Command::new("backup").subcommand(
-                    Command::new("create")
-                        .arg(Arg::new("addresses").action(ArgAction::Append))
-                        .arg(flag("dry_run", "dry-run")),
-                ),
+                Command::new("backup")
+                    .subcommand(
+                        Command::new("create")
+                            .arg(Arg::new("addresses").action(ArgAction::Append))
+                            .arg(flag("dry_run", "dry-run")),
+                    )
+                    .subcommand(
+                        Command::new("ls")
+                            .arg(flag("remote", "remote"))
+                            .arg(Arg::new("host").long("host").requires("remote")),
+                    )
+                    .subcommand(Command::new("upload"))
+                    .subcommand(
+                        Command::new("download")
+                            .arg(Arg::new("run").required(true))
+                            .arg(Arg::new("host").long("host")),
+                    )
+                    .subcommand(
+                        Command::new("schedule")
+                            .subcommand(Command::new("daily").arg(at()))
+                            .subcommand(
+                                Command::new("weekly")
+                                    .arg(
+                                        Arg::new("day")
+                                            .long("day")
+                                            .value_parser([
+                                                "mon", "tue", "wed", "thu", "fri", "sat", "sun",
+                                            ])
+                                            .default_value("sun"),
+                                    )
+                                    .arg(at()),
+                            )
+                            .subcommand(Command::new("off"))
+                            .subcommand(Command::new("show")),
+                    ),
             )
             .subcommand(
                 Command::new("restore")
@@ -501,8 +532,11 @@ pub(crate) mod tests {
                 .map(|(_, entry)| entry.path.as_str())
                 .collect()
         };
-        // A whole word, the start of the path, any part, letters in order.
-        assert_eq!(paths("up"), ["docker up", "update", "backup create"]);
+        // A whole word, the start of the path, the start of a word, any part.
+        assert_eq!(
+            paths("up")[..4],
+            ["docker up", "update", "backup upload", "backup create"]
+        );
         assert_eq!(paths("docker up")[0], "docker up");
         assert_eq!(paths("en")[..2], ["env set", "docker enable"]);
         // No query, or equal matches, keep the catalog's order.
@@ -513,6 +547,30 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(paths(""), all);
         assert_eq!(paths("docker")[..2], ["docker config", "docker up"]);
+    }
+
+    #[test]
+    fn backup_palette_finds_remote_and_schedule_commands_with_their_fields() {
+        let catalog = fixture();
+        for (path, fields) in [
+            ("backup ls", &["--remote", "--host"][..]),
+            ("backup upload", &[]),
+            ("backup download", &["run", "--host"]),
+            ("backup schedule daily", &["--at"]),
+            ("backup schedule weekly", &["--day", "--at"]),
+            ("backup schedule off", &[]),
+            ("backup schedule show", &[]),
+        ] {
+            let (_, entry) = catalog.matching(path).next().unwrap();
+            assert_eq!(entry.path, path);
+            let names: Vec<_> = entry
+                .fields
+                .iter()
+                .filter(|field| !matches!(field.id.as_str(), "verbose" | "quiet"))
+                .map(Field::name)
+                .collect();
+            assert_eq!(names, fields, "{path}");
+        }
     }
 
     #[test]
