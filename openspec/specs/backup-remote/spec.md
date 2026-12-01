@@ -172,18 +172,22 @@ After the copy of `manifest.toml`, holo SHALL list the remote run folder again. 
 
 ### Requirement: Upload output
 
-holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` after it. holo SHALL use `--use-json-log` for every rclone command. By default, holo SHALL omit messages from successful commands and expected exit-3 listings. On failure it SHALL report the last error message or, if none, the last message of any level. With `-v` it SHALL show each message as a live detail line. A line that cannot be read as a JSON log SHALL count as plain text.
+holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` after it. holo SHALL use `--use-json-log` for every rclone command. By default, holo SHALL omit messages from successful commands and expected exit-3 listings. With `-v` it SHALL show each message as a live detail line. A line that cannot be read as a JSON log SHALL count as plain text.
 
 #### Scenario: Upload lines
 
 - **WHEN** holo uploads the run `20261201T030000Z`
 - **THEN** stderr shows `→ uploading 20261201T030000Z` and then `✓ uploaded 20261201T030000Z`
 
+### Requirement: rclone failure message
+
+When an rclone command fails, holo SHALL report the first error message, which names the cause, and point to `-v` when rclone logged other errors. Without an error message, it SHALL report the last message of any level.
+
 #### Scenario: A failed rclone command
 
-- **GIVEN** rclone logs several errors and then a notice
+- **GIVEN** rclone logs a failed folder creation, then a failed `chtimes` on that folder, then a notice
 - **WHEN** the copy fails
-- **THEN** the warning includes the last error's message
+- **THEN** the warning includes the folder creation error and says to run with `-v` to see every rclone message
 
 ### Requirement: Upload what is missing
 

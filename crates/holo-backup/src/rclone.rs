@@ -154,8 +154,13 @@ fn quiet_output(command: &mut Command) -> Result<Output> {
 fn read_stdout(operation: &str, output: Output) -> Result<String> {
     let status = output.status;
     if !status.success() {
-        if let Some(message) = output.diagnostics.last_error.or(output.diagnostics.last) {
-            bail!("rclone {operation} failed ({status}): {message}");
+        let more = if output.diagnostics.more_errors {
+            "; run with -v to see every rclone message"
+        } else {
+            ""
+        };
+        if let Some(message) = output.diagnostics.first_error.or(output.diagnostics.last) {
+            bail!("rclone {operation} failed ({status}): {message}{more}");
         }
         bail!("rclone {operation} failed ({status})");
     }
@@ -202,10 +207,20 @@ fn collect(
 #[derive(Default)]
 struct Diagnostics {
     last: Option<String>,
-    last_error: Option<String>,
+    // rclone logs follow-on errors after the cause, such as a failed
+    // chtimes after a failed mkdir, so the first error names the cause.
+    first_error: Option<String>,
+    more_errors: bool,
 }
 
 impl Diagnostics {
+    fn record_error(&mut self, message: &str) {
+        match &self.first_error {
+            None => self.first_error = Some(message.to_owned()),
+            Some(first) => self.more_errors |= !message.contains(first.as_str()),
+        }
+    }
+
     fn message(&mut self, line: &[u8], progress: Option<&Progress>) -> Option<String> {
         if let Ok(log) = serde_json::from_slice::<Value>(line) {
             if log["stats"].is_object() {
@@ -216,7 +231,7 @@ impl Diagnostics {
             }
             if let (Some(level), Some(message)) = (log["level"].as_str(), log["msg"].as_str()) {
                 if level == "error" {
-                    self.last_error = Some(message.to_owned());
+                    self.record_error(message);
                 }
                 return Some(message.to_owned());
             }
@@ -314,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn quiet_list_prefers_the_last_error_but_can_fall_back_to_plain_text() {
+    fn quiet_list_prefers_the_first_error_but_can_fall_back_to_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("rclone");
         std::fs::write(
@@ -331,7 +346,8 @@ exit 7
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        for (logs, last) in [("errors", "last error"), ("notice", "plain diagnostic")] {
+        let first = "first error; run with -v to see every rclone message";
+        for (logs, last) in [("errors", first), ("notice", "plain diagnostic")] {
             let mut command = command(&script, "lsjson", "NOTICE");
             let error = read_stdout("lsjson", quiet_output(command.arg(logs)).unwrap())
                 .unwrap_err()
