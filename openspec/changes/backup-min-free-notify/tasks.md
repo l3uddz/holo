@@ -24,7 +24,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
   - a failed test message that only warns;
   - a long host name cut in the title;
   - no secret in stdout or stderr at `-vv`, or in the service file. Commit: `feat(backup): send Pushover notifications for scheduled backups`.
-- [ ] 2.3 Docs:
+- [x] 2.3 Docs:
   - `docs/backup.md`: a section on notifications, covering setup with `holo env set` and `holo config set backup_notify pushover`, that the credentials, like every `holo env` value, sit in `env.toml`, go into the config archive and reach stacks and plugins, what each message holds, that a scheduled skip shows as `failed` in `schedule show` and `skipped` in Pushover, and "If something goes wrong".
   - `docs/upgrade-notes.md`: setting the schedule again.
   - AGENTS.md: `notify.rs`, and `HOLO_PUSHOVER_API` in the debug-only variables and in the secrets rules.
@@ -33,4 +33,4 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 3. Checks
 
-- [ ] 3.1 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
+- [x] 3.1 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
