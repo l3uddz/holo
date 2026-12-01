@@ -193,8 +193,8 @@ impl<'a> Deployment<'a> {
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         let before = self.generated_files()?;
-        self.generate()?;
-        let prepared = self.prepare_host(&before)?;
+        let summary = self.generate(false)?;
+        let prepared = self.prepare_host(&before, &summary)?;
         self.ensure_networks(&prepared.wired.networks)?;
         let mut records = self.start_dns(prepared.inspected.as_ref());
         self.login(&dotenv)?;
@@ -226,10 +226,12 @@ impl<'a> Deployment<'a> {
     }
 
     /// Generates the Compose file and removes the stack's containers. The
-    /// network is kept, since other stacks may use it.
+    /// network is kept, since other stacks may use it. The files only let
+    /// Compose find the stack's containers, so the generate line is a debug
+    /// line here.
     pub(crate) fn down(&self) -> Result<()> {
         let before = self.generated_files()?;
-        self.generate()?;
+        self.generate(false)?;
         self.check_project_on_down(&before)?;
         let records = self.dns_for_down();
 
@@ -289,7 +291,7 @@ impl<'a> Deployment<'a> {
     /// Generates the files and returns the configuration `up` would use,
     /// tunnel routes included. It may hold secrets, so it is never shown.
     pub(crate) fn resolved(&self) -> Result<Value> {
-        self.generate()?;
+        self.generate(false)?;
         let first = self.inspect()?;
         if self.wire_ingress(&first)?.is_empty() {
             return Ok(first);
@@ -332,7 +334,7 @@ impl<'a> Deployment<'a> {
     pub(crate) fn config(&self) -> Result<()> {
         self.warn_about_duplicates()?;
         self.check_env_file();
-        self.generate()?;
+        self.generate(true)?;
 
         step!("validating configuration");
         self.compose(["config", "--quiet"])?;
@@ -347,7 +349,10 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    fn generate(&self) -> Result<()> {
+    /// Writes the generated files and returns the generate line. With
+    /// `announce`, it logs the line as a finished step at once; otherwise
+    /// as a debug line, and the caller may [`Self::announce`] it later.
+    fn generate(&self, announce: bool) -> Result<String> {
         // A stale ingress file would feed holo's own labels back to it.
         ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
@@ -357,10 +362,10 @@ impl<'a> Deployment<'a> {
             self.network,
             included.len()
         );
-        if self.quiet {
-            debug!("{summary}");
+        if announce {
+            self.announce(&summary);
         } else {
-            done!("{summary}");
+            debug!("{summary}");
         }
         for service in included {
             let local = if service.local_path().is_some() {
@@ -370,7 +375,17 @@ impl<'a> Deployment<'a> {
             };
             debug!("  include {}{local}", service.id());
         }
-        self.label_services()
+        self.label_services()?;
+        Ok(summary)
+    }
+
+    /// Logs the generate line `summary` as a finished step, unless quiet.
+    fn announce(&self, summary: &str) {
+        if self.quiet {
+            debug!("{summary}");
+        } else {
+            done!("{summary}");
+        }
     }
 
     /// Regenerates the labels file from the services Compose resolves.
@@ -473,7 +488,10 @@ impl<'a> Deployment<'a> {
     /// warns, so a stack without bind mounts still deploys, without routes;
     /// another folder in the project, a conflicting network or a path that
     /// cannot be created is an error.
-    fn prepare_host(&self, before: &Snapshot) -> Result<Prepared> {
+    ///
+    /// It logs the generate line `summary` only once the project check
+    /// passes or is skipped, since a refusal puts the files back.
+    fn prepare_host(&self, before: &Snapshot, summary: &str) -> Result<Prepared> {
         let read = self.inspect().and_then(|config| {
             let project = compose::project_name(&config)?;
             Ok((config, project))
@@ -481,6 +499,7 @@ impl<'a> Deployment<'a> {
         let (config, project) = match read {
             Ok(read) => read,
             Err(err) => {
+                self.announce(summary);
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
                     self.name
@@ -492,6 +511,7 @@ impl<'a> Deployment<'a> {
             }
         };
         self.check_project_keeping(&project, before)?;
+        self.announce(summary);
         compose::check_default_network(&config)?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
