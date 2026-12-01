@@ -1039,6 +1039,17 @@ fn check_stop_order(log: &str) {
     assert!(archive < start_provider && start_provider < start_dependent);
 }
 
+fn check_stops_under_step(stderr: &str, kept: usize) {
+    // The stops and starts are details of the app's archiving step.
+    let announced = stderr.find("→ archiving alpha (stopped)").unwrap();
+    let archived = stderr.find("✓ archived alpha").unwrap();
+    assert!(announced < kept, "{stderr}");
+    assert!(
+        stderr.find("starting dependent").unwrap() < archived,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     let fx = stop_fixture();
@@ -1057,6 +1068,7 @@ fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
     assert!(kept < stop && stop < stderr.find("stopping provider").unwrap());
     let start = stderr.find("starting provider").unwrap();
     assert!(start < stderr.find("starting dependent").unwrap());
+    check_stops_under_step(&stderr, kept);
     assert!(!stderr.contains(" aa"), "{stderr}");
     let log = fx.log();
     check_stop_order(&log);
