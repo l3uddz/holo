@@ -220,6 +220,8 @@ holo SHALL list the Access applications of the account and of the zone, each onc
 
 holo SHALL read the policies of each covering application from that application's policy list, with each policy's decision, its precedence when given, and its `include`, `exclude` and `require` rules. Every rule SHALL be read as an `email` rule with one address, an `everyone` rule, a `login_method` rule with one provider ID, or a rule of another kind.
 
+holo SHALL read a rule object with more than one key as a rule of another kind.
+
 #### Scenario: Reusable policy
 
 - **GIVEN** the application for `*.example.com` uses a reusable policy that includes `everyone`
