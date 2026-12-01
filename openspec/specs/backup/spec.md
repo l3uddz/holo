@@ -133,7 +133,7 @@ After the apps, even after failure or interruption, holo SHALL run `btrfs proper
 
 ### Requirement: App on its own subvolume
 
-When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path.
+When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path. If an exclusion matches that folder, holo SHALL instead archive the folder empty and continue backing up the app.
 
 #### Scenario: App folder is a subvolume
 

@@ -129,9 +129,12 @@ See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-op
 
 When the host supports snapshots, holo makes one read-only snapshot, and
 uses it for the apps that it contains. Apps on separate mounts or
-subvolumes use the stop-per-app mode. A deeper subvolume inside a snapshot
-app fails that app. If holo cannot use a snapshot, it reports the reason and
-stops containers for each app.
+subvolumes use the stop-per-app mode. To back up an app with a subvolume
+deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
+holo saves the excluded folder empty. If the snapshot shows an empty
+subvolume folder that you have not excluded, holo fails that app and names
+the folder. If holo cannot use a snapshot, it reports the reason and stops
+containers for each app.
 
 Before backup and restore, holo removes stale snapshots in `data_dir`. It
 stops if that cleanup fails. A dry run reports stale snapshots and leaves

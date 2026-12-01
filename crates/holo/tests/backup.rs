@@ -1851,6 +1851,30 @@ fn an_empty_subvolume_placeholder_fails_only_its_app() {
 }
 
 #[test]
+fn an_excluded_subvolume_placeholder_is_archived_empty() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::create_dir(fx.path("data/alpha/placeholder")).unwrap();
+    fx.create()
+        .args(["--exclude", "/placeholder/"])
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DOCKER_PLACEHOLDER", "alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (snapshot)"));
+    let mut archived = members(&fx.run().join("apps/alpha.tar.zst"));
+    archived.sort();
+    assert_eq!(
+        archived,
+        [
+            PathBuf::from("."),
+            PathBuf::from("data"),
+            PathBuf::from("placeholder")
+        ]
+    );
+}
+
+#[test]
 fn nested_mounts_are_archived_empty_and_refused_on_restore() {
     let fx = stop_fixture();
     fx.write("data/alpha/cache/other-filesystem", "do not archive");
