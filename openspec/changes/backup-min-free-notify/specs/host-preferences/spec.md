@@ -26,7 +26,7 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup
 
 ### Requirement: Minimum free space preference
 
-`backup_min_free` (`HOLO_BACKUP_MIN_FREE`) SHALL have no default. It SHALL take a whole number of bytes, or a whole number followed by `K`, `M`, `G` or `T`, each with an optional `iB`, in binary units. holo SHALL refuse any other value and name the accepted forms.
+`backup_min_free` (`HOLO_BACKUP_MIN_FREE`) SHALL have no default. It SHALL take a whole number of bytes, or a whole number followed by `K`, `M`, `G` or `T`, each with an optional `iB`, in binary units, up to the largest 64-bit byte count. `0` SHALL mean no minimum. holo SHALL refuse any other value and name the accepted forms.
 
 #### Scenario: Size with a unit
 
@@ -35,7 +35,7 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup
 
 #### Scenario: Invalid size
 
-- **WHEN** the user runs `holo config set backup_min_free lots` or `holo config set backup_min_free 1.5G`
+- **WHEN** the user runs `holo config set backup_min_free lots`, `1.5G` or `16777216T`
 - **THEN** holo fails, names the accepted forms, and changes no file
 
 ### Requirement: Notification preference

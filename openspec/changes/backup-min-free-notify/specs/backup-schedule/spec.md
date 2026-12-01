@@ -53,7 +53,7 @@ When `backup_notify` is set and the service file's command lacks `--scheduled`, 
 
 ### Requirement: Scheduled notifications
 
-When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, holo SHALL send a Pushover message when the run starts and another when it ends. It SHALL read the credentials from the `holo env` variables `PUSHOVER_APP_TOKEN` and `PUSHOVER_USER_KEY`. A `holo backup create` without `--scheduled` SHALL send no message.
+When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, holo SHALL send a start message once the apps are resolved, and exactly one end message on every later exit path. A failure before that point SHALL send one failure message only. holo SHALL read `PUSHOVER_APP_TOKEN` and `PUSHOVER_USER_KEY` as stored with `holo env set`. A run without `--scheduled` SHALL send none.
 
 #### Scenario: Manual run
 
@@ -67,9 +67,21 @@ When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, ho
 - **WHEN** the timer runs `holo backup create --scheduled` on the host `server1`
 - **THEN** Pushover receives `Backup started on server1`, and then `Backup finished on server1` with the summary
 
+#### Scenario: Lock held
+
+- **GIVEN** `backup_notify` is `pushover`, and `holo restore` holds the backup lock
+- **WHEN** the timer runs `holo backup create --scheduled`
+- **THEN** Pushover receives only `Backup failed on <host>`, which says that another backup command holds the lock, and holo exits with 1
+
+#### Scenario: Interrupted during the upload
+
+- **GIVEN** a scheduled run that has saved its run and is uploading it
+- **WHEN** systemd stops the service with SIGTERM
+- **THEN** holo cleans up, Pushover receives `Backup interrupted on <host>`, which says that the run was saved, and holo exits with 143
+
 ### Requirement: Notification messages
 
-The start message SHALL name the run and the apps. The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `interrupted on <host>`. It SHALL give the run and its duration, the apps and the run size, the failed apps, the upload result, the runs removed, and the free space of `backup_dir`. holo SHALL cut a body over 1,024 characters and end it with `…`. Failed, skipped and interrupted messages SHALL use priority 1, and the others 0.
+The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `interrupted on <host>`, and give the run and its duration, the apps with sizes, failed apps by category, this run's upload, the runs deleted, and the free space. holo SHALL cut a title to 250 and a body to 1,024 characters, counting the closing `…`. Failed, skipped and interrupted messages SHALL use priority 1, others 0.
 
 #### Scenario: Failed app
 
@@ -81,7 +93,13 @@ The start message SHALL name the run and the apps. The end message SHALL be titl
 
 - **GIVEN** a scheduled run that `backup_min_free` skips
 - **WHEN** holo skips it
-- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the three sizes
+- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the free space, the estimate, the space left and the minimum, while `holo backup schedule show` shows the last run as `failed`
+
+#### Scenario: Older upload failed
+
+- **GIVEN** a scheduled run uploads its own run, and an older run still fails to upload
+- **WHEN** the run ends
+- **THEN** the end message says this run was uploaded and that 1 older run is not on the remote yet
 
 ### Requirement: Notification failures
 
@@ -95,7 +113,7 @@ A notification that holo cannot send SHALL only cause a warning that names neith
 
 ### Requirement: Notification secrets
 
-holo SHALL send the token and the user key only in the body of a POST to `https://api.pushover.net`, without following redirects. They SHALL never appear in a URL, a log line, an error, or a file that holo writes.
+For notifications, holo SHALL send the token and the user key only in the body of a POST to `https://api.pushover.net`, without a redirect. They SHALL never appear in a URL, a log line at any level, an error, or the service file. Their storage, archive and export SHALL work as for every `holo env` variable.
 
 #### Scenario: Redirect
 
@@ -105,10 +123,10 @@ holo SHALL send the token and the user key only in the body of a POST to `https:
 
 ### Requirement: Test notification
 
-When `backup_notify` is set, `holo backup schedule daily` and `weekly` SHALL send a test message before they change any file. When the test fails, the command SHALL fail with the reason and change no file.
+When `backup_notify` is set, `holo backup schedule daily` and `weekly` SHALL send a test message after they install the timer. When the test fails, holo SHALL warn with the reason, and the schedule SHALL stay installed.
 
 #### Scenario: Wrong token
 
 - **GIVEN** `backup_notify` is `pushover` and `PUSHOVER_APP_TOKEN` is wrong
 - **WHEN** the user runs `holo backup schedule daily`
-- **THEN** holo fails, says that the test notification failed, and the old schedule stays as it was
+- **THEN** the timer is installed, holo warns that the test notification failed, and exits with 0
