@@ -1,9 +1,10 @@
 # Terminal UI
 
 This page helps you see the stacks of a host on one screen, and run holo
-commands from it with `holo tui`.
+commands from it with `holo tui`. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
 
-The terminal UI shows the registered stacks, their services and the state
+The terminal UI shows the registered stacks, their services, and the state
 of their containers. You can start and stop a stack, turn a service on or
 off, and run any holo command from a list. It runs the same `holo`
 commands that you type in a shell, so they do the same things.
@@ -17,33 +18,34 @@ holo tui
 Run it in a terminal that has at least 60 columns and 16 rows. Both the
 input and the output of holo must be a terminal, so you cannot pipe it.
 Press `q` to close the screen. holo puts your terminal back as it was.
-While the command list or a form is open, `q` is text that you type. Then
-press Esc to close it first, or press Ctrl-C to close the screen.
+While the command list or a form is open, `q` types the letter `q` instead
+of closing. Press Esc to close the overlay first, or press Ctrl-C to close
+the screen.
 
 ## What the screen shows
 
-The screen has a header, three panes and a footer:
+The screen has a header, three panes, and a footer:
 
-- The header shows the version of holo, and the number of stacks, services
+- The header shows the version of holo, and the number of stacks, services,
   and running containers.
 - The Stacks pane lists the registered stacks, in the order of
   `holo docker ls`. Next to each stack is its number of running and total
   containers, such as `2/3`, or `–` when it has none. A disabled stack is
   dim and shows `disabled`. A stack whose folder is gone shows `missing`,
   and one that holo cannot read shows `unreadable`.
-- The services pane shows the stack's name and folder in its title, and one
-  row for each service, in name order. The columns are:
+- The services pane shows the name and folder of the stack in its title,
+  and one row for each service in name order. The columns are:
   - SERVICE: the name.
   - ENABLED: `enabled` or `disabled`, and `local` when the service has a
     `compose.local.yml`.
   - CONTAINER: the state, such as `● running`, `● healthy`, `● unhealthy`,
-    `○ exited` or `– none`. When a service has more than one container, the
+    `○ exited`, or `– none`. When a service has more than one container, the
     row shows the worst state and the count, such as `● running ×2`.
   - ROUTE: the kind and the hostname of the route, when it has one. See
     [Routes](routes.md).
   - TEMPLATE: for a managed template file, the template and its version.
     `→ v6` means that `holo update` has a newer version. `edited` means
-    that the file was changed by hand. See
+    that somebody edited the file by hand. See
     [Managed template files](services.md#managed-template-files).
 - The Output pane shows the output of the last command that ran in it.
 - The footer lists the main keys, or a hint.
@@ -51,8 +53,9 @@ The screen has a header, three panes and a footer:
 A dim row with no ENABLED value is a helper container, such as a database
 that a service starts. It has no folder of its own.
 
-If the terminal is narrower than 100 columns, the TEMPLATE column is hidden.
-If it is narrower than 80 columns, the ROUTE column is also hidden.
+If the terminal is narrower than 100 columns, holo hides the TEMPLATE
+column. If the terminal is narrower than 80 columns, holo hides the ROUTE
+column too.
 
 The screen reads the files again and asks Docker for the containers every
 three seconds. It also does this after each command, and when you press
@@ -76,7 +79,7 @@ help.
 | PgUp, PgDn | Scroll the Output pane, from any pane |
 | `r` | Refresh now |
 | Space | Turn the selected service on or off |
-| `c` | Check the selected stack: `holo docker config <stack>` |
+| `c` | Make sure that the selected stack is valid: `holo docker config <stack>` |
 | `u` | Start the selected stack: `holo docker up <stack>` |
 | `d` | Stop the selected stack: `holo docker down <stack>` |
 | `v` | Look for updates: `holo update --check` |
@@ -90,21 +93,19 @@ Space works in the services pane, on a row that has a folder. It runs
 `holo docker enable <stack>/<service>` for a disabled one. Like these
 commands, it changes no container. Press `u` to apply the change.
 
-`c`, `u` and `d` act on the stack that is selected in the Stacks pane. They
+`c`, `u`, and `d` act on the stack that is selected in the Stacks pane. They
 work while the Stacks pane or the services pane has the focus.
 
 ## Run a command from the list
 
 Press `:` to open the command list. It holds every holo command except
 `help` and `tui`, such as `docker up` or `backup verify`, with a short
-summary. It also holds
-`run a plugin`.
+summary. It also holds `run a plugin`.
 
 1. Type some letters of the command. The list keeps the commands whose
    path contains these letters in the same order, such as `dup` for
    `docker up`.
-2. Use ↑ and ↓ to select a command, and press Enter. The form of the
-   command opens.
+2. Select a command with ↑ and ↓. Press Enter to open its form.
 3. Fill in the fields. Then press Enter to run the command.
 
 Press Esc to go back from the form to the list, and Esc again to close the
@@ -112,15 +113,15 @@ list.
 
 ### The form
 
-The form shows the usage of the command, one field for each argument and
-option, the help of the selected field, and the full command as it will
+The form shows the command usage, one field for each argument and flag, and
+the help for the selected field. It also shows the full command that will
 run.
 
 - A field with `*` is required. You cannot run the command until it has a
   value.
 - An empty field shows its default value, if it has one.
 - Use ↑ and ↓, or Tab and Shift-Tab, to move between fields.
-- Press Space to turn an on or off option on or off.
+- Press Space to turn a flag on or off.
 - Press ← or → to change a choice, or the count of `--verbose` and
   `--quiet`.
 - Press Ctrl-U to clear a text field.
@@ -131,11 +132,11 @@ gets the selected stack. A command that acts on a service gets
 `holo docker new` gets `<stack>/`, so you type only the name. The forms of
 `holo backup` and `holo restore` start empty.
 
-The text of a field that takes one value stays one argument, also when it
+The text of a field that takes one value stays one argument, even when it
 has spaces. A field that takes more than one value splits at spaces.
 
 To run a plugin, select `run a plugin`, and type the name and the
-arguments. The name can contain only letters, digits, `-` and `_`, and
+arguments. The name can contain only letters, digits, `-`, and `_`, and
 cannot be the name of a built-in command. See [Plugins](plugins.md).
 
 ## Where a command runs
@@ -145,10 +146,10 @@ itself.
 
 These commands run in the Output pane:
 
-- `holo config`: `list`, `get`, `set`, `unset` and `path`.
-- `holo env`: `list`, `unset` and `path`.
+- `holo config`: `list`, `get`, `set`, `unset`, and `path`.
+- `holo env`: `list`, `unset`, and `path`.
 - `holo stack`: every command.
-- `holo docker`: `up`, `down`, `config`, `ls`, `enable`, `disable` and
+- `holo docker`: `up`, `down`, `config`, `ls`, `enable`, `disable`, and
   `new`.
 - `holo backup`: `ls` and `verify`.
 - `holo plugin`: every command.
@@ -156,33 +157,33 @@ These commands run in the Output pane:
 
 The pane clears, and its title shows the command. It shows the output as
 the command writes it, and keeps the last 2,000 lines. When the command
-ends, the title shows `done`, `failed (exit <code>)` or `interrupted`. If
+ends, the title shows `done`, `failed (exit <code>)`, or `interrupted`. If
 holo cannot start the command, the title shows `failed to start`. These
 commands cannot read from the keyboard.
 
 Every other command runs in the terminal itself, with your keyboard. Only
-the commands in the list above run in the Output pane. So a command that
-asks you something, opens an editor or prints a secret always gets the
-terminal. These are, for example, `holo env get`, `holo env set`,
+the commands in the list above run in the Output pane. A command that asks
+you something, opens an editor, or prints a secret always gets the
+terminal. Examples are `holo env get`, `holo env set`,
 `holo docker override`, `holo docker access`, `holo backup create`,
-`holo restore`, `holo update` and every plugin. `holo backup create` runs
+`holo restore`, `holo update`, and every plugin. `holo backup create` runs
 in the terminal, so that a second Ctrl-C cannot kill it while it starts
 the containers that it stopped.
 
 The screen closes, and the terminal shows the command, its output, and
-then `✓ done`, `✗ interrupted` or `✗ failed (exit <code>)`. Press Enter to
+then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. Press Enter to
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
 When `holo update` without `--check` ends with `✓ done`, Enter starts
-`holo tui` again from the same path. After holo updated itself, this is
-the new holo, with its own command list.
+`holo tui` again from the same path. If holo updated itself, this starts
+the new holo with its own command list.
 
 ## Commands that ask first
 
 The screen shows the full command and asks before it runs one of these:
 
-- `holo docker up` and `holo docker down`, also from `u` and `d`.
+- `holo docker up` and `holo docker down`, including from `u` and `d`.
 - `holo stack rm`.
 - `holo plugin rm`.
 - `holo env unset`.
@@ -195,8 +196,8 @@ command. Use ↑ and ↓ to scroll a long command.
 
 ## Secrets
 
-The screen shows the same output as the command shows in a shell. So it
-shows a stored value of `holo env` only masked, and never the resolved
+The screen shows the same output as the command shows in a shell. It shows
+a key setting from `holo env` only masked, and never shows the resolved
 Compose configuration.
 
 - The form of `holo env set` has no value field. The command runs in the
@@ -207,10 +208,10 @@ Compose configuration.
   command opens `compose.local.yml` in your editor. To set a label or a
   variable with `--label` or `--env`, run the command in a shell. See
   [Change a service on one host](services.md#change-a-service-on-one-host-holo-docker-override).
-- The text that you type in a form shows in the form, in the question
-  before the command runs, and in the title of the Output pane. For a
-  command that runs in the terminal, holo also prints the full command
-  there. Do not put a secret in a form field.
+- Text that you type in a form appears in the form, in the question before
+  the command runs, and in the Output pane title. For a command that runs
+  in the terminal, holo prints the full command there too. Do not put a
+  secret in a form field.
 
 ## If something goes wrong
 
@@ -223,13 +224,13 @@ Compose configuration.
   containers. The screen still shows the stacks and services from their
   files, with the state `unknown` and `?` for the counts. Make sure that
   Docker runs, and that your user can use it.
-- If the header shows an error after the version, holo cannot read its configuration.
-  The screen keeps the last view. Fix the error, for example with
-  `holo config`, and the next refresh clears it.
+- If the header shows an error after the version, holo cannot read its
+  configuration. The screen keeps the last view. Fix the error, for example
+  with `holo config`, and the next refresh clears it.
 - If the footer says `Wait for the running action to finish.` or
   `An action is running. Press Ctrl-C to interrupt.`, a command still runs
   in the Output pane. Wait for it, or press Ctrl-C to interrupt it.
 - If a command does not stop after Ctrl-C, press Ctrl-C again. holo then
   stops the command and the programs that it started at once.
-- If `holo docker config` fails, the Output pane shows the message of
-  Compose under the step. See [Check a stack](deploy.md#check-a-stack).
+- If `holo docker config` fails, the Output pane shows the Compose error
+  under the step. See [Check a stack](deploy.md#check-a-stack).
