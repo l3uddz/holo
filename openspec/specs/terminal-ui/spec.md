@@ -136,6 +136,13 @@ The screen SHALL use named ANSI colors, with words or symbols for each state. It
 - **THEN** the template column is hidden
 - **AND** below 80 columns, the route column is also hidden
 
+#### Scenario: Service names in full
+
+- **GIVEN** the selected stack has the service `autoheal-socket-proxy`
+- **WHEN** the terminal is 120 columns wide
+- **THEN** the service column shows the whole name, and the route column keeps at least 20 columns
+- **AND** at narrower widths, the service column keeps at least its share of two fifths of the flexible width
+
 ### Requirement: Command palette
 
 The screen SHALL open a command palette with `:` while idle. It SHALL list every visible leaf command except `help` and `tui`, with its full command path and summary, plus a plugin entry.
