@@ -612,6 +612,37 @@ fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
 }
 
 #[cfg(target_os = "linux")]
+#[test]
+fn tui_shows_the_infra_helper_and_route_at_120_columns() {
+    let fx = Fixture::unregistered().with_bin("ingress");
+    fx.write("infra/dockflare/compose.yml", "services: {}\n");
+    fx.write("holo-check-12345/example/compose.yml", "services: {}\n");
+    fx.register("infra");
+    fx.register("holo-check-12345");
+    fx.write(
+        "controllers",
+        concat!(
+            "infra\tdockflare-socket-proxy\trunning\tUp (healthy)\t\t\t\t\n",
+            "infra\tdockflare\trunning\tUp (healthy)\t\t\ttrue\tdockflare.example.com\n",
+        ),
+    );
+
+    let (mut master, slave, mut tui) = start_tui_pty_with_stderr(&fx, false, 120, |_| {
+        fs::File::create(fx.path("tui-stderr")).unwrap().into()
+    });
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    let output = read_pty_until(&mut master, b"dockflare-socket-proxy", deadline);
+    let output = String::from_utf8_lossy(&output);
+    assert!(output.contains("tunnel dockflare.example.com"), "{output}");
+
+    master.write_all(b"q").unwrap();
+    read_pty_until(&mut master, b"\x1b[?1049l", deadline);
+    drop(slave);
+    let (success, stderr) = tui.finish(deadline);
+    assert!(success, "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
 const TUI_EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[cfg(target_os = "linux")]
@@ -634,7 +665,7 @@ fn tui_hangup_exits_in_a_dialog() {
     let fx = Fixture::new();
     // Lose stderr too, as when all three streams share an SSH terminal.
     let (mut master, _slave, mut tui) =
-        start_tui_pty_with_stderr(&fx, false, |slave| slave.try_clone().unwrap().into());
+        start_tui_pty_with_stderr(&fx, false, 80, |slave| slave.try_clone().unwrap().into());
     let deadline = Instant::now() + CHILD_TIMEOUT;
     read_pty_until(&mut master, b"SERVICE", deadline);
     master.write_all(b"?").unwrap();
@@ -764,7 +795,7 @@ impl Drop for PaneGroup {
 
 #[cfg(target_os = "linux")]
 fn start_tui_pty(fx: &Fixture, controlling: bool) -> (fs::File, fs::File, Running) {
-    start_tui_pty_with_stderr(fx, controlling, |_| {
+    start_tui_pty_with_stderr(fx, controlling, 80, |_| {
         fs::File::create(fx.path("tui-stderr")).unwrap().into()
     })
 }
@@ -773,6 +804,7 @@ fn start_tui_pty(fx: &Fixture, controlling: bool) -> (fs::File, fs::File, Runnin
 fn start_tui_pty_with_stderr(
     fx: &Fixture,
     controlling: bool,
+    width: u16,
     stderr: impl FnOnce(&fs::File) -> Stdio,
 ) -> (fs::File, fs::File, Running) {
     use rustix::fs::{OFlags, fcntl_setfl};
@@ -790,7 +822,7 @@ fn start_tui_pty_with_stderr(
         &slave,
         Winsize {
             ws_row: 24,
-            ws_col: 80,
+            ws_col: width,
             ws_xpixel: 0,
             ws_ypixel: 0,
         },

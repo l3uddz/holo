@@ -60,11 +60,15 @@ column too.
 When ROUTE is visible, SERVICE and ROUTE share space based on the longest
 text in each column, including the headings. SERVICE gets at least two
 fifths of that space if it needs it. Either column can use space the other
-does not need. When every template entry leaves room in TEMPLATE, SERVICE
-and ROUTE can also use that spare room, so at 120 columns the services of
-the `infra` stack show in full. When ROUTE is hidden, SERVICE fits the longest name if
-ENABLED and CONTAINER have room. If a name or route is too long for its
-column, holo ends the text with `…`.
+does not need. If they need more room, they can also use spare space from
+ENABLED, CONTAINER and TEMPLATE. The table takes only the space beyond the
+heading and the widest entry in each column.
+
+At 120 columns, the `infra` service names and a route like
+`tunnel dockflare.example.com` fit with the usual status text. A longer
+hostname or wider status text can leave too little room. When ROUTE is
+hidden, SERVICE fits the longest name if ENABLED and CONTAINER have room.
+If a name or route is too long for its column, holo ends the text with `…`.
 
 The screen reads the files again and asks Docker for the containers every
 three seconds. It also does this after each command, and when you press
