@@ -28,7 +28,7 @@ The actions use the normal holo log level. The UI never queries stored environme
 
 ## Layout at the minimum height
 
-At 16 or 17 rows there is room for the header, footer, and eight rows for the stack and service panes. The output pane uses the remaining six or seven rows. Both panes get at least eight rows from 18 rows onward.
+At 16 or 17 rows there is room for the header, footer, and eight rows for the stack and service panes. The output pane uses the remaining six or seven rows. Both panes get at least eight rows from 18 rows onward. Below the minimum size, quit and interrupt still work. The screen ignores keys for actions and overlays while it cannot show them.
 
 ## Migration
 

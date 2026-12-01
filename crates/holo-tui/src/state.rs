@@ -41,6 +41,8 @@ pub(crate) struct App {
     pub(crate) services: TableState,
     pub(crate) output: Output,
     pub(crate) pending: Option<Action>,
+    pub(crate) help: bool,
+    pub(crate) too_small: bool,
     pub(crate) hint: Option<String>,
 }
 
@@ -160,6 +162,15 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
     if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q') {
         return quit(app);
     }
+    if app.too_small {
+        return Effect::None;
+    }
+    if app.help {
+        if key.code == KeyCode::Esc {
+            app.help = false;
+        }
+        return Effect::None;
+    }
     if app.pending.is_some() {
         return confirm(app, key);
     }
@@ -189,6 +200,7 @@ fn confirm(app: &mut App, key: KeyEvent) -> Effect {
 fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     match key.code {
         KeyCode::Char('r') => return Effect::Refresh,
+        KeyCode::Char('?') if key.kind == KeyEventKind::Press => app.help = true,
         KeyCode::Left | KeyCode::Char('h') => app.focus = Pane::Stacks,
         KeyCode::Right | KeyCode::Char('l') => app.focus = Pane::Services,
         KeyCode::Tab => app.focus = app.focus.cycle(key.modifiers.contains(KeyModifiers::SHIFT)),
@@ -364,6 +376,37 @@ mod tests {
         send(&mut app, KeyCode::Char('v'));
         assert!(app.hint.as_deref().unwrap().contains("Wait"));
         assert_eq!(key(&mut app, interrupt), Effect::Interrupt);
+    }
+
+    #[test]
+    fn help_blocks_action_keys_until_escape_closes_it() {
+        let mut app = App::default();
+        app.refresh(Ok(view(&["media"])));
+        send(&mut app, KeyCode::Char('?'));
+        assert!(app.help);
+        send(&mut app, KeyCode::Char('u'));
+        assert!(app.pending.is_none());
+        send(&mut app, KeyCode::Esc);
+        assert!(!app.help);
+        send(&mut app, KeyCode::Char('u'));
+        assert!(app.pending.is_some());
+    }
+
+    #[test]
+    fn cannot_confirm_when_the_terminal_hides_the_question() {
+        let mut app = App::default();
+        app.refresh(Ok(view(&["media"])));
+        send(&mut app, KeyCode::Char('u'));
+        app.too_small = true;
+        send(&mut app, KeyCode::Char('y'));
+        assert!(app.pending.is_some());
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)
+            ),
+            Effect::Quit
+        );
     }
 
     fn send(app: &mut App, code: KeyCode) {

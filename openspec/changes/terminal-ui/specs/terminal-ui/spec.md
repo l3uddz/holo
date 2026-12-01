@@ -19,6 +19,7 @@ Give operators one terminal screen to see registered stacks and their services a
 
 - **WHEN** the window is narrower than 60 columns or shorter than 16 rows
 - **THEN** the screen shows only `Terminal too small (need 60x16)`
+- **AND** the user can quit or interrupt an action but cannot confirm a hidden prompt
 
 ### Requirement: Stack and service overview
 

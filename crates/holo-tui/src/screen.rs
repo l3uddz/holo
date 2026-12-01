@@ -14,7 +14,8 @@ use crate::theme::Theme;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     let area = frame.area();
-    if area.width < 60 || area.height < 16 {
+    app.too_small = area.width < 60 || area.height < 16;
+    if app.too_small {
         frame.render_widget(Paragraph::new("Terminal too small (need 60x16)"), area);
         return;
     }
@@ -37,7 +38,9 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         app.focus == Pane::Output,
     );
     draw_footer(frame, footer, app);
-    if let Some(action) = &app.pending {
+    if app.help {
+        draw_help(frame, area, theme);
+    } else if let Some(action) = &app.pending {
         draw_confirmation(frame, area, theme, action);
     }
 }
@@ -68,9 +71,9 @@ fn draw_output(
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     let keys = if area.width >= 90 {
-        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  q quit"
+        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  ? help  q quit"
     } else {
-        " ↑↓ move  tab pane  space toggle  c/u/d/v action  q quit"
+        " ↑↓ move  tab pane  space toggle  c/u/d/v  ? help  q quit"
     };
     let text = app
         .hint
@@ -86,12 +89,7 @@ fn draw_confirmation(frame: &mut Frame<'_>, area: Rect, theme: Theme, action: &A
     let height = u16::try_from(command_rows + 4)
         .unwrap_or(u16::MAX)
         .min(area.height);
-    let popup = Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    );
+    let popup = centered(area, width, height);
     let body = Paragraph::new(vec![
         Line::from(command),
         Line::default(),
@@ -101,6 +99,41 @@ fn draw_confirmation(frame: &mut Frame<'_>, area: Rect, theme: Theme, action: &A
     .block(theme.pane(true).title(" Run command? "));
     frame.render_widget(Clear, popup);
     frame.render_widget(body, popup);
+}
+
+fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
+    let popup = centered(area, area.width.saturating_sub(2).min(66), 15);
+    let body = Paragraph::new(
+        [
+            "↑/k, ↓/j    Move or scroll the focused pane",
+            "←/h, →/l    Focus stacks or services",
+            "Tab/Shift-Tab    Cycle pane focus",
+            "Home/g, End/G    First/last row (End follows output)",
+            "PgUp/PgDn   Scroll output from any pane",
+            "r Refresh now    ? Help",
+            "Space   holo docker enable/disable <stack>/<service>",
+            "c       holo docker config <stack>",
+            "u/d     holo docker up/down <stack> (confirm)",
+            "v       holo update --check",
+            "y Confirm    n/Esc Cancel    Enter No change",
+            "Esc Close help    q Quit when idle",
+            "Ctrl-C Interrupt the action or quit when idle",
+        ]
+        .map(Line::from)
+        .to_vec(),
+    )
+    .block(theme.pane(true).title(" Help "));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(body, popup);
+}
+
+const fn centered(area: Rect, width: u16, height: u16) -> Rect {
+    Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
+    )
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
@@ -450,6 +483,23 @@ mod tests {
                 screen_text(&frame).trim(),
                 "Terminal too small (need 60x16)"
             );
+        }
+    }
+
+    #[test]
+    fn help_lists_commands_at_the_minimum_size() {
+        let mut app = example();
+        app.help = true;
+        let text = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        for command in [
+            "holo docker enable/disable <stack>/<service>",
+            "holo docker config <stack>",
+            "holo docker up/down <stack>",
+            "holo update --check",
+            "Enter No change",
+            "Ctrl-C Interrupt the action or quit when idle",
+        ] {
+            assert!(text.contains(command), "{command}\n{text}");
         }
     }
 
