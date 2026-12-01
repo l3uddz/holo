@@ -143,6 +143,15 @@ To fix the clash, do one of these:
 - If the other folder is an old copy of your stack, run
   `docker compose -p <project> down` first.
 
+The error suggests the fix that fits:
+
+- If `name:` in the `compose.yml` of the stack folder or the variable
+  `COMPOSE_PROJECT_NAME` gave the project its name, a new folder name does
+  not help. The error tells you to change that name instead.
+- If the other folder is one of your own registered stacks, the error names
+  that stack and does not suggest `docker compose down`, because that stack
+  is in use.
+
 A host has one infra stack, so only one user keeps it. Another name does
 not help for `infra`, because its containers and networks use fixed names.
 Unregister your copy with `holo stack rm infra`, or stop an old copy with
