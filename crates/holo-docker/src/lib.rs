@@ -23,6 +23,7 @@ mod ghcr;
 mod images;
 mod infra;
 mod ingress;
+mod interrupt;
 mod labels;
 mod local_yaml;
 mod managed;
@@ -47,6 +48,7 @@ use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::{debug, warn};
 
+pub use crate::interrupt::Interrupted;
 pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
@@ -192,7 +194,18 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 ///
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
-pub fn run(args: &DockerArgs, mut config: Config) -> Result<()> {
+pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
+    if matches!(
+        args.command,
+        DockerCommand::Up { .. } | DockerCommand::Down { .. } | DockerCommand::Config { .. }
+    ) {
+        interrupt::run(|| run_command(args, config))
+    } else {
+        run_command(args, config)
+    }
+}
+
+fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
     match &args.command {
         DockerCommand::Enable { service } => set_enabled(&config, service, true),
         DockerCommand::Disable { service } => set_enabled(&config, service, false),
@@ -541,6 +554,7 @@ fn each(
     }
     let several = selected.len() > 1;
     for stack in selected {
+        interrupt::check()?;
         let name = &stack.name;
         if disabled.skips(&stack, several) {
             continue;

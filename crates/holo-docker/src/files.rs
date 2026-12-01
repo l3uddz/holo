@@ -44,6 +44,7 @@ impl Snapshot {
     pub(crate) fn restore(&self) -> Result<()> {
         for (path, contents) in &self.0 {
             match contents {
+                Some(contents) if fs::read(path).as_ref().is_ok_and(|bytes| bytes == contents) => {}
                 Some(contents) => write_atomic(path, contents)?,
                 None => remove_if_present(path)?,
             }

@@ -8,7 +8,7 @@
 //! it by that reference or a container on the host has an image mount. It removes with
 //! `docker image rm --no-prune <id>`, without force, so Docker itself refuses
 //! an image that any container uses. Nothing here ever fails `up`: problems
-//! only keep the images and log why.
+//! only keep the images and log why unless the command is interrupted.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
@@ -19,6 +19,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::exec::Cmd;
+use crate::interrupt::{self, Interrupted};
 
 /// One line per container: ID, image ID, `oneoff` label and image
 /// reference.
@@ -32,26 +33,33 @@ const MOUNTS_FORMAT: &str = "{{.Id}}{{range .Mounts}} {{.Type}}{{end}}";
 const TAGS_FORMAT: &str = "{{.Id}} {{json .RepoTags}}";
 
 /// Why holo keeps every replaced image this time.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Keep {
     /// Something holo should have been able to read failed: a warning.
     Warn(String),
     /// An ordinary reason, such as an image mount: an `info` line.
     Info(String),
+    Interrupted(anyhow::Error),
 }
 
 impl Keep {
-    fn log(&self) {
+    fn report(self) -> Result<()> {
         match self {
-            Self::Warn(why) => warn!("not removing replaced images: {why}"),
-            Self::Info(why) => note!("keeping the replaced images: {why}"),
+            Self::Warn(why) => interrupt::step(|| warn!("not removing replaced images: {why}"))?,
+            Self::Info(why) => interrupt::step(|| note!("keeping the replaced images: {why}"))?,
+            Self::Interrupted(err) => return Err(err),
         }
+        Ok(())
     }
 }
 
 impl From<anyhow::Error> for Keep {
     fn from(err: anyhow::Error) -> Self {
-        Self::Warn(format!("{err:#}"))
+        if err.is::<Interrupted>() {
+            Self::Interrupted(err)
+        } else {
+            Self::Warn(format!("{err:#}"))
+        }
     }
 }
 
@@ -144,30 +152,37 @@ impl<'a> Docker<'a> {
 /// Notes the images of the stack's service containers right before `up -d`.
 /// `None` means there is nothing to remove later, or holo cannot tell; the
 /// reason is already logged.
-pub(crate) fn before(docker: &Docker<'_>, project: &str) -> Option<Before> {
+pub(crate) fn before(docker: &Docker<'_>, project: &str) -> Result<Option<Before>> {
     match docker.project_rows(project) {
         Ok(rows) => {
             let before = before_images(&rows);
-            (!before.images.is_empty()).then_some(before)
+            Ok((!before.images.is_empty()).then_some(before))
         }
         Err(err) => {
-            Keep::from(err).log();
-            None
+            Keep::from(err).report()?;
+            Ok(None)
         }
     }
 }
 
 /// After `up -d`: removes the images the stack replaced. `config` is the
 /// resolved configuration that `up` read.
-pub(crate) fn remove_replaced(docker: &Docker<'_>, project: &str, before: &Before, config: &Value) {
+pub(crate) fn remove_replaced(
+    docker: &Docker<'_>,
+    project: &str,
+    before: &Before,
+    config: &Value,
+) -> Result<()> {
+    interrupt::check()?;
     step!("removing images the stack replaced");
     match choose(docker, project, before, config) {
-        Ok(chosen) => match remove(docker, &chosen) {
+        Ok(chosen) => match remove(docker, &chosen)? {
             0 => note!("no replaced images to remove"),
             removed => done!("removed {removed} replaced image(s)"),
         },
-        Err(keep) => keep.log(),
+        Err(keep) => keep.report()?,
     }
+    Ok(())
 }
 
 /// The image IDs to remove, or why to keep them all.
@@ -264,9 +279,7 @@ fn naming<'r>(
 ) -> Result<Vec<&'r String>, Keep> {
     let mut naming = Vec::new();
     for reference in references {
-        let resolved = docker
-            .resolve(reference)
-            .map_err(|err| lookup_failed(&err))?;
+        let resolved = docker.resolve(reference).map_err(lookup_failed)?;
         if resolved == id {
             naming.push(reference);
         }
@@ -274,8 +287,11 @@ fn naming<'r>(
     Ok(naming)
 }
 
-fn lookup_failed(err: &anyhow::Error) -> Keep {
-    Keep::Info(format!("an image name could not be looked up ({err:#})"))
+fn lookup_failed(err: anyhow::Error) -> Keep {
+    match interrupt::before_recovery(err) {
+        Ok(err) => Keep::Info(format!("an image name could not be looked up ({err:#})")),
+        Err(err) => Keep::Interrupted(err),
+    }
 }
 
 /// The distinct `image` values of the services in a resolved configuration.
@@ -299,7 +315,10 @@ fn check_mounts(docker: &Docker<'_>) -> Result<(), Keep> {
     };
     // A short-lived container can exit between `ps` and `inspect`: try once
     // more.
-    if host_mounts().or_else(|_| host_mounts())? {
+    if host_mounts().or_else(|err| {
+        interrupt::before_recovery(err)?;
+        host_mounts()
+    })? {
         return Err(Keep::Info(
             "a container on the host has an image mount".to_owned(),
         ));
@@ -320,7 +339,7 @@ fn image_tags(
 
 /// Removes each chosen image, lists each removal under the step, and
 /// returns how many Docker confirmed.
-fn remove(docker: &Docker<'_>, chosen: &[String]) -> usize {
+fn remove(docker: &Docker<'_>, chosen: &[String]) -> Result<usize> {
     let mut removed = 0;
     for id in chosen {
         match docker.output(&["image", "rm", "--no-prune", id]) {
@@ -328,13 +347,16 @@ fn remove(docker: &Docker<'_>, chosen: &[String]) -> usize {
                 detail!("removed image {}", short(id));
                 removed += 1;
             }
-            Err(err) => debug!(
-                "could not confirm the removal of image {}: {err:#}",
-                short(id)
-            ),
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                debug!(
+                    "could not confirm the removal of image {}: {err:#}",
+                    short(id)
+                );
+            }
         }
     }
-    removed
+    Ok(removed)
 }
 
 /// What to do with one candidate, from its tags, the stack's references and

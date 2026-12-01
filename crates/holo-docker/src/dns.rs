@@ -1,6 +1,6 @@
 //! The DNS records of direct routes on `holo docker up` and `down`: the
 //! gate, the Cloudflare calls in their phases, and the logs. Every error
-//! becomes a log line; DNS never fails a command. The rules live in
+//! becomes a log line unless the command is interrupted. The rules live in
 //! [`crate::dns_plan`].
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,6 +16,7 @@ use tracing::{debug, warn};
 
 use crate::dns_plan::{self, Candidate, Facts, Level, Line, Outcome, Ownership, Phase};
 use crate::ingress::{self, Kind, Plan, Services};
+use crate::interrupt;
 use crate::stack::Stack;
 use crate::stacks;
 
@@ -142,8 +143,11 @@ impl Session {
     /// Phase 1: finds the zone, lists the marked records and picks the
     /// records to delete, creates the missing records of direct routes, and
     /// lists the tunnel routes' names. `None` when holo cannot go on.
-    pub(crate) fn start(start: Start<'_>) -> Option<Self> {
-        let kept = start.kept.and_then(|value| ingress::services(&value));
+    pub(crate) fn start(start: Start<'_>) -> Result<Option<Self>> {
+        let kept = match start.kept.and_then(|value| ingress::services(&value)) {
+            Ok(services) => Ok(services),
+            Err(err) => Err(interrupt::before_recovery(err)?),
+        };
         let (direct, tunnels) = start
             .active
             .as_ref()
@@ -154,21 +158,21 @@ impl Session {
                 .active
                 .as_ref()
                 .is_some_and(|active| !active.services.direct.is_empty());
-        let mut client = match Client::new(start.config) {
+        let mut client = match interrupt::step(|| Client::new(start.config))? {
             Ok(client) => client,
             Err(err) => {
                 emit(&Line::warn(format!(
                     "could not manage DNS records: {err:#}"
                 )));
-                return None;
+                return Ok(None);
             }
         };
         client.set_deadline(Some(Instant::now() + PHASE_DEADLINE));
-        let zone = match client.zone_for(&start.ready.domain) {
+        let zone = match interrupt::step(|| client.zone_for(&start.ready.domain))? {
             Ok(zone) => zone.id,
             Err(err) => {
                 emit(&failure("find the zone of public_domain", &err, has_direct));
-                return None;
+                return Ok(None);
             }
         };
         let mut session = Self {
@@ -195,13 +199,13 @@ impl Session {
             active: &active,
             tunnel: &tunnel,
             has_direct,
-        });
+        })?;
         for (service, hostname) in &direct {
-            session.create(service, hostname);
+            session.create(service, hostname)?;
         }
-        session.list_tunnels(has_direct);
+        session.list_tunnels(has_direct)?;
         session.client.set_deadline(None);
-        Some(session)
+        Ok(Some(session))
     }
 
     fn facts(&self) -> Facts<'_> {
@@ -214,8 +218,8 @@ impl Session {
     }
 
     /// Creates the record of the direct route of `service`, if it needs one.
-    fn create(&self, service: &str, hostname: &str) {
-        let listed = match self.client.records_named(&self.zone, hostname) {
+    fn create(&self, service: &str, hostname: &str) -> Result<()> {
+        let listed = match interrupt::step(|| self.client.records_named(&self.zone, hostname))? {
             Ok(listed) => listed,
             Err(err) => {
                 emit(&failure(
@@ -223,13 +227,13 @@ impl Session {
                     &err,
                     true,
                 ));
-                return;
+                return Ok(());
             }
         };
         let decided = dns_plan::create(&self.facts(), service, hostname, &listed);
         decided.lines.iter().for_each(emit);
         let Some(marker) = decided.marker else {
-            return;
+            return Ok(());
         };
         let content = self.ready.ip.to_string();
         let record = NewRecord {
@@ -238,16 +242,17 @@ impl Session {
             content: &content,
             comment: &marker,
         };
-        match self.client.create_record(&self.zone, &record) {
+        match interrupt::step(|| self.client.create_record(&self.zone, &record))? {
             Ok(_) => done!("created DNS record {hostname} for {service}"),
             Err(err) => warn!("{service}: could not create the DNS record {hostname}: {err:#}"),
         }
+        Ok(())
     }
 
     /// Lists the records at each tunnel route's name.
-    fn list_tunnels(&mut self, has_direct: bool) {
+    fn list_tunnels(&mut self, has_direct: bool) -> Result<()> {
         for (_, hostname) in &self.tunnels {
-            match self.client.records_named(&self.zone, hostname) {
+            match interrupt::step(|| self.client.records_named(&self.zone, hostname))? {
                 Ok(records) => {
                     self.listed.insert(hostname.clone(), records);
                 }
@@ -258,12 +263,15 @@ impl Session {
                 )),
             }
         }
+        Ok(())
     }
 
     /// Lists the marked records and picks the ones to delete.
-    fn pick(&self, picking: &Picking<'_>) -> Vec<Candidate> {
+    fn pick(&self, picking: &Picking<'_>) -> Result<Vec<Candidate>> {
         let facts = self.facts();
-        let marked = match self.client.records_commented(&self.zone, &facts.prefix()) {
+        let response =
+            interrupt::step(|| self.client.records_commented(&self.zone, &facts.prefix()))?;
+        let marked = match response {
             Ok(marked) => marked,
             Err(err) => {
                 emit(&failure(
@@ -271,7 +279,7 @@ impl Session {
                     &err,
                     picking.has_direct,
                 ));
-                return Vec::new();
+                return Ok(Vec::new());
             }
         };
         let unfinished = stacks::unfinished_services(picking.stack);
@@ -299,12 +307,13 @@ impl Session {
         };
         let (picked, lines) = dns_plan::candidates(&facts, &marked, &ownership);
         lines.iter().for_each(emit);
-        picked
+        Ok(picked)
     }
 
     /// Deletes the candidates of `phase`, each after reading it again, and
     /// reports them; before the start also the tunnel routes they block.
-    pub(crate) fn run(&mut self, phase: Phase) {
+    pub(crate) fn run(&mut self, phase: Phase) -> Result<()> {
+        interrupt::check()?;
         self.client
             .set_deadline(Some(Instant::now() + PHASE_DEADLINE));
         let due: Vec<Candidate> = self
@@ -313,13 +322,11 @@ impl Session {
             .filter(|candidate| candidate.phase == phase)
             .cloned()
             .collect();
-        let outcomes: Vec<(Candidate, Outcome)> = due
-            .into_iter()
-            .map(|candidate| {
-                let outcome = self.delete(&candidate);
-                (candidate, outcome)
-            })
-            .collect();
+        let mut outcomes = Vec::new();
+        for candidate in due {
+            let outcome = self.delete(&candidate)?;
+            outcomes.push((candidate, outcome));
+        }
         let tunnels: &[(String, String)] = if phase == Phase::BeforeStart {
             &self.tunnels
         } else {
@@ -329,26 +336,28 @@ impl Session {
             .iter()
             .for_each(emit);
         self.client.set_deadline(None);
+        Ok(())
     }
 
     /// Reads `candidate` again and deletes it when it still matches.
-    fn delete(&self, candidate: &Candidate) -> Outcome {
+    fn delete(&self, candidate: &Candidate) -> Result<Outcome> {
         let id = &candidate.record.id;
-        let fresh = match self.client.record(&self.zone, id) {
+        let fresh = match interrupt::step(|| self.client.record(&self.zone, id))? {
             Ok(Some(fresh)) => fresh,
-            Ok(None) => return Outcome::Gone,
-            Err(err) => return Outcome::Failed(format!("{err:#}")),
+            Ok(None) => return Ok(Outcome::Gone),
+            Err(err) => return Ok(Outcome::Failed(format!("{err:#}"))),
         };
         if !dns_plan::still_matches(&self.facts(), candidate, &fresh) {
-            return Outcome::Changed(fresh);
+            return Ok(Outcome::Changed(fresh));
         }
-        match self
-            .client
-            .delete_record(&self.zone, id, &candidate.record.name)
-        {
+        let result = interrupt::step(|| {
+            self.client
+                .delete_record(&self.zone, id, &candidate.record.name)
+        })?;
+        Ok(match result {
             Ok(()) => Outcome::Deleted,
             Err(err) => Outcome::Failed(format!("{err:#}")),
-        }
+        })
     }
 }
 

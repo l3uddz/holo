@@ -15,6 +15,7 @@ use std::path::Path;
 use tracing::debug;
 
 use crate::exec::Cmd;
+use crate::interrupt::Interrupted;
 
 /// The socket that templates mount into containers.
 const MOUNTED: &str = "/var/run/docker.sock";
@@ -63,6 +64,7 @@ pub(crate) fn docker_gid(env: &[(String, String)], dir: &Path) -> Option<u32> {
     );
     let endpoint = match inspect.envs(env).output(dir) {
         Ok(endpoint) => endpoint,
+        Err(err) if err.is::<Interrupted>() => return None,
         Err(err) => {
             debug!("not detecting the Docker socket's GID: {err:#}");
             return None;
