@@ -17,6 +17,7 @@ that you have.
 | [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and put the UI behind Cloudflare Access |
 | [Caddy](caddy.md) | Set up direct routes, their DNS records, and learn what they expose |
 | [Autoheal](autoheal.md) | Restart containers whose healthcheck fails |
+| [Terminal UI](tui.md) | See the stacks of a host on one screen, and run holo commands from it |
 | [Backup and restore](backup.md) | Back up a host, check a backup, and restore it on the same or a new host |
 | [Updating holo](updating.md) | Update holo, its plugins and its template files |
 | [Upgrade notes](upgrade-notes.md) | Move an older host or service to the current version |

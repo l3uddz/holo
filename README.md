@@ -50,6 +50,7 @@ the words holo uses.
 - [Dockflare](docs/dockflare.md): the tunnel, its UI, and Cloudflare Access.
 - [Caddy](docs/caddy.md): direct routes, their DNS records, and what they expose.
 - [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
+- [Terminal UI](docs/tui.md): see stacks and run holo commands on one screen with `holo tui`.
 - [Backup and restore](docs/backup.md): back up a host, check a backup, and restore it.
 - [Updating holo](docs/updating.md): update holo, its plugins and its template files.
 - [Upgrade notes](docs/upgrade-notes.md): move an older host or service to the current version.
