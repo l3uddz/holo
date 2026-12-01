@@ -7,6 +7,7 @@
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Stdio};
 use std::sync::OnceLock;
@@ -77,7 +78,8 @@ esac
 /// Fake `docker` like [`INGRESS_DOCKER`], whose `config --quiet` fails when
 /// the test asks: always with `fail-config`, on the runs whose numbers
 /// `fail-quiet` lists (counted in `quiet-count`), and after rewriting the
-/// file named in `rewrite-local`.
+/// file named in `rewrite-local`. With `terminate-validation`, it sends
+/// SIGTERM to holo during validation.
 const OVERRIDE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -86,6 +88,10 @@ case "$*" in
   *"config --services"*) printf 'redis\n' ;;
   *"config --format json"*) cat "$HOLO_TEST_DIR/resolved.json" ;;
   *"config --quiet"*)
+    if [ -e "$HOLO_TEST_DIR/terminate-validation" ]; then
+      kill -s TERM "$PPID"
+      exit 1
+    fi
     if [ -e "$HOLO_TEST_DIR/rewrite-local" ]; then
       printf 'theirs\n' > "$(cat "$HOLO_TEST_DIR/rewrite-local")"
       exit 1
@@ -105,6 +111,7 @@ esac
 /// `dangle`-ing link, `retarget` the link of its directory to the test's
 /// `elsewhere`, or `fail`. With no
 /// mode it quits without saving.
+/// The signal tests also ask it to signal the process group or its parent.
 const FAKE_EDITOR: &str = r#"#!/bin/sh
 for file; do :; done
 echo "$(basename "$0") $*" >> "$HOLO_TEST_DIR/editor.log"
@@ -115,6 +122,19 @@ case "$(cat "$HOLO_TEST_DIR/editor-mode" 2>/dev/null)" in
   dangle) rm "$file" && ln -s "$HOLO_TEST_DIR/missing.yml" "$file" ;;
   retarget) ln -sfn "$HOLO_TEST_DIR/elsewhere" "$(dirname "$file")" ;;
   fail) exit 1 ;;
+  hangup) kill -s HUP 0 ;;
+  terminal-key)
+    trap 'echo handled > "$HOLO_TEST_DIR/editor-signal"' INT QUIT
+    kill -s "$HOLO_TEST_EDITOR_SIGNAL" 0
+    cat "$HOLO_TEST_DIR/editor-text" >> "$file"
+    ;;
+  terminate)
+    cat "$HOLO_TEST_DIR/editor-text" >> "$file"
+    trap 'echo forwarded > "$HOLO_TEST_DIR/editor-signal"; exit 0' TERM
+    kill -s TERM "$PPID"
+    for attempt in 1 2 3 4 5; do sleep 0.2; done
+    exit 1
+    ;;
 esac
 "#;
 
@@ -4589,6 +4609,82 @@ fn override_needs_one_known_service_and_warns_for_a_disabled_one() {
 fn editor_mode(fx: &Fixture, mode: &str, text: &str) {
     fx.write("editor-mode", mode);
     fx.write("editor-text", text);
+}
+
+fn override_with_editor_group(fx: &Fixture, editor: &str) -> Command {
+    // A signal sent to the editor's group must stay inside this test run.
+    let mut cmd = fx.std_holo();
+    cmd.process_group(0)
+        .env("EDITOR", editor)
+        .args(["docker", "override", "redis"]);
+    let mut cmd = Command::from_std(cmd);
+    cmd.timeout(Duration::from_secs(10));
+    cmd
+}
+
+#[test]
+fn override_removes_an_unsaved_skeleton_after_a_hangup() {
+    // Issue #135: holo must clean up when the editor's terminal closes.
+    let fx = override_fixture();
+    editor_mode(&fx, "hangup", "");
+    override_with_editor_group(&fx, "fake-editor")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("interrupted by SIGHUP"));
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_forwards_termination_and_keeps_only_saved_edits() {
+    let edit = "    labels:\n      a: \"1\"\n";
+    for text in ["", edit] {
+        let fx = override_fixture();
+        editor_mode(&fx, "terminate", text);
+        // Replace the editor shell so the script can target holo as its parent.
+        override_with_editor_group(&fx, "exec fake-editor")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("interrupted by SIGTERM"));
+        assert_eq!(fx.read("editor-signal"), "forwarded\n");
+        if text.is_empty() {
+            assert!(!fx.path(REDIS_LOCAL).exists());
+        } else {
+            assert!(fx.read(REDIS_LOCAL).ends_with(text));
+        }
+        assert!(!fx.path("docker.log").exists());
+    }
+}
+
+#[test]
+fn override_validates_after_the_editor_handles_terminal_keys() {
+    let edit = "    labels:\n      a: \"1\"\n";
+    for signal in ["INT", "QUIT"] {
+        let fx = override_fixture();
+        editor_mode(&fx, "terminal-key", edit);
+        override_with_editor_group(&fx, "exec fake-editor")
+            .env("HOLO_TEST_EDITOR_SIGNAL", signal)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("configuration is valid"));
+        assert_eq!(fx.read("editor-signal"), "handled\n");
+        assert!(fx.read(REDIS_LOCAL).ends_with(edit));
+        assert!(fx.read("docker.log").contains("config --quiet"));
+    }
+}
+
+#[test]
+fn override_restores_default_signal_handling_before_validation() {
+    let fx = override_fixture();
+    editor_mode(&fx, "append", "    labels:\n      a: \"1\"\n");
+    fx.write("terminate-validation", "");
+    let assert = override_with_editor_group(&fx, "fake-editor")
+        .assert()
+        .failure();
+    assert_eq!(
+        assert.get_output().status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw())
+    );
 }
 
 #[test]

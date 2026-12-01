@@ -2,7 +2,7 @@
 
 ## 1. Handle editor signals
 
-- [ ] 1.1 Scope signal handling to the editor wait and reuse the skeleton cleanup. Add CLI tests for a hangup, termination before and after a save, and an editor that handles Ctrl-C. Update `docs/services.md`. Commit as `fix(docker): keep override cleanup when the editor gets a signal`.
+- [x] 1.1 Scope signal handling to the editor wait and reuse the skeleton cleanup. Add CLI tests for a hangup, termination before and after a save, and an editor that handles Ctrl-C. Update `docs/services.md`. Commit as `fix(docker): keep override cleanup when the editor gets a signal`.
 
 ## 2. Sync and archive
 

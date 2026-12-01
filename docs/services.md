@@ -143,9 +143,13 @@ names, else `EDITOR`, else `vi`.
   point. If you save nothing, holo removes it again.
 - holo runs the variable as shell text, so it can hold flags. A graphical
   editor must wait until you close the file, for example `code --wait`.
-- After the editor exits, holo validates the stack. It keeps your edit even
-  when the stack is not valid, and tells you to run the command again to
-  fix it.
+- While the editor is open, it handles Ctrl-C and `Ctrl-\` itself.
+- If a terminal hangup (SIGHUP) or a termination signal (SIGTERM)
+  interrupts the session, holo reports the signal and skips validation.
+  It removes an unchanged starting file that it created and keeps your
+  saved edits.
+- After a successful edit, holo validates the stack. If validation fails,
+  holo keeps your edit and tells you to run the command again to fix it.
 
 ### After the change
 
