@@ -727,6 +727,7 @@ mod tests {
             "Enter No change",
             "Wheel   Scroll under pointer",
             "Click   Focus or select",
+            "Enter / Right-click a row   Open its action menu",
             "Shift-drag (Option-drag on some Macs)",
             "Esc/Ctrl-C   Close a dialog",
             "On the main screen, Ctrl-C interrupts or quits when idle",

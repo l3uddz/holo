@@ -15,7 +15,7 @@
 
 ## 2. Documentation
 
-- [ ] 2.1 Commit `docs(tui): describe the action menu`. Add the menu to
+- [x] 2.1 Commit `docs(tui): describe the action menu`. Add the menu to
   the keys table and the mouse section of `docs/tui.md`, and to help.
 
 ## Workflow follow-up
