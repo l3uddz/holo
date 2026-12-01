@@ -38,6 +38,8 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `backup_remote` | `HOLO_BACKUP_REMOTE` | | rclone destination as `name:` or `name:path` |
 | `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `1` | Number of healthy runs to keep on this host (1 to 1000) |
 | `backup_keep_remote` | `HOLO_BACKUP_KEEP_REMOTE` | `14` | Number of healthy runs to keep on the remote (1 to 1000) |
+| `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | Unset | Free space to leave after a backup. Use a whole number of bytes or add `K`, `M`, `G` or `T` (with optional `iB`) for binary units. Use `0` for no minimum. |
+| `backup_notify` | `HOLO_BACKUP_NOTIFY` | Unset | Notification service for scheduled backups. Use `pushover` to turn it on. |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |

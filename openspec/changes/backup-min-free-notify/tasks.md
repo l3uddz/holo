@@ -4,7 +4,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 1. Minimum free space
 
-- [ ] 1.1 Add `backup_min_free` and `backup_notify` to `holo-config/src/key.rs`, with validation, a checked `parse_size` and its unit tests (zero, overflow, each unit), a `holo config set/get` test in `crates/holo/tests/cli.rs`, a `Config` accessor, and the key list in `docs/configuration.md`. Commit: `feat(config): add backup_min_free and backup_notify`.
+- [x] 1.1 Add `backup_min_free` and `backup_notify` to `holo-config/src/key.rs`, with validation, a checked `parse_size` and its unit tests (zero, overflow, each unit), a `holo config set/get` test in `crates/holo/tests/cli.rs`, a `Config` accessor, and the key list in `docs/configuration.md`. Commit: `feat(config): add backup_min_free and backup_notify`.
 - [ ] 1.2 Add the minimum check and the dry-run line in `holo-backup/src/run.rs`, with the typed skip that the binary prints as a warning and that exits with 1. End-to-end tests in `crates/holo/tests/backup.rs` with `HOLO_TEST_FREE_SPACE` cover: skip, the exact boundary (goes on), enough margin, a first run, a run that cannot fit, and a dry run that would skip with a remote and an old run (no actions listed). Describe it in `docs/backup.md`, with the skip under "If something goes wrong". Commit: `feat(backup): skip a backup that would leave too little free space`.
 
 ## 2. Notifications

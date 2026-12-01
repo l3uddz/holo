@@ -23,6 +23,10 @@ pub enum Key {
     BackupKeepLocal,
     /// Number of healthy backup runs to keep on the remote.
     BackupKeepRemote,
+    /// Minimum free space to leave after a backup.
+    BackupMinFree,
+    /// Notification service for scheduled backups.
+    BackupNotify,
     /// Docker network that stack containers join.
     DockerNetwork,
     /// Public DNS domain for service hostnames.
@@ -57,13 +61,15 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 21] = [
+    pub const ALL: [Self; 23] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
         Self::BackupRemote,
         Self::BackupKeepLocal,
         Self::BackupKeepRemote,
+        Self::BackupMinFree,
+        Self::BackupNotify,
         Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
@@ -91,6 +97,8 @@ impl Key {
             Self::BackupRemote => "backup_remote",
             Self::BackupKeepLocal => "backup_keep_local",
             Self::BackupKeepRemote => "backup_keep_remote",
+            Self::BackupMinFree => "backup_min_free",
+            Self::BackupNotify => "backup_notify",
             Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
@@ -117,6 +125,8 @@ impl Key {
             Self::BackupRemote => "rclone remote where holo copies backup runs",
             Self::BackupKeepLocal => "Number of healthy backup runs to keep locally",
             Self::BackupKeepRemote => "Number of healthy backup runs to keep on the remote",
+            Self::BackupMinFree => "Minimum free space to leave after a backup",
+            Self::BackupNotify => "Notification service for scheduled backups",
             Self::DockerNetwork => "Docker network that stack containers join",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
@@ -171,7 +181,13 @@ impl Key {
     /// Returns an error describing why the value is invalid.
     pub fn validate(self, value: &str) -> Result<()> {
         let name = self.name();
-        if !matches!(self, Self::BackupKeepLocal | Self::BackupKeepRemote) {
+        if !matches!(
+            self,
+            Self::BackupKeepLocal
+                | Self::BackupKeepRemote
+                | Self::BackupMinFree
+                | Self::BackupNotify
+        ) {
             ensure!(!value.is_empty(), "{name} cannot be empty");
             ensure!(
                 !value.chars().any(char::is_whitespace),
@@ -188,6 +204,11 @@ impl Key {
                         .is_ok_and(|count| (1..=1000).contains(&count)),
                 "{name} must be a number from 1 to 1000"
             ),
+            Self::BackupMinFree => ensure!(
+                parse_size(value).is_some(),
+                "{name} must be a whole number of bytes or a whole number with K, M, G or T                  (optionally followed by iB), within the 64-bit byte range"
+            ),
+            Self::BackupNotify => ensure!(value == "pushover", "{name} only supports pushover"),
             Self::AutohealLabel => {
                 ensure!(
                     is_simple_name(value),
@@ -225,6 +246,19 @@ impl Key {
         }
         Ok(())
     }
+}
+
+pub(crate) fn parse_size(size: &str) -> Option<u64> {
+    let (digits, suffix) = size.split_at(size.bytes().take_while(u8::is_ascii_digit).count());
+    let multiplier = match suffix {
+        "" => 1,
+        "K" | "KiB" => 1 << 10,
+        "M" | "MiB" => 1 << 20,
+        "G" | "GiB" => 1 << 30,
+        "T" | "TiB" => 1 << 40,
+        _ => return None,
+    };
+    digits.parse::<u64>().ok()?.checked_mul(multiplier)
 }
 
 fn check_backup_remote(value: &str) -> Result<()> {
@@ -325,6 +359,40 @@ mod tests {
                     format!("{} must be a number from 1 to 1000", key.name())
                 );
             }
+        }
+    }
+
+    #[test]
+    fn backup_minimum_accepts_bytes_and_binary_units() {
+        for (size, bytes) in [
+            ("0", 0),
+            ("512", 512),
+            ("1K", 1 << 10),
+            ("1KiB", 1 << 10),
+            ("2M", 2 << 20),
+            ("2MiB", 2 << 20),
+            ("3G", 3 << 30),
+            ("3GiB", 3 << 30),
+            ("4T", 4 << 40),
+            ("4TiB", 4 << 40),
+            ("18446744073709551615", u64::MAX),
+        ] {
+            assert_eq!(parse_size(size), Some(bytes), "{size}");
+        }
+        for size in [
+            "",
+            "G",
+            "+1",
+            "-1",
+            "1.5G",
+            " 1",
+            "1KB",
+            "1g",
+            "1iB",
+            "18446744073709551616",
+            "16777216T",
+        ] {
+            assert_eq!(parse_size(size), None, "{size}");
         }
     }
 

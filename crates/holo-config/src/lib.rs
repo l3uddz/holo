@@ -262,6 +262,14 @@ impl Config {
         self.get(Key::BackupDir).map(PathBuf::from)
     }
 
+    /// Minimum free space to leave after a backup, in bytes.
+    #[must_use]
+    pub fn backup_min_free(&self) -> u64 {
+        self.get(Key::BackupMinFree)
+            .and_then(key::parse_size)
+            .unwrap_or_default()
+    }
+
     /// Docker network that stack containers join.
     #[must_use]
     pub fn docker_network(&self) -> &str {
