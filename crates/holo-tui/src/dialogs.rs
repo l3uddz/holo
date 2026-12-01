@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, List, Paragraph, Wrap};
 
 use crate::action::Action;
-use crate::form::{Field, Form};
+use crate::form::{Field, FieldValue, Form};
 use crate::palette::Catalog;
 use crate::state::{App, Palette};
 use crate::theme::Theme;
@@ -170,7 +170,11 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, catalog: &Catalog, form: &mut 
 
 fn field_line(field: &Field) -> Line<'static> {
     let required = if field.required { "*" } else { "" };
-    let value = if field.value.is_unset() && !field.default.is_empty() {
+    let shows_default = matches!(
+        field.value,
+        FieldValue::Text { .. } | FieldValue::Choice { .. }
+    );
+    let value = if shows_default && field.value.is_unset() && !field.default.is_empty() {
         Span::styled(field.default.clone(), Theme::DIM)
     } else {
         Span::raw(field.value.display())

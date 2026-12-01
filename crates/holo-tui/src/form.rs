@@ -63,14 +63,12 @@ impl Field {
                 .into_iter()
                 .map(|value| format!("--{long}={value}"))
                 .collect(),
-            (_, Some(long)) => {
-                let mut words = self.value.values();
-                // A multi-value Set option takes its remaining values after the first.
-                if let Some(first) = words.first_mut() {
-                    *first = format!("--{long}={first}");
-                }
-                words
-            }
+            (_, Some(long)) => self
+                .value
+                .values()
+                .into_iter()
+                .map(|value| format!("--{long}={value}"))
+                .collect(),
             _ => self.value.values(),
         }
     }

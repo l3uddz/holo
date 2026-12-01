@@ -156,7 +156,6 @@ fn read_lines(read: PipeReader, send: &SyncSender<io::Result<String>>) {
 mod tests {
     use super::*;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
     use std::time::{Duration, Instant};
     use tempfile::TempDir;
 
@@ -165,11 +164,9 @@ mod tests {
     #[test]
     fn merges_the_streams_and_returns_the_exit_code() {
         let tmp = TempDir::new().unwrap();
-        let mut runner = Runner::start(
-            &program(
-                &tmp,
-                "printf 'one %s\\n' \"$1\"; echo two >&2; printf three; exit 7",
-            ),
+        let mut runner = start(
+            &tmp,
+            "printf 'one %s\\n' \"$1\"; echo two >&2; printf three; exit 7",
             &["two words".into()],
         )
         .unwrap();
@@ -182,11 +179,9 @@ mod tests {
     #[test]
     fn interrupts_the_process_group_and_drains_its_last_line() {
         let tmp = TempDir::new().unwrap();
-        let mut runner = Runner::start(
-            &program(
-                &tmp,
-                "trap 'echo interrupted; exit 0' INT\nsh -c 'echo ready; exec sleep 30'",
-            ),
+        let mut runner = start(
+            &tmp,
+            "trap 'echo interrupted; exit 0' INT\nsh -c 'echo ready; exec sleep 30'",
             &[],
         )
         .unwrap();
@@ -203,11 +198,8 @@ mod tests {
     #[test]
     fn a_second_interrupt_kills_a_group_that_ignores_sigint() {
         let tmp = TempDir::new().unwrap();
-        let mut runner = Runner::start(
-            &program(&tmp, "trap '' INT\nsh -c 'echo ready; exec sleep 30'"),
-            &[],
-        )
-        .unwrap();
+        let mut runner =
+            start(&tmp, "trap '' INT\nsh -c 'echo ready; exec sleep 30'", &[]).unwrap();
         assert_eq!(
             runner.lines.recv_timeout(TIMEOUT).unwrap().unwrap(),
             "ready"
@@ -218,11 +210,14 @@ mod tests {
         assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
     }
 
-    fn program(tmp: &TempDir, body: &str) -> std::path::PathBuf {
+    /// Runs `body` through `/bin/sh`, so no test executes a file that a
+    /// forked sibling test may still hold open for writing (`ETXTBSY`).
+    fn start(tmp: &TempDir, body: &str, args: &[String]) -> Result<Runner> {
         let path = tmp.path().join("command");
-        fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
-        path
+        fs::write(&path, format!("{body}\n")).unwrap();
+        let mut words = vec![path.to_string_lossy().into_owned()];
+        words.extend_from_slice(args);
+        Runner::start(Path::new("/bin/sh"), &words)
     }
 
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {

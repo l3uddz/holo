@@ -216,6 +216,17 @@ fn check_fields(entry: &Entry, command: &Command, errors: &mut Vec<String>) {
         if !arg.is_positional() && arg.get_long().is_none() {
             errors.push(format!("Option needs a long name: {} {id}", entry.path));
         }
+        // `--long=a b` gives the option only `a`, so a form can send several
+        // values of an option only by repeating it.
+        let several = arg
+            .get_num_args()
+            .is_some_and(|range| range.max_values() > 1);
+        if !arg.is_positional() && several && !matches!(arg.get_action(), ArgAction::Append) {
+            errors.push(format!(
+                "Option with several values must append: {} {id}",
+                entry.path
+            ));
+        }
     }
 }
 
@@ -353,7 +364,17 @@ pub(crate) mod tests {
         let mut cli = Command::new("holo").subcommand(
             Command::new("docker")
                 .arg(Arg::new("group").long("group"))
-                .subcommand(Command::new("up").arg(Arg::new("up").short('u'))),
+                .subcommand(
+                    Command::new("up")
+                        .arg(Arg::new("up").short('u'))
+                        .arg(Arg::new("set").long("set").num_args(1..))
+                        .arg(
+                            Arg::new("add")
+                                .long("add")
+                                .num_args(1..)
+                                .action(ArgAction::Append),
+                        ),
+                ),
         );
         cli.build();
 
@@ -361,6 +382,7 @@ pub(crate) mod tests {
         for message in [
             "Group has its own arguments: docker",
             "Option needs a long name: docker up up",
+            "Option with several values must append: docker up set",
             "Unknown table argument: docker up stacks",
             "Unknown policy command: docker down",
             "Unknown policy flag: restore dry_run (--dry-run)",
@@ -368,5 +390,6 @@ pub(crate) mod tests {
         ] {
             assert!(errors.iter().any(|error| error == message), "{message}");
         }
+        assert!(!errors.iter().any(|error| error.ends_with("docker up add")));
     }
 }

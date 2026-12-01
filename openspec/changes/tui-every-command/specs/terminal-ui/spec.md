@@ -89,7 +89,7 @@ The screen SHALL support keyboard movement and focus in the stacks, services, an
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for config, stack, env list or unset or path, Docker up or down or config or ls or enable or disable or new, backup ls or verify, plugin ls or add or rm, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status.
+The screen SHALL capture output only for config, stack, env list or unset or path, Docker up or down or config or ls or enable or disable or new, backup ls or verify, plugin ls or add or rm, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL show the same output as the command run in a terminal, so it never reads stored `holo env` values or prints resolved Compose configuration.
 
 #### Scenario: Output from a new action
 

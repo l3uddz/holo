@@ -88,7 +88,7 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
-- `crates/holo-tui` runs `holo tui`. `refresh.rs` reloads configuration and
+- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
   gets the overview in the background. `state.rs` handles keys and selection.
   `palette.rs` reads the CLI tree, and `form.rs` turns field values into
   arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
