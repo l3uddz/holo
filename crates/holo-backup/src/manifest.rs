@@ -117,15 +117,17 @@ impl Manifest {
     fn validate(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for archive in &self.archives {
-            ensure!(
-                holo_docker::is_dns_label(&archive.name),
-                "invalid archive name"
-            );
             if archive.kind == Kind::App {
+                crate::apps::check_name(&archive.name).context("invalid archive name")?;
                 ensure!(
                     names.insert(&archive.name),
                     "duplicate app archive {}",
                     archive.name
+                );
+            } else {
+                ensure!(
+                    holo_docker::is_dns_label(&archive.name),
+                    "invalid archive name"
                 );
             }
         }
@@ -369,6 +371,7 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::tempdir;
 
     #[test]
     fn only_run_timestamps_match() {
@@ -383,7 +386,6 @@ mod tests {
             assert!(!is_timestamp(name.as_bytes()), "{name}");
         }
     }
-    use tempfile::tempdir;
 
     #[test]
     fn formats_utc_dates_and_leap_days() {

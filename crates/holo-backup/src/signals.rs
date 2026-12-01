@@ -25,6 +25,7 @@ pub struct Interrupted {
 
 impl Interrupted {
     /// The operation error, if something other than the interruption failed.
+    #[must_use]
     pub fn failure(&self) -> Option<&anyhow::Error> {
         self.failure.as_ref()
     }

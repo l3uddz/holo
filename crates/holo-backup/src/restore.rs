@@ -290,6 +290,7 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
             .map_or((None, address.as_str()), |(stack, name)| {
                 (Some(stack), name)
             });
+        crate::apps::check_name(name)?;
         let app = apps
             .get(name)
             .filter(|app| stack.is_none_or(|stack| app.stack.as_deref() == Some(stack)))

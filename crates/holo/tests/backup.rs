@@ -471,6 +471,79 @@ fn unknown_address_is_rejected_before_compose_or_backup_writes() {
 }
 
 #[test]
+fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
+    let fx = Fixture::new();
+    fx.app("my_app");
+    fx.app("bad:name");
+    let longest_supported = "é".repeat(114);
+    fx.app(&longest_supported);
+    fx.app(&format!("{longest_supported}x"));
+    fx.write("stack/bad:name/backup.toml", "skip = 'invalid rule'");
+    fx.write(
+        "stack/resolved.json",
+        &format!(
+            r#"{{"services":{{
+                "other":{{
+                    "labels":{{"holo.backup.exclude":"cache"}},
+                    "volumes":[{{"type":"bind","source":"{unsupported}"}}]
+                }},
+                "mixed":{{
+                    "labels":{{"holo.backup.skip":"true"}},
+                    "volumes":[
+                        {{"type":"bind","source":"{unsupported}"}},
+                        {{"type":"bind","source":"{supported}"}}
+                    ]
+                }}
+            }}}}"#,
+            unsupported = fx.path("data/bad:name").display(),
+            supported = fx.path("data/my_app").display(),
+        ),
+    );
+
+    fx.create()
+        .arg("media/bad:name")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Docker bind paths cannot contain ':'",
+        ));
+    assert!(!fx.path("backups").exists());
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skipping app media/bad:name"))
+        .stderr(predicate::str::contains("use at most 228 bytes"))
+        .stderr(predicate::str::contains(
+            "ignoring backup labels of Compose service `mixed`",
+        ));
+    assert!(fx.run().join("apps/my_app.tar.zst").is_file());
+    assert!(
+        fx.run()
+            .join(format!("apps/{longest_supported}.tar.zst"))
+            .is_file()
+    );
+    assert_eq!(fx.run().join("apps").read_dir().unwrap().count(), 2);
+    fx.holo()
+        .args(["backup", "verify", "latest"])
+        .assert()
+        .success();
+
+    restore(&fx)
+        .arg("media/bad:name")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Docker bind paths cannot contain ':'",
+        ));
+    fx.write("data/my_app/data", "changed");
+    restore(&fx).arg("--apps").assert().success();
+    assert_eq!(
+        fs::read_to_string(fx.path("data/my_app/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
 fn an_unattributable_label_names_the_compose_service() {
     let fx = Fixture::new();
     fx.app("alpha");
