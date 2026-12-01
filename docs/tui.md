@@ -175,11 +175,11 @@ new holo.
 
 The screen shows the full command and asks before it runs one of these:
 
-- `holo docker up` and `holo docker down`, also from `u` and `d`;
-- `holo stack rm`;
-- `holo plugin rm`;
-- `holo env unset`;
-- `holo backup create` and `holo restore`, without `--dry-run`;
+- `holo docker up` and `holo docker down`, also from `u` and `d`.
+- `holo stack rm`.
+- `holo plugin rm`.
+- `holo env unset`.
+- `holo backup create` and `holo restore`, without `--dry-run`.
 - `holo update`, without `--check`.
 
 Press `y` to run the command. Press `n` or Esc to cancel. Enter does
