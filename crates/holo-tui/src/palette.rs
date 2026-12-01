@@ -146,7 +146,8 @@ impl Entry {
 
 /// How well `path` matches the lowercase `query`, lower is better, or
 /// `None` when it does not match: the whole path, a whole word, the start
-/// of the path, the start of a word, any part, then letters in order.
+/// of the path, the start of a word, any part, then letters in order from
+/// the start of a word (see [`letters_match`]).
 fn rank(path: &str, query: &str) -> Option<u8> {
     let path = path.to_lowercase();
     let mut words = path.split(' ');
@@ -161,13 +162,44 @@ fn rank(path: &str, query: &str) -> Option<u8> {
     } else if path.contains(query) {
         4
     } else {
-        let mut letters = path.chars();
-        if !query.chars().all(|ch| letters.any(|letter| letter == ch)) {
+        let words: Vec<Vec<char>> = path.split(' ').map(|word| word.chars().collect()).collect();
+        if !letters_match(&words, query) {
             return None;
         }
         5
     };
     Some(rank)
+}
+
+/// Whether the letters of `query`, without spaces, appear in order in
+/// `words`: the first one starts a word, and each later one comes later in
+/// the same word or starts a later word. So `dup` matches `docker up`, but
+/// `up` does not match `run a plugin`.
+fn letters_match(words: &[Vec<char>], query: &str) -> bool {
+    let query: Vec<char> = query.chars().filter(|ch| !ch.is_whitespace()).collect();
+    (0..words.len()).any(|word| from_start(words, word, &query))
+}
+
+/// Whether `query` matches from the start of `words[word]`.
+fn from_start(words: &[Vec<char>], word: usize, query: &[char]) -> bool {
+    let Some((first, rest)) = query.split_first() else {
+        return true;
+    };
+    words[word].first() == Some(first) && from(words, word, 1, rest)
+}
+
+/// Whether `query` matches after position `at` of `words[word]`: each
+/// letter comes later in that word, or starts a later word.
+fn from(words: &[Vec<char>], word: usize, at: usize, query: &[char]) -> bool {
+    let Some((first, rest)) = query.split_first() else {
+        return true;
+    };
+    let in_word = words[word]
+        .iter()
+        .enumerate()
+        .skip(at)
+        .any(|(index, letter)| letter == first && from(words, word, index + 1, rest));
+    in_word || (word + 1..words.len()).any(|later| from_start(words, later, query))
 }
 
 fn about(path: &str, command: &Command) -> String {
@@ -422,6 +454,40 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn letters_in_order_start_at_a_word() {
+        let catalog = fixture();
+        let paths = |query| -> Vec<_> {
+            catalog
+                .matching(query)
+                .map(|(_, entry)| entry.path.as_str())
+                .collect()
+        };
+        for (query, expected) in [
+            ("dup", &["docker up"][..]),
+            ("d up", &["docker up"]),
+            ("bcrt", &["backup create"]),
+            ("cnfls", &["config list"]),
+            // A first letter inside a word, or letters out of order.
+            (
+                "ocker",
+                &[
+                    "docker config",
+                    "docker up",
+                    "docker down",
+                    "docker enable",
+                    "docker disable",
+                    "docker override",
+                    "docker new",
+                ],
+            ),
+            ("kp", &[]),
+            ("pdu", &[]),
+        ] {
+            assert_eq!(paths(query), expected, "query {query}");
+        }
+    }
+
+    #[test]
     fn lists_the_best_matches_first() {
         let catalog = fixture();
         let paths = |query| -> Vec<_> {
@@ -431,10 +497,7 @@ pub(crate) mod tests {
                 .collect()
         };
         // A whole word, the start of the path, any part, letters in order.
-        assert_eq!(
-            paths("up"),
-            ["docker up", "update", "backup create", "run a plugin"]
-        );
+        assert_eq!(paths("up"), ["docker up", "update", "backup create"]);
         assert_eq!(paths("docker up")[0], "docker up");
         assert_eq!(paths("en")[..2], ["env set", "docker enable"]);
         // No query, or equal matches, keep the catalog's order.
