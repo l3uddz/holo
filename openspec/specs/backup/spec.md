@@ -299,13 +299,13 @@ When one app fails, holo SHALL delete its partial archive, go on with the others
 
 ### Requirement: One run at a time
 
-`holo backup create` and `holo restore` SHALL take an exclusive lock on `backup.lock` next to the config file, and fail at once when another backup or restore holds it.
+`holo backup create` and `holo restore` SHALL take an exclusive lock on `backup.lock` next to the config file and fail at once when another command holds it.
 
 #### Scenario: Second run
 
 - **GIVEN** a backup is running
 - **WHEN** the user runs `holo backup create` again
-- **THEN** holo fails and says that a backup or restore is running
+- **THEN** holo fails and reports that the backup lock is held
 
 ### Requirement: Dry run
 

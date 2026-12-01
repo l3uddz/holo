@@ -260,8 +260,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   `recovering containers for <app>`. If Docker cannot start one, holo stops
   and names the file `backup-stopped` next to the configuration file. Fix
   the Docker error. Then run the command again.
-- If a backup or restore fails at once because of the lock, another backup,
-  restore, or update runs. Wait until it ends.
+- If a backup or restore fails because another command holds the backup lock,
+  wait until that command finishes. Then try again.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with

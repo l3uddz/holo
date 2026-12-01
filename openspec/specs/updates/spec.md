@@ -78,9 +78,9 @@ holo SHALL compare the SHA-256 of the archive with its line in `SHA256SUMS`, and
 
 holo SHALL write a new binary to a new temporary file in the target's directory, with mode 0755, and then rename it over the target, so the target is always the old or the new file. holo's own target is the file it runs from. When that file, or a plugin's directory, was replaced or removed since holo read it, holo SHALL write nothing there, fail for it, and ask to run `holo update` again. When the directory is not writable, holo SHALL fail with an error that names it.
 
-#### Scenario: Plugin replaced during the download
+#### Scenario: Plugin directory replaced outside holo during the download
 
-- **GIVEN** the plugin `beta` is removed and installed again while `holo update` downloads its new release
+- **GIVEN** another program replaces the directory of `beta` while `holo update` downloads its new release
 - **WHEN** the download ends
 - **THEN** holo fails for `beta` with an error that it was replaced, and leaves the new installation unchanged
 
@@ -246,18 +246,24 @@ After `holo update` replaces holo's own binary, it SHALL replace its process wit
 - **WHEN** the user runs `holo update --check`
 - **THEN** holo's line shows the newer release, and holo exits with 0
 
-### Requirement: No update during a backup
+### Requirement: Updates share the backup lock
 
-`holo update` SHALL take the same exclusive lock as `holo backup create` and `holo restore` for as long as it runs, and fail at once, changing nothing, when a backup or restore holds it. `holo update --check` SHALL not take the lock.
+`holo update` SHALL take the exclusive `backup.lock` next to the configuration file, shared with `holo backup create`, `holo restore`, `holo plugin add`, and `holo plugin rm`. If another command holds the lock, the update SHALL fail at once and report that the backup lock is held. After a self-update, the lock SHALL close as the new binary starts, and the new binary SHALL take it again before reading the plugin list. `holo update --check` SHALL run without taking the lock.
 
 #### Scenario: Backup running
 
 - **GIVEN** a backup is running
 - **WHEN** the user runs `holo update`
-- **THEN** holo fails, says that a backup or restore is running, and installs nothing
+- **THEN** holo fails, reports that the backup lock is held, and installs nothing
 
 #### Scenario: Check during a backup
 
 - **GIVEN** a backup is running
 - **WHEN** the user runs `holo update --check`
 - **THEN** holo checks for releases as usual
+
+#### Scenario: Plugin replacement attempted during an earlier download
+
+- **GIVEN** `holo update` downloads a new release of `alpha` before it reaches the installed plugin `beta`
+- **WHEN** the user tries `holo plugin rm beta` and `holo plugin add beta other/repo` with the same lock file
+- **THEN** both commands fail and report that the backup lock is held, and the update checks `beta` against its installed repository
