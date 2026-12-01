@@ -16,14 +16,14 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo runs, in this order:
   1. `docker context inspect --format {{.Endpoints.docker.Host}}`
-  2. `docker compose -f compose.auto.yml --profile * config --services`
-  3. `docker compose -f compose.auto.yml -f compose.auto.labels.yml config --format json`
+  2. `docker compose -f .compose.auto.yml --profile * config --services`
+  3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
   4. `docker ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label "com.docker.compose.project.working_dir"}}`
   5. `docker network ls --format {{.Name}}`
   6. `docker network create --label holo.managed=true holo`
-  7. `docker compose -f compose.auto.yml -f compose.auto.labels.yml pull`
+  7. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml pull`
   8. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
-  9. `docker compose -f compose.auto.yml -f compose.auto.labels.yml up -d --remove-orphans`
+  9. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans`
 - **AND** holo logs `GHCR_TOKEN not set; skipping GHCR login`
 - **AND** holo never runs `docker image prune`
 - **AND** a second `holo docker up` does not create the network again
@@ -129,17 +129,17 @@ holo SHALL never print or log the output of `docker compose config --format json
 
 ### Requirement: Validate the ingress file
 
-When `holo docker config` writes `compose.auto.ingress.yml` from the resolved configuration, it SHALL run `docker compose … config --quiet` once more with that file, before it logs `configuration is valid`.
+When `holo docker config` writes `.compose.auto.ingress.yml` from the resolved configuration, it SHALL run `docker compose … config --quiet` once more with that file, before it logs `configuration is valid`.
 
 #### Scenario: Stack with a tunnel route
 
 - **GIVEN** a stack where one service asks for a public route and `public_domain` is set
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo runs, in this order:
-  1. `docker compose -f compose.auto.yml --profile * config --services`
-  2. `docker compose -f compose.auto.yml -f compose.auto.labels.yml config --quiet`
-  3. `docker compose -f compose.auto.yml -f compose.auto.labels.yml config --format json`
-  4. `docker compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml config --quiet`
+  1. `docker compose -f .compose.auto.yml --profile * config --services`
+  2. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet`
+  3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
+  4. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet`
 
 ### Requirement: Service names across stacks
 
@@ -159,7 +159,7 @@ Before `up` and `config` run Compose, holo SHALL compare the names of this stack
 
 - **GIVEN** a stack where one service asks for a public route, `public_domain` is set, and the networks `holo` and `holo_tunnel` exist
 - **WHEN** the user runs `holo docker up`
-- **THEN** holo runs `docker compose -f compose.auto.yml -f compose.auto.labels.yml -f compose.auto.ingress.yml pull` and then `up -d --remove-orphans` with the same files
+- **THEN** holo runs `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull` and then `up -d --remove-orphans` with the same files
 
 ### Requirement: Tunnel network
 
@@ -699,11 +699,11 @@ Before `up` and `down` change Docker, holo SHALL list the containers of the stac
 
 ### Requirement: Generated files after a refused project
 
-When the project folder check of `up` or `down` refuses the stack, the stack's generated files (`compose.auto.yml`, `compose.auto.labels.yml` and `compose.auto.ingress.yml`) SHALL be as they were before the command. holo SHALL put back each file it changed and remove each file it created. When holo can't put a file back, it SHALL warn and still fail with the refusal.
+When the project folder check of `up` or `down` refuses the stack, the stack's generated files under the hidden and former names SHALL be as they were before the command. holo SHALL put back each file it changed or removed and remove each file it created. When holo can't put a file back, it SHALL warn and still fail with the refusal.
 
 #### Scenario: A refusal leaves the generated files
 
-- **GIVEN** the stack folder holds `compose.auto.yml`, `compose.auto.labels.yml` and `compose.auto.ingress.yml`, and a container of the project comes from another folder
+- **GIVEN** the stack folder holds `.compose.auto.yml`, `.compose.auto.labels.yml` and `.compose.auto.ingress.yml`, and a container of the project comes from another folder
 - **WHEN** the user runs `holo docker up` or `holo docker down`
 - **THEN** holo fails, and the three files hold the same bytes as before
 
@@ -713,9 +713,15 @@ When the project folder check of `up` or `down` refuses the stack, the stack's g
 - **WHEN** the user runs `holo docker up` or `holo docker down`
 - **THEN** holo fails, and the stack folder still holds no generated file
 
+#### Scenario: A refusal restores files removed during migration
+
+- **GIVEN** the stack holds regular files under the former generated names, and a container of the project comes from another folder
+- **WHEN** the user runs `holo docker up` or `holo docker down`
+- **THEN** holo fails, restores the three former files with their original bytes, and removes any hidden generated files it created
+
 ### Requirement: Generate line
 
-holo SHALL log `generated compose.auto.yml for network <network> with <n> service(s)` as a finished step:
+holo SHALL log `generated .compose.auto.yml for network <network> with <n> service(s)` as a finished step:
 - for `holo docker config`, right after it writes the files;
 - for `holo docker up`, once the project folder check passes or holo skips the host checks, and never when the check refuses the stack.
 
