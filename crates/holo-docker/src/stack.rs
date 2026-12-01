@@ -4,7 +4,8 @@
 //! and optionally a hand-written base `compose.yml`. A regular `.disabled`
 //! file in a service directory excludes that service, and a regular
 //! `compose.local.yml` overrides its `compose.yml` on this host. The empty
-//! file `.holo-stack` marks the root as a stack while it has no service.
+//! file `.holo-stack` marks the root as a stack while it has no service,
+//! and a regular `.disabled` file in the root disables the whole stack.
 
 use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
@@ -32,7 +33,9 @@ pub(crate) const OLD_GROUPS: [&str; 2] = ["core", "app"];
 /// The folder a filesystem keeps in its root, which only root may enter.
 const LOST_FOUND: &str = "lost+found";
 
-const DISABLED_MARKER: &str = ".disabled";
+/// A regular file of this name disables a service in its directory, or a
+/// whole stack in its root.
+pub(crate) const DISABLED_MARKER: &str = ".disabled";
 
 /// A located stack root.
 #[derive(Clone)]
@@ -105,6 +108,12 @@ impl Stack {
         }
         fs::write(&marker, "").with_context(|| format!("failed to create {}", marker.display()))?;
         Ok(true)
+    }
+
+    /// Creates or removes the root's [`DISABLED_MARKER`]. Returns whether
+    /// anything changed.
+    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<bool> {
+        set_marker(&self.root.join(DISABLED_MARKER), enabled)
     }
 
     /// All services, sorted by the byte order of their Compose path.
@@ -296,22 +305,27 @@ impl Service {
 
     /// Creates or removes the `.disabled` marker. Returns whether anything changed.
     pub(crate) fn set_enabled(&self, enabled: bool) -> Result<bool> {
-        if self.is_enabled() == enabled {
-            return Ok(false);
-        }
-        let marker = self.marker();
-        let result = if enabled {
-            fs::remove_file(&marker)
-        } else {
-            fs::write(&marker, "")
-        };
-        result.with_context(|| format!("failed to update {}", marker.display()))?;
-        Ok(true)
+        set_marker(&self.marker(), enabled)
     }
 
     fn marker(&self) -> PathBuf {
         self.dir.join(DISABLED_MARKER)
     }
+}
+
+/// Removes the disabled `marker` to enable, or writes it empty to disable.
+/// Returns whether anything changed.
+fn set_marker(marker: &Path, enabled: bool) -> Result<bool> {
+    if marker.is_file() != enabled {
+        return Ok(false);
+    }
+    let result = if enabled {
+        fs::remove_file(marker)
+    } else {
+        fs::write(marker, "")
+    };
+    result.with_context(|| format!("failed to update {}", marker.display()))?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -492,6 +506,23 @@ mod tests {
         };
         assert_eq!(ids("redis"), ["redis"]);
         assert_eq!(ids("nope"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_stack_is_disabled_by_a_regular_root_marker_only() {
+        let tmp = stack(&["plex"]);
+        let stack = Stack::open(tmp.path()).unwrap();
+        let enabled = || crate::target::is_enabled(tmp.path());
+        assert!(enabled());
+        assert!(stack.set_enabled(false).unwrap());
+        assert!(!enabled());
+        assert!(!stack.set_enabled(false).unwrap());
+        // The service keeps its own state.
+        assert!(one(&stack, "plex").is_enabled());
+        assert!(stack.set_enabled(true).unwrap());
+        assert!(!tmp.path().join(".disabled").exists());
+        fs::create_dir(tmp.path().join(".disabled")).unwrap();
+        assert!(enabled());
     }
 
     #[test]
