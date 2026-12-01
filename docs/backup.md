@@ -48,6 +48,20 @@ app.
 - holo reads the backup labels of each stack without changing the stack's
   generated Compose files.
 
+At the default log level, holo shows progress during a long step. The
+line shows the bytes handled, the speed, and the total and time left
+when holo can work them out. On a terminal, holo updates the line in
+place and clears it when the step ends.
+
+While holo archives an app, it counts the compressed bytes it writes.
+The size of that app's archive in the newest healthy run gives an estimate.
+A `~` marks this estimate, as in `12.4 GiB of ~38.2 GiB`. Once the bytes
+written pass the estimate, holo shows the bytes written and the speed.
+
+While holo extracts an app during a restore, it counts the bytes it reads
+from the archive. The total comes from the manifest, which lists the
+archives in the run.
+
 holo reports each finished app archive as `✓ archived <app> (<size>)`.
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with
@@ -101,6 +115,12 @@ one app counts the same as a full run.
 
 holo removes the old run only after the new run is complete. So
 `backup_dir` needs room for two runs while a backup runs.
+
+Before holo writes a run or stops any containers, it checks the free space
+in `backup_dir`. It uses the newest healthy run to estimate the space for
+`holo.tar.zst` and any selected app archives in that run. If holo has no
+earlier archive to estimate from, it says so and continues. A dry run
+shows the estimate next to the free space when holo has one.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -169,8 +189,11 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
+During a long upload or download, holo shows progress from the byte counts
+that rclone reports.
+
 If rclone fails, holo reports the last error message it received from rclone.
-To see each rclone message as it arrives, run the command with `-v`.
+To see rclone's diagnostic messages as they arrive, run the command with `-v`.
 
 ## Restore a run from the remote
 
@@ -219,7 +242,8 @@ the run fails. The timer tries again at the next scheduled time.
 holo tries to enable lingering so the timer runs after you log out. If
 that fails, follow the command in the warning. Use `holo backup schedule show`
 to see the next run time and the result of the last run. To read a
-scheduled run's log, use `journalctl --user -u holo-backup`.
+scheduled run's log, use `journalctl --user -u holo-backup`. The journal
+shows one progress line every 30 seconds during a long step.
 
 If you move the holo binary, set the schedule again from the new location.
 The timer's service stores the path to the binary.
@@ -410,6 +434,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 
 ## If something goes wrong
 
+- If holo reports `backup_dir has <free> free, and the new run needs about <estimate>`,
+  free space or set `backup_dir` to a larger disk. holo stops before it writes
+  the run or stops any containers.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.

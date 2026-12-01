@@ -14,5 +14,5 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 3. Docs and checks
 
-- [ ] 3.1 Describe the progress line in `docs/backup.md`: what it shows, `~`, what a scheduled run's journal shows, and the restore and transfer lines. Update `AGENTS.md`: `progress.rs` in `holo-log`, and `HOLO_TEST_PROGRESS_MS` and `HOLO_TEST_FREE_SPACE` in the list of debug-only test variables. Describe the space check in `docs/backup.md` and its error in "If something goes wrong". Commit: `docs(backup): describe the progress line`.
+- [x] 3.1 Describe the progress line in `docs/backup.md`: what it shows, `~`, what a scheduled run's journal shows, and the restore and transfer lines. Update `AGENTS.md`: `progress.rs` in `holo-log`, and `HOLO_TEST_PROGRESS_MS` and `HOLO_TEST_FREE_SPACE` in the list of debug-only test variables. Describe the space check in `docs/backup.md` and its error in "If something goes wrong". Commit: `docs(backup): describe the progress line`.
 - [ ] 3.2 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
