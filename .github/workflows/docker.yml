@@ -68,6 +68,9 @@ jobs:
           echo "$current" |
             jq --argjson on "$snapshotter" '.features["containerd-snapshotter"] = $on' |
             sudo tee "$file"
+          # The apt install restarts Docker several times; clear systemd's
+          # start limit so this restart isn't refused as too frequent.
+          sudo systemctl reset-failed docker.service docker.socket || true
           sudo systemctl restart docker
           drivers=$(docker info --format '{{.DriverStatus}}')
           echo "DriverStatus: $drivers"
