@@ -621,6 +621,7 @@ dependencies = [
  "clap",
  "holo-config",
  "holo-docker",
+ "holo-http",
  "holo-log",
  "ignore",
  "rustix",
@@ -632,6 +633,7 @@ dependencies = [
  "tempfile",
  "toml",
  "tracing",
+ "ureq",
  "zstd",
 ]
 

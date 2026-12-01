@@ -136,6 +136,7 @@ fn has_data(app: &App, manifest: &mut Manifest) -> bool {
     );
     archive.status = Status::Failed;
     archive.error = Some(error);
+    archive.failure_stage = Some("data folder");
     manifest.archives.push(archive);
     false
 }

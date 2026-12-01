@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read as _;
-use std::process::{Child, Command, ExitStatus, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::process::{Child, Command, ExitCode, ExitStatus, Output};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -21,6 +21,8 @@ use crate::proc;
 pub struct Interrupted {
     operation: Operation,
     failure: Option<anyhow::Error>,
+    signal: i32,
+    exit_with_signal: bool,
 }
 
 #[derive(Debug)]
@@ -34,6 +36,23 @@ impl Interrupted {
     #[must_use]
     pub fn failure(&self) -> Option<&anyhow::Error> {
         self.failure.as_ref()
+    }
+
+    /// Exit status for the interruption.
+    pub fn exit_code(&self) -> ExitCode {
+        let status = if self.exit_with_signal {
+            128 + self.signal
+        } else {
+            130
+        };
+        ExitCode::from(u8::try_from(status).unwrap_or(130))
+    }
+
+    pub(crate) fn exit_with_signal(mut error: anyhow::Error) -> anyhow::Error {
+        if let Some(interrupted) = error.downcast_mut::<Self>() {
+            interrupted.exit_with_signal = true;
+        }
+        error
     }
 
     /// Whether the new run was written and only its upload or retention stopped.
@@ -75,7 +94,7 @@ pub(crate) struct Interrupt {
 
 #[derive(Default)]
 struct State {
-    cancelled: AtomicBool,
+    signal: AtomicI32,
     aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
     rclone: Mutex<Option<Pid>>,
@@ -90,10 +109,20 @@ impl Interrupt {
         let thread_state = Arc::clone(&state);
         let env = config.exports();
         let thread = std::thread::spawn(move || {
-            if let Some(signal) = signals.forever().next() {
-                thread_state.cancelled.store(true, Ordering::Release);
-                cancel_rclone(&thread_state, signal);
-                cancel_helpers(&env, &thread_state);
+            let mut pending = signals.forever();
+            if let Some(signal) = pending.next() {
+                thread_state.signal.store(signal, Ordering::Release);
+                // Cancellation can wait on Docker. Keep receiving signals
+                // while the worker stops rclone and the helpers.
+                std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        cancel_rclone(&thread_state, signal);
+                        cancel_helpers(&env, &thread_state);
+                    });
+                    if let Some(second) = pending.next() {
+                        std::process::exit(128 + second);
+                    }
+                });
             }
         });
         Ok(Self {
@@ -104,7 +133,7 @@ impl Interrupt {
     }
 
     pub(crate) fn cancelled(&self) -> bool {
-        self.state.cancelled.load(Ordering::Acquire)
+        self.state.signal.load(Ordering::Acquire) != 0
     }
 
     pub(crate) fn check(&self) -> Result<()> {
@@ -127,11 +156,18 @@ impl Interrupt {
     }
 
     fn finish_operation<T>(&self, operation: Operation, result: Result<T>) -> Result<T> {
-        if !self.cancelled() {
+        let signal = self.state.signal.load(Ordering::Acquire);
+        if signal == 0 {
             return result;
         }
         let failure = result.err().filter(|err| !err.is::<Cancelled>());
-        Err(Interrupted { operation, failure }.into())
+        Err(Interrupted {
+            operation,
+            failure,
+            signal,
+            exit_with_signal: false,
+        }
+        .into())
     }
 
     pub(crate) fn abort_helpers(&self, config: &Config) {

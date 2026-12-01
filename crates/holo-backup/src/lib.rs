@@ -6,6 +6,7 @@ mod config_archive;
 mod extract;
 mod helper;
 mod manifest;
+mod notify;
 pub mod overview;
 mod proc;
 mod rclone;
@@ -44,22 +45,7 @@ pub struct BackupArgs {
 #[derive(Debug, Subcommand)]
 enum BackupCommand {
     /// Back up the config, stacks and app folders.
-    Create {
-        /// Services to back up, as name or stack/name. Defaults to every service.
-        #[arg(value_name = "ADDRESS")]
-        addresses: Vec<String>,
-        /// Read live data without stopping containers or taking a snapshot.
-        #[arg(long)]
-        live: bool,
-        /// Plan a backup without making a run or stopping containers.
-        #[arg(long)]
-        dry_run: bool,
-        #[arg(long, hide = true)]
-        scheduled: bool,
-        /// Exclude a path using a gitignore pattern. Repeat for more patterns.
-        #[arg(long, value_name = "PATTERN")]
-        exclude: Vec<String>,
-    },
+    Create(CreateArgs),
     /// List backup runs, newest first.
     Ls {
         /// List runs on the backup remote.
@@ -90,6 +76,24 @@ enum BackupCommand {
         #[arg(default_value = "latest")]
         run: String,
     },
+}
+
+#[derive(Debug, Args)]
+struct CreateArgs {
+    /// Services to back up, as name or stack/name. Defaults to every service.
+    #[arg(value_name = "ADDRESS")]
+    addresses: Vec<String>,
+    /// Read live data without stopping containers or taking a snapshot.
+    #[arg(long)]
+    live: bool,
+    /// Plan a backup without making a run or stopping containers.
+    #[arg(long)]
+    dry_run: bool,
+    #[arg(long, hide = true)]
+    scheduled: bool,
+    /// Exclude a path using a gitignore pattern. Repeat for more patterns.
+    #[arg(long, value_name = "PATTERN")]
+    exclude: Vec<String>,
 }
 
 /// Arguments for holo's internal container entry point.
@@ -131,13 +135,7 @@ enum HelperCommand {
 /// Returns an error when the requested operation cannot finish.
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
     match &args.command {
-        BackupCommand::Create {
-            addresses,
-            exclude,
-            live,
-            dry_run,
-            ..
-        } => run::create(config, version, addresses, exclude, *live, *dry_run),
+        BackupCommand::Create(args) => run::create(config, version, args),
         BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
         BackupCommand::Ls { .. } => verify::ls(config),
         BackupCommand::Upload => remote::upload(config),

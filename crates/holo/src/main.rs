@@ -77,15 +77,7 @@ fn main() -> ExitCode {
             return interrupted.exit_code();
         }
         if let Some(interrupted) = err.downcast_ref::<holo_backup::Interrupted>() {
-            if let Some(failure) = interrupted.failure() {
-                error!("{failure:#}");
-            }
-            if interrupted.after_backup() {
-                tracing::warn!("{interrupted}");
-            } else {
-                holo_log::note!("{interrupted}");
-            }
-            return ExitCode::from(130);
+            return backup_interrupted(interrupted);
         }
         if let Some(skipped) = err.downcast_ref::<holo_backup::Skipped>() {
             tracing::warn!("{skipped}");
@@ -94,6 +86,18 @@ fn main() -> ExitCode {
         error!("{err:#}");
         ExitCode::FAILURE
     })
+}
+
+fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {
+    if let Some(failure) = interrupted.failure() {
+        error!("{failure:#}");
+    }
+    if interrupted.after_backup() {
+        tracing::warn!("{interrupted}");
+    } else {
+        holo_log::note!("{interrupted}");
+    }
+    interrupted.exit_code()
 }
 
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {

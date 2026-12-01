@@ -51,6 +51,8 @@ pub(crate) struct Archive {
     pub skipped: Vec<PathBuf>,
     pub status: Status,
     pub error: Option<String>,
+    #[serde(skip)]
+    pub failure_stage: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -212,6 +214,7 @@ impl Archive {
             skipped: Vec::new(),
             status: Status::Complete,
             error: None,
+            failure_stage: None,
         }
     }
 }

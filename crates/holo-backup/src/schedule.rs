@@ -206,8 +206,9 @@ impl UnitFiles {
         self.read_units()?;
         let binary = env::current_exe().context("find the running holo binary")?;
         let path = env::var_os("PATH").context("PATH is not set")?;
-        let config = path::absolute(config.path()).context("find the absolute HOLO_CONFIG path")?;
-        let service = render_service(&binary, &path, &config)?;
+        let config_path =
+            path::absolute(config.path()).context("find the absolute HOLO_CONFIG path")?;
+        let service = render_service(&binary, &path, &config_path)?;
         self.write(&service, &render_timer(&calendar))?;
         systemctl(&["daemon-reload"])?;
         // With Persistent=true, systemd counts from the last run that it
@@ -226,6 +227,7 @@ impl UnitFiles {
         } else {
             done!("backups run daily at {}", schedule.time);
         }
+        crate::notify::send_test(config);
         Ok(())
     }
 
