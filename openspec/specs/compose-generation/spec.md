@@ -110,7 +110,7 @@ When an enabled service's directory holds a regular file named `compose.local.ym
 
 ### Requirement: Compose invocation
 
-holo SHALL run every Compose command from the stack root as `docker compose [-f compose.yml] -f .compose.auto.yml [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`. It SHALL add `-f compose.yml` only when the stack root has a base `compose.yml`, and each generated `-f` file only when that file exists. The Compose project name therefore stays the name of the stack directory.
+holo SHALL run every Compose command from the stack root as `docker compose [-f compose.yml] -f .compose.auto.yml [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`. It SHALL add `-f compose.yml` only when the stack root has a base `compose.yml`, and each generated `-f` file only when that file exists. Both attempts to list services for labels SHALL omit `-f .compose.auto.labels.yml`. The Compose project name therefore stays the name of the stack directory.
 
 #### Scenario: Stack with a base file
 
@@ -136,7 +136,7 @@ A base `compose.yml` SHALL be optional. When it sets `networks.default` settings
 
 ### Requirement: Labels
 
-Each time it generates `.compose.auto.yml`, holo SHALL also write `.compose.auto.labels.yml`. That file SHALL give every service that Compose lists the labels `holo.managed: "true"` and `holo.stack: <stack directory name>`, merged with the service's own labels. holo SHALL quote service names and the stack name, and write `$` as `$$`, so Compose never substitutes a variable in them.
+When Compose lists one or more services during generation, holo SHALL write `.compose.auto.labels.yml`. That file SHALL give every service that Compose lists the labels `holo.managed: "true"` and `holo.stack: <stack directory name>`, merged with the service's own labels. holo SHALL quote service names and the stack name, and write `$` as `$$`, so Compose never substitutes a variable in them.
 
 #### Scenario: Labels on every service
 
@@ -153,13 +153,31 @@ Each time it generates `.compose.auto.yml`, holo SHALL also write `.compose.auto
 
 ### Requirement: Service listing for labels
 
-holo SHALL remove the old labels file before it lists the services, so a stale file never names removed services. It SHALL list the services of every profile (`--profile '*'`), and SHALL fall back to the services active by default when that fails. When there is no service, holo SHALL write no labels file. When Compose cannot list the services, holo SHALL warn, write no labels file, and continue.
+holo SHALL keep the old labels file while listing services. It SHALL list all profiles (`--profile '*'`) and fall back to services active by default on failure. If the list has services, holo SHALL atomically replace the file with labels for those services. If the list is empty or the listing fails, holo SHALL remove the old file. On failure, holo SHALL also log a warning (a debug message in quiet mode) and continue.
 
 #### Scenario: Service behind a profile
 
 - **GIVEN** a service that runs only with the profile `tools`
 - **WHEN** holo generates the labels
 - **THEN** the labels file labels that service too
+
+#### Scenario: A service was removed
+
+- **GIVEN** the old labels file names a service that the stack no longer defines
+- **WHEN** Compose lists the services for labels
+- **THEN** the new labels file holds only the services Compose listed
+
+#### Scenario: No services remain
+
+- **GIVEN** the old labels file exists
+- **WHEN** Compose lists no services
+- **THEN** holo removes the old labels file
+
+#### Scenario: Interrupted listing
+
+- **GIVEN** the old labels file exists
+- **WHEN** a signal stops holo during service listing
+- **THEN** the labels file keeps its original bytes
 
 #### Scenario: Services cannot be listed
 
