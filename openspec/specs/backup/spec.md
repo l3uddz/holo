@@ -562,11 +562,11 @@ When holo cannot delete a run, it SHALL warn with the run and the error, go on w
 
 ### Requirement: Progress line
 
-During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), the speed over about the last ten seconds, and `about <time> left` when the total and the speed are known. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
+During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), and the speed over about the last ten seconds. When the total is known and the speed covers at least three seconds of samples, it SHALL show `about <time> left` if at least one whole second remains. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
 
 #### Scenario: Known total
 
-- **GIVEN** an archive of 38.2 GiB, of which holo has handled 12.4 GiB at 480 MiB/s
+- **GIVEN** an archive of 38.2 GiB, of which holo has handled 12.4 GiB at 480 MiB/s measured over at least three seconds
 - **WHEN** the progress line updates
 - **THEN** it reads `12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:54 left`
 
@@ -586,7 +586,7 @@ During a long step, holo SHALL show progress. It gives the bytes done, ` of <tot
 
 ### Requirement: Progress on a terminal and in logs
 
-On a terminal, holo SHALL update one line for the oldest running step at most five times a second and clear it when all steps end. Holo SHALL erase and redraw it around other log lines. Without a terminal, holo SHALL log a detail line for each step every 30 seconds, starting 30 seconds after that step starts. While steps overlap, each progress line SHALL start with the app or run name followed by `: `.
+On a terminal, holo SHALL update one line for the oldest running step at most five times a second and clear it when all steps end. Holo SHALL erase and redraw it around other log lines. Without a terminal, holo SHALL log a detail line for each step every 30 seconds, starting 30 seconds after that step starts. While steps overlap, each progress line SHALL start with the app or run name followed by `: `. When only one step remains, the terminal SHALL drop the label before it redraws that step.
 
 #### Scenario: Scheduled run
 

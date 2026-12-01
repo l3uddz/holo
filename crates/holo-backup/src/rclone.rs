@@ -120,7 +120,7 @@ fn output(
     let level = if verbose { "INFO" } else { "NOTICE" };
     let mut command = command("rclone", operation, level);
     if progress.is_some() {
-        command.args(["--stats", "5s", "--stats-log-level", "NOTICE"]);
+        command.args(["--stats", "1s", "--stats-log-level", "NOTICE"]);
     }
     command.args(args);
     let Some(interrupt) = interrupt else {

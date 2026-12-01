@@ -52,6 +52,9 @@ At the default log level, holo shows progress during a long step. The
 line shows the bytes handled, the speed, and the total and time left
 when holo can work them out. On a terminal, holo updates one line for the
 oldest step still running and shows its name when steps overlap.
+The name drops as soon as only one step is running. holo shows the time
+left once its speed covers at least three seconds and at least one whole
+second remains.
 
 While holo archives an app, it counts the compressed bytes it writes.
 The size of that app's archive in the newest healthy run gives an estimate.
@@ -189,8 +192,8 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
-During a long upload or download, holo shows progress from the byte counts
-that rclone reports.
+During a long upload or download, rclone reports byte counts once a second.
+holo uses them to show progress.
 
 If rclone fails, holo reports the first error message it received from rclone, because that one usually names the cause. If rclone reported more errors, holo says so.
 To see rclone's diagnostic messages as they arrive, run the command with `-v`.

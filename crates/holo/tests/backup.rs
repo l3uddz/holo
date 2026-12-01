@@ -208,7 +208,7 @@ print(json.dumps([
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
-        [ "$1 $2 $3 $4" = "--stats 5s --stats-log-level NOTICE" ]
+        [ "$1 $2 $3 $4" = "--stats 1s --stats-log-level NOTICE" ]
         shift 4
         source=$(path "$1")
         target=$(path "$2")
@@ -1588,7 +1588,7 @@ fn rclone_copy_stats_show_progress_during_upload_and_download() {
 
     for line in fx.rclone_log().lines() {
         assert_eq!(
-            line.contains("--stats 5s --stats-log-level NOTICE"),
+            line.contains("--stats 1s --stats-log-level NOTICE"),
             line.starts_with("copy "),
             "{line}"
         );

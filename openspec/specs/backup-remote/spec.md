@@ -309,7 +309,7 @@ holo SHALL pass rclone only run folders and remote paths. It SHALL never run `rc
 
 ### Requirement: Transfer progress
 
-During the `rclone copy` of an upload and of a download, holo SHALL pass `--stats 5s --stats-log-level NOTICE` and show the progress line of the `backup` capability from the `bytes` and `totalBytes` of rclone's stats. Stats SHALL never appear as rclone messages, also not with `-v`, and SHALL never be named in an error. Other rclone commands SHALL run without these flags.
+During the `rclone copy` of an upload and of a download, holo SHALL pass `--stats 1s --stats-log-level NOTICE` and show the progress line of the `backup` capability from the `bytes` and `totalBytes` of rclone's stats. Stats SHALL never appear as rclone messages, also not with `-v`, and SHALL never be named in an error. Other rclone commands SHALL run without these flags.
 
 #### Scenario: Long upload
 
