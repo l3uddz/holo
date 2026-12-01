@@ -1,6 +1,6 @@
 # Getting started
 
-This page helps you install holo, make a first stack with one service, and
+This page helps you install holo, create a first stack with one service, and
 deploy it. It also shows how holo output looks. For the words that this page
 uses, see [Words holo uses](README.md#words-holo-uses).
 
@@ -20,7 +20,7 @@ holo --version
 
 ## Set the user that containers run as
 
-The services that holo makes run as the user and group that you set. Use your
+The services that holo creates run as the user and group that you set. Use your
 own user, or another user that owns the app data. `id -u` and `id -g` show
 the numbers of your user:
 
@@ -35,7 +35,7 @@ preference, see [Configuration](configuration.md).
 
 ## Make a stack
 
-A stack is a folder with one folder for each service. Make one named
+A stack is a folder with one folder for each service. Create one named
 `media`:
 
 ```sh
@@ -49,7 +49,7 @@ You see:
 · add a service with `holo docker new media/<service> --image <image>`
 ```
 
-holo makes the folder in `stacks_dir`, which is `~/holo` by default. It also
+holo creates the folder in `stacks_dir`, which is `~/holo` by default. It also
 registers the stack, so that holo knows it. See [Stacks](stacks.md).
 
 ## Add a service
@@ -66,27 +66,29 @@ You see:
 ✓ created /home/alice/holo/media/whoami/compose.yml; review it, then run `holo docker up media`
 ```
 
-holo writes `whoami/compose.yml` in the stack. Open it and read it. The
-container keeps its data in `<data_dir>/whoami`. `data_dir` is `/opt` by
-default. holo creates that folder when you deploy, as the user who runs
-holo. So make sure that this user can create folders in `data_dir`, or set
-`data_dir` to another folder. See [Services](services.md) for what the file
-holds, and for how to change it.
+holo writes `whoami/compose.yml` in the stack. Read the file to see what
+holo generated. See [Services](services.md) for what the file holds and how
+to change it.
+
+The container keeps its data in `<data_dir>/whoami`. `data_dir` is `/opt` by
+default. When you deploy, holo creates that folder as the user who runs
+holo. Make sure that this user can create folders in `data_dir`, or set
+`data_dir` to another folder.
 
 ## Deploy the stack
 
-Make sure that Compose accepts the stack, then start it:
+First, make sure that Compose accepts the stack. Then start it:
 
 ```sh
 holo docker config media
 holo docker up media
 ```
 
-`holo docker config` writes the files that holo generates, and asks Compose
+`holo docker config` writes the files that holo generates and asks Compose
 to read the stack. `holo docker up` starts the containers. For what `up`
 does step by step, see [Deploying stacks](deploy.md).
 
-List the services and whether they are enabled:
+List the services and their enabled state:
 
 ```sh
 holo docker ls
@@ -103,9 +105,9 @@ route. See [Routes](routes.md).
 
 ## How output looks
 
-holo writes its messages to stderr. Command results, such as the list of
-`holo docker ls`, go to stdout. By default, holo shows one line for each
-step. Each line starts with an icon:
+holo writes its messages to stderr (standard error). Command results, such
+as the list from `holo docker ls`, go to stdout (standard output). By
+default, holo shows one line for each step. Each line starts with an icon:
 
 | Icon | Meaning |
 | --- | --- |
@@ -135,31 +137,31 @@ four spaces, as plain lines:
 holo colors the icons only when stderr is a terminal and `NO_COLOR` is not
 set.
 
-These options change how much holo shows:
+These flags change how much holo shows:
 
-| Option | What holo shows |
+| Flag | What holo shows |
 | --- | --- |
 | none | The `info` level: a line for each step. |
 | `-q` | Warnings and errors only. |
-| `-v` | Also debug output: every command that holo runs. |
-| `-vv` | Also trace output: the variables that holo exports. |
+| `-v` | Info lines and debug output: every command that holo runs. |
+| `-vv` | Info, debug, and trace output: the variables that holo exports. |
 
-With `-v` and `-vv`, lines show timestamps, targets and level names instead
+With `-v` and `-vv`, lines show timestamps, targets, and level names instead
 of icons. Trace output masks the value of every variable that is not a
 `HOLO_*` preference.
 
 ## If something goes wrong
 
-- If holo says `no stacks are registered`, make a stack first. See [Make a stack](#make-a-stack).
+- If holo says `no stacks are registered`, create a stack first. See [Make a stack](#make-a-stack).
 - If Compose stops with `run holo config set uid <uid>` or
   `gid <gid>`, set those preferences. See
   [Set the user that containers run as](#set-the-user-that-containers-run-as).
 - If `holo docker up` fails with `failed to create` and a folder in
   `data_dir`, your user cannot write to `data_dir`. Set `data_dir` to a folder that your
   user can write to, such as `holo config set data_dir /srv/apps`, or create
-  the folder of the service yourself.
-- If `holo docker up` fails with an error of Compose, run
-  `holo docker config <stack>`. It shows the error of Compose, so that you
+  the service folder yourself.
+- If `holo docker up` fails with a Compose error, run
+  `holo docker config <stack>`. It shows the Compose error, so that you
   can fix the file.
 - If you want more detail, add `-v` to the command. holo then shows every
   command that it runs.
