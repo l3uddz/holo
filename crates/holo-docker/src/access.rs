@@ -29,6 +29,7 @@ use crate::compose;
 use crate::deploy::{Deployment, put_back};
 use crate::dockflare_state;
 use crate::infra;
+use crate::interrupt;
 use crate::managed;
 use crate::overrides::{self, LabelWrite, Restored};
 use crate::stack::{Service, Stack};
@@ -70,10 +71,15 @@ struct Run<'a> {
     stack: Stack,
     config: &'a Config,
     service: Service,
+    providers: Vec<Provider>,
+    route: Route,
+}
+
+/// The route and its Cloudflare checks, independent of the local deployment.
+struct Route {
     client: Client,
     zone: Zone,
     auth_domain: String,
-    providers: Vec<Provider>,
     target: Target,
     scan: Scan,
     group: Option<Group>,
@@ -98,14 +104,14 @@ impl Group {
 /// Runs `holo docker access` on the service that `options` names.
 pub(crate) fn run(config: &Config, options: &Options<'_>) -> Result<()> {
     let mut run = checks(config, options)?;
-    let policies = match &run.group {
+    let policies = match &run.route.group {
         Some(group) => Policies::Group(&group.id),
         None => Policies::Custom(&run.providers),
     };
-    let labels = route_labels(&run.target, policies);
+    let labels = route_labels(&run.route.target, policies);
     plan(&run, &labels, options.check)?;
     if options.check {
-        return check_only(&mut run, &labels);
+        return check_only(run, &labels);
     }
     ensure!(
         options.yes || io::stdin().is_terminal(),
@@ -117,7 +123,7 @@ pub(crate) fn run(config: &Config, options: &Options<'_>) -> Result<()> {
     };
     let created = ensure_backstop(&mut run, &mut answers)?;
     ask_deploy(&mut answers, run.stack.root(), created)?;
-    deploy(&mut run, &labels, created)
+    interrupt::run(|| deploy(run, &labels, created))
 }
 
 /// What holo changed before the labels, for errors.
@@ -182,23 +188,25 @@ fn checks<'a>(config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
         stack,
         config,
         service,
-        client,
-        zone,
-        auth_domain: org.auth_domain,
         providers,
-        target,
-        scan: Scan::default(),
-        group,
-        timing: Timing::DEFAULT,
+        route: Route {
+            client,
+            zone,
+            auth_domain: org.auth_domain,
+            target,
+            scan: Scan::default(),
+            group,
+            timing: Timing::DEFAULT,
+        },
     };
-    let (covered, listed) = listed(&run)?;
-    run.scan = scan(&covered, &run.target)?;
-    if run.group.is_some() {
+    let (covered, listed) = listed(&run.route)?;
+    run.route.scan = scan(&covered, &run.route.target)?;
+    if run.route.group.is_some() {
         check_rule(
             rule.flatten().as_ref(),
-            run.scan.exact.as_deref(),
+            run.route.scan.exact.as_deref(),
             &listed,
-            &run.target.hostname,
+            &run.route.target.hostname,
         )?;
     }
     Ok(run)
@@ -249,28 +257,28 @@ fn find_zone(client: &Client, hostname: &str, public_domain: &str) -> Result<Zon
 
 /// The Access applications of the account and the zone that cover the
 /// route, each once and with its policies.
-fn covering(run: &Run<'_>) -> Result<Vec<Covered>> {
-    Ok(listed(run)?.0)
+fn covering(route: &Route) -> Result<Vec<Covered>> {
+    Ok(listed(route)?.0)
 }
 
 /// [`covering`], and the IDs of every application listed.
-fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
+fn listed(route: &Route) -> Result<(Vec<Covered>, BTreeSet<String>)> {
     let mut found = Vec::new();
     let mut ids = BTreeSet::new();
     for scope in [
-        Scope::Account(&run.zone.account_id),
-        Scope::Zone(&run.zone.id),
+        Scope::Account(&route.zone.account_id),
+        Scope::Zone(&route.zone.id),
     ] {
-        for app in run.client.apps(scope)? {
+        for app in interrupt::step(|| route.client.apps(scope))?? {
             // Cloudflare lists an account's application in the zone's list
             // too; count each application once.
             if !ids.insert(app.id.clone()) {
                 continue;
             }
-            let Some(cover) = cover(&app, &run.target) else {
+            let Some(cover) = cover(&app, &route.target) else {
                 continue;
             };
-            let policies = run.client.policies(scope, &app.id)?;
+            let policies = interrupt::step(|| route.client.policies(scope, &app.id))??;
             found.push(Covered {
                 app,
                 cover,
@@ -283,7 +291,13 @@ fn listed(run: &Run<'_>) -> Result<(Vec<Covered>, BTreeSet<String>)> {
 
 /// Logs the changes the run makes, or would make with `--check`.
 fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
-    let emails: Vec<String> = run.target.emails.iter().map(|e| mask_email(e)).collect();
+    let emails: Vec<String> = run
+        .route
+        .target
+        .emails
+        .iter()
+        .map(|e| mask_email(e))
+        .collect();
     let logins: Vec<String> = run
         .providers
         .iter()
@@ -291,11 +305,11 @@ fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
         .collect();
     note!(
         "the route {} admits {} through {}",
-        run.target.hostname,
+        run.route.target.hostname,
         emails.join(", "),
         logins.join(", ")
     );
-    if let Some(group) = &run.group {
+    if let Some(group) = &run.route.group {
         note!(
             "the route takes its policy from the Dockflare group `{}`",
             group.id
@@ -309,7 +323,7 @@ fn plan(run: &Run<'_>, labels: &[(String, String)], check: bool) -> Result<()> {
             run.service.id()
         );
     }
-    if check && !differ && in_place(&run.scan) {
+    if check && !differ && in_place(&run.route.scan) {
         note!("plan: nothing to change");
     } else {
         note!("plan: deploy the stack, then check the route");
@@ -324,34 +338,34 @@ fn in_place(scan: &Scan) -> bool {
 }
 
 fn plan_apps(run: &Run<'_>) {
-    if let Some(id) = &run.scan.backstop {
+    if let Some(id) = &run.route.scan.backstop {
         warn!(
             "using the existing wildcard Access application {id} for {}",
-            run.target.wildcard
+            run.route.target.wildcard
         );
     } else {
         note!(
             "plan: create a wildcard Access application for {}",
-            run.target.wildcard
+            run.route.target.wildcard
         );
     }
-    if run.scan.pending {
+    if run.route.scan.pending {
         note!(
             "Dockflare's Access application for {} does not match yet; Dockflare replaces its \
              policies after the deployment",
-            run.target.hostname
+            run.route.target.hostname
         );
-    } else if run.scan.exact.is_some() {
+    } else if run.route.scan.exact.is_some() {
         note!(
             "the existing Access application for {} already matches",
-            run.target.hostname
+            run.route.target.hostname
         );
     }
 }
 
 // --check.
 
-fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
+fn check_only(run: Run<'_>, labels: &[(String, String)]) -> Result<()> {
     if !route_on(&overrides::local_labels(&run.service)?)? {
         note!("not verified: the route is off");
         return Ok(());
@@ -360,8 +374,8 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
         note!("not verified: the route does not use these Access labels yet");
         return Ok(());
     }
-    let before = run.scan.clone();
-    verify(run, &before).with_context(|| {
+    let hostname = run.route.target.hostname.clone();
+    interrupt::wait_for_read_only(move || verify(run.route)).with_context(|| {
         format!(
             "the route may be open; stop the UI with `docker stop {}` and see the steps for \
              stopping the route at once in docs/dockflare.md",
@@ -370,7 +384,7 @@ fn check_only(run: &mut Run<'_>, labels: &[(String, String)]) -> Result<()> {
     })?;
     done!(
         "verified: {} asks for the Cloudflare Access login",
-        run.target.hostname
+        hostname
     );
     Ok(())
 }
@@ -454,63 +468,82 @@ fn confirm(question: &str, input: &mut dyn BufRead) -> Result<bool> {
 /// Creates the backstop when it is missing, then reads it back. Returns
 /// whether it created one.
 fn ensure_backstop(run: &mut Run<'_>, answers: &mut Answers) -> Result<bool> {
-    if run.scan.backstop.is_some() {
+    if run.route.scan.backstop.is_some() {
         return Ok(false);
     }
-    ask_backstop(answers, &run.target.wildcard)?;
-    let emails: Vec<String> = run.target.emails.iter().cloned().collect();
-    let ids: Vec<String> = run.target.providers.iter().cloned().collect();
+    ask_backstop(answers, &run.route.target.wildcard)?;
+    let emails: Vec<String> = run.route.target.emails.iter().cloned().collect();
+    let ids: Vec<String> = run.route.target.providers.iter().cloned().collect();
     let backstop = Backstop {
-        domain: &run.target.wildcard[2..],
+        domain: &run.route.target.wildcard[2..],
         providers: &ids,
         emails: &emails,
     };
     let id = run
+        .route
         .client
-        .create_backstop(&run.zone.account_id, &backstop)
+        .create_backstop(&run.route.zone.account_id, &backstop)
         .context("the wildcard Access application may exist now; check the Access applications")?;
     done!(
         "created the wildcard Access application {id} for {}",
-        run.target.wildcard
+        run.route.target.wildcard
     );
     let read_back = || -> Result<Scan> {
-        let covered = covering(run)?;
-        let found = scan(&covered, &run.target)?;
-        check_new_backstop(&found, &covered, &id, &run.target)?;
+        let covered = covering(&run.route)?;
+        let found = scan(&covered, &run.route.target)?;
+        check_new_backstop(&found, &covered, &id, &run.route.target)?;
         Ok(found)
     };
-    run.scan = read_back().context(changed(true))?;
+    run.route.scan = read_back().context(changed(true))?;
     Ok(true)
 }
 
 /// Writes the labels, checks the resolved configuration and the project's
 /// folders, deploys and verifies. From the deployment on, a failure stops the UI.
-fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Result<()> {
+fn deploy(run: Run<'_>, labels: &[(String, String)], created: bool) -> Result<()> {
+    interrupt::check()?;
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
     let deployment = Deployment::new(&run.stack_name, &run.stack, run.config);
-    let expected = expected_labels(run.service.name(), &run.target, labels);
+    let expected = expected_labels(run.service.name(), &run.route.target, labels);
     // A refusal here also puts back the generated files.
     let checked = deployment.generated_files().and_then(|before| {
-        pre_deploy_checks(run, &deployment, &expected).map_err(|err| put_back(&before, err))
+        pre_deploy_checks(&run, &deployment, &expected)
+            .and_then(|checked| {
+                interrupt::check()?;
+                Ok(checked)
+            })
+            .map_err(|err| put_back(&before, err))
     });
     let (project, config) = match checked {
         Ok(checked) => checked,
         Err(err) => return Err(restore_after(err, &write)),
     };
-    let before = run.scan.clone();
-    let result = deployment
+    let hostname = run.route.target.hostname.clone();
+    let checked = deployment
         .up()
         .and_then(|()| unchanged(&deployment, &config))
-        .and_then(|()| verify(run, &before));
-    match result {
+        .and_then(|()| interrupt::wait_for_read_only(move || verify(run.route)));
+    match checked {
         Ok(()) => {
             done!(
                 "verified: {} asks for the Cloudflare Access login",
-                run.target.hostname
+                hostname
             );
             Ok(())
         }
-        Err(err) => Err(fail_closed(run, &project, &write, err)),
+        Err(err) => {
+            let report = interrupt::recover(|| {
+                fail_closed(&deployment, &project, run.service.name(), &write)
+            });
+            Err(interrupt::recovery_report(
+                err,
+                format!(
+                    "{report}; see the steps for stopping the route at once in docs/dockflare.md, \
+                     and run `holo docker up {}` once the cause is fixed",
+                    run.stack_name
+                ),
+            ))
+        }
     }
 }
 
@@ -524,7 +557,7 @@ fn pre_deploy_checks(
 ) -> Result<(String, Value)> {
     let config = deployment.resolved()?;
     check_resolved(&config, run.service.name(), expected)?;
-    if let Some(group) = &run.group {
+    if let Some(group) = &run.route.group {
         check_state_mount(&config, run.service.name(), &group.dir)?;
     }
     let project = compose::project_name(&config)?;
@@ -545,32 +578,30 @@ fn unchanged(deployment: &Deployment<'_>, checked: &Value) -> Result<()> {
 
 /// Undoes the label write after a failure before the deployment.
 fn restore_after(err: anyhow::Error, write: &LabelWrite) -> anyhow::Error {
-    match write.restore() {
+    let report = match write.restore() {
         Ok(Restored::Nothing | Restored::Done) => {
-            err.context("holo started nothing, and left compose.local.yml as it was")
+            "holo started nothing, and left compose.local.yml as it was".to_owned()
         }
-        Ok(Restored::ChangedSince) => err.context(format!(
+        Ok(Restored::ChangedSince) => format!(
             "holo started nothing; {} changed during the run, so holo left it",
             write.path().display()
-        )),
-        Err(restore) => err.context(format!(
+        ),
+        Err(restore) => format!(
             "holo started nothing, and could not restore {}: {restore:#}",
             write.path().display()
-        )),
-    }
+        ),
+    };
+    interrupt::recovery_report(err, report)
 }
 
-/// Stops the UI and restores the file, then gives the error with what each
-/// step confirmed.
+/// Stops the UI, restores the file, and reports what each step confirmed.
 fn fail_closed(
-    run: &Run<'_>,
+    deployment: &Deployment<'_>,
     project: &str,
+    name: &str,
     write: &LabelWrite,
-    err: anyhow::Error,
-) -> anyhow::Error {
-    let name = run.service.name();
-    let stopped =
-        Deployment::new(&run.stack_name, &run.stack, run.config).stop_service(project, name);
+) -> String {
+    let stopped = deployment.stop_service(project, name);
     let stop = match &stopped {
         Ok(()) => format!("holo stopped the UI ({name})"),
         Err(stop) => {
@@ -586,34 +617,35 @@ fn fail_closed(
         ),
         Err(restore) => format!("could not restore {}: {restore:#}", write.path().display()),
     };
-    err.context(format!(
-        "{stop}, and {restore}; see the steps for stopping the route at once in \
-         docs/dockflare.md, and run `holo docker up {}` once the cause is fixed",
-        run.stack_name
-    ))
+    format!("{stop}, and {restore}")
 }
 
 // Verification.
 
 /// The login check, then the application check.
-fn verify(run: &mut Run<'_>, before: &Scan) -> Result<()> {
-    let prober = Prober::new(&run.target.hostname)?;
+fn verify(mut route: Route) -> Result<()> {
+    let prober = Prober::new(&route.target.hostname)?;
     await_login(
-        run.timing,
-        &run.target.hostname,
-        before.pending,
-        |timeout| prober.check(&run.auth_domain, timeout),
+        route.timing,
+        &route.target.hostname,
+        route.scan.pending,
+        |timeout| prober.check(&route.auth_domain, timeout),
     )?;
-    run.client
-        .set_deadline(Some(Instant::now() + run.timing.app));
-    let hostname = &run.target.hostname;
-    let applied = |app: Option<&str>| match &run.group {
+    route
+        .client
+        .set_deadline(Some(Instant::now() + route.timing.app));
+    let hostname = &route.target.hostname;
+    let applied = |app: Option<&str>| match &route.group {
         Some(group) => group_ready(group, hostname, app),
         None => Ok(app.is_some()),
     };
-    let found = await_app(run.timing, before, &run.target, || covering(run), applied);
-    run.client.set_deadline(None);
-    found
+    await_app(
+        route.timing,
+        &route.scan,
+        &route.target,
+        || covering(&route),
+        applied,
+    )
 }
 
 /// The longest wait for one answer of the route.
@@ -696,7 +728,7 @@ pub(crate) fn poll<T>(
         if left.is_zero() {
             return Ok(None);
         }
-        if let Some(value) = step(left)? {
+        if let Some(value) = interrupt::step(|| step(left))?? {
             return Ok(Some(value));
         }
         thread::sleep(every.min(end.saturating_duration_since(Instant::now())));

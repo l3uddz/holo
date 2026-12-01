@@ -60,9 +60,11 @@ it with a note.
 
 `holo stack add` registers a folder that has a service, a base
 `compose.yml`, or the marker. It writes the marker. Give it a name in
-`stacks_dir`, or an absolute path. holo refuses a relative path. With
-`--name`, holo registers the stack under that name instead of the folder
-name.
+`stacks_dir`, or an absolute path. holo refuses relative paths and `/`.
+With `--name`, holo registers the stack under that name. If you omit
+`--name`, holo uses the folder name. If the name is already registered,
+holo reports the taken name before it checks for a Compose project name
+clash.
 
 ### List and unregister stacks
 

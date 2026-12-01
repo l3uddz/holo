@@ -2487,6 +2487,7 @@ fn stack_add_ls_and_rm_manage_the_registry() {
     fx.holo()
         .args(["stack", "add"])
         .arg(fx.path("stack"))
+        .args(["--name", "other-name"])
         .assert()
         .failure()
         .stderr(predicate::str::contains("already registered as `stack`"));
@@ -3167,6 +3168,23 @@ fn stack_add_refuses_a_service_folder_only_of_a_stack() {
 }
 
 #[test]
+fn stack_add_refuses_the_filesystem_root() {
+    let fx = Fixture::unregistered();
+    fx.holo()
+        .args(["stack", "add", "/", "--name", "root"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "a stack path cannot be the filesystem root (`/`)",
+        ));
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout("");
+}
+
+#[test]
 fn stacks_with_the_same_directory_name_cannot_both_register() {
     let fx = Fixture::new();
     fx.write("a/prod/web/compose.yml", "services: {}\n");
@@ -3179,6 +3197,12 @@ fn stacks_with_the_same_directory_name_cannot_both_register() {
         cmd
     };
     add("a/prod", "alpha").assert().success();
+    add("b/prod", "alpha")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "a stack named `alpha` is already registered",
+        ));
     add("b/prod", "beta")
         .assert()
         .failure()

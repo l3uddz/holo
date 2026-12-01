@@ -44,7 +44,8 @@ app.
 - holo notes the folders in `data_dir` that belong to no registered
   service, and a service that has no data folder. They are not in the
   backup.
-- `--dry-run` shows the plan of a backup, and changes nothing.
+- `--dry-run` shows the backup plan without writing a backup run. holo can
+  regenerate the Compose files it uses to read backup labels.
 
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with
@@ -235,8 +236,9 @@ then restores the app data.
 - If the containers use other IDs than your user, set the target `uid` and
   `gid` before you restore. Restore maps the recorded IDs to the target IDs,
   and keeps root and other owners.
-- Restore skips the `security.selinux` extended attribute, so that the new
-  host can apply its own SELinux labels.
+- Extended attributes store extra information about a file. Restore skips
+  those with names that start with `security.`, except `security.capability`.
+  The target host can apply its own SELinux labels.
 
 ## Replace files that exist
 

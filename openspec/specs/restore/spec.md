@@ -65,7 +65,7 @@ Before applying a restore plan, holo SHALL check the required hashes, free space
 
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs, with recorded owners, modes, exact times, extended attributes and ACLs, the app folder's own included. It SHALL skip the `security.selinux` attribute. It SHALL then stop the containers that bind the folder or a path in it and their namespace dependents, swap both folders in one atomic exchange, keep the old one as `.<name>.replaced-<time>`, and start the containers. A failed unpack SHALL change nothing else.
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times, ACLs and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
 
 #### Scenario: App restored
 

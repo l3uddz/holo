@@ -109,7 +109,8 @@ pub(crate) fn check_unique(
     Ok(())
 }
 
-/// Checks a stack registration: a simple name and an absolute UTF-8 path.
+/// Checks a stack registration: a simple name and an absolute UTF-8 path
+/// with a directory name.
 pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
     ensure!(
         crate::is_stack_name(name),
@@ -121,6 +122,10 @@ pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
         path.components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
         "stack `{name}` path must not contain `.` or `..`"
+    );
+    ensure!(
+        path.file_name().is_some(),
+        "stack `{name}` path cannot be the filesystem root (`/`)"
     );
     ensure!(path.to_str().is_some(), "stack `{name}` path must be UTF-8");
     Ok(())

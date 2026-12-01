@@ -376,6 +376,10 @@ fn bare_name(target: &str) -> Option<&str> {
 
 fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
     let path = add_target(config, target)?;
+    ensure!(
+        path.file_name().is_some(),
+        "a stack path cannot be the filesystem root (`/`)"
+    );
     let stack = Stack::open(&path)?;
     ensure!(
         stack.is_stack(),
@@ -672,7 +676,7 @@ mod tests {
             .unwrap();
         let err = new_stack(&mut first, "media").unwrap_err();
         assert!(
-            format!("{err:#}").contains("Compose project `media`"),
+            format!("{err:#}").contains("a stack named `media` is already registered"),
             "{err:#}"
         );
         assert!(!home.join("media").exists());
