@@ -865,7 +865,7 @@ fn a_failed_down_deletes_nothing() {
 }
 
 #[test]
-fn down_without_dns_runs_the_same_commands() {
+fn down_without_dns_reads_no_profile() {
     let fx = Fixture::new();
     fx.holo()
         .args(["config", "unset", "public_ip"])
@@ -873,11 +873,10 @@ fn down_without_dns_runs_the_same_commands() {
         .success();
     let (ok, stderr) = fx.down();
     assert!(ok, "{stderr}");
-    assert!(
-        !fx.docker_log().contains("config --format json"),
-        "{}",
-        fx.docker_log()
-    );
+    // Only the project folder check reads the configuration.
+    let log = fx.docker_log();
+    assert!(!log.contains("--profile * config --format json"), "{log}");
+    assert_eq!(log.matches("config --format json").count(), 1, "{log}");
     assert!(fx.requests().is_empty());
 }
 

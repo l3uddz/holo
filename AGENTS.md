@@ -27,7 +27,8 @@ Cargo workspace; run commands from the repository root.
   templates make (the `# holo-template:` header), `upgrade.rs` is the
   template step of `holo update`,
   `stack.rs` opens a stack and finds its services, `compose.rs` writes `compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `images.rs` removes the images that `up` replaced,
+  bind-mount paths, `project.rs` refuses a Compose project whose containers
+  come from another folder, `images.rs` removes the images that `up` replaced,
   `ghcr.rs` handles GHCR login, `labels.rs` writes the
   `holo.*` and autoheal labels override, `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` labels), attaches containers
