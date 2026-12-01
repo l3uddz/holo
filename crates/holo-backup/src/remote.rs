@@ -123,24 +123,40 @@ impl<'a> Remote<'a> {
         Ok(ExitCode::SUCCESS)
     }
 
-    fn uploaded(&self, runs: &Runs, local: &[LocalRun]) -> Result<BTreeMap<String, bool>> {
+    fn uploaded(
+        &self,
+        base: &Path,
+        runs: &Runs,
+        local: &[LocalRun],
+    ) -> Result<BTreeMap<String, bool>> {
         let local_health: BTreeMap<_, _> = local
             .iter()
             .filter(|run| run.host.as_deref() == Some(self.host))
             .map(|run| (run.name.as_str(), run.healthy))
             .collect();
-        runs.iter()
-            .filter(|(_, run)| run.uploaded())
-            .map(|(name, _)| {
-                let healthy = match local_health.get(name.as_str()) {
-                    Some(&healthy) => healthy,
-                    None => self
-                        .read_health(name)
-                        .with_context(|| format!("read remote run {name}"))?,
-                };
-                Ok((name.clone(), healthy))
-            })
-            .collect()
+        let mut uploaded = BTreeMap::new();
+        for (name, run) in runs.iter().filter(|(_, run)| run.uploaded()) {
+            let healthy = match local_health.get(name.as_str()) {
+                // A manifest cut short on the remote must not vouch for the run.
+                Some(&healthy) => same_manifest(&base.join(name), &run.files)?.then_some(healthy),
+                None => self.remote_health(name)?,
+            };
+            if let Some(healthy) = healthy {
+                uploaded.insert(name.clone(), healthy);
+            }
+        }
+        Ok(uploaded)
+    }
+
+    fn remote_health(&self, name: &str) -> Result<Option<bool>> {
+        match self.read_health(name) {
+            Ok(healthy) => Ok(Some(healthy)),
+            Err(err) => {
+                self.interrupt.check()?;
+                warn!("cannot read remote run {name}, so holo counts it as incomplete: {err:#}");
+                Ok(None)
+            }
+        }
     }
 
     fn read_health(&self, name: &str) -> Result<bool> {
@@ -184,6 +200,10 @@ impl<'a> Remote<'a> {
                 OsStr::new(&format!("{path}/{MANIFEST_FILE}")),
             ],
         )?;
+        ensure!(
+            same_manifest(dir, &run_files(self.interrupt, &path)?)?,
+            "remote {MANIFEST_FILE} is missing or has the wrong size"
+        );
         Ok(())
     }
 
@@ -238,7 +258,7 @@ impl<'a> Remote<'a> {
         let local = run::read_local_runs(base)?;
         let keep = run::keep_count(config, Key::BackupKeepRemote)?;
         let listing = self.runs().and_then(|runs| {
-            let uploaded = self.uploaded(&runs, &local)?;
+            let uploaded = self.uploaded(base, &runs, &local)?;
             Ok((runs, uploaded))
         });
         let Some((runs, uploaded)) = self.checked_listing(listing)? else {
@@ -306,10 +326,10 @@ fn listing_entry(line: &str) -> Result<(&str, Option<u64>)> {
     if let Some(dir) = path.strip_suffix('/') {
         return Ok((dir, None));
     }
-    let size = size
-        .parse()
-        .with_context(|| format!("invalid rclone size for {path}"))?;
-    Ok((path, Some(size)))
+    // rclone prints -1 for files without a size, such as Google Docs. Such a
+    // file never matches an archive, so it fails the size checks instead of
+    // the whole listing.
+    Ok((path, Some(size.parse().unwrap_or(u64::MAX))))
 }
 
 fn add_file(files: &mut Files, path: &str, size: u64) -> Result<()> {
@@ -376,8 +396,20 @@ fn local_files(dir: &Path) -> Result<Files> {
     Ok(files)
 }
 
+fn same_manifest(dir: &Path, remote: &Files) -> Result<bool> {
+    let path = dir.join(MANIFEST_FILE);
+    let size = fs::metadata(&path)
+        .with_context(|| format!("read {}", path.display()))?
+        .len();
+    Ok(remote.get(MANIFEST_FILE) == Some(&size))
+}
+
 fn check_remote_files(local: &Files, remote: &Files) -> Result<()> {
-    if let Some(foreign) = remote.keys().find(|path| !local.contains_key(*path)) {
+    // An old or damaged manifest is replaced by the last copy of the upload.
+    if let Some(foreign) = remote
+        .keys()
+        .find(|path| *path != MANIFEST_FILE && !local.contains_key(*path))
+    {
         anyhow::bail!("remote run folder contains foreign file {foreign}");
     }
     Ok(())
@@ -442,4 +474,23 @@ fn check_download(dir: &Path, name: &str) -> Result<()> {
         "download of {name} failed verification"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn listing_entries_without_a_size_do_not_fail() {
+        assert_eq!(listing_entry("run/;-1").unwrap(), ("run", None));
+        assert_eq!(
+            listing_entry("run/holo.tar.zst;42").unwrap(),
+            ("run/holo.tar.zst", Some(42))
+        );
+        assert_eq!(
+            listing_entry("notes;x;-1").unwrap(),
+            ("notes;x", Some(u64::MAX))
+        );
+        assert!(listing_entry("no size").is_err());
+    }
 }

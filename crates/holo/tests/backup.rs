@@ -210,7 +210,9 @@ case "$*" in
         echo 'TOKEN=sample-secret-value'
         ;;
     '--user daemon-reload') ;;
-    '--user enable --now holo-backup.timer') touch "$FAKE_ROOT/timer-enabled" ;;
+    '--user stop holo-backup.timer') ;;
+    '--user clean --what=state holo-backup.timer') rm -f "$FAKE_ROOT/timer-stamp" ;;
+    '--user enable --now holo-backup.timer') touch "$FAKE_ROOT/timer-enabled" "$FAKE_ROOT/timer-stamp" ;;
     '--user disable --now holo-backup.timer') rm -f "$FAKE_ROOT/timer-enabled" ;;
     '--user show holo-backup.timer --property=NextElapseUSecRealtime')
         printf 'NextElapseUSecRealtime=%s\n' "${FAKE_NEXT_RUN-}"
@@ -1384,7 +1386,7 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
         .lines()
         .map(|line| line.split_whitespace().next().unwrap())
         .collect();
-    assert_eq!(operations, ["lsf", "copy", "lsf", "check", "copyto"]);
+    assert_eq!(operations, ["lsf", "copy", "lsf", "check", "copyto", "lsf"]);
     assert!(log.starts_with("lsf --log-level NOTICE copy:servers/host -R --format ps\n"));
 }
 
@@ -1553,6 +1555,66 @@ fn upload_refuses_a_missing_local_archive_and_a_foreign_remote_file() {
         assert!(!dest.join("manifest.toml").exists());
         assert!(!dest.join("holo.tar.zst").exists());
     }
+}
+
+#[test]
+fn an_old_partial_folder_goes_even_with_a_remote() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let partial = fx.path(&format!("backups/{FIRST_RUN}.partial"));
+    fs::rename(&old, &partial).unwrap();
+    fx.seed_run(SECOND_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not on the remote").not());
+    assert!(!partial.exists());
+}
+
+#[test]
+fn a_cut_short_remote_manifest_is_uploaded_again() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+        .assert()
+        .success();
+    let remote = fx.remote_host("host").join(FIRST_RUN);
+    fs::write(remote.join("manifest.toml"), "f").unwrap();
+    // Run names use the UTC second. Let the next create get a new name.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    assert_eq!(
+        fs::read(remote.join("manifest.toml")).unwrap(),
+        fs::read(local.join("manifest.toml")).unwrap()
+    );
+}
+
+#[test]
+fn an_unreadable_remote_manifest_only_skips_that_run() {
+    let fx = Fixture::with_rclone();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "f",
+    );
+    fx.remote_create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "cannot read remote run {FIRST_RUN}"
+        )))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
 }
 
 #[test]
@@ -2018,6 +2080,8 @@ fn daily_schedule_writes_both_units_and_enables_the_timer() {
             "systemctl --user show-environment\n\
              systemd-analyze calendar *-*-* 03:00:00\n\
              systemctl --user daemon-reload\n\
+             systemctl --user stop holo-backup.timer\n\
+             systemctl --user clean --what=state holo-backup.timer\n\
              systemctl --user enable --now holo-backup.timer\n\
              loginctl show-user {user} --property=Linger --value\n"
         )
@@ -2141,6 +2205,8 @@ fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
         .success()
         .stderr(predicate::str::contains("✓ scheduled backups are off"));
     assert!(!fx.path("timer-enabled").exists());
+    // A schedule set later must not start a backup for a missed run.
+    assert!(!fx.path("timer-stamp").exists());
     for unit in fx.schedule_files() {
         assert!(!unit.exists());
     }
@@ -2148,6 +2214,7 @@ fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
         &fx.schedule_log()[before.len()..],
         "systemctl --user show-environment\n\
          systemctl --user disable --now holo-backup.timer\n\
+         systemctl --user clean --what=state holo-backup.timer\n\
          systemctl --user daemon-reload\n"
     );
 }

@@ -45,8 +45,10 @@ pub(crate) fn local_plan<'a>(
         if let Some(other) = run.host.as_deref().filter(|&name| name != host) {
             plan.other_hosts.push((&run.name, other));
         } else if oldest.is_some_and(|cutoff| time < cutoff) {
-            // A `.partial` folder is never uploaded, so the remote never protects it.
-            if run.finished() && remote.is_some_and(|remote| remote.protects(time)) {
+            // Only a finished run of this host can be uploaded, so only
+            // such a run waits for the remote.
+            let uploadable = run.finished() && run.host.as_deref() == Some(host);
+            if uploadable && remote.is_some_and(|remote| remote.protects(time)) {
                 plan.kept_not_uploaded += 1;
             } else {
                 plan.delete.push(&run.name);
@@ -197,12 +199,21 @@ mod tests {
     }
 
     #[test]
-    fn remote_window_never_protects_an_old_partial_folder() {
-        let local = [run(PARTIAL, false), run(SECOND, true), run(THIRD, true)];
+    fn remote_window_never_protects_folders_that_cannot_be_uploaded() {
+        let unreadable = LocalRun {
+            host: None,
+            ..run(FIRST, false)
+        };
+        let local = [
+            unreadable,
+            run(PARTIAL, false),
+            run(SECOND, true),
+            run(THIRD, true),
+        ];
         let uploaded = BTreeMap::from([(SECOND.into(), true), (THIRD.into(), true)]);
         let remote = RemotePlan::new(&local, uploaded, "new", 14);
         let plan = local_plan(&local, "new", 1, Some(&remote));
-        assert_eq!(plan.delete, [PARTIAL, SECOND]);
+        assert_eq!(plan.delete, [FIRST, PARTIAL, SECOND]);
         assert_eq!(plan.kept_not_uploaded, 0);
     }
 

@@ -204,6 +204,11 @@ impl UnitFiles {
         let service = render_service(&binary, &path, &config)?;
         self.write(&service, &render_timer(&calendar))?;
         systemctl(&["daemon-reload"])?;
+        // With Persistent=true, systemd counts from the last run that it
+        // stored. Forget it, or a new time that has passed today would start
+        // a backup at once.
+        systemctl(&["stop", TIMER])?;
+        systemctl(&["clean", "--what=state", TIMER])?;
         systemctl(&["enable", "--now", TIMER])?;
         enable_linger();
         if let Some(day) = schedule.day {
@@ -227,6 +232,7 @@ impl UnitFiles {
         check_user_session()?;
         if timer {
             systemctl(&["disable", "--now", TIMER])?;
+            systemctl(&["clean", "--what=state", TIMER])?;
             self.remove(TIMER)?;
         }
         if service {
@@ -428,13 +434,19 @@ fn render_service(binary: &Path, path: &OsStr, config: &Path) -> Result<String> 
 
 fn exec_word(binary: &OsStr) -> Result<String> {
     let escaped = escape_unit_value(binary).context("write the holo path to the backup service")?;
+    // systemd refuses these in the name of a program, even when escaped.
+    ensure!(
+        !escaped.contains(['\\', '"', '\'']) && !escaped.chars().any(char::is_control),
+        "the holo path {escaped} has a quote, a backslash or a control character. \
+         Move holo to another folder"
+    );
     // systemd also expands variables in ExecStart unless the word starts with ':'.
     let word = if escaped.contains('$') {
         format!(":{escaped}")
     } else {
         escaped
     };
-    if word.contains(['\\', '"', '\'']) || word.chars().any(char::is_whitespace) {
+    if word.chars().any(char::is_whitespace) {
         Ok(format!("\"{word}\""))
     } else {
         Ok(word)
@@ -500,6 +512,14 @@ mod tests {
              Environment=\"HOLO_CONFIG=/srv/admin 100%%/holo.toml\"\n"
         );
         assert_eq!(exec_word(OsStr::new("/srv/holo")).unwrap(), "/srv/holo");
+        for path in [
+            r#"/srv/a"b/holo"#,
+            "/srv/a'b/holo",
+            r"/srv/a\b/holo",
+            "/srv/a\tb/holo",
+        ] {
+            assert!(exec_word(OsStr::new(path)).is_err(), "{path:?}");
+        }
         assert_eq!(
             exec_word(OsStr::new("/srv/a $b/holo")).unwrap(),
             "\":/srv/a $b/holo\""
