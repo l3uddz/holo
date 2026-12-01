@@ -1,0 +1,15 @@
+# holo docs
+
+- [Getting started](getting-started.md)
+- [Updating holo](updating.md)
+- [Configuration](configuration.md)
+- [Stacks](stacks.md)
+- [Deploying stacks](deploy.md)
+- [Services](services.md)
+- [Routes](routes.md)
+- [Dockflare](dockflare.md)
+- [Caddy](caddy.md)
+- [Autoheal](autoheal.md)
+- [Backup and restore](backup.md)
+- [Upgrade notes](upgrade-notes.md)
+- [Plugins](plugins.md)
