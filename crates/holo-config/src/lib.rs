@@ -217,16 +217,16 @@ impl Config {
     /// # Errors
     ///
     /// Returns an error when the name is invalid or taken, the path is not
-    /// clean, absolute UTF-8, or the path or its directory name is already
-    /// registered, or the file cannot be locked, read or saved.
+    /// clean, absolute UTF-8 with a directory name, the path or its directory
+    /// name is already registered, or the file cannot be locked, read or saved.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
         file::validate_stack(name, path)?;
         self.change_file(|file| {
-            file::check_unique(&file.stacks, name, path)?;
             ensure!(
                 !file.stacks.contains_key(name),
                 "a stack named `{name}` is already registered"
             );
+            file::check_unique(&file.stacks, name, path)?;
             file.stacks.insert(name.to_owned(), path.to_path_buf());
             Ok(true)
         })?;
@@ -569,6 +569,30 @@ mod tests {
             format!("{err:#}").contains("invalid HOLO_PUBLIC_IP"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn config_refuses_the_filesystem_root_as_a_stack_path() {
+        let (_tmp, path) = config_file("[stacks]\nmedia = \"/\"\n");
+        let err = Config::load_from(path, no_env).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("stack `media` path cannot be the filesystem root (`/`)"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn add_stack_reports_a_taken_name_before_a_project_clash() {
+        let (_tmp, path) = config_file("[stacks]\nmedia = \"/srv/a/media\"\n");
+        let mut config = Config::load_from(path, no_env).unwrap();
+        let err = config
+            .add_stack("media", Path::new("/srv/b/media"))
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "a stack named `media` is already registered"
+        );
+        assert_eq!(config.stacks()["media"], Path::new("/srv/a/media"));
     }
 
     #[test]

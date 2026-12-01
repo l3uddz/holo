@@ -128,7 +128,18 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 ### Requirement: Registration rules
 
-A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, and free of `..`. holo SHALL refuse a name or a path that is already registered. It SHALL also refuse a stack whose directory name equals that of a registered stack, because both would be the same Compose project.
+A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, free of `..`, and have a directory name. holo SHALL refuse a name or path that is already registered. It SHALL also refuse matching directory names because they give both stacks the same Compose project name. It SHALL report a taken stack name before a path or directory name clash.
+
+#### Scenario: Filesystem root as a stack path
+
+- **WHEN** the user runs `holo stack add / --name media`
+- **THEN** holo fails with an error that the stack path cannot be the filesystem root, and registers nothing
+
+#### Scenario: Taken stack name and same Compose project name
+
+- **GIVEN** `/srv/a/media` is registered as `media`
+- **WHEN** the user runs `holo stack add /srv/b/media --name media` for an existing stack folder
+- **THEN** holo fails with an error that a stack named `media` is already registered
 
 #### Scenario: Same Compose project name
 
@@ -161,6 +172,12 @@ holo SHALL store registered stacks in the `[stacks]` table of the config file, a
 - **GIVEN** the config file holds `[stacks]` with `media = 1`
 - **WHEN** holo loads the file
 - **THEN** it fails with an error that `stacks.media` must be a string
+
+#### Scenario: Config lists the filesystem root as a stack path
+
+- **GIVEN** the config file holds `[stacks]` with `media = "/"`
+- **WHEN** holo loads the file
+- **THEN** it fails with an error that the path for `media` cannot be the filesystem root
 
 #### Scenario: Concurrent registrations
 
