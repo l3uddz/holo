@@ -1,23 +1,5 @@
 # Spec Delta
 
-## MODIFIED Requirements
-
-### Requirement: Space check before a backup
-
-Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run in `backup_dir`: the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
-
-#### Scenario: Disk too small
-
-- **GIVEN** the newest healthy run holds a 380.0 GiB archive of `plex`, and `backup_dir` has 200.0 GiB free
-- **WHEN** the user runs `holo backup create`
-- **THEN** holo fails with an error that names 200.0 GiB free and about 380.0 GiB needed, stops no container, and writes no run
-
-#### Scenario: Estimate in a dry run
-
-- **GIVEN** an earlier healthy run in `backup_dir`
-- **WHEN** the user runs `holo backup create --dry-run`
-- **THEN** holo prints the estimated size of the run next to the free space of `backup_dir`
-
 ## ADDED Requirements
 
 ### Requirement: Minimum free space
