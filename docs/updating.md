@@ -1,7 +1,8 @@
 # Updating holo
 
 This page helps you update holo, the plugins that you installed with
-`holo plugin add`, and the managed template files of your services.
+`holo plugin add`, and the managed template files of your services. For
+other terms, see [Words holo uses](README.md#words-holo-uses).
 
 ## Update everything
 
@@ -72,28 +73,29 @@ newer templates, updates the plugins and templates.
   again.
 - `--check` installs nothing, so it never hands off.
 
-Backups, restores and updates share a lock. If the lock is held, an update
-exits before it installs anything. `holo update --check` can still run.
+Backups, restores, and updates share a lock. If another command holds the
+lock, an update exits before it installs anything. `holo update --check` can
+still run.
 
 ## Template files
 
 For each registered stack, `holo update` looks at every service whose
-`compose.yml` is a managed template file. If the file is at an older version
-of its template, holo rewrites it with the current template, for the
-service name in its first line. Then it says to run
+`compose.yml` is a managed template file. If the file uses an older
+template version, holo rewrites it from the current template using the
+service name in its first line. It then tells you to run
 `holo docker up <stack>`.
 
 holo never deploys by itself. It never changes `compose.local.yml`,
 `.disabled`, or a file without the `# holo-template:` first line.
 
 The rewrite writes the new file in the service folder that holo checked. It
-keeps the owner, group, mode and access ACL of the old file. If the file
-changes while holo replaces it, holo puts the changed version back and
-fails. Some filesystems, such as some network filesystems, cannot swap two
-files in one step. There, a program that saves the file at that moment can
-still lose its save.
+keeps the owner, group, mode, and access ACL (access control list) of the
+old file. If the file changes while holo replaces it, holo restores the
+changed version and fails. Some filesystems, such as some network
+filesystems, cannot swap two files in one step. There, a program that saves
+the file at that moment can still lose its save.
 
-A file at the current version is never rewritten, edited or not.
+holo never rewrites a file at the current version, edited or not.
 
 For what changed in each template version, see
 [Upgrade notes](upgrade-notes.md#template-versions).
@@ -115,18 +117,18 @@ stops and says when to try again.
 The best token is a fine-grained one that can only read the contents of the
 repositories that holo installs from. Give it for one run, as in
 `GITHUB_TOKEN=<token> holo update`. Type it, or read it from a file that
-only you can read. On a host where the GitHub CLI is signed in, this also
-works. But the token of the CLI has every scope that you gave the CLI:
+only you can read. On a host signed in to the GitHub CLI, this works too.
+That CLI token carries every scope that you gave the CLI:
 
 ```sh
 GITHUB_TOKEN="$(gh auth token)" holo update
 ```
 
 A token that you store with `holo env`, or export for your whole shell, also
-reaches `docker compose` and plugins, as every stored variable does. holo
-sends the token only to `https://api.github.com`. When GitHub redirects a
-download to its asset storage, holo drops the token. holo never logs the
-token or a download URL.
+reaches `docker compose` and plugins, as every key setting does. holo sends
+the token only to `https://api.github.com`. When GitHub redirects a download
+to its asset storage, holo drops the token. holo never logs the token or a
+download URL.
 
 ## If something goes wrong
 
@@ -135,15 +137,15 @@ token or a download URL.
   to `compose.local.yml` next to it. Then run `holo update --force`.
   `--force` replaces every edited template file, so save the changes of each
   file first.
-- If a file is broken, holo reports an error, also with `--force`. A file is
-  broken when its first line is malformed, when the managed file is behind a
-  link, or when `compose.yml` is not a regular file.
+- If a file is broken, holo reports an error, even with `--force`. A file is
+  broken when its first line is malformed, when it is behind a link, or when
+  `compose.yml` is not a regular file.
 - If holo cannot scan a stack, such as one with a service folder that holo
   cannot enter, holo reports an error for that stack. A registered stack
   whose folder is missing gives a warning only.
 - In each of these cases, holo continues with the other services and stacks.
   At the end, it exits with 1.
-- If holo stops because of the rate limit of GitHub, wait until the time
-  that holo names, or give a token. See [The GitHub token](#the-github-token).
-- If the update exits because the lock is held, a backup, a restore or
-  another update runs. Run `holo update` again when it ends.
+- If holo stops because of the GitHub rate limit, wait until the time that
+  holo names, or give a token. See [The GitHub token](#the-github-token).
+- If the update exits because another command holds the lock, a backup,
+  restore, or update is running. Run `holo update` again when it ends.
