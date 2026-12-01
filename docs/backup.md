@@ -124,6 +124,8 @@ in `backup_dir`. It uses the newest healthy run to estimate the space for
 `holo.tar.zst` and any selected app archives in that run. If holo has no
 earlier archive to estimate from, it says so and continues. A dry run
 shows the estimate next to the free space when holo has one.
+If the estimate exceeds the free space, the dry run warns that the real
+run will fail. The warning includes both sizes, and the preview continues.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -138,7 +140,11 @@ If a removal fails, holo warns and exits with 1 after trying the other
 removals.
 
 Use `holo backup create --dry-run` to see which folders a healthy new run
-would remove. If you no longer need a run whose manifest names another host,
+can remove. If `backup_remote` is set, the preview lists the local folders
+that holo can remove after it lists the remote and completes the uploads.
+The preview uses only the local runs to make this list.
+
+If you no longer need a run whose manifest names another host,
 remove its folder by hand. holo keeps it and reports its host.
 
 ## Copy runs to another place

@@ -1696,17 +1696,38 @@ fn a_broken_remote_path_stops_upload_and_retention() {
 }
 
 #[test]
-fn without_a_remote_or_in_a_dry_run_holo_does_not_call_rclone() {
+fn remote_dry_run_previews_conditional_local_removal_without_calling_rclone() {
     let fx = Fixture::with_rclone();
-    fx.create().assert().success();
+    let old = fx.seed_run(FIRST_RUN);
+    assert!(!fx.path("rclone.log").exists());
     fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
         .arg("--dry-run")
         .assert()
         .success()
         .stderr(predicate::str::contains(
             "would upload the run to copy:servers/host",
-        ));
+        ))
+        .stderr(predicate::str::contains(format!(
+            "would remove run {FIRST_RUN} locally if the remote listing and uploads succeed",
+        )));
     assert!(!fx.path("rclone.log").exists());
+    assert_eq!(fx.run(), old);
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "· removed run {FIRST_RUN}",
+        )));
+    assert!(!old.exists());
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
 }
 
 #[test]
@@ -2690,6 +2711,9 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
         .stderr(predicate::str::contains(format!(
             "0 B free at {}, estimated run size {needed}",
             fx.path("backups").display()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "! the run would fail: backup_dir has 0 B free, and the new run needs about {needed}",
         )));
 
     fs::remove_file(fx.path("docker.log")).unwrap();

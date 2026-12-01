@@ -496,7 +496,7 @@ The dry run SHALL give the free space of `backup_dir` in binary units with one d
 
 ### Requirement: Local retention
 
-After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing. A dry run SHALL delete nothing.
+After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing.
 
 #### Scenario: Old runs removed
 
@@ -521,6 +521,16 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 - **GIVEN** `backup_dir` holds a folder `keep-me` and a file `notes.txt`
 - **WHEN** retention runs
 - **THEN** holo leaves both in place
+
+### Requirement: Local retention in the dry run
+
+A dry run SHALL list the local removals for a healthy new run and SHALL delete nothing. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command.
+
+#### Scenario: Preview local removals with a remote set
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and there is one older healthy local run of this host
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo names the older run as a local removal if the remote listing and uploads succeed, runs no rclone command, and leaves the older run in place
 
 ### Requirement: Runs that are not on the remote stay
 
@@ -615,6 +625,12 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 - **GIVEN** an earlier healthy run in `backup_dir`
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints the estimated size of the run next to the free space of `backup_dir`
+
+#### Scenario: Disk too small in a dry run
+
+- **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
+- **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
+- **THEN** holo warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
 
 ### Requirement: Archive progress
 
