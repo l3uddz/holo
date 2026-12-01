@@ -249,7 +249,7 @@ fn draw_services(
         }
         None => inner,
     };
-    let columns = Columns::new(frame.area().width, table_area.width, &stack.rows);
+    let columns = Columns::new(frame.area().width, table_area.width, &stack.rows, &style);
     frame.render_stateful_widget(
         Table::new(
             stack.rows.iter().map(|row| columns.row(row, &style)),
@@ -271,6 +271,8 @@ fn draw_services(
 }
 
 const SERVICE_HEADER: &str = "SERVICE";
+const ENABLED_HEADER: &str = "ENABLED";
+const CONTAINER_HEADER: &str = "CONTAINER";
 const ROUTE_HEADER: &str = "ROUTE";
 const TEMPLATE_HEADER: &str = "TEMPLATE";
 const ENABLED_WIDTH: u16 = 14;
@@ -278,6 +280,8 @@ const CONTAINER_WIDTH: u16 = 17;
 const TEMPLATE_WIDTH: u16 = 19;
 
 struct Columns {
+    enabled: u16,
+    container: u16,
     route: Option<u16>,
     template: Option<u16>,
     /// The width of the SERVICE column.
@@ -286,7 +290,7 @@ struct Columns {
 
 impl Columns {
     /// Size the visible columns for the screen and the space inside the pane.
-    fn new(width: u16, table_width: u16, rows: &[ServiceRow]) -> Self {
+    fn new(width: u16, table_width: u16, rows: &[ServiceRow], style: &ServiceStyle) -> Self {
         let name_needed = rows
             .iter()
             .map(|row| text_width(&row.name))
@@ -294,14 +298,18 @@ impl Columns {
             .unwrap_or_default()
             .max(SERVICE_HEADER.len());
 
+        let mut columns = Self {
+            enabled: ENABLED_WIDTH,
+            container: CONTAINER_WIDTH,
+            route: None,
+            template: (width >= 100).then_some(TEMPLATE_WIDTH),
+            name: 0,
+        };
         if width < 80 {
             let free = usize::from(table_width.saturating_sub(2));
             let name = name_needed.min((free / 4).max(free.saturating_sub(28)));
-            return Self {
-                route: None,
-                template: None,
-                name: u16::try_from(name.max(SERVICE_HEADER.len())).unwrap_or(u16::MAX),
-            };
+            columns.name = u16::try_from(name.max(SERVICE_HEADER.len())).unwrap_or(u16::MAX);
+            return columns;
         }
 
         let route_needed = rows
@@ -311,23 +319,49 @@ impl Columns {
             .max()
             .unwrap_or_default()
             .max(ROUTE_HEADER.len());
-        let free = usize::from(table_width.saturating_sub(ENABLED_WIDTH + CONTAINER_WIDTH + 3));
-        let template = (width >= 100).then(|| {
-            let default_free = free.saturating_sub(usize::from(TEMPLATE_WIDTH + 1));
-            let shortfall = (name_needed + route_needed).saturating_sub(default_free);
-            TEMPLATE_WIDTH - reclaim_template_padding(rows, shortfall)
-        });
-        let free = free.saturating_sub(template.map_or(0, |width| usize::from(width + 1)));
+        let shortfall =
+            (name_needed + route_needed).saturating_sub(columns.shared_width(table_width));
+        columns.reclaim_padding(shortfall, rows, style);
+        let free = columns.shared_width(table_width);
         let name = service_width(free, name_needed, route_needed);
-        Self {
-            route: Some(u16::try_from(free.saturating_sub(name)).unwrap_or(u16::MAX)),
-            template,
-            name: u16::try_from(name).unwrap_or(u16::MAX),
+        columns.route = Some(u16::try_from(free.saturating_sub(name)).unwrap_or(u16::MAX));
+        columns.name = u16::try_from(name).unwrap_or(u16::MAX);
+        columns
+    }
+
+    fn shared_width(&self, table_width: u16) -> usize {
+        // Allow one space between each pair of columns.
+        let fixed = self.enabled + self.container + 3 + self.template.map_or(0, |width| width + 1);
+        usize::from(table_width.saturating_sub(fixed))
+    }
+
+    fn reclaim_padding(&mut self, mut shortfall: usize, rows: &[ServiceRow], style: &ServiceStyle) {
+        if let Some(template) = &mut self.template {
+            take_padding(
+                template,
+                &mut shortfall,
+                TEMPLATE_HEADER,
+                rows.iter()
+                    .filter_map(row_template_text)
+                    .map(|text| text_width(&text)),
+            );
         }
+        take_padding(
+            &mut self.container,
+            &mut shortfall,
+            CONTAINER_HEADER,
+            rows.iter().map(|row| container(row, style).width()),
+        );
+        take_padding(
+            &mut self.enabled,
+            &mut shortfall,
+            ENABLED_HEADER,
+            rows.iter().map(|row| enabled(row).width()),
+        );
     }
 
     fn headers(&self) -> Vec<&'static str> {
-        let mut headers = vec![SERVICE_HEADER, "ENABLED", "CONTAINER"];
+        let mut headers = vec![SERVICE_HEADER, ENABLED_HEADER, CONTAINER_HEADER];
         headers.extend(self.route.map(|_| ROUTE_HEADER));
         headers.extend(self.template.map(|_| TEMPLATE_HEADER));
         headers
@@ -337,8 +371,8 @@ impl Columns {
         let mut widths = if let Some(route) = self.route {
             vec![
                 Constraint::Length(self.name),
-                Constraint::Length(ENABLED_WIDTH),
-                Constraint::Length(CONTAINER_WIDTH),
+                Constraint::Length(self.enabled),
+                Constraint::Length(self.container),
                 Constraint::Length(route),
             ]
         } else {
@@ -356,7 +390,7 @@ impl Columns {
         let mut cells = vec![
             Cell::from(fit_cell(&row.name, self.name)),
             Cell::from(enabled(row)),
-            container(row, style),
+            Cell::from(container(row, style)),
         ];
         if let Some(width) = self.route {
             let route = route_text(row).unwrap_or_default();
@@ -386,22 +420,20 @@ fn service_width(free: usize, name_needed: usize, route_needed: usize) -> usize 
         .min(name_needed)
 }
 
-fn reclaim_template_padding(rows: &[ServiceRow], shortfall: usize) -> u16 {
-    if shortfall == 0 || shortfall > usize::from(TEMPLATE_WIDTH) - TEMPLATE_HEADER.len() {
-        return 0;
+fn take_padding(
+    width: &mut u16,
+    remaining: &mut usize,
+    header: &str,
+    entry_widths: impl Iterator<Item = usize>,
+) {
+    if *remaining == 0 {
+        return;
     }
-    let needed = rows
-        .iter()
-        .filter_map(row_template_text)
-        .map(|text| text_width(&text))
-        .max()
-        .unwrap_or_default()
-        .max(TEMPLATE_HEADER.len());
-    if shortfall <= usize::from(TEMPLATE_WIDTH).saturating_sub(needed) {
-        u16::try_from(shortfall).unwrap_or_default()
-    } else {
-        0
-    }
+    let needed = entry_widths.max().unwrap_or_default().max(header.len());
+    let padding = width.saturating_sub(u16::try_from(needed).unwrap_or(u16::MAX));
+    let taken = padding.min(u16::try_from(*remaining).unwrap_or(u16::MAX));
+    *width -= taken;
+    *remaining -= usize::from(taken);
 }
 
 fn row_template_text(row: &ServiceRow) -> Option<String> {
@@ -455,12 +487,12 @@ fn enabled(row: &ServiceRow) -> Line<'static> {
     line
 }
 
-fn container(row: &ServiceRow, style: &ServiceStyle) -> Cell<'static> {
+fn container(row: &ServiceRow, style: &ServiceStyle) -> Line<'static> {
     if !style.docker {
-        return Cell::from("unknown").style(Theme::DIM);
+        return Line::styled("unknown", Theme::DIM);
     }
     let Some(containers) = &row.containers else {
-        return Cell::from("– none").style(Theme::DIM);
+        return Line::styled("– none", Theme::DIM);
     };
     let disabled = row.directory.as_ref().is_some_and(|dir| !dir.enabled);
     let (state, state_style) = state_label(containers.state, disabled, style.theme);
@@ -469,7 +501,7 @@ fn container(row: &ServiceRow, style: &ServiceStyle) -> Cell<'static> {
     } else {
         state.to_owned()
     };
-    Cell::from(text).style(state_style)
+    Line::styled(text, state_style)
 }
 
 fn state_label(state: ContainerState, disabled: bool, theme: Theme) -> (&'static str, Style) {
@@ -540,27 +572,30 @@ mod tests {
         let wide = screen_text(&render(&mut app, 120, 30, Theme::plain()));
         assert!(wide.contains("autoheal-socket-proxy"), "{wide}");
         assert!(wide.contains("direct plex.example.com"), "{wide}");
-        // At 100 columns, both columns have room for a marked prefix.
-        let medium = screen_text(&render(&mut app, 100, 30, Theme::plain()));
-        assert!(medium.contains("direct plex.…"), "{medium}");
-        assert!(medium.contains("autoheal-soc…"), "{medium}");
+        for (width, name, route) in [
+            (100, "autoheal-socket-pro…", "direct plex.example.…"),
+            (80, "autoheal-socket-…", "direct plex.examp…"),
+        ] {
+            let screen = screen_text(&render(&mut app, width, 30, Theme::plain()));
+            for text in [name, route, "enabled local", "● healthy"] {
+                assert!(screen.contains(text), "{screen}");
+            }
+        }
         // A narrow table keeps room for the other columns.
         let narrow = screen_text(&render(&mut app, 60, 24, Theme::plain()));
         assert!(narrow.contains("ENABLED"), "{narrow}");
     }
 
-    // Regression for #124, where multiple Dockflare names had the same prefix.
-    #[test]
-    fn infra_table_marks_only_the_cells_that_do_not_fit() {
-        let full_names = [
-            "autoheal",
-            "autoheal-socket-proxy",
-            "dockflare",
-            "dockflare-cloudflared",
-            "dockflare-redis",
-            "dockflare-socket-proxy",
-        ];
-        let rows = full_names.map(infra_service);
+    const INFRA_NAMES: [&str; 6] = [
+        "autoheal",
+        "autoheal-socket-proxy",
+        "dockflare",
+        "dockflare-cloudflared",
+        "dockflare-redis",
+        "dockflare-socket-proxy",
+    ];
+
+    fn infra_app() -> App {
         let mut app = example();
         app.refresh(Ok(Overview {
             docker_available: true,
@@ -569,17 +604,23 @@ mod tests {
                 path: "/srv/infra".into(),
                 enabled: true,
                 issue: None,
-                rows: rows.into(),
+                rows: INFRA_NAMES.map(infra_service).into(),
             }],
         }));
+        app
+    }
 
+    #[test]
+    fn infra_table_marks_only_the_cells_that_do_not_fit() {
+        // Regression for #124, where multiple Dockflare names had the same prefix.
+        let mut app = infra_app();
         let shortened = [
             "autoheal",
-            "autoheal-so…",
+            "autoheal-socket-pr…",
             "dockflare",
-            "dockflare-c…",
-            "dockflare-r…",
-            "dockflare-s…",
+            "dockflare-cloudfla…",
+            "dockflare-redis",
+            "dockflare-socket-p…",
         ];
         let narrow = [
             "autoheal",
@@ -590,13 +631,82 @@ mod tests {
             "dockflare…",
         ];
         for (width, names, route, template) in [
-            (120, full_names, Some("tunnel dockflare.example.com"), true),
-            (100, shortened, Some("tunnel dockfl…"), true),
-            (80, shortened, Some("tunnel dockfl…"), false),
+            (120, INFRA_NAMES, Some("tunnel dockflare.example.com"), true),
+            (100, INFRA_NAMES, Some("tunnel dockflare.example.…"), true),
+            (80, shortened, Some("tunnel dockflare.exam…"), false),
             (60, narrow, None, false),
         ] {
             let screen = screen_text(&render(&mut app, width, 24, Theme::plain()));
             assert_infra_table(&screen, names, route, template);
+        }
+    }
+
+    #[test]
+    fn infra_names_and_route_fit_beside_a_wide_stacks_pane() {
+        // Issue #147. The other stack widens the Stacks pane to 27 or 28 columns.
+        for name in ["holo-check-12345", "holo-check-1234567890"] {
+            let mut app = infra_app();
+            app.view.as_mut().unwrap().stacks.push(StackOverview {
+                name: name.into(),
+                path: format!("/srv/{name}").into(),
+                enabled: true,
+                issue: None,
+                rows: Vec::new(),
+            });
+            let screen = screen_text(&render(&mut app, 120, 40, Theme::plain()));
+            assert_infra_table(
+                &screen,
+                INFRA_NAMES,
+                Some("tunnel dockflare.example.com"),
+                true,
+            );
+            assert!(!screen.contains('…'), "{screen}");
+        }
+    }
+
+    #[test]
+    fn columns_keep_their_default_widths_when_names_and_routes_fit() {
+        let rows = [infra_service("dockflare")];
+        let style = ServiceStyle {
+            focused: true,
+            docker: true,
+            theme: Theme::plain(),
+        };
+        let columns = Columns::new(120, 91, &rows, &style);
+        assert_eq!(columns.enabled, 14);
+        assert_eq!(columns.container, 17);
+        assert_eq!(columns.template, Some(19));
+    }
+
+    #[test]
+    fn a_long_route_leaves_room_for_wider_status_entries() {
+        for (edited, template_status) in
+            [(false, "dockflare v7 → v8"), (true, "dockflare v7 edited")]
+        {
+            let mut app = infra_app();
+            let dockflare = &mut app.view.as_mut().unwrap().stacks[0].rows[2];
+            let directory = dockflare.directory.as_mut().unwrap();
+            directory.local = true;
+            let template = directory.template.as_mut().unwrap();
+            template.update = Some(8);
+            template.edited = edited;
+            let containers = dockflare.containers.as_mut().unwrap();
+            containers.state = ContainerState::Running;
+            containers.total = 2;
+            containers.running = 2;
+            let hostname = "dockflare-with-a-long-name.example.com";
+            containers.route.as_mut().unwrap().hostname = hostname.into();
+
+            let screen = screen_text(&render(&mut app, 120, 40, Theme::plain()));
+            let route_row = screen.lines().nth(5).unwrap();
+            for status in ["enabled local", "● running ×2", template_status] {
+                assert!(route_row.contains(status), "{screen}");
+            }
+            assert!(
+                route_row.contains("tunnel dockflare-with-") && route_row.contains('…'),
+                "{screen}"
+            );
+            assert!(!route_row.contains(hostname), "{screen}");
         }
     }
 
@@ -607,8 +717,14 @@ mod tests {
             .take(1 + names.len())
             .map(|line| line.rsplit('│').nth(1).unwrap())
             .collect();
-        assert_eq!(table[0].contains("ROUTE"), route.is_some(), "{screen}");
-        assert_eq!(table[0].contains("TEMPLATE"), template, "{screen}");
+        let headings = ["SERVICE", "ENABLED", "CONTAINER", "ROUTE", "TEMPLATE"];
+        let visible = 3 + usize::from(route.is_some()) + usize::from(template);
+        assert!(
+            table[0]
+                .split_whitespace()
+                .eq(headings[..visible].iter().copied()),
+            "{screen}"
+        );
         assert_eq!(table[3].contains("dockflare v7"), template, "{screen}");
         let visible_names: Vec<_> = table[1..]
             .iter()
