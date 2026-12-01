@@ -1,6 +1,6 @@
 # holo
 
-An extensible server management CLI, written in Rust.
+holo is a command-line tool, written in Rust, that helps you manage Docker Compose stacks on a Linux host. You can extend it with plugins.
 
 ```sh
 holo config set public_domain example.com   # host preferences
@@ -19,7 +19,7 @@ holo <name> ...                             # runs the holo-<name> plugin
 
 ## Install
 
-Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum in `SHA256SUMS`. With the [GitHub CLI](https://cli.github.com/) signed in, which also works while the repository is private:
+Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum (a value that proves the file is intact) in `SHA256SUMS`. If you signed in to the [GitHub CLI](https://cli.github.com/), run these commands. They also work while the repository is private:
 
 ```sh
 gh release download --repo l3uddz/holo \
@@ -30,42 +30,42 @@ install -m 0755 holo ~/.local/bin/holo
 holo --version
 ```
 
-Without a tag, `gh release download` fetches the latest release. Put a tag such as `v0.1.0` after `download` to install that version.
+Without a tag, `gh release download` fetches the latest release. To install a specific version, put a tag such as `v0.1.0` after `download`.
 
-Install holo into a directory that your user can write to, such as `~/.local/bin`, so that `holo update` can replace it later.
+Install holo into a folder that your user can write to, such as `~/.local/bin`, so that `holo update` can replace it later.
 
-From source: `cargo install --git https://github.com/l3uddz/holo --locked holo`, or `mise run install` from a checkout.
+To install from source, run `cargo install --git https://github.com/l3uddz/holo --locked holo`, or run `mise run install` from a checkout.
 
 ## Documentation
 
 The [docs](docs/README.md) explain each task in plain English, and list
 the words holo uses.
 
-- [Getting started](docs/getting-started.md): install holo, make a first stack and service, and deploy it.
-- [Configuration](docs/configuration.md): host preferences with `holo config`, and key settings with `holo env`.
-- [Stacks](docs/stacks.md): make, register, enable and disable stacks, and use the infra stack.
-- [Deploying stacks](docs/deploy.md): `holo docker up`, `down`, `config` and `ls`, and what `up` does.
-- [Services](docs/services.md): add a service, change it on one host, and managed template files.
+- [Getting started](docs/getting-started.md): install holo, create a first stack and service, and deploy it.
+- [Configuration](docs/configuration.md): set host preferences with `holo config`, and store key settings with `holo env`.
+- [Stacks](docs/stacks.md): create, register, enable, and disable stacks, and use the infra stack.
+- [Deploying stacks](docs/deploy.md): use `holo docker up`, `down`, `config`, and `ls`, and learn what `up` does.
+- [Services](docs/services.md): add a service, change it on one host, and keep managed template files up to date.
 - [Routes](docs/routes.md): reach a service through the tunnel or through Caddy.
-- [Dockflare](docs/dockflare.md): the tunnel, its UI, and Cloudflare Access.
-- [Caddy](docs/caddy.md): direct routes, their DNS records, and what they expose.
+- [Dockflare](docs/dockflare.md): set up the tunnel, reach its UI, and put the UI behind Cloudflare Access.
+- [Caddy](docs/caddy.md): set up direct routes, manage their DNS records, and learn what they expose.
 - [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
 - [Terminal UI](docs/tui.md): see stacks and run holo commands on one screen with `holo tui`.
-- [Backup and restore](docs/backup.md): back up a host, check a backup, and restore it.
-- [Updating holo](docs/updating.md): update holo, its plugins and its template files.
+- [Backup and restore](docs/backup.md): back up a host, make sure that a backup is intact, and restore it.
+- [Updating holo](docs/updating.md): update holo, its plugins, and its template files.
 - [Upgrade notes](docs/upgrade-notes.md): move an older host or service to the current version.
-- [Plugins](docs/plugins.md): run, install and publish plugins.
+- [Plugins](docs/plugins.md): run, install, and publish plugins.
 
 ## Roadmap
 
 - `holo server up`: host maintenance such as package updates.
-- Backup upload, scheduling, retention and encryption.
+- Backup upload, scheduling, retention, and encryption.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
 
 ## Development
 
-Tasks are defined in [mise.toml](mise.toml) and CI runs the same ones:
+[mise.toml](mise.toml) defines the development tasks, and CI runs the same ones:
 
 ```sh
 mise run check   # fmt, clippy, docs, typos, links, actionlint
@@ -77,20 +77,13 @@ mise run ci      # all of the above
 mise run dist    # release archive and SHA256SUMS in dist/
 ```
 
-`mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon. It creates and removes containers, images and networks on that host, so only the [docker.yml](.github/workflows/docker.yml) workflow runs it, on throwaway CI runners.
+`mise run test:docker` runs the tests in `crates/holo/tests/docker_real.rs` against a real Docker daemon (background service). It creates and removes containers, images, and networks on that host. For that reason, only the [docker.yml](.github/workflows/docker.yml) workflow runs it on throwaway CI runners.
 
 `build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
-**Releasing.** Set the new `version` under `[workspace.package]` in `Cargo.toml` through a PR. After it merges, tag that commit on `main` as `v<version>` and push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, runs `mise run ci` and `mise run dist`, and publishes the archive and `SHA256SUMS` as a GitHub Release.
+To release a new version, set the new `version` under `[workspace.package]` in `Cargo.toml` in a pull request. After the pull request merges, tag that commit on `main` as `v<version>`. Then push the tag. [release.yml](.github/workflows/release.yml) makes sure that the tag matches the version and runs `mise run ci` and `mise run dist`. It then publishes the archive and `SHA256SUMS` as a GitHub Release.
 
-**Changing a template.** A managed file is rewritten only when its template's
-version is newer. So every change to a file in
-`crates/holo-docker/src/templates/` raises that template's version in
-`Template::version`, and updates the pinned hash in the test
-`template_versions_match_their_text`, whose failure says so. The new version
-must keep existing services working: their data in `data_dir`, their
-`compose.local.yml` overrides, and the names other services use to reach
-them.
+`holo update` rewrites a managed template file only when its template version is newer. When you change a file in `crates/holo-docker/src/templates/`, raise its version in `Template::version`. Also update the pinned hash in the `template_versions_match_their_text` test. That test fails with a message that reminds you. The new version must keep existing services working, including their data in `data_dir`, their `compose.local.yml` overrides, and the names that other services use to reach them.
 
 See [AGENTS.md](AGENTS.md) for the architecture and contribution rules.
 

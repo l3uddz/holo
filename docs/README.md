@@ -8,20 +8,20 @@ that you have.
 
 | Page | What it helps you do |
 | --- | --- |
-| [Getting started](getting-started.md) | Install holo, make a first stack and service, and deploy it |
+| [Getting started](getting-started.md) | Install holo, create a first stack and service, and deploy it |
 | [Configuration](configuration.md) | Set host preferences with `holo config` and key settings with `holo env` |
-| [Stacks](stacks.md) | Make, register, enable and disable stacks, use the infra stack, share a host, and adopt a stack you already have |
-| [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
+| [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |
+| [Deploying stacks](deploy.md) | Start, stop, and list stacks, make sure that stacks are valid, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
 | [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and put the UI behind Cloudflare Access |
-| [Caddy](caddy.md) | Set up direct routes, their DNS records, and learn what they expose |
+| [Caddy](caddy.md) | Set up direct routes, manage their DNS records, and learn what they expose |
 | [Autoheal](autoheal.md) | Restart containers whose healthcheck fails |
 | [Terminal UI](tui.md) | See the stacks of a host on one screen, and run holo commands from it |
-| [Backup and restore](backup.md) | Back up a host, check a backup, and restore it on the same or a new host |
-| [Updating holo](updating.md) | Update holo, its plugins and its template files |
+| [Backup and restore](backup.md) | Back up a host, make sure that a backup is intact, and restore it on the same host or on a new host |
+| [Updating holo](updating.md) | Update holo, its plugins, and its template files |
 | [Upgrade notes](upgrade-notes.md) | Move an older host or service to the current version |
-| [Plugins](plugins.md) | Run, install and publish plugins |
+| [Plugins](plugins.md) | Run, install, and publish plugins |
 
 ## Words holo uses
 
@@ -42,13 +42,13 @@ These words have one meaning on every page.
   every stack on the host: Dockflare, Caddy and autoheal. See
   [Stacks](stacks.md#the-infra-stack).
 - Template: a built-in starting point for a service. `--image` uses
-  holo's general template. `--template dockflare`, `caddy` and `autoheal`
+  the general template of holo. `--template dockflare`, `caddy`, and `autoheal`
   use a built-in template for that service.
-- Managed template file: a `compose.yml` that holo made from a built-in
+- Managed template file: a `compose.yml` that holo created from a built-in
   template. Its first line starts with `# holo-template:`. `holo update`
   rewrites it when the template changes.
-- Local override: the file `compose.local.yml` next to a service's
-  `compose.yml`. It changes the service on this host only. holo never
+- Local override: the file `compose.local.yml` next to the `compose.yml` of
+  a service. It changes the service on this host only. holo never
   rewrites it.
 - Preference: a host setting that you set with `holo config`, such as
   `data_dir`. holo gives each preference to Docker Compose as a `HOLO_*`
