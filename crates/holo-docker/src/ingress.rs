@@ -15,8 +15,6 @@
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
 use std::net::{IpAddr, SocketAddr};
 
 use anyhow::{Context as _, Result};
@@ -537,24 +535,17 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
     }
 }
 
-/// Writes the ingress file for `plan`. An empty plan writes nothing.
+/// Replaces the ingress file for `plan`. An empty plan removes it.
 pub(crate) fn write(stack: &Stack, plan: &Plan, settings: &Settings<'_>) -> Result<()> {
     if plan.is_empty() {
-        return Ok(());
+        return remove(stack);
     }
     files::write_atomic(&stack.root().join(FILE), render(plan, settings))
 }
 
-/// Removes the ingress file, so holo never reads its own earlier labels and
-/// networks as the service's own.
+/// Removes old ingress after an empty plan, failed resolution, or `down`.
 pub(crate) fn remove(stack: &Stack) -> Result<()> {
-    let path = stack.root().join(FILE);
-    match fs::remove_file(&path) {
-        Err(err) if err.kind() != ErrorKind::NotFound => {
-            Err(err).with_context(|| format!("failed to remove {}", path.display()))
-        }
-        _ => Ok(()),
-    }
+    files::remove_if_present(&stack.root().join(FILE))
 }
 
 #[cfg(test)]

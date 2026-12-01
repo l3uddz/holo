@@ -112,36 +112,52 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// `docker compose [-f compose.yml] -f .compose.auto.yml
-/// [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`, with
-/// each optional file included when it exists.
-pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
-    command_with_labels_file(stack, args, Some(labels::FILE))
+/// Whether to use the ingress file that this run generated.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) enum IngressFile {
+    #[default]
+    Omit,
+    Include,
 }
 
-/// Builds a Compose command that omits the labels file during service listing.
-pub(crate) fn command_without_labels<'a>(
+/// Builds a Compose command with the labels file, and the ingress file only
+/// after this run has written it. Optional files must also exist on disk.
+pub(crate) fn command<'a>(
+    stack: &Stack,
+    args: impl IntoIterator<Item = &'a str>,
+    ingress_file: IngressFile,
+) -> Cmd {
+    let overrides: &[_] = match ingress_file {
+        IngressFile::Omit => &[labels::FILE],
+        IngressFile::Include => &[labels::FILE, ingress::FILE],
+    };
+    command_with_overrides(stack, args, overrides)
+}
+
+/// Builds a Compose command that omits both generated overrides during listing.
+pub(crate) fn command_for_listing<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
 ) -> Cmd {
-    command_with_labels_file(stack, args, None)
+    command_with_overrides(stack, args, &[])
 }
 
-fn command_with_labels_file<'a>(
+fn command_with_overrides<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
-    labels_file: Option<&'a str>,
+    overrides: &[&'static str],
 ) -> Cmd {
     let mut base = vec!["compose"];
     if stack.has_base_file() {
         base.extend(["-f", BASE_FILE]);
     }
     base.extend(["-f", AUTO_FILE]);
-    if let Some(file) = labels_file.filter(|file| stack.root().join(file).is_file()) {
+    for file in overrides
+        .iter()
+        .copied()
+        .filter(|file| stack.root().join(file).is_file())
+    {
         base.extend(["-f", file]);
-    }
-    if stack.root().join(ingress::FILE).is_file() {
-        base.extend(["-f", ingress::FILE]);
     }
 
     Cmd::new("docker", base.into_iter().chain(args))
@@ -269,33 +285,33 @@ mod tests {
     fn command_layers_an_existing_base_file_first() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(BASE_FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(labels::FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"]).to_string(),
+            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml up -d"
         );
     }
 
     #[test]
-    fn command_without_labels_keeps_the_other_compose_files() {
+    fn command_for_listing_omits_both_generated_overrides() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
         for file in [BASE_FILE, labels::FILE, ingress::FILE] {
             fs::write(tmp.path().join(file), "").unwrap();
         }
 
         assert_eq!(
-            command_without_labels(&stack, ["--profile", "*", "config", "--services"]).to_string(),
-            "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.ingress.yml --profile * config --services"
+            command_for_listing(&stack, ["--profile", "*", "config", "--services"]).to_string(),
+            "docker compose -f compose.yml -f .compose.auto.yml --profile * config --services"
         );
     }
 }

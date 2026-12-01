@@ -9,7 +9,7 @@ use holo_log::{done, note, step};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::compose;
+use crate::compose::{self, IngressFile};
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
@@ -63,6 +63,7 @@ pub(crate) struct Deployment<'a> {
 /// What the ingress file wires, as far as `up` needs to know.
 #[derive(Debug, Default)]
 struct Wired {
+    file: IngressFile,
     /// The networks services join under their own key, so `up` must create
     /// them.
     networks: Vec<Net>,
@@ -210,11 +211,11 @@ impl<'a> Deployment<'a> {
         let generated = self.generate(false)?;
         let prepared = self.prepare_host(&before, &generated)?;
         self.ensure_networks(&prepared.wired.networks)?;
-        let mut records = self.start_dns(prepared.inspected.as_ref());
+        let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.file);
         self.login(&dotenv)?;
 
         step!("pulling images");
-        self.compose(["pull"])?;
+        self.compose(["pull"], prepared.wired.file)?;
         if let Some(records) = records.as_mut() {
             records.run(Phase::BeforeStart);
         }
@@ -222,7 +223,7 @@ impl<'a> Deployment<'a> {
         let images = self.note_images(prepared.inspected.as_ref());
 
         step!("starting containers");
-        self.compose(["up", "-d", "--remove-orphans"])?;
+        self.compose(["up", "-d", "--remove-orphans"], prepared.wired.file)?;
         for net in prepared.wired.routes {
             self.check_controller(net);
         }
@@ -251,7 +252,9 @@ impl<'a> Deployment<'a> {
         let records = self.dns_for_down();
 
         step!("stopping containers");
-        self.compose(["down", "--remove-orphans"])?;
+        // Keep the old file through Compose in case this run is interrupted.
+        let down = self.compose(["down", "--remove-orphans"], IngressFile::Omit);
+        down.and(ingress::remove(self.stack))?;
         if let Some(mut records) = records {
             records.run(Phase::AfterStart);
         }
@@ -305,7 +308,7 @@ impl<'a> Deployment<'a> {
     /// warns: `docker compose down` then shows Compose's own error.
     fn check_project_on_down(&self, before: &Snapshot) -> Result<()> {
         match self
-            .inspect()
+            .inspect(IngressFile::Omit)
             .and_then(|config| compose::project_name(&config))
         {
             Ok(project) => self.check_project_keeping(&project, before),
@@ -321,11 +324,11 @@ impl<'a> Deployment<'a> {
     pub(crate) fn resolved(&self) -> Result<Value> {
         let generated = self.generate(false)?;
         self.note_removed(&generated);
-        let first = self.inspect()?;
+        let first = self.clear_ingress_on_error(self.inspect(IngressFile::Omit))?;
         if self.wire_ingress(&first)?.is_empty() {
             return Ok(first);
         }
-        self.inspect()
+        self.inspect(IngressFile::Include)
     }
 
     /// Stops the running containers of `service` in the Compose project
@@ -366,12 +369,17 @@ impl<'a> Deployment<'a> {
         self.generate(true)?;
 
         step!("validating configuration");
-        self.compose(["config", "--quiet"])?;
-        let resolved = self.inspect()?;
-        compose::check_default_network(&resolved)?;
+        let resolved = self.clear_ingress_on_error(
+            self.compose(["config", "--quiet"], IngressFile::Omit)
+                .and_then(|()| self.inspect(IngressFile::Omit))
+                .and_then(|resolved| {
+                    compose::check_default_network(&resolved)?;
+                    Ok(resolved)
+                }),
+        )?;
         if !self.wire_ingress(&resolved)?.is_empty() {
             step!("validating configuration with routes");
-            self.compose(["config", "--quiet"])?;
+            self.compose(["config", "--quiet"], IngressFile::Include)?;
         }
 
         done!("configuration is valid");
@@ -383,8 +391,6 @@ impl<'a> Deployment<'a> {
     /// once; otherwise the line as a debug line, and the caller may
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
-        // A stale ingress file would feed holo's own labels back to it.
-        ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
         let summary = format!(
             "generated {} for network {} with {} service(s)",
@@ -483,7 +489,7 @@ impl<'a> Deployment<'a> {
     /// active by default.
     fn list(&self, args: &[&str]) -> Result<String> {
         let run = |args: &[&str]| {
-            compose::command_without_labels(self.stack, args.iter().copied())
+            compose::command_for_listing(self.stack, args.iter().copied())
                 .own_group(self.quiet)
                 .envs(&self.env)
                 .output(self.stack.root())
@@ -539,7 +545,7 @@ impl<'a> Deployment<'a> {
     /// It logs the generate line of `generated` only once the project check
     /// passes or is skipped, since a refusal puts the files back.
     fn prepare_host(&self, before: &Snapshot, generated: &Generated) -> Result<Prepared> {
-        let read = self.inspect().and_then(|config| {
+        let read = self.inspect(IngressFile::Omit).and_then(|config| {
             let project = compose::project_name(&config)?;
             Ok((config, project))
         });
@@ -551,6 +557,7 @@ impl<'a> Deployment<'a> {
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
                     self.name
                 );
+                ingress::remove(self.stack)?;
                 return Ok(Prepared {
                     wired: Wired::default(),
                     inspected: None,
@@ -559,9 +566,14 @@ impl<'a> Deployment<'a> {
         };
         self.check_project_keeping(&project, before)?;
         self.announce(generated);
-        compose::check_default_network(&config)?;
+        self.clear_ingress_on_error(compose::check_default_network(&config))?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
+            file: if plan.is_empty() {
+                IngressFile::Omit
+            } else {
+                IngressFile::Include
+            },
             networks: Net::ALL.into_iter().filter(|net| plan.uses(*net)).collect(),
             routes: Net::ALL
                 .into_iter()
@@ -618,7 +630,11 @@ impl<'a> Deployment<'a> {
 
     /// Phase 1 of the DNS records on `up`, from the configuration and plan
     /// that `prepare_host` read. Without them holo skips DNS completely.
-    fn start_dns(&self, inspected: Option<&(Value, Plan)>) -> Option<Session> {
+    fn start_dns(
+        &self,
+        inspected: Option<&(Value, Plan)>,
+        ingress_file: IngressFile,
+    ) -> Option<Session> {
         if !self.dns {
             return None;
         }
@@ -640,7 +656,7 @@ impl<'a> Deployment<'a> {
             config: self.config,
             stack: self.stack,
             ready,
-            kept: self.inspect_every_profile(),
+            kept: self.inspect_every_profile(ingress_file),
             active: Some(Active {
                 plan,
                 services: &services,
@@ -658,17 +674,21 @@ impl<'a> Deployment<'a> {
             config: self.config,
             stack: self.stack,
             ready,
-            kept: self.inspect_every_profile(),
+            kept: self.inspect_every_profile(IngressFile::Omit),
             active: None,
         })
     }
 
     /// The resolved configuration with every profile, for which services
     /// are direct. Never logged or printed.
-    fn inspect_every_profile(&self) -> Result<Value> {
-        let json = compose::command(self.stack, ["--profile", "*", "config", "--format", "json"])
-            .envs(&self.env)
-            .output(self.stack.root())?;
+    fn inspect_every_profile(&self, ingress_file: IngressFile) -> Result<Value> {
+        let json = compose::command(
+            self.stack,
+            ["--profile", "*", "config", "--format", "json"],
+            ingress_file,
+        )
+        .envs(&self.env)
+        .output(self.stack.root())?;
         compose::parse_config(&json)
     }
 
@@ -728,10 +748,20 @@ impl<'a> Deployment<'a> {
         Ok(plan)
     }
 
+    /// Clears stale ingress when resolution fails, keeping the resolution error.
+    fn clear_ingress_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
+        resolution.map_err(|err| {
+            if let Err(remove) = ingress::remove(self.stack) {
+                warn!("could not remove the old ingress file: {remove:#}");
+            }
+            err
+        })
+    }
+
     /// The resolved configuration. It may contain secrets, so it is never
     /// logged or printed.
-    fn inspect(&self) -> Result<Value> {
-        let json = compose::command(self.stack, ["config", "--format", "json"])
+    fn inspect(&self, ingress_file: IngressFile) -> Result<Value> {
+        let json = compose::command(self.stack, ["config", "--format", "json"], ingress_file)
             .own_group(self.quiet)
             .envs(&self.env)
             .output(self.stack.root())?;
@@ -772,8 +802,12 @@ impl<'a> Deployment<'a> {
             .map(|(_, value)| value.clone())
     }
 
-    fn compose<'s>(&self, args: impl IntoIterator<Item = &'s str>) -> Result<()> {
-        self.run(compose::command(self.stack, args))
+    fn compose<'s>(
+        &self,
+        args: impl IntoIterator<Item = &'s str>,
+        ingress_file: IngressFile,
+    ) -> Result<()> {
+        self.run(compose::command(self.stack, args, ingress_file))
     }
 
     fn run(&self, cmd: Cmd) -> Result<()> {

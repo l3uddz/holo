@@ -123,12 +123,20 @@ paths, DNS records, and replaced-image removal, and continues.
 
 holo writes `.compose.auto.yml`. It also writes `.compose.auto.labels.yml`
 when Compose lists one or more services, and `.compose.auto.ingress.yml` when
-a service gets a route. Keep `.compose.auto*.yml` out of version control.
+a service gets a route or joins an ingress network.
+Keep `.compose.auto*.yml` out of version control.
 
 While Compose lists services, holo keeps the old labels file on disk and
 leaves it out of that Compose command. If the listing succeeds with services,
 holo replaces the file in one step. If the listing returns no services or
 fails, holo removes the old file.
+
+holo keeps the previous ingress file while Compose reads the configuration
+for route planning. That read leaves the previous ingress file out. holo
+replaces the file when the plan adds routes or connects services to an
+ingress network. An empty plan or a failed resolution removes the old file.
+`down` leaves the ingress file out of its Compose commands and removes it
+after Compose returns.
 
 `.compose.auto.yml` sets the default network of the stack to
 `docker_network`. It includes every enabled service, sorted by path in byte

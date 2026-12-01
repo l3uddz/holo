@@ -63,7 +63,8 @@ esac
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
 /// prints the test's `resolved.json`, so tests choose the services' labels.
 /// If the command includes the labels file, it uses
-/// `resolved-with-labels.json` when that fixture exists.
+/// `resolved-with-labels.json` when that fixture exists. With
+/// `terminate-route-inspection`, it sends SIGTERM before returning that JSON.
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
 /// it lists no containers of the project for the image step, and the
 /// folder listing as [`FAKE_DOCKER`] does.
@@ -80,6 +81,10 @@ case "$*" in
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *" -f .compose.auto.labels.yml "*"config --format json"*)
+    if [ -e "$HOLO_TEST_DIR/terminate-route-inspection" ]; then
+      kill -s TERM "$PPID"
+      exit 1
+    fi
     if [ -e "$HOLO_TEST_DIR/resolved-with-labels.json" ]; then
       cat "$HOLO_TEST_DIR/resolved-with-labels.json"
     else
@@ -3040,24 +3045,78 @@ fn docker_config_writes_tunnel_routes_and_validates_them() {
          holo.ingress.hostname: \"redis.example.com\"\n"
     );
     assert_eq!(fx.read("stack/.compose.auto.ingress.yml"), expected);
-    assert_eq!(
-        fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
+    let commands = "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet\n"
-    );
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet\n";
+    assert_eq!(fx.read("docker.log"), commands);
 
-    // A second run removes the old file before it reads the configuration,
-    // and writes the same file again.
+    // The old ingress file is on disk but only the second validation uses ingress.
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.holo().args(["docker", "config"]).assert().success();
-    assert_eq!(fx.read("stack/.compose.auto.ingress.yml"), expected);
-    assert!(
-        fx.read("docker.log")
-            .starts_with("context inspect --format {{.Endpoints.docker.Host}}\ncompose -f .compose.auto.yml --profile * config --services\n")
+    assert_eq!(fx.read(GENERATED[2]), expected);
+    assert_eq!(fx.read("docker.log"), commands);
+}
+
+#[test]
+fn docker_keeps_ingress_when_a_signal_stops_route_inspection() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write("controllers", "0123456789ab\n");
+    fx.holo().args(["docker", "up"]).assert().success();
+    let old = fs::read(fx.path(GENERATED[2])).unwrap();
+    fx.write("docker.log", "");
+    fx.write("terminate-route-inspection", "");
+
+    let out = fx.holo().args(["docker", "up"]).output().unwrap();
+
+    assert_eq!(
+        out.status.signal(),
+        Some(rustix::process::Signal::TERM.as_raw()),
+        "{out:?}"
     );
+    assert_eq!(fs::read(fx.path(GENERATED[2])).unwrap(), old);
+    let log = fx.read("docker.log");
+    assert!(
+        log.ends_with(
+            "compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
+        ),
+        "{log}"
+    );
+    assert!(!log.contains(".compose.auto.ingress.yml"), "{log}");
+}
+
+#[test]
+fn docker_removes_old_ingress_when_the_plan_is_empty() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
+    fx.write(
+        "resolved.json",
+        r#"{"name":"stack","services":{"redis":{}}}"#,
+    );
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert!(!fx.path(GENERATED[2]).exists());
+}
+
+#[test]
+fn docker_removes_old_ingress_when_resolution_fails() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
+    fx.write("resolved.json", "");
+
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "failed to parse `docker compose config` output",
+        ));
+
+    assert!(!fx.path(GENERATED[2]).exists());
 }
 
 #[test]
@@ -3364,7 +3423,16 @@ fn docker_down_removes_the_ingress_file() {
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.holo().args(["docker", "down"]).assert().success();
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
-    assert!(!fx.read("docker.log").contains("ingress"));
+    let log = fx.read("docker.log");
+    assert!(!log.contains("ingress"), "{log}");
+    assert!(
+        log.ends_with(
+            "compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n"
+        ),
+        "{log}"
+    );
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(fx.path(GENERATED[2]).is_file());
 }
 
 #[test]
