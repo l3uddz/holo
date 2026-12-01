@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
-use holo_log::{done, note, step};
+use holo_log::{Progress, Total, done, note, step};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -100,11 +100,7 @@ impl<'a> Remote<'a> {
         manifest::create_backup_dir(base)?;
         let run = Run::start_download(base, name)?;
         step!("downloading {name}");
-        rclone::run(
-            self.interrupt,
-            "copy",
-            [OsStr::new(&self.run_path(name)), run.partial.as_os_str()],
-        )?;
+        self.copy([OsStr::new(&self.run_path(name)), run.partial.as_os_str()])?;
         protect_download(&run.partial)?;
         check_download(&run.partial, name)?;
         self.interrupt.check()?;
@@ -173,7 +169,7 @@ impl<'a> Remote<'a> {
             OsStr::new("--exclude"),
             OsStr::new("/manifest.toml"),
         ];
-        rclone::run(self.interrupt, "copy", args)?;
+        self.copy(args)?;
         let remote = run_files(self.interrupt, &path)?;
         check_remote_files(&local, &remote)?;
         check_sizes(&local, &remote)?;
@@ -195,6 +191,11 @@ impl<'a> Remote<'a> {
             "remote {MANIFEST_FILE} is missing or has the wrong size"
         );
         Ok(())
+    }
+
+    fn copy(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {
+        let progress = Progress::start(Total::Unknown);
+        rclone::copy(self.interrupt, args, &progress)
     }
 
     fn upload_missing(&self, base: &Path, runs: &Runs, plan: &mut RemotePlan<'_>) -> Result<bool> {

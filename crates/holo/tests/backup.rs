@@ -139,6 +139,13 @@ block_if_requested() {
     fi
 }
 
+stats_if_requested() {
+    if [ "${FAKE_RCLONE_STATS-}" = 1 ]; then
+        echo '{"level":"notice","msg":"fake transfer statistics","stats":{"bytes":1048576,"totalBytes":4194304}}' >&2
+        sleep 0.3
+    fi
+}
+
 path() {
     case "$1" in
         copy:*) printf '%s/%s\n' "$FAKE_ROOT/remote" "${1#copy:}" ;;
@@ -200,11 +207,18 @@ print(json.dumps([
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
+        [ "$1 $2 $3 $4" = "--stats 5s --stats-log-level NOTICE" ]
+        shift 4
         source=$(path "$1")
         target=$(path "$2")
         exclusion=${3-}
         if [ "$exclusion" = --exclude ]; then [ "$4" = /manifest.toml ]; fi
         case "${FAKE_RCLONE_FAIL_COPY-}" in
+            notice)
+                echo '{"level":"notice","msg":"fake copy stopped"}' >&2
+                stats_if_requested
+                exit 1
+                ;;
             all|"${target##*/}")
                 echo '{"level":"error","msg":"first copy attempt failed"}' >&2
                 echo '{"level":"error","msg":"fake copy failed"}' >&2
@@ -214,6 +228,7 @@ print(json.dumps([
         esac
         mkdir -p "$target"
         block_if_requested
+        stats_if_requested
         transfer_files
         case "${FAKE_RCLONE_DAMAGE-}" in
             size) truncate -s 1 "$target/holo.tar.zst" ;;
@@ -1484,6 +1499,64 @@ fn retention_can_retry_when_a_failed_deletion_left_no_manifest() {
             "· removed run {FIRST_RUN}"
         )));
     assert!(!old.exists());
+}
+
+#[test]
+fn rclone_copy_stats_show_progress_during_upload_and_download() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    for (args, step, done) in [
+        (&["backup", "upload"][..], "uploading", "uploaded"),
+        (
+            &["backup", "download", FIRST_RUN][..],
+            "downloading",
+            "downloaded",
+        ),
+    ] {
+        let output = fx
+            .remote()
+            .args(args)
+            .env("FAKE_RCLONE_STATS", "1")
+            .env("HOLO_TEST_PROGRESS_MS", "20")
+            .assert()
+            .success();
+        let stderr = std::str::from_utf8(&output.get_output().stderr).unwrap();
+        let (_, after_step) = stderr
+            .split_once(&format!("→ {step} {FIRST_RUN}\n"))
+            .unwrap();
+        let (details, _) = after_step
+            .split_once(&format!("✓ {done} {FIRST_RUN}"))
+            .unwrap();
+        assert!(details.contains("    1.0 MiB of 4.0 MiB · "), "{stderr}");
+        if step == "uploading" {
+            fs::remove_dir_all(&local).unwrap();
+        }
+    }
+    assert!(local.join("manifest.toml").is_file());
+
+    for line in fx.rclone_log().lines() {
+        assert_eq!(
+            line.contains("--stats 5s --stats-log-level NOTICE"),
+            line.starts_with("copy "),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn rclone_stats_never_appear_in_verbose_messages_or_replace_the_last_diagnostic() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("FAKE_RCLONE_STATS", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", "notice")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "rclone copy failed (exit status: 1): fake copy stopped",
+        ))
+        .stderr(predicate::str::contains("fake transfer statistics").not());
 }
 
 #[test]

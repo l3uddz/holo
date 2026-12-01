@@ -4,8 +4,8 @@ use std::os::unix::process::CommandExt as _;
 use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, Result, bail};
-use holo_log::detail;
-use serde::Deserialize;
+use holo_log::{Progress, Total, detail};
+use serde_json::Value;
 
 use crate::manifest::check_host_name;
 use crate::signals::{Interrupt, Ticket};
@@ -87,11 +87,23 @@ pub(crate) fn run(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String> {
-    read_stdout(operation, output(Some(interrupt), operation, args)?)
+    read_stdout(operation, output(Some(interrupt), operation, args, None)?)
+}
+
+pub(crate) fn copy(
+    interrupt: &Interrupt,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    progress: &Progress,
+) -> Result<()> {
+    read_stdout(
+        "copy",
+        output(Some(interrupt), "copy", args, Some(progress))?,
+    )?;
+    Ok(())
 }
 
 pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<Option<String>> {
-    let output = output(interrupt, "lsjson", args)?;
+    let output = output(interrupt, "lsjson", args, None)?;
     if output.status.code() == Some(3) {
         return Ok(None);
     }
@@ -102,16 +114,20 @@ fn output(
     interrupt: Option<&Interrupt>,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    progress: Option<&Progress>,
 ) -> Result<Output> {
     let verbose = interrupt.is_some() && tracing::enabled!(tracing::Level::DEBUG);
     let level = if verbose { "INFO" } else { "NOTICE" };
     let mut command = command("rclone", operation, level);
+    if progress.is_some() {
+        command.args(["--stats", "5s", "--stats-log-level", "NOTICE"]);
+    }
     command.args(args);
     let Some(interrupt) = interrupt else {
         return quiet_output(&mut command);
     };
     let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
-    let output = collect(child, ticket, |message| {
+    let output = collect(child, ticket, progress, |message| {
         if verbose {
             detail!("{message}");
         }
@@ -131,7 +147,7 @@ fn quiet_output(command: &mut Command) -> Result<Output> {
     Ok(Output {
         status: captured.status,
         stdout: captured.stdout,
-        diagnostics: read_diagnostics(captured.stderr.as_slice(), |_| {})?,
+        diagnostics: read_diagnostics(captured.stderr.as_slice(), None, |_| {})?,
     })
 }
 
@@ -147,7 +163,12 @@ fn read_stdout(operation: &str, output: Output) -> Result<String> {
         .with_context(|| format!("rclone {operation} gave invalid UTF-8"))
 }
 
-fn collect(mut child: Child, ticket: Ticket<'_>, show_message: impl FnMut(&str)) -> Result<Output> {
+fn collect(
+    mut child: Child,
+    ticket: Ticket<'_>,
+    progress: Option<&Progress>,
+    show_message: impl FnMut(&str),
+) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let captured = std::thread::scope(|scope| {
@@ -161,7 +182,8 @@ fn collect(mut child: Child, ticket: Ticket<'_>, show_message: impl FnMut(&str))
         let diagnostics = stderr
             .context("rclone stderr is missing")
             .and_then(|stderr| {
-                read_diagnostics(BufReader::new(stderr), show_message).context("read rclone stderr")
+                read_diagnostics(BufReader::new(stderr), progress, show_message)
+                    .context("read rclone stderr")
             });
         let stdout = capture
             .join()
@@ -183,34 +205,52 @@ struct Diagnostics {
     last_error: Option<String>,
 }
 
-#[derive(Deserialize)]
-struct LogMessage {
-    level: String,
-    msg: String,
+impl Diagnostics {
+    fn message(&mut self, line: &[u8], progress: Option<&Progress>) -> Option<String> {
+        if let Ok(log) = serde_json::from_slice::<Value>(line) {
+            if log["stats"].is_object() {
+                if let Some(progress) = progress {
+                    record_stats(&log["stats"], progress);
+                }
+                return None;
+            }
+            if let (Some(level), Some(message)) = (log["level"].as_str(), log["msg"].as_str()) {
+                if level == "error" {
+                    self.last_error = Some(message.to_owned());
+                }
+                return Some(message.to_owned());
+            }
+        }
+        Some(String::from_utf8_lossy(line).into_owned())
+    }
+}
+
+fn record_stats(stats: &Value, progress: &Progress) {
+    let total = stats["totalBytes"]
+        .as_u64()
+        .filter(|&bytes| bytes > 0)
+        .map_or(Total::Unknown, Total::Exact);
+    progress.set_total(total);
+    if let Some(bytes) = stats["bytes"].as_u64() {
+        progress.set(bytes);
+    }
 }
 
 fn read_diagnostics(
     stderr: impl BufRead,
+    progress: Option<&Progress>,
     mut show_message: impl FnMut(&str),
 ) -> io::Result<Diagnostics> {
     let mut diagnostics = Diagnostics::default();
     for line in stderr.split(b'\n') {
         let line = line?;
         let line = line.strip_suffix(b"\r").unwrap_or(&line);
-        if line.is_empty() {
-            continue;
+        if !line.is_empty()
+            && let Some(message) = diagnostics.message(line, progress)
+        {
+            show_message(&message);
+            diagnostics.last = Some(message);
         }
-        let message = match serde_json::from_slice::<LogMessage>(line) {
-            Ok(log) => {
-                if log.level == "error" {
-                    diagnostics.last_error = Some(log.msg.clone());
-                }
-                log.msg
-            }
-            Err(_) => String::from_utf8_lossy(line).into_owned(),
-        };
-        show_message(&message);
-        diagnostics.last = Some(message);
     }
     Ok(diagnostics)
 }
