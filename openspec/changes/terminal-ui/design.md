@@ -26,6 +26,10 @@ The runner merges stdout and stderr in one pipe. A reader thread sends lines to 
 
 The actions use the normal holo log level. The UI never queries stored environment values or asks Docker to print the Compose environment. Validation keeps its resolved Compose output hidden. The Docker poll discards stderr and reads only fixed fields.
 
+## Layout at the minimum height
+
+At 16 or 17 rows there is room for the header, footer, and eight rows for the stack and service panes. The output pane uses the remaining six or seven rows. Both panes get at least eight rows from 18 rows onward.
+
 ## Migration
 
 Existing stacks need no migration. The same CLI commands perform each action.

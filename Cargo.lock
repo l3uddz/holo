@@ -690,7 +690,11 @@ name = "holo-tui"
 version = "0.11.1"
 dependencies = [
  "anyhow",
+ "holo-config",
+ "holo-docker",
+ "holo-log",
  "ratatui",
+ "tracing",
 ]
 
 [[package]]
