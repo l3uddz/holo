@@ -132,6 +132,19 @@ count. When an upload fails, holo keeps the local runs that still belong
 on the remote and tries again after the next backup. If an upload or
 removal fails, the command exits with 1 after it tries the other runs.
 
+To retry uploads without writing a new run, use `holo backup upload`.
+It also removes old runs under the same rules as `holo backup create`.
+
+```sh
+holo backup upload
+holo backup ls --remote
+holo backup ls --remote --host old-host
+```
+
+The remote list shows each run's size and marks it `uploaded` or
+`incomplete`. An incomplete remote run has no manifest. Use `--host`
+to list runs in another host's folder on the same remote.
+
 ## Backup modes
 
 holo backs up each app in one of three modes:

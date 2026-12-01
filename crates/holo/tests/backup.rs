@@ -1609,6 +1609,110 @@ fn a_missing_rclone_is_reported_after_the_run_is_written() {
 }
 
 #[test]
+fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let recent = fx.seed_run(SECOND_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    assert!(!old.exists());
+    assert_eq!(fx.run(), recent);
+    for name in [FIRST_RUN, SECOND_RUN] {
+        assert!(
+            fx.remote_host("host")
+                .join(name)
+                .join("manifest.toml")
+                .is_file()
+        );
+    }
+    let first_log = fx.rclone_log();
+    assert!(first_log.contains("copy --log-level INFO "));
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+    let log = fx.rclone_log();
+    assert!(
+        log[first_log.len()..]
+            .lines()
+            .all(|line| line.starts_with("lsf ") || line.starts_with("cat "))
+    );
+}
+
+#[test]
+fn remote_listing_works_while_upload_cannot_take_the_backup_lock() {
+    let fx = Fixture::with_rclone();
+    let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
+    lock.try_lock().unwrap();
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "another holo command holds the backup lock",
+        ));
+    assert!(!fx.path("rclone.log").exists());
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .assert()
+        .success()
+        .stdout("");
+}
+
+#[test]
+fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
+    let fx = Fixture::with_rclone();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "marker",
+    );
+    fx.write(
+        &format!("remote/servers/host/{SECOND_RUN}/apps/alpha.tar.zst"),
+        "abc",
+    );
+    fx.write(
+        &format!("remote/servers/host/{THIRD_RUN}/manifest.toml"),
+        "marker",
+    );
+    fx.write(
+        &format!("remote/servers/host/{THIRD_RUN}/holo.tar.zst"),
+        "data",
+    );
+    fx.write(
+        &format!("remote/servers/old/{FIRST_RUN}/manifest.toml"),
+        "old",
+    );
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .assert()
+        .success()
+        .stdout(format!("{THIRD_RUN}  uploaded  10 bytes\n{SECOND_RUN}  incomplete  3 bytes\n{FIRST_RUN}  uploaded  6 bytes\n"));
+    fx.remote()
+        .args(["backup", "ls", "--remote", "--host", "old"])
+        .assert()
+        .success()
+        .stdout(format!("{FIRST_RUN}  uploaded  3 bytes\n"));
+}
+
+#[test]
+fn manual_upload_and_remote_listing_require_backup_remote() {
+    let fx = Fixture::with_rclone();
+    for args in [&["backup", "upload"][..], &["backup", "ls", "--remote"][..]] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("set backup_remote"));
+    }
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
 fn verify_reports_damage_and_refuses_a_newer_format() {
     let fx = Fixture::new();
     fx.app("alpha");

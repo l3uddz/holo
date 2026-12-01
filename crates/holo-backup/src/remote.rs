@@ -1,13 +1,15 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::io::{self, Write as _};
 use std::path::Path;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
-use holo_config::{Config, Key};
+use holo_config::{BackupLock, Config, Key};
 use holo_log::{done, note, step};
 use tracing::warn;
 
-use crate::manifest::{MANIFEST_FILE, Manifest, Status, is_timestamp};
+use crate::manifest::{self, MANIFEST_FILE, Manifest, Status, is_timestamp};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
 use crate::{rclone, run, verify};
@@ -23,6 +25,10 @@ struct RemoteRun {
 impl RemoteRun {
     fn uploaded(&self) -> bool {
         self.files.contains_key(MANIFEST_FILE)
+    }
+
+    fn size(&self) -> u64 {
+        self.files.values().copied().fold(0, u64::saturating_add)
     }
 }
 
@@ -64,6 +70,33 @@ impl<'a> Remote<'a> {
             }
         }
         Ok(runs)
+    }
+
+    fn checked_listing<T>(&self, listing: Result<T>) -> Result<Option<T>> {
+        match listing {
+            Ok(runs) => Ok(Some(runs)),
+            Err(err) => {
+                self.interrupt.check()?;
+                warn!("cannot list backup remote for {}: {err:#}", self.host);
+                Ok(None)
+            }
+        }
+    }
+
+    fn print_runs(&self) -> Result<ExitCode> {
+        let Some(runs) = self.checked_listing(self.runs())? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        let mut stdout = io::stdout().lock();
+        for (name, run) in runs.iter().rev() {
+            let status = if run.uploaded() {
+                "uploaded"
+            } else {
+                "incomplete"
+            };
+            writeln!(stdout, "{name}  {status}  {} bytes", run.size())?;
+        }
+        Ok(ExitCode::SUCCESS)
     }
 
     fn uploaded(&self, runs: &Runs, local: &[LocalRun]) -> Result<BTreeMap<String, bool>> {
@@ -176,6 +209,48 @@ impl<'a> Remote<'a> {
         }
         Ok(failed)
     }
+
+    fn maintain(&self, config: &Config, base: &Path) -> Result<bool> {
+        let local = run::read_local_runs(base)?;
+        let keep = run::keep_count(config, Key::BackupKeepRemote)?;
+        let listing = self.runs().and_then(|runs| {
+            let uploaded = self.uploaded(&runs, &local)?;
+            Ok((runs, uploaded))
+        });
+        let Some((runs, uploaded)) = self.checked_listing(listing)? else {
+            return Ok(true);
+        };
+        let mut plan = RemotePlan::new(&local, uploaded, self.host, keep);
+        let upload_failed = self.upload_missing(base, &runs, &mut plan)?;
+        let expiry_failed = self.expire(plan.expiries(keep))?;
+        let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
+        let plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
+        let local_failed = run::delete_local_runs(base, &plan, self.interrupt)?;
+        Ok(upload_failed || expiry_failed || local_failed)
+    }
+}
+
+pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
+    let host = manifest::host_name(config)?;
+    let interrupt = Interrupt::new(config)?;
+    let remote = Remote::new(config, &host, &interrupt)?;
+    let _lock = BackupLock::take(config.path())?;
+    let base = manifest::backup_dir(config)?;
+    let uploaded = remote
+        .maintain(config, &base)
+        .map(|failed| ExitCode::from(u8::from(failed)));
+    interrupt.finish("backup upload", uploaded)
+}
+
+pub(crate) fn ls(config: &Config, host: Option<&str>) -> Result<ExitCode> {
+    let host = requested_host(config, host)?;
+    let interrupt = Interrupt::new(config)?;
+    let remote = Remote::new(config, &host, &interrupt)?;
+    interrupt.finish("backup ls", remote.print_runs())
+}
+
+fn requested_host(config: &Config, host: Option<&str>) -> Result<String> {
+    host.map_or_else(|| manifest::host_name(config), |name| Ok(name.to_owned()))
 }
 
 pub(crate) fn maintain(
@@ -184,28 +259,7 @@ pub(crate) fn maintain(
     host: &str,
     interrupt: &Interrupt,
 ) -> Result<bool> {
-    let remote = Remote::new(config, host, interrupt)?;
-    let local = run::read_local_runs(base)?;
-    let keep = run::keep_count(config, Key::BackupKeepRemote)?;
-    let listing = remote.runs().and_then(|runs| {
-        let uploaded = remote.uploaded(&runs, &local)?;
-        Ok((runs, uploaded))
-    });
-    let (runs, uploaded) = match listing {
-        Ok(listing) => listing,
-        Err(err) => {
-            interrupt.check()?;
-            warn!("cannot list backup remote for {host}: {err:#}");
-            return Ok(true);
-        }
-    };
-    let mut plan = RemotePlan::new(&local, uploaded, host, keep);
-    let upload_failed = remote.upload_missing(base, &runs, &mut plan)?;
-    let expiry_failed = remote.expire(plan.expiries(keep))?;
-    let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
-    let plan = retention::local_plan(&local, host, keep_local, Some(&plan));
-    let local_failed = run::delete_local_runs(base, &plan, interrupt)?;
-    Ok(upload_failed || expiry_failed || local_failed)
+    Remote::new(config, host, interrupt)?.maintain(config, base)
 }
 
 fn list(interrupt: &Interrupt, path: &str) -> Result<String> {

@@ -56,7 +56,16 @@ enum BackupCommand {
         exclude: Vec<String>,
     },
     /// List backup runs, newest first.
-    Ls,
+    Ls {
+        /// List runs on the backup remote.
+        #[arg(long)]
+        remote: bool,
+        /// List the remote runs of this host.
+        #[arg(long, requires = "remote")]
+        host: Option<String>,
+    },
+    /// Upload missing runs and apply retention without writing a new run.
+    Upload,
     /// Check the hashes and compressed archives of a run.
     Verify {
         /// Run name, run folder, or latest.
@@ -110,7 +119,9 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
             live,
             dry_run,
         } => run::create(config, version, addresses, exclude, *live, *dry_run),
-        BackupCommand::Ls => verify::ls(config),
+        BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
+        BackupCommand::Ls { .. } => verify::ls(config),
+        BackupCommand::Upload => remote::upload(config),
         BackupCommand::Verify { run } => verify::verify(config, run),
     }
 }
