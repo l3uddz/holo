@@ -1,16 +1,17 @@
 # Backup and restore
 
-This page helps you back up a host, check a backup, and restore it on the
-same host or on a new one.
+This page helps you back up a host, make sure that a backup is intact, and
+restore it on the same host or on a new host. For other terms, see
+[Words holo uses](README.md#words-holo-uses).
 
 A backup run is one folder that `holo backup create` writes. It holds the
 configuration, the stacks, and the app data of the apps that it covers. An
 app is one service with its data in `<data_dir>/<name>`.
 
 Run these commands with the [static release binary](../README.md#install)
-and a local Docker daemon. holo reads and writes app files in a helper
-container. That container runs the same binary as root, so that it can read
-and write files that belong to other users.
+and a local Docker daemon (background service). holo reads and writes app
+files in a helper container. That container runs the same binary as root,
+so that it can read and write files that belong to other users.
 
 ## Back up and restore
 
@@ -58,10 +59,10 @@ folder of the configuration file.
 
 - The name of a run is its start time in UTC.
 - `manifest.toml` lists the files, modes, hashes and failures.
-- `holo.tar.zst` holds the configuration, any stored variables from
-  `env.toml`, and every registered stack. It includes the local Compose
-  overrides, and leaves out the generated `compose.auto*.yml` files. holo
-  reports stack files that it cannot read in the manifest.
+- `holo.tar.zst` holds the configuration, any key settings from `env.toml`,
+  and every registered stack. It includes the local Compose overrides, and
+  leaves out the generated `compose.auto*.yml` files. holo reports stack
+  files that it cannot read in the manifest.
 - Each run holds a full copy of the apps that it covers.
 
 Run folders use mode 0700, and their files use mode 0600. Keep copies
@@ -88,21 +89,22 @@ holo backs up each app in one of three modes:
 ### Snapshot mode
 
 A snapshot records a filesystem at one moment. A btrfs snapshot captures the
-state after a power cut. A database can use its journal to recover when it
-starts from that state.
+disk state as if power cut out at that moment. A database can use its
+journal to recover when it starts from that state.
 
 To use snapshots, do these steps:
 
 1. Install `btrfs-progs` on the host.
-2. Make `data_dir` a btrfs subvolume that your user owns. For example, if
-   `/srv/storage` is a btrfs mount and `/srv/storage/apps` is a new path:
+2. Make `data_dir` a btrfs subvolume (an independent part of a btrfs
+   filesystem) that your user owns. For example, if `/srv/storage` is a
+   btrfs mount and `/srv/storage/apps` is a new path:
 
    ```sh
    sudo btrfs subvolume create /srv/storage/apps
    sudo chown "$(id -u):$(id -g)" /srv/storage/apps
    ```
 
-3. If you already have app data, stop those apps and move their data into
+3. If you already have app data, stop those apps. Then move their data into
    the subvolume.
 4. Set the path in holo:
 
@@ -174,7 +176,7 @@ labels:
 - The file and the labels can set `skip` to true. An app address on the
   command line overrides that choice.
 - Use `holo.backup.stop: "false"` to keep a container running during a
-  backup. A restore stops containers that bind the app data, also when they
+  backup. A restore stops containers that bind the app data, even when they
   have that label.
 - Disabled services use their `backup.toml`, not the Compose labels.
 
@@ -225,12 +227,12 @@ then restores the app data.
 ## Replace files that exist
 
 If a configuration file or stack folder differs, restore stops during its
-checks. Use `--overwrite-config` to keep the existing copy under a
-`.replaced-<time>` name and install the archived copy.
+checks. To keep the existing copy under a `.replaced-<time>` name and
+install the archived copy, pass `--overwrite-config`.
 
 An app restore keeps the previous app folder as `.<name>.replaced-<time>`,
-and notes `old data is in <path>`. Use `--discard-old` to delete it after
-the containers restart.
+and notes `old data is in <path>`. To delete it after the containers
+restart, pass `--discard-old`.
 
 A restore stops the containers of the app, and starts them again after it.
 If no container of an app ran, holo starts nothing. Then it says which
@@ -240,8 +242,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 
 - `.<name>.replaced-<time>` holds the old data of an earlier restore.
   Remove it when you no longer need it.
-- A folder with `.restore-` in its name is left from an interrupted
-  restore. Remove it.
+- An interrupted restore leaves a folder with `.restore-` in its name.
+  Remove it.
 
 ## If something goes wrong
 
@@ -251,14 +253,14 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
-  stopped. If holo was killed while it had stopped containers, the next
+  stopped. If something kills holo while containers are stopped, the next
   backup or restore starts them first. It notes
-  `recovering containers for <app>`. If Docker cannot start one, holo
-  stops and names the file `backup-stopped` next to the configuration
-  file. Fix the Docker error, then run the command again.
+  `recovering containers for <app>`. If Docker cannot start one, holo stops
+  and names the file `backup-stopped` next to the configuration file. Fix
+  the Docker error. Then run the command again.
 - If a backup or restore fails at once because of the lock, another backup,
-  restore or update runs. Wait until it ends.
+  restore, or update runs. Wait until it ends.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with
-  the `btrfs` commands that holo prints, then run the command again.
+  the `btrfs` commands that holo prints. Then run the command again.
