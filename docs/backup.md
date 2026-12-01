@@ -48,6 +48,7 @@ app.
 - holo reads the backup labels of each stack without changing the stack's
   generated Compose files.
 
+holo reports each finished app archive as `✓ archived <app> (<size>)`.
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with
 `backup run <time> finished with failures`, and exits with 1.
@@ -94,9 +95,12 @@ and reads every archive to its end.
 
 ## Keep the newest runs
 
-After it writes a run, holo keeps the two newest healthy runs by default.
-A healthy run has every archive marked complete in its manifest. A run
-of one app counts the same as a full run.
+After it writes a run, holo keeps the newest healthy run by default. A
+healthy run has every archive marked complete in its manifest. A run of
+one app counts the same as a full run.
+
+holo removes the old run only after the new run is complete. So
+`backup_dir` needs room for two runs while a backup runs.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
 
@@ -126,6 +130,18 @@ holo config set backup_remote holo_backup:
 holo backup create
 ```
 
+Any rclone remote works, such as S3 or another object store, SFTP, an SMB
+network share, or a folder that is mounted on the host. For a mounted
+folder, create an rclone `alias` remote that points at it. See
+[rclone storage systems](https://rclone.org/overview/).
+
+Google Drive lets each account upload about 750 GB a day. When a Drive
+remote reaches that limit, holo stops the upload at once and keeps the
+run on this host. The next backup, or `holo backup upload`, uploads it
+later. holo sets `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` for this, and
+other remote types ignore it. To let rclone keep retrying instead, set
+`RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in the environment of holo.
+
 holo copies runs into the host's folder on the remote. If you want to use
 a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
 If several hosts share a remote, set a different `hostname` on each host.
@@ -153,6 +169,9 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
+If rclone fails, holo reports the last error message it received from rclone.
+To see each rclone message as it arrives, run the command with `-v`.
+
 ## Restore a run from the remote
 
 Choose an uploaded run from the remote list. To copy the newest uploaded
@@ -166,7 +185,8 @@ holo restore 20261201T030000Z
 ```
 
 holo downloads the run to `backup_dir` and checks each archive that the
-manifest marks complete. It reports the download when the checks pass.
+manifest marks complete. The checks show paths inside the run, such as
+`apps/plex.tar.zst`. holo reports the download when the checks pass.
 If the download fails, holo leaves a `.partial` folder. Remove that folder
 before you download the same run again.
 
@@ -408,11 +428,16 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with
   the `btrfs` commands that holo prints. Then run the command again.
-- If holo warns `kept <n> local run(s) not on the remote`, uploads failed.
-  Read the warnings above it, fix the remote, and run `holo backup upload`.
-  holo keeps these runs so that it never deletes the only copy.
+- If holo warns `<n> local runs are not on the remote yet`, uploads
+  failed. It also says how many of them local retention kept from
+  deletion. Read the warnings above it. When the remote works, run
+  `holo backup upload`.
+- If holo warns `upload interrupted; run holo backup upload to finish it`,
+  the new backup is already on disk. Run `holo backup upload` to finish the
+  upload and apply retention.
 - If holo warns `cannot list backup remote`, check the remote with
-  `rclone lsf <backup_remote>`. holo deletes no run until the listing works.
+  `rclone lsjson --stat <backup_remote>`. holo skips uploads and deletions
+  until the listing works.
 - If holo says that rclone is missing, install rclone, or run
   `holo config unset backup_remote` to stop the uploads.
 - If holo warns `cannot read remote run <name>`, that remote folder has a

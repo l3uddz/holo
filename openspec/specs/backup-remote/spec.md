@@ -56,7 +56,7 @@ The remote window SHALL be the newest `backup_keep_remote` healthy runs of the h
 
 ### Requirement: Remote listing
 
-holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. A file whose size rclone does not know, such as a Google Doc, SHALL not fail the listing. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
+holo SHALL list the host folder once per command with `rclone lsjson -R`. It SHALL also use this command for run folders during upload. If the host listing exits with 3, holo SHALL run `rclone lsjson --stat <backup_remote>`. The host list SHALL count as empty only if the stat reports a folder or exits with 3. If the host listing fails, holo SHALL warn, skip uploads and deletions, and exit with 1.
 
 #### Scenario: First upload of a host
 
@@ -66,9 +66,21 @@ holo SHALL list the host folder once per command with `rclone lsf -R --format ps
 
 #### Scenario: Remote unreachable
 
-- **GIVEN** `rclone lsf` fails with exit 1
+- **GIVEN** `rclone lsjson -R` fails with exit 1
 - **WHEN** `holo backup create` writes a run
 - **THEN** the run stays in `backup_dir`, holo deletes no run, warns, and exits with 1
+
+#### Scenario: Broken backup remote path
+
+- **GIVEN** the host folder listing exits with 3 and the stat reports a file or fails with exit 6
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns `cannot list backup remote`, uploads nothing, deletes no run, and exits with 1
+
+#### Scenario: Unknown file size
+
+- **GIVEN** rclone reports a negative size for a file
+- **WHEN** holo reads the JSON listing
+- **THEN** the file does not fail the listing and its size never matches an archive
 
 ### Requirement: rclone is needed
 
@@ -94,6 +106,22 @@ holo SHALL remove from rclone's environment every `RCLONE_*` variable that selec
 - **GIVEN** `RCLONE_MAX_SIZE=50M` and a run with a 100 MiB archive
 - **WHEN** holo uploads the run
 - **THEN** the archive reaches the remote and the run counts as uploaded
+
+### Requirement: Google Drive upload limit
+
+holo SHALL run rclone with `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` unless that variable is set in holo's environment, in which case holo SHALL keep the user's value. Only Google Drive remotes, also inside a `crypt` remote, read it. Other backends, such as S3, SFTP, SMB or a local folder, ignore it.
+
+#### Scenario: Daily limit reached
+
+- **GIVEN** a Google Drive remote that has reached its daily upload limit
+- **WHEN** holo uploads a run
+- **THEN** rclone stops at once, holo warns that the upload failed with rclone's error, keeps the run local, and exits with 1
+
+#### Scenario: User's own setting
+
+- **GIVEN** `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in holo's environment
+- **WHEN** holo runs rclone
+- **THEN** rclone gets `false`
 
 ### Requirement: Checks before an upload
 
@@ -144,12 +172,18 @@ After the copy of `manifest.toml`, holo SHALL list the remote run folder again. 
 
 ### Requirement: Upload output
 
-holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` after it, and show rclone's messages indented under the step: notices and errors by default, and more with `-v`.
+holo SHALL log `→ uploading <run>` before an upload and `✓ uploaded <run>` after it. holo SHALL use `--use-json-log` for every rclone command. By default, holo SHALL omit messages from successful commands and expected exit-3 listings. On failure it SHALL report the last error message or, if none, the last message of any level. With `-v` it SHALL show each message as a live detail line. A line that cannot be read as a JSON log SHALL count as plain text.
 
 #### Scenario: Upload lines
 
 - **WHEN** holo uploads the run `20261201T030000Z`
 - **THEN** stderr shows `→ uploading 20261201T030000Z` and then `✓ uploaded 20261201T030000Z`
+
+#### Scenario: A failed rclone command
+
+- **GIVEN** rclone logs several errors and then a notice
+- **WHEN** the copy fails
+- **THEN** the warning includes the last error's message
 
 ### Requirement: Upload what is missing
 
@@ -222,12 +256,12 @@ After the uploads, holo SHALL work out the window again from the runs that are u
 
 ### Requirement: Private and checked downloads
 
-holo SHALL download into a new folder `<run>.partial` that it creates with mode 0700, set every file to mode 0600, check the SHA-256 and the contents of each archive that the manifest marks complete, and only then rename the folder to `<run>`. When `<run>.partial` exists already, holo SHALL fail, name it, and say to remove it. A failed check SHALL leave the `.partial` folder and name the archive.
+holo SHALL download into a new folder `<run>.partial` with mode 0700 and set each file to mode 0600. If `<run>.partial` exists, holo SHALL fail, name it, and say to remove it. holo SHALL check the SHA-256 and contents of each complete archive and report its path inside the run. holo SHALL rename the folder to `<run>` only after all checks pass.
 
 #### Scenario: Damaged download
 
 - **WHEN** a downloaded archive does not match its SHA-256 in the manifest
-- **THEN** holo fails, names the archive, and leaves the folder as `<run>.partial`
+- **THEN** holo fails, reports the archive by its path inside the run, and leaves the folder as `<run>.partial`
 
 #### Scenario: Run with a failed app
 
@@ -253,6 +287,12 @@ On SIGINT, SIGTERM or SIGHUP, holo SHALL send the signal to rclone's process gro
 
 - **WHEN** the user presses Ctrl-C during `holo backup download`
 - **THEN** rclone stops, the folder stays `<run>.partial`, and holo exits with 130
+
+#### Scenario: Signal after a written backup
+
+- **GIVEN** `holo backup create` wrote its run and `backup_remote` is set
+- **WHEN** a signal stops the upload or retention
+- **THEN** holo warns `! upload interrupted; run holo backup upload to finish it` and exits with 130
 
 ### Requirement: rclone credentials
 

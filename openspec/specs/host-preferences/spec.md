@@ -288,13 +288,13 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 
 ### Requirement: Keys with defaults
 
-Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`2`), `backup_keep_remote` (`14`), `docker_network` (`holo`) and the ingress keys SHALL have defaults.
+Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`1`), `backup_keep_remote` (`14`), `docker_network` (`holo`) and the ingress keys SHALL have defaults.
 
 #### Scenario: Backup retention defaults
 
 - **GIVEN** an empty config file
 - **WHEN** the user runs `holo config get backup_keep_local` and `holo config get backup_keep_remote`
-- **THEN** stdout is `2` and `14`, and `holo config get backup_remote` fails with an error that `backup_remote` is not set
+- **THEN** stdout is `1` and `14`, and `holo config get backup_remote` fails with an error that `backup_remote` is not set
 
 ### Requirement: Backup remote preference
 

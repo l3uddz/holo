@@ -36,7 +36,7 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `stacks_dir` | `HOLO_STACKS_DIR` | `$HOME/holo` | Folder in which `holo stack new` creates stacks |
 | `backup_dir` | `HOLO_BACKUP_DIR` | `$HOME/holo-backups` | Folder that holds backup runs |
 | `backup_remote` | `HOLO_BACKUP_REMOTE` | | rclone destination as `name:` or `name:path` |
-| `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `2` | Number of healthy runs to keep on this host (1 to 1000) |
+| `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `1` | Number of healthy runs to keep on this host (1 to 1000) |
 | `backup_keep_remote` | `HOLO_BACKUP_KEEP_REMOTE` | `14` | Number of healthy runs to keep on the remote (1 to 1000) |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |

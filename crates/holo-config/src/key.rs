@@ -146,7 +146,7 @@ impl Key {
     pub fn default_value(self) -> Option<&'static str> {
         match self {
             Self::DataDir => Some("/opt"),
-            Self::BackupKeepLocal => Some("2"),
+            Self::BackupKeepLocal => Some("1"),
             Self::BackupKeepRemote => Some("14"),
             Self::DockerNetwork => Some("holo"),
             Self::TunnelNetwork => Some("holo_tunnel"),

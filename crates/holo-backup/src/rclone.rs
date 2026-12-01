@@ -1,10 +1,11 @@
 use std::ffi::OsStr;
-use std::io::{BufRead as _, BufReader, Read as _};
+use std::io::{self, BufRead, BufReader, Read as _};
 use std::os::unix::process::CommandExt as _;
-use std::process::{Child, ChildStderr, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail};
 use holo_log::detail;
+use serde::Deserialize;
 
 use crate::manifest::check_host_name;
 use crate::signals::{Interrupt, Ticket};
@@ -58,7 +59,7 @@ fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command 
     let mut command = Command::new(program);
     command
         .arg(operation)
-        .args(["--log-level", level])
+        .args(["--log-level", level, "--use-json-log"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -66,7 +67,19 @@ fn command(program: impl AsRef<OsStr>, operation: &str, level: &str) -> Command 
     for name in FILTERS {
         command.env_remove(name);
     }
+    if let Some(value) = drive_upload_limit(std::env::var_os(DRIVE_UPLOAD_LIMIT).as_deref()) {
+        command.env(DRIVE_UPLOAD_LIMIT, value);
+    }
     command
+}
+
+/// Makes Google Drive fail at once when it reaches its daily upload limit,
+/// instead of retrying for hours. Other backends ignore it.
+const DRIVE_UPLOAD_LIMIT: &str = "RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT";
+
+/// The value holo sets, or `None` to keep the user's own setting.
+fn drive_upload_limit(current: Option<&OsStr>) -> Option<&'static str> {
+    current.is_none().then_some("true")
 }
 
 pub(crate) fn run(
@@ -74,41 +87,67 @@ pub(crate) fn run(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String> {
-    let level = if tracing::enabled!(tracing::Level::DEBUG) {
-        "INFO"
-    } else {
-        "NOTICE"
+    read_stdout(operation, output(Some(interrupt), operation, args)?)
+}
+
+pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<Option<String>> {
+    let output = output(interrupt, "lsjson", args)?;
+    if output.status.code() == Some(3) {
+        return Ok(None);
+    }
+    read_stdout("lsjson", output).map(Some)
+}
+
+fn output(
+    interrupt: Option<&Interrupt>,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<Output> {
+    let verbose = interrupt.is_some() && tracing::enabled!(tracing::Level::DEBUG);
+    let level = if verbose { "INFO" } else { "NOTICE" };
+    let mut command = command("rclone", operation, level);
+    command.args(args);
+    let Some(interrupt) = interrupt else {
+        return quiet_output(&mut command);
     };
-    let (child, ticket) = interrupt.spawn_rclone(command("rclone", operation, level).args(args))?;
-    let (status, stdout) = collect(child, ticket)?;
-    interrupt.check()?;
-    read_stdout(operation, status, stdout)
-}
-
-pub(crate) fn quiet_list(args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<String> {
-    quiet_output(command("rclone", "lsf", "NOTICE").args(args))
-}
-
-fn quiet_output(command: &mut Command) -> Result<String> {
-    let output = command.output().context("run rclone")?;
-    read_stdout("lsf", output.status, output.stdout).map_err(|err| {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        match stderr.trim_end().lines().last() {
-            Some(line) => anyhow::anyhow!("{err:#}: {line}"),
-            None => err,
+    let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
+    let output = collect(child, ticket, |message| {
+        if verbose {
+            detail!("{message}");
         }
+    })?;
+    interrupt.check()?;
+    Ok(output)
+}
+
+struct Output {
+    status: ExitStatus,
+    stdout: Vec<u8>,
+    diagnostics: Diagnostics,
+}
+
+fn quiet_output(command: &mut Command) -> Result<Output> {
+    let captured = command.output().context("run rclone")?;
+    Ok(Output {
+        status: captured.status,
+        stdout: captured.stdout,
+        diagnostics: read_diagnostics(captured.stderr.as_slice(), |_| {})?,
     })
 }
 
-fn read_stdout(operation: &str, status: ExitStatus, stdout: Vec<u8>) -> Result<String> {
-    if operation == "lsf" && status.code() == Some(3) {
-        return Ok(String::new());
+fn read_stdout(operation: &str, output: Output) -> Result<String> {
+    let status = output.status;
+    if !status.success() {
+        if let Some(message) = output.diagnostics.last_error.or(output.diagnostics.last) {
+            bail!("rclone {operation} failed ({status}): {message}");
+        }
+        bail!("rclone {operation} failed ({status})");
     }
-    ensure!(status.success(), "rclone {operation} failed ({status})");
-    String::from_utf8(stdout).with_context(|| format!("rclone {operation} gave invalid UTF-8"))
+    String::from_utf8(output.stdout)
+        .with_context(|| format!("rclone {operation} gave invalid UTF-8"))
 }
 
-fn collect(mut child: Child, ticket: Ticket<'_>) -> Result<(ExitStatus, Vec<u8>)> {
+fn collect(mut child: Child, ticket: Ticket<'_>, show_message: impl FnMut(&str)) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let captured = std::thread::scope(|scope| {
@@ -117,24 +156,63 @@ fn collect(mut child: Child, ticket: Ticket<'_>) -> Result<(ExitStatus, Vec<u8>)
             stdout
                 .context("rclone stdout is missing")?
                 .read_to_end(&mut bytes)?;
-            Ok(bytes)
+            Ok::<_, anyhow::Error>(bytes)
         });
-        let diagnostics = show_stderr(stderr).context("read rclone stderr");
-        let bytes = capture
+        let diagnostics = stderr
+            .context("rclone stderr is missing")
+            .and_then(|stderr| {
+                read_diagnostics(BufReader::new(stderr), show_message).context("read rclone stderr")
+            });
+        let stdout = capture
             .join()
-            .map_err(|_| anyhow::anyhow!("rclone stdout reader failed"))?;
-        diagnostics.and(bytes)
+            .map_err(|_| anyhow::anyhow!("rclone stdout reader failed"))??;
+        Ok::<_, anyhow::Error>((stdout, diagnostics?))
     });
     let status = ticket.wait(child)?;
-    Ok((status, captured?))
+    let (stdout, diagnostics) = captured?;
+    Ok(Output {
+        status,
+        stdout,
+        diagnostics,
+    })
 }
 
-fn show_stderr(stderr: Option<ChildStderr>) -> Result<()> {
-    for line in BufReader::new(stderr.context("rclone stderr is missing")?).split(b'\n') {
+#[derive(Default)]
+struct Diagnostics {
+    last: Option<String>,
+    last_error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LogMessage {
+    level: String,
+    msg: String,
+}
+
+fn read_diagnostics(
+    stderr: impl BufRead,
+    mut show_message: impl FnMut(&str),
+) -> io::Result<Diagnostics> {
+    let mut diagnostics = Diagnostics::default();
+    for line in stderr.split(b'\n') {
         let line = line?;
-        detail!("{}", String::from_utf8_lossy(&line));
+        let line = line.strip_suffix(b"\r").unwrap_or(&line);
+        if line.is_empty() {
+            continue;
+        }
+        let message = match serde_json::from_slice::<LogMessage>(line) {
+            Ok(log) => {
+                if log.level == "error" {
+                    diagnostics.last_error = Some(log.msg.clone());
+                }
+                log.msg
+            }
+            Err(_) => String::from_utf8_lossy(line).into_owned(),
+        };
+        show_message(&message);
+        diagnostics.last = Some(message);
     }
-    Ok(())
+    Ok(diagnostics)
 }
 
 #[cfg(test)]
@@ -189,25 +267,39 @@ mod tests {
     }
 
     #[test]
-    fn quiet_list_captures_stderr_and_keeps_only_the_last_line_on_failure() {
+    fn drive_upload_limit_is_on_unless_the_user_set_it() {
+        assert_eq!(drive_upload_limit(None), Some("true"));
+        assert_eq!(drive_upload_limit(Some(OsStr::new("false"))), None);
+        assert_eq!(drive_upload_limit(Some(OsStr::new("true"))), None);
+    }
+
+    #[test]
+    fn quiet_list_prefers_the_last_error_but_can_fall_back_to_plain_text() {
         let dir = tempfile::tempdir().unwrap();
         let script = dir.path().join("rclone");
         std::fs::write(
             &script,
-            "#!/bin/sh\n\
-             if [ \"$*\" != 'lsf --log-level NOTICE' ]; then exit 1; fi\n\
-             printf 'first diagnostic\\nlast diagnostic\\n' >&2\n\
-             exit 7\n",
+            r#"#!/bin/sh
+if [ "$1 $2 $3 $4" != 'lsjson --log-level NOTICE --use-json-log' ]; then exit 1; fi
+if [ "$5" = errors ]; then
+    printf '%s\n' '{"level":"error","msg":"first error"}' \
+        '{"level":"error","msg":"last error"}' >&2
+fi
+printf '%s\n' '{"level":"notice","msg":"later notice"}' 'plain diagnostic' >&2
+exit 7
+"#,
         )
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let mut command = command(&script, "lsf", "NOTICE");
-        assert!(
-            command
-                .get_envs()
-                .any(|(key, value)| key == "RCLONE_FILTER" && value.is_none())
-        );
-        let error = quiet_output(&mut command).unwrap_err().to_string();
-        assert_eq!(error, "rclone lsf failed (exit status: 7): last diagnostic");
+        for (logs, last) in [("errors", "last error"), ("notice", "plain diagnostic")] {
+            let mut command = command(&script, "lsjson", "NOTICE");
+            let error = read_stdout("lsjson", quiet_output(command.arg(logs)).unwrap())
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                error,
+                format!("rclone lsjson failed (exit status: 7): {last}")
+            );
+        }
     }
 }
