@@ -1,3 +1,4 @@
+use holo_log::Mark;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::widgets::{Block, BorderType};
 
@@ -49,6 +50,17 @@ impl Theme {
             .border_type(BorderType::Rounded)
             .border_style(border)
             .title_style(title)
+    }
+
+    pub(crate) fn log(self, line: &str) -> Style {
+        match Mark::from_line(line) {
+            Some(Mark::Step) => self.accent,
+            Some(Mark::Done) => self.good,
+            Some(Mark::Note) => Self::DIM,
+            Some(Mark::Warning) => self.warning,
+            Some(Mark::Error) => self.error,
+            Some(Mark::Detail) | None => Style::new(),
+        }
     }
 
     pub(crate) const fn selection(focused: bool) -> Style {

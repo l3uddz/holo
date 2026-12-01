@@ -113,6 +113,11 @@ The screen SHALL show the last 2,000 lines of the action's merged output in orde
 - **AND** the screen removes control sequences and keeps text after the last carriage return
 - **AND** End resumes following the latest output
 
+#### Scenario: Compose validation diagnostics
+
+- **WHEN** the user runs validation from the screen
+- **THEN** holo shows its own messages and hides the diagnostics from `docker compose config --quiet`
+
 ### Requirement: Screen styles
 
 The screen SHALL use named ANSI colors, with words or symbols for each state. It SHALL keep focus and selection visible with text styles when `NO_COLOR` is set and nonempty.

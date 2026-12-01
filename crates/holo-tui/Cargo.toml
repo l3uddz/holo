@@ -20,4 +20,8 @@ holo-config.workspace = true
 holo-docker.workspace = true
 holo-log.workspace = true
 ratatui.workspace = true
+rustix.workspace = true
 tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

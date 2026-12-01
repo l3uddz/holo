@@ -694,6 +694,8 @@ dependencies = [
  "holo-docker",
  "holo-log",
  "ratatui",
+ "rustix",
+ "tempfile",
  "tracing",
 ]
 

@@ -24,7 +24,7 @@ The `action` module builds the command argument list. The `runner` module starts
 
 The runner merges stdout and stderr in one pipe. A reader thread sends lines to the screen. The screen keeps 2,000 lines, removes terminal escapes, and styles each log mark using `holo-log`. At exit it shows the result and requests a refresh.
 
-The actions use the normal holo log level. The UI never queries stored environment values or asks Docker to print the Compose environment. Validation keeps its resolved Compose output hidden. The Docker poll discards stderr and reads only fixed fields.
+The actions use the normal holo log level. The UI never queries stored environment values or asks Docker to print the Compose environment. Validation keeps its resolved Compose output hidden. The output pane also omits indented validation diagnostics because Compose can quote resolved values in an error. The Docker poll discards stderr and reads only fixed fields.
 
 ## Layout at the minimum height
 

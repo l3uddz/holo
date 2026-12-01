@@ -5,8 +5,10 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
 
+use crate::action::Action;
+use crate::output::Output;
 use crate::state::{App, Pane};
 use crate::theme::Theme;
 
@@ -27,14 +29,78 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
     .areas(area);
     draw_header(frame, header, app, theme);
     draw_body(frame, body, app, theme);
-    frame.render_widget(
-        theme.pane(app.focus == Pane::Output).title(" Output "),
+    draw_output(
+        frame,
         output,
+        &mut app.output,
+        theme,
+        app.focus == Pane::Output,
     );
-    frame.render_widget(
-        Line::styled(" ↑↓ move  tab pane  r refresh  q quit", Theme::DIM),
-        footer,
+    draw_footer(frame, footer, app);
+    if let Some(action) = &app.pending {
+        draw_confirmation(frame, area, theme, action);
+    }
+}
+
+fn draw_output(
+    frame: &mut Frame<'_>,
+    area: Rect,
+    output: &mut Output,
+    theme: Theme,
+    focused: bool,
+) {
+    let mut block = theme.pane(focused);
+    block = block.title(output.action.as_ref().map_or_else(
+        || " Output ".into(),
+        |action| format!(" Output · {action} "),
+    ));
+    if let Some(status) = &output.status {
+        block = block.title(Line::from(format!(" {} ", status.label())).right_aligned());
+    }
+    let inner = block.inner(area);
+    let lines: Vec<_> = output
+        .visible(inner.height)
+        .map(|text| Line::styled(text, theme.log(text)))
+        .collect();
+    frame.render_widget(block, area);
+    frame.render_widget(Paragraph::new(lines), inner);
+}
+
+fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
+    let keys = if area.width >= 90 {
+        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  q quit"
+    } else {
+        " ↑↓ move  tab pane  space toggle  c/u/d/v action  q quit"
+    };
+    let text = app
+        .hint
+        .as_ref()
+        .map_or_else(|| keys.into(), |hint| format!(" {hint}"));
+    frame.render_widget(Line::styled(text, Theme::DIM), area);
+}
+
+fn draw_confirmation(frame: &mut Frame<'_>, area: Rect, theme: Theme, action: &Action) {
+    let width = area.width.saturating_sub(4).min(72);
+    let command = action.to_string();
+    let command_rows = command.len().div_ceil(usize::from(width - 2)) + 1;
+    let height = u16::try_from(command_rows + 4)
+        .unwrap_or(u16::MAX)
+        .min(area.height);
+    let popup = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 2,
+        width,
+        height,
     );
+    let body = Paragraph::new(vec![
+        Line::from(command),
+        Line::default(),
+        Line::styled("y confirm   n / Esc cancel", Theme::DIM),
+    ])
+    .wrap(Wrap { trim: false })
+    .block(theme.pane(true).title(" Run command? "));
+    frame.render_widget(Clear, popup);
+    frame.render_widget(body, popup);
 }
 
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
