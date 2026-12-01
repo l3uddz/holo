@@ -60,7 +60,9 @@ column too.
 When ROUTE is visible, SERVICE and ROUTE share space based on the longest
 text in each column, including the headings. SERVICE gets at least two
 fifths of that space if it needs it. Either column can use space the other
-does not need. When ROUTE is hidden, SERVICE fits the longest name if
+does not need. When every template entry leaves room in TEMPLATE, SERVICE
+and ROUTE can also use that spare room, so at 120 columns the services of
+the `infra` stack show in full. When ROUTE is hidden, SERVICE fits the longest name if
 ENABLED and CONTAINER have room. If a name or route is too long for its
 column, holo ends the text with `…`.
 
