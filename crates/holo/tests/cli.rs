@@ -1878,7 +1878,9 @@ fn backup_preferences_keep_the_input_and_reject_invalid_values() {
             .args(["config", "set", "backup_min_free", invalid])
             .assert()
             .failure()
-            .stderr(predicate::str::contains("K, M, G or T"));
+            .stderr(predicate::str::contains(
+                "K, M, G or T (optionally followed by iB)",
+            ));
     }
     fx.holo()
         .args(["config", "set", "backup_notify", "email"])

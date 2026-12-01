@@ -206,7 +206,8 @@ impl Key {
             ),
             Self::BackupMinFree => ensure!(
                 parse_size(value).is_some(),
-                "{name} must be a whole number of bytes or a whole number with K, M, G or T                  (optionally followed by iB), within the 64-bit byte range"
+                "{name} must be a whole number of bytes or a whole number with K, M, G or T \
+                 (optionally followed by iB), within the 64-bit byte range"
             ),
             Self::BackupNotify => ensure!(value == "pushover", "{name} only supports pushover"),
             Self::AutohealLabel => {
