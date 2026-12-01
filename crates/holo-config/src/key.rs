@@ -17,6 +17,10 @@ pub enum Key {
     StacksDir,
     /// Directory that holds backup runs.
     BackupDir,
+    /// Number of healthy backup runs to keep locally.
+    BackupKeepLocal,
+    /// Number of healthy backup runs to keep on the remote.
+    BackupKeepRemote,
     /// Docker network that stack containers join.
     DockerNetwork,
     /// Public DNS domain for service hostnames.
@@ -51,10 +55,12 @@ pub enum Key {
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 18] = [
+    pub const ALL: [Self; 20] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
+        Self::BackupKeepLocal,
+        Self::BackupKeepRemote,
         Self::DockerNetwork,
         Self::PublicDomain,
         Self::PublicIp,
@@ -79,6 +85,8 @@ impl Key {
             Self::DataDir => "data_dir",
             Self::StacksDir => "stacks_dir",
             Self::BackupDir => "backup_dir",
+            Self::BackupKeepLocal => "backup_keep_local",
+            Self::BackupKeepRemote => "backup_keep_remote",
             Self::DockerNetwork => "docker_network",
             Self::PublicDomain => "public_domain",
             Self::PublicIp => "public_ip",
@@ -102,6 +110,8 @@ impl Key {
             Self::DataDir => "Host directory for persistent app data",
             Self::StacksDir => "Directory in which holo stack new creates stacks",
             Self::BackupDir => "Directory that holds backup runs",
+            Self::BackupKeepLocal => "Number of healthy backup runs to keep locally",
+            Self::BackupKeepRemote => "Number of healthy backup runs to keep on the remote",
             Self::DockerNetwork => "Docker network that stack containers join",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
@@ -131,6 +141,8 @@ impl Key {
     pub fn default_value(self) -> Option<&'static str> {
         match self {
             Self::DataDir => Some("/opt"),
+            Self::BackupKeepLocal => Some("2"),
+            Self::BackupKeepRemote => Some("14"),
             Self::DockerNetwork => Some("holo"),
             Self::TunnelNetwork => Some("holo_tunnel"),
             Self::DirectNetwork => Some("holo_direct"),
@@ -154,13 +166,22 @@ impl Key {
     /// Returns an error describing why the value is invalid.
     pub fn validate(self, value: &str) -> Result<()> {
         let name = self.name();
-        ensure!(!value.is_empty(), "{name} cannot be empty");
-        ensure!(
-            !value.chars().any(char::is_whitespace),
-            "{name} cannot contain whitespace"
-        );
+        if !matches!(self, Self::BackupKeepLocal | Self::BackupKeepRemote) {
+            ensure!(!value.is_empty(), "{name} cannot be empty");
+            ensure!(
+                !value.chars().any(char::is_whitespace),
+                "{name} cannot contain whitespace"
+            );
+        }
         match self {
             Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
+            Self::BackupKeepLocal | Self::BackupKeepRemote => ensure!(
+                value.bytes().all(|byte| byte.is_ascii_digit())
+                    && value
+                        .parse::<u16>()
+                        .is_ok_and(|count| (1..=1000).contains(&count)),
+                "{name} must be a number from 1 to 1000"
+            ),
             Self::AutohealLabel => {
                 ensure!(
                     is_simple_name(value),
@@ -268,6 +289,21 @@ mod tests {
         assert_eq!(Key::StacksDir.env_var(), "HOLO_STACKS_DIR");
         // Its default comes from `HOME`, so the config computes it.
         assert_eq!(Key::StacksDir.default_value(), None);
+    }
+
+    #[test]
+    fn backup_retention_counts_accept_only_whole_numbers_in_range() {
+        for key in [Key::BackupKeepLocal, Key::BackupKeepRemote] {
+            for value in ["1", "1000"] {
+                assert!(key.validate(value).is_ok(), "{key:?}={value}");
+            }
+            for value in ["0", "1001", "-1", "1.5", "many", " 2", ""] {
+                assert_eq!(
+                    key.validate(value).unwrap_err().to_string(),
+                    format!("{} must be a number from 1 to 1000", key.name())
+                );
+            }
+        }
     }
 
     #[test]

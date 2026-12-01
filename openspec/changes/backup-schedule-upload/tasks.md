@@ -4,7 +4,7 @@ Each task is one commit. Commit subjects follow AGENTS.md, for example `feat(bac
 
 ## 1. Retention preferences
 
-- [ ] 1.1 Add `backup_keep_local` (default `2`) and `backup_keep_remote` (default `14`) to `crates/holo-config/src/key.rs`, whole numbers from 1 to 1000. Update the key count, the unit tests, the `HOLO_*` export test in `crates/holo/tests/cli.rs`, and the preference table in `docs/configuration.md`. Verify with `cargo test -p holo-config` and the CLI tests. Commit: `feat(config): add backup retention preferences`.
+- [x] 1.1 Add `backup_keep_local` (default `2`) and `backup_keep_remote` (default `14`) to `crates/holo-config/src/key.rs`, whole numbers from 1 to 1000. Update the key count, the unit tests, the `HOLO_*` export test in `crates/holo/tests/cli.rs`, and the preference table in `docs/configuration.md`. Verify with `cargo test -p holo-config` and the CLI tests. Commit: `feat(config): add backup retention preferences`.
 
 ## 2. Local retention
 
