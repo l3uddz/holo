@@ -106,7 +106,7 @@ fn visit(
         return WalkState::Skip;
     }
     let path = entry.into_path();
-    let result = record(&path, mounted);
+    let result = record(&path, mounted, ignored);
     if result.as_ref().is_err_and(not_found) {
         warn!("{} removed while read", path.display());
         vanished.fetch_add(1, Ordering::Relaxed);
@@ -122,12 +122,12 @@ fn visit(
     }
 }
 
-fn record(path: &Path, mounted: bool) -> Result<Entry> {
+fn record(path: &Path, mounted: bool, ignored: bool) -> Result<Entry> {
     let mut meta =
         fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
-    // A mount point is archived empty, and the root of an ext2/3/4
-    // filesystem has inode 2 too, so only a non-mount can be a placeholder.
-    if !mounted {
+    // Check only folders whose contents we expect to read. A mount root
+    // can also have inode 2 on an ext2/3/4 filesystem.
+    if !mounted && !ignored {
         check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
     }
     let contents = if !mounted && should_buffer(&meta) {

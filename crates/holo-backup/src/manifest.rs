@@ -117,15 +117,17 @@ impl Manifest {
     fn validate(&self) -> Result<()> {
         let mut names = BTreeSet::new();
         for archive in &self.archives {
-            ensure!(
-                holo_docker::is_dns_label(&archive.name),
-                "invalid archive name"
-            );
             if archive.kind == Kind::App {
+                crate::apps::check_name(&archive.name).context("invalid archive name")?;
                 ensure!(
                     names.insert(&archive.name),
                     "duplicate app archive {}",
                     archive.name
+                );
+            } else {
+                ensure!(
+                    holo_docker::is_dns_label(&archive.name),
+                    "invalid archive name"
                 );
             }
         }
@@ -325,8 +327,8 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create backup_dir {}", path.display()))
 }
 
-pub(crate) fn is_timestamp(name: &str) -> bool {
-    let bytes = name.as_bytes();
+/// Whether these bytes match a holo run name, `YYYYMMDDTHHMMSSZ`.
+pub(crate) fn is_timestamp(bytes: &[u8]) -> bool {
     bytes.len() == 16
         && bytes[8] == b'T'
         && bytes[15] == b'Z'
@@ -370,6 +372,20 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    #[test]
+    fn only_run_timestamps_match() {
+        assert!(is_timestamp(b"20261130T193000Z"));
+        for name in [
+            "old",
+            "20261130T193000",
+            "2026113T193000Z",
+            "20261130T19300aZ",
+            "",
+        ] {
+            assert!(!is_timestamp(name.as_bytes()), "{name}");
+        }
+    }
 
     #[test]
     fn formats_utc_dates_and_leap_days() {

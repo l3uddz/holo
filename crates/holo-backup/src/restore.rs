@@ -109,11 +109,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     }
     let interrupt = Interrupt::new(config)?;
     let result = restore(args, config, &dir, &manifest, remap, &interrupt);
-    if interrupt.cancelled() {
-        note!("restore interrupted");
-        return Ok(ExitCode::from(130));
-    }
-    let (status, hint) = result?;
+    let (status, hint) = interrupt.finish("restore", result)?;
     print_hint(config, hint);
     Ok(status)
 }
@@ -294,6 +290,7 @@ fn select<'a>(manifest: &'a Manifest, addresses: &[String]) -> Result<(Vec<&'a A
             .map_or((None, address.as_str()), |(stack, name)| {
                 (Some(stack), name)
             });
+        crate::apps::check_name(name)?;
         let app = apps
             .get(name)
             .filter(|app| stack.is_none_or(|stack| app.stack.as_deref() == Some(stack)))

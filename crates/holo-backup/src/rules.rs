@@ -7,8 +7,9 @@ use anyhow::{Context as _, Result, ensure};
 use holo_docker::view::ComposeService;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
+use tracing::warn;
 
-use crate::apps::App;
+use crate::apps::{App, name_error};
 use crate::manifest::{Rule, existing_prefix};
 
 #[derive(Default)]
@@ -84,17 +85,25 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
         return Ok(());
     }
     let sources = bind_sources(service, data)?;
-    let mut matched = apps
+    let (mut supported, unsupported): (Vec<_>, Vec<_>) = apps
         .iter_mut()
-        .filter(|app| sources.iter().any(|source| source.starts_with(&app.source)));
-    let label = || {
-        format!(
+        .filter(|app| sources.iter().any(|source| source.starts_with(&app.source)))
+        .partition(|app| name_error(&app.name).is_none());
+    if !unsupported.is_empty() && supported.len() <= 1 {
+        if !supported.is_empty() {
+            warn!(
+                "ignoring backup labels of Compose service `{}`: it also binds an app folder with an unsupported name",
+                service.name
+            );
+        }
+        return Ok(());
+    }
+    let [app] = supported.as_mut_slice() else {
+        anyhow::bail!(
             "backup labels of Compose service `{}` must bind exactly one app folder",
             service.name
-        )
+        );
     };
-    let app = matched.next().with_context(label)?;
-    ensure!(matched.next().is_none(), "{}", label());
     app.rules.skip |= skip.is_some_and(|value| value == "true");
     if let Some(exclude) = exclude {
         app.rules.add(

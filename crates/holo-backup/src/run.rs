@@ -13,7 +13,7 @@ use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
-use crate::signals::Interrupt;
+use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
 use crate::verify;
@@ -35,12 +35,7 @@ pub(crate) fn create(
     }
     let interrupt = Interrupt::new(config)?;
     let result = execute(config, version, &base, plan, &host, live, &interrupt);
-    if interrupt.cancelled() {
-        note!("backup interrupted");
-        Ok(ExitCode::from(130))
-    } else {
-        result
-    }
+    interrupt.finish("backup", result)
 }
 
 pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
@@ -174,10 +169,12 @@ impl Backup<'_> {
         for job in jobs {
             self.interrupt.check()?;
             let stopped = self.stop(job, warned);
-            self.interrupt.check()?;
             let archive = match stopped {
                 Ok(mut guard) => {
-                    let result = job.archive(helper, &self.run.partial, workers(1));
+                    let result = self
+                        .interrupt
+                        .check()
+                        .and_then(|()| job.archive(helper, &self.run.partial, workers(1)));
                     guard.start()?;
                     result?
                 }
@@ -187,6 +184,7 @@ impl Backup<'_> {
                     return Err(err)
                         .context("containers stopped for this app could not all be started again");
                 }
+                Err(err) if err.is::<Cancelled>() => return Err(err),
                 Err(err) => {
                     let mut archive = job.record();
                     record_failure(&job.app.name, &mut archive, &err);
@@ -238,16 +236,20 @@ impl Backup<'_> {
             // A worker cancelled by a full filesystem may finish before the
             // writer that reported it. Keep the original cause.
             let mut failure = None;
+            let mut cancelled = None;
             for result in results {
                 match result {
                     Ok(archive) => manifest.archives.push(archive),
                     Err(err) if storage_full(&err) => return Err(err),
+                    Err(err) if err.is::<Cancelled>() => {
+                        cancelled.get_or_insert(err);
+                    }
                     Err(err) => {
                         failure.get_or_insert(err);
                     }
                 }
             }
-            if let Some(err) = failure {
+            if let Some(err) = failure.or(cancelled) {
                 return Err(err);
             }
         }
@@ -427,6 +429,9 @@ fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error
     }
     if path.try_exists()? {
         fs::remove_file(path)?;
+    }
+    if err.is::<Cancelled>() {
+        return Err(err);
     }
     record_failure(name, archive, &err);
     Ok(())

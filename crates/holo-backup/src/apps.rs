@@ -60,8 +60,42 @@ impl Plan {
     }
 }
 
+pub(crate) fn check_name(name: &str) -> Result<()> {
+    if let Some(reason) = name_error(name) {
+        anyhow::bail!("invalid app name {name:?}: {reason}");
+    }
+    Ok(())
+}
+
+pub(crate) fn name_error(name: &str) -> Option<&'static str> {
+    // Leave room in a 255-byte file name for `.<name>.replaced-<time>`,
+    // the longest name derived from the app name during backup or restore.
+    if name.len() > 228 {
+        Some("use at most 228 bytes")
+    } else if name.contains(':') {
+        Some("Docker bind paths cannot contain ':'")
+    } else if name.is_empty()
+        || name.starts_with('.')
+        || name == "lost+found"
+        || name.contains('/')
+        || name.chars().any(char::is_control)
+    {
+        Some("use one visible service folder name with no control characters")
+    } else {
+        None
+    }
+}
+
 fn selected(app: &App, addressed: bool) -> bool {
     if addressed && !app.explicit {
+        return false;
+    }
+    if let Some(reason) = name_error(&app.name) {
+        warn!(
+            "skipping app {}/{}: {reason}",
+            app.stack,
+            app.name.escape_debug()
+        );
         return false;
     }
     if !app.rules.skip {
@@ -111,12 +145,13 @@ fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
     for (stack, root) in config.stacks() {
         for service in view::backup_services(root)? {
             let name = service.name;
-            ensure!(
-                holo_docker::is_dns_label(&name),
-                "invalid app name `{name}`"
-            );
+            let unsupported = name_error(&name).is_some();
             let source = data.join(&name);
-            let rules = Rules::read(&service.dir)?;
+            let rules = if unsupported {
+                Rules::default()
+            } else {
+                Rules::read(&service.dir)?
+            };
             let app = App {
                 name: name.clone(),
                 stack: stack.clone(),
@@ -124,10 +159,8 @@ fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
                 rules,
                 explicit: false,
             };
-            ensure!(
-                apps.insert(name.clone(), app).is_none(),
-                "duplicate app `{name}`"
-            );
+            let previous = apps.insert(name.clone(), app);
+            ensure!(unsupported || previous.is_none(), "duplicate app `{name}`");
         }
     }
     Ok(apps)
@@ -140,6 +173,7 @@ fn select(apps: &mut BTreeMap<String, App>, addresses: &[String]) -> Result<()> 
             .map_or((None, address.as_str()), |(stack, name)| {
                 (Some(stack), name)
             });
+        check_name(name)?;
         let app = apps
             .get_mut(name)
             .filter(|app| stack.is_none_or(|stack| app.stack == stack))

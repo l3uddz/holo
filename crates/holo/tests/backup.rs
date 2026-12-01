@@ -52,6 +52,7 @@ case "$1" in
     if [ "$FAKE_START_FAIL" = "$2" ]; then echo 'test start failure' >&2; exit 1; fi
     ;;
   kill)
+    if [ "$FAKE_KILL_FAIL" = 1 ]; then exit 1; fi
     if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
     ;;
   image) test -f "$FAKE_ROOT/image" ;;
@@ -472,6 +473,79 @@ fn unknown_address_is_rejected_before_compose_or_backup_writes() {
 }
 
 #[test]
+fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
+    let fx = Fixture::new();
+    fx.app("my_app");
+    fx.app("bad:name");
+    let longest_supported = "é".repeat(114);
+    fx.app(&longest_supported);
+    fx.app(&format!("{longest_supported}x"));
+    fx.write("stack/bad:name/backup.toml", "skip = 'invalid rule'");
+    fx.write(
+        "stack/resolved.json",
+        &format!(
+            r#"{{"services":{{
+                "other":{{
+                    "labels":{{"holo.backup.exclude":"cache"}},
+                    "volumes":[{{"type":"bind","source":"{unsupported}"}}]
+                }},
+                "mixed":{{
+                    "labels":{{"holo.backup.skip":"true"}},
+                    "volumes":[
+                        {{"type":"bind","source":"{unsupported}"}},
+                        {{"type":"bind","source":"{supported}"}}
+                    ]
+                }}
+            }}}}"#,
+            unsupported = fx.path("data/bad:name").display(),
+            supported = fx.path("data/my_app").display(),
+        ),
+    );
+
+    fx.create()
+        .arg("media/bad:name")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Docker bind paths cannot contain ':'",
+        ));
+    assert!(!fx.path("backups").exists());
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skipping app media/bad:name"))
+        .stderr(predicate::str::contains("use at most 228 bytes"))
+        .stderr(predicate::str::contains(
+            "ignoring backup labels of Compose service `mixed`",
+        ));
+    assert!(fx.run().join("apps/my_app.tar.zst").is_file());
+    assert!(
+        fx.run()
+            .join(format!("apps/{longest_supported}.tar.zst"))
+            .is_file()
+    );
+    assert_eq!(fx.run().join("apps").read_dir().unwrap().count(), 2);
+    fx.holo()
+        .args(["backup", "verify", "latest"])
+        .assert()
+        .success();
+
+    restore(&fx)
+        .arg("media/bad:name")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Docker bind paths cannot contain ':'",
+        ));
+    fx.write("data/my_app/data", "changed");
+    restore(&fx).arg("--apps").assert().success();
+    assert_eq!(
+        fs::read_to_string(fx.path("data/my_app/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
 fn an_unattributable_label_names_the_compose_service() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -575,6 +649,44 @@ fn stops_dependents_before_providers_and_skips_opt_out_and_broad_binds() {
 }
 
 #[test]
+fn writable_app_binds_take_priority_over_broad_binds() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("running", "aa\nbb\ncc\n");
+    fx.write(
+        "inspected",
+        &format!(
+            concat!(
+                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null"#,
+                "\n",
+                r#""bb" "/reader-writer" [{{"Type":"bind","Source":"/","RW":false}},"#,
+                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null"#,
+                "\n",
+                r#""cc" "/broad-writer" [{{"Type":"bind","Source":"{app}","RW":true}},"#,
+                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null"#,
+                "\n",
+            ),
+            app = fx.path("data/alpha").display(),
+            data = fx.path("data").display(),
+        ),
+    );
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("binds all of data_dir").not());
+    let log = fx.log();
+    assert!(!log.contains("stop aa\n"), "{log}");
+    assert!(
+        log.contains("stop bb\n") && log.contains("start bb\n"),
+        "{log}"
+    );
+    assert!(
+        log.contains("stop cc\n") && log.contains("start cc\n"),
+        "{log}"
+    );
+}
+
+#[test]
 fn a_failed_helper_still_restarts_the_containers() {
     let fx = stop_fixture();
     fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
@@ -650,6 +762,7 @@ fn signals_kill_the_helper_and_restart_the_containers() {
         let mut child = fx
             .create()
             .env("FAKE_HANG", "1")
+            .env("FAKE_KILL_FAIL", if signal == "-HUP" { "1" } else { "0" })
             .stdout(std::process::Stdio::null())
             .stderr(writer)
             .spawn()
@@ -666,6 +779,46 @@ fn signals_kill_the_helper_and_restart_the_containers() {
         check_stop_order(&fx.log());
         assert!(!fx.path("config/backup-stopped").exists());
         assert!(fx.run().extension().is_some_and(|ext| ext == "partial"));
+    }
+}
+
+#[test]
+fn an_interrupted_backup_or_restore_reports_restart_failure() {
+    for (operation, fx, helper_op) in [
+        ("backup", stop_fixture(), "archive"),
+        ("restore", backed_up(), "exchange"),
+    ] {
+        let mut command = if operation == "backup" {
+            fx.create()
+        } else {
+            let mut command = restore(&fx);
+            command.arg("alpha");
+            command
+        };
+        let child = command
+            .env("FAKE_HANG_OP", helper_op)
+            .env("FAKE_START_FAIL", "aa")
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for(&fx.path("ready"));
+        assert!(
+            Command::new("kill")
+                .args(["-INT", &child.id().to_string()])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let failure = stderr
+            .find("containers could not be started; fix the Docker errors and rerun")
+            .unwrap_or_else(|| panic!("{stderr}"));
+        assert!(failure < stderr.find(&format!("{operation} interrupted")).unwrap());
+        assert!(stderr[failure..].contains("backup-stopped"), "{stderr}");
+        assert_eq!(output.status.code(), Some(130));
+        let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+        assert!(journal.contains("ids = [\"aa\"]"), "{journal}");
     }
 }
 
@@ -1772,6 +1925,30 @@ fn an_empty_subvolume_placeholder_fails_only_its_app() {
     );
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
+fn an_excluded_subvolume_placeholder_is_archived_empty() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::create_dir(fx.path("data/alpha/placeholder")).unwrap();
+    fx.create()
+        .args(["--exclude", "/placeholder/"])
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("FAKE_DOCKER_PLACEHOLDER", "alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (snapshot)"));
+    let mut archived = members(&fx.run().join("apps/alpha.tar.zst"));
+    archived.sort();
+    assert_eq!(
+        archived,
+        [
+            PathBuf::from("."),
+            PathBuf::from("data"),
+            PathBuf::from("placeholder")
+        ]
+    );
 }
 
 #[test]

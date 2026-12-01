@@ -20,6 +20,16 @@ Define how `holo restore` puts back one app, every app, or the preferences and s
 - **WHEN** the user runs `holo restore 20261130T193000Z`
 - **THEN** holo restores the config and stacks, then every app in that run
 
+### Requirement: App names in restore
+
+App names SHALL follow the backup app name rule. If an address uses an unsupported name, holo SHALL report the reason. A registered service with an unsupported app name SHALL NOT prevent restoring another app.
+
+#### Scenario: Unsupported service folder name
+
+- **GIVEN** the stack `media` contains `bad:name` and `my_app`, and the latest run contains an archive of `my_app`
+- **WHEN** the user runs `holo restore latest media/my_app`
+- **THEN** holo restores `my_app`
+
 ### Requirement: Checks before any change
 
 Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots, mount points, or contain mount points. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.

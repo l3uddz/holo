@@ -72,7 +72,7 @@ fn runs(base: &Path) -> Result<Vec<(String, PathBuf)>> {
         let Some(name) = entry.file_name().into_string().ok() else {
             continue;
         };
-        if is_timestamp(name.strip_suffix(".partial").unwrap_or(&name))
+        if is_timestamp(name.strip_suffix(".partial").unwrap_or(&name).as_bytes())
             && entry.file_type()?.is_dir()
         {
             runs.push((name, entry.path()));
@@ -89,7 +89,7 @@ pub(crate) fn run_dir(config: &Config, run: &str) -> Result<PathBuf> {
             .find(|(_, dir)| !is_partial(dir))
             .map(|(_, path)| path)
             .context("there are no finished backup runs")?
-    } else if is_timestamp(run.strip_suffix(".partial").unwrap_or(run)) {
+    } else if is_timestamp(run.strip_suffix(".partial").unwrap_or(run).as_bytes()) {
         configured_dir(config)?.join(run)
     } else {
         PathBuf::from(run)

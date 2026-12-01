@@ -8,7 +8,7 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 
 ### Requirement: Back up the host
 
-`holo backup create [<address>…]` SHALL write one run: a folder in `backup_dir` that holds `holo.tar.zst`, one `apps/<name>.tar.zst` for each app it covers, and `manifest.toml`. Without an address, the run SHALL cover every service of every registered stack. With addresses (`name` or `stack/name`), it SHALL cover only those services. Every run SHALL include `holo.tar.zst`. holo SHALL exit with 0 when every archive was written.
+`holo backup create [<address>…]` SHALL write one run: a folder in `backup_dir` that holds `holo.tar.zst`, one `apps/<name>.tar.zst` for each app it covers, and `manifest.toml`. Without an address, the run SHALL cover supported apps in every registered stack. With addresses (`name` or `stack/name`), it SHALL cover only those services. Every run SHALL include `holo.tar.zst`. holo SHALL exit with 0 when every archive was written.
 
 #### Scenario: Full run
 
@@ -25,6 +25,16 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 
 - **WHEN** the user runs `holo backup create nope`
 - **THEN** holo names the address and writes no run
+
+### Requirement: App names
+
+An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no colon or control character. Service discovery excludes hidden folders and `lost+found`. In a run without addresses, holo SHALL warn and skip apps with unsupported names. If an address uses an unsupported name, holo SHALL report the reason and write no run.
+
+#### Scenario: Unsupported service folder name
+
+- **GIVEN** the registered stack `media` contains `my_app` and `bad:name`, each with a data folder
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo archives the data of `my_app`, warns that it skips `bad:name`, and includes both service folders in the config archive
 
 ### Requirement: Run folder
 
@@ -133,7 +143,7 @@ After the apps, even after failure or interruption, holo SHALL run `btrfs proper
 
 ### Requirement: App on its own subvolume
 
-When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path.
+When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path. If an exclusion matches that folder, holo SHALL archive the folder empty and continue backing up the app.
 
 #### Scenario: App folder is a subvolume
 
@@ -143,7 +153,7 @@ When an app's folder is a mount point or a subvolume root of its own, holo SHALL
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. A container binding all of `data_dir` or a parent SHALL get one warning per run and stay running. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
+Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
 #### Scenario: Stop and start
 
@@ -163,6 +173,16 @@ Without a snapshot, holo SHALL stop, archive and restart one app at a time. It S
 - **WHEN** holo backs up `plex` without a snapshot
 - **THEN** holo doesn't stop `tunnel`
 
+### Requirement: Broad binds during stop per app
+
+If a container has a writable bind of all of `data_dir` or a parent, that bind alone SHALL leave the container running. For each such container, holo SHALL warn once per run when it has no writable bind in the app folder. A read-only broad bind SHALL get no warning. A writable bind in the app folder SHALL follow the normal stop rules even when the container also has a broad bind.
+
+#### Scenario: Container with both broad and app binds
+
+- **GIVEN** a running container has a writable bind of `/opt` and another of `/opt/plex/config`
+- **WHEN** holo backs up `plex` without a snapshot
+- **THEN** holo stops and restarts that container
+
 ### Requirement: Live backup
 
 With `--live`, holo SHALL make no snapshot, stop no container, read the live folders, and record the mode `live`.
@@ -175,7 +195,7 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 ### Requirement: Containers come back
 
-holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. It SHALL exit with 130 on SIGINT, SIGTERM or SIGHUP. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
+holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. On SIGINT, SIGTERM or SIGHUP, it SHALL report any other error before it exits with 130. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 
@@ -222,7 +242,7 @@ holo SHALL leave out an app whose `backup.toml` has `skip = true`, or whose serv
 
 ### Requirement: Backup settings file
 
-`<stack>/<name>/backup.toml` SHALL be optional and hold only `skip`, a boolean, and `exclude`, a list of strings. holo SHALL fail on an unknown key or a wrong type, naming the file, before any snapshot or stop.
+`<stack>/<name>/backup.toml` SHALL be optional and hold only `skip`, a boolean, and `exclude`, a list of strings. For a supported app name, holo SHALL fail on an unknown key or a wrong type, naming the file, before any snapshot or stop.
 
 #### Scenario: Unknown key
 
@@ -232,7 +252,7 @@ holo SHALL leave out an app whose `backup.toml` has `skip = true`, or whose serv
 
 ### Requirement: Labels belong to the app their service binds
 
-The labels `holo.backup.skip` and `holo.backup.exclude` on a Compose service SHALL count for the app whose folder that service binds. A service that carries one of them and binds no app's folder, or the folders of several apps, SHALL fail the run before any snapshot or stop, naming the service. holo SHALL note that labels of disabled services aren't read.
+The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supported app whose folder the service binds. If the service binds no app folder or more than one supported app folder, holo SHALL fail the run before any snapshot or stop and name the service. If it binds an unsupported app folder and at most one supported app folder, holo SHALL ignore the labels. It SHALL warn if one supported app is affected. Disabled services SHALL use only file rules.
 
 #### Scenario: Label on a service without data
 

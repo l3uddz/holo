@@ -30,8 +30,15 @@ named `plex`. You can use the service name alone when it identifies the
 app.
 
 - Use a real folder at `<data_dir>/<name>` for each app.
-- Without an address, a backup covers every service of every registered
-  stack. It includes disabled services when they have a data folder.
+- Without an address, a backup covers the apps in every registered stack.
+  It includes disabled services when they have a data folder.
+- Use a service folder name of up to 228 bytes, with no colon and no
+  control characters. The byte limit leaves room for the suffix of a
+  restore folder. Docker uses a colon to separate the parts of a bind
+  mount (a host folder that a container can see).
+- If a name breaks this rule, a backup without addresses warns and skips its
+  app data. It still saves the service files with the stack. If you name
+  that app in a backup or restore, holo reports the error.
 - holo warns about named volumes, and about bind sources under `data_dir`
   that lie outside the app folders. They are not in the backup.
 - holo notes the folders in `data_dir` that belong to no registered
@@ -130,9 +137,12 @@ See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-op
 
 When the host supports snapshots, holo makes one read-only snapshot, and
 uses it for the apps that it contains. Apps on separate mounts or
-subvolumes use the stop-per-app mode. A deeper subvolume inside a snapshot
-app fails that app. If holo cannot use a snapshot, it reports the reason and
-stops containers for each app.
+subvolumes use the stop-per-app mode. To back up an app with a subvolume
+deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
+holo saves the excluded folder empty. If the snapshot shows an empty
+subvolume folder that you have not excluded, holo fails that app and names
+the folder. If holo cannot use a snapshot, it reports the reason and stops
+containers for each app.
 
 Before backup and restore, holo removes stale snapshots in `data_dir`. It
 stops if that cleanup fails. A dry run reports stale snapshots and leaves
@@ -141,12 +151,16 @@ them in place.
 ### Stop-per-app mode
 
 holo stops the containers that have a writable bind mount into the app
-folder. A bind mount makes a host path visible in a container.
+folder.
 
 Some containers share the network of another container, the provider.
 holo stops those containers first. It starts them again after the provider.
 
-A container that mounts all of `data_dir` stays running.
+If a container has a writable bind of all of `data_dir` or a parent
+folder, holo warns once and keeps it running for apps where it has no
+writable bind inside the app folder. A read-only broad bind gives no
+warning. If the container has a writable bind into the app folder, holo
+follows the usual stop rules for that app.
 
 ### Live mode
 
@@ -163,7 +177,7 @@ exclude = ["/cache/", "*.tmp", "logs/**/debug.log"]
 ```
 
 You can also set these labels on a Compose service that binds one app
-folder:
+folder with a supported name:
 
 ```yaml
 labels:
@@ -255,8 +269,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
-  stopped. If something kills holo while it has containers stopped, the next
-  backup or restore starts them first. It notes
+  stopped. It reports any other error before it exits with status 130.
+  If something kills holo while it has containers stopped, the next backup
+  or restore starts them first. It notes
   `recovering containers for <app>`. If Docker cannot start one, holo stops
   and names the file `backup-stopped` next to the configuration file. Fix
   the Docker error. Then run the command again.

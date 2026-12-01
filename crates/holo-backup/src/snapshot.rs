@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use holo_log::{detail, note};
 use tracing::{debug, warn};
 
+use crate::manifest::is_timestamp;
 use crate::walk::{self, Mount};
 
 const BTRFS_MAGIC: u32 = 0x9123_683e;
@@ -151,26 +152,11 @@ fn sweep_one(path: &Path, dry_run: bool) -> Result<()> {
 fn is_stale(entry: &fs::DirEntry) -> Result<bool> {
     let name = entry.file_name();
     let stamp = name.as_encoded_bytes().strip_prefix(PREFIX.as_bytes());
-    if !stamp.is_some_and(is_time_stamp) {
+    if !stamp.is_some_and(is_timestamp) {
         return Ok(false);
     }
     let meta = fs::symlink_metadata(entry.path())?;
     Ok(meta.is_dir() && (fake() || subvolume(&meta)))
-}
-
-/// Whether `stamp` is a run time as holo names it, `YYYYMMDDTHHMMSSZ`, so
-/// the sweep never takes a subvolume that holo didn't make.
-fn is_time_stamp(stamp: &[u8]) -> bool {
-    match stamp {
-        [date @ .., b'T', h1, h2, m1, m2, s1, s2, b'Z'] => {
-            date.len() == 8
-                && date
-                    .iter()
-                    .chain([h1, h2, m1, m2, s1, s2])
-                    .all(u8::is_ascii_digit)
-        }
-        _ => false,
-    }
 }
 
 fn subvolume(meta: &Metadata) -> bool {
@@ -315,20 +301,6 @@ mod tests {
             "WARNING: cannot read default subvolume id: No such file"
         ));
         assert!(!expected("ERROR: Could not destroy subvolume/snapshot"));
-    }
-
-    #[test]
-    fn only_time_stamped_snapshots_are_stale() {
-        assert!(is_time_stamp(b"20261130T193000Z"));
-        for name in [
-            "old",
-            "20261130T193000",
-            "2026113T193000Z",
-            "20261130T19300aZ",
-            "",
-        ] {
-            assert!(!is_time_stamp(name.as_bytes()), "{name}");
-        }
     }
 
     #[test]
