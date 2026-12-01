@@ -704,7 +704,8 @@ mod tests {
             "holo docker up/down <stack>",
             "holo update --check",
             "Enter No change",
-            "Ctrl-C Interrupt the action or quit when idle",
+            "Esc/Ctrl-C   Close a dialog",
+            "On the main screen, Ctrl-C interrupts or quits when idle",
         ] {
             assert!(text.contains(command), "{command}\n{text}");
         }
