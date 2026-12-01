@@ -4,7 +4,7 @@
 
 ## 2. Implement
 
-- [ ] Add the session checks and pane group cleanup. Cover PTY hangups and SIGTERM in `crates/holo/tests/cli.rs`. Update `docs/tui.md`. Commit as `fix(tui): exit when the terminal hangs up`.
+- [x] Add the session checks and pane group cleanup. Cover PTY hangups and SIGTERM in `crates/holo/tests/cli.rs`. Update `docs/tui.md`. Commit as `fix(tui): exit when the terminal hangs up`.
 
 ## 3. Archive and verify
 

@@ -1,4 +1,4 @@
-use std::io::{self, Write as _};
+use std::io::{self, Write};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Command, ExitStatus};
@@ -6,30 +6,65 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
-use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{
-    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind,
+use anyhow::{Context as _, Result, ensure};
+use crossterm::cursor::Show;
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, KeyEventKind,
 };
-use ratatui::crossterm::execute;
-use ratatui::crossterm::terminal::{EnterAlternateScreen, disable_raw_mode, enable_raw_mode};
-use rustix::termios::{OptionalActions, tcgetattr, tcsetattr};
-use signal_hook::consts::{SIGINT, SIGQUIT};
+use crossterm::execute;
+use crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::io::retry_on_intr;
+use rustix::termios::{OptionalActions, SpecialCodeIndex, tcgetattr, tcsetattr};
+use signal_hook::consts::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
 
 use crate::action::{Action, Destination};
 
-pub(crate) fn open_screen() -> Result<DefaultTerminal> {
-    let mut terminal = ratatui::try_init().context("failed to open the terminal screen")?;
+pub(crate) const EVENT_WAIT: Duration = Duration::from_millis(100);
+pub(crate) type Screen = Terminal<CrosstermBackend<Box<dyn Write>>>;
+
+pub(crate) struct SessionSignals {
+    default_interrupts: Arc<AtomicBool>,
+    ended: Arc<AtomicBool>,
+}
+
+pub(crate) fn with_screen(interact: impl FnOnce(&mut Screen) -> Result<()>) -> Result<()> {
+    let screen = open_screen().and_then(|mut terminal| {
+        let session = interact(&mut terminal);
+        let cursor = terminal
+            .show_cursor()
+            .context("failed to show the terminal cursor");
+        if cursor.is_err() {
+            // The screen retries on drop and prints to stderr, which can also be closed.
+            *terminal.backend_mut() = CrosstermBackend::new(Box::new(io::sink()));
+        }
+        session.and(cursor)
+    });
+    // Opening the screen can fail after changing the terminal modes.
+    let restore = leave_screen();
+    screen.and(restore)
+}
+
+fn open_screen() -> Result<Screen> {
     let hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = disable_mouse_capture();
+        let _ = execute!(io::stdout(), Show);
+        let _ = leave_screen();
         hook(info);
     }));
+    enable_event_input()?;
+    execute!(io::stdout(), EnterAlternateScreen).context("failed to enter the alternate screen")?;
+    let mut terminal = Screen::new(CrosstermBackend::new(Box::new(io::stdout())))
+        .context("failed to open the terminal screen")?;
     enable_mouse_capture(&mut terminal)?;
     Ok(terminal)
 }
 
-fn enable_mouse_capture(terminal: &mut DefaultTerminal) -> Result<()> {
+fn enable_mouse_capture(terminal: &mut Screen) -> Result<()> {
     execute!(terminal.backend_mut(), EnableMouseCapture).context("failed to enable mouse capture")
 }
 
@@ -37,37 +72,91 @@ fn disable_mouse_capture() -> io::Result<()> {
     execute!(io::stdout(), DisableMouseCapture)
 }
 
-pub(crate) fn leave_screen() -> Result<()> {
+fn leave_screen() -> Result<()> {
     let mouse = disable_mouse_capture().context("failed to disable mouse capture");
-    let restore = ratatui::try_restore().context("failed to restore the terminal");
-    mouse.and(restore)
+    let raw = disable_raw_mode().context("failed to restore terminal input settings");
+    let screen = execute!(io::stdout(), LeaveAlternateScreen)
+        .context("failed to leave the alternate screen");
+    mouse.and(raw).and(screen)
 }
 
-pub(crate) fn register_signals() -> Result<Arc<AtomicBool>> {
-    let default_signals = Arc::new(AtomicBool::new(true));
+fn enable_event_input() -> Result<()> {
+    enable_raw_mode().context("failed to enable raw terminal input")?;
+    let stdin = io::stdin();
+    let mut settings = tcgetattr(&stdin).context("failed to read raw terminal settings")?;
+    // Crossterm can read again after a partial key sequence without polling first.
+    settings.special_codes[SpecialCodeIndex::VMIN] = 0;
+    tcsetattr(&stdin, OptionalActions::Now, &settings)
+        .context("failed to configure terminal event reads")
+}
+
+pub(crate) fn register_signals() -> Result<SessionSignals> {
+    let signals = SessionSignals {
+        default_interrupts: Arc::new(AtomicBool::new(true)),
+        ended: Arc::new(AtomicBool::new(false)),
+    };
     for signal in [SIGINT, SIGQUIT] {
-        signal_hook::flag::register_conditional_default(signal, Arc::clone(&default_signals))
-            .context("failed to register terminal signal handler")?;
+        signal_hook::flag::register_conditional_default(
+            signal,
+            Arc::clone(&signals.default_interrupts),
+        )
+        .context("failed to register terminal interrupt handler")?;
     }
-    Ok(default_signals)
+    for signal in [SIGHUP, SIGTERM] {
+        signal_hook::flag::register(signal, Arc::clone(&signals.ended))
+            .context("failed to register terminal shutdown handler")?;
+    }
+    Ok(signals)
+}
+
+fn check_session(signals: &SessionSignals) -> Result<()> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    // poll reports hangup and error even with no interest in input or output.
+    let mut fds = [
+        PollFd::new(&stdin, PollFlags::empty()),
+        PollFd::new(&stdout, PollFlags::empty()),
+    ];
+    retry_on_intr(|| poll(&mut fds, Some(&Timespec::default())))
+        .context("failed to check the terminal connection")?;
+    ensure!(
+        !signals.ended.load(Ordering::SeqCst) && fds.iter().all(|fd| fd.revents().is_empty()),
+        "terminal session ended"
+    );
+    Ok(())
+}
+
+pub(crate) fn next_event(signals: &SessionSignals, timeout: Duration) -> Result<Option<Event>> {
+    check_session(signals)?;
+    let ready = event::poll(timeout).context("failed to poll the terminal")?;
+    check_session(signals)?;
+    if ready {
+        // A successful poll has already buffered the event for read().
+        return event::read()
+            .map(Some)
+            .context("failed to read from the terminal");
+    }
+    Ok(None)
 }
 
 pub(crate) fn handoff(
-    terminal: &mut DefaultTerminal,
+    terminal: &mut Screen,
     program: &Path,
     action: &Action,
-    default_signals: &AtomicBool,
+    signals: &SessionSignals,
 ) -> Result<()> {
     terminal
         .show_cursor()
         .context("failed to show the terminal cursor")?;
     leave_screen()?;
-    let result = run_in_terminal(program, action, default_signals);
-    default_signals.store(true, Ordering::SeqCst);
-    let restart = result?;
+    let status = run_in_terminal(program, action, &signals.default_interrupts)?;
+    check_session(signals)?;
+    enable_event_input()?;
+    discard_pending_events(signals)?;
+    print_result(&status).context("failed to print the command result")?;
+    wait_for_enter(signals)?;
 
-    wait_for_enter().context("failed to read the return key")?;
-    if restart {
+    if action.destination == Destination::Restart && status.is_ok_and(|status| status.success()) {
         return restart_tui(program);
     }
     execute!(terminal.backend_mut(), EnterAlternateScreen)
@@ -78,18 +167,21 @@ pub(crate) fn handoff(
     enable_mouse_capture(terminal)
 }
 
-fn run_in_terminal(program: &Path, action: &Action, default_signals: &AtomicBool) -> Result<bool> {
+fn run_in_terminal(
+    program: &Path,
+    action: &Action,
+    default_interrupts: &AtomicBool,
+) -> Result<io::Result<ExitStatus>> {
     let stdin = io::stdin();
     let settings = tcgetattr(&stdin).context("failed to save terminal settings")?;
     writeln!(io::stdout(), "{action}").context("failed to print the command")?;
     // The child keeps the terminal's foreground process group for job control.
-    default_signals.store(false, Ordering::SeqCst);
+    default_interrupts.store(false, Ordering::SeqCst);
     let status = Command::new(program).args(&action.args).status();
+    default_interrupts.store(true, Ordering::SeqCst);
     tcsetattr(&stdin, OptionalActions::Flush, &settings)
         .context("failed to restore terminal settings")?;
-    print_result(&status).context("failed to print the command result")?;
-    enable_raw_mode().context("failed to resume raw terminal input")?;
-    Ok(action.destination == Destination::Restart && status.is_ok_and(|status| status.success()))
+    Ok(status)
 }
 
 fn print_result(status: &io::Result<ExitStatus>) -> io::Result<()> {
@@ -113,14 +205,19 @@ fn interrupted(status: ExitStatus) -> bool {
     matches!(status.signal(), Some(SIGINT | SIGQUIT)) || status.code() == Some(130)
 }
 
-fn wait_for_enter() -> io::Result<()> {
-    while event::poll(Duration::ZERO)? {
-        event::read()?;
-    }
+fn discard_pending_events(signals: &SessionSignals) -> Result<()> {
+    // The poll-based backend needs a nonzero timeout to check for buffered events.
+    while next_event(signals, Duration::from_millis(1))?.is_some() {}
+    Ok(())
+}
+
+fn wait_for_enter(signals: &SessionSignals) -> Result<()> {
     loop {
-        if let Event::Key(key) = event::read()?
-            && key.code == KeyCode::Enter
-            && key.kind == KeyEventKind::Press
+        if let Some(Event::Key(KeyEvent {
+            code: KeyCode::Enter,
+            kind: KeyEventKind::Press,
+            ..
+        })) = next_event(signals, EVENT_WAIT)?
         {
             return Ok(());
         }

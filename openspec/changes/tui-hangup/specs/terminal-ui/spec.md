@@ -2,7 +2,7 @@
 
 ### Requirement: End a lost terminal session
 
-`holo tui` SHALL exit with a nonzero status within about one second when it receives SIGHUP or SIGTERM, encounters EOF or EIO on terminal input, or fails to write to the terminal. It SHALL stop any running Output pane process group and attempt to restore terminal settings, cursor, mouse capture, and the alternate screen.
+While `holo tui` shows the screen or waits for Enter, it SHALL exit with a nonzero status within about one second on SIGHUP, SIGTERM, EOF or EIO on terminal input, or a failed terminal write. It SHALL stop any running Output pane process group and attempt to restore terminal settings, cursor, mouse capture, and the alternate screen.
 
 #### Scenario: Terminal closes
 

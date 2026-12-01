@@ -29,11 +29,14 @@ control of a command that has the terminal.
 - In `holo-tui/src/terminal.rs`, mark SIGHUP and SIGTERM with a signal flag.
   Check the flag and both terminal descriptors around each timed event poll.
   Use Crossterm's poll-based backend so a hangup during the poll can only
-  delay the check until that poll ends. Use the same input path at the Enter
-  prompt.
+  delay the check until that poll ends. Set raw reads to return when no bytes
+  are ready, so a partial key cannot block signal checks. Use the same
+  input path at the Enter prompt.
 - In `holo-tui/src/lib.rs`, let event and draw errors leave the session through
   the existing cleanup path. In `terminal.rs`, attempt each restoration step
-  even if an earlier one fails.
+  even if an earlier one fails. If showing the cursor fails, give the screen
+  a writer that discards output. The screen retries on drop and prints to
+  stderr on failure, which can panic when stderr is also gone.
 - In `holo-tui/src/runner.rs`, stop an active pane command's process group with
   SIGKILL, as on the second Ctrl-C, and reap the pane child. This covers a
   command that ignores SIGINT.
