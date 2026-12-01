@@ -121,9 +121,14 @@ paths, DNS records, and replaced-image removal, and continues.
 
 ### Generated files
 
-holo writes `.compose.auto.yml` and `.compose.auto.labels.yml`. It also writes
-`.compose.auto.ingress.yml` when a service gets a route. Keep
-`.compose.auto*.yml` out of version control.
+holo writes `.compose.auto.yml`. It also writes `.compose.auto.labels.yml`
+when Compose lists one or more services, and `.compose.auto.ingress.yml` when
+a service gets a route. Keep `.compose.auto*.yml` out of version control.
+
+While Compose lists services, holo keeps the old labels file on disk and
+leaves it out of that Compose command. If the listing succeeds with services,
+holo replaces the file in one step. If the listing returns no services or
+fails, holo removes the old file.
 
 `.compose.auto.yml` sets the default network of the stack to
 `docker_network`. It includes every enabled service, sorted by path in byte
