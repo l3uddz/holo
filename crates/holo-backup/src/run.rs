@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
-use holo_log::{detail, done, note, step};
+use holo_log::{Total, detail, done, note, step};
 use tracing::warn;
 
 use crate::apps::{App, Plan};
@@ -85,6 +85,7 @@ fn write_run(
         interrupt,
         host,
         run: &run,
+        estimate: &estimate,
     };
     backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
     let delete_failed = snapshot.as_mut().is_some_and(|snapshot| {
@@ -196,6 +197,7 @@ struct Backup<'a> {
     interrupt: &'a Interrupt,
     host: &'a Host,
     run: &'a Run,
+    estimate: &'a Estimate,
 }
 
 impl Backup<'_> {
@@ -222,7 +224,16 @@ impl Backup<'_> {
                     || app.source.clone(),
                     |snapshot| snapshot.app_source(&app.name),
                 );
-                Ok::<_, anyhow::Error>(Job { app, mode, source })
+                Ok::<_, anyhow::Error>(Job {
+                    app,
+                    mode,
+                    source,
+                    total: self
+                        .estimate
+                        .apps
+                        .get(&app.name)
+                        .map_or(Total::Unknown, |&bytes| Total::Estimate(bytes)),
+                })
             })
             .collect::<Result<_>>()?;
         let threads = cpu_count();
@@ -340,6 +351,7 @@ struct Job<'a> {
     app: &'a App,
     mode: &'static str,
     source: PathBuf,
+    total: Total,
 }
 
 impl Job<'_> {
@@ -348,7 +360,29 @@ impl Job<'_> {
     }
 
     fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
-        archive(helper, dir, self.app, &self.source, self.record(), workers)
+        let app = self.app;
+        let mut archive = self.record();
+        step!("archiving {} ({})", app.name, archive.mode);
+        let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
+        match helper.archive(
+            &self.source,
+            &app.source,
+            &path,
+            workers,
+            &app.rules.exclude,
+            self.total,
+        ) {
+            Ok(result) => {
+                archive.sha256 = Some(result.sha256);
+                archive.size = result.stats.bytes;
+                archive.bytes_read = result.stats.bytes_read;
+                archive.files = result.stats.files;
+                archive.warnings = result.stats.warnings;
+                done!("archived {} ({})", app.name, size(archive.size));
+            }
+            Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
+        }
+        Ok(archive)
     }
 
     fn record(&self) -> Archive {
@@ -568,30 +602,6 @@ fn preview_mode(host: &Host, live: bool) -> bool {
     }
 }
 
-fn archive(
-    helper: &Helper<'_>,
-    dir: &Path,
-    app: &App,
-    source: &Path,
-    mut archive: Archive,
-    workers: u32,
-) -> Result<Archive> {
-    step!("archiving {} ({})", app.name, archive.mode);
-    let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-    match helper.archive(source, &app.source, &path, workers, &app.rules.exclude) {
-        Ok(result) => {
-            archive.sha256 = Some(result.sha256);
-            archive.size = result.stats.bytes;
-            archive.bytes_read = result.stats.bytes_read;
-            archive.files = result.stats.files;
-            archive.warnings = result.stats.warnings;
-            done!("archived {} ({})", app.name, size(archive.size));
-        }
-        Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
-    }
-    Ok(archive)
-}
-
 fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error) -> Result<()> {
     if storage_full(&err) {
         return Err(err).context("the backup disk is full");
@@ -649,7 +659,7 @@ mod tests {
             Some("media".to_owned()),
             "stopped",
         );
-        let err = helper::hash_copy(b"data".as_slice(), FullDisk).unwrap_err();
+        let err = helper::hash_copy(b"data".as_slice(), FullDisk, |_| {}).unwrap_err();
         let err = app_failed(name, &path, &mut archive, err).unwrap_err();
         assert!(err.to_string().contains("backup disk is full"));
         assert!(path.exists());

@@ -2,18 +2,19 @@ use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
+use holo_log::{Progress, Total};
 use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
 use crate::archive::Stats;
 use crate::extract::Remap;
 use crate::restore::Paths;
-use crate::signals::Interrupt;
+use crate::signals::{Interrupt, Ticket};
 use crate::{manifest, proc};
 
 const IMAGE: &str = "holo-helper:empty";
@@ -29,6 +30,11 @@ pub(crate) struct Helper<'a> {
 pub(crate) struct Archived {
     pub sha256: String,
     pub stats: Stats,
+}
+
+pub(crate) struct ExtractInput {
+    pub file: File,
+    pub size: u64,
 }
 
 impl<'a> Helper<'a> {
@@ -135,6 +141,7 @@ impl<'a> Helper<'a> {
         path: &Path,
         workers: u32,
         rules: &[manifest::Rule],
+        total: Total,
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
         let name = self.next_name();
@@ -156,12 +163,14 @@ impl<'a> Helper<'a> {
             .stdout
             .take()
             .context("the backup helper stdout is missing")?;
+        let progress = Progress::start(total);
         let (output, (sha256, bytes)) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
-                let result = save_stream(stdout, &file).and_then(|result| {
-                    file.sync_all()?;
-                    Ok(result)
-                });
+                let result =
+                    save_stream(stdout, &file, |bytes| progress.set(bytes)).and_then(|result| {
+                        file.sync_all()?;
+                        Ok(result)
+                    });
                 if result.is_err() {
                     let _ = proc::docker_output(self.config, ["kill", &name]);
                 }
@@ -173,12 +182,19 @@ impl<'a> Helper<'a> {
                 .map_err(|_| anyhow::anyhow!("archive writer failed"))??;
             Ok::<_, anyhow::Error>((output?, received))
         })?;
+        drop(progress);
         self.interrupt.check()?;
         let stats = result(&output, bytes).map_err(|err| shown_at(&err, source, shown))?;
         Ok(Archived { sha256, stats })
     }
 
-    pub(crate) fn extract(&self, data: &Path, dest: &Path, file: File, remap: Remap) -> Result<()> {
+    pub(crate) fn extract(
+        &self,
+        data: &Path,
+        dest: &Path,
+        input: ExtractInput,
+        remap: Remap,
+    ) -> Result<()> {
         let name = self.next_name();
         let mut command = self.command(
             data,
@@ -195,8 +211,8 @@ impl<'a> Helper<'a> {
                 remap.to.uid.to_string(),
                 remap.to.gid.to_string(),
             ])
-            .stdin(Stdio::from(file));
-        self.run_restore_helper(&name, &mut command, "extract app archive")
+            .stdin(Stdio::piped());
+        self.run_restore_helper(&name, &mut command, "extract app archive", Some(input))
     }
 
     pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
@@ -206,22 +222,67 @@ impl<'a> Helper<'a> {
             .arg("exchange")
             .args([&paths.stage, &paths.live, &paths.old])
             .stdin(Stdio::null());
-        self.run_restore_helper(&name, &mut command, "exchange app folders")
+        self.run_restore_helper(&name, &mut command, "exchange app folders", None)
     }
 
     pub(crate) fn remove(&self, data: &Path, path: &Path) -> Result<()> {
         let name = self.next_name();
         let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
         command.arg("remove").arg(path).stdin(Stdio::null());
-        self.run_restore_helper(&name, &mut command, "remove the old app folder")
+        self.run_restore_helper(&name, &mut command, "remove the old app folder", None)
     }
 
-    fn run_restore_helper(&self, name: &str, command: &mut Command, operation: &str) -> Result<()> {
+    fn run_restore_helper(
+        &self,
+        name: &str,
+        command: &mut Command,
+        operation: &str,
+        input: Option<ExtractInput>,
+    ) -> Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let (child, ticket) = self.interrupt.spawn(name, command)?;
-        let output = ticket.wait_with_output(child)?;
+        let (output, sent) = match input {
+            Some(input) => wait_extract(child, ticket, input),
+            None => (ticket.wait_with_output(child), Ok(())),
+        };
+        let output = output?;
         self.interrupt.check()?;
-        require_success(&output, operation)
+        require_success(&output, operation)?;
+        sent
+    }
+}
+
+fn wait_extract(
+    mut child: Child,
+    ticket: Ticket<'_>,
+    input: ExtractInput,
+) -> (Result<Output>, Result<()>) {
+    let stdin = child.stdin.take();
+    let progress = Progress::start(Total::Exact(input.size));
+    std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new().spawn_scoped(scope, || {
+            let stdin = stdin.context("the backup helper stdin is missing")?;
+            send_archive(input.file, stdin, &progress)
+        });
+        let output = ticket.wait_with_output(child);
+        let sent = writer
+            .context("start the restore writer")
+            .and_then(|writer| {
+                writer
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("restore writer failed"))?
+            });
+        (output, sent)
+    })
+}
+
+fn send_archive(file: File, stdin: ChildStdin, progress: &Progress) -> Result<()> {
+    match copy_blocks(file, stdin, |_, bytes| progress.set(bytes)) {
+        // The helper can exit before consuming the archive. Its exit status
+        // and stderr report what happened.
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err).context("send the archive to the backup helper"),
     }
 }
 
@@ -239,31 +300,52 @@ fn mount(path: &Path, readonly: bool) -> Result<OsString> {
     Ok(mount)
 }
 
-fn save_stream(input: impl io::Read, file: &File) -> Result<(String, u64)> {
+fn save_stream(
+    input: impl io::Read,
+    file: &File,
+    copied: impl FnMut(u64),
+) -> Result<(String, u64)> {
     #[cfg(debug_assertions)]
     if std::env::var_os("HOLO_TEST_ARCHIVE_ENOSPC").is_some_and(|value| value == "1") {
-        return hash_copy(input, File::options().write(true).open("/dev/full")?);
+        return hash_copy(
+            input,
+            File::options().write(true).open("/dev/full")?,
+            copied,
+        );
     }
-    hash_copy(input, file)
+    hash_copy(input, file, copied)
 }
 
 pub(crate) fn hash_copy(
-    mut input: impl io::Read,
-    mut file: impl io::Write,
+    input: impl io::Read,
+    output: impl io::Write,
+    mut copied: impl FnMut(u64),
 ) -> Result<(String, u64)> {
     let mut sha = Sha256::new();
+    let bytes = copy_blocks(input, output, |block, bytes| {
+        sha.update(block);
+        copied(bytes);
+    })?;
+    Ok((hex(&sha.finalize()), bytes))
+}
+
+fn copy_blocks(
+    mut input: impl io::Read,
+    mut output: impl io::Write,
+    mut copied: impl FnMut(&[u8], u64),
+) -> io::Result<u64> {
     let mut buffer = vec![0; 128 * 1024];
     let mut bytes = 0;
     loop {
         let read = input.read(&mut buffer)?;
         if read == 0 {
-            break;
+            return Ok(bytes);
         }
-        sha.update(&buffer[..read]);
-        file.write_all(&buffer[..read])?;
+        let block = &buffer[..read];
+        output.write_all(block)?;
         bytes += read as u64;
+        copied(block, bytes);
     }
-    Ok((hex(&sha.finalize()), bytes))
 }
 
 fn result(output: &Output, bytes: u64) -> Result<Stats> {

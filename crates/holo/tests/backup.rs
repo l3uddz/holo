@@ -84,6 +84,12 @@ case "$1" in
     if [ "$2" = archive ] && [ "${3##*/}" = "$FAKE_DOCKER_PLACEHOLDER" ]; then
         export HOLO_TEST_PLACEHOLDER="$3/placeholder"
     fi
+    if [ "$FAKE_SLOW_HELPER" = "$2" ]; then
+        "$exe" "$@"
+        status=$?
+        sleep 0.3
+        exit "$status"
+    fi
     exec "$exe" "$@"
     ;;
   *) exit 2 ;;
@@ -468,6 +474,61 @@ fn members(path: &Path) -> Vec<PathBuf> {
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[test]
+fn archive_progress_reports_bytes_and_uses_an_earlier_size_only_as_an_estimate() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("data/alpha/extra", "an extra file in the earlier run");
+
+    let first = fx
+        .create()
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success();
+    let previous = fx.move_latest_run(FIRST_RUN);
+    let total = holo_log::size(
+        fs::metadata(previous.join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    first
+        .stderr(predicate::str::contains(
+            "→ archiving alpha (stopped)\n    ",
+        ))
+        .stderr(predicate::str::contains(format!("    {total} · ")))
+        .stderr(predicate::str::contains(" of ~").not());
+    fs::remove_file(fx.path("data/alpha/extra")).unwrap();
+
+    let output = fx
+        .create()
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success();
+    let done = holo_log::size(
+        fs::metadata(fx.run().join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    output
+        .stderr(predicate::str::contains(
+            "→ archiving alpha (stopped)\n    ",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "    {done} of ~{total} · "
+        )));
+
+    fx.move_latest_run(SECOND_RUN);
+    fx.create()
+        .arg("-vv")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(" B/s").not());
 }
 
 #[test]
@@ -2627,6 +2688,67 @@ fn restore(fx: &Fixture) -> Command {
     let mut cmd = fx.holo();
     cmd.args(["restore", "latest"]);
     cmd
+}
+
+#[test]
+fn extract_progress_reports_the_exact_archive_size_and_restores_the_files() {
+    let fx = backed_up();
+    let total = holo_log::size(
+        fs::metadata(fx.run().join("apps/alpha.tar.zst"))
+            .unwrap()
+            .len(),
+    );
+    fx.write("data/alpha/data", "changed data after the backup");
+
+    restore(&fx)
+        .arg("alpha")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "extract")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("→ extracting alpha\n    "))
+        .stderr(predicate::str::contains(format!(
+            "    {total} of {total} · "
+        )));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn an_interrupt_during_extract_releases_a_blocked_pipe_writer() {
+    use std::io::Read as _;
+
+    let fx = Fixture::new();
+    fx.app("alpha");
+    // An incompressible archive is larger than the pipe and blocks the writer.
+    let mut source = fs::File::open("/dev/urandom")
+        .unwrap()
+        .take(2 * 1024 * 1024);
+    let mut file = fs::File::create(fx.path("data/alpha/large")).unwrap();
+    std::io::copy(&mut source, &mut file).unwrap();
+    fx.create().assert().success();
+    let child = restore(&fx)
+        .arg("alpha")
+        .env("FAKE_HANG_OP", "extract")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    child
+        .wait_with_output()
+        .unwrap()
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("restore interrupted"));
 }
 
 #[test]

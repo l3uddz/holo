@@ -151,7 +151,7 @@ fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File>
         "{} is not a regular archive file",
         label.display()
     );
-    let (hash, size) = helper::hash_copy(&mut file, io::sink())?;
+    let (hash, size) = helper::hash_copy(&mut file, io::sink(), |_| {})?;
     ensure!(
         Some(&hash) == archive.sha256.as_ref() && size == archive.size,
         "SHA-256 or size mismatch in {}",

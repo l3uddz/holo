@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -12,7 +12,7 @@ use tracing::warn;
 
 use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
-use crate::helper::Helper;
+use crate::helper::{ExtractInput, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::overview::size;
 use crate::signals::Interrupt;
@@ -54,7 +54,7 @@ struct Scope {
 
 struct AppRestore {
     name: String,
-    file: File,
+    input: ExtractInput,
     paths: Paths,
 }
 
@@ -362,7 +362,10 @@ fn plan_app(
     paths.check(host)?;
     Ok(AppRestore {
         name: name.clone(),
-        file,
+        input: ExtractInput {
+            file,
+            size: archive.size,
+        },
         paths,
     })
 }
@@ -430,7 +433,7 @@ fn restore_app(
 ) -> Result<bool> {
     let paths = app.paths;
     step!("extracting {}", app.name);
-    if let Err(err) = helper.extract(data, &paths.stage, app.file, remap) {
+    if let Err(err) = helper.extract(data, &paths.stage, app.input, remap) {
         return Err(err).with_context(|| format!("extract {}", app.name));
     }
     let mut stopped = match stop_for_restore(config, &app.name, &paths.live, data, interrupt) {
