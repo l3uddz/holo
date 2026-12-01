@@ -37,7 +37,8 @@ app.
 - holo notes the folders in `data_dir` that belong to no registered
   service, and a service that has no data folder. They are not in the
   backup.
-- `--dry-run` shows the plan of a backup, and changes nothing.
+- `--dry-run` shows the backup plan without writing a backup run. holo can
+  regenerate the Compose files it uses to read backup labels.
 
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with

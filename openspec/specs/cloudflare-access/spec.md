@@ -8,7 +8,7 @@ Define how `holo docker access` puts a Dockflare UI route behind Cloudflare Acce
 
 ### Requirement: Access setup command
 
-`holo docker access <service>` SHALL act on one service of one stack, chosen by the stack options. Its options SHALL be:
+`holo docker access <service>` SHALL use the address `<name>` or `<stack>/<name>` to select one service. It SHALL accept these options.
 
 - `--email <address>`: repeatable and required;
 - `--login <name>`: repeatable;

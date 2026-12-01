@@ -98,26 +98,34 @@ stack, see [Park a stack](stacks.md#park-a-stack-holo-stack-disable).
 3. It reads the resolved configuration of the stack.
 4. It stops if containers of another folder use the Compose project of the
    stack. See [Shared hosts](stacks.md#shared-hosts).
-5. It writes the routes into `.compose.auto.ingress.yml`. See
+5. It checks the default network configuration.
+6. It writes the routes into `.compose.auto.ingress.yml`. See
    [Routes](routes.md).
-6. It creates the missing bind-mount paths under `data_dir`. See
+7. It creates the missing bind-mount paths under `data_dir`. See
    [Bind mounts](#bind-mounts).
-7. It creates the networks that are missing. See [Networks](#networks).
-8. If a token is set, it logs in to GHCR (GitHub Container Registry). See
-   [GHCR login](#ghcr-login).
-9. It pulls the images.
-10. It creates the DNS records of direct routes. See
-    [DNS records](caddy.md#dns-records).
-11. It starts the containers with `docker compose up -d --remove-orphans`.
-12. It warns if no container serves the routes. See
+8. It creates the networks that are missing. See [Networks](#networks).
+9. If holo manages DNS, it creates missing records for direct routes and
+   reads existing records for tunnel routes. See
+   [DNS records](caddy.md#dns-records).
+10. If a token is set, it logs in to GHCR (GitHub Container Registry). See
+    [GHCR login](#ghcr-login).
+11. It pulls the images.
+12. It deletes eligible DNS records for services in the active Compose
+    configuration, including services that switch to a tunnel route. It
+    warns if an address record can still block a tunnel route.
+13. It reads which images the stack's containers use.
+14. It starts the containers with `docker compose up -d --remove-orphans`.
+15. It warns if no container serves the routes. See
     [Tunnel controllers](routes.md#tunnel-controllers).
-13. It deletes the DNS records that holo no longer needs.
-14. It removes the images that the stack replaced. See
+16. It deletes eligible DNS records for services outside the active Compose
+    configuration.
+17. It removes the images that the stack replaced. See
     [Replaced images](#replaced-images).
 
-If holo cannot read the resolved configuration in step 3, it warns
-`skipping host checks`. It then skips the folder check, routes, bind-mount
-paths, DNS records, and replaced-image removal, and continues.
+If holo cannot read the resolved configuration in step 3 or find the project
+name, it warns `skipping host checks`. It skips the folder and default
+network checks, routes, bind-mount paths, DNS records, and the steps for
+replaced images.
 
 ### Generated files
 
