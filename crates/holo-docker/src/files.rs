@@ -23,6 +23,44 @@ pub(crate) fn write_atomic(path: &Path, contents: &str) -> Result<()> {
     fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
 }
 
+/// The contents of some generated files, to put back after a refusal.
+pub(crate) struct Snapshot(Vec<(PathBuf, Option<String>)>);
+
+impl Snapshot {
+    /// Reads each of `paths`. A missing file is recorded as missing.
+    pub(crate) fn take(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+        paths
+            .into_iter()
+            .map(|path| match fs::read_to_string(&path) {
+                Ok(contents) => Ok((path, Some(contents))),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok((path, None)),
+                Err(err) => Err(err).with_context(|| format!("failed to read {}", path.display())),
+            })
+            .collect::<Result<_>>()
+            .map(Self)
+    }
+
+    /// Puts each file back as it was, and removes one that was missing.
+    pub(crate) fn restore(&self) -> Result<()> {
+        for (path, contents) in &self.0 {
+            match contents {
+                Some(contents) => write_atomic(path, contents)?,
+                None => remove_if_present(path)?,
+            }
+        }
+        Ok(())
+    }
+}
+
+fn remove_if_present(path: &Path) -> Result<()> {
+    match fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("failed to remove {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
 fn temp_path(path: &Path) -> PathBuf {
     let mut name = OsString::from(".");
     name.push(path.file_name().unwrap_or_default());
@@ -514,6 +552,22 @@ pub(crate) mod tests {
 
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn a_snapshot_puts_files_back_and_removes_new_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let (kept, new) = (dir.path().join("kept.yml"), dir.path().join("new.yml"));
+        fs::write(&kept, "old\n").unwrap();
+        let snapshot = Snapshot::take([kept.clone(), new.clone()]).unwrap();
+        fs::write(&kept, "changed\n").unwrap();
+        fs::write(&new, "made\n").unwrap();
+        snapshot.restore().unwrap();
+        assert_eq!(fs::read_to_string(&kept).unwrap(), "old\n");
+        assert!(!new.exists());
+        // Restoring again changes nothing.
+        snapshot.restore().unwrap();
+        assert!(!new.exists());
+    }
 
     type Hook = Box<dyn Fn()>;
 

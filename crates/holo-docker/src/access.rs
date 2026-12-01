@@ -5,7 +5,7 @@
 //!
 //! No line names an email in clear, the token, or a `Location` value.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, IsTerminal as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -26,7 +26,7 @@ use crate::access_plan::{
 };
 use crate::address::{self, Address, Found};
 use crate::compose;
-use crate::deploy::Deployment;
+use crate::deploy::{Deployment, put_back};
 use crate::dockflare_state;
 use crate::infra;
 use crate::managed;
@@ -489,14 +489,9 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
     let write = overrides::write_labels(&run.service, labels).with_context(|| changed(created))?;
     let deployment = Deployment::new(&run.stack_name, &run.stack, run.config);
     let expected = expected_labels(run.service.name(), &run.target, labels);
-    let checked = deployment.resolved().and_then(|config| {
-        check_resolved(&config, run.service.name(), &expected)?;
-        if let Some(group) = &run.group {
-            check_state_mount(&config, run.service.name(), &group.dir)?;
-        }
-        let project = compose::project_name(&config)?;
-        deployment.check_project(&project)?;
-        Ok((project, config))
+    // A refusal here also puts back the generated files.
+    let checked = deployment.generated_files().and_then(|before| {
+        pre_deploy_checks(run, &deployment, &expected).map_err(|err| put_back(&before, err))
     });
     let (project, config) = match checked {
         Ok(checked) => checked,
@@ -517,6 +512,24 @@ fn deploy(run: &mut Run<'_>, labels: &[(String, String)], created: bool) -> Resu
         }
         Err(err) => Err(fail_closed(run, &project, &write, err)),
     }
+}
+
+/// The checks before the deployment: the resolved labels, the state mount
+/// of `--group`, and the project's folders. Returns the project and the
+/// resolved configuration.
+fn pre_deploy_checks(
+    run: &Run<'_>,
+    deployment: &Deployment<'_>,
+    expected: &BTreeMap<String, String>,
+) -> Result<(String, Value)> {
+    let config = deployment.resolved()?;
+    check_resolved(&config, run.service.name(), expected)?;
+    if let Some(group) = &run.group {
+        check_state_mount(&config, run.service.name(), &group.dir)?;
+    }
+    let project = compose::project_name(&config)?;
+    deployment.check_project(&project)?;
+    Ok((project, config))
 }
 
 /// The configuration after `up` must still be the one holo checked, or the
