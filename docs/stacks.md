@@ -131,7 +131,8 @@ Docker, holo lists the containers of the stack Compose project. Each
 container has a label with the folder that it comes from. If a label names
 a folder outside the stack folder, or a folder that holo cannot read, holo
 refuses the stack. The error names the project and that folder, and holo
-changes nothing in Docker for the stack. A container with no folder label,
+changes nothing in Docker for the stack. The generated `compose.auto*.yml`
+files in the stack folder stay as they were. A container with no folder label,
 or with a folder that no longer exists, does not count. A stack that you
 moved still deploys.
 
