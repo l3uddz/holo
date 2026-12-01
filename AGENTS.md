@@ -283,8 +283,10 @@ needs no Docker:
   one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
   `/dev/full` and exercise disk-full cleanup. `HOLO_TEST_FREE_SPACE` reports
   a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time
-  between detail lines when stderr goes to a log. The `holo-tui` tests use
-  the `ratatui` test backend and shell scripts. They need no terminal or Docker.
+  between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
+  enables parallel archives on hosts with fewer than four CPUs. The `holo-tui`
+  tests use the `ratatui` test backend and shell scripts. They need no terminal
+  or Docker.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.

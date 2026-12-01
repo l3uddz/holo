@@ -50,8 +50,8 @@ app.
 
 At the default log level, holo shows progress during a long step. The
 line shows the bytes handled, the speed, and the total and time left
-when holo can work them out. On a terminal, holo updates the line in
-place and clears it when the step ends.
+when holo can work them out. On a terminal, holo updates one line for the
+oldest step still running and shows its name when steps overlap.
 
 While holo archives an app, it counts the compressed bytes it writes.
 The size of that app's archive in the newest healthy run gives an estimate.
@@ -243,7 +243,8 @@ holo tries to enable lingering so the timer runs after you log out. If
 that fails, follow the command in the warning. Use `holo backup schedule show`
 to see the next run time and the result of the last run. To read a
 scheduled run's log, use `journalctl --user -u holo-backup`. The journal
-shows one progress line every 30 seconds during a long step.
+shows one progress line for each long step every 30 seconds and includes
+the name of each step when steps overlap.
 
 If you move the holo binary, set the schedule again from the new location.
 The timer's service stores the path to the binary.

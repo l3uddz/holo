@@ -11,6 +11,7 @@ use holo_log::{Progress, Total};
 use sha2::{Digest as _, Sha256};
 use tracing::warn;
 
+use crate::apps::App;
 use crate::archive::Stats;
 use crate::extract::Remap;
 use crate::restore::Paths;
@@ -132,15 +133,14 @@ impl<'a> Helper<'a> {
         Ok(command)
     }
 
-    /// Archives `source` into `path`. Errors name the app folder `shown`
+    /// Archives `source` into `path`. Errors name the app's live folder
     /// in place of `source`, which may be inside a temporary snapshot.
     pub(crate) fn archive(
         &self,
+        app: &App,
         source: &Path,
-        shown: &Path,
         path: &Path,
         workers: u32,
-        rules: &[manifest::Rule],
         total: Total,
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
@@ -151,7 +151,8 @@ impl<'a> Helper<'a> {
             .arg(source)
             .arg(workers.to_string())
             .args(
-                rules
+                app.rules
+                    .exclude
                     .iter()
                     .map(|rule| format!("--exclude={}", rule.pattern)),
             )
@@ -163,7 +164,7 @@ impl<'a> Helper<'a> {
             .stdout
             .take()
             .context("the backup helper stdout is missing")?;
-        let progress = Progress::start(total);
+        let progress = Progress::start(&app.name, total);
         let (output, (sha256, bytes)) = std::thread::scope(|scope| {
             let writer = scope.spawn(|| {
                 let result =
@@ -184,7 +185,7 @@ impl<'a> Helper<'a> {
         })?;
         drop(progress);
         self.interrupt.check()?;
-        let stats = result(&output, bytes).map_err(|err| shown_at(&err, source, shown))?;
+        let stats = result(&output, bytes).map_err(|err| shown_at(&err, source, &app.source))?;
         Ok(Archived { sha256, stats })
     }
 
@@ -192,6 +193,7 @@ impl<'a> Helper<'a> {
         &self,
         data: &Path,
         dest: &Path,
+        app: &str,
         input: ExtractInput,
         remap: Remap,
     ) -> Result<()> {
@@ -212,7 +214,12 @@ impl<'a> Helper<'a> {
                 remap.to.gid.to_string(),
             ])
             .stdin(Stdio::piped());
-        self.run_restore_helper(&name, &mut command, "extract app archive", Some(input))
+        self.run_restore_helper(
+            &name,
+            &mut command,
+            "extract app archive",
+            Some((app, input)),
+        )
     }
 
     pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
@@ -237,12 +244,12 @@ impl<'a> Helper<'a> {
         name: &str,
         command: &mut Command,
         operation: &str,
-        input: Option<ExtractInput>,
+        input: Option<(&str, ExtractInput)>,
     ) -> Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
         let (child, ticket) = self.interrupt.spawn(name, command)?;
         let (output, sent) = match input {
-            Some(input) => wait_extract(child, ticket, input),
+            Some((app, input)) => wait_extract(child, ticket, app, input),
             None => (ticket.wait_with_output(child), Ok(())),
         };
         let output = output?;
@@ -255,10 +262,11 @@ impl<'a> Helper<'a> {
 fn wait_extract(
     mut child: Child,
     ticket: Ticket<'_>,
+    app: &str,
     input: ExtractInput,
 ) -> (Result<Output>, Result<()>) {
     let stdin = child.stdin.take();
-    let progress = Progress::start(Total::Exact(input.size));
+    let progress = Progress::start(app, Total::Exact(input.size));
     std::thread::scope(|scope| {
         let writer = std::thread::Builder::new().spawn_scoped(scope, || {
             let stdin = stdin.context("the backup helper stdin is missing")?;

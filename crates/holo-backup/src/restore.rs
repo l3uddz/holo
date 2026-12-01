@@ -433,7 +433,7 @@ fn restore_app(
 ) -> Result<bool> {
     let paths = app.paths;
     step!("extracting {}", app.name);
-    if let Err(err) = helper.extract(data, &paths.stage, app.input, remap) {
+    if let Err(err) = helper.extract(data, &paths.stage, &app.name, app.input, remap) {
         return Err(err).with_context(|| format!("extract {}", app.name));
     }
     let mut stopped = match stop_for_restore(config, &app.name, &paths.live, data, interrupt) {

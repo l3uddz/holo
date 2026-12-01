@@ -100,7 +100,10 @@ impl<'a> Remote<'a> {
         manifest::create_backup_dir(base)?;
         let run = Run::start_download(base, name)?;
         step!("downloading {name}");
-        self.copy([OsStr::new(&self.run_path(name)), run.partial.as_os_str()])?;
+        self.copy(
+            name,
+            [OsStr::new(&self.run_path(name)), run.partial.as_os_str()],
+        )?;
         protect_download(&run.partial)?;
         check_download(&run.partial, name)?;
         self.interrupt.check()?;
@@ -169,7 +172,7 @@ impl<'a> Remote<'a> {
             OsStr::new("--exclude"),
             OsStr::new("/manifest.toml"),
         ];
-        self.copy(args)?;
+        self.copy(name, args)?;
         let remote = run_files(self.interrupt, &path)?;
         check_remote_files(&local, &remote)?;
         check_sizes(&local, &remote)?;
@@ -193,8 +196,8 @@ impl<'a> Remote<'a> {
         Ok(())
     }
 
-    fn copy(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {
-        let progress = Progress::start(Total::Unknown);
+    fn copy(&self, name: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {
+        let progress = Progress::start(name, Total::Unknown);
         rclone::copy(self.interrupt, args, &progress)
     }
 

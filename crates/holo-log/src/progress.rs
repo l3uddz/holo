@@ -17,8 +17,40 @@ const ERASE: &[u8] = b"\r\x1b[2K";
 
 // Progress takes ACTIVE before drawing or logging. The tracing writer only
 // needs SCREEN, so a journal update can log while it still owns ACTIVE.
-static ACTIVE: Mutex<u64> = Mutex::new(0);
-static SCREEN: Mutex<Screen> = Mutex::new(Screen { line: None });
+static ACTIVE: Mutex<Active> = Mutex::new(Active::new());
+static SCREEN: Mutex<Screen> = Mutex::new(Screen::new());
+
+struct Active {
+    next_id: u64,
+    steps: Vec<u64>,
+}
+
+impl Active {
+    const fn new() -> Self {
+        Self {
+            next_id: 0,
+            steps: Vec::new(),
+        }
+    }
+
+    fn finish(&mut self, id: u64, clear_screen: impl FnOnce()) {
+        self.steps.retain(|&step| step != id);
+        if self.steps.is_empty() {
+            clear_screen();
+        }
+    }
+
+    fn line(&self, id: u64, label: &str, text: String, terminal: bool) -> Option<String> {
+        if terminal && self.steps.first() != Some(&id) {
+            return None;
+        }
+        if self.steps.len() > 1 {
+            Some(format!("{label}: {text}"))
+        } else {
+            Some(text)
+        }
+    }
+}
 
 /// The total size of a long step, in bytes.
 #[derive(Clone, Copy, Debug)]
@@ -42,43 +74,44 @@ impl Total {
 }
 
 /// Reports the bytes a long step has handled until this value drops.
-/// Starting another step replaces the current progress line.
+/// A terminal shows the oldest step still running.
 pub struct Progress(Option<Running>);
 
 struct Running {
-    id: u64,
-    counts: Arc<Counts>,
-    stop: mpsc::Sender<()>,
+    step: Arc<Step>,
+    shutdown: mpsc::Sender<()>,
     reporter: JoinHandle<()>,
 }
 
-struct Counts {
+struct Step {
+    id: u64,
+    label: String,
     done: AtomicU64,
     total: Mutex<Total>,
 }
 
 impl Progress {
-    /// Starts a line at the normal log level.
+    /// Starts reporting at the normal log level, with a label for overlapping steps.
     #[must_use]
-    pub fn start(total: Total) -> Self {
+    pub fn start(label: &str, total: Total) -> Self {
         let level = LevelFilter::current();
         if level < LevelFilter::INFO || level >= LevelFilter::DEBUG {
             return Self(None);
         }
-        Self(Running::start(total))
+        Self(Running::start(label, total))
     }
 
     /// Records the number of bytes handled so far.
     pub fn set(&self, done: u64) {
         if let Some(running) = &self.0 {
-            running.counts.done.store(done, Ordering::Relaxed);
+            running.step.done.store(done, Ordering::Relaxed);
         }
     }
 
     /// Updates the total, for a step that learns its size after it starts.
     pub fn set_total(&self, total: Total) {
         if let Some(running) = &self.0
-            && let Ok(mut current) = running.counts.total.lock()
+            && let Ok(mut current) = running.step.total.lock()
         {
             *current = total;
         }
@@ -86,28 +119,29 @@ impl Progress {
 }
 
 impl Running {
-    fn start(total: Total) -> Option<Self> {
+    fn start(label: &str, total: Total) -> Option<Self> {
         let mut active = ACTIVE.lock().ok()?;
-        let id = active.wrapping_add(1);
-        let counts = Arc::new(Counts {
+        let id = active.next_id;
+        let step = Arc::new(Step {
+            id,
+            label: label.to_owned(),
             done: AtomicU64::new(0),
             total: Mutex::new(total),
         });
-        let (stop, receiver) = mpsc::channel();
+        let (shutdown, receiver) = mpsc::channel();
         let reporter = thread::Builder::new()
             .name("holo-progress".into())
             .spawn({
-                let counts = Arc::clone(&counts);
+                let step = Arc::clone(&step);
                 let start = Instant::now();
-                move || report(id, &counts, start, &receiver)
+                move || report(&step, start, &receiver)
             })
             .ok()?;
-        clear();
-        *active = id;
+        active.next_id = id.wrapping_add(1);
+        active.steps.push(id);
         Some(Self {
-            id,
-            counts,
-            stop,
+            step,
+            shutdown,
             reporter,
         })
     }
@@ -115,32 +149,28 @@ impl Running {
 
 impl Drop for Progress {
     fn drop(&mut self) {
-        if let Some(running) = self.0.take() {
-            let _ = running.stop.send(());
-            let _ = running.reporter.join();
-            if let Ok(active) = ACTIVE.lock()
-                && *active == running.id
-            {
-                clear();
-            }
+        let Some(running) = self.0.take() else { return };
+        let _ = running.shutdown.send(());
+        let _ = running.reporter.join();
+        if let Ok(mut active) = ACTIVE.lock() {
+            active.finish(running.step.id, clear);
         }
     }
 }
 
-fn report(id: u64, counts: &Counts, start: Instant, stop: &mpsc::Receiver<()>) {
+fn report(step: &Step, start: Instant, shutdown: &mpsc::Receiver<()>) {
     let terminal = io::stderr().is_terminal();
     let interval = if terminal { REDRAW } else { report_interval() };
     let mut meter = Meter::new(start, interval);
-    while stop.recv_timeout(meter.next_sample_in(Instant::now()))
+    while shutdown.recv_timeout(meter.next_sample_in(Instant::now()))
         == Err(mpsc::RecvTimeoutError::Timeout)
     {
-        let Ok(active) = ACTIVE.lock() else { break };
-        if *active != id {
-            break;
-        }
-        let done = counts.done.load(Ordering::Relaxed);
-        let total = counts.total.lock().map_or(Total::Unknown, |total| *total);
-        if let Some(text) = meter.sample(Instant::now(), done, total) {
+        let done = step.done.load(Ordering::Relaxed);
+        let total = step.total.lock().map_or(Total::Unknown, |total| *total);
+        if let Some(text) = meter.sample(Instant::now(), done, total)
+            && let Ok(active) = ACTIVE.lock()
+            && let Some(text) = active.line(step.id, &step.label, text, terminal)
+        {
             emit(terminal, &text);
         }
     }
@@ -243,10 +273,25 @@ fn time_left(seconds: u64) -> String {
 
 struct Screen {
     line: Option<String>,
+    last_draw: Option<Instant>,
 }
 
 impl Screen {
-    fn draw(&mut self, out: &mut impl io::Write, line: String) -> io::Result<()> {
+    const fn new() -> Self {
+        Self {
+            line: None,
+            last_draw: None,
+        }
+    }
+
+    fn draw(&mut self, out: &mut impl io::Write, line: String, now: Instant) -> io::Result<()> {
+        if self
+            .last_draw
+            .is_some_and(|last| now.duration_since(last) < REDRAW)
+        {
+            return Ok(());
+        }
+        self.last_draw = Some(now);
         self.line = Some(line);
         self.redraw(out)
     }
@@ -288,7 +333,7 @@ fn draw(text: &str) {
         end -= 1;
     }
     if let Ok(mut screen) = SCREEN.lock() {
-        let _ = screen.draw(&mut stderr.lock(), line[..end].to_owned());
+        let _ = screen.draw(&mut stderr.lock(), line[..end].to_owned(), Instant::now());
     }
 }
 
@@ -370,14 +415,45 @@ mod tests {
     #[test]
     fn terminal_erases_the_line_before_a_log_and_after_the_step() {
         let mut out = Vec::new();
-        let mut screen = Screen { line: None };
-        screen.draw(&mut out, "    10 B · 5 B/s".into()).unwrap();
+        let mut screen = Screen::new();
+        screen
+            .draw(&mut out, "    10 B · 5 B/s".into(), Instant::now())
+            .unwrap();
         screen.log(&mut out, b"! warning\n").unwrap();
         screen.clear(&mut out).unwrap();
         screen.log(&mut out, "✓ finished\n".as_bytes()).unwrap();
         assert_eq!(
             String::from_utf8(out).unwrap(),
             "\r\x1b[2K    10 B · 5 B/s\r\x1b[2K! warning\n\r\x1b[2K    10 B · 5 B/s\r\x1b[2K✓ finished\n"
+        );
+    }
+
+    #[test]
+    fn terminal_follows_the_oldest_step_and_clears_after_the_last() {
+        let now = Instant::now();
+        let mut active = Active::new();
+        let mut screen = Screen::new();
+        let mut out = Vec::new();
+        active.steps.push(0);
+        let line = active.line(0, "alpha", "10 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now).unwrap();
+
+        active.steps.push(1);
+        let now = now + REDRAW;
+        assert!(active.line(1, "beta", "2 B".into(), true).is_none());
+        let line = active.line(0, "alpha", "20 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now).unwrap();
+
+        active.finish(0, || screen.clear(&mut out).unwrap());
+        assert_eq!(out, b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B");
+        let line = active.line(1, "beta", "3 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now).unwrap();
+        let line = active.line(1, "beta", "4 B".into(), true).unwrap();
+        screen.draw(&mut out, line, now + REDRAW).unwrap();
+        active.finish(1, || screen.clear(&mut out).unwrap());
+        assert_eq!(
+            out,
+            b"\r\x1b[2K10 B\r\x1b[2Kalpha: 20 B\r\x1b[2K4 B\r\x1b[2K"
         );
     }
 
@@ -397,5 +473,29 @@ mod tests {
             }
         });
         assert_eq!(output, "    400 B · 20 B/s\n    1000 B · 20 B/s\n");
+    }
+
+    #[test]
+    fn a_journal_reports_each_running_step_with_its_label_during_overlap() {
+        let start = Instant::now();
+        let mut active = Active::new();
+        active.steps.extend([0, 1]);
+        let mut alpha = Meter::new(start, REPORT);
+        let mut beta = Meter::new(start, REPORT);
+        let output = crate::tests::logged(false, || {
+            let now = start + REPORT;
+            let first = alpha.sample(now, 600, Total::Unknown).unwrap();
+            let second = beta.sample(now, 300, Total::Unknown).unwrap();
+            emit(false, &active.line(0, "alpha", first, false).unwrap());
+            emit(false, &active.line(1, "beta", second, false).unwrap());
+            active.finish(1, || unreachable!("alpha is still running"));
+            let now = now + REPORT;
+            let first = alpha.sample(now, 1200, Total::Unknown).unwrap();
+            emit(false, &active.line(0, "alpha", first, false).unwrap());
+        });
+        assert_eq!(
+            output,
+            "    alpha: 600 B · 20 B/s\n    beta: 300 B · 10 B/s\n    1.2 KiB · 20 B/s\n"
+        );
     }
 }

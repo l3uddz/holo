@@ -88,6 +88,7 @@ case "$1" in
         "$exe" "$@"
         status=$?
         sleep 0.3
+        if [ "$2" = archive ] && [ "${3##*/}" = "$FAKE_SLOW_ARCHIVE_APP" ]; then sleep 0.6; fi
         exit "$status"
     fi
     exec "$exe" "$@"
@@ -544,6 +545,45 @@ fn archive_progress_reports_bytes_and_uses_an_earlier_size_only_as_an_estimate()
         .assert()
         .success()
         .stderr(predicate::str::contains(" B/s").not());
+}
+
+#[test]
+fn parallel_archives_report_both_apps_and_keep_reporting_after_one_finishes() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    let output = fx
+        .create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_PARALLEL_ARCHIVES", "1")
+        .env("HOLO_TEST_PROGRESS_MS", "20")
+        .env("FAKE_SLOW_HELPER", "archive")
+        .env("FAKE_SLOW_ARCHIVE_APP", "alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (snapshot)"))
+        .stderr(predicate::str::contains("archiving beta (snapshot)"));
+    let stderr = std::str::from_utf8(&output.get_output().stderr).unwrap();
+    let (overlap, after_beta) = stderr.split_once("✓ archived beta").unwrap();
+    let (alpha_only, _) = after_beta.split_once("✓ archived alpha").unwrap();
+    let alpha = overlap.lines().find(|line| line.starts_with("    alpha: "));
+    let beta = overlap.lines().find(|line| line.starts_with("    beta: "));
+    let solo = alpha_only.lines().find(|line| {
+        line.strip_prefix("    ").is_some_and(|text| {
+            text.starts_with(|c: char| c.is_ascii_digit()) && text.contains("/s")
+        })
+    });
+    assert!(
+        alpha.is_some() && beta.is_some() && solo.is_some(),
+        "{stderr}"
+    );
+    eprintln!(
+        "{}\n{}\n✓ archived beta{}\n{}",
+        alpha.unwrap(),
+        beta.unwrap(),
+        after_beta.lines().next().unwrap(),
+        solo.unwrap()
+    );
 }
 
 #[test]

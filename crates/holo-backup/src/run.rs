@@ -236,8 +236,7 @@ impl Backup<'_> {
                 })
             })
             .collect::<Result<_>>()?;
-        let threads = cpu_count();
-        let width = if threads >= 4 { 3 } else { 1 };
+        let width = archive_width();
         let mut warned = BTreeSet::new();
         for group in jobs.chunk_by(|a, b| a.stops() == b.stops()) {
             if group.first().is_some_and(Job::stops) {
@@ -364,14 +363,7 @@ impl Job<'_> {
         let mut archive = self.record();
         step!("archiving {} ({})", app.name, archive.mode);
         let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-        match helper.archive(
-            &self.source,
-            &app.source,
-            &path,
-            workers,
-            &app.rules.exclude,
-            self.total,
-        ) {
+        match helper.archive(app, &self.source, &path, workers, self.total) {
             Ok(result) => {
                 archive.sha256 = Some(result.sha256);
                 archive.size = result.stats.bytes;
@@ -412,6 +404,14 @@ fn mode_for(host: &Host, path: &Path, snapshot: bool) -> Result<&'static str> {
 
 fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+}
+
+fn archive_width() -> usize {
+    let parallel = cpu_count() >= 4;
+    #[cfg(debug_assertions)]
+    let parallel = parallel
+        || std::env::var_os("HOLO_TEST_PARALLEL_ARCHIVES").as_deref() == Some("1".as_ref());
+    if parallel { 3 } else { 1 }
 }
 
 fn workers(helpers: usize) -> u32 {
