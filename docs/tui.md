@@ -102,10 +102,13 @@ Press `:` to open the command list. It holds every holo command except
 `help` and `tui`, such as `docker up` or `backup verify`, with a short
 summary. It also holds `run a plugin`.
 
-1. Type some letters of the command. The list keeps the commands whose
-   path contains these letters in the same order, such as `dup` for
-   `docker up`. The best matches come first: `up` lists `docker up`
-   before `update`, and `update` before `backup create`.
+1. Type some letters of the command. The list keeps a command when its
+   path contains what you type. It also keeps a command when its path holds
+   your letters in the same order, starting at the start of a word. Each
+   later letter comes later in the same word or starts a later word. So
+   `dup` finds `docker up`, but `up` does not find `run a plugin`. The best
+   matches come first: `up` lists `docker up` before `update`, and `update`
+   before `backup create`.
 2. Select a command with ↑ and ↓. Press Enter to open its form.
 3. Fill in the fields. Then press Enter to run the command.
 
