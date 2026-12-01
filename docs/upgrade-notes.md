@@ -110,7 +110,7 @@ need a hand-written override or tunnel rule:
   template's own `dockflare.*` labels win, but it still puts Dockflare on
   `tunnel_network`. Remove both, and use the UI route above.
 
-### Moving to the flat layout and the infra stack
+### Move to the flat layout and the infra stack
 
 Before this version, services lived in `core/<name>` and `app/<name>`, and
 template services could live in any stack. holo now refuses a stack that

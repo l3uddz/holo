@@ -13,7 +13,7 @@
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change the service's `compose.local.yml`, or open it in your editor, then validate |
 | `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put a Dockflare service's UI route behind Cloudflare Access, then prove it (see [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access)) |
 
-holo works only on registered stacks ([Several stacks](stacks.md#several-stacks-holo-stack)),
+holo works only on registered stacks ([Several stacks](stacks.md#several-stacks)),
 never on the current folder, so every command works the same from any folder.
 `up`, `down`, `config` and `ls` act on the stacks you name, in that order, or
 on every registered stack when you name none, with the
