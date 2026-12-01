@@ -201,8 +201,9 @@ to list runs in another host's folder on the same remote.
 During a long upload or download, rclone reports byte counts once a second.
 holo uses them to show progress.
 
-If rclone fails, holo reports the first error message it received from rclone, because that one usually names the cause. If rclone reported more errors, holo says so.
-To see rclone's diagnostic messages as they arrive, run the command with `-v`.
+If rclone fails, holo reports the first error message. That message usually
+names the cause. At the default log level, if rclone logs more errors, holo
+suggests `-v`. With `-v`, holo shows the diagnostic messages as they arrive.
 
 ## Restore a run from the remote
 

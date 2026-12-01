@@ -127,11 +127,7 @@ fn output(
         return quiet_output(&mut command);
     };
     let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
-    let output = collect(child, ticket, progress, |message| {
-        if verbose {
-            detail!("{message}");
-        }
-    })?;
+    let output = collect(child, ticket, progress, verbose)?;
     interrupt.check()?;
     Ok(output)
 }
@@ -140,6 +136,7 @@ struct Output {
     status: ExitStatus,
     stdout: Vec<u8>,
     diagnostics: Diagnostics,
+    verbose: bool,
 }
 
 fn quiet_output(command: &mut Command) -> Result<Output> {
@@ -148,13 +145,14 @@ fn quiet_output(command: &mut Command) -> Result<Output> {
         status: captured.status,
         stdout: captured.stdout,
         diagnostics: read_diagnostics(captured.stderr.as_slice(), None, |_| {})?,
+        verbose: false,
     })
 }
 
 fn read_stdout(operation: &str, output: Output) -> Result<String> {
     let status = output.status;
     if !status.success() {
-        let more = if output.diagnostics.more_errors {
+        let more = if output.diagnostics.more_errors && !output.verbose {
             "; run with -v to see every rclone message"
         } else {
             ""
@@ -172,10 +170,15 @@ fn collect(
     mut child: Child,
     ticket: Ticket<'_>,
     progress: Option<&Progress>,
-    show_message: impl FnMut(&str),
+    verbose: bool,
 ) -> Result<Output> {
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let show_message = |message: &str| {
+        if verbose {
+            detail!("{message}");
+        }
+    };
     let captured = std::thread::scope(|scope| {
         let capture = scope.spawn(move || {
             let mut bytes = Vec::new();
@@ -201,6 +204,7 @@ fn collect(
         status,
         stdout,
         diagnostics,
+        verbose,
     })
 }
 

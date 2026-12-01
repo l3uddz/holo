@@ -1612,6 +1612,22 @@ fn rclone_stats_never_appear_in_verbose_messages_or_replace_the_last_diagnostic(
 }
 
 #[test]
+fn verbose_rclone_failure_shows_follow_on_errors_without_the_verbose_hint() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "rclone copy failed (exit status: 1): fake copy failed",
+        ))
+        .stderr(predicate::str::contains("failed to set directory modtime"))
+        .stderr(predicate::str::contains("run with -v to see every rclone message").not());
+}
+
+#[test]
 fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
     let fx = Fixture::with_rclone();
     fs::create_dir_all(fx.path("remote/servers")).unwrap();
