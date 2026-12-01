@@ -616,6 +616,53 @@ mod tests {
     }
 
     #[test]
+    fn sparse_file_round_trips_across_two_continuation_blocks() {
+        use crate::extract::{Owner, Remap, unpack};
+
+        let dir = tempdir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let source = app.join("sparse");
+        write_fragmented_sparse(&source);
+        let mut stream = Vec::new();
+        write(&app, 1, &ignore::gitignore::Gitignore::empty(), &mut stream).unwrap();
+
+        let owner = Owner {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let dest = dir.path().join("dest");
+        unpack(
+            stream.as_slice(),
+            &dest,
+            Remap {
+                from: owner,
+                to: owner,
+            },
+        )
+        .unwrap();
+        assert_sparse_copy(&source, &dest.join("sparse"));
+    }
+
+    fn write_fragmented_sparse(path: &Path) {
+        let mut file = File::create(path).unwrap();
+        // GNU tar fits four extents in the main header and 21 per continuation block.
+        for marker in 1_u8..=26 {
+            file.seek(io::SeekFrom::Start(u64::from(marker) * 128 * 1024))
+                .unwrap();
+            file.write_all(&[marker]).unwrap();
+        }
+        file.sync_all().unwrap();
+        let size = file.metadata().unwrap().len();
+        assert_eq!(extents(&file, size).unwrap().unwrap().len(), 26);
+    }
+
+    fn assert_sparse_copy(source: &Path, restored: &Path) {
+        assert!(walk::sparse(&fs::metadata(restored).unwrap()));
+        assert_eq!(fs::read(restored).unwrap(), fs::read(source).unwrap());
+    }
+
+    #[test]
     fn gnu_tar_reads_the_archive_when_installed() {
         if std::process::Command::new("zstd")
             .arg("--version")
@@ -628,6 +675,8 @@ mod tests {
         let app = dir.path().join("app");
         fs::create_dir(&app).unwrap();
         fixture(&app);
+        let source = app.join("sparse-extended");
+        write_fragmented_sparse(&source);
         let archive = dir.path().join("app.tar.zst");
         write(
             &app,
@@ -638,7 +687,7 @@ mod tests {
         .unwrap();
         let out = std::process::Command::new("tar")
             .args(["--zstd", "-tf"])
-            .arg(archive)
+            .arg(&archive)
             .output()
             .unwrap();
         assert!(
@@ -648,5 +697,20 @@ mod tests {
         );
         let listing = String::from_utf8(out.stdout).unwrap();
         assert!(listing.lines().any(|name| name == "sparse"), "{listing}");
+
+        let out = std::process::Command::new("tar")
+            .args(["--zstd", "-xf"])
+            .arg(archive)
+            .arg("-C")
+            .arg(dir.path())
+            .arg("sparse-extended")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_sparse_copy(&source, &dir.path().join("sparse-extended"));
     }
 }

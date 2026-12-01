@@ -373,7 +373,8 @@ fn read_attr(key: &str, value: &[u8], attrs: &mut Vec<(String, Vec<u8>)>) -> Res
             !name.is_empty() && !name.contains('\0'),
             "invalid extended attribute name"
         );
-        if name != "security.selinux" {
+        // The extract helper has SETFCAP for file capabilities.
+        if !name.starts_with("security.") || name == "security.capability" {
             attrs.push((name.to_owned(), value.to_vec()));
         }
     }
@@ -570,6 +571,32 @@ mod tests {
         assert_eq!(
             (restored.mtime(), restored.mtime_nsec()),
             (time.tv_sec, time.tv_nsec)
+        );
+    }
+
+    #[test]
+    fn restore_keeps_file_capabilities_and_skips_other_security_attributes() {
+        let mut attrs = Vec::new();
+        for name in [
+            "security.selinux",
+            "security.ima",
+            "security.evm",
+            "security.SMACK64",
+            "security.capability.extra",
+            "security.capability",
+            "user.security.ima",
+            "system.posix_acl_access",
+        ] {
+            read_attr(&format!("SCHILY.xattr.{name}"), b"\0\x01", &mut attrs).unwrap();
+        }
+        assert_eq!(
+            attrs,
+            [
+                "security.capability",
+                "user.security.ima",
+                "system.posix_acl_access"
+            ]
+            .map(|name| (name.to_owned(), vec![0, 1]))
         );
     }
 
