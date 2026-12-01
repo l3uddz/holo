@@ -181,6 +181,11 @@ The screen SHALL use named ANSI colors, with words or symbols for each state. It
 - **AND** each heading fits
 - **AND** if ROUTE needs less than its share, SERVICE can use the extra space up to the width it needs
 
+#### Scenario: Space before the services pane border
+
+- **WHEN** the screen shows the services table
+- **THEN** each table row, including the headings, leaves at least one blank cell before the right border
+
 #### Scenario: Shortened service names and routes
 
 - **WHEN** a service name or route takes more space than its column
