@@ -1,7 +1,7 @@
 ## 1. Plan and implement
 
 - [x] 1.1 `docs(openspec): plan the terminal UI`. Write the proposal, design, plan, and delta specs.
-- [ ] 1.2 `feat(tui): add the holo tui command`. Wire the built-in command, check for a terminal, and add CLI tests.
+- [x] 1.2 `feat(tui): add the holo tui command`. Wire the built-in command, check for a terminal, and add CLI tests.
 - [ ] 1.3 `feat(docker): add a read-only overview of stacks and containers`. Read stack, service, template, and container facts. Test the parser and join.
 - [ ] 1.4 `feat(tui): show stacks, services and container state`. Add refresh, navigation, layout, and styles. Test keys and rendering.
 - [ ] 1.5 `refactor(log): expose the mark of a log line`. Share log mark detection with the UI.

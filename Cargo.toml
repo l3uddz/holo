@@ -22,9 +22,11 @@ holo-config = { path = "crates/holo-config", version = "0.11.1" }
 holo-docker = { path = "crates/holo-docker", version = "0.11.1" }
 holo-http = { path = "crates/holo-http", version = "0.11.1" }
 holo-log = { path = "crates/holo-log", version = "0.11.1" }
+holo-tui = { path = "crates/holo-tui", version = "0.11.1" }
 holo-update = { path = "crates/holo-update", version = "0.11.1" }
 ignore = "0.4.25"
 predicates = "3.1.4"
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rpassword = "7.5.5"
 rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
