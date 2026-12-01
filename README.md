@@ -1272,6 +1272,8 @@ holo stack add tools                # registers <stacks_dir>/tools, which exists
 holo stack add /srv/web --name web  # an absolute path; a relative one is refused
 holo stack ls
 holo stack rm media                 # unregisters; files are left alone
+holo stack disable media            # `holo docker up` skips it until enabled
+holo stack enable media
 holo docker up media tools          # these stacks, in this order
 holo docker down                    # every registered stack
 ```
@@ -1293,6 +1295,14 @@ registered stacks: on a shared network the same name would resolve to both
 containers. `holo docker new` refuses a name that another registered stack
 uses, and `holo docker up` and `config` warn about such names in existing
 stacks.
+
+`holo stack disable <name>` parks a stack: it writes a `.disabled` file in the
+stack folder and changes nothing else, so its containers keep running until
+you run `holo docker down <name>`. Without stack names, `holo docker up` and
+`config` skip a disabled stack with a note, and `down` still stops it.
+`holo docker up <name>` refuses a disabled stack. Each service keeps its own
+enabled state. `holo stack enable <name>` brings the stack back, and
+`holo stack ls` shows each stack as `enabled` or `disabled`.
 
 ### The infra stack
 
