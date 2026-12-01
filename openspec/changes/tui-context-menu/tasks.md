@@ -2,7 +2,7 @@
 
 ## 1. Action menu
 
-- [ ] 1.1 Commit `feat(tui): open a menu of row commands on right-click`.
+- [x] 1.1 Commit `feat(tui): open a menu of row commands on right-click`.
   Add `menu.rs` and wire it through `state.rs`, `dialogs.rs` and
   `lib.rs`. Check in unit tests: the items for a stack, an enabled and a
   disabled service, a helper row and a disabled stack; right-click and

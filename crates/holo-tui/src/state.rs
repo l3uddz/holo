@@ -7,6 +7,7 @@ use ratatui::widgets::{ListState, TableState};
 
 use crate::action::{Action, CHECK_ID, Destination};
 use crate::form::{FieldValue, Form, edit_text};
+use crate::menu::{self, Menu};
 use crate::output::Output;
 use crate::palette::Catalog;
 
@@ -54,8 +55,21 @@ pub(crate) struct PaneArea {
 
 impl PaneArea {
     fn row_at(&self, position: Position) -> Option<usize> {
+        if !self.content.contains(position) {
+            return None;
+        }
         let index = self.offset + usize::from(position.y - self.content.y);
         (index < self.row_count).then_some(index)
+    }
+
+    fn beside_row(&self, index: usize) -> Option<Position> {
+        let row = index.checked_sub(self.offset)?;
+        (row < usize::from(self.content.height)).then(|| {
+            Position::new(
+                self.bounds.right(),
+                self.content.y + u16::try_from(row).unwrap_or_default(),
+            )
+        })
     }
 }
 
@@ -76,6 +90,11 @@ impl PaneAreas {
         .into_iter()
         .find(|(_, pane)| pane.bounds.contains(position))
     }
+
+    fn row_at(&self, position: Position) -> Option<(Pane, usize)> {
+        let (pane, area) = self.at(position)?;
+        Some((pane, area.row_at(position)?))
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +102,7 @@ pub(crate) struct App {
     pub(crate) catalog: Catalog,
     pub(crate) palette: Option<Palette>,
     pub(crate) form: Option<Form>,
+    pub(crate) menu: Option<Menu>,
     pub(crate) view: Option<Overview>,
     pub(crate) config_error: Option<String>,
     pub(crate) focus: Pane,
@@ -142,10 +162,11 @@ impl App {
         if self.focus != Pane::Services {
             return None;
         }
-        self.selected_stack()?
-            .rows
-            .get(self.services.selected()?)
-            .filter(|row| row.directory.is_some())
+        self.selected_row().filter(|row| row.directory.is_some())
+    }
+
+    fn selected_row(&self) -> Option<&ServiceRow> {
+        self.selected_stack()?.rows.get(self.services.selected()?)
     }
 
     fn make_form(&self, index: usize) -> Option<Form> {
@@ -155,6 +176,31 @@ impl App {
             .zip(self.selected_service())
             .map(|(stack, row)| format!("{stack}/{}", row.name));
         Some(Form::new(index, entry, stack, service.as_deref()))
+    }
+
+    fn form_for_path(&self, path: &str) -> Option<Form> {
+        let index = self
+            .catalog
+            .entries
+            .iter()
+            .position(|entry| entry.path == path)?;
+        self.make_form(index)
+    }
+
+    fn select_row(&mut self, pane: Pane, index: usize) {
+        match pane {
+            Pane::Stacks => self.select_stack(Some(index)),
+            Pane::Services => self.services.select(Some(index)),
+            Pane::Output => {}
+        }
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.help
+            || self.pending.is_some()
+            || self.form.is_some()
+            || self.palette.is_some()
+            || self.menu.is_some()
     }
 
     fn select_stack(&mut self, next: Option<usize>) {
@@ -218,32 +264,19 @@ enum MouseEffect {
     None,
     Scroll(Pane, Move),
     Click(Pane, Option<usize>),
+    OpenMenu(Position),
     Dialog(KeyCode),
 }
 
 fn mouse_effect(app: &App, event: MouseEvent) -> MouseEffect {
-    if app.too_small {
-        return MouseEffect::None;
-    }
     let position = Position::new(event.column, event.row);
-    let dialog_open =
-        app.help || app.pending.is_some() || app.form.is_some() || app.palette.is_some();
-    match event.kind {
-        MouseEventKind::ScrollUp if dialog_open => MouseEffect::Dialog(KeyCode::Up),
-        MouseEventKind::ScrollDown if dialog_open => MouseEffect::Dialog(KeyCode::Down),
-        MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-            let movement = if event.kind == MouseEventKind::ScrollUp {
-                Move::Up
-            } else {
-                Move::Down
-            };
-            app.pane_areas
-                .at(position)
-                .map_or(MouseEffect::None, |(pane, _)| {
-                    MouseEffect::Scroll(pane, movement)
-                })
-        }
-        MouseEventKind::Down(MouseButton::Left) if !dialog_open => app
+    match (event.kind, app.dialog_open()) {
+        (MouseEventKind::ScrollUp, true) => MouseEffect::Dialog(KeyCode::Up),
+        (MouseEventKind::ScrollDown, true) => MouseEffect::Dialog(KeyCode::Down),
+        (MouseEventKind::ScrollUp, false) => scroll_pane(app, position, Move::Up),
+        (MouseEventKind::ScrollDown, false) => scroll_pane(app, position, Move::Down),
+        (MouseEventKind::Down(MouseButton::Right), false) => MouseEffect::OpenMenu(position),
+        (MouseEventKind::Down(MouseButton::Left), false) => app
             .pane_areas
             .at(position)
             .filter(|(_, area)| area.content.contains(position))
@@ -254,7 +287,21 @@ fn mouse_effect(app: &App, event: MouseEvent) -> MouseEffect {
     }
 }
 
+fn scroll_pane(app: &App, position: Position, movement: Move) -> MouseEffect {
+    app.pane_areas
+        .at(position)
+        .map_or(MouseEffect::None, |(pane, _)| {
+            MouseEffect::Scroll(pane, movement)
+        })
+}
+
 pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
+    if app.too_small {
+        return Effect::None;
+    }
+    if app.menu.is_some() && matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Moved) {
+        return menu_mouse(app, event);
+    }
     match mouse_effect(app, event) {
         MouseEffect::Scroll(Pane::Output, Move::Up) => app.output.scroll(-3),
         MouseEffect::Scroll(Pane::Output, Move::Down) => app.output.scroll(3),
@@ -262,13 +309,10 @@ pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
         MouseEffect::Click(pane, row) => {
             app.focus = pane;
             if let Some(index) = row {
-                match pane {
-                    Pane::Stacks => app.select_stack(Some(index)),
-                    Pane::Services => app.services.select(Some(index)),
-                    Pane::Output => {}
-                }
+                app.select_row(pane, index);
             }
         }
+        MouseEffect::OpenMenu(position) => return open_menu_at(app, position),
         MouseEffect::Dialog(code) => {
             // A dialog is open, so `dialog_key` handles the key.
             return dialog_key(app, KeyEvent::new(code, KeyModifiers::NONE))
@@ -278,6 +322,82 @@ pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
     }
     app.hint = None;
     Effect::None
+}
+
+fn menu_mouse(app: &mut App, event: MouseEvent) -> Effect {
+    let Some(menu) = &mut app.menu else {
+        return Effect::None;
+    };
+    let position = Position::new(event.column, event.row);
+    match event.kind {
+        MouseEventKind::Down(button) if !menu.bounds.contains(position) => {
+            app.menu = None;
+            if button == MouseButton::Right {
+                return open_menu_at(app, position);
+            }
+            Effect::None
+        }
+        MouseEventKind::Down(MouseButton::Left) => menu
+            .item_at(position)
+            .map_or(Effect::None, |index| run_menu_item(app, index)),
+        MouseEventKind::Moved => {
+            if let Some(index) = menu.item_at(position) {
+                menu.selection.select(Some(index));
+            }
+            Effect::None
+        }
+        _ => Effect::None,
+    }
+}
+
+fn open_menu_at(app: &mut App, position: Position) -> Effect {
+    if let Some((pane, index)) = app.pane_areas.row_at(position) {
+        app.focus = pane;
+        app.select_row(pane, index);
+        open_menu(app, position);
+    }
+    Effect::None
+}
+
+fn open_selected_menu(app: &mut App) -> Effect {
+    let anchor = match app.focus {
+        Pane::Stacks => app
+            .stacks
+            .selected()
+            .and_then(|index| app.pane_areas.stacks.beside_row(index)),
+        Pane::Services => app
+            .services
+            .selected()
+            .and_then(|index| app.pane_areas.services.beside_row(index)),
+        Pane::Output => None,
+    };
+    if let Some(anchor) = anchor {
+        open_menu(app, anchor);
+    }
+    Effect::None
+}
+
+fn open_menu(app: &mut App, anchor: Position) {
+    if action_running(app) {
+        return;
+    }
+    let Some(stack) = app.selected_stack() else {
+        return;
+    };
+    let service = match app.focus {
+        Pane::Stacks => None,
+        Pane::Services => {
+            let Some(row) = app.selected_row() else {
+                return;
+            };
+            Some(row)
+        }
+        Pane::Output => return,
+    };
+    app.menu = Some(Menu::new(stack, service, anchor, |path| {
+        app.form_for_path(path)?.submit(&app.catalog).ok()
+    }));
+    app.hint = None;
 }
 
 pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
@@ -327,6 +447,9 @@ fn accepts_key(app: &App, key: KeyEvent) -> bool {
 }
 
 fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
+    if app.menu.is_some() {
+        return Some(menu_key(app, key));
+    }
     if app.help {
         if key.code == KeyCode::Esc {
             app.help = false;
@@ -343,6 +466,42 @@ fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
         return Some(palette_key(app, key));
     }
     None
+}
+
+fn menu_key(app: &mut App, key: KeyEvent) -> Effect {
+    let Some(menu) = &mut app.menu else {
+        return Effect::None;
+    };
+    let selected = menu.selection.selected();
+    let movement = match key.code {
+        KeyCode::Up => Move::Up,
+        KeyCode::Down => Move::Down,
+        KeyCode::Home => Move::First,
+        KeyCode::End => Move::Last,
+        KeyCode::Esc if key.kind == KeyEventKind::Press => {
+            app.menu = None;
+            return Effect::None;
+        }
+        KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            return selected.map_or(Effect::None, |index| run_menu_item(app, index));
+        }
+        _ => return Effect::None,
+    };
+    menu.selection
+        .select(movement.index(selected, menu.items.len()));
+    Effect::None
+}
+
+fn run_menu_item(app: &mut App, index: usize) -> Effect {
+    let item = app
+        .menu
+        .take()
+        .and_then(|menu| menu.items.into_iter().nth(index));
+    match item.map(|item| item.command) {
+        Some(menu::Command::Run(action)) => request(app, action),
+        Some(menu::Command::OpenPalette) => request_shortcut(app, ':'),
+        None => Effect::None,
+    }
 }
 
 fn form_key(app: &mut App, key: KeyEvent) -> Effect {
@@ -435,6 +594,7 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::End | KeyCode::Char('G') => app.move_selection(app.focus, Move::Last),
         KeyCode::PageUp => app.output.page(false),
         KeyCode::PageDown => app.output.page(true),
+        KeyCode::Enter if key.kind == KeyEventKind::Press => return open_selected_menu(app),
         KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v'))
             if key.kind == KeyEventKind::Press =>
         {
@@ -446,9 +606,16 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     Effect::None
 }
 
-fn request_shortcut(app: &mut App, code: char) -> Effect {
+fn action_running(app: &mut App) -> bool {
     if app.output.running() {
         app.hint = Some("Wait for the running action to finish.".into());
+        return true;
+    }
+    false
+}
+
+fn request_shortcut(app: &mut App, code: char) -> Effect {
+    if action_running(app) {
         return Effect::None;
     }
     if code == ':' {
@@ -483,13 +650,7 @@ fn dispatch(app: &mut App, action: Action) -> Effect {
 }
 
 fn shortcut(app: &App, code: char) -> Option<Action> {
-    let path = shortcut_path(app, code)?;
-    let index = app
-        .catalog
-        .entries
-        .iter()
-        .position(|entry| entry.path == path)?;
-    let mut form = app.make_form(index)?;
+    let mut form = app.form_for_path(shortcut_path(app, code)?)?;
     if code == 'v' {
         let check = form.fields.iter_mut().find(|field| field.id == CHECK_ID)?;
         check.value = FieldValue::Toggle(true);
@@ -618,6 +779,110 @@ mod tests {
         }
         send(&mut app, KeyCode::Down);
         assert_eq!(key(&mut app, space), Effect::None);
+    }
+
+    #[test]
+    fn menu_lists_the_commands_and_shortcuts_of_each_row_kind() {
+        let mut app = example();
+        let mut snapshot = view(&["media", "offline"]);
+        snapshot.stacks[1].enabled = false;
+        for (row, enabled) in snapshot.stacks[0].rows.iter_mut().zip([true, false]) {
+            row.directory = Some(Directory {
+                enabled,
+                local: false,
+                template: None,
+            });
+        }
+        snapshot.stacks[0].rows.push(ServiceRow {
+            name: "helper".into(),
+            directory: None,
+            containers: None,
+        });
+        app.refresh(Ok(snapshot));
+
+        assert_stack_menu(
+            &mut app,
+            0,
+            ("Disable stack", None, "holo stack disable media"),
+        );
+        assert_stack_menu(
+            &mut app,
+            1,
+            ("Enable stack", None, "holo stack enable offline"),
+        );
+        app.select_stack(Some(0));
+        app.focus = Pane::Services;
+        for (index, title, local) in [
+            (
+                0,
+                "media/alpha",
+                &[
+                    ("Turn off", Some("Space"), "holo docker disable media/alpha"),
+                    ("Edit override", None, "holo docker override media/alpha"),
+                ][..],
+            ),
+            (
+                1,
+                "media/beta",
+                &[
+                    ("Turn on", Some("Space"), "holo docker enable media/beta"),
+                    ("Edit override", None, "holo docker override media/beta"),
+                ],
+            ),
+            (2, "media/helper", &[]),
+        ] {
+            app.services.select(Some(index));
+            let mut expected = local.to_vec();
+            expected.extend([
+                ("Check stack", Some("c"), "holo docker config media"),
+                ("Start stack", Some("u"), "holo docker up media"),
+                ("Stop stack", Some("d"), "holo docker down media"),
+            ]);
+            assert_menu_items(&mut app, title, expected);
+        }
+    }
+
+    type MenuItem<'a> = (&'a str, Option<&'a str>, &'a str);
+
+    fn assert_stack_menu(app: &mut App, index: usize, toggle: MenuItem<'_>) {
+        app.select_stack(Some(index));
+        let name = app.selected_stack().unwrap().name.clone();
+        let check = format!("holo docker config {name}");
+        let up = format!("holo docker up {name}");
+        let down = format!("holo docker down {name}");
+        assert_menu_items(
+            app,
+            &name,
+            vec![
+                ("Check", Some("c"), &check),
+                ("Start", Some("u"), &up),
+                ("Stop", Some("d"), &down),
+                toggle,
+            ],
+        );
+    }
+
+    fn assert_menu_items(app: &mut App, title: &str, mut expected: Vec<MenuItem<'_>>) {
+        expected.push(("More commands…", Some(":"), ""));
+        open_menu(app, Position::new(1, 2));
+        let menu = app.menu.take().unwrap();
+        assert_eq!(menu.title, title);
+        let items: Vec<_> = menu
+            .items
+            .iter()
+            .map(|item| {
+                let command = match &item.command {
+                    menu::Command::Run(action) => action.to_string(),
+                    menu::Command::OpenPalette => String::new(),
+                };
+                (item.name, item.key, command)
+            })
+            .collect();
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(name, key, command)| (name, key, command.to_owned()))
+            .collect();
+        assert_eq!(items, expected);
     }
 
     #[test]

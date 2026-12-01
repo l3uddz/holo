@@ -1,10 +1,13 @@
 use ratatui::Frame;
+use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, List, Paragraph, Wrap};
+use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::action::Action;
 use crate::form::{Field, FieldValue, Form};
+use crate::menu::{Command, Item, Menu};
 use crate::palette::Catalog;
 use crate::state::{App, Palette};
 use crate::theme::Theme;
@@ -18,7 +21,98 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Them
         draw_form(frame, theme, &app.catalog, form);
     } else if let Some(palette) = &mut app.palette {
         draw_palette(frame, theme, &app.catalog, palette);
+    } else if let Some(menu) = &mut app.menu {
+        draw_menu(frame, area, theme, menu);
     }
+}
+
+fn draw_menu(frame: &mut Frame<'_>, area: Rect, theme: Theme, menu: &mut Menu) {
+    let title = format!(" {} ", menu.title);
+    let labels: Vec<_> = menu.items.iter().map(menu_label).collect();
+    let width = labels
+        .iter()
+        .map(|text| Line::from(text.as_str()).width())
+        .chain([Line::from(title.as_str()).width()])
+        .max()
+        .unwrap_or_default()
+        .saturating_add(2);
+    let width = u16::try_from(width).unwrap_or(u16::MAX).min(area.width);
+    let rows: Vec<_> = labels
+        .iter()
+        .map(|label| menu_lines(label, width - 2, area.height - 2))
+        .collect();
+    let heights: Vec<_> = rows
+        .iter()
+        .map(|row| u16::try_from(row.len()).unwrap_or(u16::MAX))
+        .collect();
+    let height = heights
+        .iter()
+        .fold(2_u16, |total, next| total.saturating_add(*next))
+        .min(area.height);
+    let popup = Rect::new(
+        menu.anchor.x.min(area.right() - width),
+        menu.anchor.y.min(area.bottom() - height),
+        width,
+        height,
+    );
+    let block = theme.pane(true).title(title);
+    let inner = block.inner(popup);
+    frame.render_widget(Clear, popup);
+    frame.render_widget(block, popup);
+    frame.render_stateful_widget(
+        List::new(rows.into_iter().map(ListItem::new)).highlight_style(Theme::selection(true)),
+        inner,
+        &mut menu.selection,
+    );
+    menu.bounds = popup;
+    menu.item_areas.clear();
+    let mut y = inner.y;
+    for (index, height) in heights
+        .into_iter()
+        .enumerate()
+        .skip(menu.selection.offset())
+    {
+        if height > inner.bottom() - y {
+            break;
+        }
+        menu.item_areas
+            .push((index, Rect::new(inner.x, y, inner.width, height)));
+        y += height;
+    }
+}
+
+fn menu_label(item: &Item) -> String {
+    let mut label = item.name.to_owned();
+    if let Some(key) = item.key {
+        label.push_str(" (");
+        label.push_str(key);
+        label.push(')');
+    }
+    if let Command::Run(action) = &item.command {
+        label.push_str("  ");
+        label.push_str(&action.to_string());
+    }
+    label
+}
+
+fn menu_lines(label: &str, width: u16, height: u16) -> Vec<Line<'static>> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut remaining = width;
+    for character in Span::raw(label).styled_graphemes(Style::new()) {
+        let cells = character.symbol.cell_width();
+        if cells > remaining {
+            rows.push(Line::from(std::mem::take(&mut row)));
+            if rows.len() == usize::from(height) {
+                return rows;
+            }
+            remaining = width;
+        }
+        row.push_str(character.symbol);
+        remaining -= cells;
+    }
+    rows.push(Line::from(row));
+    rows
 }
 
 fn draw_confirmation(frame: &mut Frame<'_>, theme: Theme, action: &Action, scroll: u16) {
