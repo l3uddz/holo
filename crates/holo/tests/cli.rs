@@ -475,6 +475,20 @@ fn help_lists_tui() {
 }
 
 #[test]
+fn tui_help_describes_command_access_without_requiring_a_terminal() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["tui", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "View stacks and run holo commands in a terminal UI",
+        ))
+        .stderr("");
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
     let fx = Fixture::new();
     let plugin = fx.path("bin/holo-tui");

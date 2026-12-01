@@ -5,9 +5,9 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, Clear, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
 
-use crate::action::Action;
+use crate::dialogs;
 use crate::output::Output;
 use crate::state::{App, Pane};
 use crate::theme::Theme;
@@ -38,11 +38,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
         app.focus == Pane::Output,
     );
     draw_footer(frame, footer, app);
-    if app.help {
-        draw_help(frame, area, theme);
-    } else if let Some(action) = &app.pending {
-        draw_confirmation(frame, area, theme, action);
-    }
+    dialogs::draw(frame, area, app, theme);
 }
 
 fn draw_output(
@@ -70,10 +66,10 @@ fn draw_output(
 }
 
 fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
-    let keys = if area.width >= 90 {
-        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  ? help  q quit"
+    let keys = if area.width >= 106 {
+        " ↑↓ move  tab pane  space enable/disable  c validate  u up  d down  v updates  : commands  ? help  q quit"
     } else {
-        " ↑↓ move  tab pane  space toggle  c/u/d/v  ? help  q quit"
+        " ↑↓ move  tab pane  space toggle  : commands  ? help  q quit"
     };
     let text = app
         .hint
@@ -82,63 +78,9 @@ fn draw_footer(frame: &mut Frame<'_>, area: Rect, app: &App) {
     frame.render_widget(Line::styled(text, Theme::DIM), area);
 }
 
-fn draw_confirmation(frame: &mut Frame<'_>, area: Rect, theme: Theme, action: &Action) {
-    let width = area.width.saturating_sub(4).min(72);
-    let command = action.to_string();
-    let command_rows = command.len().div_ceil(usize::from(width - 2)) + 1;
-    let height = u16::try_from(command_rows + 4)
-        .unwrap_or(u16::MAX)
-        .min(area.height);
-    let popup = centered(area, width, height);
-    let body = Paragraph::new(vec![
-        Line::from(command),
-        Line::default(),
-        Line::styled("y confirm   n / Esc cancel", Theme::DIM),
-    ])
-    .wrap(Wrap { trim: false })
-    .block(theme.pane(true).title(" Run command? "));
-    frame.render_widget(Clear, popup);
-    frame.render_widget(body, popup);
-}
-
-fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme) {
-    let popup = centered(area, area.width.saturating_sub(2).min(66), 15);
-    let body = Paragraph::new(
-        [
-            "↑/k, ↓/j    Move or scroll the focused pane",
-            "←/h, →/l    Focus stacks or services",
-            "Tab/Shift-Tab    Cycle pane focus",
-            "Home/g, End/G    First/last row (End follows output)",
-            "PgUp/PgDn   Scroll output from any pane",
-            "r Refresh now    ? Help",
-            "Space   holo docker enable/disable <stack>/<service>",
-            "c       holo docker config <stack>",
-            "u/d     holo docker up/down <stack> (confirm)",
-            "v       holo update --check",
-            "y Confirm    n/Esc Cancel    Enter No change",
-            "Esc Close help    q Quit when idle",
-            "Ctrl-C Interrupt the action or quit when idle",
-        ]
-        .map(Line::from)
-        .to_vec(),
-    )
-    .block(theme.pane(true).title(" Help "));
-    frame.render_widget(Clear, popup);
-    frame.render_widget(body, popup);
-}
-
-const fn centered(area: Rect, width: u16, height: u16) -> Rect {
-    Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
-        width,
-        height,
-    )
-}
-
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     let mut title = Line::from(Span::styled(
-        concat!(" holo ", env!("CARGO_PKG_VERSION")),
+        format!(" holo {}", app.catalog.version),
         Theme::BOLD,
     ));
     if let Some(error) = &app.config_error {
@@ -439,6 +381,9 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use crate::state::{self, Effect};
     use ratatui::style::{Color, Modifier};
 
     #[test]
@@ -510,6 +455,8 @@ mod tests {
         app.help = true;
         let text = screen_text(&render(&mut app, 60, 16, Theme::plain()));
         for command in [
+            "Help · holo 1.2.3",
+            ": Commands",
             "holo docker enable/disable <stack>/<service>",
             "holo docker config <stack>",
             "holo docker up/down <stack>",
@@ -519,6 +466,69 @@ mod tests {
         ] {
             assert!(text.contains(command), "{command}\n{text}");
         }
+    }
+
+    #[test]
+    fn palette_and_form_render_at_normal_and_minimum_sizes() {
+        for (width, height) in [(80, 24), (60, 16)] {
+            let mut app = example();
+            send(&mut app, KeyCode::Char(':'));
+            for ch in "rst".chars() {
+                send(&mut app, KeyCode::Char(ch));
+            }
+            let palette = screen_text(&render(&mut app, width, height, Theme::plain()));
+            assert!(palette.contains("Filter: rst"));
+            assert!(palette.contains("restore  Restore a backup run"));
+            send(&mut app, KeyCode::Enter);
+            assert_form_scrolls(&mut app, width, height);
+        }
+    }
+
+    #[test]
+    fn long_confirmation_keeps_the_keys_visible_and_can_scroll_to_the_end() {
+        let mut app = App {
+            pending: Some(crate::action::Action::builtin(
+                "docker up",
+                vec![],
+                std::iter::repeat_n("example-stack-name".into(), 24)
+                    .chain(["last-stack".into()])
+                    .collect(),
+            )),
+            ..example()
+        };
+        let before = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        assert!(before.contains("y confirm"));
+        assert!(!before.contains("last-stack"));
+        for _ in 0..5 {
+            send(&mut app, KeyCode::Down);
+        }
+        let after = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        assert!(after.contains("last-stack"));
+        assert!(after.contains("y confirm"));
+    }
+
+    fn assert_form_scrolls(app: &mut App, width: u16, height: u16) {
+        let form = screen_text(&render(app, width, height, Theme::plain()));
+        assert!(form.contains("Usage: holo restore"));
+        assert!(form.contains("run*"));
+        assert!(form.contains("Run name or latest"));
+        for _ in 0..4 {
+            send(app, KeyCode::Down);
+        }
+        let scrolled = screen_text(&render(app, width, height, Theme::plain()));
+        assert!(scrolled.contains("--quiet"));
+        // The preview stays below the scrolling fields.
+        assert!(scrolled.lines().any(|line| {
+            line.trim_start_matches(['│', ' '])
+                .starts_with("holo restore")
+        }));
+    }
+
+    fn send(app: &mut App, code: KeyCode) {
+        assert_eq!(
+            state::key(app, KeyEvent::new(code, KeyModifiers::NONE)),
+            Effect::None
+        );
     }
 
     fn render(app: &mut App, width: u16, height: u16, theme: Theme) -> Buffer {
@@ -543,6 +553,7 @@ mod tests {
     fn example() -> App {
         let mut app = App {
             focus: Pane::Services,
+            catalog: crate::palette::tests::fixture(),
             ..App::default()
         };
         app.refresh(Ok(Overview {

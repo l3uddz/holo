@@ -16,11 +16,14 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-log.workspace = true
+holo-update.workspace = true
 ratatui.workspace = true
 rustix.workspace = true
+signal-hook.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]

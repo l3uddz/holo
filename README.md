@@ -1396,9 +1396,13 @@ service to enable or disable it. Press `c` to validate the selected stack,
 `u` to bring it up, or `d` to bring it down. Press `y` to confirm an up
 or down command. Press `v` to check for updates.
 
+Press `:` to find a command and fill in its arguments. Commands that need
+the terminal, such as the override editor and `holo env set`, return to the
+screen after you press Enter.
+
 The output pane shows command progress and the result. Press Ctrl-C to
-interrupt a running command, and Ctrl-C again to stop it at once. Press
-`?` for all keys and `q` to quit.
+interrupt a command running in the pane, and Ctrl-C again to stop it at
+once. Press `?` for all keys and `q` to quit.
 Set `NO_COLOR=1` to use the screen without color.
 
 ## Back up and restore a host

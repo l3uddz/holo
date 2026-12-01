@@ -1,9 +1,11 @@
-use holo_docker::overview::{Overview, StackOverview};
+use holo_docker::overview::{Overview, ServiceRow, StackOverview};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::{ListState, TableState};
 
-use crate::action::{Action, StackCommand};
+use crate::action::{Action, CHECK_ID, Destination};
+use crate::form::{FieldValue, Form, edit_text};
 use crate::output::Output;
+use crate::palette::Catalog;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) enum Pane {
@@ -29,11 +31,21 @@ pub(crate) enum Effect {
     Quit,
     Refresh,
     Run(Action),
+    Handoff(Action),
     Interrupt,
 }
 
 #[derive(Default)]
+pub(crate) struct Palette {
+    pub(crate) query: String,
+    pub(crate) selection: ListState,
+}
+
+#[derive(Default)]
 pub(crate) struct App {
+    pub(crate) catalog: Catalog,
+    pub(crate) palette: Option<Palette>,
+    pub(crate) form: Option<Form>,
     pub(crate) view: Option<Overview>,
     pub(crate) config_error: Option<String>,
     pub(crate) focus: Pane,
@@ -41,6 +53,7 @@ pub(crate) struct App {
     pub(crate) services: TableState,
     pub(crate) output: Output,
     pub(crate) pending: Option<Action>,
+    pub(crate) confirmation_scroll: u16,
     pub(crate) help: bool,
     pub(crate) too_small: bool,
     pub(crate) hint: Option<String>,
@@ -85,6 +98,25 @@ impl App {
 
     fn selected_stack(&self) -> Option<&StackOverview> {
         self.view.as_ref()?.stacks.get(self.stacks.selected()?)
+    }
+
+    fn selected_service(&self) -> Option<&ServiceRow> {
+        if self.focus != Pane::Services {
+            return None;
+        }
+        self.selected_stack()?
+            .rows
+            .get(self.services.selected()?)
+            .filter(|row| row.directory.is_some())
+    }
+
+    fn make_form(&self, index: usize) -> Option<Form> {
+        let entry = self.catalog.entries.get(index)?;
+        let stack = self.selected_stack().map(|stack| stack.name.as_str());
+        let service = stack
+            .zip(self.selected_service())
+            .map(|(stack, row)| format!("{stack}/{}", row.name));
+        Some(Form::new(index, entry, stack, service.as_deref()))
     }
 
     fn move_selection(&mut self, movement: Move) {
@@ -145,26 +177,44 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
         return Effect::None;
     }
     if key.code == KeyCode::Char('c') && key.modifiers == KeyModifiers::CONTROL {
-        return if key.kind != KeyEventKind::Press {
-            Effect::None
-        } else if app.output.running() {
-            Effect::Interrupt
-        } else {
-            Effect::Quit
-        };
+        return interrupt(app, key.kind);
     }
-    if key
-        .modifiers
-        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
-    {
+    if !accepts_key(app, key) {
         return Effect::None;
     }
-    if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q') {
+    if key.kind == KeyEventKind::Press && key.code == KeyCode::Char('q') && !editing(app) {
         return quit(app);
     }
     if app.too_small {
         return Effect::None;
     }
+    dialog_key(app, key)
+}
+
+fn interrupt(app: &App, kind: KeyEventKind) -> Effect {
+    if kind != KeyEventKind::Press {
+        Effect::None
+    } else if app.output.running() {
+        Effect::Interrupt
+    } else {
+        Effect::Quit
+    }
+}
+
+fn editing(app: &App) -> bool {
+    !app.too_small && app.pending.is_none() && app.palette.is_some()
+}
+
+fn accepts_key(app: &App, key: KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
+        || (key.code == KeyCode::Char('u')
+            && key.modifiers == KeyModifiers::CONTROL
+            && editing(app)
+            && app.form.is_some())
+}
+
+fn dialog_key(app: &mut App, key: KeyEvent) -> Effect {
     if app.help {
         if key.code == KeyCode::Esc {
             app.help = false;
@@ -174,7 +224,64 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
     if app.pending.is_some() {
         return confirm(app, key);
     }
+    if app.form.is_some() {
+        return form_key(app, key);
+    }
+    if app.palette.is_some() {
+        return palette_key(app, key);
+    }
     navigate(app, key)
+}
+
+fn form_key(app: &mut App, key: KeyEvent) -> Effect {
+    if key.code == KeyCode::Esc {
+        app.form = None;
+        return Effect::None;
+    }
+    let Some(form) = &mut app.form else {
+        return Effect::None;
+    };
+    if key.code != KeyCode::Enter || key.kind != KeyEventKind::Press {
+        form.edit(key);
+        return Effect::None;
+    }
+    match form.submit(&app.catalog) {
+        Ok(action) => request(app, action),
+        Err(hint) => {
+            form.hint = Some(hint);
+            Effect::None
+        }
+    }
+}
+
+fn palette_key(app: &mut App, key: KeyEvent) -> Effect {
+    if key.code == KeyCode::Esc {
+        app.palette = None;
+        return Effect::None;
+    }
+    let Some(palette) = &mut app.palette else {
+        return Effect::None;
+    };
+    let matching = app.catalog.matching(&palette.query);
+    let index = palette.selection.selected();
+    match key.code {
+        KeyCode::Up => palette
+            .selection
+            .select(Move::Up.index(index, matching.count())),
+        KeyCode::Down => palette
+            .selection
+            .select(Move::Down.index(index, matching.count())),
+        KeyCode::Enter if key.kind == KeyEventKind::Press => {
+            let entry = matching.map(|(index, _)| index).nth(index.unwrap_or(0));
+            app.form = entry.and_then(|index| app.make_form(index));
+        }
+        _ => {
+            edit_text(&mut palette.query, key);
+            let found = app.catalog.matching(&palette.query).next().is_some();
+            palette.selection = ListState::default().with_selected(found.then_some(0));
+        }
+    }
+    Effect::None
 }
 
 fn quit(app: &mut App) -> Effect {
@@ -187,12 +294,17 @@ fn quit(app: &mut App) -> Effect {
 }
 
 fn confirm(app: &mut App, key: KeyEvent) -> Effect {
-    if key.kind == KeyEventKind::Press {
-        match key.code {
-            KeyCode::Char('y') => return app.pending.take().map_or(Effect::None, Effect::Run),
-            KeyCode::Char('n') | KeyCode::Esc => app.pending = None,
-            _ => {}
+    match key.code {
+        KeyCode::Up => app.confirmation_scroll = app.confirmation_scroll.saturating_sub(1),
+        KeyCode::Down => app.confirmation_scroll = app.confirmation_scroll.saturating_add(1),
+        KeyCode::Home => app.confirmation_scroll = 0,
+        KeyCode::Char('n') | KeyCode::Esc if key.kind == KeyEventKind::Press => app.pending = None,
+        KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
+            if let Some(action) = app.pending.take() {
+                return dispatch(app, action);
+            }
         }
+        _ => {}
     }
     Effect::None
 }
@@ -211,8 +323,10 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::End | KeyCode::Char('G') => app.move_selection(Move::Last),
         KeyCode::PageUp => app.output.page(false),
         KeyCode::PageDown => app.output.page(true),
-        KeyCode::Char(code @ (' ' | 'c' | 'u' | 'd' | 'v')) if key.kind == KeyEventKind::Press => {
-            return request_action(app, code);
+        KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v'))
+            if key.kind == KeyEventKind::Press =>
+        {
+            return request_shortcut(app, code);
         }
         _ => return Effect::None,
     }
@@ -220,48 +334,78 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     Effect::None
 }
 
-fn request_action(app: &mut App, code: char) -> Effect {
+fn request_shortcut(app: &mut App, code: char) -> Effect {
     if app.output.running() {
         app.hint = Some("Wait for the running action to finish.".into());
         return Effect::None;
     }
-    let Some(action) = action_for(app, code) else {
+    if code == ':' {
+        app.palette = Some(Palette {
+            selection: ListState::default().with_selected(Some(0)),
+            ..Palette::default()
+        });
+        app.hint = None;
         return Effect::None;
-    };
+    }
+    shortcut(app, code).map_or(Effect::None, |action| request(app, action))
+}
+
+fn request(app: &mut App, action: Action) -> Effect {
     app.hint = None;
-    if action.needs_confirmation() {
+    if action.confirm {
+        app.confirmation_scroll = 0;
         app.pending = Some(action);
         Effect::None
     } else {
-        Effect::Run(action)
+        dispatch(app, action)
     }
 }
 
-fn action_for(app: &App, code: char) -> Option<Action> {
+fn dispatch(app: &mut App, action: Action) -> Effect {
+    app.form = None;
+    app.palette = None;
+    match action.destination {
+        Destination::Pane => Effect::Run(action),
+        Destination::Terminal | Destination::Restart => Effect::Handoff(action),
+    }
+}
+
+fn shortcut(app: &App, code: char) -> Option<Action> {
+    let path = shortcut_path(app, code)?;
+    let index = app
+        .catalog
+        .entries
+        .iter()
+        .position(|entry| entry.path == path)?;
+    let mut form = app.make_form(index)?;
     if code == 'v' {
-        return Some(Action::Updates);
+        let check = form.fields.iter_mut().find(|field| field.id == CHECK_ID)?;
+        check.value = FieldValue::Toggle(true);
     }
-    if app.focus == Pane::Output {
-        return None;
-    }
-    let stack = app.selected_stack()?;
-    let command = match code {
-        'c' => StackCommand::Config,
-        'u' => StackCommand::Up,
-        'd' => StackCommand::Down,
-        ' ' if app.focus == Pane::Services => {
-            let row = stack.rows.get(app.services.selected()?)?;
-            return Some(Action::Toggle {
-                address: format!("{}/{}", stack.name, row.name),
-                enabled: !row.directory.as_ref()?.enabled,
-            });
+    form.submit(&app.catalog).ok()
+}
+
+fn shortcut_path(app: &App, code: char) -> Option<&'static str> {
+    match code {
+        'v' => Some("update"),
+        ' ' => {
+            let directory = app.selected_service()?.directory.as_ref()?;
+            Some(if directory.enabled {
+                "docker disable"
+            } else {
+                "docker enable"
+            })
         }
-        _ => return None,
-    };
-    Some(Action::Stack {
-        name: stack.name.clone(),
-        command,
-    })
+        'c' | 'u' | 'd' if app.focus != Pane::Output => {
+            app.selected_stack()?;
+            match code {
+                'c' => Some("docker config"),
+                'u' => Some("docker up"),
+                _ => Some("docker down"),
+            }
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -271,7 +415,7 @@ mod tests {
 
     #[test]
     fn moves_between_rows_and_panes() {
-        let mut app = App::default();
+        let mut app = example();
         app.refresh(Ok(view(&["infra", "media"])));
         send(&mut app, KeyCode::Char('j'));
         assert_eq!(app.selected_stack().unwrap().name, "media");
@@ -292,7 +436,7 @@ mod tests {
 
     #[test]
     fn preserves_selection_after_config_error_and_changed_stack_order() {
-        let mut app = App::default();
+        let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Right);
         send(&mut app, KeyCode::Down);
@@ -307,7 +451,7 @@ mod tests {
 
     #[test]
     fn deploy_requires_y_and_can_be_cancelled() {
-        let mut app = App::default();
+        let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('u'));
         assert_eq!(
@@ -326,10 +470,7 @@ mod tests {
         );
         assert_eq!(
             effect,
-            Effect::Run(Action::Stack {
-                name: "media".into(),
-                command: StackCommand::Down
-            })
+            Effect::Run(Action::builtin("docker down", vec![], vec!["media".into()]))
         );
         assert!(app.pending.is_none());
         send(&mut app, KeyCode::Char('u'));
@@ -339,7 +480,7 @@ mod tests {
 
     #[test]
     fn space_toggles_only_a_service_directory() {
-        let mut app = App::default();
+        let mut app = example();
         let mut snapshot = view(&["media"]);
         snapshot.stacks[0].rows[0].directory = Some(Directory {
             enabled: true,
@@ -359,7 +500,7 @@ mod tests {
             let Effect::Run(action) = key(&mut app, space) else {
                 panic!("expected a toggle action");
             };
-            assert_eq!(action.args(), ["docker", verb, "media/alpha"]);
+            assert_eq!(action.args, ["docker", verb, "media/alpha"]);
         }
         send(&mut app, KeyCode::Down);
         assert_eq!(key(&mut app, space), Effect::None);
@@ -367,20 +508,22 @@ mod tests {
 
     #[test]
     fn only_ctrl_c_can_interrupt_a_running_action() {
-        let mut app = App::default();
+        let mut app = example();
         let interrupt = KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL);
         assert_eq!(key(&mut app, interrupt), Effect::Quit);
-        app.output.start(Action::Updates);
+        app.output
+            .start(Action::builtin("update", vec!["--check".into()], vec![]));
         send(&mut app, KeyCode::Char('q'));
         assert!(app.hint.as_deref().unwrap().contains("Ctrl-C"));
-        send(&mut app, KeyCode::Char('v'));
+        send(&mut app, KeyCode::Char(':'));
+        assert!(app.palette.is_none());
         assert!(app.hint.as_deref().unwrap().contains("Wait"));
         assert_eq!(key(&mut app, interrupt), Effect::Interrupt);
     }
 
     #[test]
     fn help_blocks_action_keys_until_escape_closes_it() {
-        let mut app = App::default();
+        let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('?'));
         assert!(app.help);
@@ -394,7 +537,7 @@ mod tests {
 
     #[test]
     fn cannot_confirm_when_the_terminal_hides_the_question() {
-        let mut app = App::default();
+        let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('u'));
         app.too_small = true;
@@ -407,6 +550,110 @@ mod tests {
             ),
             Effect::Quit
         );
+    }
+
+    #[test]
+    fn terminal_action_waits_for_required_text_and_confirmation() {
+        let mut app = example();
+        open_command(&mut app, "RESTORE");
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.form.as_ref().unwrap().hint.as_deref(),
+            Some("Enter a value for run.")
+        );
+        for ch in "qr?".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            app.pending.as_ref().unwrap().to_string(),
+            "holo restore qr?"
+        );
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Esc);
+        assert!(app.pending.is_none());
+        assert!(app.form.is_some());
+        send(&mut app, KeyCode::Enter);
+        let effect = key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+        );
+        let Effect::Handoff(action) = effect else {
+            panic!("expected terminal hand-off");
+        };
+        assert_eq!(action.args, ["restore", "qr?"]);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn palette_treats_printable_keys_as_text_and_esc_returns_to_previous_screen() {
+        let mut app = example();
+        send(&mut app, KeyCode::Char(':'));
+        for ch in "qr?".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_eq!(app.palette.as_ref().unwrap().query, "qr?");
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Effect::Quit
+        );
+        send(&mut app, KeyCode::Esc);
+        open_command(&mut app, "upd");
+        send(&mut app, KeyCode::Esc);
+        assert_eq!(app.palette.as_ref().unwrap().query, "upd");
+        assert!(app.form.is_none());
+        send(&mut app, KeyCode::Esc);
+        assert!(app.palette.is_none());
+    }
+
+    #[test]
+    fn prefill_uses_stack_or_focused_directory_without_narrowing_backups() {
+        let mut app = example();
+        let mut snapshot = view(&["media"]);
+        snapshot.stacks[0].rows[0].directory = Some(Directory {
+            enabled: true,
+            local: false,
+            template: None,
+        });
+        app.refresh(Ok(snapshot));
+        for (focus, path, expected) in [
+            (Pane::Stacks, "docker up", "holo docker up media"),
+            (Pane::Stacks, "docker new", "holo docker new media/"),
+            (Pane::Stacks, "docker override", "holo docker override"),
+            (
+                Pane::Services,
+                "docker override",
+                "holo docker override media/alpha",
+            ),
+            (Pane::Services, "backup create", "holo backup create"),
+            (Pane::Services, "restore", "holo restore"),
+        ] {
+            app.focus = focus;
+            open_command(&mut app, path);
+            let form = app.form.as_ref().unwrap();
+            assert_eq!(form.preview(&app.catalog).to_string(), expected);
+            send(&mut app, KeyCode::Esc);
+            send(&mut app, KeyCode::Esc);
+        }
+    }
+
+    fn example() -> App {
+        App {
+            catalog: crate::palette::tests::fixture(),
+            ..App::default()
+        }
+    }
+
+    fn open_command(app: &mut App, query: &str) {
+        send(app, KeyCode::Char(':'));
+        for ch in query.chars() {
+            send(app, KeyCode::Char(ch));
+        }
+        send(app, KeyCode::Enter);
+        assert!(app.form.is_some(), "{query}");
     }
 
     fn send(app: &mut App, code: KeyCode) {
