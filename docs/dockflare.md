@@ -454,7 +454,7 @@ until its grace period ends.
   `docker inspect` on the host can read it. Dockflare can read it too,
   through the inspect calls of the proxy.
 - The socket proxy runs as `65534` with the group of the socket,
-  [`docker_gid`](configuration.md#host-preferences-holo-config). holo
+  [`docker_gid`](configuration.md#preferences). holo
   detects that group on a usual rootful host. If it cannot, Compose stops
   with `run holo config set docker_gid <gid>`.
 - The image tags are fixed. When a newer holo changes them, it also raises
