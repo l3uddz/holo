@@ -1,8 +1,8 @@
 # Backup and restore
 
-This page helps you back up a host, make sure that a backup is intact, and
-restore it on the same host or on a new host. For other terms, see
-[Words holo uses](README.md#words-holo-uses).
+This page helps you back up a host and make sure that a backup is intact.
+It also helps you restore a backup on the same host or on a new host. For
+other terms, see [Words holo uses](README.md#words-holo-uses).
 
 A backup run is one folder that `holo backup create` writes. It holds the
 configuration, the stacks, and the app data of the apps that it covers. An

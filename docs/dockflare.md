@@ -208,18 +208,18 @@ This token is not the token that you type into the Dockflare setup wizard.
    - Every Access application of the account and zone that covers the
      hostname is safe. holo stops if an application covers a path, uses
      another wildcard, is not self-hosted, or makes a path public. It also
-     stops if an application bypasses Access for preflight requests, lets a
-     WARP session count as a login, or admits anyone other than the given
-     emails.
+     stops if an application bypasses Access for preflight requests or lets
+     a WARP session count as a login. It stops if the application admits
+     anyone other than the given emails.
 2. holo logs its plan. If no Access application exists for
    `*.<public_domain>`, holo asks to create one that admits only the given
    emails. This wildcard application is the backstop. Cloudflare then asks
    for a login on every first-level subdomain of `public_domain` that has no
    Access application of its own, whatever Dockflare does. This changes
-   access for your other subdomains too: a subdomain without its own
-   application now asks for a login, while a route with its own application
-   (such as `public-default-bypass`) keeps it. A backstop that already
-   exists must admit only the given emails.
+   access for your other subdomains too. A subdomain without its own
+   application now asks for a login. A route with its own application (such
+   as `public-default-bypass`) keeps it. A backstop that already exists must
+   admit only the given emails.
 3. holo asks to write the route labels into `compose.local.yml` for the
    service and deploy the stack. The labels turn the route on and give
    Dockflare a policy that allows only the given emails, so the file holds
@@ -227,8 +227,8 @@ This token is not the token that you type into the Dockflare setup wizard.
    the file holds no address. Before it deploys, holo reads the resolved
    Compose configuration. It makes sure that the route labels are exact and
    that no other service routes to the UI. It also makes sure that port 5000
-   is published on `127.0.0.1` only, and that no container of another folder
-   uses the stack Compose project (see [Shared hosts](stacks.md#shared-hosts)).
+   is published on `127.0.0.1` only. No container of another folder can use
+   the stack Compose project (see [Shared hosts](stacks.md#shared-hosts)).
    If one does, holo names that folder, restores `compose.local.yml`, and
    starts nothing.
 4. holo deploys as `holo docker up` does. It then waits up to 3 minutes

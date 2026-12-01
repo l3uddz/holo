@@ -83,7 +83,7 @@ mise run dist    # release archive and SHA256SUMS in dist/
 
 To release a new version, set the new `version` under `[workspace.package]` in `Cargo.toml` in a pull request. After the pull request merges, tag that commit on `main` as `v<version>`. Then push the tag. [release.yml](.github/workflows/release.yml) makes sure that the tag matches the version and runs `mise run ci` and `mise run dist`. It then publishes the archive and `SHA256SUMS` as a GitHub Release.
 
-`holo update` rewrites a managed template file only when its template version is newer. When you change a file in `crates/holo-docker/src/templates/`, raise its version in `Template::version`. Also update the pinned hash in the `template_versions_match_their_text` test. That test fails with a message that reminds you. The new version must keep existing services working, including their data in `data_dir`, their `compose.local.yml` overrides, and the names that other services use to reach them.
+`holo update` rewrites a managed template file only when its template version is newer. When you change a file in `crates/holo-docker/src/templates/`, raise its version in `Template::version`. Also update the pinned hash in the `template_versions_match_their_text` test. That test fails with a message that reminds you. The new version must keep existing services working. Preserve their data in `data_dir`, their `compose.local.yml` overrides, and the names that other services use to reach them.
 
 See [AGENTS.md](AGENTS.md) for the architecture and contribution rules.
 

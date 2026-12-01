@@ -159,8 +159,8 @@ Then run `holo docker up <stack>` to apply the change.
 ## Managed template files
 
 A `compose.yml` that `--template` created is a managed template file. Its
-first line records the template, the template version, the service name, and
-the SHA-256 checksum (a value that detects edits) of the rest of the file:
+first line records the template, its version, the service name, and the
+SHA-256 checksum of the rest of the file. The checksum detects edits:
 
 ```text
 # holo-template: template=dockflare version=1 service=dockflare sha256=<64 hex digits>

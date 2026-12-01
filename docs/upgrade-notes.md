@@ -186,8 +186,8 @@ lists it among any other unused volumes. Remove only that one, with
 ## Local overrides
 
 holo loads any `compose.local.yml` in a service folder. Before you upgrade
-to a holo with local overrides, rename or remove any `compose.local.yml`
-that is not for holo, such as a file for local development.
+to a holo with local overrides, rename or remove any unrelated
+`compose.local.yml`, such as a local development file.
 
 ## The old image prune
 
