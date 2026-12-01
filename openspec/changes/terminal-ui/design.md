@@ -2,7 +2,7 @@
 
 ## Packaging
 
-The binary in `crates/holo` dispatches `tui` to `holo-tui`. The new crate uses Ratatui with its Crossterm backend. The workspace allows the Zlib license for a dependency of Ratatui.
+The binary in `crates/holo` dispatches `tui` to `holo-tui`. The new crate uses `ratatui` with its Crossterm backend. The workspace allows the Zlib license for a dependency of `ratatui`.
 
 ## Read path
 
@@ -16,7 +16,7 @@ The `refresh` module in `holo-tui` reloads the configuration and sends a view to
 
 The `state` module owns the selection, focus, and action state. A pure function maps key events to state changes and effects. The `screen` module draws the header, stack list, service table, output, and footer. It also draws the prompt and help. The `theme` module defines the ANSI styles and the plain styles.
 
-The UI checks stdin and stdout before opening the screen. It restores the terminal when it closes. Tests use Ratatui's in-memory backend and do not need a terminal or Docker.
+The UI checks stdin and stdout before opening the screen. It restores the terminal when it closes. Tests use the `ratatui` in-memory backend and do not need a terminal or Docker.
 
 ## Actions and output
 

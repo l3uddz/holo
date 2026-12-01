@@ -7,4 +7,4 @@
 - [x] 1.5 `refactor(log): expose the mark of a log line`. Share log mark detection with the UI.
 - [x] 1.6 `feat(tui): run holo commands from the UI`. Add actions, confirmation, interrupts, and output. Test keys, the runner, and output cleaning.
 - [x] 1.7 `feat(tui): add the help overlay`. List every key and close help with Escape.
-- [ ] 1.8 `docs(tui): describe the terminal UI`. Update README and AGENTS. Run `mise run ci` and `openspec validate --all --strict`.
+- [x] 1.8 `docs(tui): describe the terminal UI`. Update README and AGENTS. Run `mise run ci` and `openspec validate --all --strict`.

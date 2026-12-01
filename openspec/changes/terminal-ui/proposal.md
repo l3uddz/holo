@@ -21,4 +21,4 @@ The first version has one screen and acts on one stack at a time. Backup, restor
 
 ## Impact
 
-The main binary includes the `holo-tui` crate and Ratatui. The screen reads stack facts through `holo-docker` and runs existing holo commands.
+The main binary includes the `holo-tui` crate and `ratatui`. The screen reads stack facts through `holo-docker` and runs existing holo commands.
