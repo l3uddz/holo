@@ -185,6 +185,10 @@ pub(crate) fn sparse(meta: &Metadata) -> bool {
 }
 
 pub(crate) fn open_file(path: &Path) -> Result<File> {
+    open_file_as(path, path)
+}
+
+pub(crate) fn open_file_as(path: &Path, label: &Path) -> Result<File> {
     OpenOptions::new()
         .read(true)
         .custom_flags(
@@ -193,7 +197,7 @@ pub(crate) fn open_file(path: &Path) -> Result<File> {
                 .cast_signed(),
         )
         .open(path)
-        .with_context(|| format!("read {}", path.display()))
+        .with_context(|| format!("read {}", label.display()))
 }
 
 pub(crate) struct Mount {

@@ -19,8 +19,14 @@ use crate::proc;
 /// A backup or restore command stopped by a signal.
 #[derive(Debug)]
 pub struct Interrupted {
-    operation: &'static str,
+    operation: Operation,
     failure: Option<anyhow::Error>,
+}
+
+#[derive(Debug)]
+enum Operation {
+    Command(&'static str),
+    BackupUpload,
 }
 
 impl Interrupted {
@@ -29,11 +35,22 @@ impl Interrupted {
     pub fn failure(&self) -> Option<&anyhow::Error> {
         self.failure.as_ref()
     }
+
+    /// Whether the new run was written and only its upload or retention stopped.
+    #[must_use]
+    pub const fn after_backup(&self) -> bool {
+        matches!(self.operation, Operation::BackupUpload)
+    }
 }
 
 impl fmt::Display for Interrupted {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{} interrupted", self.operation)
+        match self.operation {
+            Operation::Command(operation) => write!(out, "{operation} interrupted"),
+            Operation::BackupUpload => {
+                out.write_str("upload interrupted; run holo backup upload to finish it")
+            }
+        }
     }
 }
 
@@ -102,6 +119,14 @@ impl Interrupt {
     }
 
     pub(crate) fn finish<T>(&self, operation: &'static str, result: Result<T>) -> Result<T> {
+        self.finish_operation(Operation::Command(operation), result)
+    }
+
+    pub(crate) fn finish_upload<T>(&self, result: Result<T>) -> Result<T> {
+        self.finish_operation(Operation::BackupUpload, result)
+    }
+
+    fn finish_operation<T>(&self, operation: Operation, result: Result<T>) -> Result<T> {
         if !self.cancelled() {
             return result;
         }

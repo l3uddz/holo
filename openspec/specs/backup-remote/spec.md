@@ -240,12 +240,12 @@ After the uploads, holo SHALL work out the window again from the runs that are u
 
 ### Requirement: Private and checked downloads
 
-holo SHALL download into a new folder `<run>.partial` that it creates with mode 0700, set every file to mode 0600, check the SHA-256 and the contents of each archive that the manifest marks complete, and only then rename the folder to `<run>`. When `<run>.partial` exists already, holo SHALL fail, name it, and say to remove it. A failed check SHALL leave the `.partial` folder and name the archive.
+holo SHALL download into a new folder `<run>.partial` with mode 0700 and set each file to mode 0600. If `<run>.partial` exists, holo SHALL fail, name it, and say to remove it. holo SHALL check the SHA-256 and contents of each complete archive and report its path inside the run. holo SHALL rename the folder to `<run>` only after all checks pass.
 
 #### Scenario: Damaged download
 
 - **WHEN** a downloaded archive does not match its SHA-256 in the manifest
-- **THEN** holo fails, names the archive, and leaves the folder as `<run>.partial`
+- **THEN** holo fails, reports the archive by its path inside the run, and leaves the folder as `<run>.partial`
 
 #### Scenario: Run with a failed app
 
@@ -271,6 +271,12 @@ On SIGINT, SIGTERM or SIGHUP, holo SHALL send the signal to rclone's process gro
 
 - **WHEN** the user presses Ctrl-C during `holo backup download`
 - **THEN** rclone stops, the folder stays `<run>.partial`, and holo exits with 130
+
+#### Scenario: Signal after a written backup
+
+- **GIVEN** `holo backup create` wrote its run and `backup_remote` is set
+- **WHEN** a signal stops the upload or retention
+- **THEN** holo warns `! upload interrupted; run holo backup upload to finish it` and exits with 130
 
 ### Requirement: rclone credentials
 

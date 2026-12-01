@@ -48,6 +48,7 @@ app.
 - holo reads the backup labels of each stack without changing the stack's
   generated Compose files.
 
+holo reports each finished app archive as `✓ archived <app> (<size>)`.
 A backup ends with `✓ backup run <time>`. If an app failed, holo warns
 `app <name> failed`, backs up the other apps, ends with
 `backup run <time> finished with failures`, and exits with 1.
@@ -169,7 +170,8 @@ holo restore 20261201T030000Z
 ```
 
 holo downloads the run to `backup_dir` and checks each archive that the
-manifest marks complete. It reports the download when the checks pass.
+manifest marks complete. The checks show paths inside the run, such as
+`apps/plex.tar.zst`. holo reports the download when the checks pass.
 If the download fails, holo leaves a `.partial` folder. Remove that folder
 before you download the same run again.
 
@@ -411,9 +413,12 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with
   the `btrfs` commands that holo prints. Then run the command again.
-- If holo warns `kept <n> local run(s) not on the remote`, uploads failed.
-  Read the warnings above it, fix the remote, and run `holo backup upload`.
-  holo keeps these runs so that it never deletes the only copy.
+- If holo warns that the remote is missing local runs, it also reports
+  how many runs it kept from deletion. Read the warnings above it.
+  When the remote works, run `holo backup upload`.
+- If holo warns `upload interrupted; run holo backup upload to finish it`,
+  the new backup is already on disk. Run `holo backup upload` to finish the
+  upload and apply retention.
 - If holo warns `cannot list backup remote`, check the remote with
   `rclone lsjson --stat <backup_remote>`. holo skips uploads and deletions
   until the listing works.

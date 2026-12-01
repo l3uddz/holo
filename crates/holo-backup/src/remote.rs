@@ -258,8 +258,16 @@ impl<'a> Remote<'a> {
         let upload_failed = self.upload_missing(base, &runs, &mut plan)?;
         let expiry_failed = self.expire(plan.expiries(keep))?;
         let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
-        let plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
-        let local_failed = run::delete_local_runs(base, &plan, self.interrupt)?;
+        let local_plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
+        let pending = plan.pending_count();
+        if pending > 0 {
+            let noun = if pending == 1 { "run" } else { "runs" };
+            warn!(
+                "The remote is missing {pending} local {noun}. Local retention kept {} from deletion. Run `holo backup upload` when the remote works.",
+                local_plan.kept_not_uploaded
+            );
+        }
+        let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt)?;
         Ok(upload_failed || expiry_failed || local_failed)
     }
 }
@@ -513,7 +521,7 @@ fn check_download(dir: &Path, name: &str) -> Result<()> {
         .iter()
         .filter(|archive| archive.status == Status::Complete);
     ensure!(
-        verify::archives_valid(dir, &manifest, completed),
+        verify::archives_valid(dir, &manifest, completed, Path::new("")),
         "download of {name} failed verification"
     );
     Ok(())

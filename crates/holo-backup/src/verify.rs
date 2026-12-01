@@ -30,9 +30,10 @@ pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
         } else {
             &run.modes
         };
+        let noun = if run.apps == 1 { "app" } else { "apps" };
         writeln!(
             stdout,
-            "{}  {}  {} apps  {}  {modes}",
+            "{}  {}  {} {noun}  {}  {modes}",
             run.name,
             run.state,
             run.apps,
@@ -86,7 +87,7 @@ pub(crate) fn run_dir(config: &Config, run: &str) -> Result<PathBuf> {
 pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
     let dir = run_dir(config, run)?;
     let manifest = Manifest::read(&dir)?;
-    let valid = archives_valid(&dir, &manifest, manifest.archives.iter());
+    let valid = archives_valid(&dir, &manifest, manifest.archives.iter(), &dir);
     Ok(ExitCode::from(u8::from(!valid)))
 }
 
@@ -94,22 +95,24 @@ pub(crate) fn archives_valid<'a>(
     dir: &Path,
     manifest: &Manifest,
     archives: impl Iterator<Item = &'a Archive>,
+    display_root: &Path,
 ) -> bool {
     let mut valid = true;
     for archive in archives {
-        let path = archive_path(dir, archive);
-        if let Err(err) = verify_archive(archive, &path, manifest) {
-            warn!("{}: {err:#}", path.display());
+        let relative = archive_path(Path::new(""), archive);
+        let label = display_root.join(&relative);
+        if let Err(err) = verify_archive(archive, &dir.join(relative), &label, manifest) {
+            warn!("{}: {err:#}", label.display());
             valid = false;
         } else {
-            done!("verified {}", path.display());
+            done!("verified {}", label.display());
         }
     }
     valid
 }
 
-fn verify_archive(archive: &Archive, path: &Path, manifest: &Manifest) -> Result<()> {
-    let file = checked_file(archive, path)?;
+fn verify_archive(archive: &Archive, path: &Path, label: &Path, manifest: &Manifest) -> Result<()> {
+    let file = checked_file_as(archive, path, label)?;
     if archive.kind == Kind::Config {
         return config_archive::verify(file, manifest.stacks.len());
     }
@@ -134,21 +137,25 @@ pub(crate) fn archive_path(dir: &Path, archive: &Archive) -> PathBuf {
 }
 
 pub(crate) fn checked_file(archive: &Archive, path: &Path) -> Result<File> {
+    checked_file_as(archive, path, path)
+}
+
+fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File> {
     ensure!(
         archive.status == Status::Complete,
         "archive failed in this run"
     );
-    let mut file = walk::open_file(path)?;
+    let mut file = walk::open_file_as(path, label)?;
     ensure!(
         file.metadata()?.is_file(),
         "{} is not a regular archive file",
-        path.display()
+        label.display()
     );
     let (hash, size) = helper::hash_copy(&mut file, io::sink())?;
     ensure!(
         Some(&hash) == archive.sha256.as_ref() && size == archive.size,
         "SHA-256 or size mismatch in {}",
-        path.display()
+        label.display()
     );
     file.rewind()?;
     Ok(file)

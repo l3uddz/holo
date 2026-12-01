@@ -37,8 +37,15 @@ pub(crate) fn create(
         return preview(config, version, &base, plan, &host, live);
     }
     let interrupt = Interrupt::new(config)?;
-    let result = execute(config, version, &base, plan, &host, live, &interrupt);
-    interrupt.finish("backup", result)
+    let (manifest, failed) = write_run(config, version, &base, plan, &host, live, &interrupt)
+        .or_else(|err| interrupt.finish("backup", Err(err)))?;
+    let status = |retention_failed| ExitCode::from(u8::from(failed || retention_failed));
+    if config.get(Key::BackupRemote).is_some() {
+        let maintenance = remote::maintain(config, &base, &manifest.host, &interrupt);
+        return interrupt.finish_upload(maintenance.map(status));
+    }
+    let retention = retain_local(config, &base, &manifest.host, &interrupt);
+    interrupt.finish("backup", retention.map(status))
 }
 
 pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
@@ -51,7 +58,7 @@ pub(crate) fn prepare(config: &Config, dry_run: bool) -> Result<Host> {
     Ok(host)
 }
 
-fn execute(
+fn write_run(
     config: &Config,
     version: &str,
     base: &Path,
@@ -59,7 +66,7 @@ fn execute(
     host: &Host,
     live: bool,
     interrupt: &Interrupt,
-) -> Result<ExitCode> {
+) -> Result<(Manifest, bool)> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     interrupt.check()?;
@@ -94,15 +101,14 @@ fn execute(
     } else {
         done!("backup run {}", manifest.time);
     }
-    let retention_failed = if config.get(Key::BackupRemote).is_some() {
-        remote::maintain(config, base, &manifest.host, interrupt)?
-    } else {
-        let local = read_local_runs(base)?;
-        let keep = keep_count(config, Key::BackupKeepLocal)?;
-        let plan = retention::local_plan(&local, &manifest.host, keep, None);
-        delete_local_runs(base, &plan, interrupt)?
-    };
-    Ok(ExitCode::from(u8::from(failed || retention_failed)))
+    Ok((manifest, failed))
+}
+
+fn retain_local(config: &Config, base: &Path, host: &str, interrupt: &Interrupt) -> Result<bool> {
+    let local = read_local_runs(base)?;
+    let keep = keep_count(config, Key::BackupKeepLocal)?;
+    let plan = retention::local_plan(&local, host, keep, None);
+    delete_local_runs(base, &plan, interrupt)
 }
 
 pub(crate) fn keep_count(config: &Config, key: Key) -> Result<usize> {
@@ -155,12 +161,6 @@ pub(crate) fn delete_local_runs(
 ) -> Result<bool> {
     for (name, host) in &plan.other_hosts {
         note!("keeping run {name}: it belongs to the host {host}");
-    }
-    if plan.kept_not_uploaded > 0 {
-        warn!(
-            "kept {} local run(s) not on the remote. Run holo backup upload",
-            plan.kept_not_uploaded
-        );
     }
     let mut failed = false;
     for name in &plan.delete {
@@ -516,7 +516,7 @@ fn archive(
             archive.bytes_read = result.stats.bytes_read;
             archive.files = result.stats.files;
             archive.warnings = result.stats.warnings;
-            done!("archived {} ({} bytes)", app.name, archive.size);
+            done!("archived {} ({})", app.name, size(archive.size));
         }
         Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
     }

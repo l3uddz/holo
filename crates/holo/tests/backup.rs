@@ -124,6 +124,15 @@ missing_directory() {
     exit 3
 }
 
+block_if_requested() {
+    if [ "${FAKE_RCLONE_BLOCK-}" = "$operation" ]; then
+        trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
+        sleep 60 &
+        touch "$FAKE_ROOT/rclone-ready"
+        wait "$!"
+    fi
+}
+
 path() {
     case "$1" in
         copy:*) printf '%s/%s\n' "$FAKE_ROOT/remote" "${1#copy:}" ;;
@@ -198,12 +207,7 @@ print(json.dumps([
                 ;;
         esac
         mkdir -p "$target"
-        if [ "${FAKE_RCLONE_BLOCK-}" = 1 ]; then
-            trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
-            sleep 60 &
-            touch "$FAKE_ROOT/rclone-ready"
-            wait "$!"
-        fi
+        block_if_requested
         transfer_files
         case "${FAKE_RCLONE_DAMAGE-}" in
             size) truncate -s 1 "$target/holo.tar.zst" ;;
@@ -223,7 +227,7 @@ print(json.dumps([
         target=$(path "$2")
         if within_max_size "$source"; then cp -- "$source" "$target"; fi
         ;;
-    deletefile) rm -- "$(path "$1")" ;;
+    deletefile) block_if_requested; rm -- "$(path "$1")" ;;
     purge) rm -r -- "$(path "$1")" ;;
     *) exit 2 ;;
 esac
@@ -1280,8 +1284,8 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
         "20260103T000000Z.partial  incomplete  0 apps  1.5 KiB  -"
     );
     for (line, expected) in lines[1..].iter().zip([
-        "20260102T000000Z  complete  1 apps  ",
-        "20260101T000000Z  failed: 1  1 apps  ",
+        "20260102T000000Z  complete  1 app  ",
+        "20260101T000000Z  failed: 1  1 app  ",
     ]) {
         assert!(line.starts_with(expected), "{line}");
         assert!(!line.contains("bytes"), "{line}");
@@ -1530,7 +1534,10 @@ fn a_later_create_catches_up_failed_uploads_oldest_first() {
             "rclone copy failed (exit status: 1): fake copy failed",
         ))
         .stderr(predicate::str::contains("first copy attempt failed").not())
-        .stderr(predicate::str::contains("copy retries finished").not());
+        .stderr(predicate::str::contains("copy retries finished").not())
+        .stderr(predicate::str::contains(
+            "The remote is missing 1 local run. Local retention kept 0 from deletion.",
+        ));
     fx.move_latest_run(FIRST_RUN);
     let output = fx.remote_create().output().unwrap();
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1601,13 +1608,40 @@ fn a_failed_upload_keeps_an_older_candidate_and_later_uploads_continue() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "kept 1 local run(s) not on the remote",
+            "The remote is missing 1 local run. Local retention kept 1 from deletion.",
         ))
-        .stderr(predicate::str::contains("Run holo backup upload"))
+        .stderr(predicate::str::contains(
+            "Run `holo backup upload` when the remote works.",
+        ))
         .stderr(predicate::str::contains("✓ uploaded "));
     assert!(old.is_dir());
     assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
     assert_eq!(fs::read_dir(fx.remote_host("host")).unwrap().count(), 1);
+}
+
+#[test]
+fn failed_uploads_count_all_pending_runs_in_the_window() {
+    let fx = Fixture::with_rclone();
+    let expired = fx.seed_run("19991231T000000Z");
+    let pending = [FIRST_RUN, SECOND_RUN, THIRD_RUN].map(|name| fx.seed_run(name));
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "2")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "3")
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "The remote is missing 3 local runs. Local retention kept 1 from deletion.",
+        ));
+
+    assert!(!expired.exists());
+    assert!(
+        pending
+            .iter()
+            .all(|run| run.join("manifest.toml").is_file())
+    );
 }
 
 #[test]
@@ -1812,36 +1846,46 @@ fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folde
 }
 
 #[test]
-fn term_during_upload_reaps_rclone_and_leaves_local_and_remote_runs_alone() {
-    let fx = Fixture::with_rclone();
-    fx.seed_run(FIRST_RUN);
-    let remote = fx.move_to_remote(FIRST_RUN, "host");
-    let local = fx.seed_run(SECOND_RUN);
-    let child = fx
-        .remote_create()
-        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
-        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
-        .env("FAKE_RCLONE_BLOCK", "1")
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    terminate_rclone(&fx, child);
+fn term_after_the_run_is_written_warns_and_stops_upload_or_retention() {
+    for operation in ["copy", "deletefile"] {
+        let fx = Fixture::with_rclone();
+        fx.seed_run(FIRST_RUN);
+        let remote = fx.move_to_remote(FIRST_RUN, "host");
+        let local = fx.seed_run(SECOND_RUN);
+        let child = fx
+            .remote_create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+            .env("FAKE_RCLONE_BLOCK", operation)
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        terminate_rclone(&fx, child)
+            .stderr(predicate::str::contains("✓ backup run "))
+            .stderr(predicate::str::contains(
+                "! upload interrupted; run holo backup upload to finish it",
+            ))
+            .stderr(predicate::str::contains("· backup interrupted").not());
 
-    assert!(remote.join("manifest.toml").is_file());
-    assert!(local.join("manifest.toml").is_file());
-    assert!(!fx.rclone_log().contains("copyto "));
-    assert!(!fx.rclone_log().contains("deletefile "));
+        assert!(remote.join("manifest.toml").is_file());
+        assert!(local.join("manifest.toml").is_file());
+        let log = fx.rclone_log();
+        assert_eq!(log.contains("copyto "), operation == "deletefile");
+        assert_eq!(log.contains("deletefile "), operation == "deletefile");
+        assert!(!log.contains("purge "));
+    }
 }
 
-fn terminate_rclone(fx: &Fixture, child: std::process::Child) {
+fn terminate_rclone(fx: &Fixture, child: std::process::Child) -> assert_cmd::assert::Assert {
     wait_for(&fx.path("rclone-ready"));
     rustix::process::kill_process(
         rustix::process::Pid::from_child(&child),
         rustix::process::Signal::TERM,
     )
     .unwrap();
-    child.wait_with_output().unwrap().assert().code(130);
+    let interrupted = child.wait_with_output().unwrap().assert().code(130);
     assert!(fx.path("rclone-terminated").is_file());
+    interrupted
 }
 
 #[test]
@@ -2004,6 +2048,9 @@ fn an_older_download_is_private_and_can_be_restored() {
         .args(["backup", "download", FIRST_RUN])
         .assert()
         .success()
+        .stderr(predicate::str::contains("✓ verified holo.tar.zst"))
+        .stderr(predicate::str::contains("✓ verified apps/alpha.tar.zst"))
+        .stderr(predicate::str::contains(".partial").not())
         .stderr(predicate::str::contains(format!(
             "✓ downloaded {FIRST_RUN}"
         )));
@@ -2075,8 +2122,10 @@ fn a_damaged_download_stays_partial_and_reports_the_archive() {
         .env("FAKE_RCLONE_DAMAGE", "hash")
         .assert()
         .code(1)
-        .stderr(predicate::str::contains("SHA-256 or size mismatch"))
-        .stderr(predicate::str::contains("holo.tar.zst"));
+        .stderr(predicate::str::contains(
+            "! holo.tar.zst: SHA-256 or size mismatch",
+        ))
+        .stderr(predicate::str::contains(".partial").not());
     let local = fx.run();
     assert_eq!(
         local.file_name().unwrap().to_str().unwrap(),
@@ -2143,11 +2192,11 @@ fn term_during_download_leaves_only_a_private_partial_run() {
     let child = fx
         .remote()
         .args(["backup", "download", FIRST_RUN])
-        .env("FAKE_RCLONE_BLOCK", "1")
+        .env("FAKE_RCLONE_BLOCK", "copy")
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    terminate_rclone(&fx, child);
+    terminate_rclone(&fx, child).stderr(predicate::str::contains("· backup download interrupted"));
 
     let local = fx.run();
     assert_eq!(
@@ -3585,10 +3634,14 @@ fn backup_of_one_address_archives_only_that_app() {
     let fx = Fixture::new();
     fx.app("alpha");
     fx.app("beta");
-    fx.create().arg("media/alpha").assert().success();
+    let created = fx.create().arg("media/alpha").assert().success();
     let run = fx.run();
     assert!(run.join("holo.tar.zst").is_file());
-    assert!(run.join("apps/alpha.tar.zst").is_file());
+    let bytes = fs::metadata(run.join("apps/alpha.tar.zst")).unwrap().len();
+    created.stderr(predicate::str::contains(format!(
+        "✓ archived alpha ({})",
+        holo_backup::overview::size(bytes)
+    )));
     assert!(!run.join("apps/beta.tar.zst").exists());
 }
 

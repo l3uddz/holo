@@ -80,7 +80,11 @@ fn main() -> ExitCode {
             if let Some(failure) = interrupted.failure() {
                 error!("{failure:#}");
             }
-            holo_log::note!("{interrupted}");
+            if interrupted.after_backup() {
+                tracing::warn!("{interrupted}");
+            } else {
+                holo_log::note!("{interrupted}");
+            }
             return ExitCode::from(130);
         }
         error!("{err:#}");

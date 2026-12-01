@@ -334,6 +334,11 @@ An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL star
 - **WHEN** holo backs up `ss`
 - **THEN** the archive holds the file with owner 0 and mode 0600
 
+#### Scenario: App archive written
+
+- **WHEN** holo finishes an app archive
+- **THEN** it logs `✓ archived <app> (<size>)` with the size in the units of `holo backup ls`
+
 ### Requirement: Failed apps
 
 When one app fails, holo SHALL delete its partial archive, go on with the others, record the app as failed with its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app. When the disk of `backup_dir` is full, holo SHALL end the run at once, clean up, keep the folder `.partial`, and exit with 1.
@@ -377,7 +382,7 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 
 ### Requirement: List runs
 
-`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the size and the modes. The size of a finished run SHALL be the sum of its archives, and that of an interrupted run the sum of the files in its folder. Sizes SHALL use binary units with one decimal, such as `1.5 GiB`, or bytes below 1 KiB, such as `512 B`.
+`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the size and the modes. The app count SHALL read `1 app` or `<n> apps`. A finished run's size SHALL be the sum of its archives. An interrupted run's size SHALL be the sum of the files in its folder. Sizes SHALL use binary units with one decimal, such as `1.5 GiB`, or bytes below 1 KiB, such as `512 B`.
 
 #### Scenario: Runs listed
 
@@ -513,13 +518,13 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 
 ### Requirement: Runs that are not on the remote stay
 
-While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only when it is uploaded, or when it is outside the remote window. It SHALL keep every other such run, warn once with their number, and say to run `holo backup upload`. When the remote listing failed, holo SHALL delete no local run. Local retention SHALL never delete a run whose manifest names another host, and SHALL note each such run once.
+While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only if it is uploaded or outside the remote window. If the host listing fails, holo SHALL delete no local run. Local retention SHALL keep and note each run whose manifest names another host. If finished local runs of this host in the remote window still need upload, holo SHALL warn once with that count and how many retention kept.
 
 #### Scenario: Upload failed
 
 - **GIVEN** `backup_keep_local` is `2`, `backup_remote` set, and the upload of `20261201T030000Z` failed earlier
 - **WHEN** a later `holo backup create` cannot upload it either
-- **THEN** holo keeps `20261201T030000Z`, and warns that it kept a run that is not on the remote
+- **THEN** holo keeps `20261201T030000Z`, reports the pending upload count and the count kept from deletion, and ends the warning with “Run `holo backup upload` when the remote works.”
 
 #### Scenario: Old interrupted run with a remote
 
