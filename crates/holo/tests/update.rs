@@ -452,7 +452,8 @@ fn a_newer_release_replaces_holo() {
         )))
         .stderr(predicate::str::contains(
             "running the new holo 99.0.0 to finish the update",
-        ));
+        ))
+        .stderr(predicate::str::contains("· no plugins are installed\n").not());
     Command::new(&holo).assert().success().stdout("new holo\n");
     assert_eq!(
         fs::metadata(&holo).unwrap().permissions().mode() & 0o777,
@@ -469,13 +470,48 @@ fn an_equal_release_changes_nothing() {
         .arg("update")
         .assert()
         .success()
-        .stderr(predicate::str::contains(format!(
-            "holo {VERSION} is up to date"
-        )));
+        .stdout("")
+        .stderr(format!(
+            "· holo {VERSION} is up to date\n· no plugins are installed\n"
+        ));
     assert_eq!(
         fx.github.api.paths(),
         ["/repos/l3uddz/holo/releases/latest"]
     );
+}
+
+#[test]
+fn an_empty_plugins_directory_reports_no_plugins() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    fs::create_dir_all(fx.plugins()).unwrap();
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(format!(
+            "· holo {VERSION} is up to date\n· no plugins are installed\n"
+        ));
+}
+
+#[test]
+fn an_installed_plugin_reports_its_status() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    fx.plugin("health", "example/holo-health", "1.2.3");
+    fx.github.api.route(
+        "/repos/example/holo-health/releases/latest",
+        Reply::ok(r#"{"tag_name":"v1.2.3","assets":[]}"#),
+    );
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(format!(
+            "· holo {VERSION} is up to date\n· health 1.2.3 is up to date\n"
+        ));
 }
 
 #[test]
@@ -486,7 +522,8 @@ fn check_reports_and_downloads_nothing() {
         .args(["update", "--check"])
         .assert()
         .success()
-        .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+        .stdout(format!("holo  {VERSION}  -> 99.0.0\n"))
+        .stderr("· no plugins are installed\n");
     assert_eq!(
         fx.github.api.paths(),
         ["/repos/l3uddz/holo/releases/latest"]
@@ -1529,9 +1566,14 @@ fn a_resumed_update_skips_holo_and_updates_templates() {
         .env("HOLO_UPDATE_HANDOFF", VERSION)
         .assert()
         .success()
-        .stderr(predicate::str::contains(format!(
-            "holo {VERSION} is installed; finishing the update"
-        )));
+        .stderr(
+            predicate::str::contains(format!(
+                "· holo {VERSION} is installed; finishing the update\n\
+                 · no plugins are installed\n\
+                 ✓ updated the dockflare template of main/dockflare from 0 to "
+            ))
+            .and(predicate::str::contains("· no plugins are installed\n").count(1)),
+        );
     assert_eq!(fx.github.api.paths(), Vec::<String>::new());
     assert!(is_current(&root.join("dockflare/compose.yml"), "dockflare"));
     assert_eq!(fs::read(&holo).unwrap(), original());

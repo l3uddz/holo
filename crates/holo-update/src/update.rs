@@ -154,10 +154,15 @@ fn resume(installed: Version, expected: &OsStr) -> Result<()> {
 fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> Result<bool> {
     let Some(dir) = plugins::dir(|name| std::env::var_os(name)) else {
         debug!("no plugins directory, so no plugins to update");
+        note!("{}", plugins::NO_PLUGINS);
         return Ok(false);
     };
+    let plugins = plugins::list(&dir)?;
+    if plugins.is_empty() {
+        note!("{}", plugins::NO_PLUGINS);
+    }
     let mut failed = false;
-    for (name, state) in plugins::list(&dir)? {
+    for (name, state) in plugins {
         let version = match &state {
             State::Installed(installed) => installed.version.to_string(),
             State::Broken(_) => String::new(),

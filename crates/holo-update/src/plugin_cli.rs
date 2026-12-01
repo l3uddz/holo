@@ -87,7 +87,8 @@ fn place(dir: &Path, name: &str, binary: &[u8], installed: &Installed) -> Result
 pub(crate) fn ls() -> Result<()> {
     let plugins = plugins::list(&plugins::require_dir()?)?;
     if plugins.is_empty() {
-        note!("no plugins are installed; add one with `holo plugin add <name> <owner/repo>`");
+        let message = plugins::NO_PLUGINS;
+        note!("{message}; add one with `holo plugin add <name> <owner/repo>`");
         return Ok(());
     }
     let rows: Vec<Vec<String>> = plugins

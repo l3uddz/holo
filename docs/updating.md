@@ -17,13 +17,16 @@ holo update --force   # also rewrite template files that were edited by hand
 installed with `holo plugin add`, in name order. Then it updates the
 [managed template files](services.md#managed-template-files).
 
+If you have no managed plugins, both `holo update` and `holo update --check`
+show `· no plugins are installed` on stderr before the template step.
+
 Install holo into a folder that your user can write to, such as
 `~/.local/bin`, so that `holo update` can replace it.
 
 ## See what an update changes: `--check`
 
-`holo update --check` changes nothing. It prints one line for holo, one for
-each plugin, and one for each managed template file:
+`holo update --check` changes nothing. Its table on stdout has one row for
+holo, one for each plugin, and one for each managed template file.
 
 ```text
 holo             0.1.0        up to date
