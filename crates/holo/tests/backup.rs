@@ -182,6 +182,25 @@ impl Fixture {
         runs[0].clone()
     }
 
+    fn seed_run(&self, name: &str) -> PathBuf {
+        self.create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+            .assert()
+            .success();
+        self.move_latest_run(name)
+    }
+
+    fn move_latest_run(&self, name: &str) -> PathBuf {
+        let latest = fs::read_dir(self.path("backups"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .max()
+            .unwrap();
+        let old = self.path("backups").join(name);
+        fs::rename(latest, &old).unwrap();
+        old
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(self.path("docker.log")).unwrap()
     }
@@ -1014,6 +1033,101 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
     ]) {
         assert!(line.starts_with(expected), "{line}");
     }
+}
+
+#[test]
+fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let old = fx.seed_run("20000102T000000Z");
+    let recent = fx.seed_run("20000103T000000Z");
+    let partial = "20000101T000000Z.partial";
+    fx.write(&format!("backups/{partial}/archive"), "unfinished");
+    fx.write("backups/keep-me/file", "personal");
+    fx.write("backups/notes.txt", "personal");
+    let link = fx.path("backups/20000101T000000Z");
+    std::os::unix::fs::symlink(fx.path("backups/keep-me"), &link).unwrap();
+
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· removed run 20000102T000000Z"))
+        .stderr(predicate::str::contains(format!("· removed run {partial}")));
+    assert!(!old.exists());
+    assert!(!fx.path("backups").join(partial).exists());
+    assert!(recent.join("manifest.toml").is_file());
+    assert!(link.is_symlink());
+    assert!(fx.path("backups/keep-me/file").is_file());
+    assert!(fx.path("backups/notes.txt").is_file());
+}
+
+#[test]
+fn failed_runs_never_push_a_healthy_run_out() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let healthy = fx.seed_run("20000101T000000Z");
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    let failed = fx.move_latest_run("20000102T000000Z");
+
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    assert!(healthy.join("manifest.toml").is_file());
+    assert!(failed.join("manifest.toml").is_file());
+}
+
+#[test]
+fn dry_run_reports_what_retention_would_remove_after_a_healthy_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let first = fx.seed_run("20000101T000000Z");
+    let second = fx.seed_run("20000102T000000Z");
+    let third = fx.seed_run("20000103T000000Z");
+
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "would remove run 20000101T000000Z",
+        ))
+        .stderr(predicate::str::contains(
+            "would remove run 20000102T000000Z",
+        ))
+        .stderr(predicate::str::contains("would remove run 20000103T000000Z").not());
+    for dir in [first, second, third] {
+        assert!(dir.join("manifest.toml").is_file());
+    }
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 3);
+}
+
+#[test]
+fn failed_retention_returns_one_and_still_removes_other_old_runs() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        // Root can remove files inside an unwritable directory.
+        return;
+    }
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let removable = fx.seed_run("20000101T000000Z");
+    let protected = fx.seed_run("20000102T000000Z");
+    let apps = protected.join("apps");
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = fx
+        .create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+
+    output
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("✓ backup run "))
+        .stderr(predicate::str::contains(
+            "cannot remove run 20000102T000000Z",
+        ))
+        .stderr(predicate::str::contains("· removed run 20000101T000000Z"));
+    assert!(protected.exists());
+    assert!(!removable.exists());
 }
 
 #[test]

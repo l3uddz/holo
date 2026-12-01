@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
-use holo_config::{BackupLock, Config};
+use holo_config::{BackupLock, Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::warn;
 
@@ -13,6 +13,7 @@ use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
+use crate::retention::{self, LocalPlan, LocalRun};
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
@@ -57,7 +58,7 @@ fn execute(
     live: bool,
     interrupt: &Interrupt,
 ) -> Result<ExitCode> {
-    let mut manifest = Manifest::new(config, version, manifest::now()?);
+    let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     interrupt.check()?;
     manifest::create_backup_dir(base)?;
@@ -84,19 +85,86 @@ fn execute(
         }
     });
     interrupt.check()?;
-    let failed = delete_failed
-        || manifest
-            .archives
-            .iter()
-            .any(|archive| archive.status == Status::Failed);
+    let failed = delete_failed || !manifest.healthy();
     run.finish(&manifest)?;
     if failed {
         warn!("backup run {} finished with failures", manifest.time);
-        Ok(ExitCode::FAILURE)
     } else {
         done!("backup run {}", manifest.time);
-        Ok(ExitCode::SUCCESS)
     }
+    let local = read_local_runs(base)?;
+    let keep = keep_count(config, Key::BackupKeepLocal)?;
+    let plan = retention::local_plan(&local, &manifest.host, keep, None);
+    let retention_failed = delete_local_runs(base, &plan, interrupt)?;
+    Ok(ExitCode::from(u8::from(failed || retention_failed)))
+}
+
+pub(crate) fn keep_count(config: &Config, key: Key) -> Result<usize> {
+    config
+        .get(key)
+        .with_context(|| format!("{} is not set", key.name()))?
+        .parse()
+        .with_context(|| format!("read {}", key.name()))
+}
+
+pub(crate) fn read_local_runs(base: &Path) -> Result<Vec<LocalRun>> {
+    verify::runs(base)?
+        .into_iter()
+        .map(|(name, path)| read_local_run(name, &path))
+        .collect()
+}
+
+fn read_local_run(name: String, path: &Path) -> Result<LocalRun> {
+    match Manifest::read(path) {
+        Ok(manifest) => Ok(LocalRun {
+            healthy: manifest.healthy(),
+            host: Some(manifest.host),
+            name,
+        }),
+        Err(err)
+            if name.ends_with(".partial")
+                && err
+                    .downcast_ref::<std::io::Error>()
+                    .is_none_or(|io| io.kind() == ErrorKind::NotFound) =>
+        {
+            // A run interrupted while writing the manifest can have a
+            // missing or truncated file.
+            Ok(LocalRun {
+                name,
+                host: None,
+                healthy: false,
+            })
+        }
+        Err(err) => Err(err).with_context(|| format!("read run {name} for retention")),
+    }
+}
+
+pub(crate) fn delete_local_runs(
+    base: &Path,
+    plan: &LocalPlan<'_>,
+    interrupt: &Interrupt,
+) -> Result<bool> {
+    for (name, host) in &plan.other_hosts {
+        note!("keeping run {name}: it belongs to the host {host}");
+    }
+    if plan.kept_not_uploaded > 0 {
+        warn!(
+            "kept {} local run(s) not on the remote. Run holo backup upload",
+            plan.kept_not_uploaded
+        );
+    }
+    let mut failed = false;
+    for name in &plan.delete {
+        interrupt.check()?;
+        match fs::remove_dir_all(base.join(name)) {
+            Ok(()) => note!("removed run {name}"),
+            Err(err) => {
+                warn!("cannot remove run {name}: {err}");
+                failed = true;
+            }
+        }
+    }
+    Ok(failed)
 }
 
 fn take_snapshot(host: &Host, live: bool, no_apps: bool, time: &str) -> Option<Snapshot> {
@@ -313,7 +381,7 @@ fn preview(
     host: &Host,
     live: bool,
 ) -> Result<ExitCode> {
-    let mut manifest = Manifest::new(config, version, manifest::now()?);
+    let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     let snapshot = preview_mode(host, live);
     note_free_space(base)?;
@@ -347,7 +415,25 @@ fn preview(
             report_kept(&selection.kept);
         }
     }
+    preview_retention(config, base, &manifest)?;
     Ok(preview_status(&manifest))
+}
+
+fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Result<()> {
+    let mut local = read_local_runs(base)?;
+    if !local.iter().any(|run| run.name == manifest.time) {
+        local.push(LocalRun {
+            name: manifest.time.clone(),
+            host: Some(manifest.host.clone()),
+            healthy: true,
+        });
+    }
+    let keep = keep_count(config, Key::BackupKeepLocal)?;
+    let plan = retention::local_plan(&local, &manifest.host, keep, None);
+    for name in plan.delete {
+        note!("would remove run {name}");
+    }
+    Ok(())
 }
 
 fn note_free_space(base: &Path) -> Result<()> {

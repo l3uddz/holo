@@ -60,7 +60,7 @@ fn configured_dir(config: &Config) -> Result<PathBuf> {
         .context("set backup_dir with `holo config set backup_dir <path>`")
 }
 
-fn runs(base: &Path) -> Result<Vec<(String, PathBuf)>> {
+pub(crate) fn runs(base: &Path) -> Result<Vec<(String, PathBuf)>> {
     let entries = match fs::read_dir(base) {
         Ok(entries) => entries,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),

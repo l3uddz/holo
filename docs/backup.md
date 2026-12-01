@@ -77,13 +77,34 @@ folder of the configuration file.
 Run folders use mode 0700, and their files use mode 0600. Keep copies
 private, because they contain secrets.
 
-`holo backup ls` shows the runs. holo never deletes a run. To free space,
-remove the run folders that you do not want. holo keeps an interrupted run
-with a `.partial` suffix. `latest` selects the newest finished run, which
-can contain failed apps.
+`holo backup ls` shows the runs. An interrupted run has a `.partial`
+suffix. `latest` selects the newest finished run, which can contain failed
+apps.
 
 `holo backup verify` compares the hash of each archive with the manifest,
 and reads every archive to its end.
+
+## Keep the newest runs
+
+After it writes a run, holo keeps the two newest healthy runs by default.
+A healthy run has every archive marked complete in its manifest. A run
+of one app counts the same as a full run.
+
+To keep more healthy runs on this host, set `backup_keep_local`.
+
+```sh
+holo config set backup_keep_local 5
+```
+
+holo keeps all runs and `.partial` folders newer than the oldest healthy
+run it keeps. It removes older run folders and reports each removal. If
+there are fewer healthy runs than the count you set, holo keeps all of them.
+If a removal fails, holo warns and exits with 1 after trying the other
+removals.
+
+Use `holo backup create --dry-run` to see which folders a healthy new run
+would remove. If you no longer need a run whose manifest names another host,
+remove its folder by hand. holo keeps it and reports its host.
 
 ## Backup modes
 

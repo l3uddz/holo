@@ -73,7 +73,7 @@ pub(crate) enum Status {
 }
 
 impl Manifest {
-    pub(crate) fn new(config: &Config, version: &str, time: String) -> Self {
+    pub(crate) fn new(config: &Config, version: &str, time: String) -> Result<Self> {
         let stacks_dir = config.stacks_dir();
         let stacks = config
             .stacks()
@@ -88,22 +88,13 @@ impl Manifest {
                 labels_unread: false,
             })
             .collect();
-        let host = config.get(Key::Hostname).map_or_else(
-            || {
-                fs::read_to_string("/proc/sys/kernel/hostname")
-                    .unwrap_or_default()
-                    .trim()
-                    .to_owned()
-            },
-            str::to_owned,
-        );
         let uid = owner(config, Key::Uid, rustix::process::geteuid().as_raw());
         let gid = owner(config, Key::Gid, rustix::process::getegid().as_raw());
-        Self {
+        Ok(Self {
             format: 1,
             version: version.to_owned(),
             time,
-            host,
+            host: host_name(config)?,
             data_dir: config.data_dir(),
             stacks_dir,
             default_stacks_dir: config.source(Key::StacksDir) == Some(Source::Default),
@@ -111,7 +102,13 @@ impl Manifest {
             gid,
             stacks,
             archives: Vec::new(),
-        }
+        })
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        self.archives
+            .iter()
+            .all(|archive| archive.status == Status::Complete)
     }
 
     fn validate(&self) -> Result<()> {
@@ -165,6 +162,26 @@ impl Manifest {
         manifest.validate()?;
         Ok(manifest)
     }
+}
+
+pub(crate) fn host_name(config: &Config) -> Result<String> {
+    let host = match config.get(Key::Hostname) {
+        Some(host) => host.to_owned(),
+        None => fs::read_to_string("/proc/sys/kernel/hostname")
+            .context("read the host name. Set the hostname preference")?
+            .trim()
+            .to_owned(),
+    };
+    check_host_name(&host)?;
+    Ok(host)
+}
+
+pub(crate) fn check_host_name(host: &str) -> Result<()> {
+    ensure!(
+        !host.is_empty() && !matches!(host, "." | "..") && !host.contains(['/', '\0']),
+        "the host name must be one path component. Set the hostname preference"
+    );
+    Ok(())
 }
 
 fn owner(config: &Config, key: Key, fallback: u32) -> u32 {
@@ -397,7 +414,7 @@ mod tests {
     fn reads_its_own_manifest_and_refuses_future_and_unsafe_names() {
         let dir = tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0));
+        let mut manifest = Manifest::new(&config, "1.0.0", timestamp(0)).unwrap();
         let path = dir.path().join("manifest.toml");
         fs::write(&path, toml::to_string(&manifest).unwrap()).unwrap();
         assert_eq!(Manifest::read(dir.path()).unwrap().time, manifest.time);

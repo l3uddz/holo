@@ -967,7 +967,7 @@ mod tests {
             })
             .unwrap()
         };
-        let mut manifest = Manifest::new(&load(), "0.10.0", "20260301T000000Z".to_owned());
+        let mut manifest = Manifest::new(&load(), "0.10.0", "20260301T000000Z".to_owned()).unwrap();
         manifest.default_stacks_dir = true;
         manifest.stacks.push(manifest::Stack {
             name: "media".to_owned(),

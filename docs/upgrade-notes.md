@@ -5,6 +5,20 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Backup retention
+
+The next `holo backup create` removes runs older than the two newest healthy
+runs by default. If you want to keep more, set `backup_keep_local` before
+you create a backup. This example keeps ten healthy runs.
+
+```sh
+holo config set backup_keep_local 10
+```
+
+If you return to an older version of holo, unset `backup_keep_local` and
+`backup_keep_remote` first. Older versions reject these keys in the
+configuration file.
+
 ## Hidden Compose files
 
 The Compose files that holo generates in each stack now start with a dot.

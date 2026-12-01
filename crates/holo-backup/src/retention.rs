@@ -56,12 +56,14 @@ pub(crate) fn local_plan<'a>(
 }
 
 pub(crate) struct RemotePlan<'a> {
+    #[allow(dead_code, reason = "used by the remote upload step in task 3.2")]
     pub uploads: Vec<&'a LocalRun>,
     pub uploaded: BTreeMap<String, bool>,
     oldest: Option<String>,
 }
 
 impl<'a> RemotePlan<'a> {
+    #[allow(dead_code, reason = "used by the remote upload step in task 3.2")]
     pub(crate) fn new(
         local: &'a [LocalRun],
         mut uploaded: BTreeMap<String, bool>,
@@ -100,6 +102,7 @@ impl<'a> RemotePlan<'a> {
         !self.uploaded.contains_key(time) && in_window(time, self.oldest.as_deref())
     }
 
+    #[allow(dead_code, reason = "used by the remote upload step in task 3.2")]
     pub(crate) fn expiries(&self, keep: usize) -> Vec<&str> {
         // Count only confirmed uploads. A newer run that failed to upload
         // cannot push a healthy remote copy out.
