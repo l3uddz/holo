@@ -166,6 +166,36 @@ If you download an old run of this host outside the local limit, restore
 it before the next `holo backup create`. Retention removes that run. holo
 keeps runs whose manifests name another host.
 
+## Back up on a schedule
+
+Use a systemd user session to run backups daily or weekly. A systemd user
+timer starts a command at a set time. Use one of these commands to set
+the timer.
+
+```sh
+holo backup schedule daily
+holo backup schedule weekly --day sat --at 02:30
+holo backup schedule show
+holo backup schedule off
+```
+
+The default time is 03:00. For a weekly schedule, the default day is
+`sun`. If the `timezone` preference is set, the timer uses that time zone.
+Otherwise, it uses the host's local time. If you set a schedule again,
+it replaces the previous schedule.
+
+The timer runs `holo backup create` for all apps. The run uses the usual
+upload and retention rules. If another command holds the backup lock,
+the run fails. The timer tries again at the next scheduled time.
+
+holo tries to enable lingering so the timer runs after you log out. If
+that fails, follow the command in the warning. Use `holo backup schedule show`
+to see the next run time and the result of the last run. To read a
+scheduled run's log, use `journalctl --user -u holo-backup`.
+
+If you move the holo binary, set the schedule again from the new location.
+The timer's service stores the path to the binary.
+
 ## Backup modes
 
 holo backs up each app in one of three modes:

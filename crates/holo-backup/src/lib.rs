@@ -13,7 +13,6 @@ mod restore;
 mod retention;
 mod rules;
 mod run;
-#[cfg(test)]
 mod schedule;
 mod signals;
 mod snapshot;
@@ -76,6 +75,11 @@ enum BackupCommand {
         #[arg(long)]
         host: Option<String>,
     },
+    /// Set, remove or show the backup schedule.
+    Schedule {
+        #[command(subcommand)]
+        command: schedule::ScheduleCommand,
+    },
     /// Check the hashes and compressed archives of a run.
     Verify {
         /// Run name, run folder, or latest.
@@ -133,6 +137,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
         BackupCommand::Ls { .. } => verify::ls(config),
         BackupCommand::Upload => remote::upload(config),
         BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
+        BackupCommand::Schedule { command } => schedule::run(config, command),
         BackupCommand::Verify { run } => verify::verify(config, run),
     }
 }

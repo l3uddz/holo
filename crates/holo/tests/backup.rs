@@ -201,6 +201,46 @@ case "$operation" in
 esac
 "#;
 
+const SYSTEMCTL: &str = r#"#!/bin/sh
+set -eu
+printf 'systemctl %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+case "$*" in
+    '--user show-environment')
+        if [ "${FAKE_NO_USER_SYSTEMD-}" = 1 ]; then echo 'fake user bus down' >&2; exit 1; fi
+        echo 'TOKEN=sample-secret-value'
+        ;;
+    '--user daemon-reload') ;;
+    '--user enable --now holo-backup.timer') touch "$FAKE_ROOT/timer-enabled" ;;
+    '--user disable --now holo-backup.timer') rm -f "$FAKE_ROOT/timer-enabled" ;;
+    '--user show holo-backup.timer --property=NextElapseUSecRealtime')
+        printf 'NextElapseUSecRealtime=%s\n' "${FAKE_NEXT_RUN-}"
+        ;;
+    '--user show holo-backup.service --property=ExecMainStartTimestamp,Result,ActiveState,ExecMainExitTimestamp')
+        printf 'ExecMainStartTimestamp=%s\n' "${FAKE_STARTED-}"
+        printf 'ExecMainExitTimestamp=%s\n' "${FAKE_EXITED-}"
+        printf 'Result=%s\n' "${FAKE_RESULT-success}"
+        printf 'ActiveState=%s\n' "${FAKE_ACTIVE-inactive}"
+        ;;
+    *) exit 2 ;;
+esac
+"#;
+
+const CALENDAR: &str = r#"#!/bin/sh
+printf 'systemd-analyze %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+[ "$#" = 2 ] && [ "$1" = calendar ] || exit 2
+case "$2" in *Mars/Base*) exit 1 ;; esac
+"#;
+
+const LOGINCTL: &str = r#"#!/bin/sh
+set -eu
+printf 'loginctl %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+case "$1" in
+    show-user) [ "$3 $4" = "--property=Linger --value" ]; echo "${FAKE_LINGER-yes}" ;;
+    enable-linger) [ "$#" = 1 ] && [ "${FAKE_LINGER_REFUSED-}" != 1 ] ;;
+    *) exit 2 ;;
+esac
+"#;
+
 const FIRST_RUN: &str = "20000101T000000Z";
 const SECOND_RUN: &str = "20000102T000000Z";
 const THIRD_RUN: &str = "20000103T000000Z";
@@ -263,6 +303,20 @@ impl Fixture {
         fx
     }
 
+    fn with_systemd() -> Self {
+        let fx = Self::new();
+        let bin = fx.path("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, script) in [
+            ("systemctl", SYSTEMCTL),
+            ("systemd-analyze", CALENDAR),
+            ("loginctl", LOGINCTL),
+        ] {
+            executable(&bin.join(name), script);
+        }
+        fx
+    }
+
     fn holo(&self) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
         command
@@ -313,6 +367,26 @@ impl Fixture {
 
     fn rclone_log(&self) -> String {
         fs::read_to_string(self.path("rclone.log")).unwrap()
+    }
+
+    fn schedule(&self, action: &str) -> Command {
+        let mut cmd = self.holo();
+        cmd.env("XDG_CONFIG_HOME", self.path("xdg"))
+            .env("HOME", self.path("home"))
+            .args(["backup", "schedule", action]);
+        cmd
+    }
+
+    fn schedule_files(&self) -> [PathBuf; 2] {
+        let dir = self.path("xdg/systemd/user");
+        [
+            dir.join("holo-backup.service"),
+            dir.join("holo-backup.timer"),
+        ]
+    }
+
+    fn schedule_log(&self) -> String {
+        fs::read_to_string(self.path("schedule.log")).unwrap()
     }
 
     fn run(&self) -> PathBuf {
@@ -1884,6 +1958,231 @@ fn term_during_download_leaves_only_a_private_partial_run() {
     );
     assert_eq!(mode(&local), 0o700);
     assert!(remote.join("manifest.toml").is_file());
+}
+
+#[test]
+fn daily_schedule_writes_both_units_and_enables_the_timer() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("✓ backups run daily at 03:00"))
+        .stderr(predicate::str::contains("sample-secret-value").not());
+    let [service, timer] = fx
+        .schedule_files()
+        .map(|path| fs::read_to_string(path).unwrap());
+    assert!(service.contains("Type=oneshot\n"));
+    assert!(service.contains(" backup create\n"));
+    assert!(service.contains(&format!(
+        "Environment=\"HOLO_CONFIG={}\"\n",
+        fx.path("config/config.toml").display()
+    )));
+    assert!(timer.contains("OnCalendar=*-*-* 03:00:00\n"));
+    assert!(timer.contains("Persistent=true\n"));
+    assert!(timer.contains("WantedBy=timers.target\n"));
+    assert!(fx.path("timer-enabled").is_file());
+    let user = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        fx.schedule_log(),
+        format!(
+            "systemctl --user show-environment\n\
+             systemd-analyze calendar *-*-* 03:00:00\n\
+             systemctl --user daemon-reload\n\
+             systemctl --user enable --now holo-backup.timer\n\
+             loginctl show-user {user} --property=Linger --value\n"
+        )
+    );
+}
+
+#[test]
+fn a_weekly_schedule_replaces_a_daily_schedule_in_the_preferred_timezone() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    fx.schedule("weekly")
+        .args(["--day", "sat", "--at", "02:30"])
+        .env("HOLO_TIMEZONE", "Europe/London")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "✓ backups run weekly on sat at 02:30",
+        ));
+    let timer = fs::read_to_string(&fx.schedule_files()[1]).unwrap();
+    assert!(timer.contains("OnCalendar=Sat *-*-* 02:30:00 Europe/London\n"));
+    assert!(
+        fx.schedule_log()
+            .contains("systemd-analyze calendar Sat *-*-* 02:30:00 Europe/London\n")
+    );
+    fx.schedule("show")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("weekly sat 02:30\n"));
+}
+
+#[test]
+fn an_invalid_calendar_or_time_keeps_the_old_schedule() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let units = fx.schedule_files();
+    let original = units.clone().map(|path| fs::read(path).unwrap());
+    fx.schedule("daily")
+        .env("HOLO_TIMEZONE", "Mars/Base")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("*-*-* 03:00:00 Mars/Base"))
+        .stderr(predicate::str::contains("Check the timezone preference"));
+    fx.schedule("daily")
+        .args(["--at", "25:00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--at must be a time from 00:00 to 23:59",
+        ));
+    assert_eq!(units.map(|path| fs::read(path).unwrap()), original);
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn setting_or_removing_a_schedule_refuses_a_foreign_unit() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let [service, timer] = fx.schedule_files();
+    let original = fs::read(&service).unwrap();
+    fs::write(&timer, "hand-written timer").unwrap();
+    for action in ["daily", "off"] {
+        fx.schedule(action)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("holo did not write "))
+            .stderr(predicate::str::contains("holo-backup.timer"));
+        assert_eq!(fs::read(&service).unwrap(), original);
+        assert_eq!(fs::read_to_string(&timer).unwrap(), "hand-written timer");
+    }
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn a_missing_user_systemd_session_keeps_the_files_even_for_off() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let units = fx.schedule_files();
+    let original = units.clone().map(|path| fs::read(path).unwrap());
+    for action in ["weekly", "off"] {
+        fx.schedule(action)
+            .env("FAKE_NO_USER_SYSTEMD", "1")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "scheduled backups need a systemd user session",
+            ));
+    }
+    assert_eq!(units.map(|path| fs::read(path).unwrap()), original);
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn denied_linger_warns_after_the_timer_is_enabled() {
+    let fx = Fixture::with_systemd();
+    let user = rustix::process::geteuid().as_raw();
+    fx.schedule("daily")
+        .env("FAKE_LINGER", "no")
+        .env("FAKE_LINGER_REFUSED", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "the timer runs only while you are logged in",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "sudo loginctl enable-linger {user}"
+        )));
+    assert!(fx.path("timer-enabled").is_file());
+    assert!(fx.schedule_log().ends_with("loginctl enable-linger\n"));
+}
+
+#[test]
+fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let before = fx.schedule_log();
+    fx.schedule("off")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("✓ scheduled backups are off"));
+    assert!(!fx.path("timer-enabled").exists());
+    for unit in fx.schedule_files() {
+        assert!(!unit.exists());
+    }
+    assert_eq!(
+        &fx.schedule_log()[before.len()..],
+        "systemctl --user show-environment\n\
+         systemctl --user disable --now holo-backup.timer\n\
+         systemctl --user daemon-reload\n"
+    );
+}
+
+#[test]
+fn show_and_off_handle_an_unset_schedule() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("show").assert().success().stdout("off\n");
+    assert!(!fx.path("schedule.log").exists());
+    fx.schedule("off")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· no backup schedule"));
+    assert_eq!(fx.schedule_log(), "systemctl --user show-environment\n");
+    assert!(!fx.path("xdg").exists());
+}
+
+#[test]
+fn the_service_records_an_absolute_config_path_and_uses_the_home_fallback() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("weekly")
+        .env_remove("XDG_CONFIG_HOME")
+        .current_dir(fx.path("config"))
+        .env("HOLO_CONFIG", "config.toml")
+        .assert()
+        .success();
+    let units = fx.path("home/.config/systemd/user");
+    let service = fs::read_to_string(units.join("holo-backup.service")).unwrap();
+    assert!(service.contains(&format!(
+        "Environment=\"HOLO_CONFIG={}\"\n",
+        fx.path("config/config.toml").display()
+    )));
+    let timer = fs::read_to_string(units.join("holo-backup.timer")).unwrap();
+    assert!(timer.contains("OnCalendar=Sun *-*-* 03:00:00\n"));
+    assert!(!fx.path("xdg").exists());
+}
+
+#[test]
+fn schedule_show_maps_systemd_start_time_and_result() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let next = "Wed 2026-12-02 03:00:00 UTC";
+    let started = "Tue 2026-12-01 03:00:01 UTC";
+    let ended = "Tue 2026-12-01 03:00:15 UTC";
+    for (active, start, exit, result, display) in [
+        ("inactive", started, ended, "success", "success"),
+        ("failed", started, ended, "exit-code", "failed"),
+        ("active", started, "", "success", "running"),
+        ("activating", started, "", "success", "running"),
+        ("inactive", "n/a", "", "success", "-"),
+    ] {
+        let shown_start = if start == "n/a" { "-" } else { start };
+        fx.schedule("show")
+            .env("FAKE_NEXT_RUN", next)
+            .env("FAKE_STARTED", start)
+            .env("FAKE_EXITED", exit)
+            .env("FAKE_RESULT", result)
+            .env("FAKE_ACTIVE", active)
+            .assert()
+            .success()
+            .stdout(format!(
+                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\n"
+            ));
+    }
 }
 
 #[test]
