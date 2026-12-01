@@ -31,9 +31,16 @@ app.
 - Use a real folder at `<data_dir>/<name>` for each app.
 - Without an address, a backup covers every service of every registered
   stack. It includes disabled services when they have a data folder.
-- holo reports named volumes, and bind sources under `data_dir` that lie
-  outside the app folders. They are not in the backup.
+- holo warns about named volumes, and about bind sources under `data_dir`
+  that lie outside the app folders. They are not in the backup.
+- holo notes the folders in `data_dir` that belong to no registered
+  service, and a service that has no data folder. They are not in the
+  backup.
 - `--dry-run` shows the plan of a backup, and changes nothing.
+
+A backup ends with `✓ backup run <time>`. If an app failed, holo warns
+`app <name> failed`, backs up the other apps, ends with
+`backup run <time> finished with failures`, and exits with 1.
 
 ## Backup runs
 
@@ -196,8 +203,9 @@ keep a file inside it.
    holo config
    ```
 
-4. Review the restored host preferences. When they match the new host, run
-   `holo docker up` to deploy the stacks.
+4. Review the restored host preferences. holo notes this too. When they
+   match the new host, run `holo docker up` to deploy the stacks. holo
+   starts no stack by itself after it restores the configuration.
 
 With no app addresses, restore writes the configuration and stacks first,
 then restores the app data.
@@ -220,8 +228,20 @@ If a configuration file or stack folder differs, restore stops during its
 checks. Use `--overwrite-config` to keep the existing copy under a
 `.replaced-<time>` name and install the archived copy.
 
-An app restore keeps the previous app folder as `.<name>.replaced-<time>`.
-Use `--discard-old` to delete it after the containers restart.
+An app restore keeps the previous app folder as `.<name>.replaced-<time>`,
+and notes `old data is in <path>`. Use `--discard-old` to delete it after
+the containers restart.
+
+A restore stops the containers of the app, and starts them again after it.
+If no container of an app ran, holo starts nothing. Then it says which
+stacks to start, as in ``run `holo docker up media` to start plex``.
+
+Each restore lists the folders that earlier restores left in `data_dir`:
+
+- `.<name>.replaced-<time>` holds the old data of an earlier restore.
+  Remove it when you no longer need it.
+- A folder with `.restore-` in its name is left from an interrupted
+  restore. Remove it.
 
 ## If something goes wrong
 
@@ -230,6 +250,12 @@ Use `--discard-old` to delete it after the containers restart.
   you name a failed app, the restore stops during its checks.
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
+- If holo stops because of an interrupt, it starts the containers that it
+  stopped. If holo was killed while it had stopped containers, the next
+  backup or restore starts them first. It notes
+  `recovering containers for <app>`. If Docker cannot start one, holo
+  stops and names the file `backup-stopped` next to the configuration
+  file. Fix the Docker error, then run the command again.
 - If a backup or restore fails at once because of the lock, another backup,
   restore or update runs. Wait until it ends.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with
