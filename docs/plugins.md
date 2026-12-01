@@ -65,6 +65,11 @@ If the folder of a plugin is damaged, `holo plugin ls` lists the plugin as
 another program of the same name. Run `holo plugin rm <name>`. Then run
 `holo plugin add` again.
 
+If `holo plugin add` reports that the plugin is already installed, an entry
+with that name exists in the plugins folder. An empty folder with the same
+name also counts. If holo cannot inspect the path or rename the new folder
+into place, it reports the path and the cause.
+
 If `holo plugin add` or `holo plugin rm` reports that another command holds
 the backup lock, wait until that command finishes. Then try again. You can
 still run `holo plugin ls`.

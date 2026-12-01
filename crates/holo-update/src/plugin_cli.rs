@@ -2,11 +2,14 @@
 //! in the plugins directory, so a plugin is installed or absent, never half.
 
 use std::fs;
+use std::io::{self, ErrorKind};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config};
 use holo_log::{done, note};
+use rustix::fs::{CWD, RenameFlags, renameat_with};
+use rustix::io::Errno;
 
 use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
@@ -27,10 +30,14 @@ pub(crate) fn add(
     plugins::check_repo(repo)?;
     let dir = plugins::require_dir()?;
     let _lock = BackupLock::take(config.path())?;
-    ensure!(
-        fs::symlink_metadata(dir.join(name)).is_err(),
-        "plugin `{name}` is already installed"
-    );
+    let target = dir.join(name);
+    match fs::symlink_metadata(&target) {
+        Ok(_) => bail!("plugin `{name}` is already installed"),
+        Err(err) if err.kind() == ErrorKind::NotFound => (),
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", target.display()));
+        }
+    }
     let client = Client::new(config, version)?;
     let release = client.latest(repo)?;
     let version = Version::from_tag(&release.tag).with_context(|| {
@@ -75,13 +82,19 @@ fn place(dir: &Path, name: &str, binary: &[u8], installed: &Installed) -> Result
         installed.record().as_bytes(),
         RECORD,
     )?;
-    let target = dir.join(name);
-    if fs::rename(staging.path(), &target).is_err() {
-        bail!("plugin `{name}` is already installed");
-    }
+    rename_into_place(staging.path(), &dir.join(name), name)?;
     // The rename moved the staging directory, so there is nothing to delete.
     let _ = staging.keep();
     install::sync_dir(dir)
+}
+
+fn rename_into_place(staging: &Path, target: &Path, name: &str) -> Result<()> {
+    match renameat_with(CWD, staging, CWD, target, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST | Errno::NOTEMPTY) => bail!("plugin `{name}` is already installed"),
+        Err(err) => Err(io::Error::from(err))
+            .with_context(|| format!("failed to install plugin in {}", target.display())),
+    }
 }
 
 /// Prints every managed plugin.
@@ -166,6 +179,33 @@ mod tests {
             .map(|entry| entry.unwrap().file_name())
             .collect();
         assert_eq!(names, ["backup"]);
+    }
+
+    #[test]
+    fn an_empty_plugin_directory_is_preserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("backup");
+        fs::create_dir(&target).unwrap();
+        let err = place(tmp.path(), "backup", b"binary", &installed()).unwrap_err();
+        assert_eq!(err.to_string(), "plugin `backup` is already installed");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_failed_rename_reports_the_directory_and_cause() {
+        let tmp = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir_in(tmp.path()).unwrap();
+        let target = tmp.path().join("missing/backup");
+        let err = rename_into_place(staging.path(), &target, "backup").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!("failed to install plugin in {}", target.display())
+        );
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            ErrorKind::NotFound
+        );
     }
 
     #[test]

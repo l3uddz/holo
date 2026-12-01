@@ -962,6 +962,24 @@ fn plugin_add_changes_nothing_when_it_fails() {
 }
 
 #[test]
+fn plugin_add_reports_a_directory_it_cannot_inspect() {
+    let fx = Fixture::new();
+    let plugins = fx.plugins();
+    fs::create_dir_all(plugins.parent().unwrap()).unwrap();
+    fs::write(&plugins, "not a directory").unwrap();
+    fx.holo()
+        .args(["plugin", "add", "health", "example/holo-health"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "failed to inspect {}",
+            plugins.join("health").display()
+        )))
+        .stderr(predicate::str::contains("Not a directory"));
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
+}
+
+#[test]
 fn plugin_ls_lists_plugins_in_name_order() {
     let fx = Fixture::new();
     fx.holo()

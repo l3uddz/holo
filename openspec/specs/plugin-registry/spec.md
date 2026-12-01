@@ -36,6 +36,16 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 - **WHEN** the user runs `holo plugin add docker example/holo-docker` or `holo plugin add help example/holo-help`
 - **THEN** holo fails with an error that the name is a built-in command
 
+### Requirement: Report plugin installation errors
+
+Only a not-found error when checking the target path SHALL count as an absent plugin. `holo plugin add` SHALL report an existing target as already installed and leave it in place. Other errors when checking the target path or renaming the directory SHALL report the target path and the cause.
+
+#### Scenario: An empty directory at the target
+
+- **GIVEN** an empty directory appears at the target path during a plugin download
+- **WHEN** holo tries to install the plugin
+- **THEN** holo reports that the plugin is already installed and leaves the directory empty
+
 ### Requirement: List plugins
 
 `holo plugin ls` SHALL print one line for each managed plugin on stdout, in name order and aligned columns: the name, its repository, and its version. A plugin directory without a valid `release.toml` or binary SHALL be listed as `broken`. With no plugin, it SHALL print nothing and log that none is installed.
