@@ -169,13 +169,15 @@ The screen SHALL use named ANSI colors, with words or symbols for each state. It
 
 - **WHEN** the terminal has enough room for the service names and routes
 - **THEN** the table shows them in full
-- **AND** the table can use spare padding from TEMPLATE to fit SERVICE and ROUTE in full
 
 #### Scenario: Space for service names and routes
 
 - **WHEN** ROUTE is visible
 - **THEN** SERVICE and ROUTE share space in proportion to the longest text in each column, including its header
 - **AND** SERVICE gets at least two fifths of the shared space, up to the width it needs, and ROUTE gets the rest
+- **AND** if SERVICE and ROUTE need more space, they use as much spare padding as needed from visible ENABLED, CONTAINER and TEMPLATE columns
+- **AND** the table takes padding only beyond each column's widest entry or heading, whichever is wider
+- **AND** if SERVICE and ROUTE already fit, the other columns keep their usual widths
 - **AND** each heading fits
 - **AND** if ROUTE needs less than its share, SERVICE can use the extra space up to the width it needs
 
