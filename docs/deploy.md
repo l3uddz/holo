@@ -126,10 +126,12 @@ when Compose lists one or more services, and `.compose.auto.ingress.yml` when
 a service gets a route or joins an ingress network.
 Keep `.compose.auto*.yml` out of version control.
 
-While Compose lists services, holo keeps the old labels file on disk and
-leaves it out of that Compose command. If the listing succeeds with services,
-holo replaces the file in one step. If the listing returns no services or
-fails, holo removes the old file.
+To list services, holo writes a temporary auto file beside `.compose.auto.yml`.
+Compose reads the temporary file from the same stack folder and leaves both
+generated override files out of the listing. holo keeps the old auto and
+labels files while Compose lists services. It then replaces the labels file,
+or removes it if the listing is empty or fails. It immediately replaces
+the auto file. Later Compose commands use the final file names.
 
 holo keeps the previous ingress file while Compose reads the configuration
 for route planning. That read leaves the previous ingress file out. holo

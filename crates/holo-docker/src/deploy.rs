@@ -279,7 +279,13 @@ impl<'a> Deployment<'a> {
     /// before any change to Docker refuses the stack.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
         let root = self.stack.root();
-        let current = [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file));
+        let current = [
+            compose::AUTO_FILE,
+            labels::FILE,
+            ingress::FILE,
+            compose::STAGED_AUTO_FILE,
+        ]
+        .map(|file| root.join(file));
         let legacy = self.legacy_files()?.into_iter().map(|(path, _, _)| path);
         Snapshot::take(current.into_iter().chain(legacy))
     }
@@ -391,7 +397,11 @@ impl<'a> Deployment<'a> {
     /// once; otherwise the line as a debug line, and the caller may
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
-        let included = compose::generate(self.stack, &self.network)?;
+        let (auto, included) = compose::stage(self.stack, &self.network)?;
+        let targets = self.services_to_label();
+        let before_labels = Snapshot::take([self.stack.root().join(labels::FILE)])?;
+        self.publish_generated_files(auto, &targets, &before_labels)?;
+        debug!("labelled {} service(s)", targets.len());
         let summary = format!(
             "generated {} for network {} with {} service(s)",
             compose::AUTO_FILE,
@@ -406,7 +416,6 @@ impl<'a> Deployment<'a> {
             };
             debug!("  include {}{local}", service.id());
         }
-        self.label_services()?;
         let mut removed = Vec::new();
         for (path, old, new) in self.legacy_files()? {
             files::remove_if_present(&path)?;
@@ -444,28 +453,31 @@ impl<'a> Deployment<'a> {
         }
     }
 
-    /// Keeps the old labels file while Compose lists services, then replaces
-    /// it atomically. An empty or failed listing removes the file. On failure
-    /// holo logs the error and continues.
-    fn label_services(&self) -> Result<()> {
-        let targets = match self.label_targets() {
-            Ok(targets) => targets,
-            Err(err) => {
-                if self.quiet {
-                    debug!("not labelling containers: {err:#}");
-                } else {
-                    warn!("not labelling containers: {err:#}");
-                }
-                return labels::remove(self.stack);
-            }
-        };
-
-        labels::write(self.stack, &targets)?;
-        debug!("labelled {} service(s)", targets.len());
-        Ok(())
+    fn publish_generated_files(
+        &self,
+        auto: compose::StagedAuto,
+        targets: &[labels::Target],
+        before_labels: &Snapshot,
+    ) -> Result<()> {
+        // Publish labels first so labels for removed services are gone before
+        // the auto file drops those services. Keep the two updates adjacent.
+        labels::write(self.stack, targets)?;
+        auto.publish().map_err(|err| put_back(before_labels, err))
     }
 
-    /// Lists the services to label with the generated labels file omitted.
+    /// A failed listing is treated as empty so holo removes stale labels.
+    fn services_to_label(&self) -> Vec<labels::Target> {
+        self.label_targets().unwrap_or_else(|err| {
+            if self.quiet {
+                debug!("not labelling containers: {err:#}");
+            } else {
+                warn!("not labelling containers: {err:#}");
+            }
+            Vec::new()
+        })
+    }
+
+    /// Lists the services to label from the staged configuration.
     /// While `autoheal_label` is set, holo also reads each service's own labels.
     fn label_targets(&self) -> Result<Vec<labels::Target>> {
         let Some(label) = self.config.get(Key::AutohealLabel) else {
@@ -750,11 +762,10 @@ impl<'a> Deployment<'a> {
 
     /// Clears stale ingress when resolution fails, keeping the resolution error.
     fn clear_ingress_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
-        resolution.map_err(|err| {
+        resolution.inspect_err(|_| {
             if let Err(remove) = ingress::remove(self.stack) {
                 warn!("could not remove the old ingress file: {remove:#}");
             }
-            err
         })
     }
 

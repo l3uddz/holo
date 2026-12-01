@@ -80,7 +80,7 @@ pub(crate) fn write(stack: &Stack, services: &[Target]) -> Result<()> {
 }
 
 /// Removes any old override file after an empty or failed service listing.
-pub(crate) fn remove(stack: &Stack) -> Result<()> {
+fn remove(stack: &Stack) -> Result<()> {
     files::remove_if_present(&stack.root().join(FILE))
 }
 
