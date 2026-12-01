@@ -28,7 +28,7 @@ pub(crate) enum Outcome {
 }
 
 impl Runner {
-    pub(crate) fn start(program: &Path, args: &[&str]) -> Result<Self> {
+    pub(crate) fn start(program: &Path, args: &[String]) -> Result<Self> {
         let (read, write) = io::pipe().context("failed to create a command output pipe")?;
         let mut command = Command::new(program);
         command
@@ -170,7 +170,7 @@ mod tests {
                 &tmp,
                 "printf 'one %s\\n' \"$1\"; echo two >&2; printf three; exit 7",
             ),
-            &["two words"],
+            &["two words".into()],
         )
         .unwrap();
         let mut lines = Vec::new();

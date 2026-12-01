@@ -1,54 +1,121 @@
 use std::fmt;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Action {
-    Toggle { address: String, enabled: bool },
-    Stack { name: String, command: StackCommand },
-    Updates,
+const PANE_COMMANDS: &[&str] = &[
+    "config list",
+    "config get",
+    "config set",
+    "config unset",
+    "config path",
+    "env list",
+    "env unset",
+    "env path",
+    "stack ls",
+    "stack add",
+    "stack new",
+    "stack rm",
+    "stack enable",
+    "stack disable",
+    "docker up",
+    "docker down",
+    "docker config",
+    "docker ls",
+    "docker enable",
+    "docker disable",
+    "docker new",
+    "backup ls",
+    "backup verify",
+    "plugin ls",
+    "plugin add",
+    "plugin rm",
+];
+
+const CONFIRM_COMMANDS: &[&str] = &[
+    "docker up",
+    "docker down",
+    "stack rm",
+    "plugin rm",
+    "env unset",
+];
+
+const UPDATE: &str = "update";
+pub(crate) const CHECK_ID: &str = "check";
+const CHECK: &str = "--check";
+const DRY_RUN: &str = "--dry-run";
+const DRY_RUN_COMMANDS: &[&str] = &["backup create", "restore"];
+
+pub(crate) fn command_paths() -> impl Iterator<Item = &'static str> {
+    PANE_COMMANDS.iter().chain(CONFIRM_COMMANDS).copied()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StackCommand {
-    Config,
-    Up,
-    Down,
+pub(crate) fn policy_flags() -> impl Iterator<Item = (&'static str, &'static str, &'static str)> {
+    DRY_RUN_COMMANDS
+        .iter()
+        .map(|&path| (path, "dry_run", DRY_RUN))
+        .chain([(UPDATE, CHECK_ID, CHECK)])
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Destination {
+    Pane,
+    Terminal,
+    Restart,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Action {
+    pub(crate) args: Vec<String>,
+    pub(crate) destination: Destination,
+    pub(crate) confirm: bool,
 }
 
 impl Action {
-    pub(crate) fn args(&self) -> Vec<&str> {
-        match self {
-            Self::Toggle { address, enabled } => {
-                let verb = if *enabled { "enable" } else { "disable" };
-                vec!["docker", verb, address]
-            }
-            Self::Stack { command, name } => vec!["docker", command.verb(), name],
-            Self::Updates => vec!["update", "--check"],
+    pub(crate) fn builtin(path: &str, options: Vec<String>, positionals: Vec<String>) -> Self {
+        let checks_update = path == UPDATE && has_flag(&options, CHECK);
+        let destination = match path {
+            UPDATE if !checks_update => Destination::Restart,
+            _ if checks_update || PANE_COMMANDS.contains(&path) => Destination::Pane,
+            _ => Destination::Terminal,
+        };
+        let confirm = destination == Destination::Restart
+            || CONFIRM_COMMANDS.contains(&path)
+            || (DRY_RUN_COMMANDS.contains(&path) && !has_flag(&options, DRY_RUN));
+
+        let mut args: Vec<_> = path.split_whitespace().map(str::to_owned).collect();
+        args.extend(options);
+        if positionals.iter().any(|word| word.starts_with('-')) {
+            args.push("--".into());
+        }
+        args.extend(positionals);
+        Self {
+            args,
+            destination,
+            confirm,
         }
     }
 
-    pub(crate) const fn needs_confirmation(&self) -> bool {
-        matches!(
-            self,
-            Self::Stack {
-                command: StackCommand::Up | StackCommand::Down,
-                ..
-            }
-        )
+    pub(crate) fn plugin(args: Vec<String>) -> Self {
+        Self {
+            args,
+            destination: Destination::Terminal,
+            confirm: false,
+        }
     }
 }
 
-impl StackCommand {
-    const fn verb(self) -> &'static str {
-        match self {
-            Self::Config => "config",
-            Self::Up => "up",
-            Self::Down => "down",
-        }
-    }
+fn has_flag(options: &[String], flag: &str) -> bool {
+    options.iter().any(|word| word == flag)
 }
 
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "holo {}", self.args().join(" "))
+        f.write_str("holo")?;
+        for word in &self.args {
+            if word.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+                write!(f, " {word:?}")?;
+            } else {
+                write!(f, " {word}")?;
+            }
+        }
+        Ok(())
     }
 }

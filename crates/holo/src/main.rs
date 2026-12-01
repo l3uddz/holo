@@ -57,7 +57,7 @@ enum Command {
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
-    /// View stacks and run common commands in a terminal UI
+    /// View stacks and run holo commands in a terminal UI
     Tui,
 
     /// Update holo and its plugins to their latest releases
@@ -95,18 +95,22 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         }
         Command::Restore(args) => holo_backup::run_restore(&args, &config),
         Command::Stack(args) => holo_docker::run_stack(&args, config).map(success),
-        Command::Tui => holo_tui::run().map(success),
+        Command::Tui => holo_tui::run(command_tree()).map(success),
         Command::Update(args) => holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::External(command_line) => plugin::run(&command_line, &config, level),
     }
 }
 
-/// The names of the built-in commands, including clap's `help`, which a
-/// plugin may not take.
-fn builtins() -> Vec<String> {
+fn command_tree() -> clap::Command {
     let mut command = Cli::command();
     command.build();
     command
+}
+
+/// The names of the built-in commands, including clap's `help`, which a
+/// plugin may not take.
+fn builtins() -> Vec<String> {
+    command_tree()
         .get_subcommands()
         .map(|subcommand| subcommand.get_name().to_owned())
         .collect()

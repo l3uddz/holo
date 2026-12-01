@@ -63,6 +63,7 @@ The screen SHALL require `y` before running Docker up or down, stack removal, pl
 
 - **WHEN** the screen asks for confirmation
 - **THEN** it shows the command and runs it only after `y`
+- **AND** Up and Down scroll a long command
 - **AND** `n` or Esc cancels and Enter has no effect
 
 ## MODIFIED Requirements

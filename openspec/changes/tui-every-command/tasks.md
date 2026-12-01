@@ -1,10 +1,10 @@
 # Tasks
 
-## 1. Command metadata and execution policy
+## 1. Implementation
 
-- [ ] 1.1 `feat(tui): derive command forms from the CLI` builds the palette, forms, prefill, plugin validation, and action policy. Add CLI drift and form tests.
+- [x] 1.1 `feat(tui): add a command palette and terminal hand-off` derives the forms from the CLI and wires selection, previews, confirmation, and execution.
 
-## 2. Terminal UI
+## 2. Tests and documentation
 
-- [ ] 2.1 `feat(tui): run palette commands in the pane or terminal` wires keys, rendering, confirmations, and terminal hand-off. Test the state machine and screen without a terminal or Docker.
+- [ ] 2.1 `test(tui): exercise command forms and terminal routing` checks CLI drift, argument handling, safety rules, keyboard flow, and rendering without a terminal or Docker.
 - [ ] 2.2 `docs(tui): describe the command palette` updates README and AGENTS.md, then runs `mise run ci` and `openspec validate --all --strict`. Record real-terminal acceptance as open.
