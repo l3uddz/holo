@@ -9,7 +9,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 2. Notifications
 
-- [ ] 2.1 Add the hidden `--scheduled` flag, write it in the service file, and extend `schedule show` with the `notify:` line and the note about an older service file. Update the tests that pin the service file. Commit: `feat(backup): mark runs that the timer starts`.
+- [x] 2.1 Add the hidden `--scheduled` flag, write it in the service file, and extend `schedule show` with the `notify:` line and the note about an older service file. Update the tests that pin the service file. Commit: `feat(backup): mark runs that the timer starts`.
 - [ ] 2.2 Add `holo-backup/src/notify.rs`: the Pushover client (debug-only `HOLO_PUSHOVER_API`), the messages, the length cut, the summary filled on every exit path including skip and interrupt, the test message in `schedule daily|weekly`, and the warnings. End-to-end tests run a local fake Pushover server, in the way of the fakes in `crates/holo/tests/update.rs` or `access.rs`. They cover:
   - start and finish;
   - a failed app;

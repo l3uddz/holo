@@ -54,6 +54,8 @@ enum BackupCommand {
         /// Plan a backup without making a run or stopping containers.
         #[arg(long)]
         dry_run: bool,
+        #[arg(long, hide = true)]
+        scheduled: bool,
         /// Exclude a path using a gitignore pattern. Repeat for more patterns.
         #[arg(long, value_name = "PATTERN")]
         exclude: Vec<String>,
@@ -134,6 +136,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
             exclude,
             live,
             dry_run,
+            ..
         } => run::create(config, version, addresses, exclude, *live, *dry_run),
         BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
         BackupCommand::Ls { .. } => verify::ls(config),

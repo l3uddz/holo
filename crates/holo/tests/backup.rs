@@ -271,6 +271,9 @@ case "$*" in
     '--user show holo-backup.timer --property=NextElapseUSecRealtime')
         printf 'NextElapseUSecRealtime=%s\n' "${FAKE_NEXT_RUN-}"
         ;;
+    '--user show holo-backup.service -p ExecStart')
+        printf 'ExecStart=%s\n' "${FAKE_EXEC_START-/usr/bin/holo backup create --scheduled}"
+        ;;
     '--user show holo-backup.service --property=ExecMainStartTimestamp,Result,ActiveState,ExecMainExitTimestamp')
         printf 'ExecMainStartTimestamp=%s\n' "${FAKE_STARTED-}"
         printf 'ExecMainExitTimestamp=%s\n' "${FAKE_EXITED-}"
@@ -2465,7 +2468,7 @@ fn daily_schedule_writes_both_units_and_enables_the_timer() {
         .schedule_files()
         .map(|path| fs::read_to_string(path).unwrap());
     assert!(service.contains("Type=oneshot\n"));
-    assert!(service.contains(" backup create\n"));
+    assert!(service.contains(" backup create --scheduled\n"));
     assert!(service.contains(&format!(
         "Environment=\"HOLO_CONFIG={}\"\n",
         fx.path("config/config.toml").display()
@@ -2623,7 +2626,10 @@ fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
 #[test]
 fn show_and_off_handle_an_unset_schedule() {
     let fx = Fixture::with_systemd();
-    fx.schedule("show").assert().success().stdout("off\n");
+    fx.schedule("show")
+        .assert()
+        .success()
+        .stdout("off\nnotify: off\n");
     assert!(!fx.path("schedule.log").exists());
     fx.schedule("off")
         .env("FAKE_NO_USER_SYSTEMD", "1")
@@ -2678,8 +2684,35 @@ fn schedule_show_maps_systemd_start_time_and_result() {
             .assert()
             .success()
             .stdout(format!(
-                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\n"
+                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\nnotify: off\n"
             ));
+    }
+}
+
+#[test]
+fn schedule_show_points_out_an_old_service_when_notifications_are_enabled() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("weekly").assert().success();
+    for (command, old) in [
+        ("{ argv[]=/usr/bin/holo backup create ; }", true),
+        (
+            "{ argv[]=/usr/bin/holo backup create --scheduled ; }",
+            false,
+        ),
+    ] {
+        let output = fx
+            .schedule("show")
+            .env("HOLO_BACKUP_NOTIFY", "pushover")
+            .env("FAKE_EXEC_START", command)
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("notify: pushover\n"));
+        let message = predicate::str::contains("run holo backup schedule weekly again");
+        if old {
+            output.stderr(message);
+        } else {
+            output.stderr(message.not());
+        }
     }
 }
 
