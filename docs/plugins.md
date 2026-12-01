@@ -64,3 +64,7 @@ If the folder of a plugin is damaged, `holo plugin ls` lists the plugin as
 `broken`. `holo <name>` and `holo update` then fail for it, and do not run
 another program of the same name. Run `holo plugin rm <name>`. Then run
 `holo plugin add` again.
+
+If `holo plugin add` or `holo plugin rm` reports that another command holds
+the backup lock, wait until that command finishes. Then try again. You can
+still run `holo plugin ls`.

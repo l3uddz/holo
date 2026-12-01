@@ -5,7 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
-use holo_config::Config;
+use holo_config::{BackupLock, Config};
 use holo_log::{done, note};
 
 use crate::github::Client;
@@ -26,6 +26,7 @@ pub(crate) fn add(
     check_name(name, builtins)?;
     plugins::check_repo(repo)?;
     let dir = plugins::require_dir()?;
+    let _lock = BackupLock::take(config.path())?;
     ensure!(
         fs::symlink_metadata(dir.join(name)).is_err(),
         "plugin `{name}` is already installed"
@@ -104,8 +105,9 @@ pub(crate) fn ls() -> Result<()> {
 }
 
 /// Removes plugin `name`, installed or broken, in one rename.
-pub(crate) fn rm(name: &str) -> Result<()> {
+pub(crate) fn rm(config: &Config, name: &str) -> Result<()> {
     let dir = plugins::require_dir()?;
+    let _lock = BackupLock::take(config.path())?;
     let target = dir.join(name);
     let meta = fs::symlink_metadata(&target)
         .ok()

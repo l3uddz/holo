@@ -15,7 +15,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 use std::time::Duration;
 
@@ -1024,6 +1024,70 @@ fn plugin_commands_need_a_plugins_directory() {
 // ---------------------------------------------------------------- races and proxies
 
 #[test]
+fn an_update_blocks_plugin_replacement_during_an_earlier_download() {
+    let fx = Fixture::new();
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    let alpha = &b"#!/bin/sh\necho alpha\n"[..];
+    for (binary, repo, script, direct) in [
+        ("holo-alpha", "example/holo-alpha", alpha, false),
+        (
+            "holo-beta",
+            "example/holo-beta",
+            &b"#!/bin/sh\necho beta\n"[..],
+            false,
+        ),
+        (
+            "holo-beta",
+            "other/holo-beta",
+            &b"#!/bin/sh\necho other\n"[..],
+            true,
+        ),
+    ] {
+        fx.github.publish(
+            repo,
+            "v1.1.0",
+            binary,
+            &[(binary, script)],
+            Sums::Good,
+            direct,
+        );
+    }
+    fx.plugin("alpha", "example/holo-alpha", "1.0.0");
+    fx.plugin("beta", "example/holo-beta", "1.0.0");
+    let mut rm = fx.holo();
+    rm.args(["plugin", "rm", "beta"]);
+    let mut add = fx.holo();
+    add.args(["plugin", "add", "beta", "other/holo-beta"]);
+    let commands = Mutex::new([rm, add]);
+    let (send, receive) = mpsc::channel();
+    // Hold the alpha download open until both replacement commands finish.
+    fx.github.on_download(
+        "example/holo-alpha",
+        "holo-alpha",
+        &archive(&[("holo-alpha", alpha)]),
+        move || {
+            let outputs = commands.lock().unwrap().each_mut().map(Command::output);
+            send.send(outputs).unwrap();
+        },
+    );
+    fx.holo().arg("update").assert().success();
+    for output in receive.try_recv().unwrap() {
+        let output = output.unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains("another holo command holds the backup lock"),
+            "{stderr}"
+        );
+    }
+    assert_eq!(
+        fx.record("beta"),
+        "repo = \"example/holo-beta\"\nversion = \"1.1.0\"\n"
+    );
+    fx.holo().arg("beta").assert().success().stdout("beta\n");
+}
+
+#[test]
 fn a_plugin_replaced_during_the_download_is_left_alone() {
     let fx = Fixture::new();
     fx.github.publish_holo(&format!("v{VERSION}"));
@@ -1479,7 +1543,9 @@ fn a_backup_lock_blocks_install_but_allows_update_check() {
         .arg("update")
         .assert()
         .failure()
-        .stderr(predicate::str::contains("a backup or restore is running"));
+        .stderr(predicate::str::contains(
+            "another holo command holds the backup lock",
+        ));
     assert_eq!(fx.github.api.paths(), Vec::<String>::new());
     assert_eq!(fs::read(&holo).unwrap(), original());
     fx.holo_at(&holo)
@@ -1487,6 +1553,33 @@ fn a_backup_lock_blocks_install_but_allows_update_check() {
         .assert()
         .success()
         .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
+}
+
+#[test]
+fn a_backup_lock_blocks_plugin_changes_but_allows_listing() {
+    let fx = Fixture::new();
+    fx.plugin("beta", "example/holo-beta", "1.0.0");
+    let lock = fs::File::create(fx.tmp.path().join("backup.lock")).unwrap();
+    lock.try_lock().unwrap();
+    for args in [
+        &["add", "health", "example/holo-health"][..],
+        &["rm", "beta"],
+    ] {
+        fx.holo()
+            .arg("plugin")
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "another holo command holds the backup lock",
+            ));
+    }
+    fx.holo()
+        .args(["plugin", "ls"])
+        .assert()
+        .success()
+        .stdout("beta  example/holo-beta  1.0.0\n");
+    assert_eq!(fx.github.api.paths(), Vec::<String>::new());
 }
 
 #[test]

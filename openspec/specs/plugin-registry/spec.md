@@ -56,6 +56,16 @@ holo SHALL keep managed plugins in `$XDG_DATA_HOME/holo/plugins`, or `$HOME/.loc
 - **WHEN** the user runs `holo plugin rm backup`
 - **THEN** `holo plugin ls` no longer lists it, and `holo backup` fails as an unknown command
 
+### Requirement: Plugin changes share the backup lock
+
+`holo plugin add` and `holo plugin rm` SHALL take the exclusive `backup.lock` next to the configuration file before changing a plugin. If another command holds the lock, they SHALL fail at once and report that the backup lock is held. `holo plugin ls` SHALL run without taking the lock.
+
+#### Scenario: Backup running
+
+- **GIVEN** a backup holds the lock
+- **WHEN** the user runs `holo plugin add` or `holo plugin rm`
+- **THEN** the command fails, reports that the backup lock is held, and changes no plugin
+
 ### Requirement: Broken plugins
 
 When a managed plugin is broken, `holo <name>` and `holo update` SHALL fail for it with an error that suggests `holo plugin rm <name>` and then `holo plugin add`, without quoting its `release.toml`. When its entry can't be read for a reason other than being absent, holo SHALL fail with that error instead of looking on `PATH`.
