@@ -1311,7 +1311,7 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .assert()
         .success()
         .stdout(format!(
-            "second  {}\nstack   {}\n",
+            "enabled   second  {}\nenabled   stack   {}\n",
             fx.path("other").display(),
             fx.path("stack").display()
         ));
@@ -1413,6 +1413,100 @@ fn docker_up_all_deploys_each_registered_stack() {
     );
     assert!(fx.path("other/compose.auto.yml").is_file());
     assert!(fx.path("stack/compose.auto.yml").is_file());
+}
+
+#[test]
+fn docker_up_and_config_skip_a_disabled_stack_and_down_still_runs_it() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .success();
+    let skipped = "skipping stack `second`: it is disabled; run `holo stack enable second` to \
+                   include it";
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack second"))
+        .stderr(predicate::str::contains(skipped));
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(" up -d --remove-orphans")
+            .count(),
+        1
+    );
+    assert!(!fx.path("other/compose.auto.yml").exists());
+    assert!(fx.path("stack/compose.auto.yml").is_file());
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(skipped));
+    assert!(!fx.path("other/compose.auto.yml").exists());
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert_eq!(fx.read("docker.log").matches(" down").count(), 2);
+
+    fx.holo()
+        .args(["stack", "enable", "second"])
+        .assert()
+        .success();
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert_eq!(
+        fx.read("docker.log")
+            .matches(" up -d --remove-orphans")
+            .count(),
+        2
+    );
+}
+
+#[test]
+fn a_named_disabled_stack_is_refused_by_up_and_noted_by_config_and_ls() {
+    let fx = Fixture::new();
+    with_two_registered_stacks(&fx);
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["docker", "up", "stack", "second"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "stack `second` is disabled; run `holo stack enable second` first",
+        ));
+    assert!(!fx.path("docker.log").exists());
+
+    let noted = "stack `second` is disabled; `holo docker up` skips it";
+    fx.holo()
+        .args(["docker", "config", "second"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(noted));
+    assert!(fx.path("other/compose.auto.yml").is_file());
+    fx.holo()
+        .args(["docker", "ls", "second"])
+        .assert()
+        .success()
+        .stdout("enabled   web\n")
+        .stderr(predicate::str::contains(noted));
+    fx.holo()
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("enabled   second/web\n"))
+        .stderr(predicate::str::contains(noted));
+    fx.holo()
+        .args(["docker", "down", "second"])
+        .assert()
+        .success();
+    assert_eq!(fx.read("docker.log").matches(" down").count(), 1);
 }
 
 /// The order in which a `holo docker` command run on `fx` announces the
@@ -1600,7 +1694,7 @@ fn stack_new_creates_and_registers_a_stack_in_stacks_dir() {
         .args(["stack", "ls"])
         .assert()
         .success()
-        .stdout(format!("media  {}\n", root.display()));
+        .stdout(format!("enabled   media  {}\n", root.display()));
     holo_at_home(&fx)
         .args(["docker", "new", "media/web", "--image", "example/web"])
         .assert()
@@ -1664,7 +1758,7 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
         .args(["stack", "ls"])
         .assert()
         .success()
-        .stdout(format!("media  {}\n", fx.path("stack").display()));
+        .stdout(format!("enabled   media  {}\n", fx.path("stack").display()));
 }
 
 #[test]
@@ -1687,7 +1781,10 @@ fn stack_add_reads_a_bare_name_from_stacks_dir() {
         .args(["stack", "ls"])
         .assert()
         .success()
-        .stdout(format!("base  {}\n", fx.path("home/holo/base").display()));
+        .stdout(format!(
+            "enabled   base  {}\n",
+            fx.path("home/holo/base").display()
+        ));
     holo_at_home(&fx)
         .args(["stack", "rm", "base"])
         .assert()
@@ -1701,7 +1798,7 @@ fn stack_add_reads_a_bare_name_from_stacks_dir() {
         .args(["stack", "ls"])
         .assert()
         .success()
-        .stdout(format!("base  {}\n", fx.path("base").display()));
+        .stdout(format!("enabled   base  {}\n", fx.path("base").display()));
 }
 
 #[test]
@@ -1916,6 +2013,78 @@ fn stack_ls_marks_missing_directories_and_config_set_keeps_stacks() {
     let config = fx.read("config.toml");
     assert!(config.contains("hostname = \"box\""), "{config}");
     assert!(config.contains("second = "), "{config}");
+}
+
+#[test]
+fn stack_disable_and_enable_change_only_the_root_marker() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["stack", "disable", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "stack `stack` disabled; `holo docker up` skips it now; run `holo docker down stack` \
+             to stop its containers",
+        ));
+    assert!(fx.path("stack/.disabled").is_file());
+    assert!(!fx.path("docker.log").exists());
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(format!("disabled  stack  {}\n", fx.path("stack").display()));
+    fx.holo()
+        .args(["stack", "disable", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "stack `stack` is already disabled",
+        ));
+
+    fx.holo()
+        .args(["stack", "enable", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "stack `stack` enabled; run `holo docker up stack` to start it",
+        ));
+    assert!(!fx.path("stack/.disabled").exists());
+    // Each service keeps its own state.
+    assert!(fx.path("stack/plex/.disabled").is_file());
+    fx.holo()
+        .args(["stack", "enable", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack `stack` is already enabled"));
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn stack_disable_refuses_unknown_and_missing_stacks_and_warns_for_infra() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["stack", "disable", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "no stack named `nope` is registered",
+        ));
+    with_two_registered_stacks(&fx);
+    fs::rename(fx.path("other"), fx.path("gone")).unwrap();
+    fx.holo()
+        .args(["stack", "disable", "second"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("registered stack `second`"));
+    fx.write("infra/.holo-stack", "");
+    fx.register("infra");
+    fx.holo()
+        .args(["stack", "disable", "infra"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "`infra` holds the host-wide services; while it is disabled",
+        ));
 }
 
 #[test]
@@ -3052,7 +3221,7 @@ fn concurrent_stack_adds_register_every_stack() {
     let expected: Vec<String> = dirs
         .iter()
         .enumerate()
-        .map(|(n, dir)| format!("s{n}  {dir}\n"))
+        .map(|(n, dir)| format!("enabled   s{n}  {dir}\n"))
         .collect();
     fx.holo()
         .args(["stack", "ls"])

@@ -573,6 +573,21 @@ fn needs_a_token_and_names_its_permissions() {
 }
 
 #[test]
+fn refuses_a_service_of_a_disabled_stack() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["stack", "disable", "infra"])
+        .assert()
+        .success();
+    let err = fails(&mut fx.access(&["--check"]));
+    assert!(
+        err.contains("stack `infra` is disabled; run `holo stack enable infra` first"),
+        "{err}"
+    );
+    assert_eq!(fx.server.requests().len(), 0);
+}
+
+#[test]
 fn refuses_a_plain_service_and_extra_labels() {
     let fx = Fixture::new();
     let err = fails(

@@ -2,13 +2,13 @@
 //! looks at the current folder: a command names registered stacks, or acts
 //! on every one.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 use holo_config::Config;
 
 use crate::infra;
-use crate::stack::Stack;
+use crate::stack::{DISABLED_MARKER, Stack};
 
 /// Where the infra stack goes when a command acts on every stack: first
 /// for `up`, `config` and `ls`, so the controllers run before the apps
@@ -28,6 +28,11 @@ pub(crate) struct Selected {
 }
 
 impl Selected {
+    /// Whether the stack is enabled; see [`is_enabled`].
+    pub(crate) fn is_enabled(&self) -> bool {
+        is_enabled(&self.path)
+    }
+
     /// Opens the stack.
     pub(crate) fn open(&self) -> Result<Stack> {
         Stack::open(&self.path).with_context(|| format!("registered stack `{}`", self.name))
@@ -65,6 +70,17 @@ pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<
         }
     }
     Ok(selected)
+}
+
+/// Whether the stack at `path` is enabled: its root holds no regular
+/// `.disabled` file. A folder that is missing counts as enabled.
+pub(crate) fn is_enabled(path: &Path) -> bool {
+    !path.join(DISABLED_MARKER).is_file()
+}
+
+/// The error for deploying the disabled stack `name`.
+pub(crate) fn disabled(name: &str) -> anyhow::Error {
+    anyhow!("stack `{name}` is disabled; run `holo stack enable {name}` first")
 }
 
 /// Fails when no stack is registered, with how to add one.

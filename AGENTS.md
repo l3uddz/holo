@@ -124,8 +124,8 @@ keep deploying the same way once their preferences match (for example
 `docker_network` set to the network they already use). Keep these stable, and
 change them only with a migration note in the README:
 
-- the stack layout, the `.holo-stack` marker, the `.disabled` marker, the
-  per-service `compose.local.yml` override, and include order (byte order by
+- the stack layout, the `.holo-stack` marker, the `.disabled` marker of a
+  service and of a stack root, the per-service `compose.local.yml` override, and include order (byte order by
   path), pinned by the tests in `compose.rs` and `stack.rs`;
 - `docker compose` running from the stack root with `[-f compose.yml]
   -f compose.auto.yml`, so the project name stays the same;

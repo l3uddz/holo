@@ -32,6 +32,7 @@ use crate::infra;
 use crate::managed;
 use crate::overrides::{self, LabelWrite, Restored};
 use crate::stack::{Service, Stack};
+use crate::target;
 
 /// The template that `holo docker access` supports.
 const TEMPLATE: &str = "dockflare";
@@ -140,6 +141,10 @@ fn checks<'a>(config: &'a Config, options: &Options<'_>) -> Result<Run<'a>> {
         stack,
         service,
     } = address::find(config, &Address::parse(options.service)?)?;
+    ensure!(
+        target::is_enabled(stack.root()),
+        target::disabled(&stack_name)
+    );
     infra::check(&stack_name, &stack)?;
     check_service(&service)?;
     let public_domain = config

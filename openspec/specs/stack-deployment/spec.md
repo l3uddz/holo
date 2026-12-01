@@ -607,3 +607,13 @@ When a stack has the marker `.holo-stack` but no service directory and no base `
 - **GIVEN** the registered stack `base` holds `dockflare` from the `dockflare` template
 - **WHEN** the user runs `holo docker access dockflare --email user@example.com`
 - **THEN** holo fails with that error, before it sends any request to Cloudflare or asks anything
+
+### Requirement: Access on a disabled stack
+
+`holo docker access <service>` SHALL fail before any check or change when the service's stack is disabled, with the message that `holo docker up` gives for that stack. This includes `--check`.
+
+#### Scenario: Access refused
+
+- **GIVEN** the disabled stack `media` with the service `plex`
+- **WHEN** the user runs `holo docker access plex --check`
+- **THEN** holo fails, names `holo stack enable media`, and sends no request to Cloudflare

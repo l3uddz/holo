@@ -9,9 +9,10 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::Config;
 use holo_log::{done, note};
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::stack::{MARKER, SERVICE_FILE, Stack, clean, is_skipped};
+use crate::{infra, target};
 
 /// Service directory names of every registered stack other than the one at
 /// `here`, each mapped to the registered name of the stack that has it.
@@ -191,6 +192,16 @@ enum StackCommand {
         /// Registered name
         name: String,
     },
+    /// Include a disabled stack in `holo docker up` again
+    Enable {
+        /// Registered name
+        name: String,
+    },
+    /// Keep a stack out of `holo docker up`; its containers keep running
+    Disable {
+        /// Registered name
+        name: String,
+    },
 }
 
 /// Runs a `holo stack` subcommand against `config`.
@@ -205,7 +216,37 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
         StackCommand::Add { target, name } => add(&mut config, target, name.as_deref()),
         StackCommand::Ls => list(&config),
         StackCommand::Rm { name } => remove(&mut config, name),
+        StackCommand::Enable { name } => set_enabled(&config, name, true),
+        StackCommand::Disable { name } => set_enabled(&config, name, false),
     }
+}
+
+/// `holo stack enable` and `disable`: change only the stack's state, never
+/// its containers.
+fn set_enabled(config: &Config, name: &str, enabled: bool) -> Result<()> {
+    let path = config
+        .stacks()
+        .get(name)
+        .ok_or_else(|| target::unknown(config, name))?;
+    let stack = Stack::open(path).with_context(|| format!("registered stack `{name}`"))?;
+    let state = if enabled { "enabled" } else { "disabled" };
+    if !stack.set_enabled(enabled)? {
+        note!("stack `{name}` is already {state}");
+    } else if enabled {
+        done!("stack `{name}` enabled; run `holo docker up {name}` to start it");
+    } else {
+        done!(
+            "stack `{name}` disabled; `holo docker up` skips it now; run `holo docker down {name}` \
+             to stop its containers"
+        );
+        if name == infra::NAME {
+            warn!(
+                "`{name}` holds the host-wide services; while it is disabled, `holo docker up` \
+                 does not start or update the tunnel, the proxy or autoheal"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The error when `stacks_dir` has no value.
@@ -380,7 +421,12 @@ fn list(config: &Config) -> Result<()> {
     let mut out = io::stdout().lock();
     for (name, path) in config.stacks() {
         let missing = if path.is_dir() { "" } else { " (missing)" };
-        writeln!(out, "{name:<width$}{}{missing}", path.display())?;
+        let state = if target::is_enabled(path) {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        writeln!(out, "{state:<9} {name:<width$}{}{missing}", path.display())?;
     }
     Ok(())
 }
