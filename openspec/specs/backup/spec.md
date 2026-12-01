@@ -647,3 +647,41 @@ While holo archives an app, the progress line SHALL count the compressed bytes t
 - **GIVEN** the newest healthy run holds a 38.2 GiB archive of `plex`
 - **WHEN** holo archives `plex`
 - **THEN** the progress line shows `of ~38.2 GiB`
+
+### Requirement: Minimum free space
+
+After the space check passes and `backup_min_free` is set, holo SHALL subtract the estimate, or 0 without one, from the free space of `backup_dir`. When the result is less than `backup_min_free`, holo SHALL skip the backup before it stops any container. It SHALL warn with the free space, the estimate, the space left and the minimum, write no run, upload nothing, delete no run, and exit with 1. An equal result SHALL go on.
+
+#### Scenario: Margin too small
+
+- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 150.0 GiB free, and the estimate is 80.0 GiB
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo warns `skipped the backup: backup_dir has 150.0 GiB free, the new run needs about 80.0 GiB, which would leave 70.0 GiB, less than backup_min_free 100.0 GiB. Free space, or lower backup_min_free`, stops no container, writes no run, and exits with 1
+
+#### Scenario: First run
+
+- **GIVEN** `backup_min_free` is `100G`, no earlier run, and `backup_dir` has 60.0 GiB free
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo skips the backup, because 60.0 GiB is less than 100.0 GiB
+
+#### Scenario: Enough margin
+
+- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 300.0 GiB free, and the estimate is 80.0 GiB
+- **WHEN** the user runs `holo backup create`
+- **THEN** the backup runs
+
+#### Scenario: Run that cannot fit
+
+- **GIVEN** `backup_min_free` is set, and the estimate is larger than the free space
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo fails with the error of the space check, not with a skip
+
+### Requirement: Minimum free space in a dry run
+
+When `backup_min_free` is set, `holo backup create --dry-run` SHALL print the space left after the run next to the free space and the estimate. When the real run would skip, it SHALL warn `the run would be skipped` with the same sizes, list no containers to stop and no runs to upload or remove, and exit with 0 unless planning fails.
+
+#### Scenario: Dry run that would skip
+
+- **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 150.0 GiB free, and the estimate is 80.0 GiB
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo prints `70.0 GiB left after the run`, warns that the run would be skipped, lists no stop, upload or removal, and exits with 0
