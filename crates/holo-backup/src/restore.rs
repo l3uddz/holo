@@ -114,7 +114,7 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         return Ok(ExitCode::from(130));
     }
     let (status, hint) = result?;
-    print_hint(hint);
+    print_hint(config, hint);
     Ok(status)
 }
 
@@ -138,16 +138,35 @@ impl Hint {
     }
 }
 
-fn print_hint(hint: Option<Hint>) {
+fn print_hint(config: &Config, hint: Option<Hint>) {
     match hint {
         Some(Hint::Deploy) => {
             note!("run `holo docker up` when ready to deploy the restored stacks");
         }
         Some(Hint::Start(apps)) => {
-            note!("run `holo docker up` to start {}", apps.join(", "));
+            let stacks = stacks_of(config, &apps);
+            note!(
+                "run `holo docker up {}` to start {}",
+                stacks.join(" "),
+                apps.join(", ")
+            );
         }
         None => {}
     }
+}
+
+/// The registered stacks that hold the services `apps`, in name order. A
+/// bare `holo docker up` would deploy every stack, so the hint names them.
+fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
+    config
+        .stacks()
+        .iter()
+        .filter(|(_, root)| {
+            holo_docker::view::backup_services(root)
+                .is_ok_and(|services| services.iter().any(|s| apps.contains(&s.name)))
+        })
+        .map(|(name, _)| name.clone())
+        .collect()
 }
 
 fn restore(
@@ -464,11 +483,19 @@ fn leftovers(data: &Path) -> Result<()> {
         let entry = entry?;
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        if name.starts_with('.')
-            && (name.contains(".restore-") || name.contains(".replaced-"))
-            && entry.file_type()?.is_dir()
-        {
-            note!("existing restore folder {}", entry.path().display());
+        if !name.starts_with('.') || !entry.file_type()?.is_dir() {
+            continue;
+        }
+        if name.contains(".replaced-") {
+            note!(
+                "{} holds old data from an earlier restore; remove it when you no longer need it",
+                entry.path().display()
+            );
+        } else if name.contains(".restore-") {
+            note!(
+                "{} is left from an interrupted restore; remove it",
+                entry.path().display()
+            );
         }
     }
     Ok(())

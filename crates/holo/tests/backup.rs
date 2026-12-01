@@ -1070,11 +1070,18 @@ fn a_failed_unpack_keeps_the_live_app() {
 fn restore_dry_run_prints_what_would_change_without_a_helper() {
     let fx = backed_up();
     fx.write("data/.alpha.restore-20260301T000000Z/file", "stale");
+    fx.write("data/.alpha.replaced-20260201T000000Z/file", "old");
     restore(&fx)
         .args(["--apps", "--dry-run"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("existing restore folder"))
+        .stderr(predicate::str::contains(
+            ".alpha.restore-20260301T000000Z is left from an interrupted restore; remove it",
+        ))
+        .stderr(predicate::str::contains(
+            ".alpha.replaced-20260201T000000Z holds old data from an earlier restore; remove it \
+             when you no longer need it",
+        ))
         .stderr(predicate::str::contains("move the old app folder"))
         .stderr(predicate::str::contains("stop container provider"));
     assert!(!fx.log().contains("__helper"));
@@ -1177,7 +1184,9 @@ fn recover_interrupted_restore(fx: &Fixture) {
         .arg("alpha")
         .assert()
         .success()
-        .stderr(predicate::str::contains("existing restore folder"))
+        .stderr(predicate::str::contains(
+            "is left from an interrupted restore",
+        ))
         .stderr(predicate::str::contains("recovering containers for alpha"));
     assert!(!fx.path("config/backup-stopped").exists());
     assert!(data.join(".alpha.restore-20260201T000000Z").is_dir());
@@ -2009,7 +2018,7 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
     let stderr = String::from_utf8_lossy(&output.get_output().stderr);
     // No container ran, so holo restarted none.
     assert!(
-        stderr.contains("run `holo docker up` to start alpha, beta"),
+        stderr.contains("run `holo docker up media` to start alpha, beta"),
         "{stderr}"
     );
     for path in ["config/config.toml", "config/env.toml", "stack"] {
