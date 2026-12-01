@@ -223,18 +223,45 @@ pub(crate) struct Run {
 
 impl Run {
     pub(crate) fn start(base: &Path, time: &str) -> Result<Self> {
-        let final_path = base.join(time);
-        let partial = base.join(format!("{time}.partial"));
+        let run = Self::paths(base, time);
         ensure!(
-            !final_path.try_exists()?,
+            !run.final_path.try_exists()?,
             "backup run {time} already exists; try again in a second"
         );
-        private_dir(&partial)?;
-        private_dir(&partial.join("apps"))?;
-        Ok(Self {
-            partial,
-            final_path,
-        })
+        private_dir(&run.partial)?;
+        private_dir(&run.partial.join("apps"))?;
+        Ok(run)
+    }
+
+    pub(crate) fn start_download(base: &Path, time: &str) -> Result<Self> {
+        let run = Self::paths(base, time);
+        match fs::symlink_metadata(&run.final_path) {
+            Ok(_) => anyhow::bail!("backup run {time} already exists in backup_dir"),
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("check {}", run.final_path.display()));
+            }
+        }
+        if let Err(err) = private_dir(&run.partial) {
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::AlreadyExists)
+            {
+                anyhow::bail!(
+                    "{} already exists. Remove it before downloading again",
+                    run.partial.display()
+                );
+            }
+            return Err(err);
+        }
+        Ok(run)
+    }
+
+    fn paths(base: &Path, time: &str) -> Self {
+        Self {
+            partial: base.join(format!("{time}.partial")),
+            final_path: base.join(time),
+        }
     }
 
     pub(crate) fn finish(self, manifest: &Manifest) -> Result<()> {
@@ -244,6 +271,10 @@ impl Run {
         file.sync_all()?;
         Manifest::read(&self.partial)?;
         File::open(self.partial.join("apps"))?.sync_all()?;
+        self.publish()
+    }
+
+    pub(crate) fn publish(self) -> Result<()> {
         File::open(&self.partial)?.sync_all()?;
         rustix::fs::renameat_with(
             rustix::fs::CWD,

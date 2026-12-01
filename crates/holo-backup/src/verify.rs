@@ -117,21 +117,26 @@ fn is_partial(path: &Path) -> bool {
 pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
     let dir = run_dir(config, run)?;
     let manifest = Manifest::read(&dir)?;
-    let mut failed = false;
-    for archive in &manifest.archives {
-        let path = archive_path(&dir, archive);
-        if let Err(err) = verify_archive(archive, &path, &manifest) {
+    let valid = archives_valid(&dir, &manifest, manifest.archives.iter());
+    Ok(ExitCode::from(u8::from(!valid)))
+}
+
+pub(crate) fn archives_valid<'a>(
+    dir: &Path,
+    manifest: &Manifest,
+    archives: impl Iterator<Item = &'a Archive>,
+) -> bool {
+    let mut valid = true;
+    for archive in archives {
+        let path = archive_path(dir, archive);
+        if let Err(err) = verify_archive(archive, &path, manifest) {
             warn!("{}: {err:#}", path.display());
-            failed = true;
+            valid = false;
         } else {
             done!("verified {}", path.display());
         }
     }
-    Ok(if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    valid
 }
 
 fn verify_archive(archive: &Archive, path: &Path, manifest: &Manifest) -> Result<()> {

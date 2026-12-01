@@ -66,6 +66,14 @@ enum BackupCommand {
     },
     /// Upload missing runs and apply retention without writing a new run.
     Upload,
+    /// Download and verify an uploaded run.
+    Download {
+        /// Run name or latest.
+        run: String,
+        /// Read runs from this host's folder on the remote.
+        #[arg(long)]
+        host: Option<String>,
+    },
     /// Check the hashes and compressed archives of a run.
     Verify {
         /// Run name, run folder, or latest.
@@ -122,6 +130,7 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
         BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
         BackupCommand::Ls { .. } => verify::ls(config),
         BackupCommand::Upload => remote::upload(config),
+        BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
         BackupCommand::Verify { run } => verify::verify(config, run),
     }
 }

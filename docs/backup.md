@@ -145,6 +145,27 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
+## Restore a run from the remote
+
+Choose an uploaded run from the remote list. To copy the newest uploaded
+run, use `latest`. If the run belongs to another host, pass `--host`.
+
+```sh
+holo backup ls --remote --host old-host
+holo backup download 20261201T030000Z --host old-host
+holo restore 20261201T030000Z --dry-run
+holo restore 20261201T030000Z
+```
+
+holo downloads the run to `backup_dir` and checks each archive that the
+manifest marks complete. It reports the download when the checks pass.
+If the download fails, holo leaves a `.partial` folder. Remove that folder
+before you download the same run again.
+
+If you download an old run of this host outside the local limit, restore
+it before the next `holo backup create`. Retention removes that run. holo
+keeps runs whose manifests name another host.
+
 ## Backup modes
 
 holo backs up each app in one of three modes:

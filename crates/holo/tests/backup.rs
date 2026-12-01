@@ -1700,9 +1700,13 @@ fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
 }
 
 #[test]
-fn manual_upload_and_remote_listing_require_backup_remote() {
+fn remote_commands_require_backup_remote() {
     let fx = Fixture::with_rclone();
-    for args in [&["backup", "upload"][..], &["backup", "ls", "--remote"][..]] {
+    for args in [
+        &["backup", "upload"][..],
+        &["backup", "ls", "--remote"][..],
+        &["backup", "download", "latest"][..],
+    ] {
         fx.holo()
             .args(args)
             .assert()
@@ -1710,6 +1714,176 @@ fn manual_upload_and_remote_listing_require_backup_remote() {
             .stderr(predicate::str::contains("set backup_remote"));
     }
     assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
+fn an_older_download_is_private_and_can_be_restored() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    fx.seed_run(SECOND_RUN);
+    fx.move_to_remote(SECOND_RUN, "host");
+    let files = ["manifest.toml", "holo.tar.zst", "apps/alpha.tar.zst"];
+    for name in files {
+        fs::set_permissions(remote.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "✓ downloaded {FIRST_RUN}"
+        )));
+    let local = fx.run();
+    assert_eq!(local.file_name().unwrap(), FIRST_RUN);
+    assert_eq!(mode(&local), 0o700);
+    for name in files {
+        assert_eq!(mode(&local.join(name)), 0o600, "{name}");
+    }
+    fx.write("data/alpha/data", "changed after backup");
+    fx.holo()
+        .args(["restore", FIRST_RUN, "alpha", "--apps"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn latest_download_from_an_old_host_can_have_a_failed_app() {
+    let fx = Fixture::with_rclone();
+    fx.create()
+        .env("HOLO_HOSTNAME", "old")
+        .env("FAKE_FAILED_APP", "alpha")
+        .assert()
+        .code(1);
+    fx.move_latest_run(SECOND_RUN);
+    fx.move_to_remote(SECOND_RUN, "old");
+    fx.write(
+        &format!("remote/servers/old/{THIRD_RUN}/holo.tar.zst"),
+        "missing manifest",
+    );
+
+    fx.remote()
+        .args(["backup", "download", "latest", "--host", "old"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "✓ downloaded {SECOND_RUN}"
+        )));
+    let local = fx.run();
+    assert_eq!(local.file_name().unwrap(), SECOND_RUN);
+    assert!(!local.join("apps/alpha.tar.zst").exists());
+    fx.holo()
+        .args(["backup", "verify", SECOND_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("archive failed in this run"));
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "keeping run {SECOND_RUN}: it belongs to the host old"
+        )));
+    assert!(local.join("manifest.toml").is_file());
+    assert!(!fx.remote_host("host").join(SECOND_RUN).exists());
+}
+
+#[test]
+fn a_damaged_download_stays_partial_and_reports_the_archive() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_DAMAGE", "hash")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("SHA-256 or size mismatch"))
+        .stderr(predicate::str::contains("holo.tar.zst"));
+    let local = fx.run();
+    assert_eq!(
+        local.file_name().unwrap().to_str().unwrap(),
+        format!("{FIRST_RUN}.partial")
+    );
+    assert_eq!(mode(&local), 0o700);
+    assert!(local.join("manifest.toml").is_file());
+}
+
+#[test]
+fn download_refuses_an_existing_local_destination_and_a_remote_without_a_manifest() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.write(
+        &format!("backups/{FIRST_RUN}.partial/sentinel"),
+        "keep this",
+    );
+    fx.write(
+        &format!("remote/servers/host/{SECOND_RUN}/holo.tar.zst"),
+        "not uploaded",
+    );
+
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!("{FIRST_RUN}.partial")))
+        .stderr(predicate::str::contains(
+            "Remove it before downloading again",
+        ));
+    let final_dir = fx.path("backups").join(FIRST_RUN);
+    fs::rename(
+        fx.path("backups").join(format!("{FIRST_RUN}.partial")),
+        &final_dir,
+    )
+    .unwrap();
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "backup run {FIRST_RUN} already exists"
+        )));
+    fx.remote()
+        .args(["backup", "download", SECOND_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "backup run {SECOND_RUN} is not uploaded"
+        )));
+    assert_eq!(
+        fs::read_to_string(final_dir.join("sentinel")).unwrap(),
+        "keep this"
+    );
+    assert!(!fx.rclone_log().contains("copy "));
+}
+
+#[test]
+fn term_during_download_leaves_only_a_private_partial_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let child = fx
+        .remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_BLOCK", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    terminate_rclone(&fx, child);
+
+    let local = fx.run();
+    assert_eq!(
+        local.file_name().unwrap().to_str().unwrap(),
+        format!("{FIRST_RUN}.partial")
+    );
+    assert_eq!(mode(&local), 0o700);
+    assert!(remote.join("manifest.toml").is_file());
 }
 
 #[test]

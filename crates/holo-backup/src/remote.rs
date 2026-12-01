@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
+use std::fs;
 use std::io::{self, Write as _};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -9,7 +11,7 @@ use holo_config::{BackupLock, Config, Key};
 use holo_log::{done, note, step};
 use tracing::warn;
 
-use crate::manifest::{self, MANIFEST_FILE, Manifest, Status, is_timestamp};
+use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
 use crate::{rclone, run, verify};
@@ -96,6 +98,28 @@ impl<'a> Remote<'a> {
             };
             writeln!(stdout, "{name}  {status}  {} bytes", run.size())?;
         }
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn download(&self, base: &Path, requested: &str) -> Result<ExitCode> {
+        let Some(runs) = self.checked_listing(self.runs())? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        let name = download_name(&runs, requested)?;
+        self.interrupt.check()?;
+        manifest::create_backup_dir(base)?;
+        let run = Run::start_download(base, name)?;
+        step!("downloading {name}");
+        rclone::run(
+            self.interrupt,
+            "copy",
+            [OsStr::new(&self.run_path(name)), run.partial.as_os_str()],
+        )?;
+        protect_download(&run.partial)?;
+        check_download(&run.partial, name)?;
+        self.interrupt.check()?;
+        run.publish()?;
+        done!("downloaded {name}");
         Ok(ExitCode::SUCCESS)
     }
 
@@ -249,6 +273,15 @@ pub(crate) fn ls(config: &Config, host: Option<&str>) -> Result<ExitCode> {
     interrupt.finish("backup ls", remote.print_runs())
 }
 
+pub(crate) fn download(config: &Config, run: &str, host: Option<&str>) -> Result<ExitCode> {
+    let host = requested_host(config, host)?;
+    let interrupt = Interrupt::new(config)?;
+    let remote = Remote::new(config, &host, &interrupt)?;
+    let _lock = BackupLock::take(config.path())?;
+    let base = manifest::backup_dir(config)?;
+    interrupt.finish("backup download", remote.download(&base, run))
+}
+
 fn requested_host(config: &Config, host: Option<&str>) -> Result<String> {
     host.map_or_else(|| manifest::host_name(config), |name| Ok(name.to_owned()))
 }
@@ -357,5 +390,56 @@ fn check_sizes(local: &Files, remote: &Files) -> Result<()> {
             "remote file {file} is missing or has the wrong size"
         );
     }
+    Ok(())
+}
+
+fn download_name<'a>(runs: &'a Runs, requested: &str) -> Result<&'a str> {
+    if requested == "latest" {
+        return runs
+            .iter()
+            .rev()
+            .find_map(|(name, run)| run.uploaded().then_some(name.as_str()))
+            .context("there are no uploaded backup runs for this host");
+    }
+    runs.get_key_value(requested)
+        .filter(|(_, run)| run.uploaded())
+        .map(|(name, _)| name.as_str())
+        .with_context(|| format!("backup run {requested} is not uploaded"))
+}
+
+fn protect_download(dir: &Path) -> Result<()> {
+    for entry in ignore::WalkBuilder::new(dir)
+        .standard_filters(false)
+        .build()
+        .skip(1)
+    {
+        let entry = entry.with_context(|| format!("read downloaded files in {}", dir.display()))?;
+        let path = entry.path();
+        let kind = entry.file_type().context("missing downloaded file type")?;
+        ensure!(
+            kind.is_file() || kind.is_dir(),
+            "{} is not a regular file or folder",
+            path.display()
+        );
+        let mode = if kind.is_dir() { 0o700 } else { 0o600 };
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+            .with_context(|| format!("set permissions on {}", path.display()))?;
+        fs::File::open(path)?
+            .sync_all()
+            .with_context(|| format!("sync {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn check_download(dir: &Path, name: &str) -> Result<()> {
+    let manifest = Manifest::read(dir)?;
+    let completed = manifest
+        .archives
+        .iter()
+        .filter(|archive| archive.status == Status::Complete);
+    ensure!(
+        verify::archives_valid(dir, &manifest, completed),
+        "download of {name} failed verification"
+    );
     Ok(())
 }
