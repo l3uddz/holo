@@ -85,7 +85,7 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while it runs
 
 - **GIVEN** holo was killed while it restored `plex`
 - **WHEN** the user next runs `holo backup create` or `holo restore`
-- **THEN** holo starts the containers it had stopped, and notes each `.plex.restore-*` and `.plex.replaced-*` folder without deleting it
+- **THEN** holo starts the containers it had stopped, and notes each `.plex.restore-*` folder as left from an interrupted restore and each `.plex.replaced-*` folder as old data from an earlier restore, without deleting either
 
 ### Requirement: Owners on another host
 
@@ -170,7 +170,7 @@ With `--dry-run`, `holo restore` SHALL run every check, then print what it would
 
 `holo restore` SHALL end with a hint to run `holo docker up` only when it is needed:
 - when it wrote any config or stack file, the hint SHALL be to deploy the restored stacks;
-- otherwise, when a restored app had no running container to restart, the hint SHALL name those apps.
+- otherwise, when a restored app had no running container to restart, the hint SHALL name those apps and the registered stacks that hold them, as `holo docker up <stack>…`.
 
 Otherwise it SHALL print no hint. A dry run or an interrupted restore SHALL print no hint.
 
@@ -187,9 +187,9 @@ Otherwise it SHALL print no hint. A dry run or an interrupted restore SHALL prin
 
 #### Scenario: App without a container
 
-- **GIVEN** no container binds `/opt/plex`
+- **GIVEN** no container binds `/opt/plex`, a service of the registered stack `media`
 - **WHEN** the user runs `holo restore latest plex`
-- **THEN** holo ends with a hint to run `holo docker up` to start `plex`
+- **THEN** holo ends with a hint to run `holo docker up media` to start `plex`
 
 ### Requirement: Free space in restore errors
 
