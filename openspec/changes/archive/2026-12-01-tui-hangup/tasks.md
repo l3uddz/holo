@@ -8,4 +8,4 @@
 
 ## 3. Archive and verify
 
-- [ ] Run the PTY regression tests five times. Sync the delta and archive the change. Validate all specs with `openspec validate --all --strict`. Commit as `chore(openspec): archive the tui hangup change`. Run `mise run ci`.
+- [x] Run the PTY regression tests five times. Sync the delta and archive the change. Validate all specs with `openspec validate --all --strict`. Commit as `chore(openspec): archive the tui hangup change`. Run `mise run ci`.
