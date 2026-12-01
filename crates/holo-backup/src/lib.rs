@@ -7,6 +7,8 @@ mod extract;
 mod helper;
 mod manifest;
 mod proc;
+#[allow(dead_code, reason = "used by the remote upload step in task 3.2")]
+mod rclone;
 mod restore;
 mod retention;
 mod rules;
