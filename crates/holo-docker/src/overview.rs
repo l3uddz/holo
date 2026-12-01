@@ -129,7 +129,12 @@ pub enum ContainerState {
     Unhealthy,
 }
 
-const FORMAT: &str = r#"{{.Label "holo.stack"}}{{"\t"}}{{.Label "com.docker.compose.service"}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}{{"\t"}}{{.Label "holo.ingress"}}{{"\t"}}{{.Label "holo.ingress.hostname"}}"#;
+const FORMAT: &str = concat!(
+    r#"{{.Label "holo.stack"}}{{"\t"}}{{.Label "com.docker.compose.service"}}{{"\t"}}"#,
+    r#"{{.State}}{{"\t"}}{{.Status}}{{"\t"}}"#,
+    r#"{{.Label "holo.ingress"}}{{"\t"}}{{.Label "holo.ingress.hostname"}}{{"\t"}}"#,
+    r#"{{.Label "dockflare.enable"}}{{"\t"}}{{.Label "dockflare.hostname"}}"#,
+);
 
 type Services = BTreeMap<String, Containers>;
 type Projects = BTreeMap<String, Services>;
@@ -248,25 +253,26 @@ fn template(service: &Service) -> Option<Template> {
 fn parse(output: &str) -> Projects {
     let mut projects = Projects::new();
     for line in output.lines() {
-        let mut fields = line.splitn(6, '\t');
-        let (Some(project), Some(service), Some(state), Some(status), Some(kind), Some(hostname)) = (
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-            fields.next(),
-        ) else {
+        let mut fields = line.split('\t');
+        let [
+            Some(project),
+            Some(service),
+            Some(state),
+            Some(status),
+            Some(kind),
+            Some(hostname),
+            Some(dockflare_enabled),
+            Some(dockflare_hostname),
+            None,
+        ] = std::array::from_fn(|_| fields.next())
+        else {
             continue;
         };
-        if project.is_empty() || service.is_empty() || hostname.contains('\t') {
+        if project.is_empty() || service.is_empty() {
             continue;
         }
         let state_label = container_state(state, status);
-        let route = (!hostname.is_empty()).then(|| Route {
-            kind: kind.to_owned(),
-            hostname: hostname.to_owned(),
-        });
+        let route = container_route(kind, hostname, dockflare_enabled, dockflare_hostname);
         projects
             .entry(project.to_owned())
             .or_default()
@@ -287,6 +293,25 @@ fn parse(output: &str) -> Projects {
             });
     }
     projects
+}
+
+fn container_route(
+    kind: &str,
+    hostname: &str,
+    dockflare_enabled: &str,
+    dockflare_hostname: &str,
+) -> Option<Route> {
+    let (kind, hostname) = if !hostname.is_empty() {
+        (kind, hostname)
+    } else if dockflare_enabled == "true" && !dockflare_hostname.is_empty() {
+        ("tunnel", dockflare_hostname)
+    } else {
+        return None;
+    };
+    Some(Route {
+        kind: kind.to_owned(),
+        hostname: hostname.to_owned(),
+    })
 }
 
 fn container_state(state: &str, status: &str) -> ContainerState {
@@ -315,13 +340,13 @@ mod tests {
     #[test]
     fn parses_only_fixed_fields_and_keeps_the_worst_replica_state() {
         let projects = parse(concat!(
-            "media\tplex\trunning\tUp (healthy)\tdirect\tplex.example.com\n",
-            "media\tplex\texited\tExited (1)\t\t\n",
-            "media\tplex\trunning\tUp (unhealthy)\t\t\n",
-            "media\tstarting\trunning\tUp (health: starting)\tprivate\t\n",
-            "media\tbad\n",
-            "media\textra\trunning\tUp\t\t\tmore\n",
-            "media\t\trunning\tUp\t\t\n",
+            "media\tplex\trunning\tUp (healthy)\tdirect\tplex.example.com\t\t\n",
+            "media\tplex\texited\tExited (1)\t\t\t\t\n",
+            "media\tplex\trunning\tUp (unhealthy)\t\t\t\t\n",
+            "media\tstarting\trunning\tUp (health: starting)\tprivate\t\t\t\n",
+            "media\tmissing\trunning\tUp\t\t\ttrue\n",
+            "media\textra\trunning\tUp\t\t\ttrue\textra.example.com\tmore\n",
+            "media\t\trunning\tUp\t\t\t\t\n",
         ));
         let media = &projects["media"];
         let plex = &media["plex"];
@@ -340,6 +365,60 @@ mod tests {
     }
 
     #[test]
+    fn asks_docker_for_the_fields_that_parse_reads() {
+        // Eight fields, so seven tabs; the last two are Dockflare's labels.
+        assert_eq!(FORMAT.matches(r#"{{"\t"}}"#).count(), 7);
+        assert!(
+            FORMAT.ends_with(
+                r#"{{.Label "dockflare.enable"}}{{"\t"}}{{.Label "dockflare.hostname"}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn parses_an_enabled_dockflare_route() {
+        let projects = parse("infra\tdockflare\trunning\tUp\t\t\ttrue\tdockflare.example.com\n");
+        assert_eq!(
+            projects["infra"]["dockflare"].route,
+            Some(Route {
+                kind: "tunnel".into(),
+                hostname: "dockflare.example.com".into(),
+            })
+        );
+    }
+
+    #[test]
+    fn prefers_a_holo_route_to_a_dockflare_route() {
+        for kind in ["public", "private", "direct"] {
+            let projects = parse(&format!(
+                "media\tplex\trunning\tUp\t{kind}\tplex.example.com\ttrue\ttunnel.example.com\n"
+            ));
+            assert_eq!(
+                projects["media"]["plex"].route,
+                Some(Route {
+                    kind: kind.into(),
+                    hostname: "plex.example.com".into(),
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn ignores_dockflare_routes_without_explicit_enable_or_hostname() {
+        for (enabled, hostname) in [
+            ("false", "dockflare.example.com"),
+            ("", "dockflare.example.com"),
+            ("True", "dockflare.example.com"),
+            ("true", ""),
+        ] {
+            let projects = parse(&format!(
+                "infra\tdockflare\trunning\tUp\t\t\t{enabled}\t{hostname}\n"
+            ));
+            assert_eq!(projects["infra"]["dockflare"].route, None);
+        }
+    }
+
+    #[test]
     fn joins_by_directory_name_and_keeps_sorted_helper_rows() {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("media");
@@ -348,9 +427,9 @@ mod tests {
         fs::write(svc.join("compose.yml"), "").unwrap();
         let stack = registered(&tmp, "apps", &root);
         let projects = parse(concat!(
-            "media\tplex\trunning\tUp (healthy)\t\t\n",
-            "media\ta-helper\texited\tExited (1)\t\t\n",
-            "apps\tnot-this-project\tcreated\tCreated\t\t\n",
+            "media\tplex\trunning\tUp (healthy)\t\t\t\t\n",
+            "media\ta-helper\texited\tExited (1)\t\t\t\t\n",
+            "apps\tnot-this-project\tcreated\tCreated\t\t\t\t\n",
         ));
         let stack = read_stack(&stack, &projects);
         let [helper, plex] = stack.rows.as_slice() else {
