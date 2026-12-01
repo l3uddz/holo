@@ -2,8 +2,9 @@
 
 This page helps you make a service reachable from the internet at
 `<name>.<public_domain>`, such as `whoami.example.com`, and turn a route off.
+For other terms, see [Words holo uses](README.md#words-holo-uses).
 
-A route is optional. A stack can give a route to any, all or none of its
+A route is optional. A stack can give a route to any, all, or none of its
 services. A host without a tunnel or Caddy deploys its services without
 routes.
 
@@ -13,7 +14,7 @@ routes.
 | --- | --- | --- |
 | `public` | Through the Cloudflare tunnel, open to everyone | cloudflared, set up by [Dockflare](dockflare.md) |
 | `private` | Through the Cloudflare tunnel, behind a Cloudflare Access login | cloudflared, set up by [Dockflare](dockflare.md) |
-| `direct` | On ports 80 and 443 of the host, outside Cloudflare's proxy and tunnel | [Caddy](caddy.md) |
+| `direct` | On ports 80 and 443 of the host, outside the Cloudflare proxy and tunnel | [Caddy](caddy.md) |
 | `none` | No route | |
 
 Every route needs `public_domain`. Set it with
@@ -32,7 +33,7 @@ services:
 ```
 
 `holo docker new` writes these labels for you when you add `--public`,
-`--private` or `--direct` with a port:
+`--private`, or `--direct` with a port:
 
 ```sh
 holo docker new whoami --image traefik/whoami:v1.10 --public 80
@@ -49,14 +50,14 @@ For a `public` or `private` service, holo writes these labels:
 - `dockflare.hostname` is `<service>.<public_domain>`, such as
   `whoami.example.com`.
 - `dockflare.service` is `http://<hostname>:<port>`. The hostname is the
-  service's own `hostname`, such as `whoami.internal`, or else its service
-  name.
+  `hostname` set on the service, such as `whoami.internal`, or else its
+  service name.
 - `dockflare.access.groups` is `dockflare_public_group` for `public`, and
   `dockflare_private_group` for `private`. The defaults are the built-in
   groups of Dockflare, `public-default-bypass` and `authenticated-default`.
-  Any group must exist in Dockflare. If not, the route has no Access. See
-  [Access groups](dockflare.md#access-groups).
-- `holo.ingress.hostname` records the route on the container. So
+  Any group must exist in Dockflare. If it does not exist, the route has no
+  Access protection. See [Access groups](dockflare.md#access-groups).
+- `holo.ingress.hostname` records the route on the container.
   `docker ps --filter label=holo.ingress.hostname` lists the containers that
   have a route.
 
@@ -73,11 +74,11 @@ rules, keeps them. holo only adds the tunnel network.
 
 ## Direct routes: `direct`
 
-Some traffic must not pass through the proxy or the tunnel of Cloudflare,
-such as media streaming. A direct route serves a service on ports 80 and 443
-of the host, through [Caddy](https://caddyserver.com) and
+Some traffic must not pass through the Cloudflare proxy or tunnel, such as
+media streaming. A direct route serves a service on ports 80 and 443 of the
+host through [Caddy](https://caddyserver.com) and
 [caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy),
-with a certificate from Let's Encrypt. To set up Caddy, see
+with a TLS certificate from Let's Encrypt. To set up Caddy, see
 [Caddy](caddy.md).
 
 ```yaml
@@ -103,7 +104,7 @@ creates it if it is missing. The rules of tunnel routes apply too:
 - The service keeps its default network.
 - If `direct_network` is the same as `docker_network`, holo uses the default
   network of the stack.
-- A bad port or name only gives a warning.
+- An invalid port or name produces a warning only.
 
 A service on `network_mode: host` gets
 `holo.caddy.reverse_proxy: "<lan_ip>:<port>"` and no network. Use an IPv4
@@ -124,28 +125,28 @@ Before you use direct routes, read
 ## Controllers
 
 A controller is the container that serves routes. holo attaches a
-controller to its network, and gives it no route of its own.
+controller to its network and gives it no route of its own.
 
 ### Tunnel controllers
 
 cloudflared serves the tunnel routes. It carries the label
 `holo.ingress.controller: tunnel`. holo attaches it to `tunnel_network` the
-same way as a service with a route. So `up` creates the tunnel network even
-in a stack whose only tunnel user is cloudflared. The
+same way as a service with a route. `up` creates the tunnel network even in
+a stack whose only tunnel user is cloudflared. The
 [Dockflare template](dockflare.md) sets this label for you.
 
 After a `holo docker up` that wired at least one route, holo looks for a
 running container with that label anywhere on the host. If it finds none, it
-warns. The warning never fails the command, and the routes stay wired. So
-the order in which stacks deploy does not matter.
+warns. The warning never fails the command, and the routes stay wired. The
+order in which stacks deploy does not matter.
 
 The check sees only whether such a container runs. It cannot tell that
 Dockflare is down, that cloudflared has a wrong token or tunnel ID, or that
 the tunnel is not healthy in Cloudflare.
 
 To adopt a cloudflared that you set up by hand, add the label to its
-service, for example in its `compose.local.yml`, and deploy it again. Until
-it has the label, every `up` with a route warns.
+service, for example in `compose.local.yml`. Then deploy it again. Until it
+has the label, every `up` with a route warns.
 
 ```yaml
 services:
@@ -159,15 +160,15 @@ the networks that it already has.
 
 ### Direct controllers
 
-Caddy carries the label `holo.ingress.controller: direct`. So holo attaches
-it to `direct_network` without a route. After a `holo docker up` that wired
-a direct route, holo warns if no running container has that label, as it
-does for tunnel controllers.
+Caddy carries the label `holo.ingress.controller: direct`. holo attaches it
+to `direct_network` without a route. After a `holo docker up` that wired a
+direct route, holo warns if no running container has that label, as it does
+for tunnel controllers.
 
 ## Turn a route off on one host
 
-Set `holo.ingress: none` in the `compose.local.yml` of the service, then
-deploy:
+Set `holo.ingress: none` in `compose.local.yml` for the service. Then deploy
+the stack:
 
 ```sh
 holo docker override whoami --label holo.ingress=none
