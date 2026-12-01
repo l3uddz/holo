@@ -877,6 +877,36 @@ fn docker_down_refuses_a_project_that_another_folder_uses() {
     assert!(!log.contains(" down"), "{log}");
 }
 
+/// The files that `up` and `down` generate in the fixture's stack.
+const GENERATED: [&str; 3] = [
+    "stack/compose.auto.yml",
+    "stack/compose.auto.labels.yml",
+    "stack/compose.auto.ingress.yml",
+];
+
+#[test]
+fn a_refused_up_or_down_leaves_the_generated_files_as_they_were() {
+    for command in ["up", "down"] {
+        let fx = Fixture::new();
+        fx.other_folder();
+        fx.holo().args(["docker", command]).assert().failure();
+        for file in GENERATED {
+            assert!(!fx.path(file).exists(), "{command}: {file}");
+        }
+        for file in GENERATED {
+            fx.write(file, &format!("# old {file}\n"));
+        }
+        fx.holo().args(["docker", command]).assert().failure();
+        for file in GENERATED {
+            assert_eq!(fx.read(file), format!("# old {file}\n"), "{command}");
+        }
+        // Without the clash, the command writes them.
+        fs::remove_file(fx.path("project-containers")).unwrap();
+        fx.holo().args(["docker", command]).assert().success();
+        assert_ne!(fx.read(GENERATED[0]), format!("# old {}\n", GENERATED[0]));
+    }
+}
+
 #[test]
 fn docker_up_keeps_the_stacks_own_gone_and_unlabelled_containers() {
     let fx = Fixture::new();

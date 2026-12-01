@@ -14,6 +14,7 @@ use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
 use crate::exec::Cmd;
+use crate::files::Snapshot;
 use crate::ghcr::Credentials;
 use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
@@ -191,8 +192,9 @@ impl<'a> Deployment<'a> {
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
+        let before = self.generated_files()?;
         self.generate()?;
-        let prepared = self.prepare_host()?;
+        let prepared = self.prepare_host(&before)?;
         self.ensure_networks(&prepared.wired.networks)?;
         let mut records = self.start_dns(prepared.inspected.as_ref());
         self.login(&dotenv)?;
@@ -226,8 +228,9 @@ impl<'a> Deployment<'a> {
     /// Generates the Compose file and removes the stack's containers. The
     /// network is kept, since other stacks may use it.
     pub(crate) fn down(&self) -> Result<()> {
+        let before = self.generated_files()?;
         self.generate()?;
-        self.check_project_on_down()?;
+        self.check_project_on_down(&before)?;
         let records = self.dns_for_down();
 
         step!("stopping containers");
@@ -252,14 +255,30 @@ impl<'a> Deployment<'a> {
         )
     }
 
+    /// The generated files as they are now, to put back when a check
+    /// before any change to Docker refuses the stack.
+    pub(crate) fn generated_files(&self) -> Result<Snapshot> {
+        let root = self.stack.root();
+        Snapshot::take(
+            [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file)),
+        )
+    }
+
+    /// Like `check_project`, but puts back the generated files `before`
+    /// when it refuses, so a refused command leaves the stack as it was.
+    fn check_project_keeping(&self, project: &str, before: &Snapshot) -> Result<()> {
+        self.check_project(project)
+            .map_err(|err| put_back(before, err))
+    }
+
     /// The project folder check of `down`. Without the project name it only
     /// warns: `docker compose down` then shows Compose's own error.
-    fn check_project_on_down(&self) -> Result<()> {
+    fn check_project_on_down(&self, before: &Snapshot) -> Result<()> {
         match self
             .inspect()
             .and_then(|config| compose::project_name(&config))
         {
-            Ok(project) => self.check_project(&project),
+            Ok(project) => self.check_project_keeping(&project, before),
             Err(err) => {
                 warn!("not checking the folders of the stack's Compose project: {err:#}");
                 Ok(())
@@ -454,7 +473,7 @@ impl<'a> Deployment<'a> {
     /// warns, so a stack without bind mounts still deploys, without routes;
     /// another folder in the project, a conflicting network or a path that
     /// cannot be created is an error.
-    fn prepare_host(&self) -> Result<Prepared> {
+    fn prepare_host(&self, before: &Snapshot) -> Result<Prepared> {
         let read = self.inspect().and_then(|config| {
             let project = compose::project_name(&config)?;
             Ok((config, project))
@@ -472,7 +491,7 @@ impl<'a> Deployment<'a> {
                 });
             }
         };
-        self.check_project(&project)?;
+        self.check_project_keeping(&project, before)?;
         compose::check_default_network(&config)?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
@@ -717,4 +736,13 @@ fn report(plan: &Plan) {
     if plan.needs_domain {
         note!("public_domain is not set; skipping routes");
     }
+}
+
+/// Puts back the generated files `before` after the refusal `err`. A
+/// failure to put them back is a warning, so the refusal stays the error.
+pub(crate) fn put_back(before: &Snapshot, err: anyhow::Error) -> anyhow::Error {
+    if let Err(restore) = before.restore() {
+        warn!("could not put back the generated files: {restore:#}");
+    }
+    err
 }
