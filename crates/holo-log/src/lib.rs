@@ -122,18 +122,39 @@ where
     }
 }
 
-/// What a line starts with.
+/// The kind of message marked at the start of a holo log line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Mark {
+pub enum Mark {
+    /// A step that starts.
     Step,
+    /// A step that finished.
     Done,
+    /// An informational message.
     Note,
+    /// An indented detail without an icon.
     Detail,
+    /// A warning.
     Warning,
+    /// An error.
     Error,
 }
 
 impl Mark {
+    /// Reads the mark from the first character of a plain log line.
+    /// A line without an icon has no mark.
+    #[must_use]
+    pub fn from_line(line: &str) -> Option<Self> {
+        [
+            Self::Step,
+            Self::Done,
+            Self::Note,
+            Self::Warning,
+            Self::Error,
+        ]
+        .into_iter()
+        .find(|mark| line.starts_with(mark.icon().0))
+    }
+
     fn of(level: Level, kind: Option<&str>) -> Self {
         match level {
             Level::ERROR => Self::Error,
@@ -254,6 +275,26 @@ mod tests {
              · no kind\n\
              ! keeping the images\n\
              ✗ `docker compose up -d` failed\n"
+        );
+    }
+
+    #[test]
+    fn reads_marks_from_formatted_lines() {
+        let marks: Vec<_> = logged(false, every_kind)
+            .lines()
+            .map(Mark::from_line)
+            .collect();
+        assert_eq!(
+            marks,
+            [
+                Some(Mark::Step),
+                Some(Mark::Done),
+                Some(Mark::Note),
+                None,
+                Some(Mark::Note),
+                Some(Mark::Warning),
+                Some(Mark::Error),
+            ]
         );
     }
 
