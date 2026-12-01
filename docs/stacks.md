@@ -1,7 +1,8 @@
 # Stacks
 
 This page helps you make and register stacks, park a stack, use the infra
-stack, and bring a stack that you already have to holo.
+stack, share a host with other users, and bring a stack that you already
+have to holo.
 
 A stack is a folder with one folder for each service. Each stack is its own
 Docker Compose project, and the folder name is the project name. holo acts
@@ -98,6 +99,36 @@ On a shared network, the same name leads to both containers.
 `holo docker new` refuses a name that another registered stack uses.
 `holo docker up` and `config` warn about such names in stacks that exist.
 
+## Shared hosts
+
+Every user of one Docker shares its Compose project names. So if two users
+each have a stack folder named `media`, both stacks are the one project
+`media`. Then `holo docker up` or `down` of one stack can stop or remove
+the containers of the other.
+
+Before `holo docker up`, `holo docker down` and `holo docker access` change
+Docker, holo lists the containers of the stack's Compose project. Each
+container has a label with the folder that it comes from. If a label names
+a folder outside the stack folder, or a folder that holo cannot read, holo
+refuses the stack. The error names the project and that folder, and holo
+changes nothing in Docker for the stack. A container with no folder label,
+or with a folder that no longer exists, does not count. So a stack that
+you moved still deploys.
+
+To fix the clash, do one of these:
+
+- Give your stack another folder name. Run `holo stack rm <name>`, move the
+  folder, then run `holo stack add <new path>`.
+- Set `name:` in the `compose.yml` of the stack folder. Compose then uses
+  that project name.
+- If the other folder is an old copy of your stack, run
+  `docker compose -p <project> down` first.
+
+A host has one infra stack, so only one user keeps it. Another name does
+not help for `infra`, because its containers and networks have fixed
+names. Unregister your copy with `holo stack rm infra`, or stop an old copy
+with `docker compose -p infra down`.
+
 ## The infra stack
 
 The stack named `infra` holds the services for the whole host: the services
@@ -156,5 +187,8 @@ If the stack still has `core/` or `app/` folders from an older holo, see
 - If `holo docker up` refuses a stack because it holds a service from the
   `dockflare`, `caddy` or `autoheal` template, move that service to `infra`.
   The error says how.
+- If `holo docker up`, `down` or `access` says that containers of another
+  folder also use the Compose project, another folder uses the same
+  project name. See [Shared hosts](#shared-hosts).
 - If `holo docker up` skips a new stack with a note, the stack has no
   service yet. Add one with `holo docker new <stack>/<name> --image <image>`.

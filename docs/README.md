@@ -10,7 +10,7 @@ that you have.
 | --- | --- |
 | [Getting started](getting-started.md) | Install holo, make a first stack and service, and deploy it |
 | [Configuration](configuration.md) | Set host preferences with `holo config` and key settings with `holo env` |
-| [Stacks](stacks.md) | Make, register, enable and disable stacks, use the infra stack, and adopt a stack you already have |
+| [Stacks](stacks.md) | Make, register, enable and disable stacks, use the infra stack, share a host, and adopt a stack you already have |
 | [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
