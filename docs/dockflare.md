@@ -223,7 +223,10 @@ This token is not the token that you type into the Dockflare setup wizard.
    instead, and the file holds no address. Before it deploys, holo reads
    the resolved Compose configuration. It makes sure that the labels of the
    route are exact, that no other service routes to the UI, and that port
-   5000 is published on `127.0.0.1` only.
+   5000 is published on `127.0.0.1` only. It also makes sure that no
+   container of another folder uses the Compose project of the stack. See
+   [Shared hosts](stacks.md#shared-hosts). If one does, holo names that
+   folder, puts `compose.local.yml` back and starts nothing.
 4. holo deploys as `holo docker up` does. Then it waits up to 3 minutes until
    `https://<hostname>/` redirects to your Cloudflare Access login. It also
    waits up to 2 minutes until the Access application of Dockflare for the

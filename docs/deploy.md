@@ -47,6 +47,11 @@ holo docker down media
 `down` stops and removes the containers of the stack. It keeps the network,
 so that other stacks and containers can still use it.
 
+Before it stops anything, `down` reads the resolved configuration and does
+the same folder check as `up`. See [Shared hosts](stacks.md#shared-hosts).
+If holo cannot read the configuration, it warns and skips the check. Then
+`down` still runs.
+
 ## Check a stack
 
 ```sh
@@ -90,25 +95,29 @@ holo docker up media
    [Variables in two places](#variables-in-two-places).
 2. It writes the generated Compose files. See
    [Generated files](#generated-files).
-3. It reads the resolved configuration of the stack. It writes the routes
-   into `compose.auto.ingress.yml`. See [Routes](routes.md).
-4. It creates the missing bind-mount paths under `data_dir`. See
+3. It reads the resolved configuration of the stack.
+4. It stops if containers of another folder use the Compose project of the
+   stack. See [Shared hosts](stacks.md#shared-hosts).
+5. It writes the routes into `compose.auto.ingress.yml`. See
+   [Routes](routes.md).
+6. It creates the missing bind-mount paths under `data_dir`. See
    [Bind mounts](#bind-mounts).
-5. It creates the networks that are missing. See [Networks](#networks).
-6. It logs in to GHCR, if a token is set. See [GHCR login](#ghcr-login).
-7. It pulls the images.
-8. It creates the DNS records of direct routes. See
-   [DNS records](caddy.md#dns-records).
-9. It starts the containers with `docker compose up -d --remove-orphans`.
-10. It warns if no container serves the routes. See
+7. It creates the networks that are missing. See [Networks](#networks).
+8. It logs in to GHCR, if a token is set. See [GHCR login](#ghcr-login).
+9. It pulls the images.
+10. It creates the DNS records of direct routes. See
+    [DNS records](caddy.md#dns-records).
+11. It starts the containers with `docker compose up -d --remove-orphans`.
+12. It warns if no container serves the routes. See
     [Tunnel controllers](routes.md#tunnel-controllers).
-11. It deletes the DNS records that holo no longer needs.
-12. It removes the images that the stack replaced. See
+13. It deletes the DNS records that holo no longer needs.
+14. It removes the images that the stack replaced. See
     [Replaced images](#replaced-images).
 
-If holo cannot read the resolved configuration in step 3, it warns. Then it
-skips the routes, the bind-mount paths, the DNS records and the removal of
-replaced images, and continues.
+If holo cannot read the resolved configuration in step 3, it warns
+`skipping host checks`. Then it skips the folder check, the routes, the
+bind-mount paths, the DNS records and the removal of replaced images, and
+continues.
 
 ### Generated files
 
@@ -225,5 +234,8 @@ those messages can quote values.
   [What a stack holds](stacks.md#what-a-stack-holds).
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
+- If `up` or `down` says that containers of another folder also use the
+  Compose project, two folders have the same project name. See
+  [Shared hosts](stacks.md#shared-hosts).
 - If an image stays after `up`, holo kept it for one of the reasons in
   [Replaced images](#replaced-images). Its warning or note says why.
