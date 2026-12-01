@@ -17,7 +17,11 @@ The Compose files that holo generates in each stack now start with a dot.
 
 On the next `holo docker up`, `holo docker down` or `holo docker config` for
 the stack, holo removes regular files with the former names. You do not need
-to do anything.
+to do anything. For each file it removes, holo logs a line such as:
+
+```text
+· removed compose.auto.yml: holo now writes .compose.auto.yml
+```
 
 ## Template versions
 

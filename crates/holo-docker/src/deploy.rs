@@ -25,11 +25,19 @@ use crate::socket;
 use crate::stack::{LOCAL_FILE, Stack};
 use crate::stacks;
 
-const LEGACY_FILES: [&str; 3] = [
-    "compose.auto.yml",
-    "compose.auto.labels.yml",
-    "compose.auto.ingress.yml",
+/// The former names of the generated files, each with its current name.
+const LEGACY_FILES: [(&str, &str); 3] = [
+    ("compose.auto.yml", compose::AUTO_FILE),
+    ("compose.auto.labels.yml", labels::FILE),
+    ("compose.auto.ingress.yml", ingress::FILE),
 ];
+
+/// What generating a stack's files did: the generate line, and the former
+/// files it removed, each with its current name.
+struct Generated {
+    summary: String,
+    removed: Vec<(&'static str, &'static str)>,
+}
 
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
@@ -199,8 +207,8 @@ impl<'a> Deployment<'a> {
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         let before = self.generated_files()?;
-        let summary = self.generate(false)?;
-        let prepared = self.prepare_host(&before, &summary)?;
+        let generated = self.generate(false)?;
+        let prepared = self.prepare_host(&before, &generated)?;
         self.ensure_networks(&prepared.wired.networks)?;
         let mut records = self.start_dns(prepared.inspected.as_ref());
         self.login(&dotenv)?;
@@ -237,8 +245,9 @@ impl<'a> Deployment<'a> {
     /// line here.
     pub(crate) fn down(&self) -> Result<()> {
         let before = self.generated_files()?;
-        self.generate(false)?;
+        let generated = self.generate(false)?;
         self.check_project_on_down(&before)?;
+        self.note_removed(&generated);
         let records = self.dns_for_down();
 
         step!("stopping containers");
@@ -268,16 +277,18 @@ impl<'a> Deployment<'a> {
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
         let root = self.stack.root();
         let current = [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file));
-        Snapshot::take(current.into_iter().chain(self.legacy_files()?))
+        let legacy = self.legacy_files()?.into_iter().map(|(path, _, _)| path);
+        Snapshot::take(current.into_iter().chain(legacy))
     }
 
-    /// Only regular files at the former generated paths can be migrated.
-    fn legacy_files(&self) -> Result<Vec<PathBuf>> {
+    /// The former generated files in the stack root, with their former and
+    /// current names. Only regular files can be migrated.
+    fn legacy_files(&self) -> Result<Vec<(PathBuf, &'static str, &'static str)>> {
         let mut files = Vec::new();
-        for name in LEGACY_FILES {
-            let path = self.stack.root().join(name);
+        for (old, new) in LEGACY_FILES {
+            let path = self.stack.root().join(old);
             if files::is_regular(&path)? {
-                files.push(path);
+                files.push((path, old, new));
             }
         }
         Ok(files)
@@ -308,7 +319,8 @@ impl<'a> Deployment<'a> {
     /// Generates the files and returns the configuration `up` would use,
     /// tunnel routes included. It may hold secrets, so it is never shown.
     pub(crate) fn resolved(&self) -> Result<Value> {
-        self.generate(false)?;
+        let generated = self.generate(false)?;
+        self.note_removed(&generated);
         let first = self.inspect()?;
         if self.wire_ingress(&first)?.is_empty() {
             return Ok(first);
@@ -366,10 +378,11 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    /// Writes the generated files and returns the generate line. With
-    /// `announce`, it logs the line as a finished step at once; otherwise
-    /// as a debug line, and the caller may [`Self::announce`] it later.
-    fn generate(&self, announce: bool) -> Result<String> {
+    /// Writes the generated files, removes the former ones, and returns the
+    /// generate line and what it removed. With `announce`, it logs both at
+    /// once; otherwise the line as a debug line, and the caller may
+    /// [`Self::announce`] them later.
+    fn generate(&self, announce: bool) -> Result<Generated> {
         // A stale ingress file would feed holo's own labels back to it.
         ingress::remove(self.stack)?;
         let included = compose::generate(self.stack, &self.network)?;
@@ -379,11 +392,6 @@ impl<'a> Deployment<'a> {
             self.network,
             included.len()
         );
-        if announce {
-            self.announce(&summary);
-        } else {
-            debug!("{summary}");
-        }
         for service in included {
             let local = if service.local_path().is_some() {
                 format!(" (+ {LOCAL_FILE})")
@@ -393,18 +401,40 @@ impl<'a> Deployment<'a> {
             debug!("  include {}{local}", service.id());
         }
         self.label_services()?;
-        for path in self.legacy_files()? {
+        let mut removed = Vec::new();
+        for (path, old, new) in self.legacy_files()? {
             files::remove_if_present(&path)?;
+            removed.push((old, new));
         }
-        Ok(summary)
+        let generated = Generated { summary, removed };
+        if announce {
+            self.announce(&generated);
+        } else {
+            debug!("{}", generated.summary);
+        }
+        Ok(generated)
     }
 
-    /// Logs the generate line `summary` as a finished step, unless quiet.
-    fn announce(&self, summary: &str) {
+    /// Logs the generate line as a finished step, then the former files it
+    /// removed, unless quiet.
+    fn announce(&self, generated: &Generated) {
         if self.quiet {
-            debug!("{summary}");
+            debug!("{}", generated.summary);
         } else {
-            done!("{summary}");
+            done!("{}", generated.summary);
+        }
+        self.note_removed(generated);
+    }
+
+    /// Logs each former generated file that generating removed, unless
+    /// quiet. Callers log it once a refusal can no longer put it back.
+    fn note_removed(&self, generated: &Generated) {
+        for (old, new) in &generated.removed {
+            if self.quiet {
+                debug!("removed {old}: holo now writes {new}");
+            } else {
+                note!("removed {old}: holo now writes {new}");
+            }
         }
     }
 
@@ -509,9 +539,9 @@ impl<'a> Deployment<'a> {
     /// another folder in the project, a conflicting network or a path that
     /// cannot be created is an error.
     ///
-    /// It logs the generate line `summary` only once the project check
+    /// It logs the generate line of `generated` only once the project check
     /// passes or is skipped, since a refusal puts the files back.
-    fn prepare_host(&self, before: &Snapshot, summary: &str) -> Result<Prepared> {
+    fn prepare_host(&self, before: &Snapshot, generated: &Generated) -> Result<Prepared> {
         let read = self.inspect().and_then(|config| {
             let project = compose::project_name(&config)?;
             Ok((config, project))
@@ -519,7 +549,7 @@ impl<'a> Deployment<'a> {
         let (config, project) = match read {
             Ok(read) => read,
             Err(err) => {
-                self.announce(summary);
+                self.announce(generated);
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
                     self.name
@@ -531,7 +561,7 @@ impl<'a> Deployment<'a> {
             }
         };
         self.check_project_keeping(&project, before)?;
-        self.announce(summary);
+        self.announce(generated);
         compose::check_default_network(&config)?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
