@@ -413,9 +413,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   the steps in [Snapshot mode](#snapshot-mode).
 - If holo stops because it cannot remove a stale snapshot, remove it with
   the `btrfs` commands that holo prints. Then run the command again.
-- If holo warns that the remote is missing local runs, it also reports
-  how many runs it kept from deletion. Read the warnings above it.
-  When the remote works, run `holo backup upload`.
+- If holo warns `<n> local runs are not on the remote yet`, uploads
+  failed. It also says how many of them local retention kept from
+  deletion. Read the warnings above it. When the remote works, run
+  `holo backup upload`.
 - If holo warns `upload interrupted; run holo backup upload to finish it`,
   the new backup is already on disk. Run `holo backup upload` to finish the
   upload and apply retention.

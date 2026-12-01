@@ -1536,7 +1536,7 @@ fn a_later_create_catches_up_failed_uploads_oldest_first() {
         .stderr(predicate::str::contains("first copy attempt failed").not())
         .stderr(predicate::str::contains("copy retries finished").not())
         .stderr(predicate::str::contains(
-            "The remote is missing 1 local run. Local retention kept 0 from deletion.",
+            "1 local run is not on the remote yet. Run `holo backup upload`",
         ));
     fx.move_latest_run(FIRST_RUN);
     let output = fx.remote_create().output().unwrap();
@@ -1608,10 +1608,10 @@ fn a_failed_upload_keeps_an_older_candidate_and_later_uploads_continue() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "The remote is missing 1 local run. Local retention kept 1 from deletion.",
+            "1 local run is not on the remote yet; local retention kept 1 of them. Run",
         ))
         .stderr(predicate::str::contains(
-            "Run `holo backup upload` when the remote works.",
+            "Run `holo backup upload` when the remote works",
         ))
         .stderr(predicate::str::contains("✓ uploaded "));
     assert!(old.is_dir());
@@ -1633,7 +1633,7 @@ fn failed_uploads_count_all_pending_runs_in_the_window() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "The remote is missing 3 local runs. Local retention kept 1 from deletion.",
+            "3 local runs are not on the remote yet; local retention kept 1 of them. Run",
         ));
 
     assert!(!expired.exists());

@@ -259,17 +259,25 @@ impl<'a> Remote<'a> {
         let expiry_failed = self.expire(plan.expiries(keep))?;
         let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
         let local_plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
-        let pending = plan.pending_count();
-        if pending > 0 {
-            let noun = if pending == 1 { "run" } else { "runs" };
-            warn!(
-                "The remote is missing {pending} local {noun}. Local retention kept {} from deletion. Run `holo backup upload` when the remote works.",
-                local_plan.kept_not_uploaded
-            );
-        }
+        warn_pending(plan.pending_count(), local_plan.kept_not_uploaded);
         let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt)?;
         Ok(upload_failed || expiry_failed || local_failed)
     }
+}
+
+fn warn_pending(pending: usize, kept: usize) {
+    if pending == 0 {
+        return;
+    }
+    let noun = if pending == 1 { "run is" } else { "runs are" };
+    let kept = if kept == 0 {
+        String::new()
+    } else {
+        format!("; local retention kept {kept} of them")
+    };
+    warn!(
+        "{pending} local {noun} not on the remote yet{kept}. Run `holo backup upload` when the remote works"
+    );
 }
 
 pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
