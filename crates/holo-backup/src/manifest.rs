@@ -325,8 +325,8 @@ pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
         .with_context(|| format!("create backup_dir {}", path.display()))
 }
 
-pub(crate) fn is_timestamp(name: &str) -> bool {
-    let bytes = name.as_bytes();
+/// Whether these bytes match a holo run name, `YYYYMMDDTHHMMSSZ`.
+pub(crate) fn is_timestamp(bytes: &[u8]) -> bool {
     bytes.len() == 16
         && bytes[8] == b'T'
         && bytes[15] == b'Z'
@@ -369,6 +369,20 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_run_timestamps_match() {
+        assert!(is_timestamp(b"20261130T193000Z"));
+        for name in [
+            "old",
+            "20261130T193000",
+            "2026113T193000Z",
+            "20261130T19300aZ",
+            "",
+        ] {
+            assert!(!is_timestamp(name.as_bytes()), "{name}");
+        }
+    }
     use tempfile::tempdir;
 
     #[test]
