@@ -22,6 +22,10 @@ use tracing_subscriber::fmt::format::Writer;
 use tracing_subscriber::fmt::{FmtContext, FormatEvent, FormatFields};
 use tracing_subscriber::registry::LookupSpan;
 
+mod progress;
+
+pub use progress::{Progress, Total};
+
 #[doc(hidden)]
 pub mod __private {
     pub use tracing;
@@ -74,7 +78,7 @@ pub fn init(level: LevelFilter) {
     let colour = colour(io::stderr().is_terminal(), std::env::var_os("NO_COLOR"));
     let builder = tracing_subscriber::fmt()
         .with_max_level(level)
-        .with_writer(io::stderr)
+        .with_writer(progress::LogWriter)
         .log_internal_errors(false)
         .with_ansi(colour);
     if level >= LevelFilter::DEBUG {
@@ -232,6 +236,28 @@ impl Visit for Fields {
     }
 }
 
+/// Formats a byte count in binary units with one decimal, such as
+/// `38.2 GiB`, or in bytes below 1 KiB.
+#[must_use]
+pub fn size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let bytes = u128::from(bytes);
+    let mut unit = 1024_u128;
+    let mut names = UNITS.iter().peekable();
+    loop {
+        let tenths = (bytes * 10 + unit / 2) / unit;
+        let name = names.next().copied().unwrap_or("TiB");
+        // Rounding up to 1024.0 moves on to the next unit.
+        if tenths < 10240 || names.peek().is_none() {
+            return format!("{}.{} {name}", tenths / 10, tenths % 10);
+        }
+        unit *= 1024;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,7 +265,7 @@ mod tests {
     use tracing::{error, warn};
 
     /// Logs through [`Icons`] into a buffer, and returns what it wrote.
-    fn logged(colour: bool, log: impl FnOnce()) -> String {
+    pub(super) fn logged(colour: bool, log: impl FnOnce()) -> String {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::clone(&buffer);
         let subscriber = tracing_subscriber::fmt()
@@ -333,5 +359,17 @@ mod tests {
         assert!(colour(true, Some(OsString::new())));
         assert!(!colour(true, Some(OsString::from("1"))));
         assert!(!colour(false, None));
+    }
+
+    #[test]
+    fn sizes_use_binary_units_with_one_decimal() {
+        assert_eq!(size(0), "0 B");
+        assert_eq!(size(1023), "1023 B");
+        assert_eq!(size(1024), "1.0 KiB");
+        assert_eq!(size(1536), "1.5 KiB");
+        assert_eq!(size(1024 * 1024 - 1), "1.0 MiB");
+        assert_eq!(size(41_016_316_723), "38.2 GiB");
+        assert_eq!(size(5 << 40), "5.0 TiB");
+        assert_eq!(size(u64::MAX), "16777216.0 TiB");
     }
 }

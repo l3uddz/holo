@@ -4,7 +4,7 @@ Each task is one commit. Commit subjects follow AGENTS.md.
 
 ## 1. Progress line
 
-- [ ] 1.1 Add `crates/holo-log/src/progress.rs` as in the design: `Progress`, `Total`, the speed window, the text, terminal redraw at most every 200 ms, the 30 s detail line without a terminal (`HOLO_TEST_PROGRESS_MS` in debug builds only), the stderr `MakeWriter` with the shared lock that `init` installs, nothing at debug level, and the erase on drop. Move `size` from `crates/holo-backup/src/overview.rs` to `holo-log`, and re-export it there. Unit tests with an injected clock and writer: the text for known, estimated, passed and unknown totals; `m:ss` and `h:mm:ss`; a log line during progress on a terminal (erase, line, redraw); the 30 s lines without a terminal; and the erase on drop. Commit: `feat(log): add a progress line for long steps`.
+- [x] 1.1 Add `crates/holo-log/src/progress.rs` as in the design: `Progress`, `Total`, the speed window, the text, terminal redraw at most every 200 ms, the 30 s detail line without a terminal (`HOLO_TEST_PROGRESS_MS` in debug builds only), the stderr `MakeWriter` with the shared lock that `init` installs, nothing at debug level, and the erase on drop. Move `size` from `crates/holo-backup/src/overview.rs` to `holo-log`, and re-export it there. Unit tests with an injected clock and writer: the text for known, estimated, passed and unknown totals; `m:ss` and `h:mm:ss`; a log line during progress on a terminal (erase, line, redraw); the 30 s lines without a terminal; and the erase on drop. Commit: `feat(log): add a progress line for long steps`.
 
 ## 2. Use it
 
