@@ -2485,6 +2485,60 @@ fn verify_reports_damage_and_refuses_a_newer_format() {
 }
 
 #[test]
+fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    let previous = fx.seed_run(FIRST_RUN);
+    let estimate: u64 = ["holo.tar.zst", "apps/alpha.tar.zst"]
+        .iter()
+        .map(|file| fs::metadata(previous.join(file)).unwrap().len())
+        .sum();
+    let needed = holo_log::size(estimate);
+
+    fx.create()
+        .args(["--dry-run", "alpha"])
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "0 B free at {}, estimated run size {needed}",
+            fx.path("backups").display()
+        )));
+
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fx.create()
+        .arg("alpha")
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(format!(
+            "backup_dir has 0 B free, and the new run needs about {needed}. Free space or set backup_dir to a larger disk",
+        )));
+    assert_eq!(fx.run(), previous);
+    assert!(!fx.log().lines().any(|line| line.starts_with("stop ")));
+
+    fx.create()
+        .arg("alpha")
+        .env("HOLO_TEST_FREE_SPACE", estimate.to_string())
+        .assert()
+        .success();
+    assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn first_backup_proceeds_without_an_estimate() {
+    let fx = stop_fixture();
+    fx.create()
+        .env("HOLO_TEST_FREE_SPACE", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "· no earlier run to estimate the size of this run",
+        ));
+    assert!(fx.run().join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
 fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
     for snapshot in [false, true] {
         let fx = stop_fixture();

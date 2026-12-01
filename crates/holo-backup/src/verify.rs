@@ -162,6 +162,11 @@ fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File>
 }
 
 pub(crate) fn free_space(path: &Path) -> Result<u64> {
+    #[cfg(debug_assertions)]
+    if let Ok(bytes) = std::env::var("HOLO_TEST_FREE_SPACE") {
+        return bytes.parse().context("read HOLO_TEST_FREE_SPACE");
+    }
+
     let mut dir = path;
     loop {
         match rustix::fs::statvfs(dir) {

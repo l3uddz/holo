@@ -280,7 +280,8 @@ needs no Docker:
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
   mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
   one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
-  `/dev/full` and exercise disk-full cleanup. The `holo-tui` tests use
+  `/dev/full` and exercise disk-full cleanup, and `HOLO_TEST_FREE_SPACE` to
+  report a fixed number of free bytes. The `holo-tui` tests use
   the `ratatui` test backend and shell scripts. They need no terminal or Docker.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which

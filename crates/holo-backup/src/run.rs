@@ -1,10 +1,10 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::warn;
@@ -13,7 +13,7 @@ use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
-use crate::overview::{run_folders, size};
+use crate::overview::{is_partial, run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
@@ -69,6 +69,8 @@ fn write_run(
 ) -> Result<(Manifest, bool)> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
+    let estimate = Estimate::read(base)?;
+    check_free_space(base, estimate.run_size(&apps))?;
     interrupt.check()?;
     manifest::create_backup_dir(base)?;
     let run = Run::start(base, &manifest.time)?;
@@ -393,7 +395,8 @@ fn preview(
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     let snapshot = preview_mode(host, live);
-    note_free_space(base)?;
+    let estimate = Estimate::read(base)?;
+    note_free_space(base, estimate.run_size(&apps))?;
     let jobs = apps
         .iter()
         .map(|app| {
@@ -450,17 +453,83 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
     Ok(())
 }
 
-fn note_free_space(base: &Path) -> Result<()> {
+#[derive(Default)]
+struct Estimate {
+    config: Option<u64>,
+    apps: BTreeMap<String, u64>,
+}
+
+impl Estimate {
+    fn read(base: &Path) -> Result<Self> {
+        for (_, dir) in run_folders(base)? {
+            if is_partial(&dir) {
+                continue;
+            }
+            if let Ok(manifest) = Manifest::read(&dir)
+                && manifest.healthy()
+            {
+                return Ok(Self::from_manifest(manifest));
+            }
+        }
+        Ok(Self::default())
+    }
+
+    fn from_manifest(manifest: Manifest) -> Self {
+        let mut estimate = Self::default();
+        for archive in manifest.archives {
+            match archive.kind {
+                Kind::Config => estimate.config = Some(archive.size),
+                Kind::App => {
+                    estimate.apps.insert(archive.name, archive.size);
+                }
+            }
+        }
+        estimate
+    }
+
+    fn run_size(&self, apps: &[App]) -> Option<u64> {
+        self.config
+            .into_iter()
+            .chain(
+                apps.iter()
+                    .filter_map(|app| self.apps.get(&app.name).copied()),
+            )
+            .reduce(u64::saturating_add)
+    }
+}
+
+fn check_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
+    let Some(estimate) = estimate else {
+        note!("no earlier run to estimate the size of this run");
+        return Ok(());
+    };
+    let free = verify::free_space(base)?;
+    ensure!(
+        free >= estimate,
+        "backup_dir has {} free, and the new run needs about {}. Free space or set backup_dir to a larger disk",
+        size(free),
+        size(estimate)
+    );
+    Ok(())
+}
+
+fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
+    let estimated = estimate.map_or_else(String::new, |bytes| {
+        format!(", estimated run size {}", size(bytes))
+    });
     note!(
-        "{} free at {}{created}",
+        "{} free at {}{created}{estimated}",
         size(verify::free_space(base)?),
         base.display()
     );
+    if estimate.is_none() {
+        note!("no earlier run to estimate the size of this run");
+    }
     Ok(())
 }
 
