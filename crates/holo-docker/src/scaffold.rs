@@ -146,7 +146,7 @@ pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<Pa
         Source::Image { image, ingress } => render(name, image, ingress),
         Source::Template(template) => managed::managed(template, name),
     };
-    files::write_atomic(&path, &contents)?;
+    files::write_atomic(&path, contents)?;
     Ok(path)
 }
 

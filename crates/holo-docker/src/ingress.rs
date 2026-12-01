@@ -1,6 +1,6 @@
 //! Routes: turns a service's `holo.ingress` and `holo.port` labels into the
 //! labels of a route and a network, written to a generated override file,
-//! `compose.auto.ingress.yml`, that Compose loads last.
+//! `.compose.auto.ingress.yml`, that Compose loads last.
 //!
 //! - `public` and `private` are tunnel routes: Dockflare labels and the
 //!   tunnel network.
@@ -27,7 +27,7 @@ use crate::files;
 use crate::stack::{Stack, is_dns_label};
 
 /// Generated override file; keep it out of version control.
-pub(crate) const FILE: &str = "compose.auto.ingress.yml";
+pub(crate) const FILE: &str = ".compose.auto.ingress.yml";
 
 /// Label that asks for a route: `public`, `private`, `direct` or `none`.
 const INTENT: &str = "holo.ingress";
@@ -542,7 +542,7 @@ pub(crate) fn write(stack: &Stack, plan: &Plan, settings: &Settings<'_>) -> Resu
     if plan.is_empty() {
         return Ok(());
     }
-    files::write_atomic(&stack.root().join(FILE), &render(plan, settings))
+    files::write_atomic(&stack.root().join(FILE), render(plan, settings))
 }
 
 /// Removes the ingress file, so holo never reads its own earlier labels and

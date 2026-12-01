@@ -471,7 +471,7 @@ mod tests {
         assert_eq!((template.name.as_str(), template.version), ("caddy", older));
         assert_eq!((template.update, template.edited), (Some(current), false));
         assert_eq!(fs::read_to_string(&compose).unwrap(), managed);
-        assert!(!root.join("compose.auto.yml").exists());
+        assert!(!root.join(".compose.auto.yml").exists());
 
         fs::write(&compose, format!("{managed}\n# edited\n")).unwrap();
         let view = read_stack(&selected, &Projects::new());

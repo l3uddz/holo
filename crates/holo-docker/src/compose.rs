@@ -1,6 +1,6 @@
 //! The generated Compose file and `docker compose` invocations.
 //!
-//! holo writes `compose.auto.yml` with the stack's default network and one
+//! holo writes `.compose.auto.yml` with the stack's default network and one
 //! `include` per enabled service. An optional hand-written `compose.yml` in
 //! the stack root is loaded first, so the generated file has the final say
 //! on the network, and the generated labels file (see [`crate::labels`]) is
@@ -16,7 +16,7 @@ use crate::labels;
 use crate::stack::{BASE_FILE, Service, Stack};
 
 /// Generated file; keep it out of version control.
-pub(crate) const AUTO_FILE: &str = "compose.auto.yml";
+pub(crate) const AUTO_FILE: &str = ".compose.auto.yml";
 
 /// First line of every generated file.
 pub(crate) const HEADER: &str =
@@ -63,7 +63,7 @@ pub(crate) fn generate(stack: &Stack, network: &str) -> Result<Vec<Service>> {
         .filter(Service::is_enabled)
         .collect();
 
-    files::write_atomic(&stack.root().join(AUTO_FILE), &render(network, &enabled))?;
+    files::write_atomic(&stack.root().join(AUTO_FILE), render(network, &enabled))?;
 
     Ok(enabled)
 }
@@ -112,8 +112,8 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// `docker compose [-f compose.yml] -f compose.auto.yml
-/// [-f compose.auto.labels.yml] [-f compose.auto.ingress.yml] <args>`, with
+/// `docker compose [-f compose.yml] -f .compose.auto.yml
+/// [-f .compose.auto.labels.yml] [-f .compose.auto.ingress.yml] <args>`, with
 /// each optional file included when it exists.
 pub(crate) fn command<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
     let mut base = vec!["compose"];
@@ -254,19 +254,19 @@ mod tests {
         let (tmp, stack) = stack_with(&["redis"], &[]);
         assert_eq!(
             command(&stack, ["up", "-d"]).to_string(),
-            "docker compose -f compose.auto.yml up -d"
+            "docker compose -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(BASE_FILE), "").unwrap();
         assert_eq!(
             command(&stack, ["up", "-d"]).to_string(),
-            "docker compose -f compose.yml -f compose.auto.yml up -d"
+            "docker compose -f compose.yml -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(labels::FILE), "").unwrap();
         assert_eq!(
             command(&stack, ["up", "-d"]).to_string(),
-            "docker compose -f compose.yml -f compose.auto.yml -f compose.auto.labels.yml up -d"
+            "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml up -d"
         );
     }
 }

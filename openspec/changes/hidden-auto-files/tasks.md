@@ -2,7 +2,7 @@
 
 ## 1. Generate hidden files and migrate stacks
 
-- [ ] 1.1 Commit as `feat(docker): hide the generated compose files with a dot`. Rename the generated files, migrate regular files at the three former paths, and restore them on refusal. Check generation, Compose arguments and rollback with fake Docker. Check that the config archive excludes both forms.
+- [x] 1.1 Commit as `feat(docker): hide the generated compose files with a dot`. Rename the generated files, migrate regular files at the three former paths, and restore them on refusal. Check generation, Compose arguments and rollback with fake Docker. Check that the config archive excludes both forms.
 
 ## 2. Document the migration
 
