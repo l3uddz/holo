@@ -706,6 +706,7 @@ dependencies = [
  "anyhow",
  "clap",
  "crossterm",
+ "holo-backup",
  "holo-config",
  "holo-docker",
  "holo-log",

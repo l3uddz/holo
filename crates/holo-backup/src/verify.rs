@@ -1,6 +1,5 @@
-use std::collections::BTreeSet;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, Seek as _, Write as _};
+use std::fs::File;
+use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -11,80 +10,54 @@ use tracing::warn;
 
 use crate::extract::{self, Owner, Remap};
 use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timestamp};
+use crate::overview::{
+    LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
+};
 use crate::{config_archive, helper, walk};
 
 pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let base = configured_dir(config)?;
     let mut stdout = io::stdout().lock();
-    for (name, dir) in runs(&base)? {
-        if is_partial(&dir) {
-            writeln!(stdout, "{name}  incomplete  0 apps  0 bytes  -")?;
-        } else {
-            let summary =
-                summarize(&Manifest::read(&dir).with_context(|| format!("read run {name}"))?);
-            writeln!(stdout, "{name}  {summary}")?;
+    let mut total = 0_u64;
+    let mut count = 0;
+    for run in local_listing(&base)? {
+        let run = run?;
+        if let LocalRunState::Unreadable(err) = run.state {
+            return Err(err);
         }
+        let modes = if run.modes.is_empty() {
+            "-"
+        } else {
+            &run.modes
+        };
+        writeln!(
+            stdout,
+            "{}  {}  {} apps  {}  {modes}",
+            run.name,
+            run.state,
+            run.apps,
+            size(run.bytes)
+        )?;
+        total = total.saturating_add(run.bytes);
+        count += 1;
     }
+    write_total(&mut stdout, count, total)?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn summarize(manifest: &Manifest) -> String {
-    let apps: Vec<_> = manifest
-        .archives
-        .iter()
-        .filter(|archive| archive.kind == Kind::App)
-        .collect();
-    let failed = apps
-        .iter()
-        .filter(|archive| archive.status == Status::Failed)
-        .count();
-    let state = if failed > 0 {
-        format!("failed: {failed}")
-    } else {
-        "complete".to_owned()
-    };
-    let bytes = manifest
-        .archives
-        .iter()
-        .map(|archive| archive.size)
-        .fold(0_u64, u64::saturating_add);
-    let modes: BTreeSet<_> = apps.iter().map(|archive| archive.mode.as_str()).collect();
-    let modes = modes.into_iter().collect::<Vec<_>>().join(",");
-    let modes = if modes.is_empty() { "-" } else { &modes };
-    format!("{state}  {} apps  {bytes} bytes  {modes}", apps.len())
-}
-
-fn configured_dir(config: &Config) -> Result<PathBuf> {
-    config
-        .backup_dir()
-        .context("set backup_dir with `holo config set backup_dir <path>`")
-}
-
-fn runs(base: &Path) -> Result<Vec<(String, PathBuf)>> {
-    let entries = match fs::read_dir(base) {
-        Ok(entries) => entries,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => return Err(err).with_context(|| format!("read {}", base.display())),
-    };
-    let mut runs = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(name) = entry.file_name().into_string().ok() else {
-            continue;
-        };
-        if is_timestamp(name.strip_suffix(".partial").unwrap_or(&name).as_bytes())
-            && entry.file_type()?.is_dir()
-        {
-            runs.push((name, entry.path()));
-        }
+/// Writes the closing line of a run list: the number of runs and their
+/// size. An empty list gets no line.
+pub(crate) fn write_total(out: &mut impl io::Write, runs: usize, bytes: u64) -> io::Result<()> {
+    if runs == 0 {
+        return Ok(());
     }
-    runs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    Ok(runs)
+    let noun = if runs == 1 { "run" } else { "runs" };
+    writeln!(out, "total  {runs} {noun}  {}", size(bytes))
 }
 
 pub(crate) fn run_dir(config: &Config, run: &str) -> Result<PathBuf> {
     let path = if run == "latest" {
-        runs(&configured_dir(config)?)?
+        run_folders(&configured_dir(config)?)?
             .into_iter()
             .find(|(_, dir)| !is_partial(dir))
             .map(|(_, path)| path)
@@ -110,28 +83,29 @@ pub(crate) fn run_dir(config: &Config, run: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn is_partial(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| ext == "partial")
-}
-
 pub(crate) fn verify(config: &Config, run: &str) -> Result<ExitCode> {
     let dir = run_dir(config, run)?;
     let manifest = Manifest::read(&dir)?;
-    let mut failed = false;
-    for archive in &manifest.archives {
-        let path = archive_path(&dir, archive);
-        if let Err(err) = verify_archive(archive, &path, &manifest) {
+    let valid = archives_valid(&dir, &manifest, manifest.archives.iter());
+    Ok(ExitCode::from(u8::from(!valid)))
+}
+
+pub(crate) fn archives_valid<'a>(
+    dir: &Path,
+    manifest: &Manifest,
+    archives: impl Iterator<Item = &'a Archive>,
+) -> bool {
+    let mut valid = true;
+    for archive in archives {
+        let path = archive_path(dir, archive);
+        if let Err(err) = verify_archive(archive, &path, manifest) {
             warn!("{}: {err:#}", path.display());
-            failed = true;
+            valid = false;
         } else {
             done!("verified {}", path.display());
         }
     }
-    Ok(if failed {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    valid
 }
 
 fn verify_archive(archive: &Archive, path: &Path, manifest: &Manifest) -> Result<()> {
@@ -192,43 +166,5 @@ pub(crate) fn free_space(path: &Path) -> Result<u64> {
                 return Err(err).with_context(|| format!("read free space at {}", dir.display()));
             }
         }
-    }
-}
-
-/// Formats a byte count in binary units with one decimal, such as
-/// `38.2 GiB`, or in bytes below 1 KiB.
-pub(crate) fn size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["KiB", "MiB", "GiB", "TiB"];
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let bytes = u128::from(bytes);
-    let mut unit = 1024_u128;
-    let mut names = UNITS.iter().peekable();
-    loop {
-        let tenths = (bytes * 10 + unit / 2) / unit;
-        let name = names.next().copied().unwrap_or("TiB");
-        // Rounding up to 1024.0 moves on to the next unit.
-        if tenths < 10240 || names.peek().is_none() {
-            return format!("{}.{} {name}", tenths / 10, tenths % 10);
-        }
-        unit *= 1024;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::size;
-
-    #[test]
-    fn sizes_use_binary_units_with_one_decimal() {
-        assert_eq!(size(0), "0 B");
-        assert_eq!(size(1023), "1023 B");
-        assert_eq!(size(1024), "1.0 KiB");
-        assert_eq!(size(1536), "1.5 KiB");
-        assert_eq!(size(1024 * 1024 - 1), "1.0 MiB");
-        assert_eq!(size(41_016_316_723), "38.2 GiB");
-        assert_eq!(size(5 << 40), "5.0 TiB");
-        assert_eq!(size(u64::MAX), "16777216.0 TiB");
     }
 }

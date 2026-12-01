@@ -23,7 +23,7 @@ of closing. Press Esc or Ctrl-C to go back.
 
 ## What the screen shows
 
-The screen has a header, three panes, and a footer:
+The stacks view has a header, three panes, and a footer:
 
 - The header shows the version of holo, and the number of stacks, services,
   and running containers.
@@ -78,10 +78,53 @@ Colors show each state, and a word or a symbol shows it too. If you set
 `NO_COLOR` to a value that is not empty, the screen uses no color. Bold and
 reverse text still show the focus and the selection.
 
+## Backups view
+
+Press `b` to open the Backups pane in place of the Stacks and services
+panes. Press `b` again to return to the selected stack. Tab and Shift-Tab
+move between the Backups pane and the Output pane.
+
+The Local line shows the number and total size of the runs in `backup_dir`
+and the path to that folder. The Remote line shows the number and total
+size of the runs on the backup remote, the location, and when holo last
+listed it. While holo lists the remote, the line shows `listing…`. If
+the remote is unset, it shows `not set`. If the list fails, it shows
+`cannot list` with the error.
+
+The Schedule line shows the schedule and the time of the next run. It
+shows when the last run started and its result. If there is no schedule,
+it shows `off`. The table lists the runs from newest to oldest. Each row
+shows the name, state, number of apps, size, and where the run is. `both`
+means that the run is in `backup_dir` and has an uploaded copy.
+
+| Key | What it does |
+| --- | --- |
+| `c` | Create a backup with `holo backup create` |
+| `u` | Upload missing runs and apply keep limits with `holo backup upload` |
+| `v` | Check the selected finished local run in the Output pane |
+| `d` | Download the selected uploaded run when it is only on the remote |
+| Enter | Open the action menu for the selected run |
+| `r` | Read the local runs, the remote list, and the schedule again |
+
+`c` and `u` work from either pane. To use `v`, `d`, or Enter, focus the
+Backups pane. The menu offers Verify, Restore dry run, and Restore for a
+finished local run. It offers Download for an uploaded run that is only
+on the remote. More commands… opens the command list. Create, Upload,
+and Restore ask for confirmation. See [Backup and restore](backup.md).
+
+While the view is open, holo reads the local runs and the schedule every
+three seconds. When you open the view, holo lists the remote if the last
+list failed, is missing, or is more than five minutes old. It also lists
+the remote when you press `r` in this view, and when a command ends while
+the view is open. A command that ends in the stacks view makes the next
+opening of the view list the remote. If you
+request another list while one runs, holo lists the remote once more when
+it finishes.
+
 ## Keys
 
 Press `?` to see the keys and the version of holo. Press Esc or Ctrl-C to
-close help.
+close help. For the backup actions, see [Backups view](#backups-view).
 
 | Key | What it does |
 | --- | --- |
@@ -90,8 +133,9 @@ close help.
 | ← or `h`, → or `l` | Focus the Stacks pane or the services pane |
 | Tab, Shift-Tab | Move the focus to the next or the previous pane |
 | PgUp, PgDn | Scroll the Output pane, from any pane |
+| `b` | Switch between the stacks and backups views |
 | `r` | Refresh now |
-| Enter | Open the action menu for the selected stack or service |
+| Enter | Open the action menu for the selected stack, service, or run |
 | Space | Turn the selected service on or off |
 | `c` | Check the selected stack: `holo docker config <stack>` |
 | `u` | Start the selected stack: `holo docker up <stack>` |
@@ -113,16 +157,16 @@ work while the Stacks pane or the services pane has the focus.
 
 ## Use the mouse
 
-Roll the mouse wheel over a pane to scroll it. In the Stacks or services
-pane, the wheel moves the selection. In the Output pane, it scrolls the
-text and stops following new output. When a dialog is open, the wheel
-acts like ↑ and ↓ in that dialog.
+Roll the mouse wheel over a pane to scroll it. In the Stacks, services,
+and Backups panes, the wheel moves the selection. In the Output pane, it
+scrolls the text and stops following new output. When a dialog is open,
+the wheel acts like ↑ and ↓ in that dialog.
 
-Left-click inside a pane to focus it. Click a stack or service row to
+Left-click inside a pane to focus it. Click a stack, service, or run row to
 focus its pane and select the row. To select text for copying, hold Shift
 while you drag. In some Mac terminals, hold Option instead.
 
-Right-click a stack or service row to select it and open its action menu.
+Right-click a stack, service, or run row to select it and open its action menu.
 The menu shows each command and its key, if it has one.
 Move the pointer over an item to select it. You can also use the wheel,
 ↑ or ↓, Home, or End. Left-click the item or press Enter to choose it.
@@ -236,6 +280,7 @@ The screen shows the full command and asks before it runs one of these:
 - `holo plugin rm`.
 - `holo env unset`.
 - `holo backup create` and `holo restore`, without `--dry-run`.
+- `holo backup upload` and `holo backup schedule off`.
 - `holo update`, without `--check`.
 
 Press `y` to run the command. Press `n`, Esc, or Ctrl-C to cancel. Enter

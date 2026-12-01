@@ -3,6 +3,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::ListState;
 
 use crate::action::Action;
+use crate::backups::RunRow;
 
 pub(crate) struct Menu {
     pub(crate) title: String,
@@ -22,6 +23,30 @@ pub(crate) struct Item {
 pub(crate) enum Command {
     Run(Action),
     OpenPalette,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RunAction {
+    Verify,
+    RestoreDryRun,
+    Restore,
+    Download,
+}
+
+impl RunAction {
+    pub(crate) fn action(self, row: &RunRow) -> Result<Action, &'static str> {
+        match self {
+            Self::Download => row.download?,
+            _ => row.read_local?,
+        }
+        let (path, options) = match self {
+            Self::Verify => ("backup verify", vec![]),
+            Self::RestoreDryRun => ("restore", vec!["--dry-run".into()]),
+            Self::Restore => ("restore", vec![]),
+            Self::Download => ("backup download", vec![]),
+        };
+        Ok(Action::builtin(path, options, vec![row.name.clone()]))
+    }
 }
 
 impl Menu {
@@ -70,6 +95,29 @@ impl Menu {
             };
             add(name, None, path);
         }
+        Self::with_items(title, anchor, items)
+    }
+
+    pub(crate) fn for_run(row: &RunRow, anchor: Position) -> Self {
+        let items = [
+            ("Verify", Some("v"), RunAction::Verify),
+            ("Restore dry run", None, RunAction::RestoreDryRun),
+            ("Restore", None, RunAction::Restore),
+            ("Download", Some("d"), RunAction::Download),
+        ]
+        .into_iter()
+        .filter_map(|(name, key, command)| {
+            Some(Item {
+                name,
+                key,
+                command: Command::Run(command.action(row).ok()?),
+            })
+        })
+        .collect();
+        Self::with_items(row.name.clone(), anchor, items)
+    }
+
+    fn with_items(title: String, anchor: Position, mut items: Vec<Item>) -> Self {
         items.push(Item {
             name: "More commands…",
             key: Some(":"),

@@ -1,6 +1,7 @@
 //! The interactive terminal screen for `holo tui`.
 
 mod action;
+mod backups;
 mod dialogs;
 mod form;
 mod menu;
@@ -69,8 +70,9 @@ fn interact(
     let mut runner = None;
     loop {
         for view in refresh.views.try_iter() {
-            app.refresh(view);
+            app.apply_refresh(view);
         }
+        app.backups.poll_remote();
         poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
@@ -78,10 +80,11 @@ fn interact(
         match next_effect(&mut app, signals)? {
             Effect::Quit => return Ok(()),
             Effect::Refresh => refresh.request(),
+            Effect::BackupsToggled => refresh.set_backups(app.show_backups),
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
                 terminal::handoff(terminal, program, &action, signals)?;
-                refresh.request();
+                refresh_after_command(&mut app, &refresh);
             }
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
@@ -123,9 +126,14 @@ fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) ->
         app.output.status = Some(Status::Finished(outcome));
         app.hint = None;
         *runner = None;
-        refresh.request();
+        refresh_after_command(app, refresh);
     }
     Ok(())
+}
+
+fn refresh_after_command(app: &mut App, refresh: &Refresh) {
+    refresh.request();
+    app.backups.after_command(app.show_backups);
 }
 
 fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {

@@ -110,6 +110,143 @@ case "$1 $2" in
 esac
 "#;
 
+const RCLONE: &str = r#"#!/bin/sh
+set -eu
+printf '%s\n' "$*" >> "$FAKE_ROOT/rclone.log"
+[ -z "${TOKEN-}" ]
+operation=$1
+[ "$2" = --log-level ]
+shift 3
+
+path() {
+    case "$1" in
+        copy:*) printf '%s/%s\n' "$FAKE_ROOT/remote" "${1#copy:}" ;;
+        /*) printf '%s\n' "$1" ;;
+        *) exit 2 ;;
+    esac
+}
+
+within_max_size() {
+    [ -z "${RCLONE_MAX_SIZE-}" ] && return 0
+    limit=$(numfmt --from=iec "$RCLONE_MAX_SIZE")
+    [ "$(stat -c %s -- "$1")" -le "$limit" ]
+}
+
+transfer_files() {
+    find "$source" -type f -printf '%P\n' | while IFS= read -r relative; do
+        if [ "$exclusion" = --exclude ] && [ "$relative" = manifest.toml ]; then continue; fi
+        if ! within_max_size "$source/$relative"; then continue; fi
+        case "$operation" in
+            copy)
+                output="$target/$relative"
+                mkdir -p "$(dirname "$output")"
+                cp --sparse=always -- "$source/$relative" "$output"
+                ;;
+            check) cmp -s -- "$source/$relative" "$target/$relative" ;;
+        esac
+    done
+}
+
+case "$operation" in
+    lsf)
+        [ "$2 $3 $4" = "-R --format ps" ]
+        [ "${FAKE_RCLONE_LIST_FAILURE-}" != 1 ]
+        folder=$(path "$1")
+        [ -d "$folder" ] || exit 3
+        find "$folder" -mindepth 1 -type d -printf '%P/;-1\n'
+        find "$folder" -type f -printf '%P\n' | while IFS= read -r relative; do
+            if within_max_size "$folder/$relative"; then
+                printf '%s;%s\n' "$relative" "$(stat -c %s -- "$folder/$relative")"
+            fi
+        done
+        ;;
+    cat) cat -- "$(path "$1")" ;;
+    copy)
+        source=$(path "$1")
+        target=$(path "$2")
+        exclusion=${3-}
+        if [ "$exclusion" = --exclude ]; then [ "$4" = /manifest.toml ]; fi
+        case "${FAKE_RCLONE_FAIL_COPY-}" in
+            all|"${target##*/}") echo 'fake copy failed' >&2; exit 1 ;;
+        esac
+        echo 'fake rclone notice' >&2
+        mkdir -p "$target"
+        if [ "${FAKE_RCLONE_BLOCK-}" = 1 ]; then
+            trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
+            sleep 60 &
+            touch "$FAKE_ROOT/rclone-ready"
+            wait "$!"
+        fi
+        transfer_files
+        case "${FAKE_RCLONE_DAMAGE-}" in
+            size) truncate -s 1 "$target/holo.tar.zst" ;;
+            hash) dd if=/dev/zero of="$target/holo.tar.zst" bs=1 count=1 conv=notrunc status=none ;;
+        esac
+        ;;
+    check)
+        [ "$1" = --one-way ] && [ "$4 $5" = "--exclude /manifest.toml" ]
+        source=$(path "$2")
+        target=$(path "$3")
+        exclusion=$4
+        transfer_files
+        ;;
+    copyto)
+        source=$(path "$1")
+        target=$(path "$2")
+        if within_max_size "$source"; then cp -- "$source" "$target"; fi
+        ;;
+    deletefile) rm -- "$(path "$1")" ;;
+    purge) rm -r -- "$(path "$1")" ;;
+    *) exit 2 ;;
+esac
+"#;
+
+const SYSTEMCTL: &str = r#"#!/bin/sh
+set -eu
+printf 'systemctl %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+case "$*" in
+    '--user show-environment')
+        if [ "${FAKE_NO_USER_SYSTEMD-}" = 1 ]; then echo 'fake user bus down' >&2; exit 1; fi
+        echo 'TOKEN=sample-secret-value'
+        ;;
+    '--user daemon-reload') ;;
+    '--user stop holo-backup.timer') ;;
+    '--user clean --what=state holo-backup.timer') rm -f "$FAKE_ROOT/timer-stamp" ;;
+    '--user enable --now holo-backup.timer') touch "$FAKE_ROOT/timer-enabled" "$FAKE_ROOT/timer-stamp" ;;
+    '--user disable --now holo-backup.timer') rm -f "$FAKE_ROOT/timer-enabled" ;;
+    '--user show holo-backup.timer --property=NextElapseUSecRealtime')
+        printf 'NextElapseUSecRealtime=%s\n' "${FAKE_NEXT_RUN-}"
+        ;;
+    '--user show holo-backup.service --property=ExecMainStartTimestamp,Result,ActiveState,ExecMainExitTimestamp')
+        printf 'ExecMainStartTimestamp=%s\n' "${FAKE_STARTED-}"
+        printf 'ExecMainExitTimestamp=%s\n' "${FAKE_EXITED-}"
+        printf 'Result=%s\n' "${FAKE_RESULT-success}"
+        printf 'ActiveState=%s\n' "${FAKE_ACTIVE-inactive}"
+        ;;
+    *) exit 2 ;;
+esac
+"#;
+
+const CALENDAR: &str = r#"#!/bin/sh
+printf 'systemd-analyze %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+[ "$#" = 2 ] && [ "$1" = calendar ] || exit 2
+case "$2" in *Mars/Base*) exit 1 ;; esac
+"#;
+
+const LOGINCTL: &str = r#"#!/bin/sh
+set -eu
+printf 'loginctl %s\n' "$*" >> "$FAKE_ROOT/schedule.log"
+case "$1" in
+    show-user) [ "$3 $4" = "--property=Linger --value" ]; echo "${FAKE_LINGER-yes}" ;;
+    enable-linger) [ "$#" = 1 ] && [ "${FAKE_LINGER_REFUSED-}" != 1 ] ;;
+    *) exit 2 ;;
+esac
+"#;
+
+const FIRST_RUN: &str = "20000101T000000Z";
+const SECOND_RUN: &str = "20000102T000000Z";
+const THIRD_RUN: &str = "20000103T000000Z";
+
 fn bin() -> &'static Path {
     static BIN: OnceLock<TempDir> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -156,11 +293,44 @@ impl Fixture {
         self.write(&format!("data/{name}/data"), "app data\n");
     }
 
+    fn with_rclone() -> Self {
+        let fx = Self::new();
+        fx.app("alpha");
+        fs::create_dir(fx.path("bin")).unwrap();
+        executable(&fx.path("bin/rclone"), RCLONE);
+        fx.holo()
+            .args(["config", "set", "hostname", "host"])
+            .assert()
+            .success();
+        fx
+    }
+
+    fn with_systemd() -> Self {
+        let fx = Self::new();
+        let bin = fx.path("bin");
+        fs::create_dir(&bin).unwrap();
+        for (name, script) in [
+            ("systemctl", SYSTEMCTL),
+            ("systemd-analyze", CALENDAR),
+            ("loginctl", LOGINCTL),
+        ] {
+            executable(&bin.join(name), script);
+        }
+        fx
+    }
+
     fn holo(&self) -> Command {
         let mut command = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
         command
             .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bin().display()))
+            .env(
+                "PATH",
+                format!(
+                    "{}:{}:/usr/bin:/bin",
+                    self.path("bin").display(),
+                    bin().display()
+                ),
+            )
             .env("HOLO_CONFIG", self.path("config/config.toml"))
             .env("DOCKER_LOG", self.path("docker.log"))
             .env("FAKE_ROOT", self.0.path());
@@ -173,6 +343,54 @@ impl Fixture {
         cmd
     }
 
+    fn remote(&self) -> Command {
+        let mut cmd = self.holo();
+        cmd.env("HOLO_BACKUP_REMOTE", "copy:servers");
+        cmd
+    }
+
+    fn remote_create(&self) -> Command {
+        let mut cmd = self.remote();
+        cmd.args(["backup", "create"]);
+        cmd
+    }
+
+    fn remote_host(&self, host: &str) -> PathBuf {
+        self.path("remote/servers").join(host)
+    }
+
+    fn move_to_remote(&self, name: &str, host: &str) -> PathBuf {
+        let folder = self.remote_host(host);
+        fs::create_dir_all(&folder).unwrap();
+        let remote = folder.join(name);
+        fs::rename(self.path("backups").join(name), &remote).unwrap();
+        remote
+    }
+
+    fn rclone_log(&self) -> String {
+        fs::read_to_string(self.path("rclone.log")).unwrap()
+    }
+
+    fn schedule(&self, action: &str) -> Command {
+        let mut cmd = self.holo();
+        cmd.env("XDG_CONFIG_HOME", self.path("xdg"))
+            .env("HOME", self.path("home"))
+            .args(["backup", "schedule", action]);
+        cmd
+    }
+
+    fn schedule_files(&self) -> [PathBuf; 2] {
+        let dir = self.path("xdg/systemd/user");
+        [
+            dir.join("holo-backup.service"),
+            dir.join("holo-backup.timer"),
+        ]
+    }
+
+    fn schedule_log(&self) -> String {
+        fs::read_to_string(self.path("schedule.log")).unwrap()
+    }
+
     fn run(&self) -> PathBuf {
         let runs: Vec<_> = fs::read_dir(self.path("backups"))
             .unwrap()
@@ -180,6 +398,25 @@ impl Fixture {
             .collect();
         assert_eq!(runs.len(), 1, "{runs:?}");
         runs[0].clone()
+    }
+
+    fn seed_run(&self, name: &str) -> PathBuf {
+        self.create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+            .assert()
+            .success();
+        self.move_latest_run(name)
+    }
+
+    fn move_latest_run(&self, name: &str) -> PathBuf {
+        let latest = fs::read_dir(self.path("backups"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .max()
+            .unwrap();
+        let old = self.path("backups").join(name);
+        fs::rename(latest, &old).unwrap();
+        old
     }
 
     fn log(&self) -> String {
@@ -1001,18 +1238,1060 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
         .unwrap()
         .path();
     fs::rename(complete, fx.path("backups/20260102T000000Z")).unwrap();
-    fs::create_dir(fx.path("backups/20260103T000000Z.partial")).unwrap();
+    fx.write(
+        "backups/20260103T000000Z.partial/holo.tar.zst",
+        &"x".repeat(1536),
+    );
     let output = fx.holo().args(["backup", "ls"]).output().unwrap();
     output.clone().assert().success();
     let stdout = String::from_utf8(output.stdout).unwrap();
     let lines: Vec<_> = stdout.lines().collect();
-    assert_eq!(lines.len(), 3);
-    for (line, expected) in lines.iter().zip([
-        "20260103T000000Z.partial  incomplete",
-        "20260102T000000Z  complete  1 apps",
-        "20260101T000000Z  failed: 1  1 apps",
+    assert_eq!(lines.len(), 4);
+    assert_eq!(
+        lines[0],
+        "20260103T000000Z.partial  incomplete  0 apps  1.5 KiB  -"
+    );
+    for (line, expected) in lines[1..].iter().zip([
+        "20260102T000000Z  complete  1 apps  ",
+        "20260101T000000Z  failed: 1  1 apps  ",
     ]) {
         assert!(line.starts_with(expected), "{line}");
+        assert!(!line.contains("bytes"), "{line}");
+    }
+    assert!(lines[3].starts_with("total  3 runs  "), "{}", lines[3]);
+}
+
+#[test]
+fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let old = fx.seed_run("20000102T000000Z");
+    let recent = fx.seed_run("20000103T000000Z");
+    let partial = "20000101T000000Z.partial";
+    fx.write(&format!("backups/{partial}/archive"), "unfinished");
+    fx.write("backups/keep-me/file", "personal");
+    fx.write("backups/notes.txt", "personal");
+    let link = fx.path("backups/20000101T000000Z");
+    std::os::unix::fs::symlink(fx.path("backups/keep-me"), &link).unwrap();
+
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· removed run 20000102T000000Z"))
+        .stderr(predicate::str::contains(format!("· removed run {partial}")));
+    assert!(!old.exists());
+    assert!(!fx.path("backups").join(partial).exists());
+    assert!(recent.join("manifest.toml").is_file());
+    assert!(link.is_symlink());
+    assert!(fx.path("backups/keep-me/file").is_file());
+    assert!(fx.path("backups/notes.txt").is_file());
+}
+
+#[test]
+fn failed_runs_never_push_a_healthy_run_out() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let healthy = fx.seed_run("20000101T000000Z");
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    let failed = fx.move_latest_run("20000102T000000Z");
+
+    fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
+    assert!(healthy.join("manifest.toml").is_file());
+    assert!(failed.join("manifest.toml").is_file());
+}
+
+#[test]
+fn dry_run_reports_what_retention_would_remove_after_a_healthy_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let first = fx.seed_run("20000101T000000Z");
+    let second = fx.seed_run("20000102T000000Z");
+    let third = fx.seed_run("20000103T000000Z");
+
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "would remove run 20000101T000000Z",
+        ))
+        .stderr(predicate::str::contains(
+            "would remove run 20000102T000000Z",
+        ))
+        .stderr(predicate::str::contains("would remove run 20000103T000000Z").not());
+    for dir in [first, second, third] {
+        assert!(dir.join("manifest.toml").is_file());
+    }
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 3);
+}
+
+#[test]
+fn failed_retention_returns_one_and_still_removes_other_old_runs() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        // Root can remove files inside an unwritable directory.
+        return;
+    }
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let removable = fx.seed_run("20000101T000000Z");
+    let protected = fx.seed_run("20000102T000000Z");
+    let apps = protected.join("apps");
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o500)).unwrap();
+    let output = fx
+        .create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .output()
+        .unwrap();
+    fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+
+    output
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("✓ backup run "))
+        .stderr(predicate::str::contains(
+            "cannot remove run 20000102T000000Z",
+        ))
+        .stderr(predicate::str::contains("· removed run 20000101T000000Z"));
+    assert!(protected.exists());
+    assert!(!removable.exists());
+}
+
+#[test]
+fn retention_can_retry_when_a_failed_deletion_left_no_manifest() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let old = fx.seed_run(FIRST_RUN);
+    fs::remove_file(old.join("manifest.toml")).unwrap();
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "· removed run {FIRST_RUN}"
+        )));
+    assert!(!old.exists());
+}
+
+#[test]
+fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("→ uploading "))
+        .stderr(predicate::str::contains("    fake rclone notice"))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    let local = fx.run();
+    let remote = fx.remote_host("host").join(local.file_name().unwrap());
+    for file in ["holo.tar.zst", "apps/alpha.tar.zst", "manifest.toml"] {
+        assert_eq!(
+            fs::read(local.join(file)).unwrap(),
+            fs::read(remote.join(file)).unwrap()
+        );
+    }
+    let log = fx.rclone_log();
+    let operations: Vec<_> = log
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(operations, ["lsf", "copy", "lsf", "check", "copyto", "lsf"]);
+    assert!(log.starts_with("lsf --log-level NOTICE copy:servers/host -R --format ps\n"));
+}
+
+#[test]
+fn without_a_remote_or_in_a_dry_run_holo_does_not_call_rclone() {
+    let fx = Fixture::with_rclone();
+    fx.create().assert().success();
+    fx.remote_create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "would upload the run to copy:servers/host",
+        ));
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
+fn remote_listing_failure_keeps_local_and_remote_runs() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let local = fx.seed_run(SECOND_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_LIST_FAILURE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("cannot list backup remote"));
+    assert!(local.join("manifest.toml").is_file());
+    assert!(remote.join("manifest.toml").is_file());
+    assert_eq!(
+        fx.rclone_log(),
+        "lsf --log-level NOTICE copy:servers/host -R --format ps\n"
+    );
+}
+
+#[test]
+fn a_later_create_catches_up_failed_uploads_oldest_first() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("fake copy failed"));
+    fx.move_latest_run(FIRST_RUN);
+    let output = fx.remote_create().output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let completed: Vec<_> = stderr
+        .lines()
+        .filter(|line| line.starts_with("✓ uploaded "))
+        .collect();
+    assert_eq!(completed.len(), 2, "{stderr}");
+    assert_eq!(completed[0], format!("✓ uploaded {FIRST_RUN}"));
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
+    output.assert().success();
+}
+
+#[test]
+fn two_catchups_upload_each_run_once_and_keep_one_local_and_two_remote() {
+    let fx = Fixture::with_rclone();
+    for run in [FIRST_RUN, SECOND_RUN, THIRD_RUN] {
+        fx.seed_run(run);
+    }
+    let create = || {
+        fx.remote_create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "2")
+            .assert()
+            .success()
+    };
+    create();
+    let newest = fx.run();
+    let host = fx.remote_host("host");
+    assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
+    // Run names use the UTC second. Let the next create get a new name.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    create();
+
+    let latest = fx.run();
+    assert_ne!(newest, latest);
+    assert_eq!(fs::read_dir(&host).unwrap().count(), 2);
+    assert!(!host.join(THIRD_RUN).exists());
+    assert!(
+        host.join(newest.file_name().unwrap())
+            .join("manifest.toml")
+            .is_file()
+    );
+    assert!(
+        host.join(latest.file_name().unwrap())
+            .join("manifest.toml")
+            .is_file()
+    );
+    let log = fx.rclone_log();
+    assert_eq!(
+        log.lines().filter(|line| line.starts_with("copy ")).count(),
+        3
+    );
+}
+
+#[test]
+fn a_failed_upload_keeps_an_older_candidate_and_later_uploads_continue() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", FIRST_RUN)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "kept 1 local run(s) not on the remote",
+        ))
+        .stderr(predicate::str::contains("Run holo backup upload"))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    assert!(old.is_dir());
+    assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
+    assert_eq!(fs::read_dir(fx.remote_host("host")).unwrap().count(), 1);
+}
+
+#[test]
+fn mismatching_remote_archives_never_get_a_manifest() {
+    for (mode, error) in [
+        ("size", "remote file holo.tar.zst"),
+        ("hash", "rclone check failed"),
+    ] {
+        let fx = Fixture::with_rclone();
+        fx.remote_create()
+            .env("FAKE_RCLONE_DAMAGE", mode)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(error));
+        let run = fx.remote_host("host").join(fx.run().file_name().unwrap());
+        assert!(run.join("holo.tar.zst").is_file());
+        assert!(!run.join("manifest.toml").exists());
+        assert!(!fx.rclone_log().contains("copyto "));
+    }
+}
+
+#[test]
+fn upload_refuses_a_missing_local_archive_and_a_foreign_remote_file() {
+    for (missing, error) in [
+        (true, "local archive apps/alpha.tar.zst"),
+        (false, "foreign file notes.txt"),
+    ] {
+        let fx = Fixture::with_rclone();
+        let old = fx.seed_run(FIRST_RUN);
+        if missing {
+            fs::remove_file(old.join("apps/alpha.tar.zst")).unwrap();
+        } else {
+            fx.write(
+                &format!("remote/servers/host/{FIRST_RUN}/notes.txt"),
+                "foreign",
+            );
+        }
+        fx.remote_create()
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(error));
+        let dest = fx.remote_host("host").join(FIRST_RUN);
+        assert!(!dest.join("manifest.toml").exists());
+        assert!(!dest.join("holo.tar.zst").exists());
+    }
+}
+
+#[test]
+fn an_old_partial_folder_goes_even_with_a_remote() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let partial = fx.path(&format!("backups/{FIRST_RUN}.partial"));
+    fs::rename(&old, &partial).unwrap();
+    fx.seed_run(SECOND_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not on the remote").not());
+    assert!(!partial.exists());
+}
+
+#[test]
+fn a_cut_short_remote_manifest_is_uploaded_again() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+        .assert()
+        .success();
+    let remote = fx.remote_host("host").join(FIRST_RUN);
+    fs::write(remote.join("manifest.toml"), "f").unwrap();
+    // Run names use the UTC second. Let the next create get a new name.
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1000")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!("✓ uploaded {FIRST_RUN}")));
+    assert_eq!(
+        fs::read(remote.join("manifest.toml")).unwrap(),
+        fs::read(local.join("manifest.toml")).unwrap()
+    );
+}
+
+#[test]
+fn an_unreadable_remote_manifest_only_skips_that_run() {
+    let fx = Fixture::with_rclone();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "f",
+    );
+    fx.remote_create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "cannot read remote run {FIRST_RUN}"
+        )))
+        .stderr(predicate::str::contains("✓ uploaded "));
+    assert!(
+        fx.remote_host("host")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
+}
+
+#[test]
+fn a_newer_failed_upload_does_not_expire_an_uploaded_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1);
+    assert!(old.join("manifest.toml").is_file());
+    let log = fx.rclone_log();
+    assert!(log.contains(&format!(
+        "cat --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml"
+    )));
+    assert!(!log.contains("deletefile "));
+    assert!(!log.contains("purge "));
+}
+
+#[test]
+fn runs_with_another_host_in_the_manifest_stay_local() {
+    let fx = Fixture::with_rclone();
+    fx.create().env("HOLO_HOSTNAME", "old").assert().success();
+    let old = fx.move_latest_run(FIRST_RUN);
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "keeping run {FIRST_RUN}: it belongs to the host old"
+        )));
+    assert!(old.is_dir());
+    assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
+}
+
+#[test]
+fn a_shell_size_filter_cannot_skip_an_archive() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let size = 100 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(old.join("holo.tar.zst"))
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let manifest = old.join("manifest.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    let size_line = contents
+        .lines()
+        .find(|line| line.starts_with("size = "))
+        .unwrap();
+    fs::write(
+        &manifest,
+        contents.replacen(size_line, &format!("size = {size}"), 1),
+    )
+    .unwrap();
+
+    fx.remote_create()
+        .env("RCLONE_MAX_SIZE", "50M")
+        .assert()
+        .success();
+    let remote = fx.remote_host("host").join(FIRST_RUN);
+    assert_eq!(
+        fs::metadata(remote.join("holo.tar.zst")).unwrap().len(),
+        size
+    );
+    assert!(remote.join("manifest.toml").is_file());
+}
+
+#[test]
+fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folders() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    let partial = format!("remote/servers/host/{SECOND_RUN}/holo.tar.zst");
+    let foreign = format!("remote/servers/other/{FIRST_RUN}/manifest.toml");
+    fx.write(&partial, "unfinished archive");
+    fx.write(&foreign, "other host");
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "removed run {FIRST_RUN} from the remote"
+        )));
+    assert!(!old.exists());
+    assert!(fx.path(&partial).is_file());
+    assert!(fx.path(&foreign).is_file());
+    let log = fx.rclone_log();
+    assert!(log.contains(&format!(
+        "deletefile --log-level NOTICE copy:servers/host/{FIRST_RUN}/manifest.toml\n\
+         purge --log-level NOTICE copy:servers/host/{FIRST_RUN}\n"
+    )));
+}
+
+#[test]
+fn term_during_upload_reaps_rclone_and_leaves_local_and_remote_runs_alone() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let local = fx.seed_run(SECOND_RUN);
+    let child = fx
+        .remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_BLOCK", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    terminate_rclone(&fx, child);
+
+    assert!(remote.join("manifest.toml").is_file());
+    assert!(local.join("manifest.toml").is_file());
+    assert!(!fx.rclone_log().contains("copyto "));
+    assert!(!fx.rclone_log().contains("deletefile "));
+}
+
+fn terminate_rclone(fx: &Fixture, child: std::process::Child) {
+    wait_for(&fx.path("rclone-ready"));
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&child),
+        rustix::process::Signal::TERM,
+    )
+    .unwrap();
+    child.wait_with_output().unwrap().assert().code(130);
+    assert!(fx.path("rclone-terminated").is_file());
+}
+
+#[test]
+fn a_missing_rclone_is_reported_after_the_run_is_written() {
+    let fx = Fixture::new();
+    fs::create_dir(fx.path("data")).unwrap();
+    fx.remote_create()
+        .env("PATH", bin())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Install rclone or unset backup_remote",
+        ));
+    assert!(fx.run().join("manifest.toml").is_file());
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("PATH", bin())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Install rclone or unset backup_remote",
+        ));
+}
+
+#[test]
+fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let recent = fx.seed_run(SECOND_RUN);
+    fx.remote()
+        .args(["-v", "backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    assert!(!old.exists());
+    assert_eq!(fx.run(), recent);
+    for name in [FIRST_RUN, SECOND_RUN] {
+        assert!(
+            fx.remote_host("host")
+                .join(name)
+                .join("manifest.toml")
+                .is_file()
+        );
+    }
+    let first_log = fx.rclone_log();
+    assert!(first_log.contains("copy --log-level INFO "));
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· every run is on the remote"));
+    let log = fx.rclone_log();
+    assert!(
+        log[first_log.len()..]
+            .lines()
+            .all(|line| line.starts_with("lsf ") || line.starts_with("cat "))
+    );
+}
+
+#[test]
+fn remote_listing_works_while_upload_and_download_cannot_take_the_backup_lock() {
+    let fx = Fixture::with_rclone();
+    let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
+    lock.try_lock().unwrap();
+    for args in [
+        &["backup", "upload"][..],
+        &["backup", "download", "latest"][..],
+    ] {
+        fx.remote()
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "another holo command holds the backup lock",
+            ));
+    }
+    assert!(!fx.path("rclone.log").exists());
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .assert()
+        .success()
+        .stdout("");
+}
+
+#[test]
+fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
+    let fx = Fixture::with_rclone();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "marker",
+    );
+    fx.write(
+        &format!("remote/servers/host/{SECOND_RUN}/apps/alpha.tar.zst"),
+        "abc",
+    );
+    fx.write(
+        &format!("remote/servers/host/{THIRD_RUN}/manifest.toml"),
+        "marker",
+    );
+    fx.write(
+        &format!("remote/servers/host/{THIRD_RUN}/holo.tar.zst"),
+        "data",
+    );
+    fx.write(
+        &format!("remote/servers/old/{FIRST_RUN}/manifest.toml"),
+        "old",
+    );
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{THIRD_RUN}  uploaded  10 B\n\
+             {SECOND_RUN}  incomplete  3 B\n\
+             {FIRST_RUN}  uploaded  6 B\n\
+             total  3 runs  19 B\n"
+        ));
+    fx.remote()
+        .args(["backup", "ls", "--remote", "--host", "old"])
+        .assert()
+        .success()
+        .stdout(format!("{FIRST_RUN}  uploaded  3 B\ntotal  1 run  3 B\n"));
+}
+
+#[test]
+fn remote_commands_require_backup_remote() {
+    let fx = Fixture::with_rclone();
+    for args in [
+        &["backup", "upload"][..],
+        &["backup", "ls", "--remote"][..],
+        &["backup", "download", "latest"][..],
+    ] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("set backup_remote"));
+    }
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
+fn an_older_download_is_private_and_can_be_restored() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    fx.seed_run(SECOND_RUN);
+    fx.move_to_remote(SECOND_RUN, "host");
+    let files = ["manifest.toml", "holo.tar.zst", "apps/alpha.tar.zst"];
+    for name in files {
+        fs::set_permissions(remote.join(name), fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "✓ downloaded {FIRST_RUN}"
+        )));
+    let local = fx.run();
+    assert_eq!(local.file_name().unwrap(), FIRST_RUN);
+    assert_eq!(mode(&local), 0o700);
+    for name in files {
+        assert_eq!(mode(&local.join(name)), 0o600, "{name}");
+    }
+    fx.write("data/alpha/data", "changed after backup");
+    fx.holo()
+        .args(["restore", FIRST_RUN, "alpha", "--apps"])
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
+fn latest_download_from_an_old_host_can_have_a_failed_app() {
+    let fx = Fixture::with_rclone();
+    fx.create()
+        .env("HOLO_HOSTNAME", "old")
+        .env("FAKE_FAILED_APP", "alpha")
+        .assert()
+        .code(1);
+    fx.move_latest_run(SECOND_RUN);
+    fx.move_to_remote(SECOND_RUN, "old");
+    fx.write(
+        &format!("remote/servers/old/{THIRD_RUN}/holo.tar.zst"),
+        "missing manifest",
+    );
+
+    fx.remote()
+        .args(["backup", "download", "latest", "--host", "old"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "✓ downloaded {SECOND_RUN}"
+        )));
+    let local = fx.run();
+    assert_eq!(local.file_name().unwrap(), SECOND_RUN);
+    assert!(!local.join("apps/alpha.tar.zst").exists());
+    fx.holo()
+        .args(["backup", "verify", SECOND_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("archive failed in this run"));
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "keeping run {SECOND_RUN}: it belongs to the host old"
+        )));
+    assert!(local.join("manifest.toml").is_file());
+    assert!(!fx.remote_host("host").join(SECOND_RUN).exists());
+}
+
+#[test]
+fn a_damaged_download_stays_partial_and_reports_the_archive() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_DAMAGE", "hash")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("SHA-256 or size mismatch"))
+        .stderr(predicate::str::contains("holo.tar.zst"));
+    let local = fx.run();
+    assert_eq!(
+        local.file_name().unwrap().to_str().unwrap(),
+        format!("{FIRST_RUN}.partial")
+    );
+    assert_eq!(mode(&local), 0o700);
+    assert!(local.join("manifest.toml").is_file());
+}
+
+#[test]
+fn download_refuses_an_existing_local_destination_and_a_remote_without_a_manifest() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.write(
+        &format!("backups/{FIRST_RUN}.partial/sentinel"),
+        "keep this",
+    );
+    fx.write(
+        &format!("remote/servers/host/{SECOND_RUN}/holo.tar.zst"),
+        "not uploaded",
+    );
+
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!("{FIRST_RUN}.partial")))
+        .stderr(predicate::str::contains(
+            "Remove it before downloading again",
+        ));
+    let final_dir = fx.path("backups").join(FIRST_RUN);
+    fs::rename(
+        fx.path("backups").join(format!("{FIRST_RUN}.partial")),
+        &final_dir,
+    )
+    .unwrap();
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "backup run {FIRST_RUN} already exists"
+        )));
+    fx.remote()
+        .args(["backup", "download", SECOND_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "backup run {SECOND_RUN} is not uploaded"
+        )));
+    assert_eq!(
+        fs::read_to_string(final_dir.join("sentinel")).unwrap(),
+        "keep this"
+    );
+    assert!(!fx.rclone_log().contains("copy "));
+}
+
+#[test]
+fn term_during_download_leaves_only_a_private_partial_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let remote = fx.move_to_remote(FIRST_RUN, "host");
+    let child = fx
+        .remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_BLOCK", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    terminate_rclone(&fx, child);
+
+    let local = fx.run();
+    assert_eq!(
+        local.file_name().unwrap().to_str().unwrap(),
+        format!("{FIRST_RUN}.partial")
+    );
+    assert_eq!(mode(&local), 0o700);
+    assert!(remote.join("manifest.toml").is_file());
+}
+
+#[test]
+fn daily_schedule_writes_both_units_and_enables_the_timer() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("✓ backups run daily at 03:00"))
+        .stderr(predicate::str::contains("sample-secret-value").not());
+    let [service, timer] = fx
+        .schedule_files()
+        .map(|path| fs::read_to_string(path).unwrap());
+    assert!(service.contains("Type=oneshot\n"));
+    assert!(service.contains(" backup create\n"));
+    assert!(service.contains(&format!(
+        "Environment=\"HOLO_CONFIG={}\"\n",
+        fx.path("config/config.toml").display()
+    )));
+    assert!(timer.contains("OnCalendar=*-*-* 03:00:00\n"));
+    assert!(timer.contains("Persistent=true\n"));
+    assert!(timer.contains("WantedBy=timers.target\n"));
+    assert!(fx.path("timer-enabled").is_file());
+    let user = rustix::process::geteuid().as_raw();
+    assert_eq!(
+        fx.schedule_log(),
+        format!(
+            "systemctl --user show-environment\n\
+             systemd-analyze calendar *-*-* 03:00:00\n\
+             systemctl --user daemon-reload\n\
+             systemctl --user stop holo-backup.timer\n\
+             systemctl --user clean --what=state holo-backup.timer\n\
+             systemctl --user enable --now holo-backup.timer\n\
+             loginctl show-user {user} --property=Linger --value\n"
+        )
+    );
+}
+
+#[test]
+fn a_weekly_schedule_replaces_a_daily_schedule_in_the_preferred_timezone() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    fx.schedule("weekly")
+        .args(["--day", "sat", "--at", "02:30"])
+        .env("HOLO_TIMEZONE", "Europe/London")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "✓ backups run weekly on sat at 02:30",
+        ));
+    let timer = fs::read_to_string(&fx.schedule_files()[1]).unwrap();
+    assert!(timer.contains("OnCalendar=Sat *-*-* 02:30:00 Europe/London\n"));
+    assert!(
+        fx.schedule_log()
+            .contains("systemd-analyze calendar Sat *-*-* 02:30:00 Europe/London\n")
+    );
+    fx.schedule("show")
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("weekly sat 02:30\n"));
+}
+
+#[test]
+fn an_invalid_calendar_or_time_keeps_the_old_schedule() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let units = fx.schedule_files();
+    let original = units.clone().map(|path| fs::read(path).unwrap());
+    fx.schedule("daily")
+        .env("HOLO_TIMEZONE", "Mars/Base")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("*-*-* 03:00:00 Mars/Base"))
+        .stderr(predicate::str::contains("Check the timezone preference"));
+    fx.schedule("daily")
+        .args(["--at", "25:00"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--at must be a time from 00:00 to 23:59",
+        ));
+    assert_eq!(units.map(|path| fs::read(path).unwrap()), original);
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn setting_or_removing_a_schedule_refuses_a_foreign_unit() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let [service, timer] = fx.schedule_files();
+    let original = fs::read(&service).unwrap();
+    fs::write(&timer, "hand-written timer").unwrap();
+    for action in ["daily", "off"] {
+        fx.schedule(action)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("holo did not write "))
+            .stderr(predicate::str::contains("holo-backup.timer"));
+        assert_eq!(fs::read(&service).unwrap(), original);
+        assert_eq!(fs::read_to_string(&timer).unwrap(), "hand-written timer");
+    }
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn a_missing_user_systemd_session_keeps_the_files_even_for_off() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let units = fx.schedule_files();
+    let original = units.clone().map(|path| fs::read(path).unwrap());
+    for action in ["weekly", "off"] {
+        fx.schedule(action)
+            .env("FAKE_NO_USER_SYSTEMD", "1")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "scheduled backups need a systemd user session",
+            ));
+    }
+    assert_eq!(units.map(|path| fs::read(path).unwrap()), original);
+    assert_eq!(fx.schedule_log().matches("daemon-reload").count(), 1);
+    assert!(fx.path("timer-enabled").is_file());
+}
+
+#[test]
+fn denied_linger_warns_after_the_timer_is_enabled() {
+    let fx = Fixture::with_systemd();
+    let user = rustix::process::geteuid().as_raw();
+    fx.schedule("daily")
+        .env("FAKE_LINGER", "no")
+        .env("FAKE_LINGER_REFUSED", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "the timer runs only while you are logged in",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "sudo loginctl enable-linger {user}"
+        )));
+    assert!(fx.path("timer-enabled").is_file());
+    assert!(fx.schedule_log().ends_with("loginctl enable-linger\n"));
+}
+
+#[test]
+fn off_disables_the_timer_and_removes_the_units_without_changing_linger() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let before = fx.schedule_log();
+    fx.schedule("off")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("✓ scheduled backups are off"));
+    assert!(!fx.path("timer-enabled").exists());
+    // A schedule set later must not start a backup for a missed run.
+    assert!(!fx.path("timer-stamp").exists());
+    for unit in fx.schedule_files() {
+        assert!(!unit.exists());
+    }
+    assert_eq!(
+        &fx.schedule_log()[before.len()..],
+        "systemctl --user show-environment\n\
+         systemctl --user disable --now holo-backup.timer\n\
+         systemctl --user clean --what=state holo-backup.timer\n\
+         systemctl --user daemon-reload\n"
+    );
+}
+
+#[test]
+fn show_and_off_handle_an_unset_schedule() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("show").assert().success().stdout("off\n");
+    assert!(!fx.path("schedule.log").exists());
+    fx.schedule("off")
+        .env("FAKE_NO_USER_SYSTEMD", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("· no backup schedule"));
+    assert!(!fx.path("schedule.log").exists());
+    assert!(!fx.path("xdg").exists());
+}
+
+#[test]
+fn the_service_records_an_absolute_config_path_and_uses_the_home_fallback() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("weekly")
+        .env_remove("XDG_CONFIG_HOME")
+        .current_dir(fx.path("config"))
+        .env("HOLO_CONFIG", "config.toml")
+        .assert()
+        .success();
+    let units = fx.path("home/.config/systemd/user");
+    let service = fs::read_to_string(units.join("holo-backup.service")).unwrap();
+    assert!(service.contains(&format!(
+        "Environment=\"HOLO_CONFIG={}\"\n",
+        fx.path("config/config.toml").display()
+    )));
+    let timer = fs::read_to_string(units.join("holo-backup.timer")).unwrap();
+    assert!(timer.contains("OnCalendar=Sun *-*-* 03:00:00\n"));
+    assert!(!fx.path("xdg").exists());
+}
+
+#[test]
+fn schedule_show_maps_systemd_start_time_and_result() {
+    let fx = Fixture::with_systemd();
+    fx.schedule("daily").assert().success();
+    let next = "Wed 2026-12-02 03:00:00 UTC";
+    let started = "Tue 2026-12-01 03:00:01 UTC";
+    let ended = "Tue 2026-12-01 03:00:15 UTC";
+    for (active, start, exit, result, display) in [
+        ("inactive", started, ended, "success", "success"),
+        ("failed", started, ended, "exit-code", "failed"),
+        ("active", started, "", "success", "running"),
+        ("activating", started, "", "success", "running"),
+        ("inactive", "n/a", "", "success", "-"),
+    ] {
+        let shown_start = if start == "n/a" { "-" } else { start };
+        fx.schedule("show")
+            .env("FAKE_NEXT_RUN", next)
+            .env("FAKE_STARTED", start)
+            .env("FAKE_EXITED", exit)
+            .env("FAKE_RESULT", result)
+            .env("FAKE_ACTIVE", active)
+            .assert()
+            .success()
+            .stdout(format!(
+                "daily 03:00\nnext run  {next}\nlast run  {shown_start}  {display}\n"
+            ));
     }
 }
 

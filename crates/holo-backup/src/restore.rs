@@ -14,6 +14,7 @@ use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
 use crate::helper::Helper;
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
+use crate::overview::size;
 use crate::signals::Interrupt;
 use crate::snapshot::Host;
 use crate::stops::{Containers, Stopped};
@@ -339,8 +340,8 @@ fn plan_apps(
         free >= needed,
         "not enough free space in data_dir {}: need {}, {} free",
         data.display(),
-        verify::size(needed),
-        verify::size(free)
+        size(needed),
+        size(free)
     );
     Ok(apps)
 }
@@ -507,7 +508,7 @@ mod tests {
     fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
-        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned());
+        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned()).unwrap();
         for (name, status) in [
             ("zeta", Status::Complete),
             ("beta", Status::Failed),

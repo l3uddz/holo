@@ -8,7 +8,7 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 
 ### Requirement: Back up the host
 
-`holo backup create [<address>…]` SHALL write one run: a folder in `backup_dir` that holds `holo.tar.zst`, one `apps/<name>.tar.zst` for each app it covers, and `manifest.toml`. Without an address, the run SHALL cover supported apps in every registered stack. With addresses (`name` or `stack/name`), it SHALL cover only those services. Every run SHALL include `holo.tar.zst`. holo SHALL exit with 0 when every archive was written.
+`holo backup create [<address>…]` SHALL write one run: a folder in `backup_dir` that holds `holo.tar.zst`, one `apps/<name>.tar.zst` for each app it covers, and `manifest.toml`. Without an address, the run SHALL cover supported apps in every registered stack. With addresses (`name` or `stack/name`), it SHALL cover only those services. Every run SHALL include `holo.tar.zst`. holo SHALL exit with 0 when every archive was written and every upload and deletion succeeded.
 
 #### Scenario: Full run
 
@@ -26,6 +26,12 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 - **WHEN** the user runs `holo backup create nope`
 - **THEN** holo names the address and writes no run
 
+#### Scenario: Retention fails after a good run
+
+- **GIVEN** no `backup_remote`, and an old run that holo cannot delete
+- **WHEN** `holo backup create` writes every archive
+- **THEN** holo warns and names the old run, and exits with 1
+
 ### Requirement: App names
 
 An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no colon or control character. Service discovery excludes hidden folders and `lost+found`. In a run without addresses, holo SHALL warn and skip apps with unsupported names. If an address uses an unsupported name, holo SHALL report the reason and write no run.
@@ -38,7 +44,7 @@ An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no
 
 ### Requirement: Run folder
 
-holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and write it as `<name>.partial` until the run ends. It SHALL then rename it to its name. Run folders SHALL have mode 0700 and their files mode 0600. holo SHALL never delete a run. `holo backup ls`, `verify` and `restore` SHALL treat a `.partial` folder as incomplete.
+holo SHALL name a run after its start time in UTC, as `YYYYMMDDTHHMMSSZ`, and write it as `<name>.partial` until the run ends. It SHALL then rename it to its name. Run folders SHALL have mode 0700 and their files mode 0600. holo SHALL delete a run only as "Local retention" says. `holo backup ls`, `verify` and `restore` SHALL treat a `.partial` folder as incomplete.
 
 #### Scenario: Interrupted run
 
@@ -357,15 +363,37 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints the plan, runs no `docker stop` and no `btrfs` command, and creates no run folder
 
+#### Scenario: Retention in the plan
+
+- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and three healthy runs in `backup_dir`
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo lists the two oldest runs as runs that a healthy run would remove, and deletes nothing
+
+#### Scenario: Remote in the plan
+
+- **GIVEN** `backup_remote` is set
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo notes that the run would be uploaded to `<backup_remote>/<host>`, and runs no `rclone` command
+
 ### Requirement: List runs
 
-`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the total size and the modes.
+`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the size and the modes. The size of a finished run SHALL be the sum of its archives, and that of an interrupted run the sum of the files in its folder. Sizes SHALL use binary units with one decimal, such as `1.5 GiB`, or bytes below 1 KiB, such as `512 B`.
 
 #### Scenario: Runs listed
 
 - **GIVEN** a complete run and an interrupted one
 - **WHEN** the user runs `holo backup ls`
 - **THEN** stdout lists both, and marks the interrupted one `incomplete`
+
+### Requirement: Total of the runs
+
+After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>`, with `1 run` for one run, and the sum of the sizes on the lines above. It SHALL print no total line when there is no run.
+
+#### Scenario: Total of the runs
+
+- **GIVEN** two runs of 1.0 GiB each in `backup_dir`
+- **WHEN** the user runs `holo backup ls`
+- **THEN** each line shows `1.0 GiB`, and the last line is `total  2 runs  2.0 GiB`
 
 ### Requirement: Verify a run
 
@@ -454,3 +482,69 @@ The dry run SHALL give the free space of `backup_dir` in binary units with one d
 - **GIVEN** `backup_dir` doesn't exist yet
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints the free space in binary units and says that the run will create `backup_dir`
+
+### Requirement: Local retention
+
+After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing. A dry run SHALL delete nothing.
+
+#### Scenario: Old runs removed
+
+- **GIVEN** `backup_keep_local` is `2`, no `backup_remote`, and the healthy runs `20261201T030000Z`, `20261202T030000Z` and `20261203T030000Z`
+- **WHEN** `holo backup create` writes the healthy run `20261204T030000Z`
+- **THEN** holo removes `20261201T030000Z` and `20261202T030000Z`, logs `· removed run <name>` for each, and keeps the two newest runs
+
+#### Scenario: Failed runs do not count
+
+- **GIVEN** `backup_keep_local` is `2`, and the runs `20261201T030000Z` (healthy) and `20261202T030000Z` (failed: 1)
+- **WHEN** `holo backup create` writes the failed run `20261203T030000Z`
+- **THEN** holo removes nothing, because only one run is healthy
+
+#### Scenario: Old interrupted run
+
+- **GIVEN** `backup_keep_local` is `1`, a folder `20261201T030000Z.partial`, and the healthy run `20261202T030000Z`
+- **WHEN** `holo backup create` writes the healthy run `20261203T030000Z`
+- **THEN** holo removes the `.partial` folder and `20261202T030000Z`
+
+#### Scenario: Other folders stay
+
+- **GIVEN** `backup_dir` holds a folder `keep-me` and a file `notes.txt`
+- **WHEN** retention runs
+- **THEN** holo leaves both in place
+
+### Requirement: Runs that are not on the remote stay
+
+While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only when it is uploaded, or when it is outside the remote window. It SHALL keep every other such run, warn once with their number, and say to run `holo backup upload`. When the remote listing failed, holo SHALL delete no local run. Local retention SHALL never delete a run whose manifest names another host, and SHALL note each such run once.
+
+#### Scenario: Upload failed
+
+- **GIVEN** `backup_keep_local` is `2`, `backup_remote` set, and the upload of `20261201T030000Z` failed earlier
+- **WHEN** a later `holo backup create` cannot upload it either
+- **THEN** holo keeps `20261201T030000Z`, and warns that it kept a run that is not on the remote
+
+#### Scenario: Old interrupted run with a remote
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` set, a folder `20261201T030000Z.partial`, and the healthy run `20261202T030000Z`
+- **WHEN** `holo backup create` writes a healthy run
+- **THEN** holo removes the `.partial` folder, because it can never be uploaded, and does not warn about it
+
+#### Scenario: Run of an old host name
+
+- **GIVEN** `hostname` changed from `old` to `new`, and an old run whose manifest names `old`
+- **WHEN** local retention runs
+- **THEN** holo keeps that run and notes that it belongs to the host `old`
+
+#### Scenario: Two catch-ups in a row
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_keep_remote` is `2`, and three healthy local runs that are not uploaded
+- **WHEN** `holo backup create` runs twice with a working remote
+- **THEN** holo uploads only the runs in the window, never uploads a run twice, and after each command keeps one local run and two uploaded runs
+
+### Requirement: Retention failures
+
+When holo cannot delete a run, it SHALL warn with the run and the error, go on with the other runs, and exit with 1 at the end.
+
+#### Scenario: Run that can't be deleted
+
+- **GIVEN** an old run that holo has no permission to delete
+- **WHEN** retention runs
+- **THEN** holo warns and names the run, removes the other old runs, and exits with 1

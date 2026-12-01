@@ -59,9 +59,10 @@ the words holo uses.
 ## Roadmap
 
 - `holo server up`: host maintenance such as package updates.
-- Backup upload, scheduling, retention, and encryption.
 - Community templates for `holo docker new`, for services that need more
   than the built-in template.
+
+For encrypted backup copies, use an [rclone `crypt` remote](docs/backup.md#copy-runs-to-another-place).
 
 ## Development
 

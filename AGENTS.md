@@ -60,7 +60,8 @@ Cargo workspace; run commands from the repository root.
   command-line exclusions. `run.rs` plans or writes one backup.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
   `stops.rs` plans the order of container stops and starts and writes
-  the recovery journal. `signals.rs` tracks helpers during interruptions.
+  the recovery journal. `signals.rs` tracks helpers and rclone process
+  groups during interruptions.
   `proc.rs` runs Docker commands in their own process groups.
   `helper.rs` runs only holo's own static binary in the helper container.
   Keep the archive stream on stdout and away from container logs.
@@ -68,7 +69,13 @@ Cargo workspace; run commands from the repository root.
   `extract.rs` unpacks app data and exchanges folders.
   `config_archive.rs` saves and restores host preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
-  `verify.rs` lists and verifies runs. `restore.rs` checks and applies a restore.
+  `overview.rs` reads local runs, remote runs and the schedule without
+  printing. `verify.rs` lists and verifies runs. `restore.rs` checks and
+  applies a restore.
+  `retention.rs` decides which runs to keep, upload and remove.
+  `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
+  uploads, downloads and removes runs on the backup remote.
+  `schedule.rs` writes, removes and shows the systemd user timer.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros.
@@ -90,8 +97,10 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
-- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
-  gets the overview in the background. `state.rs` handles keys and selection.
+- `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
+  `refresh.rs` reloads configuration and reads the stacks, local backup runs
+  and schedule in the background. `backups.rs` keeps the backup rows and
+  lists the remote on request. `state.rs` handles keys and selection.
   `palette.rs` reads the CLI tree, and `form.rs` turns field values into
   arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
   and `theme.rs` holds the styles. `action.rs` chooses where commands run
@@ -103,7 +112,8 @@ Cargo workspace; run commands from the repository root.
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access`, `direct-dns`, `backup`, `restore` and `terminal-ui`.
+  `cloudflare-access`, `direct-dns`, `backup`, `backup-remote`,
+  `backup-schedule`, `restore` and `terminal-ui`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -264,6 +274,8 @@ needs no Docker:
   against local servers in place of the GitHub API, and in
   `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
   helper with the same arguments and streams. A fake `btrfs` copies folders.
+  Fake `rclone`, `systemctl`, `systemd-analyze` and `loginctl` cover remote
+  backups and schedules in temporary folders.
   Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
   mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
