@@ -32,7 +32,7 @@ rustls = { version = "0.23.46", default-features = false, features = ["ring", "s
 rustls-native-certs = "0.8.5"
 # Directory-relative file calls for managed template files (tempfile uses it
 # too), process groups, and the terminal settings of the TUI hand-off.
-rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "process", "termios"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.0"

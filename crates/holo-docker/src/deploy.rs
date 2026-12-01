@@ -18,6 +18,7 @@ use crate::files::{self, Snapshot};
 use crate::ghcr::Credentials;
 use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
+use crate::interrupt::{self, Interrupted};
 use crate::labels;
 use crate::mounts;
 use crate::project;
@@ -204,38 +205,44 @@ impl<'a> Deployment<'a> {
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// removes the images the stack replaced.
     pub(crate) fn up(&self) -> Result<()> {
+        interrupt::check()?;
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         let before = self.generated_files()?;
+        Self::keep_files_on_interrupt(&before, || self.start(&dotenv, &before))
+    }
+
+    fn start(&self, dotenv: &HashMap<String, String>, before: &Snapshot) -> Result<()> {
         let generated = self.generate(false)?;
-        let prepared = self.prepare_host(&before, &generated)?;
+        let prepared = self.prepare_host(before, &generated)?;
         self.ensure_networks(&prepared.wired.networks)?;
-        let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.file);
-        self.login(&dotenv)?;
+        let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.file)?;
+        self.login(dotenv)?;
 
         step!("pulling images");
         self.compose(["pull"], prepared.wired.file)?;
         if let Some(records) = records.as_mut() {
-            records.run(Phase::BeforeStart);
+            records.run(Phase::BeforeStart)?;
         }
 
-        let images = self.note_images(prepared.inspected.as_ref());
+        let images = self.note_images(prepared.inspected.as_ref())?;
 
         step!("starting containers");
         self.compose(["up", "-d", "--remove-orphans"], prepared.wired.file)?;
         for net in prepared.wired.routes {
-            self.check_controller(net);
+            self.check_controller(net)?;
         }
         if let Some(records) = records.as_mut() {
-            records.run(Phase::AfterStart);
+            records.run(Phase::AfterStart)?;
         }
 
         if let Some((project, before, config)) = images {
             let docker = images::Docker::new(&self.env, self.stack.root());
-            images::remove_replaced(&docker, &project, &before, config);
+            images::remove_replaced(&docker, &project, &before, config)?;
         }
 
+        interrupt::check()?;
         done!("stack is up");
         Ok(())
     }
@@ -246,19 +253,29 @@ impl<'a> Deployment<'a> {
     /// line here.
     pub(crate) fn down(&self) -> Result<()> {
         let before = self.generated_files()?;
+        Self::keep_files_on_interrupt(&before, || self.stop(&before))
+    }
+
+    fn stop(&self, before: &Snapshot) -> Result<()> {
         let generated = self.generate(false)?;
-        self.check_project_on_down(&before)?;
+        self.check_project_on_down(before)?;
         self.note_removed(&generated);
-        let records = self.dns_for_down();
+        let records = self.dns_for_down()?;
 
         step!("stopping containers");
         // Keep the old file through Compose in case this run is interrupted.
         let down = self.compose(["down", "--remove-orphans"], IngressFile::Omit);
+        if down.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
+            return down;
+        }
+        // Preserve the existing removal on ordinary Compose failures.
+        interrupt::check()?;
         down.and(ingress::remove(self.stack))?;
         if let Some(mut records) = records {
-            records.run(Phase::AfterStart);
+            records.run(Phase::AfterStart)?;
         }
 
+        interrupt::check()?;
         done!("stack is down");
         Ok(())
     }
@@ -278,6 +295,10 @@ impl<'a> Deployment<'a> {
     /// The generated files as they are now, to put back when a check
     /// before any change to Docker refuses the stack.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
+        Snapshot::take(self.generated_paths()?)
+    }
+
+    fn generated_paths(&self) -> Result<impl Iterator<Item = PathBuf>> {
         let root = self.stack.root();
         let current = [
             compose::AUTO_FILE,
@@ -287,7 +308,24 @@ impl<'a> Deployment<'a> {
         ]
         .map(|file| root.join(file));
         let legacy = self.legacy_files()?.into_iter().map(|(path, _, _)| path);
-        Snapshot::take(current.into_iter().chain(legacy))
+        Ok(current.into_iter().chain(legacy))
+    }
+
+    /// A stack interrupted after publication still gets its old files back.
+    fn keep_files_on_interrupt(
+        before: &Snapshot,
+        action: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        interrupt::check()?;
+        let result = action();
+        if let Err(err) = &result
+            && err.is::<Interrupted>()
+        {
+            return result.map_err(|err| put_back(before, err));
+        }
+        interrupt::check()
+            .map_err(|err| put_back(before, err))
+            .and(result)
     }
 
     /// The former generated files in the stack root, with their former and
@@ -306,8 +344,10 @@ impl<'a> Deployment<'a> {
     /// Like `check_project`, but puts back the generated files `before`
     /// when it refuses, so a refused command leaves the stack as it was.
     fn check_project_keeping(&self, project: &str, before: &Snapshot) -> Result<()> {
-        self.check_project(project)
-            .map_err(|err| put_back(before, err))
+        self.check_project(project).or_else(|err| {
+            let err = interrupt::before_recovery(err)?;
+            Err(put_back(before, err))
+        })
     }
 
     /// The project folder check of `down`. Without the project name it only
@@ -319,6 +359,7 @@ impl<'a> Deployment<'a> {
         {
             Ok(project) => self.check_project_keeping(&project, before),
             Err(err) => {
+                let err = interrupt::before_recovery(err)?;
                 warn!("not checking the folders of the stack's Compose project: {err:#}");
                 Ok(())
             }
@@ -370,8 +411,19 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        interrupt::check()?;
         self.warn_about_duplicates()?;
         self.check_env_file();
+        if !interrupt::active() {
+            return self.validate();
+        }
+        // A directory at a generated path cannot be replaced. Let the
+        // publication step report that error, as it does without a snapshot.
+        let before = Snapshot::take(self.generated_paths()?.filter(|path| !path.is_dir()))?;
+        Self::keep_files_on_interrupt(&before, || self.validate())
+    }
+
+    fn validate(&self) -> Result<()> {
         self.generate(true)?;
 
         step!("validating configuration");
@@ -388,6 +440,7 @@ impl<'a> Deployment<'a> {
             self.compose(["config", "--quiet"], IngressFile::Include)?;
         }
 
+        interrupt::check()?;
         done!("configuration is valid");
         Ok(())
     }
@@ -397,8 +450,9 @@ impl<'a> Deployment<'a> {
     /// once; otherwise the line as a debug line, and the caller may
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
+        interrupt::check()?;
         let (auto, included) = compose::stage(self.stack, &self.network)?;
-        let targets = self.services_to_label();
+        let targets = self.services_to_label()?;
         let before_labels = Snapshot::take([self.stack.root().join(labels::FILE)])?;
         self.publish_generated_files(auto, &targets, &before_labels)?;
         debug!("labelled {} service(s)", targets.len());
@@ -459,21 +513,25 @@ impl<'a> Deployment<'a> {
         targets: &[labels::Target],
         before_labels: &Snapshot,
     ) -> Result<()> {
+        interrupt::check()?;
         // Publish labels first so labels for removed services are gone before
-        // the auto file drops those services. Keep the two updates adjacent.
+        // the auto file drops those services. Check for signals only after
+        // both updates so the first signal cannot split the pair.
         labels::write(self.stack, targets)?;
-        auto.publish().map_err(|err| put_back(before_labels, err))
+        auto.publish().map_err(|err| put_back(before_labels, err))?;
+        interrupt::check()
     }
 
-    /// A failed listing is treated as empty so holo removes stale labels.
-    fn services_to_label(&self) -> Vec<labels::Target> {
-        self.label_targets().unwrap_or_else(|err| {
+    /// An ordinary listing failure is treated as empty so holo removes stale labels.
+    fn services_to_label(&self) -> Result<Vec<labels::Target>> {
+        self.label_targets().or_else(|err| {
+            let err = interrupt::before_recovery(err)?;
             if self.quiet {
                 debug!("not labelling containers: {err:#}");
             } else {
                 warn!("not labelling containers: {err:#}");
             }
-            Vec::new()
+            Ok(Vec::new())
         })
     }
 
@@ -508,6 +566,7 @@ impl<'a> Deployment<'a> {
         };
         let every: Vec<&str> = ["--profile", "*"].iter().chain(args).copied().collect();
         run(&every).or_else(|err| {
+            let err = interrupt::before_recovery(err)?;
             debug!("listing services of every profile failed ({err:#}); listing active ones");
             run(args)
         })
@@ -564,6 +623,7 @@ impl<'a> Deployment<'a> {
         let (config, project) = match read {
             Ok(read) => read,
             Err(err) => {
+                let err = interrupt::before_recovery(err)?;
                 self.announce(generated);
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
@@ -626,18 +686,21 @@ impl<'a> Deployment<'a> {
     fn note_images<'c>(
         &self,
         inspected: Option<&'c (Value, Plan)>,
-    ) -> Option<(String, images::Before, &'c Value)> {
-        let (config, _) = inspected?;
+    ) -> Result<Option<(String, images::Before, &'c Value)>> {
+        let Some((config, _)) = inspected else {
+            return Ok(None);
+        };
         let project = match compose::project_name(config) {
             Ok(project) => project,
             Err(err) => {
+                let err = interrupt::before_recovery(err)?;
                 warn!("not removing replaced images: {err:#}");
-                return None;
+                return Ok(None);
             }
         };
         let docker = images::Docker::new(&self.env, self.stack.root());
         let before = images::before(&docker, &project)?;
-        Some((project, before, config))
+        Ok(before.map(|before| (project, before, config)))
     }
 
     /// Phase 1 of the DNS records on `up`, from the configuration and plan
@@ -646,24 +709,29 @@ impl<'a> Deployment<'a> {
         &self,
         inspected: Option<&(Value, Plan)>,
         ingress_file: IngressFile,
-    ) -> Option<Session> {
-        if !self.dns {
-            return None;
-        }
-        let (config, plan) = inspected?;
+    ) -> Result<Option<Session>> {
+        let Some((config, plan)) = inspected.filter(|_| self.dns) else {
+            return Ok(None);
+        };
         let services = match ingress::services(config) {
             Ok(services) => services,
             Err(err) => {
+                let err = interrupt::before_recovery(err)?;
                 debug!("not managing DNS records: {err:#}");
-                return None;
+                return Ok(None);
             }
         };
-        let ready = dns::gate(
-            self.config,
-            self.stack,
-            self.name,
-            plan.routes_on(Net::Direct),
-        )?;
+        let ready = interrupt::step(|| {
+            dns::gate(
+                self.config,
+                self.stack,
+                self.name,
+                plan.routes_on(Net::Direct),
+            )
+        })?;
+        let Some(ready) = ready else {
+            return Ok(None);
+        };
         Session::start(Start {
             config: self.config,
             stack: self.stack,
@@ -677,11 +745,14 @@ impl<'a> Deployment<'a> {
     }
 
     /// Phase 1 of the DNS records on `down`, which only deletes.
-    fn dns_for_down(&self) -> Option<Session> {
+    fn dns_for_down(&self) -> Result<Option<Session>> {
         if !self.dns {
-            return None;
+            return Ok(None);
         }
-        let ready = dns::gate(self.config, self.stack, self.name, false)?;
+        let ready = interrupt::step(|| dns::gate(self.config, self.stack, self.name, false))?;
+        let Some(ready) = ready else {
+            return Ok(None);
+        };
         Session::start(Start {
             config: self.config,
             stack: self.stack,
@@ -705,9 +776,8 @@ impl<'a> Deployment<'a> {
     }
 
     /// Warns when no running container, on any stack, is labelled as the
-    /// controller of `net`. It never fails `up`: the routes are wired either
-    /// way.
-    fn check_controller(&self, net: Net) {
+    /// controller of `net`. The routes stay wired if the check fails.
+    fn check_controller(&self, net: Net) -> Result<()> {
         let kind = net.as_str();
         let filter = format!("label={}={kind}", ingress::CONTROLLER);
         let cmd = Cmd::new(
@@ -729,12 +799,16 @@ impl<'a> Deployment<'a> {
                 ingress::CONTROLLER,
             ),
             Ok(_) => debug!("a {kind} controller is running"),
-            Err(err) => warn!(
-                "could not check for a {kind} controller, a running container with the label \
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                warn!(
+                    "could not check for a {kind} controller, a running container with the label \
                  {}={kind}: {err:#}",
-                ingress::CONTROLLER
-            ),
+                    ingress::CONTROLLER
+                );
+            }
         }
+        Ok(())
     }
 
     /// Plans the tunnel routes from the resolved configuration, reports
@@ -756,16 +830,19 @@ impl<'a> Deployment<'a> {
         if !self.quiet {
             report(&plan);
         }
+        interrupt::check()?;
         ingress::write(self.stack, &plan, &settings)?;
         Ok(plan)
     }
 
-    /// Clears stale ingress when resolution fails, keeping the resolution error.
+    /// Clears stale ingress on an ordinary failure and keeps the resolution error.
     fn clear_ingress_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
-        resolution.inspect_err(|_| {
+        resolution.or_else(|err| {
+            let err = interrupt::before_recovery(err)?;
             if let Err(remove) = ingress::remove(self.stack) {
                 warn!("could not remove the old ingress file: {remove:#}");
             }
+            Err(err)
         })
     }
 
@@ -793,7 +870,8 @@ impl<'a> Deployment<'a> {
             Some(user.trim().to_owned())
         };
 
-        let Some(credentials) = Credentials::resolve(dotenv, vars, current_user)? else {
+        let credentials = interrupt::step(|| Credentials::resolve(dotenv, vars, current_user))??;
+        let Some(credentials) = credentials else {
             note!("GHCR_TOKEN not set; skipping GHCR login");
             return Ok(());
         };

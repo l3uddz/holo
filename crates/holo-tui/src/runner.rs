@@ -18,6 +18,8 @@ pub(crate) struct Runner {
     /// The output pipe closed, so no process of the group holds it any more.
     drained: bool,
     interrupted: bool,
+    /// Docker deployment commands stop their own subprocess groups.
+    docker_deployment: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +58,11 @@ impl Runner {
             exited: None,
             drained: false,
             interrupted: false,
+            docker_deployment: matches!(
+                args,
+                [docker, verb, ..]
+                if docker == "docker" && matches!(verb.as_str(), "up" | "down" | "config")
+            ),
         })
     }
 
@@ -79,18 +86,16 @@ impl Runner {
         Ok(None)
     }
 
-    /// Sends SIGINT to the command's process group, and SIGKILL on a later call.
-    ///
-    /// holo itself may exit at once while Compose in the same group keeps the
-    /// output open, or the group may ignore SIGINT; the second call ends both.
+    /// Sends SIGINT first. Docker deployment commands need a second
+    /// catchable signal so they can kill the Docker group before exiting.
     pub(crate) fn interrupt(&mut self) -> Result<()> {
-        if self.drained && self.exited.is_some() {
+        if self.finished() {
             return Ok(());
         }
-        let signal = if self.interrupted {
-            Signal::KILL
-        } else {
-            Signal::INT
+        let signal = match (self.interrupted, self.docker_deployment) {
+            (false, _) => Signal::INT,
+            (true, true) => Signal::TERM,
+            (true, false) => Signal::KILL,
         };
         match kill_process_group(Pid::from_child(&self.child), signal) {
             Ok(()) => self.interrupted = true,
@@ -98,6 +103,10 @@ impl Runner {
             Err(err) => return Err(err).context("failed to interrupt the holo command"),
         }
         Ok(())
+    }
+
+    fn finished(&self) -> bool {
+        self.exited.is_some() && (self.drained || self.docker_deployment)
     }
 
     fn outcome(&self) -> Option<Outcome> {
@@ -120,11 +129,19 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        if self.drained && self.exited.is_some() {
+        if self.finished() {
             return;
         }
-        // There is no second Ctrl-C after the terminal closes.
-        let stopped = kill_process_group(Pid::from_child(&self.child), Signal::KILL);
+        let group = Pid::from_child(&self.child);
+        if self.docker_deployment {
+            // Two distinct signals cannot merge into one pending signal.
+            // The deployment kills its Docker group before it exits.
+            let _ = kill_process_group(group, Signal::TERM);
+            let _ = kill_process_group(group, Signal::HUP);
+            let _ = self.child.wait();
+            return;
+        }
+        let stopped = kill_process_group(group, Signal::KILL);
         if matches!(stopped, Ok(()) | Err(Errno::SRCH)) || self.child.kill().is_ok() {
             let _ = self.child.wait();
         }

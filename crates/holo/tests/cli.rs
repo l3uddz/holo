@@ -41,6 +41,15 @@ case "$*" in
   *" pull") echo Pulled ;;
   *"config --services"*)
     pwd > "$HOLO_TEST_DIR/listing-directory"
+    if [ -e "$HOLO_TEST_DIR/slow-listing" ]; then
+      trap 'printf "INT\n" >> "$HOLO_TEST_DIR/docker-signals"' INT
+      trap 'printf "TERM\n" >> "$HOLO_TEST_DIR/docker-signals"' TERM
+      trap 'printf "HUP\n" >> "$HOLO_TEST_DIR/docker-signals"' HUP
+      printf '%s\n' "$$" > "$HOLO_TEST_DIR/docker-pid"
+      printf 'listing ready\n' > "$HOLO_TEST_DIR/listing-ready"
+      while [ ! -e "$HOLO_TEST_DIR/release-listing" ]; do sleep 0.02; done
+      exit 1
+    fi
     if [ -e "$HOLO_TEST_DIR/terminate-listing" ]; then
       kill -s TERM "$PPID"
       exit 1
@@ -192,8 +201,8 @@ esac
 const SLOW_CONFIG_DOCKER: &str = r#"#!/bin/sh
 case "$*" in
   *"config --quiet")
-    trap '' INT
-    echo "$PPID" > "$HOLO_TEST_DIR/pane-group"
+    trap '' INT TERM HUP
+    printf '%s %s\n' "$PPID" "$$" > "$HOLO_TEST_DIR/pane-group"
     exec sleep 30 ;;
   *) exec "$(dirname "$0")/../default/docker" "$@" ;;
 esac
@@ -477,9 +486,13 @@ impl Running {
     /// Waits until the command ends; returns whether it succeeded, and its
     /// stderr.
     fn finish(&mut self, deadline: Instant) -> (bool, String) {
+        (self.exit_status(deadline).success(), self.stderr())
+    }
+
+    fn exit_status(&mut self, deadline: Instant) -> std::process::ExitStatus {
         loop {
             if let Some(status) = self.child.try_wait().unwrap() {
-                return (status.success(), self.stderr());
+                return status;
             }
             assert!(
                 Instant::now() < deadline,
@@ -716,12 +729,14 @@ fn tui_hangup_stops_the_pane_process_group() {
     for controlling in [true, false] {
         let fx = Fixture::new().with_bin("slow-config");
         let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
-        let group = start_slow_tui_pane(&fx, &mut master);
+        let groups = start_slow_tui_pane(&fx, &mut master);
 
         drop(master);
         let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
         assert_tui_shutdown(&mut tui, deadline);
-        group.assert_gone(deadline);
+        for group in groups {
+            group.assert_gone(deadline);
+        }
     }
 }
 
@@ -733,7 +748,7 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
 
     let fx = Fixture::new().with_bin("slow-config");
     let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
-    let group = start_slow_tui_pane(&fx, &mut master);
+    let groups = start_slow_tui_pane(&fx, &mut master);
     let cooked = LocalModes::ICANON | LocalModes::ECHO;
     assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
 
@@ -744,12 +759,37 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
     let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
     // Issue #148. The terminal is still open, so holo names the signal.
     assert_tui_exit_reason(&mut tui, deadline, "received SIGTERM");
-    group.assert_gone(deadline);
+    for group in groups {
+        group.assert_gone(deadline);
+    }
 
     let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
     assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1000l"));
     assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
     assert!(tcgetattr(&slave).unwrap().local_modes.contains(cooked));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_second_interrupt_stops_the_docker_process_group() {
+    let fx = Fixture::new().with_bin("slow-config");
+    let (mut master, _slave, mut tui) = start_tui_pty(&fx, true);
+    let groups = start_slow_tui_pane(&fx, &mut master);
+
+    master.write_all(b"\x03").unwrap();
+    read_pty_until(
+        &mut master,
+        b"Interrupt sent.",
+        Instant::now() + CHILD_TIMEOUT,
+    );
+    master.write_all(b"\x03").unwrap();
+
+    let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+    for group in groups {
+        group.assert_gone(deadline);
+    }
+    drop(master);
+    assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
 }
 
 #[cfg(target_os = "linux")]
@@ -766,16 +806,23 @@ fn assert_tui_exit_reason(tui: &mut Running, deadline: Instant, reason: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File) -> PaneGroup {
+fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File) -> [PaneGroup; 2] {
     let deadline = Instant::now() + CHILD_TIMEOUT;
     read_pty_until(master, b"SERVICE", deadline);
     master.write_all(b"c").unwrap();
     let group_file = fx.path("pane-group");
     loop {
-        if let Ok(group) = fs::read_to_string(&group_file)
-            && let Ok(pid) = group.trim().parse()
+        if let Ok(groups) = fs::read_to_string(&group_file)
+            && let [pane, docker] = groups.split_whitespace().collect::<Vec<_>>()[..]
         {
-            return PaneGroup(rustix::process::Pid::from_raw(pid).unwrap());
+            return [pane, docker].map(|pid| {
+                PaneGroup(
+                    pid.parse()
+                        .ok()
+                        .and_then(rustix::process::Pid::from_raw)
+                        .unwrap(),
+                )
+            });
         }
         assert!(Instant::now() < deadline, "pane command did not start");
         std::thread::sleep(Duration::from_millis(20));
@@ -2168,13 +2215,11 @@ fn docker_keeps_the_auto_and_labels_pair_when_a_signal_stops_service_listing() {
     fx.write("terminate-listing", "");
     fx.write("docker.log", "");
 
-    let out = fx.holo().args(["docker", "config"]).output().unwrap();
-
-    assert_eq!(
-        out.status.signal(),
-        Some(rustix::process::Signal::TERM.as_raw()),
-        "{out:?}"
-    );
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .code(143)
+        .stderr(predicate::eq("✗ interrupted by SIGTERM\n"));
     let log = fx.read("docker.log");
     assert!(
         log.ends_with("compose -f .compose.auto.next.yml --profile * config --services\n"),
@@ -2182,7 +2227,130 @@ fn docker_keeps_the_auto_and_labels_pair_when_a_signal_stops_service_listing() {
     );
     assert_eq!(fx.read(auto), old_auto);
     assert_eq!(fx.read(labels), old_labels);
-    assert!(!fx.read(STAGED_AUTO).contains("./redis/compose.yml"));
+    assert!(!fx.path(STAGED_AUTO).exists());
+}
+
+/// Ends the fake if an assertion fails before holo sends its second signal.
+struct SlowDocker(rustix::process::Pid);
+
+impl Drop for SlowDocker {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = rustix::process::kill_process(self.0, rustix::process::Signal::KILL);
+        }
+    }
+}
+
+fn slow_docker_listing(fx: &Fixture, verb: &str) -> (Running, SlowDocker) {
+    fx.write("slow-listing", "");
+    fx.write("docker.log", "");
+
+    let stderr = fx.path("docker-stderr");
+    let child = fx
+        .std_holo()
+        .args(["docker", verb])
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(fs::File::create(&stderr).unwrap())
+        .spawn()
+        .unwrap();
+    let running = Running { child, stderr };
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while !fx.path("listing-ready").is_file() {
+        assert!(
+            Instant::now() < deadline,
+            "listing did not start: {}",
+            running.stderr()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let pid = fx.read("docker-pid").trim().parse().unwrap();
+    (
+        running,
+        SlowDocker(rustix::process::Pid::from_raw(pid).unwrap()),
+    )
+}
+
+fn wait_for_docker_signal(fx: &Fixture, expected: &str) {
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    while !fs::read_to_string(fx.path("docker-signals")).is_ok_and(|text| text.contains(expected)) {
+        assert!(
+            Instant::now() < deadline,
+            "Docker did not receive {expected}"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn docker_interrupting_a_listing_stops_the_child_and_skips_the_fallback() {
+    use rustix::process::Signal;
+
+    // Ctrl-C targets the foreground process group. HUP here targets holo alone.
+    for (verb, signal, name, code) in [
+        ("config", Signal::INT, "INT", 130),
+        ("down", Signal::HUP, "HUP", 129),
+    ] {
+        assert_interrupted_listing(verb, signal, name, code);
+    }
+}
+
+fn assert_interrupted_listing(verb: &str, signal: rustix::process::Signal, name: &str, code: i32) {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, kill_process_group, test_kill_process};
+
+    let fx = Fixture::new();
+    fx.holo().args(["docker", "config"]).assert().success();
+    let old_labels = fx.read(GENERATED[1]);
+    let (mut holo, docker) = slow_docker_listing(&fx, verb);
+    let holo_pid = Pid::from_child(&holo.child);
+    if signal == Signal::INT {
+        kill_process_group(holo_pid, signal).unwrap();
+    } else {
+        kill_process(holo_pid, signal).unwrap();
+    }
+    wait_for_docker_signal(&fx, name);
+    fx.write("release-listing", "");
+
+    let status = holo.exit_status(Instant::now() + CHILD_TIMEOUT);
+    assert_eq!(status.code(), Some(code), "{}", holo.stderr());
+    assert_eq!(holo.stderr(), format!("✗ interrupted by SIG{name}\n"));
+    assert_eq!(test_kill_process(docker.0), Err(Errno::SRCH));
+    assert_eq!(fx.read("docker-signals"), format!("{name}\n"));
+    assert_eq!(fx.read(GENERATED[1]), old_labels);
+    assert!(!fx.path(STAGED_AUTO).exists());
+    assert_eq!(
+        fx.read("docker.log"),
+        "context inspect --format {{.Endpoints.docker.Host}}\n\
+         compose -f .compose.auto.next.yml --profile * config --services\n"
+    );
+}
+
+#[test]
+fn docker_a_second_signal_forces_exit_while_the_child_is_still_running() {
+    use rustix::io::Errno;
+    use rustix::process::{Pid, Signal, kill_process, test_kill_process};
+
+    let fx = Fixture::new();
+    let (mut holo, docker) = slow_docker_listing(&fx, "up");
+    let holo_pid = Pid::from_child(&holo.child);
+    kill_process(holo_pid, Signal::TERM).unwrap();
+    wait_for_docker_signal(&fx, "TERM");
+    assert!(holo.child.try_wait().unwrap().is_none());
+    assert!(test_kill_process(docker.0).is_ok());
+
+    // The child does not finish on its own. A repeated signal must still
+    // force holo to exit and end the child group.
+    kill_process(holo_pid, Signal::TERM).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    assert_eq!(holo.exit_status(deadline).code(), Some(143));
+    while test_kill_process(docker.0) != Err(Errno::SRCH) {
+        assert!(
+            Instant::now() < deadline,
+            "Docker survived the second signal"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 #[test]
@@ -3159,18 +3327,27 @@ fn docker_keeps_ingress_when_a_signal_stops_route_inspection() {
     let fx = ingress_fixture(PUBLIC_REDIS);
     fx.write("controllers", "0123456789ab\n");
     fx.holo().args(["docker", "up"]).assert().success();
-    let old = fs::read(fx.path(GENERATED[2])).unwrap();
-    fx.write("docker.log", "");
+    for file in &GENERATED[..2] {
+        let saved = format!("{}# before the interrupted run\n", fx.read(file));
+        fx.write(file, &saved);
+    }
+    let old = GENERATED.map(|file| fs::read(fx.path(file)).unwrap());
     fx.write("terminate-route-inspection", "");
 
-    let out = fx.holo().args(["docker", "up"]).output().unwrap();
+    for verb in ["up", "down", "config"] {
+        assert_interrupted_route_inspection(&fx, verb, &old);
+    }
+}
 
-    assert_eq!(
-        out.status.signal(),
-        Some(rustix::process::Signal::TERM.as_raw()),
-        "{out:?}"
-    );
-    assert_eq!(fs::read(fx.path(GENERATED[2])).unwrap(), old);
+fn assert_interrupted_route_inspection(fx: &Fixture, verb: &str, old: &[Vec<u8>; 3]) {
+    fx.write("docker.log", "");
+    fx.holo()
+        .args(["-q", "docker", verb])
+        .assert()
+        .code(143)
+        .stderr(predicate::eq("✗ interrupted by SIGTERM\n"));
+    assert_eq!(&GENERATED.map(|file| fs::read(fx.path(file)).unwrap()), old);
+    assert!(!fx.path(STAGED_AUTO).exists());
     let log = fx.read("docker.log");
     assert!(
         log.ends_with(

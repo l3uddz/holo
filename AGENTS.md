@@ -35,7 +35,9 @@ Cargo workspace; run commands from the repository root.
   labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
   direct network, and writes `.compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
-  runs the `up`/`down`/`config` steps, `files.rs` writes generated files
+  runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
+  for those three CLI commands and stops their child process groups,
+  `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and

@@ -72,6 +72,10 @@ fn main() -> ExitCode {
     let level = cli.verbosity.tracing_level_filter();
     holo_log::init(level);
     run(cli.command, level).unwrap_or_else(|err| {
+        if let Some(interrupted) = err.downcast_ref::<holo_docker::Interrupted>() {
+            error!("{interrupted}");
+            return interrupted.exit_code();
+        }
         error!("{err:#}");
         ExitCode::FAILURE
     })

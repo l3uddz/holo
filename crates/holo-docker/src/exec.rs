@@ -1,13 +1,15 @@
 //! Running external programs (`docker`) from the stack root.
 
 use std::fmt;
-use std::io::{self, BufRead, BufReader, ErrorKind, Write};
+use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Write};
 use std::os::unix::process::CommandExt as _;
 use std::path::Path;
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use tracing::{debug, trace};
+
+use crate::interrupt;
 
 /// A program invocation. `stdin` is never logged, so it can carry secrets.
 pub(crate) struct Cmd {
@@ -81,11 +83,11 @@ impl Cmd {
         // The command holds the write ends; the reader sees the end of the
         // pipe only once they are closed.
         drop(command);
-        self.feed_stdin(&mut child)?;
+        let input = self.feed_stdin(&mut child);
         copy_indented(BufReader::new(reader), out);
-        let status = child
-            .wait()
-            .with_context(|| format!("failed to wait for `{self}`"))?;
+        let status =
+            interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
+        input?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
             bail!("`{self}` failed ({status})");
@@ -111,10 +113,19 @@ impl Cmd {
     pub(crate) fn output(&self, dir: &Path) -> Result<String> {
         let mut command = self.command(dir);
         command.stdout(Stdio::piped()).stderr(Stdio::null());
-        let child = self.spawn(&mut command)?;
-        let Output { status, stdout, .. } = child
-            .wait_with_output()
-            .with_context(|| format!("failed to wait for `{self}`"))?;
+        let mut child = self.spawn(&mut command)?;
+        let mut stdout = Vec::new();
+        let read = child
+            .stdout
+            .take()
+            .context("child stdout was not piped")
+            .and_then(|mut pipe| {
+                pipe.read_to_end(&mut stdout)
+                    .context("failed to read child stdout")
+            });
+        let status =
+            interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
+        read?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
             bail!("`{self}` failed ({status})");
@@ -124,8 +135,13 @@ impl Cmd {
 
     fn command(&self, dir: &Path) -> Command {
         let mut command = Command::new(self.program);
-        if self.own_group {
+        if self.own_group || interrupt::active() {
             command.process_group(0);
+        }
+        if interrupt::active() {
+            // Deployment steps are noninteractive. Login overrides this
+            // with a pipe for its token.
+            command.stdin(Stdio::null());
         }
         command
             .args(&self.args)
@@ -139,11 +155,14 @@ impl Cmd {
         for (name, value) in &self.envs {
             trace!("  with {name}={}", holo_config::shown(name, value));
         }
-        command.spawn().map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
+        interrupt::spawn(command).map_err(|err| {
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io| io.kind() == ErrorKind::NotFound)
+            {
                 anyhow!("`{}` not found on PATH", self.program)
             } else {
-                anyhow::Error::new(err).context(format!("failed to run `{self}`"))
+                err.context(format!("failed to run `{self}`"))
             }
         })
     }

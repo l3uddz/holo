@@ -248,6 +248,12 @@ those messages can quote values.
 
 ## If something goes wrong
 
+- If you press Ctrl-C during `holo docker up`, `down` or `config`, holo
+  lets the active Docker command stop and prints `interrupted by SIGINT`.
+  It exits with 130. For SIGTERM it exits with 143, and for SIGHUP it exits
+  with 129. If a signal interrupts a service listing or route inspection,
+  holo keeps the previous generated files. A second signal forces the
+  active Docker command to stop and ends holo at once.
 - If `up` warns `skipping host checks`, holo cannot read the resolved
   configuration. Run `holo docker config <stack>` for details.
 - If `up` stops with a hint such as `run holo config set uid <uid>`, set
