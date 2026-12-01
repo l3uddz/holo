@@ -8,7 +8,7 @@ Define how the `holo` binary dispatches commands, reports progress, and runs ext
 
 ### Requirement: Built-in commands and plugins
 
-holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments: the managed plugin when one is installed with that name, else the program from `PATH`. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
+holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, `tui`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments. It SHALL use the managed plugin if installed, or the program from `PATH` otherwise. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
 
 #### Scenario: Plugin receives its arguments
 
@@ -44,6 +44,13 @@ holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `p
 - **GIVEN** an executable `holo-backup` on `PATH`
 - **WHEN** the user runs `holo backup ls`
 - **THEN** holo runs its built-in `backup`, not `holo-backup`
+
+#### Scenario: Built-in terminal UI
+
+- **GIVEN** an executable `holo-tui` on `PATH`
+- **WHEN** the user runs `holo tui`
+- **THEN** holo uses its built-in terminal UI
+- **AND** `holo --help` lists `tui`
 
 ### Requirement: Safe plugin names
 

@@ -465,6 +465,39 @@ fn help_lists_docker_and_plugins() {
 }
 
 #[test]
+fn help_lists_tui() {
+    Fixture::new()
+        .holo()
+        .arg("--help")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("  tui "));
+}
+
+#[test]
+fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
+    let fx = Fixture::new();
+    let plugin = fx.path("bin/holo-tui");
+    fx.write("bin/holo-tui", "#!/bin/sh\necho 'plugin ran'\n");
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fx.holo()
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                fx.path("bin").display(),
+                path_with(&bins().join(fx.bin))
+            ),
+        )
+        .arg("tui")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr("✗ holo tui requires a terminal on stdin and stdout\n");
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn docker_ls_shows_state_in_path_order() {
     Fixture::new()
         .holo()

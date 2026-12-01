@@ -9,6 +9,7 @@ holo stack new media                        # create ~/holo/media and register i
 holo docker new whoami --image traefik/whoami:v1.10 --public 80   # add a service
 holo docker up media                        # deploy one stack
 holo docker up                              # deploy every registered stack
+holo tui                                    # view stacks in a terminal
 holo backup create                          # save the configuration, stacks and app data
 holo backup verify latest                   # check the newest finished run
 holo update                                 # update holo, its plugins and templates
@@ -1383,6 +1384,22 @@ for `include`. Every such version supports `!reset` in a local override;
 **Upgrading to local overrides.** holo now loads any `compose.local.yml` in a
 service directory. Before upgrading, rename or remove such files that are not
 meant for holo, for example ones kept for local development.
+
+## Terminal UI
+
+Run `holo tui` in a terminal with at least 60 columns and 16 rows. The
+screen shows registered stacks, their services, and container state. It
+refreshes every three seconds. Press `r` to refresh now.
+
+Use the arrow keys to move and Tab to switch panes. Press Space on a
+service to enable or disable it. Press `c` to validate the selected stack,
+`u` to bring it up, or `d` to bring it down. Press `y` to confirm an up
+or down command. Press `v` to check for updates.
+
+The output pane shows command progress and the result. Press Ctrl-C to
+interrupt a running command, and Ctrl-C again to stop it at once. Press
+`?` for all keys and `q` to quit.
+Set `NO_COLOR=1` to use the screen without color.
 
 ## Back up and restore a host
 

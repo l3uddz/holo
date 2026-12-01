@@ -49,7 +49,9 @@ Cargo workspace; run commands from the repository root.
   decisions (marker, what to create, what to delete, the warnings), and
   `exec.rs` runs `docker` and shows its output indented under the step.
   `view.rs` resolves Compose quietly for backups and exposes only backup
-  labels and mounts from the resolved configuration.
+  labels and mounts from the resolved configuration. `overview.rs` reads
+  stack and service files and joins them to one host-wide `docker ps`
+  query for the terminal UI.
 - `crates/holo-backup`: `holo backup`, `holo restore` and the hidden
   `__helper` entry point. `apps.rs` selects registered apps and reports
   uncovered mounts. `rules.rs` combines backup files, Compose labels and
@@ -86,12 +88,17 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
+- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
+  gets the overview in the background. `state.rs` handles keys and selection.
+  `screen.rs` draws the panes and dialogs, and `theme.rs` holds the styles.
+  `action.rs` builds holo commands. `runner.rs` runs one command and reads
+  its output, and `output.rs` cleans the lines and keeps the last 2,000.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access`, `direct-dns`, `backup` and `restore`.
+  `cloudflare-access`, `direct-dns`, `backup`, `restore` and `terminal-ui`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -229,7 +236,8 @@ Run `mise run ci` before pushing; it runs exactly what CI runs:
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
   mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
   one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
-  `/dev/full` and exercise disk-full cleanup.
+  `/dev/full` and exercise disk-full cleanup. The `holo-tui` tests use
+  the `ratatui` test backend and shell scripts. They need no terminal or Docker.
 - `mise run deny`: `cargo deny check`.
 - `mise run msrv`: builds on the `rust-version` in `Cargo.toml`, which
   tracks a recent stable release.

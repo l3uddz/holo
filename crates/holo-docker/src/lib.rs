@@ -28,6 +28,7 @@ mod local_yaml;
 mod managed;
 mod mounts;
 mod overrides;
+pub mod overview;
 mod project;
 mod scaffold;
 mod socket;

@@ -28,6 +28,11 @@ pub(crate) struct Selected {
 }
 
 impl Selected {
+    /// The registered directory.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Whether the stack is enabled; see [`is_enabled`].
     pub(crate) fn is_enabled(&self) -> bool {
         is_enabled(&self.path)
@@ -83,13 +88,12 @@ pub(crate) fn disabled(name: &str) -> anyhow::Error {
     anyhow!("stack `{name}` is disabled; run `holo stack enable {name}` first")
 }
 
+pub(crate) const NO_STACKS: &str = "no stacks are registered; create one with `holo stack new <name>` or register one with \
+     `holo stack add <name>`";
+
 /// Fails when no stack is registered, with how to add one.
 pub(crate) fn ensure_registered(config: &Config) -> Result<()> {
-    ensure!(
-        !config.stacks().is_empty(),
-        "no stacks are registered; create one with `holo stack new <name>` or register one with \
-         `holo stack add <name>`"
-    );
+    ensure!(!config.stacks().is_empty(), "{NO_STACKS}");
     Ok(())
 }
 
