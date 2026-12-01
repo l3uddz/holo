@@ -36,7 +36,8 @@ pub(crate) fn write(config: &Config, base: &Path) -> Result<Archive> {
     }
     let file = tar.into_inner()?.finish()?;
     file.sync_all()?;
-    let (hash, size) = helper::hash_copy(File::open(base.join(CONFIG_ARCHIVE))?, io::sink())?;
+    let (hash, size) =
+        helper::hash_copy(File::open(base.join(CONFIG_ARCHIVE))?, io::sink(), |_| {})?;
     info.sha256 = Some(hash);
     info.size = size;
     Ok(info)
@@ -823,7 +824,7 @@ fn skip_comparison(path: &Path, relative: &Path, skipped: &mut BTreeSet<PathBuf>
 }
 
 fn hash(path: &Path) -> Result<(String, u64)> {
-    helper::hash_copy(walk::open_file(path)?, io::sink())
+    helper::hash_copy(walk::open_file(path)?, io::sink(), |_| {})
 }
 
 fn copy_tree(root: &Path, target: &Path) -> Result<()> {

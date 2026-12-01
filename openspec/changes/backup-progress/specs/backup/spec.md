@@ -4,7 +4,7 @@
 
 ### Requirement: Progress line
 
-During a long step, holo SHALL show one progress line under the step. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), the speed over about the last ten seconds, and `about <time> left` when the total and the speed are known. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
+During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), the speed over about the last ten seconds, and `about <time> left` when the total and the speed are known. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
 
 #### Scenario: Known total
 
@@ -18,9 +18,17 @@ During a long step, holo SHALL show one progress line under the step. It gives t
 - **WHEN** the bytes done pass 10.0 GiB
 - **THEN** the line shows the bytes done and the speed, without a total or a time left
 
+#### Scenario: Parallel archives
+
+- **GIVEN** holo starts archiving `plex`, then starts archiving `photos` while `plex` is still running
+- **WHEN** both archives are still running
+- **THEN** a terminal shows one line starting with `plex: `, and a journal shows a line per reporting interval for each archive, starting with `plex: ` and `photos: ` respectively
+- **WHEN** `plex` finishes
+- **THEN** the terminal switches to `photos`, and both outputs continue reporting `photos` without a label until it finishes
+
 ### Requirement: Progress on a terminal and in logs
 
-When stderr is a terminal, holo SHALL redraw the progress line in place at most five times a second, SHALL erase it before it writes any other log line and draw it again after, and SHALL erase it when the step ends. When stderr is not a terminal, holo SHALL print the progress text as a detail line every 30 seconds, starting 30 seconds after the step starts.
+On a terminal, holo SHALL update one line for the oldest running step at most five times a second and clear it when all steps end. Holo SHALL erase and redraw it around other log lines. Without a terminal, holo SHALL log a detail line for each step every 30 seconds, starting 30 seconds after that step starts. While steps overlap, each progress line SHALL start with the app or run name followed by `: `.
 
 #### Scenario: Scheduled run
 

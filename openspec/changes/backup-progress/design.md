@@ -23,18 +23,18 @@
 
 `crates/holo-log` gets a `Progress` type and owns the size format. `size` moves here, and `holo_backup::overview::size` re-exports it, so the TUI and the lists keep working.
 
-- `Progress::start(total: Total)` creates the line. `Total` is `Exact(u64)`, `Estimate(u64)` or `Unknown`.
+- `Progress::start(label: &str, total: Total)` starts reporting. The label is the app name for archive and extract, or the run name for upload and download. `Total` is `Exact(u64)`, `Estimate(u64)` or `Unknown`.
 - `Progress::set(done)` records the bytes done, and `Progress::set_total(Total)` changes the total. rclone learns its total late.
-- The line ends when the value drops, so every exit path clears it, also on error or interrupt.
+- When the value drops, holo removes the step from the active list, including on error or interrupt.
 - **Text:** `<done>`, then ` of <total>` (`~<total>` for an estimate), then ` · <speed>/s`, then ` · about <time> left`.
   - The speed covers about the last ten seconds of samples.
   - The time left appears only when the total is known, the speed is above zero, and the bytes done are less than the total.
   - When the bytes done pass an estimate, the line drops the total and the time left.
   - Times read `m:ss` below an hour and `h:mm:ss` above it.
-- **On a terminal**, `io::stderr().is_terminal()`: the line is drawn as the indented detail text after `\r` and an erase-line code, at most every 200 ms. It is erased when the value drops.
-- **Without a terminal:** the same text is printed as a normal `detail!` line every 30 seconds. The first line comes 30 seconds after the start, so a short step prints none. Debug builds read `HOLO_TEST_PROGRESS_MS` to shorten that interval for tests.
+- **On a terminal**, `io::stderr().is_terminal()`: holo draws the indented detail text after `\r` and an erase-line code, at most every 200 ms.
+- **Without a terminal:** holo prints the text for each running step as a normal `detail!` line every 30 seconds. The first line comes 30 seconds after that step starts. Debug builds read `HOLO_TEST_PROGRESS_MS` to shorten that interval for tests.
 - **Clean output:** a terminal line must never mix with log lines. `init` installs a `MakeWriter` around stderr that takes one global lock. When it writes a log line, it first erases a drawn progress line, and then draws it again after the log line. `Progress` draws through the same lock.
-- **Only one line:** at most one progress line exists at a time. A second `start` replaces the first.
+- **Only one line:** the terminal shows the oldest step still running. When it ends, the next oldest step takes its place. Holo clears the line when the last step ends. While steps overlap, terminal and journal progress lines start with `<label>: `.
 - **Debug format:** at `-vv` (debug), `Progress` prints nothing, because the detailed format would mix with it.
 
 ### Archiving
@@ -85,7 +85,7 @@
 
 ### Secrets
 
-The progress line shows only byte counts, speeds and times. rclone stats hold no credentials. holo reads only `bytes` and `totalBytes` from them.
+The progress line shows byte counts, speeds, times and, during overlap, the app or run name already used in the log. holo reads only `bytes` and `totalBytes` from rclone stats.
 
 ## Risks / Trade-offs
 

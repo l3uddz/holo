@@ -1,19 +1,19 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
-use holo_log::{detail, done, note, step};
+use holo_log::{Total, detail, done, note, step};
 use tracing::warn;
 
 use crate::apps::{App, Plan};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
-use crate::overview::{run_folders, size};
+use crate::overview::{is_partial, run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
 use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
@@ -69,6 +69,8 @@ fn write_run(
 ) -> Result<(Manifest, bool)> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
+    let estimate = Estimate::read(base)?;
+    check_free_space(base, estimate.run_size(&apps))?;
     interrupt.check()?;
     manifest::create_backup_dir(base)?;
     let run = Run::start(base, &manifest.time)?;
@@ -83,6 +85,7 @@ fn write_run(
         interrupt,
         host,
         run: &run,
+        estimate: &estimate,
     };
     backup.write_apps(&apps, live, snapshot.as_ref(), &mut manifest)?;
     let delete_failed = snapshot.as_mut().is_some_and(|snapshot| {
@@ -194,6 +197,7 @@ struct Backup<'a> {
     interrupt: &'a Interrupt,
     host: &'a Host,
     run: &'a Run,
+    estimate: &'a Estimate,
 }
 
 impl Backup<'_> {
@@ -220,11 +224,19 @@ impl Backup<'_> {
                     || app.source.clone(),
                     |snapshot| snapshot.app_source(&app.name),
                 );
-                Ok::<_, anyhow::Error>(Job { app, mode, source })
+                Ok::<_, anyhow::Error>(Job {
+                    app,
+                    mode,
+                    source,
+                    total: self
+                        .estimate
+                        .apps
+                        .get(&app.name)
+                        .map_or(Total::Unknown, |&bytes| Total::Estimate(bytes)),
+                })
             })
             .collect::<Result<_>>()?;
-        let threads = cpu_count();
-        let width = if threads >= 4 { 3 } else { 1 };
+        let width = archive_width();
         let mut warned = BTreeSet::new();
         for group in jobs.chunk_by(|a, b| a.stops() == b.stops()) {
             if group.first().is_some_and(Job::stops) {
@@ -338,6 +350,7 @@ struct Job<'a> {
     app: &'a App,
     mode: &'static str,
     source: PathBuf,
+    total: Total,
 }
 
 impl Job<'_> {
@@ -346,7 +359,22 @@ impl Job<'_> {
     }
 
     fn archive(&self, helper: &Helper<'_>, dir: &Path, workers: u32) -> Result<Archive> {
-        archive(helper, dir, self.app, &self.source, self.record(), workers)
+        let app = self.app;
+        let mut archive = self.record();
+        step!("archiving {} ({})", app.name, archive.mode);
+        let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
+        match helper.archive(app, &self.source, &path, workers, self.total) {
+            Ok(result) => {
+                archive.sha256 = Some(result.sha256);
+                archive.size = result.stats.bytes;
+                archive.bytes_read = result.stats.bytes_read;
+                archive.files = result.stats.files;
+                archive.warnings = result.stats.warnings;
+                done!("archived {} ({})", app.name, size(archive.size));
+            }
+            Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
+        }
+        Ok(archive)
     }
 
     fn record(&self) -> Archive {
@@ -378,6 +406,14 @@ fn cpu_count() -> usize {
     std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
 }
 
+fn archive_width() -> usize {
+    let parallel = cpu_count() >= 4;
+    #[cfg(debug_assertions)]
+    let parallel = parallel
+        || std::env::var_os("HOLO_TEST_PARALLEL_ARCHIVES").as_deref() == Some("1".as_ref());
+    if parallel { 3 } else { 1 }
+}
+
 fn workers(helpers: usize) -> u32 {
     u32::try_from((cpu_count() / helpers).clamp(1, 64)).unwrap_or(64)
 }
@@ -393,7 +429,8 @@ fn preview(
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let apps = plan.resolve(config, &mut manifest)?;
     let snapshot = preview_mode(host, live);
-    note_free_space(base)?;
+    let estimate = Estimate::read(base)?;
+    note_free_space(base, estimate.run_size(&apps))?;
     let jobs = apps
         .iter()
         .map(|app| {
@@ -450,17 +487,83 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
     Ok(())
 }
 
-fn note_free_space(base: &Path) -> Result<()> {
+#[derive(Default)]
+struct Estimate {
+    config: Option<u64>,
+    apps: BTreeMap<String, u64>,
+}
+
+impl Estimate {
+    fn read(base: &Path) -> Result<Self> {
+        for (_, dir) in run_folders(base)? {
+            if is_partial(&dir) {
+                continue;
+            }
+            if let Ok(manifest) = Manifest::read(&dir)
+                && manifest.healthy()
+            {
+                return Ok(Self::from_manifest(manifest));
+            }
+        }
+        Ok(Self::default())
+    }
+
+    fn from_manifest(manifest: Manifest) -> Self {
+        let mut estimate = Self::default();
+        for archive in manifest.archives {
+            match archive.kind {
+                Kind::Config => estimate.config = Some(archive.size),
+                Kind::App => {
+                    estimate.apps.insert(archive.name, archive.size);
+                }
+            }
+        }
+        estimate
+    }
+
+    fn run_size(&self, apps: &[App]) -> Option<u64> {
+        self.config
+            .into_iter()
+            .chain(
+                apps.iter()
+                    .filter_map(|app| self.apps.get(&app.name).copied()),
+            )
+            .reduce(u64::saturating_add)
+    }
+}
+
+fn check_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
+    let Some(estimate) = estimate else {
+        note!("no earlier run to estimate the size of this run");
+        return Ok(());
+    };
+    let free = verify::free_space(base)?;
+    ensure!(
+        free >= estimate,
+        "backup_dir has {} free, and the new run needs about {}. Free space or set backup_dir to a larger disk",
+        size(free),
+        size(estimate)
+    );
+    Ok(())
+}
+
+fn note_free_space(base: &Path, estimate: Option<u64>) -> Result<()> {
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
+    let estimated = estimate.map_or_else(String::new, |bytes| {
+        format!(", estimated run size {}", size(bytes))
+    });
     note!(
-        "{} free at {}{created}",
+        "{} free at {}{created}{estimated}",
         size(verify::free_space(base)?),
         base.display()
     );
+    if estimate.is_none() {
+        note!("no earlier run to estimate the size of this run");
+    }
     Ok(())
 }
 
@@ -497,30 +600,6 @@ fn preview_mode(host: &Host, live: bool) -> bool {
             false
         }
     }
-}
-
-fn archive(
-    helper: &Helper<'_>,
-    dir: &Path,
-    app: &App,
-    source: &Path,
-    mut archive: Archive,
-    workers: u32,
-) -> Result<Archive> {
-    step!("archiving {} ({})", app.name, archive.mode);
-    let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-    match helper.archive(source, &app.source, &path, workers, &app.rules.exclude) {
-        Ok(result) => {
-            archive.sha256 = Some(result.sha256);
-            archive.size = result.stats.bytes;
-            archive.bytes_read = result.stats.bytes_read;
-            archive.files = result.stats.files;
-            archive.warnings = result.stats.warnings;
-            done!("archived {} ({})", app.name, size(archive.size));
-        }
-        Err(err) => app_failed(&app.name, &path, &mut archive, err)?,
-    }
-    Ok(archive)
 }
 
 fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error) -> Result<()> {
@@ -580,7 +659,7 @@ mod tests {
             Some("media".to_owned()),
             "stopped",
         );
-        let err = helper::hash_copy(b"data".as_slice(), FullDisk).unwrap_err();
+        let err = helper::hash_copy(b"data".as_slice(), FullDisk, |_| {}).unwrap_err();
         let err = app_failed(name, &path, &mut archive, err).unwrap_err();
         assert!(err.to_string().contains("backup disk is full"));
         assert!(path.exists());

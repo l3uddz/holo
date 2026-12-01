@@ -8,7 +8,7 @@ A Plex folder is often about 400 GB, and zstd barely shrinks its images. `holo b
 
 - holo shows a progress line under each long step: archiving an app, extracting an app during a restore, uploading a run, and downloading a run.
 - The line shows the bytes done, the total when holo knows it, the speed, and the time left, for example `12.4 GiB of ~38.2 GiB · 480 MiB/s · about 0:54 left`. A `~` marks an estimated total.
-- When stderr is a terminal, the line redraws in place at most five times a second, and holo clears it before any other log line and when the step ends. Without a terminal, such as in the journal of a scheduled run or the output pane of `holo tui`, holo prints the same text as a detail line every 30 seconds.
+- When stderr is a terminal, holo updates one line for the oldest running step at most five times a second. Holo erases it around other log lines and clears it when all steps end. Without a terminal, holo prints a detail line for each step every 30 seconds. When steps overlap, each progress line starts with the app or run name.
 - Archiving counts the compressed bytes that holo saves. Its total is an estimate: the size of the same app's archive in the newest local healthy run, if there is one. Without one, the line shows bytes and speed only.
 - Extracting counts the archive bytes that holo feeds to the helper. The total is the archive's size from the manifest.
 - Uploading and downloading read rclone's stats from its JSON log, which #209 turned on, with `--stats 5s` and the stats at the notice level.
