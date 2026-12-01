@@ -24,8 +24,9 @@ use crate::verify;
 pub struct RestoreArgs {
     /// Run name, run folder, or latest.
     run: String,
-    /// Apps as name or stack/name. Defaults to every app in the run.
-    #[arg(value_name = "ADDRESS", conflicts_with_all = ["apps", "config"])]
+    /// Apps as name or stack/name. An address restores only app data, as
+    /// `--apps` does. Defaults to every app in the run.
+    #[arg(value_name = "ADDRESS", conflicts_with = "config")]
     addresses: Vec<String>,
     #[command(flatten)]
     scope: Scope,
@@ -42,7 +43,7 @@ pub struct RestoreArgs {
 
 #[derive(Debug, Args)]
 struct Scope {
-    /// Restore app data only.
+    /// Restore app data only: of every app, or of the given addresses.
     #[arg(long)]
     apps: bool,
     /// Restore host preferences, stored variables and stacks only.

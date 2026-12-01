@@ -169,7 +169,8 @@ fn entry_inode(path: &Path, meta: &Metadata) -> u64 {
 fn check_inode(path: &Path, is_dir: bool, inode: u64) -> Result<()> {
     ensure!(
         !is_dir || inode != 2,
-        "empty subvolume placeholder {}",
+        "{} is a nested subvolume, which the snapshot can't read; exclude it with a \
+         backup rule or --exclude",
         path.display()
     );
     Ok(())
@@ -297,11 +298,10 @@ mod tests {
     #[test]
     fn a_placeholder_fails_the_app_but_a_normal_directory_does_not() {
         let path = Path::new("/app/nested");
-        assert!(
-            check_inode(path, true, 2)
-                .unwrap_err()
-                .to_string()
-                .contains("/app/nested")
+        assert_eq!(
+            check_inode(path, true, 2).unwrap_err().to_string(),
+            "/app/nested is a nested subvolume, which the snapshot can't read; exclude it \
+             with a backup rule or --exclude"
         );
         check_inode(path, true, 256).unwrap();
         check_inode(path, false, 2).unwrap();

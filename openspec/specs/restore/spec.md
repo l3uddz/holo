@@ -20,6 +20,15 @@ Define how `holo restore` puts back one app, every app, or the preferences and s
 - **WHEN** the user runs `holo restore 20261130T193000Z`
 - **THEN** holo restores the config and stacks, then every app in that run
 
+### Requirement: Addresses with a scope
+
+`--apps` with addresses SHALL do the same as the addresses alone. `--config` with addresses SHALL be a usage error. The help of `ADDRESS` and `--apps` SHALL say that an address restores only app data.
+
+#### Scenario: One app with --apps
+
+- **WHEN** the user runs `holo restore latest media/plex --apps`
+- **THEN** holo restores only the app data of `plex`, as without `--apps`
+
 ### Requirement: App names in restore
 
 App names SHALL follow the backup app name rule. If an address uses an unsupported name, holo SHALL report the reason. A registered service with an unsupported app name SHALL NOT prevent restoring another app.
