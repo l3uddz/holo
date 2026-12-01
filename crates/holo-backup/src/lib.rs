@@ -8,6 +8,8 @@ mod helper;
 mod manifest;
 mod proc;
 mod restore;
+#[cfg(test)]
+mod retention;
 mod rules;
 mod run;
 mod signals;
