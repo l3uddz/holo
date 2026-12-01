@@ -88,11 +88,14 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
-- `crates/holo-tui`: `holo tui`. `refresh.rs` reloads configuration and
+- `crates/holo-tui` runs `holo tui`. `refresh.rs` reloads configuration and
   gets the overview in the background. `state.rs` handles keys and selection.
-  `screen.rs` draws the panes and dialogs, and `theme.rs` holds the styles.
-  `action.rs` builds holo commands. `runner.rs` runs one command and reads
-  its output, and `output.rs` cleans the lines and keeps the last 2,000.
+  `palette.rs` reads the CLI tree, and `form.rs` turns field values into
+  arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
+  and `theme.rs` holds the styles. `action.rs` chooses where commands run
+  and when they need confirmation. `runner.rs` captures pane output,
+  `output.rs` cleans and keeps the last 2,000 lines, and `terminal.rs`
+  gives interactive commands direct terminal access.
 - `openspec/`: OpenSpec root with the `spec-driven` schema (see
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
