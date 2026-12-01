@@ -7,7 +7,7 @@ use std::path::Path;
 
 use holo_config::Config;
 use holo_log::{done, note};
-use tracing::{error, warn};
+use tracing::{debug, error, warn};
 
 use crate::managed::{self, Action, Inspected};
 use crate::scaffold::Template;
@@ -145,11 +145,24 @@ fn update_service(stack: &str, service: &Service, mode: Mode) -> Option<Template
     })
 }
 
+/// Logs that a file is up to date. With --check, the table on stdout
+/// already says so, so it is only a debug line.
+fn note_current(mode: Mode, message: &str) {
+    if mode.check {
+        debug!("{message}");
+    } else {
+        note!("{message}");
+    }
+}
+
 fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
     let (template, version) = (&file.header.template, file.header.version);
     match managed::plan(&file.header, file.edited) {
         Action::Current => {
-            note!("template of {id}: {template} {version} is up to date");
+            note_current(
+                mode,
+                &format!("template of {id}: {template} {version} is up to date"),
+            );
             TemplateStatus::UpToDate
         }
         Action::Unknown => {

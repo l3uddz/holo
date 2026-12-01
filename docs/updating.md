@@ -26,7 +26,9 @@ Install holo into a folder that your user can write to, such as
 ## See what an update changes: `--check`
 
 `holo update --check` changes nothing. Its table on stdout has one row for
-holo, one for each plugin, and one for each managed template file.
+holo, one for each plugin, and one for each managed template file. stderr
+shows only warnings, errors and `· no plugins are installed`, so each status
+appears once.
 
 ```text
 holo             0.1.0        up to date

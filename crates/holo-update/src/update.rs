@@ -240,7 +240,12 @@ fn step(
     let mut updated = None;
     let status = match decide(&release, installed) {
         Outcome::Current => {
-            note!("{name} {installed} is up to date");
+            // With --check, the table on stdout already says so.
+            if check {
+                debug!("{name} {installed} is up to date");
+            } else {
+                note!("{name} {installed} is up to date");
+            }
             "up to date".to_owned()
         }
         Outcome::Invalid => {
