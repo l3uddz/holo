@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.14.6"
+version = "0.14.7"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -16,14 +16,14 @@ clap = { version = "4.6.10", features = ["derive"] }
 clap-verbosity-flag = { version = "3.0.4", default-features = false, features = ["tracing"] }
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
-holo-backup = { path = "crates/holo-backup", version = "0.14.6" }
-holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.14.6" }
-holo-config = { path = "crates/holo-config", version = "0.14.6" }
-holo-docker = { path = "crates/holo-docker", version = "0.14.6" }
-holo-http = { path = "crates/holo-http", version = "0.14.6" }
-holo-log = { path = "crates/holo-log", version = "0.14.6" }
-holo-tui = { path = "crates/holo-tui", version = "0.14.6" }
-holo-update = { path = "crates/holo-update", version = "0.14.6" }
+holo-backup = { path = "crates/holo-backup", version = "0.14.7" }
+holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.14.7" }
+holo-config = { path = "crates/holo-config", version = "0.14.7" }
+holo-docker = { path = "crates/holo-docker", version = "0.14.7" }
+holo-http = { path = "crates/holo-http", version = "0.14.7" }
+holo-log = { path = "crates/holo-log", version = "0.14.7" }
+holo-tui = { path = "crates/holo-tui", version = "0.14.7" }
+holo-update = { path = "crates/holo-update", version = "0.14.7" }
 ignore = "0.4.25"
 predicates = "3.1.4"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
