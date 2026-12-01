@@ -33,7 +33,7 @@ app.
   stack. It includes disabled services when they have a data folder.
 - holo reports named volumes, and bind sources under `data_dir` that lie
   outside the app folders. They are not in the backup.
-- `--dry-run` shows what a backup would do, and changes nothing.
+- `--dry-run` shows the plan of a backup, and changes nothing.
 
 ## Backup runs
 

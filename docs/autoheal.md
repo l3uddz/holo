@@ -99,6 +99,6 @@ of the proxies do not change.
   [Leave a service out](#leave-a-service-out), and fix its healthcheck.
 - If Compose stops with `run holo config set autoheal_label autoheal`, the
   autoheal service needs the preference. Set it, or disable the service.
-- If Compose stops with `run holo config set docker_gid <gid>`, holo could
+- If Compose stops with `run holo config set docker_gid <gid>`, holo did
   not detect the group of the Docker socket. See
   [Configuration](configuration.md#the-gid-of-the-docker-socket).

@@ -248,7 +248,7 @@ set, uses a safe backstop again, and checks everything again.
   command runs. holo reads the group again while it waits, and stops the UI
   if the group changed.
 - An Access application that covers exactly `dockflare.example.com` must
-  already be what holo would make. If not, holo stops and asks you to delete
+  already be what holo makes. If not, holo stops and asks you to delete
   it first. There is one exception: the application of Dockflare itself,
   `DockFlare-dockflare.example.com`, such as the public application of the
   route of the template. Dockflare replaces its policies from the new

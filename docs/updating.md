@@ -8,7 +8,7 @@ This page helps you update holo, the plugins that you installed with
 ```sh
 holo update           # install the latest release of holo and of each plugin,
                       # then update the managed template files
-holo update --check   # only show what is installed and what would change
+holo update --check   # only show what is installed and what an update changes
 holo update --force   # also rewrite template files that were edited by hand
 ```
 
@@ -19,7 +19,7 @@ installed with `holo plugin add`, in name order. Then it updates the
 Install holo into a folder that your user can write to, such as
 `~/.local/bin`, so that `holo update` can replace it.
 
-## See what would change: `--check`
+## See what an update changes: `--check`
 
 `holo update --check` changes nothing. It prints one line for holo, one for
 each plugin, and one for each managed template file:
@@ -36,7 +36,7 @@ version, and then one of these:
 - `up to date`: the file is at the current version.
 - `edited`: somebody edited the file by hand.
 - `unknown template`: this holo does not know the template.
-- `failed`: the check of the file failed. A stack that holo could not scan
+- `failed`: the check of the file failed. A stack that holo cannot scan
   shows as `<stack>  failed`.
 
 `--check` exits with 1 only for a `failed` line. It does not take `--force`.

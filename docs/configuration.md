@@ -91,7 +91,7 @@ mode 0600. holo warns when other users can read the file.
 ### Names
 
 A name is for the whole host: one value for every stack. A name uses
-uppercase letters, digits and `_`. holo refuses names that would change
+uppercase letters, digits and `_`. holo refuses names that change
 holo, Docker or how programs start:
 
 - names that start with `HOLO_` (use `holo config` for these), `COMPOSE_`,
@@ -150,7 +150,7 @@ Only the `docker` commands of holo get the detected value. Plugins see
 
 ## If something goes wrong
 
-- If Compose stops with `run holo config set docker_gid <gid>`, holo could
+- If Compose stops with `run holo config set docker_gid <gid>`, holo did
   not detect the GID of the socket. Set `docker_gid` as described in
   [The GID of the Docker socket](#the-gid-of-the-docker-socket).
 - If Compose stops with a hint such as `run holo config set uid <uid>`, set

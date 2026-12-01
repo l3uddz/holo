@@ -216,7 +216,7 @@ those messages can quote values.
 
 ## If something goes wrong
 
-- If `up` warns `skipping host checks`, holo could not read the resolved
+- If `up` warns `skipping host checks`, holo cannot read the resolved
   configuration. Run `holo docker config <stack>` for details.
 - If `up` stops with a hint such as `run holo config set uid <uid>`, set
   that preference. See [Configuration](configuration.md).
