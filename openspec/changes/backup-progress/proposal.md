@@ -12,6 +12,7 @@ A Plex folder is often about 400 GB, and zstd barely shrinks its images. `holo b
 - Archiving counts the compressed bytes that holo saves. Its total is an estimate: the size of the same app's archive in the newest local healthy run, if there is one. Without one, the line shows bytes and speed only.
 - Extracting counts the archive bytes that holo feeds to the helper. The total is the archive's size from the manifest.
 - Uploading and downloading read rclone's stats from its JSON log, which #209 turned on, with `--stats 5s` and the stats at the notice level.
+- Before it stops a container or writes an archive, `holo backup create` compares the free space of `backup_dir` with an estimate of the new run. The estimate is the sum of the same archives in the newest local healthy run. When the space is smaller, holo fails at once and names both sizes. Old runs leave only after the new run is complete, so the new run needs its full size. Without an earlier run, holo notes that it cannot estimate the size and goes on. The Saltbox backup role, which the maintainer pointed to, does a similar check with `du`.
 
 No new command, option, preference or generated file. No `HOLO_*` variable change. `--dry-run` shows no progress.
 

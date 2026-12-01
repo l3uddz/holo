@@ -43,6 +43,16 @@
 - With `backup_keep_local` 1, the run that the new one replaces is usually there.
 - `Helper::archive` gives `hash_copy` a callback that calls `Progress::set` with the bytes saved so far.
 
+### Space check
+
+- `run.rs` builds one estimate map, app name → archive size, from the newest local healthy run. The progress estimate and the space check share it.
+- The estimate of a run is the size of `holo.tar.zst` plus the sizes of the selected apps that the map knows.
+- Before the first container stop, holo compares the estimate with `verify::free_space(backup_dir)`.
+- **Too little space:** holo fails with `backup_dir has <free> free, and the new run needs about <estimate>. Free space or set backup_dir to a larger disk`. It writes no run and stops no container.
+- **No estimate:** an app with no earlier archive adds nothing to the estimate. When no app and no config archive is known, holo notes `· no earlier run to estimate the size of this run` and goes on.
+- A dry run shows the estimate next to the free space it already prints, and does not fail.
+- A full disk during the run stays handled as now: the `.partial` folder stays, and the containers start again.
+
 ### Extracting
 
 - `Helper::extract` runs the helper with a piped stdin.
