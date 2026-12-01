@@ -29,7 +29,8 @@ use tempfile::TempDir;
 /// for lookups; `image rm` fails for an ID listed in `in-use`, and records
 /// the others in `removed`, which `up -d` then refuses to start a container
 /// from, as Docker would. `up-fails`, `ps-fails`, `host-ps-fails` and
-/// `config-fails` make a step fail.
+/// `config-fails` make a step fail. The project folder check of `up`
+/// reads `.test-folders`.
 const DOCKER: &str = r#"#!/bin/sh
 echo "$(basename "$PWD"): $*" >> "$HOLO_TEST_DIR/docker.log"
 echo "${EXAMPLE_ENDPOINT:-none} ${HOLO_DATA_DIR:-none} $*" >> "$HOLO_TEST_DIR/docker-env.log"
@@ -52,6 +53,7 @@ case "$*" in
     done
     true ;;
   *" down"*) true ;;
+  "ps -a --no-trunc --filter"*) cat .test-folders 2>/dev/null; true ;;
   "ps -a -q --no-trunc --filter"*)
     [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1
     cat .test-containers 2>/dev/null; true ;;
@@ -116,6 +118,12 @@ fn short(digit: char) -> String {
     digit.to_string().repeat(12)
 }
 
+/// A container line of the project listing.
+fn row(container: &str, image: &str, oneoff: bool, reference: &str) -> String {
+    let oneoff = if oneoff { "True" } else { "False" };
+    format!("{container} {image} {oneoff} {reference}\n")
+}
+
 struct Fixture {
     tmp: TempDir,
 }
@@ -166,17 +174,6 @@ impl Fixture {
             &format!("{stack}/.test-resolved.json"),
             &format!("{{\"name\":\"{project}\",\"services\":{services}}}"),
         );
-    }
-
-    /// A container line of the project listing, in the stack's directory
-    /// unless `dir` says otherwise.
-    fn row(&self, container: &str, image: &str, oneoff: bool, reference: &str) -> String {
-        let dir = self.path("stack");
-        let oneoff = if oneoff { "True" } else { "False" };
-        format!(
-            "{container} {image} {oneoff} {reference} {}\n",
-            dir.display()
-        )
     }
 
     /// The project's containers before `up -d` and after it.
@@ -248,8 +245,8 @@ impl Fixture {
 /// `old` by `reference`.
 fn replaced(fx: &Fixture, old: &str, new: &str, reference: &str) {
     fx.containers(
-        &[fx.row("c1", old, false, reference)],
-        &[fx.row("c2", new, false, "example/app:2")],
+        &[row("c1", old, false, reference)],
+        &[row("c2", new, false, "example/app:2")],
     );
 }
 
@@ -258,8 +255,8 @@ fn an_up_that_replaced_nothing_closes_the_step_with_a_note() {
     let fx = Fixture::new();
     // The container's image stays the same.
     fx.containers(
-        &[fx.row("c1", &id('1'), false, "example/app:1")],
-        &[fx.row("c2", &id('1'), false, "example/app:1")],
+        &[row("c1", &id('1'), false, "example/app:1")],
+        &[row("c2", &id('1'), false, "example/app:1")],
     );
     let stderr = fx.up();
     assert_eq!(fx.removed(), NONE);
@@ -353,10 +350,10 @@ fn an_old_tag_that_names_another_image_keeps_it() {
     let fx = Fixture::new();
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:1"),
-            fx.row("c3", &id('3'), false, "example/db:1"),
+            row("c1", &id('1'), false, "example/app:1"),
+            row("c3", &id('3'), false, "example/db:1"),
         ],
-        &[fx.row("c2", &id('2'), false, "example/app:2")],
+        &[row("c2", &id('2'), false, "example/app:2")],
     );
     fx.tags(&[(&id('1'), r#"["example/app:1"]"#), (&id('3'), "[]")]);
     fx.lookups(&[("example/app:1", &id('9')), ("example/app:2", &id('2'))]);
@@ -369,10 +366,10 @@ fn a_failed_lookup_keeps_every_image() {
     let fx = Fixture::new();
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:1"),
-            fx.row("c3", &id('3'), false, "example/db:1"),
+            row("c1", &id('1'), false, "example/app:1"),
+            row("c3", &id('3'), false, "example/db:1"),
         ],
-        &[fx.row("c2", &id('2'), false, "example/app:2")],
+        &[row("c2", &id('2'), false, "example/app:2")],
     );
     fx.tags(&[(&id('1'), r#"["example/app:1"]"#), (&id('3'), "[]")]);
     let out = fx.holo().args(["-vv", "docker", "up"]).output().unwrap();
@@ -452,8 +449,8 @@ fn a_moved_digest_pin_removes_the_old_untagged_image() {
         &format!(r#"{{"app":{{"image":"{new}"}}}}"#),
     );
     fx.containers(
-        &[fx.row("c1", &id('1'), false, old)],
-        &[fx.row("c2", &id('2'), false, new)],
+        &[row("c1", &id('1'), false, old)],
+        &[row("c2", &id('2'), false, new)],
     );
     fx.tags(&[(&id('1'), "[]")]);
     fx.up();
@@ -468,8 +465,8 @@ fn a_moved_digest_pin_removes_the_old_untagged_image() {
         &format!(r#"{{"app":{{"image":"{new}"}}}}"#),
     );
     fx.containers(
-        &[fx.row("c1", &id('2'), false, new)],
-        &[fx.row("c2", &id('2'), false, new)],
+        &[row("c1", &id('2'), false, new)],
+        &[row("c2", &id('2'), false, new)],
     );
     fx.tags(&[(&id('2'), "[]")]);
     fx.up();
@@ -496,7 +493,7 @@ fn a_service_scaled_to_zero_keeps_its_image() {
         )
     };
     fx.resolve("stack", "stack", &worker(0));
-    fx.containers(&[fx.row("c1", &id('1'), false, "local/worker:1")], &[]);
+    fx.containers(&[row("c1", &id('1'), false, "local/worker:1")], &[]);
     fx.tags(&[(&id('1'), r#"["local/worker:1"]"#)]);
     fx.lookups(&[("local/worker:1", &id('1'))]);
     fx.up();
@@ -505,7 +502,7 @@ fn a_service_scaled_to_zero_keeps_its_image() {
     // Scaled back up, it still finds the image (the fake refuses to start a
     // removed one); nothing is replaced.
     fx.resolve("stack", "stack", &worker(1));
-    fx.containers(&[], &[fx.row("c2", &id('1'), false, "local/worker:1")]);
+    fx.containers(&[], &[row("c2", &id('1'), false, "local/worker:1")]);
     fx.up();
     assert_eq!(fx.removed(), NONE);
 }
@@ -523,10 +520,10 @@ fn a_declared_tag_that_moved_keeps_no_image() {
     );
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:blue"),
-            fx.row("c2", &id('1'), false, "example/app:green"),
+            row("c1", &id('1'), false, "example/app:blue"),
+            row("c2", &id('1'), false, "example/app:green"),
         ],
-        &[fx.row("c3", &id('3'), false, "example/app:3")],
+        &[row("c3", &id('3'), false, "example/app:3")],
     );
     fx.tags(&[(&id('1'), r#"["example/app:green"]"#)]);
     fx.lookups(&[
@@ -545,10 +542,10 @@ fn a_declared_tag_that_moved_keeps_no_image() {
     );
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:blue"),
-            fx.row("c2", &id('1'), false, "example/app:green"),
+            row("c1", &id('1'), false, "example/app:blue"),
+            row("c2", &id('1'), false, "example/app:green"),
         ],
-        &[fx.row("c3", &id('3'), false, "example/app:3")],
+        &[row("c3", &id('3'), false, "example/app:3")],
     );
     fx.tags(&[(&id('1'), r#"["example/app:green"]"#)]);
     fx.lookups(&[
@@ -568,7 +565,7 @@ fn a_service_scaled_to_zero_keeps_an_image_it_names_by_id() {
             "stack",
             &format!(r#"{{"worker":{{"image":"{reference}","deploy":{{"replicas":0}}}}}}"#),
         );
-        fx.containers(&[fx.row("c1", &id('1'), false, &reference)], &[]);
+        fx.containers(&[row("c1", &id('1'), false, &reference)], &[]);
         fx.tags(&[(&id('1'), "[]")]);
         fx.up();
         assert_eq!(fx.removed(), NONE, "{reference}");
@@ -617,10 +614,10 @@ fn an_image_that_is_already_gone_is_skipped() {
     let fx = Fixture::new();
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:1"),
-            fx.row("c3", &id('3'), false, "example/db:1"),
+            row("c1", &id('1'), false, "example/app:1"),
+            row("c3", &id('3'), false, "example/db:1"),
         ],
-        &[fx.row("c2", &id('2'), false, "example/app:1")],
+        &[row("c2", &id('2'), false, "example/app:1")],
     );
     // The containerd store dropped the old image when a build moved its tag.
     fx.write("images", &format!("{}\n{}\n", id('2'), id('3')));
@@ -745,13 +742,14 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
         .lines()
         .filter(|line| {
             line.contains(" ps -a -q --no-trunc")
+                || line.contains(" ps -a --no-trunc")
                 || line.contains(" container inspect")
                 || line.contains(" image inspect")
                 || line.contains(" image ls")
                 || line.contains(" image rm")
         })
         .collect();
-    assert!(step.len() >= 9, "{env}");
+    assert!(step.len() >= 10, "{env}");
     for line in step {
         assert!(line.starts_with(&expected), "{line}");
     }
@@ -760,32 +758,15 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
 }
 
 #[test]
-fn a_container_of_another_directory_keeps_every_image() {
+fn a_moved_stack_removes_the_old_image() {
     let fx = Fixture::new();
-    let other = fx.path("elsewhere");
-    fs::create_dir_all(&other).unwrap();
-    let gone = fx.path("gone");
-    for dir in [
-        other.display().to_string(),
-        String::new(),
-        gone.display().to_string(),
-    ] {
-        let foreign = format!("c9 {} False example/tool:1 {dir}\n", id('9'));
-        fx.containers(
-            &[fx.row("c1", &id('1'), false, "example/app:1"), foreign],
-            &[fx.row("c2", &id('2'), false, "example/app:2")],
-        );
-        fx.tags(&[(&id('1'), "[]"), (&id('9'), "[]")]);
-        let stderr = fx.up();
-        assert_eq!(fx.removed(), NONE, "{dir}");
-        assert!(
-            stderr.contains(
-                "not removing replaced images: the container c9 of the Compose project stack \
-                 belongs to another directory"
-            ),
-            "{stderr}"
-        );
-    }
+    // Compose started the containers from the stack's old folder, now gone.
+    let gone = fx.path("old/stack");
+    fx.write("stack/.test-folders", &format!("c1 {}\n", gone.display()));
+    replaced(&fx, &id('1'), &id('2'), "example/app:1");
+    fx.tags(&[(&id('1'), "[]")]);
+    fx.up();
+    assert_eq!(fx.removed(), vec![id('1')]);
 }
 
 #[test]
@@ -793,10 +774,10 @@ fn a_one_off_container_is_not_replaced() {
     let fx = Fixture::new();
     fx.containers(
         &[
-            fx.row("c1", &id('1'), false, "example/app:2"),
-            fx.row("c3", &id('3'), true, "example/job:1"),
+            row("c1", &id('1'), false, "example/app:2"),
+            row("c3", &id('3'), true, "example/job:1"),
         ],
-        &[fx.row("c1", &id('1'), false, "example/app:2")],
+        &[row("c1", &id('1'), false, "example/app:2")],
     );
     fx.tags(&[]);
     fx.up();
@@ -808,10 +789,10 @@ fn a_one_off_container_is_not_replaced() {
 fn a_one_off_container_after_up_still_uses_its_image() {
     let fx = Fixture::new();
     fx.containers(
-        &[fx.row("c1", &id('1'), false, "example/app:1")],
+        &[row("c1", &id('1'), false, "example/app:1")],
         &[
-            fx.row("c2", &id('2'), false, "example/app:2"),
-            fx.row("c3", &id('1'), true, "example/app:1"),
+            row("c2", &id('2'), false, "example/app:2"),
+            row("c3", &id('1'), true, "example/app:1"),
         ],
     );
     fx.tags(&[(&id('1'), "[]")]);

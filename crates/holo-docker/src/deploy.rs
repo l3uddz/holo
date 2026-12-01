@@ -19,6 +19,7 @@ use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::labels;
 use crate::mounts;
+use crate::project;
 use crate::socket;
 use crate::stack::{LOCAL_FILE, Stack};
 use crate::stacks;
@@ -226,6 +227,7 @@ impl<'a> Deployment<'a> {
     /// network is kept, since other stacks may use it.
     pub(crate) fn down(&self) -> Result<()> {
         self.generate()?;
+        self.check_project_on_down()?;
         let records = self.dns_for_down();
 
         step!("stopping containers");
@@ -236,6 +238,27 @@ impl<'a> Deployment<'a> {
 
         done!("stack is down");
         Ok(())
+    }
+
+    /// Fails when containers of another folder use the Compose project
+    /// `project`, so that Compose never removes or stops them.
+    pub(crate) fn check_project(&self, project: &str) -> Result<()> {
+        project::check(&self.env, self.stack.root(), self.name, project)
+    }
+
+    /// The project folder check of `down`. Without the project name it only
+    /// warns: `docker compose down` then shows Compose's own error.
+    fn check_project_on_down(&self) -> Result<()> {
+        match self
+            .inspect()
+            .and_then(|config| compose::project_name(&config))
+        {
+            Ok(project) => self.check_project(&project),
+            Err(err) => {
+                warn!("not checking the folders of the stack's Compose project: {err:#}");
+                Ok(())
+            }
+        }
     }
 
     /// Generates the files and returns the configuration `up` would use,
@@ -418,15 +441,20 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    /// Checks the resolved configuration, writes the tunnel routes, and
-    /// creates missing bind-mount sources inside the data directory. Returns
-    /// what the ingress file wires. If the configuration cannot be inspected
-    /// this only warns, so a stack without bind mounts still deploys, without
-    /// routes; a conflicting network or a path that cannot be created is an
-    /// error.
+    /// Checks the project's folders and the resolved configuration, writes
+    /// the tunnel routes, and creates missing bind-mount sources inside the
+    /// data directory. Returns what the ingress file wires. If the
+    /// configuration cannot be inspected, or names no project, this only
+    /// warns, so a stack without bind mounts still deploys, without routes;
+    /// another folder in the project, a conflicting network or a path that
+    /// cannot be created is an error.
     fn prepare_host(&self) -> Result<Prepared> {
-        let config = match self.inspect() {
-            Ok(config) => config,
+        let read = self.inspect().and_then(|config| {
+            let project = compose::project_name(&config)?;
+            Ok((config, project))
+        });
+        let (config, project) = match read {
+            Ok(read) => read,
             Err(err) => {
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
@@ -438,6 +466,7 @@ impl<'a> Deployment<'a> {
                 });
             }
         };
+        self.check_project(&project)?;
         compose::check_default_network(&config)?;
         let plan = self.wire_ingress(&config)?;
         let wired = Wired {
