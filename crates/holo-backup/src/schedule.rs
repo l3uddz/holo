@@ -219,12 +219,12 @@ impl UnitFiles {
     }
 
     fn off(&self) -> Result<()> {
-        check_user_session()?;
         let [service, timer] = self.read_units()?;
         if !service && !timer {
             note!("no backup schedule");
             return Ok(());
         }
+        check_user_session()?;
         if timer {
             systemctl(&["disable", "--now", TIMER])?;
             self.remove(TIMER)?;

@@ -71,7 +71,7 @@ Cargo workspace; run commands from the repository root.
   `manifest.rs` records archives and publishes finished runs.
   `verify.rs` lists and verifies runs. `restore.rs` checks and applies a restore.
   `retention.rs` decides which runs to keep, upload and remove.
-  `rclone.rs` runs rclone with holo's backup filters. `remote.rs` lists,
+  `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
   uploads, downloads and removes runs on the backup remote.
   `schedule.rs` writes, removes and shows the systemd user timer.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,

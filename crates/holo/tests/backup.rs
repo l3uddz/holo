@@ -1347,6 +1347,22 @@ fn failed_retention_returns_one_and_still_removes_other_old_runs() {
 }
 
 #[test]
+fn retention_can_retry_when_a_failed_deletion_left_no_manifest() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let old = fx.seed_run(FIRST_RUN);
+    fs::remove_file(old.join("manifest.toml")).unwrap();
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "· removed run {FIRST_RUN}"
+        )));
+    assert!(!old.exists());
+}
+
+#[test]
 fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
     let fx = Fixture::with_rclone();
     fx.remote_create()
@@ -1680,6 +1696,14 @@ fn a_missing_rclone_is_reported_after_the_run_is_written() {
             "Install rclone or unset backup_remote",
         ));
     assert!(fx.run().join("manifest.toml").is_file());
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("PATH", bin())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "Install rclone or unset backup_remote",
+        ));
 }
 
 #[test]
@@ -1719,17 +1743,22 @@ fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() 
 }
 
 #[test]
-fn remote_listing_works_while_upload_cannot_take_the_backup_lock() {
+fn remote_listing_works_while_upload_and_download_cannot_take_the_backup_lock() {
     let fx = Fixture::with_rclone();
     let lock = fs::File::create(fx.path("config/backup.lock")).unwrap();
     lock.try_lock().unwrap();
-    fx.remote()
-        .args(["backup", "upload"])
-        .assert()
-        .code(1)
-        .stderr(predicate::str::contains(
-            "another holo command holds the backup lock",
-        ));
+    for args in [
+        &["backup", "upload"][..],
+        &["backup", "download", "latest"][..],
+    ] {
+        fx.remote()
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "another holo command holds the backup lock",
+            ));
+    }
     assert!(!fx.path("rclone.log").exists());
     fx.remote()
         .args(["backup", "ls", "--remote"])
@@ -2129,10 +2158,11 @@ fn show_and_off_handle_an_unset_schedule() {
     fx.schedule("show").assert().success().stdout("off\n");
     assert!(!fx.path("schedule.log").exists());
     fx.schedule("off")
+        .env("FAKE_NO_USER_SYSTEMD", "1")
         .assert()
         .success()
         .stderr(predicate::str::contains("· no backup schedule"));
-    assert_eq!(fx.schedule_log(), "systemctl --user show-environment\n");
+    assert!(!fx.path("schedule.log").exists());
     assert!(!fx.path("xdg").exists());
 }
 

@@ -27,7 +27,7 @@ Each task is one commit. Commit subjects follow AGENTS.md, for example `feat(bac
 
 - [x] 5.1 Add `backup upload` and `backup schedule off` to the confirmation list in `crates/holo-tui/src/action.rs`, update the routing and palette tests so the new commands (`backup schedule daily|weekly|off|show`, `backup upload`, `backup download`, `backup ls` with `--remote`) are reachable with their fields, and update the TUI section of `docs/tui.md` if it lists confirmations. Commit: `feat(tui): confirm backup uploads and turning the schedule off`.
 - [x] 5.2 Update `AGENTS.md` (the new modules of `crates/holo-backup` and the fake `rclone`, `systemctl`, `systemd-analyze` and `loginctl` in the test list) and the README roadmap (remove scheduling, retention and upload; keep encryption as an rclone `crypt` note). Verify with `mise run links`. Commit: `docs(backup): describe scheduled and remote backups`.
-- [ ] 5.3 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
+- [x] 5.3 Run `openspec validate --all --strict` and `mise run ci`, and fix what they find.
 
 ## Workflow follow-up
 

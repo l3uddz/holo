@@ -126,21 +126,24 @@ fn read_local_run(name: String, path: &Path) -> Result<LocalRun> {
             host: Some(manifest.host),
             name,
         }),
-        Err(err)
-            if name.ends_with(".partial")
-                && err
-                    .downcast_ref::<std::io::Error>()
-                    .is_none_or(|io| io.kind() == ErrorKind::NotFound) =>
-        {
-            // A run interrupted while writing the manifest can have a
-            // missing or truncated file.
-            Ok(LocalRun {
-                name,
-                host: None,
-                healthy: false,
-            })
-        }
+        Err(err) if incomplete_manifest(&name, &err) => Ok(LocalRun {
+            name,
+            host: None,
+            healthy: false,
+        }),
         Err(err) => Err(err).with_context(|| format!("read run {name} for retention")),
+    }
+}
+
+fn incomplete_manifest(name: &str, error: &anyhow::Error) -> bool {
+    match error
+        .downcast_ref::<std::io::Error>()
+        .map(std::io::Error::kind)
+    {
+        // A failed deletion can leave a run folder after removing its manifest.
+        Some(ErrorKind::NotFound) => true,
+        None | Some(ErrorKind::InvalidData) => name.ends_with(".partial"),
+        _ => false,
     }
 }
 
