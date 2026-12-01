@@ -24,13 +24,15 @@ use tempfile::TempDir;
 /// outside the data directory. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
-echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+printf '%s\n' "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
 case "$*" in
   "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "ps -a --filter label=holo.managed=true --format "*)
+    cat "$HOLO_TEST_DIR/overview-containers" ;;
   "ps -a -q --no-trunc"*) true ;;
   "ps -a --no-trunc"*)
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
@@ -528,6 +530,52 @@ fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
         .stdout("")
         .stderr("✗ holo tui requires a terminal on stdin and stdout\n");
     assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn tui_overview_reads_the_dockflare_route_in_one_query() {
+    // Run the overview in a child so its fake Docker path stays local to this test.
+    if std::env::var_os("HOLO_TEST_OVERVIEW").is_some() {
+        let config = holo_config::Config::load().unwrap();
+        let view = holo_docker::overview::overview(&config);
+        assert!(view.docker_available);
+        let row = view.stacks[0]
+            .rows
+            .iter()
+            .find(|row| row.name == "dockflare")
+            .unwrap();
+        let route = row.containers.as_ref().unwrap().route.as_ref().unwrap();
+        assert_eq!(route.kind, "tunnel");
+        assert_eq!(route.hostname, "dockflare.example.com");
+        return;
+    }
+
+    let fx = Fixture::new();
+    fx.write(
+        "overview-containers",
+        "stack\tdockflare\trunning\tUp\t\t\ttrue\tdockflare.example.com\n",
+    );
+    Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "tui_overview_reads_the_dockflare_route_in_one_query",
+        ])
+        .env_clear()
+        .env("PATH", path_with(&bins().join(fx.bin)))
+        .env("HOLO_TEST_DIR", fx.tmp.path())
+        .env("HOLO_CONFIG", fx.path("config.toml"))
+        .env("HOLO_TEST_OVERVIEW", "1")
+        .assert()
+        .success();
+
+    let log = fx.read("docker.log");
+    let mut queries = log.lines();
+    let query = queries.next().unwrap();
+    assert!(query.starts_with("ps -a --filter label=holo.managed=true --format "));
+    assert!(query.ends_with(
+        r#"{{"\t"}}{{.Label "dockflare.enable"}}{{"\t"}}{{.Label "dockflare.hostname"}}"#
+    ));
+    assert!(queries.next().is_none());
 }
 
 #[test]
