@@ -3,6 +3,7 @@
 mod action;
 mod dialogs;
 mod form;
+mod menu;
 mod output;
 mod palette;
 mod refresh;

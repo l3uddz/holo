@@ -87,6 +87,7 @@ close help.
 | Tab, Shift-Tab | Move the focus to the next or the previous pane |
 | PgUp, PgDn | Scroll the Output pane, from any pane |
 | `r` | Refresh now |
+| Enter | Open the action menu for the selected stack or service |
 | Space | Turn the selected service on or off |
 | `c` | Check the selected stack: `holo docker config <stack>` |
 | `u` | Start the selected stack: `holo docker up <stack>` |
@@ -116,6 +117,15 @@ acts like ↑ and ↓ in that dialog.
 Left-click inside a pane to focus it. Click a stack or service row to
 focus its pane and select the row. To select text for copying, hold Shift
 while you drag. In some Mac terminals, hold Option instead.
+
+Right-click a stack or service row to select it and open its action menu.
+The menu shows each command and its key, if it has one.
+Move the pointer over an item to select it. You can also use the wheel,
+↑ or ↓, Home, or End. Left-click the item or press Enter to choose it.
+
+Start and Stop ask for confirmation. Edit override opens your editor.
+More commands… opens the command list. Press Esc or Ctrl-C, or click
+outside the menu, to close it. Right-click another row to open its menu.
 
 ## Run a command from the list
 

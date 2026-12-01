@@ -727,6 +727,7 @@ mod tests {
             "Enter No change",
             "Wheel   Scroll under pointer",
             "Click   Focus or select",
+            "Enter / Right-click a row   Open its action menu",
             "Shift-drag (Option-drag on some Macs)",
             "Esc/Ctrl-C   Close a dialog",
             "On the main screen, Ctrl-C interrupts or quits when idle",
@@ -810,6 +811,160 @@ mod tests {
     }
 
     #[test]
+    fn right_click_selects_a_row_and_enter_reopens_its_menu() {
+        let mut app = mouse_example();
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), 1, 3);
+        assert_eq!(app.focus, Pane::Stacks);
+        assert_eq!(app.stacks.selected(), Some(1));
+        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1");
+
+        render(&mut app, 80, 24, Theme::plain());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), 65, 4);
+        assert_eq!(app.focus, Pane::Services);
+        assert_eq!(app.services.selected(), Some(1));
+        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1/service-1");
+
+        send(&mut app, KeyCode::Esc);
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1/service-1");
+        assert_eq!(app.menu.as_ref().unwrap().anchor.y, 4);
+    }
+
+    #[test]
+    fn menu_keys_wheel_and_pointer_select_the_item_to_run() {
+        let mut app = example();
+        app.focus = Pane::Stacks;
+        render(&mut app, 80, 24, Theme::plain());
+        send(&mut app, KeyCode::Enter);
+        render(&mut app, 80, 24, Theme::plain());
+
+        send(&mut app, KeyCode::End);
+        send(&mut app, KeyCode::Home);
+        mouse(&mut app, MouseEventKind::ScrollDown, 0, 0);
+        send(&mut app, KeyCode::Enter);
+        assert_pending(&app, "holo docker up media");
+        send(&mut app, KeyCode::Esc);
+
+        send(&mut app, KeyCode::Enter);
+        render(&mut app, 80, 24, Theme::plain());
+        let (_, stop) = app.menu.as_ref().unwrap().item_areas[2];
+        mouse(&mut app, MouseEventKind::Moved, stop.x, stop.y);
+        assert_eq!(app.menu.as_ref().unwrap().selection.selected(), Some(2));
+        send(&mut app, KeyCode::Up);
+        click(&mut app, stop.x, stop.y);
+        assert_pending(&app, "holo docker down media");
+        send(&mut app, KeyCode::Esc);
+
+        send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::End);
+        send(&mut app, KeyCode::Enter);
+        assert!(app.menu.is_none());
+        assert!(app.palette.is_some());
+    }
+
+    fn assert_pending(app: &App, command: &str) {
+        assert!(app.menu.is_none());
+        assert_eq!(app.pending.as_ref().unwrap().to_string(), command);
+    }
+
+    #[test]
+    fn menu_fits_at_screen_edges_and_a_wrapped_item_hands_off() {
+        let mut app = mouse_example();
+        let name = "a".repeat(63);
+        let rows = &mut app.view.as_mut().unwrap().stacks[0].rows;
+        rows[4].directory = Some(Directory {
+            enabled: true,
+            local: false,
+            template: None,
+        });
+        rows[4].name.clone_from(&name);
+        render(&mut app, 60, 16, Theme::plain());
+        mouse(&mut app, MouseEventKind::Down(MouseButton::Right), 58, 7);
+        let text = screen_text(&render(&mut app, 60, 16, Theme::plain()));
+        assert!(
+            text.contains("Turn off (Space)  holo docker disable"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Edit override  holo docker override"),
+            "{text}"
+        );
+        assert!(text.contains("More commands… (:)"), "{text}");
+        let menu = app.menu.as_ref().unwrap();
+        assert_eq!(menu.bounds.right(), 60);
+        assert_eq!(menu.bounds.bottom(), 16);
+        let (_, edit) = menu.item_areas[1];
+        let effect = state::mouse(
+            &mut app,
+            mouse_event(MouseEventKind::Down(MouseButton::Left), edit.x, edit.y + 1),
+        );
+        let Effect::Handoff(action) = effect else {
+            panic!("expected an editor handoff, got {effect:?}");
+        };
+        assert_eq!(
+            action.args,
+            ["docker", "override", &format!("stack-0/{name}")]
+        );
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
+    fn menu_dismissal_does_not_dispatch_an_action_or_refocus() {
+        let mut app = example();
+        render(&mut app, 80, 24, Theme::plain());
+        for dismiss in [
+            KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            send(&mut app, KeyCode::Enter);
+            assert!(app.menu.is_some());
+            assert_eq!(state::key(&mut app, dismiss), Effect::None);
+            assert!(app.menu.is_none());
+        }
+        send(&mut app, KeyCode::Enter);
+        render(&mut app, 80, 24, Theme::plain());
+        click(&mut app, 1, 16);
+        assert!(app.menu.is_none());
+        assert_eq!(app.focus, Pane::Services);
+    }
+
+    #[test]
+    fn menu_open_requires_an_idle_visible_row_without_a_dialog() {
+        let mut app = example();
+        render(&mut app, 80, 24, Theme::plain());
+        for (x, y) in [(20, 2), (1, 5), (1, 16)] {
+            mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, y);
+            assert!(app.menu.is_none());
+        }
+        send(&mut app, KeyCode::Char('?'));
+        assert_no_menu(&mut app);
+        assert!(app.help);
+        send(&mut app, KeyCode::Esc);
+
+        render(&mut app, 59, 24, Theme::plain());
+        assert_no_menu(&mut app);
+        render(&mut app, 60, 16, Theme::plain());
+        app.output.start(crate::action::Action::builtin(
+            "config list",
+            vec![],
+            vec![],
+        ));
+        assert_no_menu(&mut app);
+        assert_eq!(
+            app.hint.as_deref(),
+            Some("Wait for the running action to finish.")
+        );
+    }
+
+    fn assert_no_menu(app: &mut App) {
+        send(app, KeyCode::Enter);
+        assert!(app.menu.is_none());
+        mouse(app, MouseEventKind::Down(MouseButton::Right), 1, 2);
+        assert!(app.menu.is_none());
+    }
+
+    #[test]
     fn dialog_wheel_uses_the_arrow_keys_without_reaching_the_panes() {
         let mut app = mouse_example();
         send(&mut app, KeyCode::Char(':'));
@@ -849,17 +1004,18 @@ mod tests {
 
     fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
         assert_eq!(
-            state::mouse(
-                app,
-                MouseEvent {
-                    kind,
-                    column,
-                    row,
-                    modifiers: KeyModifiers::NONE,
-                },
-            ),
+            state::mouse(app, mouse_event(kind, column, row)),
             Effect::None
         );
+    }
+
+    fn mouse_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }
     }
 
     fn mouse_example() -> App {

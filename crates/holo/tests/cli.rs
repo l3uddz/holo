@@ -571,12 +571,21 @@ fn tui_enables_mouse_capture_and_turns_it_off_on_quit() {
         .unwrap();
     let mut command = Running { child, stderr };
     let deadline = Instant::now() + CHILD_TIMEOUT;
-    let output = read_pty_until(&mut master, b"q quit", deadline);
+    // Wait for the overview so the first stack row is ready to receive input.
+    let output = read_pty_until(&mut master, b"SERVICE", deadline);
     let capture_on = b"\x1b[?1000h";
     assert!(
         output
             .windows(capture_on.len())
             .any(|bytes| bytes == capture_on)
+    );
+    // An SGR right-button press on the first stack row (one-based coordinates).
+    master.write_all(b"\x1b[<2;2;3M").unwrap();
+    // The selected item renders as one highlighted line in the terminal diff.
+    read_pty_until(
+        &mut master,
+        b"Check (c)  holo docker config stack",
+        deadline,
     );
     master.write_all(b"q").unwrap();
     // Keep the slave open until after reading the last terminal codes.

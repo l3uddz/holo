@@ -1,0 +1,93 @@
+use holo_docker::overview::{ServiceRow, StackOverview};
+use ratatui::layout::{Position, Rect};
+use ratatui::widgets::ListState;
+
+use crate::action::Action;
+
+pub(crate) struct Menu {
+    pub(crate) title: String,
+    pub(crate) anchor: Position,
+    pub(crate) items: Vec<Item>,
+    pub(crate) selection: ListState,
+    pub(crate) bounds: Rect,
+    pub(crate) item_areas: Vec<(usize, Rect)>,
+}
+
+pub(crate) struct Item {
+    pub(crate) name: &'static str,
+    pub(crate) key: Option<&'static str>,
+    pub(crate) command: Command,
+}
+
+pub(crate) enum Command {
+    Run(Action),
+    OpenPalette,
+}
+
+impl Menu {
+    pub(crate) fn new(
+        stack: &StackOverview,
+        service: Option<&ServiceRow>,
+        anchor: Position,
+        action: impl Fn(&str) -> Option<Action>,
+    ) -> Self {
+        let title = service.map_or_else(
+            || stack.name.clone(),
+            |row| format!("{}/{}", stack.name, row.name),
+        );
+        let mut items = Vec::new();
+        let mut add = |name, key, path| {
+            if let Some(action) = action(path) {
+                items.push(Item {
+                    name,
+                    key,
+                    command: Command::Run(action),
+                });
+            }
+        };
+        if let Some(dir) = service.and_then(|row| row.directory.as_ref()) {
+            let (name, path) = if dir.enabled {
+                ("Turn off", "docker disable")
+            } else {
+                ("Turn on", "docker enable")
+            };
+            add(name, Some("Space"), path);
+            add("Edit override", None, "docker override");
+        }
+        let [check, start, stop] = if service.is_some() {
+            ["Check stack", "Start stack", "Stop stack"]
+        } else {
+            ["Check", "Start", "Stop"]
+        };
+        add(check, Some("c"), "docker config");
+        add(start, Some("u"), "docker up");
+        add(stop, Some("d"), "docker down");
+        if service.is_none() {
+            let (name, path) = if stack.enabled {
+                ("Disable stack", "stack disable")
+            } else {
+                ("Enable stack", "stack enable")
+            };
+            add(name, None, path);
+        }
+        items.push(Item {
+            name: "More commands…",
+            key: Some(":"),
+            command: Command::OpenPalette,
+        });
+        Self {
+            title,
+            anchor,
+            items,
+            selection: ListState::default().with_selected(Some(0)),
+            bounds: Rect::default(),
+            item_areas: Vec::new(),
+        }
+    }
+
+    pub(crate) fn item_at(&self, position: Position) -> Option<usize> {
+        self.item_areas
+            .iter()
+            .find_map(|&(index, area)| area.contains(position).then_some(index))
+    }
+}

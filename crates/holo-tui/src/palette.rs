@@ -406,6 +406,11 @@ pub(crate) mod tests {
                     )
                     .subcommand(Command::new("new").arg(Arg::new("target").required(true))),
             )
+            .subcommand(
+                Command::new("stack")
+                    .subcommand(Command::new("enable").arg(Arg::new("name").required(true)))
+                    .subcommand(Command::new("disable").arg(Arg::new("name").required(true))),
+            )
             .subcommand(Command::new("config").subcommand(Command::new("list")))
             .subcommand(
                 Command::new("env").subcommand(
