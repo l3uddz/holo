@@ -322,6 +322,11 @@ holo SHALL refuse a stack whose root has a `core` or `app` folder without its ow
 - **WHEN** the user runs `holo stack disable infra`
 - **THEN** holo disables it and warns that `holo docker up` doesn't start or update the host-wide services while it is disabled
 
+#### Scenario: Help names the infra effect
+
+- **WHEN** the user runs `holo stack disable --help`
+- **THEN** the help says that disabling `infra` keeps `holo docker up` from starting or updating the tunnel, the proxy and autoheal
+
 ### Requirement: Disabled stacks in every-stack commands
 
 With no stack names:

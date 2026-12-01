@@ -93,6 +93,9 @@ holo says so when it disables the stack.
 - `holo docker config <name>` and `holo docker ls` note that the stack is
   disabled, and run.
 - Each service keeps its own enabled state.
+- While `infra` is disabled, `holo docker up` doesn't start or update the
+  host-wide services: the tunnel, the proxy and autoheal. holo warns about
+  this when you disable `infra`, and `holo stack disable --help` says so.
 
 `holo stack enable <name>` brings the stack back, and tells you to run
 `holo docker up <name>`. If the stack is already in the state that you ask
