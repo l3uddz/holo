@@ -1,0 +1,395 @@
+use std::collections::HashSet;
+
+use clap::{Arg, ArgAction, Command};
+
+use crate::action;
+use crate::form::Field;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Prefill {
+    Stack,
+    Target,
+    Service,
+}
+
+const PREFILLS: &[(&str, &str, Prefill)] = &[
+    ("docker up", "stacks", Prefill::Stack),
+    ("docker down", "stacks", Prefill::Stack),
+    ("docker config", "stacks", Prefill::Stack),
+    ("docker ls", "stacks", Prefill::Stack),
+    ("stack rm", "name", Prefill::Stack),
+    ("stack enable", "name", Prefill::Stack),
+    ("stack disable", "name", Prefill::Stack),
+    ("docker new", "target", Prefill::Target),
+    ("docker enable", "service", Prefill::Service),
+    ("docker disable", "service", Prefill::Service),
+    ("docker override", "service", Prefill::Service),
+    ("docker access", "service", Prefill::Service),
+];
+
+const EXCLUDED: &[(&str, &str)] = &[
+    ("env set", "value"),
+    ("docker override", "labels"),
+    ("docker override", "envs"),
+    ("docker override", "unset_labels"),
+    ("docker override", "unset_envs"),
+    ("docker override", "compose_service"),
+];
+
+#[derive(Default)]
+pub(crate) struct Catalog {
+    pub(crate) entries: Vec<Entry>,
+    pub(crate) version: String,
+    builtins: HashSet<String>,
+}
+
+pub(crate) struct Entry {
+    pub(crate) path: String,
+    pub(crate) about: String,
+    pub(crate) usage: String,
+    pub(crate) fields: Vec<Field>,
+    pub(crate) plugin: bool,
+}
+
+impl Catalog {
+    pub(crate) fn new(command: &Command) -> Self {
+        let mut entries = Vec::new();
+        visit(command, "", &mut |path, command, leaf| {
+            if leaf {
+                entries.push(Entry::builtin(path, command));
+            }
+        });
+        entries.push(Entry::plugin());
+        let builtins = command
+            .get_subcommands()
+            .flat_map(|child| std::iter::once(child.get_name()).chain(child.get_all_aliases()))
+            .map(str::to_owned)
+            .collect();
+        Self {
+            entries,
+            builtins,
+            version: command.get_version().unwrap_or_default().to_owned(),
+        }
+    }
+
+    pub(crate) fn matching(&self, query: &str) -> impl Iterator<Item = (usize, &Entry)> + use<'_> {
+        let query = query.to_lowercase();
+        self.entries
+            .iter()
+            .enumerate()
+            .filter(move |(_, entry)| matches_query(&entry.path, &query))
+    }
+
+    pub(crate) fn valid_plugin(&self, name: Option<&str>) -> bool {
+        name.is_some_and(|name| holo_update::is_plugin_name(name) && !self.builtins.contains(name))
+    }
+}
+
+impl Entry {
+    fn builtin(path: &str, command: &Command) -> Self {
+        let mut fields: Vec<_> = command
+            .get_arguments()
+            .filter(|arg| visible_arg(path, arg))
+            .collect();
+        // Keep the local options in clap's order between positionals and globals.
+        fields.sort_by_key(|arg| match arg.get_id().as_str() {
+            "verbose" if arg.is_global_set() => (2, 0),
+            "quiet" if arg.is_global_set() => (2, 1),
+            _ => arg.get_index().map_or((1, 0), |index| (0, index)),
+        });
+        Self {
+            path: path.into(),
+            about: command
+                .get_about()
+                .map_or_else(String::new, ToString::to_string),
+            usage: command.clone().render_usage().to_string(),
+            fields: fields.into_iter().filter_map(Field::from_arg).collect(),
+            plugin: false,
+        }
+    }
+
+    fn plugin() -> Self {
+        Self {
+            path: "run a plugin".into(),
+            about: "Run an installed or external holo plugin".into(),
+            usage: "Usage: holo <name> [arguments]".into(),
+            fields: vec![
+                Field::text("name", "Name of the plugin", true, false),
+                Field::text(
+                    "arguments",
+                    "Plugin arguments, separated by spaces",
+                    false,
+                    true,
+                ),
+            ],
+            plugin: true,
+        }
+    }
+
+    pub(crate) fn prefill(&self, id: &str) -> Option<Prefill> {
+        PREFILLS
+            .iter()
+            .find_map(|&(path, arg, prefill)| (path == self.path && arg == id).then_some(prefill))
+    }
+}
+
+fn matches_query(path: &str, query: &str) -> bool {
+    let path = path.to_lowercase();
+    let mut letters = path.chars();
+    query.chars().all(|ch| letters.any(|letter| letter == ch))
+}
+
+fn visible_arg(path: &str, arg: &Arg) -> bool {
+    !arg.is_hide_set()
+        && !help_or_version(arg)
+        && !EXCLUDED.contains(&(path, arg.get_id().as_str()))
+}
+
+fn help_or_version(arg: &Arg) -> bool {
+    matches!(
+        arg.get_action(),
+        ArgAction::Help | ArgAction::HelpShort | ArgAction::HelpLong | ArgAction::Version
+    )
+}
+
+fn has_local_arguments(command: &Command) -> bool {
+    command
+        .get_arguments()
+        .any(|arg| !arg.is_global_set() && !help_or_version(arg))
+}
+
+fn children(command: &Command) -> impl Iterator<Item = &Command> {
+    command
+        .get_subcommands()
+        .filter(|child| !child.is_hide_set() && !matches!(child.get_name(), "help" | "tui"))
+}
+
+fn visit(command: &Command, prefix: &str, each: &mut impl FnMut(&str, &Command, bool)) {
+    for child in children(command) {
+        let name = child.get_name();
+        let path = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix} {name}")
+        };
+        each(&path, child, children(child).next().is_none());
+        visit(child, &path, each);
+    }
+}
+
+pub(crate) fn check(command: &Command) -> Vec<String> {
+    let catalog = Catalog::new(command);
+    let mut errors = Vec::new();
+    if has_local_arguments(command) {
+        errors.push(format!(
+            "Group has its own arguments: {}",
+            command.get_name()
+        ));
+    }
+    visit(command, "", &mut |path, command, leaf| {
+        if leaf {
+            match catalog
+                .entries
+                .iter()
+                .find(|entry| entry.path == path && !entry.plugin)
+            {
+                Some(entry) => check_fields(entry, command, &mut errors),
+                None => errors.push(format!("Missing palette entry: {path}")),
+            }
+        } else if has_local_arguments(command) {
+            errors.push(format!("Group has its own arguments: {path}"));
+        }
+    });
+    check_tables(command, &catalog, &mut errors);
+    errors
+}
+
+fn check_fields(entry: &Entry, command: &Command, errors: &mut Vec<String>) {
+    for arg in command
+        .get_arguments()
+        .filter(|arg| visible_arg(&entry.path, arg))
+    {
+        let id = arg.get_id().as_str();
+        if !entry.fields.iter().any(|field| field.id == id) {
+            errors.push(format!("Unsupported field: {} {id}", entry.path));
+        }
+        if !arg.is_positional() && arg.get_long().is_none() {
+            errors.push(format!("Option needs a long name: {} {id}", entry.path));
+        }
+        // `--long=a b` gives the option only `a`, so a form can send several
+        // values of an option only by repeating it.
+        let several = arg
+            .get_num_args()
+            .is_some_and(|range| range.max_values() > 1);
+        if !arg.is_positional() && several && !matches!(arg.get_action(), ArgAction::Append) {
+            errors.push(format!(
+                "Option with several values must append: {} {id}",
+                entry.path
+            ));
+        }
+    }
+}
+
+fn check_tables(command: &Command, catalog: &Catalog, errors: &mut Vec<String>) {
+    for path in action::command_paths() {
+        if !catalog
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && !entry.plugin)
+        {
+            errors.push(format!("Unknown policy command: {path}"));
+        }
+    }
+    for (path, id) in EXCLUDED
+        .iter()
+        .copied()
+        .chain(PREFILLS.iter().map(|&(path, id, _)| (path, id)))
+    {
+        if find_arg(command, path, id).is_none() {
+            errors.push(format!("Unknown table argument: {path} {id}"));
+        }
+    }
+    for (path, id, flag) in action::policy_flags() {
+        let valid = find_arg(command, path, id).is_some_and(|arg| {
+            flag.strip_prefix("--") == arg.get_long()
+                && matches!(arg.get_action(), ArgAction::SetTrue)
+                && visible_arg(path, arg)
+        });
+        if !valid {
+            errors.push(format!("Unknown policy flag: {path} {id} ({flag})"));
+        }
+    }
+}
+
+fn find_arg<'a>(command: &'a Command, path: &str, id: &str) -> Option<&'a Arg> {
+    let command = path.split_whitespace().try_fold(command, |parent, name| {
+        parent
+            .get_subcommands()
+            .find(|child| child.get_name() == name)
+    })?;
+    command.get_arguments().find(|arg| arg.get_id() == id)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub(crate) fn fixture() -> Catalog {
+        let stacks = |name| Command::new(name).arg(Arg::new("stacks").action(ArgAction::Append));
+        let service = |name| Command::new(name).arg(Arg::new("service").required(true));
+        let flag = |name, long| Arg::new(name).long(long).action(ArgAction::SetTrue);
+        let mut cli = Command::new("holo")
+            .version("1.2.3")
+            .arg(
+                Arg::new("quiet")
+                    .long("quiet")
+                    .action(ArgAction::Count)
+                    .global(true),
+            )
+            .arg(
+                Arg::new("verbose")
+                    .long("verbose")
+                    .action(ArgAction::Count)
+                    .global(true),
+            )
+            .subcommand(Command::new("__helper").hide(true))
+            .subcommand(Command::new("tui"))
+            .subcommand(
+                Command::new("docker")
+                    .subcommand(stacks("config"))
+                    .subcommand(stacks("up"))
+                    .subcommand(stacks("down"))
+                    .subcommand(service("enable"))
+                    .subcommand(service("disable"))
+                    .subcommand(
+                        service("override")
+                            .arg(Arg::new("labels").long("label"))
+                            .arg(Arg::new("envs").long("env"))
+                            .arg(Arg::new("unset_labels").long("unset-label"))
+                            .arg(Arg::new("unset_envs").long("unset-env"))
+                            .arg(Arg::new("compose_service").long("compose-service"))
+                            .arg(Arg::new("extra").hide(true)),
+                    )
+                    .subcommand(Command::new("new").arg(Arg::new("target").required(true))),
+            )
+            .subcommand(Command::new("config").subcommand(Command::new("list")))
+            .subcommand(
+                Command::new("env").subcommand(
+                    Command::new("set")
+                        .arg(Arg::new("name").required(true))
+                        .arg(Arg::new("value")),
+                ),
+            )
+            .subcommand(Command::new("update").arg(flag("check", "check")))
+            .subcommand(
+                Command::new("backup").subcommand(
+                    Command::new("create")
+                        .arg(Arg::new("addresses").action(ArgAction::Append))
+                        .arg(flag("dry_run", "dry-run")),
+                ),
+            )
+            .subcommand(
+                Command::new("restore")
+                    .alias("recover")
+                    .about("Restore a backup run")
+                    .arg(Arg::new("run").required(true).help("Run name or latest"))
+                    .arg(Arg::new("addresses").action(ArgAction::Append))
+                    .arg(flag("dry_run", "dry-run")),
+            );
+        cli.build();
+        Catalog::new(&cli)
+    }
+
+    #[test]
+    fn finds_visible_leaves_and_plugins_by_subsequence() {
+        let catalog = fixture();
+        for (query, expected) in [
+            ("DCUP", &["docker up"][..]),
+            ("CFGLST", &["config list"]),
+            ("RAP", &["run a plugin"]),
+            ("help", &[]),
+            ("__helper", &[]),
+            ("tui", &[]),
+        ] {
+            let paths: Vec<_> = catalog
+                .matching(query)
+                .map(|(_, entry)| entry.path.as_str())
+                .collect();
+            assert_eq!(paths, expected, "query {query}");
+        }
+    }
+
+    #[test]
+    fn drift_check_reports_group_arguments_short_only_options_and_missing_rules() {
+        let mut cli = Command::new("holo").subcommand(
+            Command::new("docker")
+                .arg(Arg::new("group").long("group"))
+                .subcommand(
+                    Command::new("up")
+                        .arg(Arg::new("up").short('u'))
+                        .arg(Arg::new("set").long("set").num_args(1..))
+                        .arg(
+                            Arg::new("add")
+                                .long("add")
+                                .num_args(1..)
+                                .action(ArgAction::Append),
+                        ),
+                ),
+        );
+        cli.build();
+
+        let errors = check(&cli);
+        for message in [
+            "Group has its own arguments: docker",
+            "Option needs a long name: docker up up",
+            "Option with several values must append: docker up set",
+            "Unknown table argument: docker up stacks",
+            "Unknown policy command: docker down",
+            "Unknown policy flag: restore dry_run (--dry-run)",
+            "Unknown table argument: env set value",
+        ] {
+            assert!(errors.iter().any(|error| error == message), "{message}");
+        }
+        assert!(!errors.iter().any(|error| error.ends_with("docker up add")));
+    }
+}

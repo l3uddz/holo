@@ -578,7 +578,7 @@ checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
 name = "holo"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -602,7 +602,7 @@ dependencies = [
 
 [[package]]
 name = "holo-backup"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -624,7 +624,7 @@ dependencies = [
 
 [[package]]
 name = "holo-cloudflare"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "holo-config",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "holo-config"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -651,7 +651,7 @@ dependencies = [
 
 [[package]]
 name = "holo-docker"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -668,7 +668,7 @@ dependencies = [
 
 [[package]]
 name = "holo-http"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "rustls",
@@ -679,7 +679,7 @@ dependencies = [
 
 [[package]]
 name = "holo-log"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "tracing",
  "tracing-subscriber",
@@ -687,21 +687,24 @@ dependencies = [
 
 [[package]]
 name = "holo-tui"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
+ "clap",
  "holo-config",
  "holo-docker",
  "holo-log",
+ "holo-update",
  "ratatui",
  "rustix",
+ "signal-hook",
  "tempfile",
  "tracing",
 ]
 
 [[package]]
 name = "holo-update"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "anyhow",
  "clap",
