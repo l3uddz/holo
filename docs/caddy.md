@@ -1,25 +1,26 @@
 # Caddy
 
 This page helps you set up Caddy for direct routes, and lets holo create
-their DNS records. It also says what a direct route exposes.
+their DNS records. It also explains what a direct route exposes. For other
+terms, see [Words holo uses](README.md#words-holo-uses).
 
 A direct route serves a service on ports 80 and 443 of the host, outside
-the proxy and the tunnel of Cloudflare. To ask for a direct route on a
-service, see [Direct routes](routes.md#direct-routes-direct).
+the Cloudflare proxy and tunnel. To ask for a direct route on a service,
+see [Direct routes](routes.md#direct-routes-direct).
 
 ## What the template makes
 
-`holo docker new caddy --template caddy` makes two containers. holo puts the
-service in the [infra stack](stacks.md#the-infra-stack).
+`holo docker new caddy --template caddy` creates two containers. holo puts
+the service in the [infra stack](stacks.md#the-infra-stack).
 
 - Caddy (caddy-docker-proxy 2.13.1). It runs as `uid`:`gid`, with a
-  read-only filesystem and no capabilities. It publishes TCP 80, TCP 443 and
-  UDP 443 (HTTP/3). It keeps its certificates, its ACME account and its
-  saved configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of
-  `data_dir` covers it. Its admin API is off, unless a `holo.caddy` label
-  turns it on.
+  read-only filesystem and no capabilities. It publishes TCP 80, TCP 443,
+  and UDP 443 (HTTP/3). It keeps its certificates, its ACME (certificate)
+  account, and its saved configuration in `${HOLO_DATA_DIR}/<name>`, so a
+  backup of `data_dir` covers it. Its admin API is off, unless a
+  `holo.caddy` label turns it on.
 - A Docker socket proxy, on a network of its own. Only Caddy can connect to
-  it. It allows only ping, info, events, the container list and the network
+  it. It allows only ping, info, events, the container list, and the network
   list.
 
 Caddy carries the label `holo.ingress.controller: direct`. See
@@ -27,19 +28,18 @@ Caddy carries the label `holo.ingress.controller: direct`. See
 
 ## Set up Caddy
 
-1. Allow TCP 80, TCP 443 and UDP 443 to the host, in its firewall and in
+1. Allow TCP 80, TCP 443, and UDP 443 to the host, in its firewall and in
    any port forwarding. Docker opens published ports past `ufw` and
-   `firewalld`. So these ports are open as soon as Caddy runs, whatever
-   those firewalls say.
-2. Make the service:
+   `firewalld`. These ports are open as soon as Caddy runs, whatever those
+   firewalls say.
+2. Create the service:
 
    ```sh
    holo docker new caddy --template caddy
    ```
 
-3. Create the data folder, owned by `uid`:`gid`. Do this also after a
-   restore. If you do not, holo creates the folder as the user who runs
-   holo.
+3. Create the data folder, owned by `uid`:`gid`. Do this after a restore
+   too. If you do not, holo creates the folder as the user who runs holo.
 
    ```sh
    install -d -o <uid> -g <gid> <data_dir>/<name>
@@ -48,9 +48,9 @@ Caddy carries the label `holo.ingress.controller: direct`. See
 4. Let holo create the DNS records. Run
    `holo config set public_ip <address>`, and give `CLOUDFLARE_API_TOKEN`
    the permission `Zone: DNS: Edit`. See [DNS records](#dns-records). If you
-   do not want this, create the records by hand. For each direct service,
-   create a DNS-only record (grey cloud, not proxied) for
-   `<service>.<public_domain>`, which points at the public address of the
+   do not want holo to manage DNS, create the records by hand. For each
+   direct service, create a DNS-only record (grey cloud, not proxied) for
+   `<service>.<public_domain>` that points at the public address of the
    host.
 5. Run `holo docker up infra`.
 
@@ -72,23 +72,23 @@ holo manages records only when all of these are true:
 - `public_domain` and `public_ip` are set.
 - A Cloudflare API token is available, from `CLOUDFLARE_API_TOKEN` in the
   environment of holo or from `holo env set CLOUDFLARE_API_TOKEN`.
-- The stack folder name uses only ASCII letters, digits, `.`, `_` and `-`,
+- The stack folder name uses only ASCII letters, digits, `.`, `_`, and `-`,
   and no other registered stack has that folder name.
 
 If not, holo sends no request to Cloudflare. When a stack with direct routes
 has no `public_ip` or no token, `up` logs one line that says what is
-missing. Other commands, such as `holo docker config`, `disable` and
+missing. Other commands, such as `holo docker config`, `disable`, and
 `access`, never change DNS records.
 
 For DNS records, the token needs `Zone: Zone: Read` and `Zone: DNS: Edit`.
 See [The token](dockflare.md#the-token). holo learns that a permission is
-missing only from the answer of Cloudflare, and then warns.
+missing only from the Cloudflare response, and then warns.
 
 ### What holo creates
 
-For each direct route, holo creates a DNS-only record with an automatic TTL,
-from `<service>.<public_domain>` to `public_ip`. It is an `A` record for an
-IPv4 address, and an `AAAA` record for an IPv6 address.
+For each direct route, holo creates a DNS-only record with an automatic TTL
+(time to live), from `<service>.<public_domain>` to `public_ip`. It is an
+`A` record for an IPv4 address, and an `AAAA` record for an IPv6 address.
 
 - holo creates the record before the containers start, so that Caddy can
   get its certificate at once.
@@ -105,7 +105,7 @@ holo deletes a record only when all of these are true:
 
 - Its comment is exactly the marker of this stack.
 - The service is no longer direct: it has another `holo.ingress`, it is
-  disabled, or its folder is removed.
+  disabled, or you remove its folder.
 - No other registered stack has a folder of that name, with or without its
   `compose.yml`.
 - This stack has no folder of that name without its `compose.yml`, such as
@@ -113,18 +113,18 @@ holo deletes a record only when all of these are true:
 - It is an `A` or `AAAA` record that is not proxied, named
   `<service>.<public_domain>`, and it points at `public_ip`.
 
-holo reads the record again right before the delete. It keeps the record
-unless its comment and name are still as listed, it is still an `A` or
-`AAAA` record that is not proxied, and it still points at `public_ip`. holo
-does not see a change in the moment between that read and the delete.
+holo reads the record again right before deleting it. It keeps the record
+if the comment, name, record type, proxy setting, or `public_ip` changed.
+holo cannot see a change that happens between that read and the delete.
 
 holo never changes a record. It never deletes a record that has no marker,
 has the marker of another stack, or points at another address.
 
 A service with a Compose profile that is not active still counts as direct,
-so its record stays. When holo cannot read the stack with every profile, it
-deletes only the records of services that the active configuration has and
-that are not direct there. It warns when it keeps a record for this reason.
+so its record stays. When holo cannot read every Compose profile in the
+stack, it inspects only services in the active configuration. It deletes
+records only for services that are not direct there, and warns when it
+keeps a record for this reason.
 
 ### When holo deletes
 
@@ -142,55 +142,55 @@ that are not direct there. It warns when it keeps a record for this reason.
 2. Run `holo docker up`. holo deletes the record right before
    `docker compose up -d`, so that Dockflare can create its `CNAME` when the
    container starts.
-3. If the container is not recreated, restart it, or start a reconciliation
-   in Dockflare, as the log line says.
+3. If Compose does not recreate the container, restart it, or start a
+   reconciliation (sync) in Dockflare, as the log line says.
 
 Run `holo docker up` before `holo docker access`, because only `up` deletes
 the record. If the name still has an address record that holo must not
-delete, such as one that you made by hand, `up` warns that it blocks the
-`CNAME` of Dockflare. Delete the record, then restart the service or start a
-reconciliation in Dockflare.
+delete (such as one that you created by hand), `up` warns. That record
+blocks the Dockflare `CNAME`. Delete the record. Then restart the service
+or start a reconciliation in Dockflare.
 
 ### Switch a service to a direct route
 
 1. Change `holo.ingress` to `direct`.
 2. Run `holo docker up`.
 
-The name can still have the `CNAME` of Dockflare, which holo never changes.
+The name can still have the Dockflare `CNAME`, which holo never changes.
 holo warns. Dockflare deletes its record when you delete the rule in the
 Dockflare UI, or when its grace period ends (8 hours by default). The next
 `holo docker up` then creates the record. Until then, the name still reaches
 the tunnel.
 
 The Dockflare template runs cloudflared on its own (external mode). In this
-mode, a delete in the UI removes the `CNAME` and the Access application, but
-it leaves the route in the tunnel until Dockflare next updates the tunnel.
-Nothing reaches that route once the `CNAME` is gone. The API of Dockflare
-removes the route too:
-`POST /api/v2/rules/<hostname>%7C/force-delete`, with the master API key of
-Dockflare as a bearer token.
+mode, deleting a rule in the UI removes the `CNAME` and the Access
+application. It leaves the route in the tunnel until Dockflare next updates
+the tunnel. Nothing reaches that route once the `CNAME` is gone. To remove
+the route at once, call the Dockflare API:
+`POST /api/v2/rules/<hostname>%7C/force-delete`, with the Dockflare master
+API key as a bearer token.
 
 ### Records that holo leaves for you
 
 holo does not delete these records:
 
-- The old records after you rename a stack folder, change `public_ip` or
+- The old records after you rename a stack folder, change `public_ip`, or
   change `public_domain`.
 - The record of a direct service that sets its own `holo.caddy` labels.
-  holo does not know its hostname. So it creates none, and keeps a marked
-  one while the service is direct.
+  holo does not know its hostname. It creates none, and keeps a marked one
+  while the service is direct.
 - The hostnames of a service with its own `dockflare.*` labels. holo does
   not look for records that block them.
 - The record of a moved service that is disabled in its new stack, through
   `down`.
 - The records of a stack without `.holo-stack` and without a base
-  `compose.yml`, whose last service folder is removed. holo sees an empty
+  `compose.yml`, when you remove its last service folder. holo sees an empty
   folder, such as a mount point that is down, and deletes nothing. The next
   `holo docker up` of a stack with a service writes the marker.
 
-holo can also delete a record that you still need: the record of a service
-that drops `holo.ingress: direct` but keeps its own `holo.caddy` labels, so
-that Caddy still serves its name.
+holo can delete a record that you still need if a service removes
+`holo.ingress: direct` while keeping its own `holo.caddy` labels. Caddy
+still serves that hostname, but holo deletes the marked record.
 
 ### Shared names and addresses
 
@@ -201,28 +201,27 @@ that Caddy still serves its name.
   folder name, as it already shares its Compose project name.
 - A service that moved to an unregistered stack loses its record until the
   next `up` of that stack.
-- Dockflare overwrites any `CNAME` at the name of a tunnel route, also one
+- Dockflare overwrites any `CNAME` at the name of a tunnel route, even one
   that points at the tunnel of another host.
 
 ## What a direct route exposes
 
 - No login. A direct route is outside every Cloudflare Access application,
-  also a `*.<public_domain>` one. A move of a service from `private` to
-  `direct` removes its login, so the service must protect itself. Its
-  hostname also appears in public certificate logs.
+  including a `*.<public_domain>` application. Moving a service from
+  `private` to `direct` removes its login, so the service must protect
+  itself. Its hostname also appears in public certificate logs.
 - The address of the host. The DNS-only record points at the public address
   of the host, which a tunnel route keeps hidden. Anyone can look it up, and
   reach the other open ports of the host too.
 - Labels from any image. Caddy reads `holo.caddy` labels from every
-  container on the host, also outside `direct_network`. Docker copies the
-  labels of an image onto its containers. So any container or image that
-  you run on the host can add or change any site, also the route of another
-  service. It can also set the global options of Caddy, such as its admin
-  API or ACME account. It does so with the access of Caddy. It can publish
-  the data folder of Caddy, with the certificate keys, or the Docker proxy.
-  Run only images that you trust on a host with the Caddy service, and never
-  put a secret in its environment. The labels of Dockflare carry the same
-  trust.
+  container on the host, even outside `direct_network`. Docker copies image
+  labels onto containers. Any container or image on the host can add or
+  change any site, including another service route. With the access of
+  Caddy, it can also set global Caddy configuration, such as the admin API
+  or ACME account. It can also publish the Caddy data folder (with
+  certificate keys) or the Docker socket proxy. Run only trusted images on
+  a host with Caddy, and never put a secret in its environment (Dockflare
+  labels carry the same trust).
 - Shared networks. If `direct_network` is the same as `tunnel_network` or
   `docker_network`, Caddy shares that network with its services, and can
   reach all of them. Keep the default to keep them apart.
@@ -234,11 +233,11 @@ goes on. Each DNS step stops after 10 seconds. For a stack without direct
 services, a token without DNS permissions logs only at `debug`.
 
 - If `up` warns that DNS steps ran out of time, the API was slow or there
-  are many routes. The first DNS step of `up`, before the containers start,
-  has 10 seconds for all its requests: the zone, the records of holo, then a
-  check and maybe a create for each direct route, and a check for each
-  tunnel route. The last of these run out of time and warn. The next `up`
-  tries them again.
+  are many routes. The first DNS step of `up` runs before the containers
+  start and has 10 seconds for all its requests. It reads the zone and
+  existing holo records, checks and creates records for direct routes, and
+  checks each tunnel route. If the step runs out of time, the remaining
+  routes warn, and the next `up` tries them again.
 - If `up` logs that `public_ip` or the token is missing, set it. See
   [When holo manages records](#when-holo-manages-records).
 - If `up` warns that a permission is missing, add `Zone: DNS: Edit` to the
