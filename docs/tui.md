@@ -104,7 +104,8 @@ summary. It also holds `run a plugin`.
 
 1. Type some letters of the command. The list keeps the commands whose
    path contains these letters in the same order, such as `dup` for
-   `docker up`.
+   `docker up`. The best matches come first: `up` lists `docker up`
+   before `update`, and `update` before `backup create`.
 2. Select a command with ↑ and ↓. Press Enter to open its form.
 3. Fill in the fields. Then press Enter to run the command.
 

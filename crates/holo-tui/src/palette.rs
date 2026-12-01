@@ -36,6 +36,13 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("docker override", "compose_service"),
 ];
 
+/// The about text of an entry whose form leaves out the arguments that the
+/// command's own about text describes.
+const ABOUTS: &[(&str, &str)] = &[(
+    "docker override",
+    "Edit compose.local.yml in your editor, then validate the stack",
+)];
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     pub(crate) entries: Vec<Entry>,
@@ -72,12 +79,18 @@ impl Catalog {
         }
     }
 
+    /// The entries that match `query`, best match first. Entries that match
+    /// equally well keep the catalog's order.
     pub(crate) fn matching(&self, query: &str) -> impl Iterator<Item = (usize, &Entry)> + use<'_> {
         let query = query.to_lowercase();
-        self.entries
+        let mut ranked: Vec<_> = self
+            .entries
             .iter()
             .enumerate()
-            .filter(move |(_, entry)| matches_query(&entry.path, &query))
+            .filter_map(|(index, entry)| Some((rank(&entry.path, &query)?, index, entry)))
+            .collect();
+        ranked.sort_by_key(|&(rank, index, _)| (rank, index));
+        ranked.into_iter().map(|(_, index, entry)| (index, entry))
     }
 
     pub(crate) fn valid_plugin(&self, name: Option<&str>) -> bool {
@@ -99,10 +112,8 @@ impl Entry {
         });
         Self {
             path: path.into(),
-            about: command
-                .get_about()
-                .map_or_else(String::new, ToString::to_string),
-            usage: command.clone().render_usage().to_string(),
+            about: about(path, command),
+            usage: usage(path, command),
             fields: fields.into_iter().filter_map(Field::from_arg).collect(),
             plugin: false,
         }
@@ -133,10 +144,56 @@ impl Entry {
     }
 }
 
-fn matches_query(path: &str, query: &str) -> bool {
+/// How well `path` matches the lowercase `query`, lower is better, or
+/// `None` when it does not match: the whole path, a whole word, the start
+/// of the path, the start of a word, any part, then letters in order.
+fn rank(path: &str, query: &str) -> Option<u8> {
     let path = path.to_lowercase();
-    let mut letters = path.chars();
-    query.chars().all(|ch| letters.any(|letter| letter == ch))
+    let mut words = path.split(' ');
+    let rank = if path == query {
+        0
+    } else if words.clone().any(|word| word == query) {
+        1
+    } else if path.starts_with(query) {
+        2
+    } else if words.any(|word| word.starts_with(query)) {
+        3
+    } else if path.contains(query) {
+        4
+    } else {
+        let mut letters = path.chars();
+        if !query.chars().all(|ch| letters.any(|letter| letter == ch)) {
+            return None;
+        }
+        5
+    };
+    Some(rank)
+}
+
+fn about(path: &str, command: &Command) -> String {
+    ABOUTS
+        .iter()
+        .find(|&&(entry, _)| entry == path)
+        .map_or_else(
+            || {
+                command
+                    .get_about()
+                    .map_or_else(String::new, ToString::to_string)
+            },
+            |&(_, about)| about.to_owned(),
+        )
+}
+
+/// clap's usage line without the arguments the form leaves out.
+fn usage(path: &str, command: &Command) -> String {
+    let mut command = command.clone();
+    for &(_, id) in EXCLUDED.iter().filter(|&&(entry, _)| entry == path) {
+        // `mut_arg` panics on an unknown id; the drift check reports it.
+        if command.get_arguments().any(|arg| arg.get_id() == id) {
+            command = command.mut_arg(id, |arg| arg.hide(true));
+        }
+    }
+    command.render_usage().to_string()
 }
 
 fn visible_arg(path: &str, arg: &Arg) -> bool {
@@ -247,6 +304,11 @@ fn check_tables(command: &Command, catalog: &Catalog, errors: &mut Vec<String>) 
     {
         if find_arg(command, path, id).is_none() {
             errors.push(format!("Unknown table argument: {path} {id}"));
+        }
+    }
+    for &(path, _) in ABOUTS {
+        if !catalog.entries.iter().any(|entry| entry.path == path) {
+            errors.push(format!("Unknown about entry: {path}"));
         }
     }
     for (path, id, flag) in action::policy_flags() {
@@ -360,6 +422,54 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn lists_the_best_matches_first() {
+        let catalog = fixture();
+        let paths = |query| -> Vec<_> {
+            catalog
+                .matching(query)
+                .map(|(_, entry)| entry.path.as_str())
+                .collect()
+        };
+        // A whole word, the start of the path, any part, letters in order.
+        assert_eq!(
+            paths("up"),
+            ["docker up", "update", "backup create", "run a plugin"]
+        );
+        assert_eq!(paths("docker up")[0], "docker up");
+        assert_eq!(paths("en")[..2], ["env set", "docker enable"]);
+        // No query, or equal matches, keep the catalog's order.
+        let all: Vec<_> = catalog
+            .entries
+            .iter()
+            .map(|entry| entry.path.as_str())
+            .collect();
+        assert_eq!(paths(""), all);
+        assert_eq!(paths("docker")[..2], ["docker config", "docker up"]);
+    }
+
+    #[test]
+    fn usage_and_about_leave_out_excluded_arguments() {
+        let catalog = fixture();
+        let entry = |path| {
+            catalog
+                .entries
+                .iter()
+                .find(|entry| entry.path == path)
+                .unwrap()
+        };
+        let set = entry("env set");
+        assert!(set.usage.contains("<name>"), "{}", set.usage);
+        assert!(!set.usage.contains("value"), "{}", set.usage);
+        let override_ = entry("docker override");
+        assert!(!override_.usage.contains("--label"), "{}", override_.usage);
+        assert_eq!(
+            override_.about,
+            "Edit compose.local.yml in your editor, then validate the stack"
+        );
+        assert_eq!(entry("restore").about, "Restore a backup run");
+    }
+
+    #[test]
     fn drift_check_reports_group_arguments_short_only_options_and_missing_rules() {
         let mut cli = Command::new("holo").subcommand(
             Command::new("docker")
@@ -387,6 +497,7 @@ pub(crate) mod tests {
             "Unknown policy command: docker down",
             "Unknown policy flag: restore dry_run (--dry-run)",
             "Unknown table argument: env set value",
+            "Unknown about entry: docker override",
         ] {
             assert!(errors.iter().any(|error| error == message), "{message}");
         }
