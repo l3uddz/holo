@@ -767,6 +767,13 @@ During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL sto
 - **THEN** holo starts no fallback listing or later Docker command
 - **AND** the three files keep their original bytes and the staged auto file from this run is gone
 
+#### Scenario: Interrupted before or after the containers change
+
+- **GIVEN** `holo docker up` or `down` has replaced the stack's generated files
+- **WHEN** a signal interrupts it before Compose starts to change the containers, such as during `pull`
+- **THEN** holo puts back the generated files as they were before the command
+- **AND** when the signal arrives once `docker compose up -d` or `down` has started, holo keeps the new files, because they describe what Docker runs
+
 #### Scenario: A second signal arrives during shutdown
 
 - **GIVEN** the active Docker command is still running after the first signal

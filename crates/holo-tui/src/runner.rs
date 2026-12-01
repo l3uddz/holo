@@ -4,12 +4,17 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 
 const BATCH_SIZE: usize = 256;
+/// How long a Docker deployment gets to stop its own Docker group after the
+/// screen closes, before holo kills the pane's process group.
+const DEPLOYMENT_EXIT_WAIT: Duration = Duration::from_millis(800);
+const EXIT_POLL: Duration = Duration::from_millis(20);
 
 pub(crate) struct Runner {
     child: Child,
@@ -105,6 +110,19 @@ impl Runner {
         Ok(())
     }
 
+    /// Whether the command exits before `limit`, so closing the screen
+    /// never waits on a command that is stuck.
+    fn exits_within(&mut self, limit: Duration) -> bool {
+        let deadline = Instant::now() + limit;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) => return true,
+                Ok(None) if Instant::now() < deadline => thread::sleep(EXIT_POLL),
+                Ok(None) | Err(_) => return false,
+            }
+        }
+    }
+
     fn finished(&self) -> bool {
         self.exited.is_some() && (self.drained || self.docker_deployment)
     }
@@ -138,8 +156,9 @@ impl Drop for Runner {
             // The deployment kills its Docker group before it exits.
             let _ = kill_process_group(group, Signal::TERM);
             let _ = kill_process_group(group, Signal::HUP);
-            let _ = self.child.wait();
-            return;
+            if self.exits_within(DEPLOYMENT_EXIT_WAIT) {
+                return;
+            }
         }
         let stopped = kill_process_group(group, Signal::KILL);
         if matches!(stopped, Ok(()) | Err(Errno::SRCH)) || self.child.kill().is_ok() {

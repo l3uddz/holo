@@ -1,5 +1,6 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -210,10 +211,18 @@ impl<'a> Deployment<'a> {
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
         let before = self.generated_files()?;
-        Self::keep_files_on_interrupt(&before, || self.start(&dotenv, &before))
+        let changing = Cell::new(false);
+        Self::keep_files_on_interrupt(&before, &changing, || {
+            self.start(&dotenv, &before, &changing)
+        })
     }
 
-    fn start(&self, dotenv: &HashMap<String, String>, before: &Snapshot) -> Result<()> {
+    fn start(
+        &self,
+        dotenv: &HashMap<String, String>,
+        before: &Snapshot,
+        changing: &Cell<bool>,
+    ) -> Result<()> {
         let generated = self.generate(false)?;
         let prepared = self.prepare_host(before, &generated)?;
         self.ensure_networks(&prepared.wired.networks)?;
@@ -229,6 +238,7 @@ impl<'a> Deployment<'a> {
         let images = self.note_images(prepared.inspected.as_ref())?;
 
         step!("starting containers");
+        changing.set(true);
         self.compose(["up", "-d", "--remove-orphans"], prepared.wired.file)?;
         for net in prepared.wired.routes {
             self.check_controller(net)?;
@@ -253,16 +263,18 @@ impl<'a> Deployment<'a> {
     /// line here.
     pub(crate) fn down(&self) -> Result<()> {
         let before = self.generated_files()?;
-        Self::keep_files_on_interrupt(&before, || self.stop(&before))
+        let changing = Cell::new(false);
+        Self::keep_files_on_interrupt(&before, &changing, || self.stop(&before, &changing))
     }
 
-    fn stop(&self, before: &Snapshot) -> Result<()> {
+    fn stop(&self, before: &Snapshot, changing: &Cell<bool>) -> Result<()> {
         let generated = self.generate(false)?;
         self.check_project_on_down(before)?;
         self.note_removed(&generated);
         let records = self.dns_for_down()?;
 
         step!("stopping containers");
+        changing.set(true);
         // Keep the old file through Compose in case this run is interrupted.
         let down = self.compose(["down", "--remove-orphans"], IngressFile::Omit);
         if down.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
@@ -311,21 +323,30 @@ impl<'a> Deployment<'a> {
         Ok(current.into_iter().chain(legacy))
     }
 
-    /// A stack interrupted after publication still gets its old files back.
+    /// A stack interrupted after publication gets its old files back, as
+    /// long as Compose has not started to change its containers: once
+    /// `changing` is set, the new files describe what Docker runs, so they
+    /// stay.
     fn keep_files_on_interrupt(
         before: &Snapshot,
+        changing: &Cell<bool>,
         action: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         interrupt::check()?;
         let result = action();
+        let put_back_unchanged = |err| {
+            if changing.get() {
+                err
+            } else {
+                put_back(before, err)
+            }
+        };
         if let Err(err) = &result
             && err.is::<Interrupted>()
         {
-            return result.map_err(|err| put_back(before, err));
+            return result.map_err(put_back_unchanged);
         }
-        interrupt::check()
-            .map_err(|err| put_back(before, err))
-            .and(result)
+        interrupt::check().map_err(put_back_unchanged).and(result)
     }
 
     /// The former generated files in the stack root, with their former and
@@ -420,7 +441,7 @@ impl<'a> Deployment<'a> {
         // A directory at a generated path cannot be replaced. Let the
         // publication step report that error, as it does without a snapshot.
         let before = Snapshot::take(self.generated_paths()?.filter(|path| !path.is_dir()))?;
-        Self::keep_files_on_interrupt(&before, || self.validate())
+        Self::keep_files_on_interrupt(&before, &Cell::new(false), || self.validate())
     }
 
     fn validate(&self) -> Result<()> {

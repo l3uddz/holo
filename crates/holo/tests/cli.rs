@@ -25,7 +25,8 @@ use tempfile::TempDir;
 /// outside the data directory. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 /// For service listing, it records the directory and uses `service-list` if
-/// present. With `terminate-listing`, it sends SIGTERM to holo during listing.
+/// present. With `terminate-listing`, `terminate-pull` or `terminate-up`, it
+/// sends SIGTERM to holo during that step.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -38,7 +39,12 @@ case "$*" in
   "ps -a --no-trunc"*)
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
-  *" pull") echo Pulled ;;
+  *" pull")
+    [ -e "$HOLO_TEST_DIR/terminate-pull" ] && { kill -s TERM "$PPID"; exit 1; }
+    echo Pulled ;;
+  *" up -d --remove-orphans")
+    [ -e "$HOLO_TEST_DIR/terminate-up" ] && { kill -s TERM "$PPID"; exit 1; }
+    true ;;
   *"config --services"*)
     pwd > "$HOLO_TEST_DIR/listing-directory"
     if [ -e "$HOLO_TEST_DIR/slow-listing" ]; then
@@ -1390,6 +1396,32 @@ fn migration_keeps_non_regular_and_unrelated_entries() {
     assert_eq!(fs::read_link(link).unwrap(), fx.path(unrelated));
     assert_eq!(fx.read(unrelated), "# keep\n");
     assert!(!fx.path(LEGACY_GENERATED[2]).exists());
+}
+
+// An interrupted `up` puts back the old generated files only while
+// Compose has not started to change the containers.
+#[test]
+fn an_interrupted_up_keeps_the_new_files_once_containers_change() {
+    for (marker, restored) in [("terminate-pull", true), ("terminate-up", false)] {
+        let fx = Fixture::new();
+        let old = [b"\xff\n".as_slice(), b"\xfe\n"];
+        for (file, bytes) in GENERATED.into_iter().zip(old) {
+            fs::write(fx.path(file), bytes).unwrap();
+        }
+        fx.write(marker, "");
+
+        let out = fx.holo().args(["docker", "up"]).output().unwrap();
+
+        assert_eq!(out.status.code(), Some(143), "{marker}: {out:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("interrupted by SIGTERM"),
+            "{marker}: {stderr}"
+        );
+        let auto = fs::read(fx.path(GENERATED[0])).unwrap();
+        assert_eq!(auto == old[0], restored, "{marker}");
+        assert!(!fx.path(STAGED_AUTO).exists(), "{marker}");
+    }
 }
 
 #[test]
