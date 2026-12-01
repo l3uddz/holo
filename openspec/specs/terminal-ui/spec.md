@@ -262,6 +262,7 @@ The screen SHALL run prompts, editors, env get and set, backup creation, restore
 - **WHEN** a command runs in the terminal
 - **THEN** it receives the normal terminal streams and job control
 - **AND** the screen restores terminal settings, shows the result, and waits for Enter before returning and refreshing
+- **AND** each line of the result and the prompt to press Enter start at the left edge
 - **AND** input queued during the command is discarded
 
 #### Scenario: Finish an update
