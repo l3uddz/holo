@@ -6,4 +6,4 @@
 
 ## 2. Sync and archive
 
-- [ ] 2.1 Sync the service-management spec, archive the change, and validate all specs in strict mode. Commit as `chore(openspec): archive the override editor signals change`. Run `mise run ci`.
+- [x] 2.1 Sync the service-management spec, archive the change, and validate all specs in strict mode. Commit as `chore(openspec): archive the override editor signals change`. Run `mise run ci`.
