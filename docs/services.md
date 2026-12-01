@@ -1,7 +1,7 @@
 # Services
 
 This page helps you add a service to a stack, change a service on one host,
-and work with managed template files. For other terms, see
+and keep managed template files as holo created them. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
 A service is a folder in a stack that holds a `compose.yml`. You name a
@@ -118,9 +118,9 @@ holo docker override web --env TZ=UTC --unset-label holo.port
   such as `<name>-redis` of the Dockflare template, add
   `--compose-service <name>`. If the stack does not define that name, the
   check fails, and holo restores the old file.
-- An unset removes only the entry of holo. A label or variable that
-  `compose.yml` sets stays. To change it, set it to another value, or reset
-  it in the editor with `!reset`.
+- An unset removes the entry only from `compose.local.yml`. A label or
+  variable that `compose.yml` sets still applies. To change it, set it to
+  another value, or reset it in the editor with `!reset`.
 - If an unset removes the last entry of a service, holo also removes the
   service from the file. If nothing else is left, holo deletes the file. A
   comment keeps the file.
@@ -143,15 +143,15 @@ names, else `EDITOR`, else `vi`.
   point. If you save nothing, holo removes it again.
 - holo runs the variable as shell text, so it can hold flags. A graphical
   editor must wait until you close the file, for example `code --wait`.
-- After the editor exits, holo makes sure that the stack is valid. It keeps
+- After the editor exits, holo validates the stack. It keeps
   your edit even when the stack is not valid, and tells you to run the
   command again to fix it.
 
 ### After the change
 
-With flags, holo makes sure that the stack is valid, as `holo docker config`
-does. If the stack is not valid, holo restores the old file. Then it runs
-the stack check again, so that the generated `compose.auto*.yml` files match
+With flags, holo then validates the stack, as `holo docker config`
+does. If the stack is not valid, holo restores the old file. Then it validates
+the stack again, so that the generated `compose.auto*.yml` files match
 it. The error says whether the stack also fails without the change.
 
 Then run `holo docker up <stack>` to apply the change.
@@ -160,7 +160,7 @@ Then run `holo docker up <stack>` to apply the change.
 
 A `compose.yml` that `--template` created is a managed template file. Its
 first line records the template, its version, the service name, and the
-SHA-256 checksum of the rest of the file. The checksum detects edits:
+SHA-256 checksum of the rest of the file:
 
 ```text
 # holo-template: template=dockflare version=1 service=dockflare sha256=<64 hex digits>

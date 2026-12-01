@@ -1,7 +1,6 @@
 # Deploying stacks
 
-This page helps you start, stop, and list the stacks of a host, make sure
-that stacks are valid, and turn services on or off. It also explains what
+This page helps you start, stop, check and list the stacks of a host, and turn services on or off. It also explains what
 `holo docker up` does, step by step. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
@@ -11,13 +10,13 @@ that stacks are valid, and turn services on or off. It also explains what
 | --- | --- |
 | `holo docker up [<stack>…]` | Write the generated Compose files, create missing networks and bind-mount paths, log in to GHCR, pull images, run `up -d --remove-orphans`, and remove replaced images |
 | `holo docker down [<stack>…]` | Write the generated Compose files and run `down --remove-orphans` (keeps the network) |
-| `holo docker config [<stack>…]` | Write the generated Compose files and make sure that `docker compose config --quiet` accepts them |
+| `holo docker config [<stack>…]` | Write the generated Compose files and validate them with `docker compose config --quiet` |
 | `holo docker ls [<stack>…]` | List services and their enabled state |
 | `holo docker enable <service>` | Remove the `.disabled` marker of the service |
 | `holo docker disable <service>` | Create the `.disabled` marker of the service |
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from the general template of holo. See [Services](services.md) |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template. See [Services](services.md) |
-| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then make sure that the stack is valid. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
+| `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then validate the stack. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
 | `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put the UI route of a Dockflare service behind Cloudflare Access, then prove it. See [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access) |
 
 `up`, `down`, `config`, and `ls` act on the stacks that you name, in that
@@ -202,7 +201,7 @@ When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io` as `GHCR_USER`.
 and shows the user masked.
 
 For each of the two names, holo uses the first source with a non-empty
-value. It reads its shell environment first, then `holo env`, and then the
+value. It reads the environment of holo first, then `holo env`, and then the
 stack `.env` file. Running `holo env set GHCR_TOKEN` is enough. An empty
 variable in the environment falls through to the next source here. A Compose
 file that reads `${GHCR_TOKEN}` still sees it as empty.

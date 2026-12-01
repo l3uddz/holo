@@ -1,6 +1,6 @@
 # Backup and restore
 
-This page helps you back up a host and make sure that a backup is intact.
+This page helps you back up a host and check that a backup is intact.
 It also helps you restore a backup on the same host or on a new host. For
 other terms, see [Words holo uses](README.md#words-holo-uses).
 
@@ -95,9 +95,9 @@ journal to recover when it starts from that state.
 To use snapshots, do these steps:
 
 1. Install `btrfs-progs` on the host.
-2. Make `data_dir` a btrfs subvolume (an independent part of a btrfs
-   filesystem) that your user owns. For example, if `/srv/storage` is a
-   btrfs mount and `/srv/storage/apps` is a new path:
+2. Make `data_dir` a btrfs subvolume (a folder that btrfs can snapshot on
+   its own) that your user owns. For example, if `/srv/storage` is a btrfs
+   mount and `/srv/storage/apps` is a new path:
 
    ```sh
    sudo btrfs subvolume create /srv/storage/apps
@@ -253,7 +253,7 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
-  stopped. If something kills holo while containers are stopped, the next
+  stopped. If something kills holo while it has containers stopped, the next
   backup or restore starts them first. It notes
   `recovering containers for <app>`. If Docker cannot start one, holo stops
   and names the file `backup-stopped` next to the configuration file. Fix

@@ -19,7 +19,7 @@ holo <name> ...                             # runs the holo-<name> plugin
 
 ## Install
 
-Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum (a value that proves the file is intact) in `SHA256SUMS`. If you signed in to the [GitHub CLI](https://cli.github.com/), run these commands. They also work while the repository is private:
+Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum (a value that lets you check that the file is intact) in `SHA256SUMS`. If you signed in to the [GitHub CLI](https://cli.github.com/), run these commands. They also work while the repository is private:
 
 ```sh
 gh release download --repo l3uddz/holo \
@@ -51,7 +51,7 @@ the words holo uses.
 - [Caddy](docs/caddy.md): set up direct routes, manage their DNS records, and learn what they expose.
 - [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
 - [Terminal UI](docs/tui.md): see stacks and run holo commands on one screen with `holo tui`.
-- [Backup and restore](docs/backup.md): back up a host, make sure that a backup is intact, and restore it.
+- [Backup and restore](docs/backup.md): back up a host, check that a backup is intact, and restore it.
 - [Updating holo](docs/updating.md): update holo, its plugins, and its template files.
 - [Upgrade notes](docs/upgrade-notes.md): move an older host or service to the current version.
 - [Plugins](docs/plugins.md): run, install, and publish plugins.
@@ -81,7 +81,7 @@ mise run dist    # release archive and SHA256SUMS in dist/
 
 `build-musl` and `dist` need a C compiler for musl, because `ring` and `zstd` compile C code. On Debian or Ubuntu, install it with `sudo apt-get install musl-tools`.
 
-To release a new version, set the new `version` under `[workspace.package]` in `Cargo.toml` in a pull request. After the pull request merges, tag that commit on `main` as `v<version>`. Then push the tag. [release.yml](.github/workflows/release.yml) makes sure that the tag matches the version and runs `mise run ci` and `mise run dist`. It then publishes the archive and `SHA256SUMS` as a GitHub Release.
+To release a new version, set the new `version` under `[workspace.package]` in `Cargo.toml` in a pull request. After the pull request merges, tag that commit on `main` as `v<version>`. Then push the tag. [release.yml](.github/workflows/release.yml) checks that the tag matches the version, and runs `mise run ci` and `mise run dist`. It then publishes the archive and `SHA256SUMS` as a GitHub Release.
 
 `holo update` rewrites a managed template file only when its template version is newer. When you change a file in `crates/holo-docker/src/templates/`, raise its version in `Template::version`. Also update the pinned hash in the `template_versions_match_their_text` test. That test fails with a message that reminds you. The new version must keep existing services working. Preserve their data in `data_dir`, their `compose.local.yml` overrides, and the names that other services use to reach them.
 

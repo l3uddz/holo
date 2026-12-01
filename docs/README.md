@@ -11,14 +11,14 @@ that you have.
 | [Getting started](getting-started.md) | Install holo, create a first stack and service, and deploy it |
 | [Configuration](configuration.md) | Set host preferences with `holo config` and key settings with `holo env` |
 | [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |
-| [Deploying stacks](deploy.md) | Start, stop, and list stacks, make sure that stacks are valid, and learn what `holo docker up` does |
+| [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
 | [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and put the UI behind Cloudflare Access |
 | [Caddy](caddy.md) | Set up direct routes, manage their DNS records, and learn what they expose |
 | [Autoheal](autoheal.md) | Restart containers whose healthcheck fails |
 | [Terminal UI](tui.md) | See the stacks of a host on one screen, and run holo commands from it |
-| [Backup and restore](backup.md) | Back up a host, make sure that a backup is intact, and restore it on the same host or on a new host |
+| [Backup and restore](backup.md) | Back up a host, check that a backup is intact, and restore it on the same host or on a new host |
 | [Updating holo](updating.md) | Update holo, its plugins, and its template files |
 | [Upgrade notes](upgrade-notes.md) | Move an older host or service to the current version |
 | [Plugins](plugins.md) | Run, install, and publish plugins |

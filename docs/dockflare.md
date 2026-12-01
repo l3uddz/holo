@@ -218,8 +218,8 @@ This token is not the token that you type into the Dockflare setup wizard.
    Access application of its own, whatever Dockflare does. This changes
    access for your other subdomains too. A subdomain without its own
    application now asks for a login. A route with its own application (such
-   as `public-default-bypass`) keeps it. A backstop that already exists must
-   admit only the given emails.
+   as a public route with `public-default-bypass`) keeps it. A backstop that
+   already exists must admit only the given emails.
 3. holo asks to write the route labels into `compose.local.yml` for the
    service and deploy the stack. The labels turn the route on and give
    Dockflare a policy that allows only the given emails, so the file holds
@@ -227,8 +227,9 @@ This token is not the token that you type into the Dockflare setup wizard.
    the file holds no address. Before it deploys, holo reads the resolved
    Compose configuration. It makes sure that the route labels are exact and
    that no other service routes to the UI. It also makes sure that port 5000
-   is published on `127.0.0.1` only. No container of another folder can use
-   the stack Compose project (see [Shared hosts](stacks.md#shared-hosts)).
+   is published on `127.0.0.1` only. It also makes sure that no container of
+   another folder uses the stack Compose project (see
+   [Shared hosts](stacks.md#shared-hosts)).
    If one does, holo names that folder, restores `compose.local.yml`, and
    starts nothing.
 4. holo deploys as `holo docker up` does. It then waits up to 3 minutes
@@ -238,9 +239,9 @@ This token is not the token that you type into the Dockflare setup wizard.
 
 If a step fails after the deployment started, holo stops the Dockflare
 container. Unless something else changed `compose.local.yml` during the run,
-holo restores the old file. Then it reports whether each step succeeded. If
-holo cannot make sure that Dockflare stopped, it says so. In that case, run
-`docker stop dockflare`.
+holo restores the old file. Then it says whether it stopped the container
+and restored the file. If holo cannot confirm that the container stopped,
+it says so. In that case, run `docker stop dockflare`.
 
 You can run the command again safely. It leaves labels that are already set,
 reuses a safe backstop, and runs every check again.

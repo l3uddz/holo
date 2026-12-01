@@ -79,7 +79,7 @@ help.
 | PgUp, PgDn | Scroll the Output pane, from any pane |
 | `r` | Refresh now |
 | Space | Turn the selected service on or off |
-| `c` | Make sure that the selected stack is valid: `holo docker config <stack>` |
+| `c` | Check the selected stack: `holo docker config <stack>` |
 | `u` | Start the selected stack: `holo docker up <stack>` |
 | `d` | Stop the selected stack: `holo docker down <stack>` |
 | `v` | Look for updates: `holo update --check` |

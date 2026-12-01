@@ -15,9 +15,9 @@ the service in the [infra stack](stacks.md#the-infra-stack).
 
 - Caddy (caddy-docker-proxy 2.13.1). It runs as `uid`:`gid`, with a
   read-only filesystem and no capabilities. It publishes TCP 80, TCP 443,
-  and UDP 443 (HTTP/3). It keeps its certificates, its ACME (certificate)
-  account, and its saved configuration in `${HOLO_DATA_DIR}/<name>`, so a
-  backup of `data_dir` covers it. Its admin API is off, unless a
+  and UDP 443 (HTTP/3). It keeps its certificates, its ACME account (the
+  account that gets its certificates), and its saved configuration in
+  `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir` covers it. Its admin API is off, unless a
   `holo.caddy` label turns it on.
 - A Docker socket proxy, on a network of its own. Only Caddy can connect to
   it. It allows only ping, info, events, the container list, and the network
@@ -113,18 +113,18 @@ holo deletes a record only when all of these are true:
 - It is an `A` or `AAAA` record that is not proxied, named
   `<service>.<public_domain>`, and it points at `public_ip`.
 
-holo reads the record again right before deleting it. It keeps the record
-if the comment, name, record type, proxy setting, or `public_ip` changed.
+holo reads the record again right before it deletes it. If its comment or
+name changed, or it no longer meets the last rule above, holo keeps it.
 holo cannot see a change that happens between that read and the delete.
 
 holo never changes a record. It never deletes a record that has no marker,
 has the marker of another stack, or points at another address.
 
 A service with a Compose profile that is not active still counts as direct,
-so its record stays. When holo cannot read every Compose profile in the
-stack, it inspects only services in the active configuration. It deletes
-records only for services that are not direct there, and warns when it
-keeps a record for this reason.
+so its record stays. When holo cannot read the stack with every Compose
+profile, it deletes only the records of services that are in the active
+configuration and are not direct there. It warns when it keeps a record
+for this reason.
 
 ### When holo deletes
 
@@ -165,8 +165,8 @@ the tunnel.
 The Dockflare template runs cloudflared on its own (external mode). In this
 mode, deleting a rule in the UI removes the `CNAME` and the Access
 application. It leaves the route in the tunnel until Dockflare next updates
-the tunnel. Nothing reaches that route once the `CNAME` is gone. To remove
-the route at once, call the Dockflare API:
+the tunnel. Nothing reaches that route once the `CNAME` is gone. The Dockflare
+API also removes the route:
 `POST /api/v2/rules/<hostname>%7C/force-delete`, with the Dockflare master
 API key as a bearer token.
 
@@ -235,9 +235,10 @@ services, a token without DNS permissions logs only at `debug`.
 - If `up` warns that DNS steps ran out of time, the API was slow or there
   are many routes. The first DNS step of `up` runs before the containers
   start and has 10 seconds for all its requests. It reads the zone and
-  existing holo records, checks and creates records for direct routes, and
-  checks each tunnel route. If the step runs out of time, the remaining
-  routes warn, and the next `up` tries them again.
+  the records of holo. Then, for each direct route, it checks the record and
+  creates it if needed. It also checks each tunnel route. If the step runs
+  out of time, the remaining routes warn, and the next `up` tries them
+  again.
 - If `up` logs that `public_ip` or the token is missing, set it. See
   [When holo manages records](#when-holo-manages-records).
 - If `up` warns that a permission is missing, add `Zone: DNS: Edit` to the
