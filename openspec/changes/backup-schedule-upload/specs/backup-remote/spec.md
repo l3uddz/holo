@@ -24,13 +24,25 @@ holo SHALL keep the runs of a host in `<backup_remote>/<host>/<run>`, where `<ho
 
 ### Requirement: Uploaded and healthy runs
 
-A run folder on the remote SHALL count as uploaded only when its `manifest.toml` is there. A run SHALL count as healthy when its manifest marks every archive complete. holo SHALL read the manifest of an uploaded run that is not in `backup_dir` with `rclone cat`.
+A run folder on the remote SHALL count as uploaded only when its `manifest.toml` is there, with the size of the local manifest when the run is in `backup_dir`. A run SHALL count as healthy when its manifest marks every archive complete. holo SHALL read the manifest of an uploaded run that is not in `backup_dir` with `rclone cat`. When it cannot read that manifest, holo SHALL warn, name the run, and count it as not uploaded.
 
 #### Scenario: Folder without a manifest
 
 - **GIVEN** the host folder on the remote holds `20261201T030000Z` with archives but no `manifest.toml`
 - **WHEN** holo lists the remote
 - **THEN** that run counts as not uploaded
+
+#### Scenario: Manifest cut short
+
+- **GIVEN** a local run whose `manifest.toml` on the remote is shorter than the local one
+- **WHEN** `holo backup create` uploads what is missing
+- **THEN** holo uploads the run again and replaces the remote `manifest.toml`
+
+#### Scenario: Unreadable remote manifest
+
+- **GIVEN** a remote run that is not in `backup_dir` and whose `manifest.toml` is not a valid manifest
+- **WHEN** `holo backup create` lists the remote
+- **THEN** holo warns and names the run, still uploads the new run, and never deletes that folder
 
 ### Requirement: Remote window
 
@@ -44,7 +56,7 @@ The remote window SHALL be the newest `backup_keep_remote` healthy runs of the h
 
 ### Requirement: Remote listing
 
-holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
+holo SHALL list the host folder once per command with `rclone lsf -R --format ps`, which gives folders and files with their sizes. When rclone exits with 3 because the folder doesn't exist yet, the list SHALL be empty. A file whose size rclone does not know, such as a Google Doc, SHALL not fail the listing. When the listing fails otherwise, holo SHALL warn, upload nothing, delete no run locally or on the remote, and exit with 1.
 
 #### Scenario: First upload of a host
 
@@ -119,6 +131,16 @@ holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exc
 
 - **WHEN** a signal stops holo during the upload of a run, before the copy of `manifest.toml` has finished on the remote
 - **THEN** holo stops rclone, the run stays not uploaded, holo deletes no run, and exits with 130
+
+### Requirement: Manifest check after the upload
+
+After the copy of `manifest.toml`, holo SHALL list the remote run folder again. When `manifest.toml` is missing there or its size differs from the local one, the upload SHALL fail, and holo SHALL warn and name the run.
+
+#### Scenario: Manifest copy cut short
+
+- **GIVEN** the remote keeps only part of `manifest.toml`
+- **WHEN** holo uploads the run
+- **THEN** holo warns that the remote `manifest.toml` has the wrong size, and the run counts as not uploaded
 
 ### Requirement: Upload output
 

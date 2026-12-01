@@ -48,7 +48,7 @@ holo SHALL write `holo-backup.service` and `holo-backup.timer` in `systemd/user`
 
 ### Requirement: Scheduled command
 
-The service SHALL be `Type=oneshot` and run the absolute path of the running holo binary with `backup create`. It SHALL set the `PATH` that holo had and `HOLO_CONFIG` to the absolute path of the config file holo loaded, quoted and escaped as systemd needs, so that spaces and `%` stay literal. holo SHALL refuse a value with a newline.
+The service SHALL be `Type=oneshot` and run the absolute path of the running holo binary with `backup create`. It SHALL set the `PATH` that holo had and `HOLO_CONFIG` to the absolute path of the config file holo loaded, quoted and escaped as systemd needs, so that spaces and `%` stay literal. holo SHALL refuse a value with a newline, and a holo path with a quote, a backslash or a control character, before it changes any file.
 
 #### Scenario: Service command
 
@@ -70,6 +70,16 @@ The timer SHALL use `Persistent=true` and an `[Install]` section with `WantedBy=
 
 - **WHEN** the user runs `holo backup schedule daily`
 - **THEN** the timer file holds `Persistent=true` and `WantedBy=timers.target`, and holo enables and starts it
+
+### Requirement: Fresh timer state
+
+Between `daemon-reload` and `enable --now`, holo SHALL run `systemctl --user stop holo-backup.timer` and `systemctl --user clean --what=state holo-backup.timer`, so that the time of a run before never makes a new schedule start a backup at once.
+
+#### Scenario: New time earlier than the last run
+
+- **GIVEN** a daily schedule whose last run was at 03:00 today, and the time is now 14:00
+- **WHEN** the user runs `holo backup schedule daily --at 04:00`
+- **THEN** holo clears the stored run, and the next backup starts at 04:00 tomorrow
 
 ### Requirement: User systemd needed
 
@@ -93,7 +103,7 @@ When `loginctl show-user <user> --property=Linger --value` does not print `yes`,
 
 ### Requirement: Turn the schedule off
 
-`holo backup schedule off` SHALL run `systemctl --user disable --now holo-backup.timer`, remove both files, run `systemctl --user daemon-reload`, and log `✓ scheduled backups are off`. It SHALL leave lingering as it is. Without a schedule, it SHALL note `· no backup schedule` and exit with 0.
+`holo backup schedule off` SHALL run `systemctl --user disable --now holo-backup.timer` and `systemctl --user clean --what=state holo-backup.timer`, remove both files, run `systemctl --user daemon-reload`, and log `✓ scheduled backups are off`. It SHALL leave lingering as it is. Without a schedule, it SHALL note `· no backup schedule` and exit with 0.
 
 #### Scenario: Schedule removed
 

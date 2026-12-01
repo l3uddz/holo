@@ -90,13 +90,19 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 
 ### Requirement: Runs that are not on the remote stay
 
-While `backup_remote` is set, local retention SHALL delete a candidate run of this host only when it is uploaded, or when it is outside the remote window. It SHALL keep every other candidate, warn once with their number, and say to run `holo backup upload`. When the remote listing failed, holo SHALL delete no local run. Local retention SHALL never delete a run whose manifest names another host, and SHALL note each such run once.
+While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only when it is uploaded, or when it is outside the remote window. It SHALL keep every other such run, warn once with their number, and say to run `holo backup upload`. When the remote listing failed, holo SHALL delete no local run. Local retention SHALL never delete a run whose manifest names another host, and SHALL note each such run once.
 
 #### Scenario: Upload failed
 
 - **GIVEN** `backup_keep_local` is `2`, `backup_remote` set, and the upload of `20261201T030000Z` failed earlier
 - **WHEN** a later `holo backup create` cannot upload it either
 - **THEN** holo keeps `20261201T030000Z`, and warns that it kept a run that is not on the remote
+
+#### Scenario: Old interrupted run with a remote
+
+- **GIVEN** `backup_keep_local` is `1`, `backup_remote` set, a folder `20261201T030000Z.partial`, and the healthy run `20261202T030000Z`
+- **WHEN** `holo backup create` writes a healthy run
+- **THEN** holo removes the `.partial` folder, because it can never be uploaded, and does not warn about it
 
 #### Scenario: Run of an old host name
 
