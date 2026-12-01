@@ -56,9 +56,13 @@ that a service starts. It has no folder of its own.
 If the terminal is narrower than 100 columns, holo hides the TEMPLATE
 column. If the terminal is narrower than 80 columns, holo hides the ROUTE
 column too.
-The SERVICE column is as wide as the longest service name, when the other
-columns still have room. At 120 columns, the names of the template
-services, such as `autoheal-socket-proxy`, show in full.
+
+When ROUTE is visible, SERVICE and ROUTE share space based on the longest
+text in each column, including the headings. SERVICE gets at least two
+fifths of that space if it needs it. Either column can use space the other
+does not need. When ROUTE is hidden, SERVICE fits the longest name if
+ENABLED and CONTAINER have room. If a name or route is too long for its
+column, holo ends the text with `…`.
 
 The screen reads the files again and asks Docker for the containers every
 three seconds. It also does this after each command, and when you press
