@@ -148,7 +148,7 @@ impl<'a> Helper<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, _ticket) = self.interrupt.spawn(&name, &mut command)?;
+        let (mut child, ticket) = self.interrupt.spawn(&name, &mut command)?;
         let stdout = child
             .stdout
             .take()
@@ -164,7 +164,7 @@ impl<'a> Helper<'a> {
                 }
                 result
             });
-            let output = child.wait_with_output();
+            let output = ticket.wait_with_output(child);
             let received = writer
                 .join()
                 .map_err(|_| anyhow::anyhow!("archive writer failed"))??;
@@ -215,8 +215,8 @@ impl<'a> Helper<'a> {
 
     fn run_restore_helper(&self, name: &str, command: &mut Command, operation: &str) -> Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let (child, _ticket) = self.interrupt.spawn(name, command)?;
-        let output = child.wait_with_output()?;
+        let (child, ticket) = self.interrupt.spawn(name, command)?;
+        let output = ticket.wait_with_output(child)?;
         self.interrupt.check()?;
         require_success(&output, operation)
     }

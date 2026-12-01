@@ -52,6 +52,7 @@ case "$1" in
     if [ "$FAKE_START_FAIL" = "$2" ]; then echo 'test start failure' >&2; exit 1; fi
     ;;
   kill)
+    if [ "$FAKE_KILL_FAIL" = 1 ]; then exit 1; fi
     if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
     ;;
   image) test -f "$FAKE_ROOT/image" ;;
@@ -686,6 +687,7 @@ fn signals_kill_the_helper_and_restart_the_containers() {
         let mut child = fx
             .create()
             .env("FAKE_HANG", "1")
+            .env("FAKE_KILL_FAIL", if signal == "-HUP" { "1" } else { "0" })
             .stdout(std::process::Stdio::null())
             .stderr(writer)
             .spawn()
