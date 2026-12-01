@@ -21,6 +21,8 @@ use crate::release::Version;
 /// The record of an installed plugin.
 pub(crate) const RECORD: &str = "release.toml";
 
+pub(crate) const NO_PLUGINS: &str = "no plugins are installed";
+
 /// The largest record holo reads.
 const RECORD_LIMIT: u64 = 4096;
 
