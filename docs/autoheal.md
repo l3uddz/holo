@@ -1,10 +1,16 @@
 # Autoheal
 
-### Autoheal: `holo docker new --template autoheal`
+This page helps you restart containers whose healthcheck fails, with the
+autoheal template.
 
-Docker restarts a container when it exits, but not when its healthcheck
-says `unhealthy`. [autoheal](https://github.com/willfarrell/docker-autoheal)
-does that, for containers that carry its label.
+A healthcheck is a command that Docker runs in a container at fixed times.
+When it fails a set number of times in a row, Docker marks the container
+`unhealthy`.
+Docker restarts a container when it exits, but not when it is `unhealthy`.
+[autoheal](https://github.com/willfarrell/docker-autoheal) restarts it, for
+containers that carry its label.
+
+## Set up autoheal
 
 ```sh
 holo docker new autoheal --template autoheal
@@ -12,34 +18,63 @@ holo config set autoheal_label autoheal
 holo docker up
 ```
 
-- **The label.** While `autoheal_label` is set, holo gives every service of
-  every stack the label `<autoheal_label>: "true"` when it deploys. Setting,
-  unsetting or renaming the preference changes every service, so the next
-  `holo docker up` of each stack recreates its containers. The autoheal
-  service needs the preference, so disable it with `holo docker disable
-  autoheal` before you unset it.
-- **Opting out.** A service that sets the label itself keeps its own value:
-  `holo docker override web --label autoheal=false`. For a helper service of
-  a template, name it:
-  `holo docker override dockflare --compose-service dockflare-redis --label autoheal=false`.
-- **Only containers with a healthcheck** are ever restarted. holo does not
-  check which services have one. The built-in templates have them; see
-  below. For your own services, add a `healthcheck` to their `compose.yml`.
-- **The template** runs autoheal as `65534:65534`, read-only and without
-  capabilities. It reaches Docker only through a socket proxy that allows
-  two calls: the container list and a restart. So it can restart any
-  container on the host, but read or change nothing else. Both sit on an
-  internal network with no way out, so webhook notifications need a network
-  of your own in `compose.local.yml`.
-- autoheal publishes no versioned image, so the template pins `latest` by
-  its digest, and a template update moves it. Version 2 of the template
-  gives the socket proxy a healthcheck.
+holo puts the service in the [infra stack](stacks.md#the-infra-stack).
+`holo docker up` without a stack name deploys every stack, so that every
+service gets the label.
 
-#### Healthchecks of the templates
+## The label
 
-Each check runs every 30 seconds and may take 10. Three failures in a row
-make a container `unhealthy`, and failures in the first 60 seconds after a
-start don't count.
+While `autoheal_label` is set, holo gives every service of every stack the
+label `<autoheal_label>: "true"` when it deploys.
+
+A change of the preference changes every service: set, unset or rename it.
+So the next `holo docker up` of each stack recreates its containers.
+
+The autoheal service needs the preference. So disable the service before you
+unset the preference:
+
+```sh
+holo docker disable autoheal
+holo config unset autoheal_label
+```
+
+## Leave a service out
+
+A service that sets the label itself keeps its own value:
+
+```sh
+holo docker override web --label autoheal=false
+```
+
+For a helper service of a template, name it with `--compose-service`:
+
+```sh
+holo docker override dockflare --compose-service dockflare-redis --label autoheal=false
+```
+
+## Only containers with a healthcheck
+
+autoheal restarts only containers that have a healthcheck. holo does not
+look at which services have one. The built-in templates have them. See
+[Healthchecks of the templates](#healthchecks-of-the-templates). For your
+own services, add a `healthcheck` to their `compose.yml`.
+
+## What the template runs
+
+- autoheal runs as `65534:65534`, read-only and without capabilities.
+- autoheal reaches Docker only through a socket proxy that allows two calls:
+  the container list and a restart. So it can restart any container on the
+  host, but it can read or change nothing else.
+- Both containers are on an internal network with no way out. So webhook
+  notifications need a network of your own in `compose.local.yml`.
+- autoheal publishes no versioned image. So the template fixes `latest` by
+  its digest, and an update of the template moves that digest.
+
+## Healthchecks of the templates
+
+Each check runs every 30 seconds and can take 10 seconds. Three failures in
+a row make a container `unhealthy`. Failures in the first 60 seconds after a
+start do not count.
 
 | Service | Healthy when |
 | --- | --- |
@@ -49,5 +84,21 @@ start don't count.
 | each `<name>-socket-proxy` | the proxy can open the Docker socket (its own `/healthcheck`, against `127.0.0.1:55555` inside the container) |
 | Caddy | no check: its image holds only `caddy`, and its admin API is off, so nothing can ask it |
 
-The extra addresses listen inside their own container only. The proxies'
-allow-lists don't change.
+The extra addresses listen inside their own container only. The allow-lists
+of the proxies do not change.
+
+## If something goes wrong
+
+- If a container is `unhealthy` but autoheal does not restart it, make sure
+  that the container has the label. Run
+  `docker inspect --format '{{json .Config.Labels}}' <container>`, and look
+  for `<autoheal_label>`. If it is missing, run `holo docker up` for its
+  stack.
+- If a container restarts again and again, its healthcheck fails while the
+  service works. Leave the service out, as in
+  [Leave a service out](#leave-a-service-out), and fix its healthcheck.
+- If Compose stops with `run holo config set autoheal_label autoheal`, the
+  autoheal service needs the preference. Set it, or disable the service.
+- If Compose stops with `run holo config set docker_gid <gid>`, holo could
+  not detect the group of the Docker socket. See
+  [Configuration](configuration.md#the-gid-of-the-docker-socket).
