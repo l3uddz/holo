@@ -1,0 +1,427 @@
+//! Read-only stack, service, template and container facts for the terminal UI.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+
+use anyhow::Context as _;
+use holo_config::Config;
+
+use crate::exec::Cmd;
+use crate::managed::{self, Action};
+use crate::stack::Service;
+use crate::target::{self, Order, Selected};
+
+/// How to register the first stack.
+pub const EMPTY_HINT: &str = target::NO_STACKS;
+
+/// A snapshot of all registered stacks.
+#[derive(Debug, Default)]
+pub struct Overview {
+    /// Stacks in the order of `holo docker ls`.
+    pub stacks: Vec<StackOverview>,
+    /// Whether the Docker query succeeded.
+    pub docker_available: bool,
+}
+
+/// A registered stack, including one whose directory cannot be read.
+#[derive(Debug)]
+pub struct StackOverview {
+    /// The name in the registry.
+    pub name: String,
+    /// The registered directory.
+    pub path: PathBuf,
+    /// Whether the stack is enabled.
+    pub enabled: bool,
+    /// Why the stack files could not be read.
+    pub issue: Option<StackIssue>,
+    /// Directory and Compose service rows in name order.
+    pub rows: Vec<ServiceRow>,
+}
+
+/// An error with a registered stack's directory.
+#[derive(Debug)]
+pub enum StackIssue {
+    /// The path does not exist.
+    Missing(String),
+    /// The directory or its services could not be read.
+    Unreadable(String),
+}
+
+/// One service directory or a Compose service with containers only.
+#[derive(Debug)]
+pub struct ServiceRow {
+    /// The service directory or Compose service name.
+    pub name: String,
+    /// File facts, absent on a container-only row.
+    pub directory: Option<Directory>,
+    /// State of the containers of this Compose service.
+    pub containers: Option<Containers>,
+}
+
+/// Facts from a service directory.
+#[derive(Debug)]
+pub struct Directory {
+    /// Whether the directory has no disabled marker.
+    pub enabled: bool,
+    /// Whether a local Compose override exists.
+    pub local: bool,
+    /// Managed template details, when recognised by its header.
+    pub template: Option<Template>,
+}
+
+/// Facts from a managed template file.
+#[derive(Debug)]
+pub struct Template {
+    /// The template recorded in the header.
+    pub name: String,
+    /// The version recorded in the header.
+    pub version: u32,
+    /// A newer version that can replace this file without force.
+    pub update: Option<u32>,
+    /// Whether the file body differs from its recorded checksum.
+    pub edited: bool,
+}
+
+/// Summary of all containers of a Compose service.
+#[derive(Debug, Clone)]
+pub struct Containers {
+    /// The worst state of these containers.
+    pub state: ContainerState,
+    /// Number of containers in the running state, including unhealthy ones.
+    pub running: usize,
+    /// Total number of containers in every state.
+    pub total: usize,
+    /// Ingress data from a container with a hostname.
+    pub route: Option<Route>,
+}
+
+/// The ingress labels of a container with a route.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// The ingress kind.
+    pub kind: String,
+    /// The hostname of the route.
+    pub hostname: String,
+}
+
+/// Container state, in increasing order of severity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ContainerState {
+    /// Running and healthy.
+    Healthy,
+    /// Running without a reported health check.
+    Running,
+    /// The health check is starting.
+    Starting,
+    /// Created and never started.
+    Created,
+    /// Paused.
+    Paused,
+    /// Exited.
+    Exited,
+    /// Restarting.
+    Restarting,
+    /// Docker reported another state.
+    Unknown,
+    /// Running and unhealthy.
+    Unhealthy,
+}
+
+const FORMAT: &str = r#"{{.Label "holo.stack"}}{{"\t"}}{{.Label "com.docker.compose.service"}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}{{"\t"}}{{.Label "holo.ingress"}}{{"\t"}}{{.Label "holo.ingress.hostname"}}"#;
+
+type Services = BTreeMap<String, Containers>;
+type Projects = BTreeMap<String, Services>;
+
+/// Reads registered stacks and runs one host-wide Docker query. Errors are
+/// part of the snapshot so that the caller can still show the available facts.
+#[must_use]
+pub fn overview(config: &Config) -> Overview {
+    let ps = Cmd::new(
+        "docker",
+        [
+            "ps",
+            "-a",
+            "--filter",
+            "label=holo.managed=true",
+            "--format",
+            FORMAT,
+        ],
+    )
+    .envs(&config.exports())
+    .output(Path::new("."));
+    let projects = ps.as_deref().map_or_default(parse);
+    Overview {
+        stacks: target::select(config, &[], Order::InfraFirst)
+            .unwrap_or_default()
+            .iter()
+            .map(|stack| read_stack(stack, &projects))
+            .collect(),
+        docker_available: ps.is_ok(),
+    }
+}
+
+fn read_stack(selected: &Selected, projects: &Projects) -> StackOverview {
+    let path = selected.path();
+    let (services, issue) = match read_services(selected) {
+        Ok(services) => (services, None),
+        Err(issue) => (Vec::new(), Some(issue)),
+    };
+    let containers = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| projects.get(name));
+    StackOverview {
+        name: selected.name.clone(),
+        path: path.to_owned(),
+        enabled: selected.is_enabled(),
+        issue,
+        rows: join(services, containers),
+    }
+}
+
+fn read_services(selected: &Selected) -> Result<Vec<Service>, StackIssue> {
+    let path = selected.path();
+    match fs::metadata(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Err(StackIssue::Missing(format!(
+                "{} is missing",
+                path.display()
+            )));
+        }
+        meta => {
+            meta.with_context(|| format!("cannot read {}", path.display()))
+                .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
+        }
+    }
+    selected
+        .open()
+        .and_then(|stack| stack.services_strictly())
+        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))
+}
+
+fn join(services: Vec<Service>, containers: Option<&Services>) -> Vec<ServiceRow> {
+    let mut rows = BTreeMap::new();
+    for service in services {
+        let name = service.id();
+        rows.insert(
+            name,
+            (
+                Some(Directory {
+                    enabled: service.is_enabled(),
+                    local: service.local_path().is_some(),
+                    template: template(&service),
+                }),
+                None,
+            ),
+        );
+    }
+    if let Some(containers) = containers {
+        for (name, summary) in containers {
+            rows.entry(name.clone()).or_default().1 = Some(summary.clone());
+        }
+    }
+    rows.into_iter()
+        .map(|(name, (directory, containers))| ServiceRow {
+            name,
+            directory,
+            containers,
+        })
+        .collect()
+}
+
+fn template(service: &Service) -> Option<Template> {
+    let file = managed::inspect(service.dir()).ok()??;
+    let update = match managed::plan(&file.header, file.edited) {
+        Action::Update { to, .. } => Some(to),
+        _ => None,
+    };
+    Some(Template {
+        name: file.header.template,
+        version: file.header.version,
+        update,
+        edited: file.edited,
+    })
+}
+
+fn parse(output: &str) -> Projects {
+    let mut projects = Projects::new();
+    for line in output.lines() {
+        let mut fields = line.splitn(6, '\t');
+        let (Some(project), Some(service), Some(state), Some(status), Some(kind), Some(hostname)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            continue;
+        };
+        if project.is_empty() || service.is_empty() || hostname.contains('\t') {
+            continue;
+        }
+        let state_label = container_state(state, status);
+        let route = (!hostname.is_empty()).then(|| Route {
+            kind: kind.to_owned(),
+            hostname: hostname.to_owned(),
+        });
+        projects
+            .entry(project.to_owned())
+            .or_default()
+            .entry(service.to_owned())
+            .and_modify(|summary| {
+                summary.state = summary.state.max(state_label);
+                summary.running += usize::from(state == "running");
+                summary.total += 1;
+                if summary.route.is_none() {
+                    summary.route.clone_from(&route);
+                }
+            })
+            .or_insert(Containers {
+                state: state_label,
+                running: usize::from(state == "running"),
+                total: 1,
+                route,
+            });
+    }
+    projects
+}
+
+fn container_state(state: &str, status: &str) -> ContainerState {
+    use ContainerState::{
+        Created, Exited, Healthy, Paused, Restarting, Running, Starting, Unhealthy, Unknown,
+    };
+    match state {
+        "running" if status.contains("(unhealthy)") => Unhealthy,
+        "running" if status.contains("(health: starting)") => Starting,
+        "running" if status.contains("(healthy)") => Healthy,
+        "running" => Running,
+        "restarting" => Restarting,
+        "exited" => Exited,
+        "created" => Created,
+        "paused" => Paused,
+        _ => Unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scaffold::Template as Builtin;
+    use tempfile::TempDir;
+
+    #[test]
+    fn parses_only_fixed_fields_and_keeps_the_worst_replica_state() {
+        let projects = parse(concat!(
+            "media\tplex\trunning\tUp (healthy)\tdirect\tplex.example.com\n",
+            "media\tplex\texited\tExited (1)\t\t\n",
+            "media\tplex\trunning\tUp (unhealthy)\t\t\n",
+            "media\tstarting\trunning\tUp (health: starting)\tprivate\t\n",
+            "media\tbad\n",
+            "media\textra\trunning\tUp\t\t\tmore\n",
+            "media\t\trunning\tUp\t\t\n",
+        ));
+        let media = &projects["media"];
+        let plex = &media["plex"];
+        assert_eq!(plex.state, ContainerState::Unhealthy);
+        assert_eq!((plex.running, plex.total), (2, 3));
+        assert_eq!(
+            plex.route,
+            Some(Route {
+                kind: "direct".into(),
+                hostname: "plex.example.com".into()
+            })
+        );
+        assert_eq!(media["starting"].state, ContainerState::Starting);
+        assert_eq!(media["starting"].route, None);
+        assert_eq!(media.len(), 2);
+    }
+
+    #[test]
+    fn joins_by_directory_name_and_keeps_sorted_helper_rows() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("media");
+        let svc = root.join("plex");
+        fs::create_dir_all(&svc).unwrap();
+        fs::write(svc.join("compose.yml"), "").unwrap();
+        let stack = registered(&tmp, "apps", &root);
+        let projects = parse(concat!(
+            "media\tplex\trunning\tUp (healthy)\t\t\n",
+            "media\ta-helper\texited\tExited (1)\t\t\n",
+            "apps\tnot-this-project\tcreated\tCreated\t\t\n",
+        ));
+        let stack = read_stack(&stack, &projects);
+        let [helper, plex] = stack.rows.as_slice() else {
+            panic!("expected exactly two rows");
+        };
+        assert_eq!(helper.name, "a-helper");
+        assert!(helper.directory.is_none());
+        assert_eq!(plex.name, "plex");
+        assert_eq!(
+            plex.containers.as_ref().unwrap().state,
+            ContainerState::Healthy
+        );
+    }
+
+    #[test]
+    fn reads_disabled_markers_local_override_and_managed_header_without_writes() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("infra");
+        let svc = root.join("caddy");
+        fs::create_dir_all(&svc).unwrap();
+        let compose = svc.join("compose.yml");
+        let current = Builtin::Caddy.version();
+        let older = current - 1;
+        let managed = managed::managed(Builtin::Caddy, "caddy").replacen(
+            &format!("version={current}"),
+            &format!("version={older}"),
+            1,
+        );
+        fs::write(&compose, &managed).unwrap();
+        fs::write(root.join(".disabled"), "").unwrap();
+        fs::write(svc.join(".disabled"), "").unwrap();
+        fs::write(svc.join("compose.local.yml"), "").unwrap();
+        let selected = registered(&tmp, "infra", &root);
+        let view = read_stack(&selected, &Projects::new());
+        assert!(!view.enabled);
+        let directory = view.rows[0].directory.as_ref().unwrap();
+        assert_eq!((directory.enabled, directory.local), (false, true));
+        let template = directory.template.as_ref().unwrap();
+        assert_eq!((template.name.as_str(), template.version), ("caddy", older));
+        assert_eq!((template.update, template.edited), (Some(current), false));
+        assert_eq!(fs::read_to_string(&compose).unwrap(), managed);
+        assert!(!root.join("compose.auto.yml").exists());
+
+        fs::write(&compose, format!("{managed}\n# edited\n")).unwrap();
+        let view = read_stack(&selected, &Projects::new());
+        let template = view.rows[0]
+            .directory
+            .as_ref()
+            .unwrap()
+            .template
+            .as_ref()
+            .unwrap();
+        assert_eq!((template.update, template.edited), (None, true));
+    }
+
+    #[test]
+    fn preserves_a_missing_registration() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("gone");
+        let stack = read_stack(&registered(&tmp, "media", &root), &Projects::new());
+        assert_eq!(stack.name, "media");
+        assert_eq!(stack.path, root);
+        assert!(matches!(stack.issue, Some(StackIssue::Missing(_))));
+        assert!(stack.rows.is_empty());
+    }
+
+    fn registered(tmp: &TempDir, name: &str, path: &Path) -> Selected {
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack(name, path).unwrap();
+        target::select(&config, &[], Order::InfraFirst)
+            .unwrap()
+            .remove(0)
+    }
+}
