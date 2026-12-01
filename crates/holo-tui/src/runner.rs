@@ -2,11 +2,11 @@ use std::io::{self, BufRead as _, BufReader, PipeReader};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver, SyncSender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
+use rustix::fs::{OFlags, fcntl_setfl};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process_group};
 
@@ -18,9 +18,10 @@ const EXIT_POLL: Duration = Duration::from_millis(20);
 
 pub(crate) struct Runner {
     child: Child,
-    lines: Receiver<io::Result<String>>,
+    output: BufReader<PipeReader>,
+    pending: Vec<u8>,
     exited: Option<ExitStatus>,
-    /// The output pipe closed, so no process of the group holds it any more.
+    /// The pane has finished reading the output pipe.
     drained: bool,
     interrupted: bool,
     /// Docker deployment commands stop their own subprocess groups.
@@ -37,6 +38,7 @@ pub(crate) enum Outcome {
 impl Runner {
     pub(crate) fn start(program: &Path, args: &[String]) -> Result<Self> {
         let (read, write) = io::pipe().context("failed to create a command output pipe")?;
+        fcntl_setfl(&read, OFlags::NONBLOCK).context("failed to set up command output reads")?;
         let mut command = Command::new(program);
         command
             .args(args)
@@ -49,17 +51,13 @@ impl Runner {
             .stderr(write)
             .process_group(0);
 
-        let (send, lines) = mpsc::sync_channel(BATCH_SIZE);
-        thread::Builder::new()
-            .name("holo-tui-output".into())
-            .spawn(move || read_lines(read, &send))
-            .context("failed to start the command output thread")?;
         let child = command
             .spawn()
             .context("failed to start the holo command")?;
         Ok(Self {
             child,
-            lines,
+            output: BufReader::new(read),
+            pending: Vec::new(),
             exited: None,
             drained: false,
             interrupted: false,
@@ -72,29 +70,73 @@ impl Runner {
     }
 
     pub(crate) fn poll(&mut self, mut line: impl FnMut(String)) -> Result<Option<Outcome>> {
+        if self.docker_deployment {
+            self.reap()?;
+        }
+        if !self.drained {
+            self.poll_output(&mut line)
+                .context("failed to read the holo command output")?;
+        }
+        if self.drained && !self.docker_deployment {
+            // Other commands may still need their group signalled until EOF.
+            self.reap()?;
+        }
+        Ok(self.outcome())
+    }
+
+    fn reap(&mut self) -> Result<()> {
         if self.exited.is_none() {
             self.exited = self
                 .child
                 .try_wait()
                 .context("failed to wait for the holo command")?;
         }
+        Ok(())
+    }
+
+    fn poll_output(&mut self, line: &mut impl FnMut(String)) -> io::Result<()> {
         for _ in 0..BATCH_SIZE {
-            match self.lines.try_recv() {
-                Ok(text) => line(text.context("failed to read the holo command output")?),
-                Err(TryRecvError::Empty) => return Ok(None),
-                Err(TryRecvError::Disconnected) => {
-                    self.drained = true;
-                    return Ok(self.outcome());
+            let chunk = match self.output.fill_buf() {
+                Ok(chunk) => chunk,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock && self.exited.is_none() => {
+                    return Ok(());
                 }
+                // A descendant may still hold the pipe after deployment ends.
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => &[],
+                Err(err) => return Err(err),
+            };
+            if chunk.is_empty() {
+                self.drained = true;
+                if !self.pending.is_empty() {
+                    line(String::from_utf8_lossy(&self.pending).into_owned());
+                }
+                return Ok(());
             }
+            let consumed = if let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
+                self.pending.extend_from_slice(&chunk[..end]);
+                let bytes = self.pending.strip_suffix(b"\r").unwrap_or(&self.pending);
+                line(String::from_utf8_lossy(bytes).into_owned());
+                self.pending.clear();
+                end + 1
+            } else {
+                self.pending.extend_from_slice(chunk);
+                chunk.len()
+            };
+            self.output.consume(consumed);
         }
-        Ok(None)
+        Ok(())
     }
 
     /// Sends SIGINT first. Docker deployment commands need a second
     /// catchable signal so they can kill the Docker group before exiting.
     pub(crate) fn interrupt(&mut self) -> Result<()> {
-        if self.finished() {
+        if self.docker_deployment {
+            self.reap()?;
+        }
+        if self.exited.is_some() {
+            // Stop reading if a descendant is still writing after the command exited.
+            self.drained = true;
             return Ok(());
         }
         let signal = match (self.interrupted, self.docker_deployment) {
@@ -123,12 +165,8 @@ impl Runner {
         }
     }
 
-    fn finished(&self) -> bool {
-        self.exited.is_some() && (self.drained || self.docker_deployment)
-    }
-
     fn outcome(&self) -> Option<Outcome> {
-        let status = self.exited?;
+        let status = self.exited.filter(|_| self.drained)?;
         Some(
             if self.interrupted || status.signal() == Some(Signal::INT.as_raw()) {
                 Outcome::Interrupted
@@ -147,7 +185,7 @@ impl Runner {
 
 impl Drop for Runner {
     fn drop(&mut self) {
-        if self.finished() {
+        if self.exited.is_some() {
             return;
         }
         let group = Pid::from_child(&self.child);
@@ -163,33 +201,6 @@ impl Drop for Runner {
         let stopped = kill_process_group(group, Signal::KILL);
         if matches!(stopped, Ok(()) | Err(Errno::SRCH)) || self.child.kill().is_ok() {
             let _ = self.child.wait();
-        }
-    }
-}
-
-fn read_lines(read: PipeReader, send: &SyncSender<io::Result<String>>) {
-    let mut reader = BufReader::new(read);
-    let mut buffer = Vec::new();
-    loop {
-        buffer.clear();
-        match reader.read_until(b'\n', &mut buffer) {
-            Ok(0) => break,
-            Ok(_) => {
-                let bytes = buffer
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| buffer.strip_suffix(b"\n"))
-                    .unwrap_or(&buffer);
-                if send
-                    .send(Ok(String::from_utf8_lossy(bytes).into_owned()))
-                    .is_err()
-                {
-                    break;
-                }
-            }
-            Err(err) => {
-                let _ = send.send(Err(err));
-                break;
-            }
         }
     }
 }
@@ -219,6 +230,44 @@ mod tests {
     }
 
     #[test]
+    fn deployment_finishes_when_a_descendant_keeps_output_open() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "(while [ -d \"$1\" ]; do sleep 0.02; done) & printf 'before exit'; exit 7",
+            &[tmp.path().to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        runner.docker_deployment = true;
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Failed(7));
+        assert_eq!(lines, ["before exit"]);
+    }
+
+    #[test]
+    fn interrupt_keeps_the_exit_status_when_deployment_output_is_still_pending() {
+        use rustix::process::{WaitId, WaitIdOptions, waitid};
+
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "i=0; while [ \"$i\" -lt \"$1\" ]; do echo x; i=$((i + 1)); done; exit 7",
+            &[(BATCH_SIZE + 1).to_string()],
+        )
+        .unwrap();
+        runner.docker_deployment = true;
+        // Wait for the shell to exit without reaping it or draining its output.
+        waitid(
+            WaitId::Pid(Pid::from_child(&runner.child)),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        )
+        .unwrap();
+        assert_eq!(runner.poll(|_| {}).unwrap(), None);
+        runner.interrupt().unwrap();
+        assert_eq!(runner.poll(|_| {}).unwrap(), Some(Outcome::Failed(7)));
+    }
+
+    #[test]
     fn interrupts_the_process_group_and_drains_its_last_line() {
         let tmp = TempDir::new().unwrap();
         let mut runner = start(
@@ -227,10 +276,7 @@ mod tests {
             &[],
         )
         .unwrap();
-        assert_eq!(
-            runner.lines.recv_timeout(TIMEOUT).unwrap().unwrap(),
-            "ready"
-        );
+        wait_for_ready(&mut runner);
         runner.interrupt().unwrap();
         let mut lines = Vec::new();
         assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
@@ -242,10 +288,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let mut runner =
             start(&tmp, "trap '' INT\nsh -c 'echo ready; exec sleep 30'", &[]).unwrap();
-        assert_eq!(
-            runner.lines.recv_timeout(TIMEOUT).unwrap().unwrap(),
-            "ready"
-        );
+        wait_for_ready(&mut runner);
         runner.interrupt().unwrap();
         runner.interrupt().unwrap();
         let mut lines = Vec::new();
@@ -269,6 +312,19 @@ mod tests {
                 return outcome;
             }
             assert!(start.elapsed() < TIMEOUT, "command did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn wait_for_ready(runner: &mut Runner) {
+        let start = Instant::now();
+        loop {
+            let mut ready = false;
+            assert_eq!(runner.poll(|line| ready |= line == "ready").unwrap(), None);
+            if ready {
+                return;
+            }
+            assert!(start.elapsed() < TIMEOUT, "command did not become ready");
             thread::sleep(Duration::from_millis(5));
         }
     }

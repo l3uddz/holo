@@ -135,6 +135,12 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 - **AND** for `holo docker up`, `down` or `config`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
 - **AND** for other actions the screen sends SIGKILL to the action's process group
 
+#### Scenario: A deployment exits while another process holds its output pipe
+
+- **WHEN** `holo docker up`, `down` or `config` exits while another process keeps its output pipe open
+- **THEN** the pane shows the final status once it reads the available output
+- **AND** if output keeps coming, Ctrl-C stops reading and shows the final status
+
 #### Scenario: Leave the screen
 
 - **WHEN** no action runs
