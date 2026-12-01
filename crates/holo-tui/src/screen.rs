@@ -420,7 +420,7 @@ fn text_width(text: &str) -> usize {
         .sum()
 }
 
-fn fit_cell(text: &str, width: u16) -> String {
+pub(crate) fn fit_cell(text: &str, width: u16) -> String {
     if text_width(text) <= usize::from(width) {
         return text.to_owned();
     }
@@ -1055,6 +1055,131 @@ mod tests {
             send(&mut app, KeyCode::Enter);
             assert_form_scrolls(&mut app, width, height);
         }
+    }
+
+    #[test]
+    fn filter_cursor_follows_wide_text_and_stays_inside_the_popup() {
+        let mut app = example();
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        send(&mut app, KeyCode::Char(':'));
+        assert_cursor(&mut terminal, &mut app, (10, 2));
+        for ch in "a界".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_cursor(&mut terminal, &mut app, (13, 2));
+        send(&mut app, KeyCode::Backspace);
+        assert_cursor(&mut terminal, &mut app, (11, 2));
+
+        for ch in std::iter::repeat_n('x', 48).chain(['界']) {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_cursor(&mut terminal, &mut app, (57, 2));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(55, 2)].symbol(), "界");
+        assert_eq!(buffer[(57, 2)].symbol(), " ");
+        assert!(screen_text(buffer).contains(&format!("Filter: {}界", "x".repeat(45))));
+
+        send(&mut app, KeyCode::Esc);
+        assert_cursor_hidden(&mut terminal, &mut app);
+    }
+
+    #[test]
+    fn form_cursor_marks_the_input_in_a_scrolled_form_with_a_wrapped_preview() {
+        let mut app = example();
+        open_restore_form(&mut app);
+        let form = app.form.as_mut().unwrap();
+        form.fields[0].default = "latest".into();
+        // Put the second text field below the initial viewport.
+        let addresses = form.fields.remove(1);
+        form.fields.push(addresses);
+        let last = form.fields.len() - 1;
+
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        assert_cursor(&mut terminal, &mut app, (8, 5));
+        assert_eq!(terminal.backend().buffer()[(8, 5)].symbol(), "l");
+        for _ in 0..last {
+            send(&mut app, KeyCode::Tab);
+        }
+        assert_cursor(&mut terminal, &mut app, (13, 8));
+        for ch in "a界".chars() {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_cursor(&mut terminal, &mut app, (16, 8));
+
+        for ch in std::iter::repeat_n('x', 50).chain(['界']) {
+            send(&mut app, KeyCode::Char(ch));
+        }
+        assert_cursor(&mut terminal, &mut app, (57, 8));
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(55, 8)].symbol(), "界");
+        assert_eq!(buffer[(57, 8)].symbol(), " ");
+        assert!(screen_text(buffer).contains(&format!("addresses  {}界", "x".repeat(42))));
+        assert_eq!(buffer[(2, 11)].symbol(), "a", "the preview wraps");
+
+        send(&mut app, KeyCode::Esc);
+        assert_cursor(&mut terminal, &mut app, (13, 2));
+    }
+
+    #[test]
+    fn non_text_controls_and_other_screens_hide_the_cursor() {
+        let mut app = example();
+        let mut terminal = Terminal::new(TestBackend::new(60, 16)).unwrap();
+        open_restore_form(&mut app);
+
+        // Use the restore form's toggle and counts and add a choice control.
+        let form = app.form.as_mut().unwrap();
+        form.fields[1].value = crate::form::FieldValue::Choice {
+            choices: vec!["example".into()],
+            index: 1,
+        };
+        let last = form.fields.len() - 1;
+        assert_cursor(&mut terminal, &mut app, (8, 5));
+        for _ in 0..last {
+            send(&mut app, KeyCode::Down);
+            assert_cursor_hidden(&mut terminal, &mut app);
+        }
+
+        send(&mut app, KeyCode::Esc);
+        assert_cursor(&mut terminal, &mut app, (13, 2));
+        terminal.backend_mut().resize(59, 16);
+        assert_cursor_hidden(&mut terminal, &mut app);
+        terminal.backend_mut().resize(60, 16);
+        assert_cursor(&mut terminal, &mut app, (13, 2));
+        send(&mut app, KeyCode::Esc);
+        assert_cursor_hidden(&mut terminal, &mut app);
+        for (key, dialog) in [
+            (KeyCode::Char('?'), "Help · holo"),
+            (KeyCode::Char('u'), "Run command?"),
+            (KeyCode::Enter, "More commands…"),
+        ] {
+            send(&mut app, key);
+            assert_cursor_hidden(&mut terminal, &mut app);
+            assert!(screen_text(terminal.backend().buffer()).contains(dialog));
+            send(&mut app, KeyCode::Esc);
+        }
+    }
+
+    fn open_restore_form(app: &mut App) {
+        send(app, KeyCode::Char(':'));
+        for ch in "rst".chars() {
+            send(app, KeyCode::Char(ch));
+        }
+        send(app, KeyCode::Enter);
+    }
+
+    fn assert_cursor(terminal: &mut Terminal<TestBackend>, app: &mut App, position: (u16, u16)) {
+        terminal
+            .draw(|frame| draw(frame, app, Theme::plain()))
+            .unwrap();
+        assert!(terminal.backend().cursor_visible());
+        terminal.backend_mut().assert_cursor_position(position);
+    }
+
+    fn assert_cursor_hidden(terminal: &mut Terminal<TestBackend>, app: &mut App) {
+        terminal
+            .draw(|frame| draw(frame, app, Theme::plain()))
+            .unwrap();
+        assert!(!terminal.backend().cursor_visible());
     }
 
     #[test]

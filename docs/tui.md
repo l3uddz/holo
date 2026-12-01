@@ -146,6 +146,9 @@ summary. It also holds `run a plugin`.
 Press Esc or Ctrl-C to go back from the form to the list. Press either
 key again to close the list.
 
+The cursor shows where the next character goes in the filter or selected
+text field. If the text is too wide, the input scrolls to show its end.
+
 ### The form
 
 The form shows the command usage, one field for each argument and flag, and

@@ -2,7 +2,7 @@
 
 ## 1. Show the cursor
 
-- [ ] 1.1 Commit as `fix(tui): show the cursor in the focused text field`.
+- [x] 1.1 Commit as `fix(tui): show the cursor in the focused text field`.
   Draw the cursor in the filter and selected text fields. Add Ratatui
   backend tests for typing, clipping, scrolling, and leaving text input.
   Describe the cursor in the TUI guide.
