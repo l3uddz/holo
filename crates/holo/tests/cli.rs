@@ -1048,11 +1048,21 @@ fn generation_removes_the_former_compose_files() {
         for file in LEGACY_GENERATED {
             fx.write(file, "# old\n");
         }
-        fx.holo().args(["docker", command]).assert().success();
+        let out = fx.holo().args(["docker", command]).assert().success();
+        let stderr = String::from_utf8_lossy(&out.get_output().stderr).into_owned();
         for file in LEGACY_GENERATED {
             assert!(!fx.path(file).exists(), "{command}: {file}");
+            let name = file.trim_start_matches("stack/");
+            let line = format!("removed {name}: holo now writes .{name}");
+            assert_eq!(stderr.matches(&line).count(), 1, "{command}: {stderr}");
         }
         assert!(fx.path(GENERATED[0]).is_file(), "{command}");
+        // With nothing left to migrate, the next run says nothing about it.
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("holo now writes").not());
     }
 }
 
@@ -1110,9 +1120,10 @@ fn a_refused_up_or_down_restores_the_former_generated_files() {
             .args(["docker", command])
             .assert()
             .failure()
-            .stderr(predicate::str::contains(
-                "also use the Compose project stack",
-            ));
+            .stderr(
+                predicate::str::contains("also use the Compose project stack")
+                    .and(predicate::str::contains("holo now writes").not()),
+            );
         for file in LEGACY_GENERATED {
             assert_eq!(
                 fs::read(fx.path(file)).unwrap(),
