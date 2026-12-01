@@ -1,0 +1,17 @@
+## ADDED Requirements
+
+### Requirement: End a lost terminal session
+
+`holo tui` SHALL exit with a nonzero status within about one second when it receives SIGHUP or SIGTERM, encounters EOF or EIO on terminal input, or fails to write to the terminal. It SHALL stop any running Output pane process group and attempt to restore terminal settings, cursor, mouse capture, and the alternate screen.
+
+#### Scenario: Terminal closes
+
+- **WHEN** the terminal closes on the main screen, in a dialog, while an Output pane command runs, or while holo waits for Enter after a command uses the terminal
+- **THEN** holo exits with an error without waiting for input or a screen change
+- **AND** if a pane command runs, holo stops its process group even if it ignores SIGINT
+
+#### Scenario: SIGTERM with the terminal open
+
+- **WHEN** the TUI receives SIGTERM while the terminal remains open
+- **THEN** holo restores the terminal and exits with an error
+- **AND** if a pane command runs, holo stops its process group
