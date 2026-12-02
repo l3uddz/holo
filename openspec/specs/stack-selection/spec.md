@@ -155,7 +155,7 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 
 ### Requirement: Registered stacks must not be nested
 
-`holo stack add` and stack creation SHALL refuse a stack that lies inside a registered stack or contains one. holo SHALL compare the path components after resolving symlinks where possible. It SHALL name the paths and the registered stack. When creation fails for this reason, holo SHALL suggest setting `stacks_dir` to a folder outside that stack.
+`holo stack add` and stack creation SHALL refuse a stack that lies inside a registered stack or contains one. holo SHALL compare the path components after resolving symlinks where possible. It SHALL name the paths and the registered stack. When creation fails because the new folder lies inside a registered stack, holo SHALL suggest setting `stacks_dir` to a folder outside that stack.
 
 If a path does not exist yet, holo SHALL resolve links in the existing part of that path before comparing it.
 
