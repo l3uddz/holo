@@ -1358,6 +1358,45 @@ fn docker_down_refuses_a_project_that_another_folder_uses() {
     assert!(!log.contains(" down"), "{log}");
 }
 
+#[test]
+fn docker_up_and_down_refuse_a_project_shared_with_a_nested_stack() {
+    let fx = Fixture::unregistered().with_bin("ingress");
+    fx.write("media/plex/compose.yml", "services: {}\n");
+    fx.write("media/collections/Media/web/compose.yml", "services: {}\n");
+    fx.register("media");
+    let inner = fx.path("media/collections/Media");
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&inner)
+        .args(["--name", "inner"])
+        .assert()
+        .success();
+    fx.write("resolved.json", r#"{"name":"media","services":{}}"#);
+    fx.write("project-containers", &format!("c1 {}\n", inner.display()));
+
+    let hint = format!(
+        "{} is the registered stack `inner`, so keep its containers",
+        inner.display()
+    );
+    for action in ["down", "up"] {
+        fx.holo()
+            .args(["docker", action, "media"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(&hint));
+    }
+    let log = fx.read("docker.log");
+    assert!(
+        !log.lines().any(|line| {
+            line.starts_with("compose ")
+                && line
+                    .split_whitespace()
+                    .any(|arg| matches!(arg, "up" | "down"))
+        }),
+        "{log}"
+    );
+}
+
 /// The files that `up` and `down` generate in the fixture's stack.
 const STAGED_AUTO: &str = "stack/.compose.auto.next.yml";
 

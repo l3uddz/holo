@@ -627,7 +627,7 @@ When a stack has the marker `.holo-stack` but no service directory and no base `
 
 ### Requirement: One folder for each Compose project
 
-Before `up` and `down` change Docker, holo SHALL list the containers of the stack's Compose project and their folder labels, with the environment of `docker compose`. When a label names a folder outside the stack folder, or one holo can't read, holo SHALL fail for the stack, name the project and that folder, say how to fix it, and run no further `docker` command for the stack. A missing label or a folder that no longer exists SHALL not count. A failed listing SHALL fail the command.
+Before `up` and `down` change Docker, holo SHALL list the project's containers and folder labels with the `docker compose` environment. If a label names a folder outside the stack folder, a folder inside another registered stack that lies inside the stack folder, or an unreadable folder, holo SHALL name the project and folder, give a fix, and fail before any further Docker command for the stack. holo SHALL ignore missing labels and vanished folders. A failed listing SHALL fail the command.
 
 #### Scenario: Containers of another folder on up
 
@@ -643,6 +643,12 @@ Before `up` and `down` change Docker, holo SHALL list the containers of the stac
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo fails with an error that names `stack` and `/srv/other/stack`, and runs no `docker compose … down`
 
+#### Scenario: Containers of a nested registered stack
+
+- **GIVEN** the registered stack `media` holds the folder of the registered stack `inner`, and a container of the Compose project `media` has the folder label of `inner`
+- **WHEN** the user runs `holo docker up media` or `holo docker down media`
+- **THEN** holo fails with an error that names `inner` and runs no `docker compose … up` or `docker compose … down`
+
 #### Scenario: Folder that holo can't read
 
 - **GIVEN** a container of the project has the label of a folder inside another user's home folder, which holo may not read
@@ -651,7 +657,7 @@ Before `up` and `down` change Docker, holo SHALL list the containers of the stac
 
 #### Scenario: The stack's own containers
 
-- **GIVEN** each container of the project has the label of the stack folder, of a folder inside it, or of the stack folder through a link
+- **GIVEN** each container of the project has the label of the stack folder, of a subfolder that belongs to the same stack, or of the stack folder through a link
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo deploys the stack
 
