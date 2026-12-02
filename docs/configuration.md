@@ -38,10 +38,10 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `backup_remote` | `HOLO_BACKUP_REMOTE` | | rclone destination as `name:` or `name:path` |
 | `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `1` | Number of healthy runs to keep on this host (1 to 1000) |
 | `backup_keep_remote` | `HOLO_BACKUP_KEEP_REMOTE` | `14` | Number of healthy runs to keep on the remote (1 to 1000) |
-| `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | Unset | Free space to leave after a backup. Use a whole number of bytes or add `K`, `M`, `G` or `T` (with optional `iB`) for binary units. Use `0` for no minimum. |
-| `backup_notify` | `HOLO_BACKUP_NOTIFY` | Unset | Notification service for scheduled backups. Use `pushover` to turn it on. |
+| `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | | Free space to leave after a backup. Use a whole number of bytes or add `K`, `M`, `G` or `T` (with optional `iB`) for binary units. Use `0` for no minimum. |
+| `backup_notify` | `HOLO_BACKUP_NOTIFY` | | Notification service for scheduled backups. Use `pushover` to turn it on. |
 | `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
-| `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain for service hostnames |
+| `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain in lower case, such as `example.com` |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |
 | `lan_ip` | `HOLO_LAN_IP` | | LAN or private-network IP address |
 | `hostname` | `HOLO_HOSTNAME` | | Short name of this host |
@@ -55,6 +55,12 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
 | `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](autoheal.md) |
+
+Use only the digits `0` to `9` for `uid`, `gid`, and `docker_gid`. Each ID
+must be in the range `0` to `4294967295`.
+
+The `autoheal_label` cannot start with `holo.` because holo reserves that
+prefix for its own labels.
 
 ## Use a preference in a stack
 
@@ -137,9 +143,12 @@ that neither `holo env` nor the shell environment sets.
 
 ## Changes run one at a time
 
-Commands that change `config.toml`, `env.toml`, or the list of registered
-stacks run one at a time. They take a lock on `.config.toml.lock` next to
+Changes made by `holo config`, `holo env`, and `holo stack` run one at a
+time. These commands take a lock on `.config.toml.lock` next to
 the configuration file. A command that must wait for another one says so.
+
+`holo restore` does not take this lock. While a restore runs, wait for it to
+finish before you change preferences.
 
 ## The GID of the Docker socket
 
