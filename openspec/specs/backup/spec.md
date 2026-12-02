@@ -87,6 +87,12 @@ For every registered app with a valid name, holo SHALL compare the real path of 
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo exits with 1 and reports that `/srv/media/data/alpha` overlaps `/srv/media`
 
+#### Scenario: Dangling link to app data
+
+- **GIVEN** the registered apps `alpha` and `beta` have no folder in a stack, and `<data_dir>/alpha` is a link to a missing folder
+- **WHEN** the user runs `holo backup create beta --dry-run`
+- **THEN** holo compares the real parent folder of `alpha` joined with its name, plans `beta`, and exits with 0; a run of every app fails only `alpha`
+
 #### Scenario: Stack inside the data directory outside all app folders
 
 - **GIVEN** `data_dir` is `/opt`, `media` is registered at `/opt/stacks/media`, and the registered app `alpha` has data in `/opt/alpha`

@@ -160,6 +160,8 @@ pub(crate) struct ConfigPlan {
     _temp: TempDir,
     pub data: PathBuf,
     pub services: BTreeSet<String>,
+    /// The stacks that the restored configuration registers.
+    pub stacks: BTreeMap<String, PathBuf>,
     writes: Vec<WritePlan>,
     owner: Owner,
 }
@@ -209,6 +211,7 @@ impl ConfigPlan {
         let Destinations {
             data,
             services,
+            stacks,
             writes,
         } = stage_config(&ConfigInput {
             current,
@@ -225,6 +228,7 @@ impl ConfigPlan {
             _temp: temp,
             data,
             services,
+            stacks,
             writes,
             owner,
         })
@@ -386,6 +390,7 @@ fn check_config_member(path: &Path, kind: tar::EntryType, stacks: usize) -> Resu
 struct Destinations {
     data: PathBuf,
     services: BTreeSet<String>,
+    stacks: BTreeMap<String, PathBuf>,
     writes: Vec<WritePlan>,
 }
 
@@ -406,6 +411,7 @@ fn stage_config(input: &ConfigInput<'_>) -> Result<Destinations> {
     Ok(Destinations {
         data,
         services,
+        stacks,
         writes,
     })
 }
