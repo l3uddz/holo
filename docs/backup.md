@@ -388,6 +388,8 @@ folder.
 
 Some containers share the network of another container, the provider.
 holo stops those containers first. It starts them again after the provider.
+If a container that holo must stop runs with `--rm`, holo fails the app
+before it stops any of its containers.
 
 If a container has a writable bind of all of `data_dir` or a parent
 folder, holo warns once and keeps it running for apps where it has no
@@ -525,6 +527,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   you name a failed app, the restore stops during its checks.
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
+- If holo reports `is removed when it stops (--rm)`, wait until the named
+  container ends or stop it yourself. Then run the backup or restore again.
 - If holo stops because of an interrupt, it starts the containers that it
   stopped. It reports any other error before it exits. After one signal,
   a manual command or a scheduled backup exits with 130.

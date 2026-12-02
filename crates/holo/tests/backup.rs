@@ -1013,9 +1013,10 @@ fn container_line(
     folder: &str,
     network: &str,
     stop: &str,
+    auto_remove: bool,
 ) -> String {
     format!(
-        "\"{id}\" \"/{name}\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"{network}\" {stop}\n",
+        "\"{id}\" \"/{name}\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"{network}\" {stop} {auto_remove}\n",
         fx.path(folder).display(),
     )
 }
@@ -1025,13 +1026,39 @@ fn stop_fixture() -> Fixture {
     fx.app("alpha");
     fx.write("running", "aa\nbb\ncc\ndd\n");
     let mounts = [
-        container_line(&fx, "aa", "provider", "data/alpha", "bridge", "null"),
-        container_line(&fx, "bb", "dependent", "other", "container:aa", "null"),
-        container_line(&fx, "cc", "live", "data/alpha", "bridge", "\"false\""),
-        container_line(&fx, "dd", "broad", "data", "bridge", "null"),
+        container_line(&fx, "aa", "provider", "data/alpha", "bridge", "null", false),
+        container_line(
+            &fx,
+            "bb",
+            "dependent",
+            "other",
+            "container:aa",
+            "null",
+            false,
+        ),
+        container_line(
+            &fx,
+            "cc",
+            "live",
+            "data/alpha",
+            "bridge",
+            "\"false\"",
+            false,
+        ),
+        container_line(&fx, "dd", "broad", "data", "bridge", "null", false),
     ];
     fx.write("inspected", &mounts.concat());
     fx
+}
+
+const AUTO_REMOVE_ERROR: &str = "container job is removed when it stops (--rm), so holo cannot start it again; \
+                                wait until it ends or stop it, then run again";
+
+fn add_auto_remove_writer(fx: &Fixture) {
+    let job = container_line(fx, "ee", "job", "data/alpha", "bridge", "null", true);
+    let inspected = fs::read_to_string(fx.path("inspected")).unwrap();
+    fx.write("inspected", &(inspected + &job));
+    fx.write("running", "aa\nbb\ncc\ndd\nee\n");
 }
 
 fn check_stop_order(log: &str) {
@@ -1092,13 +1119,13 @@ fn writable_app_binds_take_priority_over_broad_binds() {
         "inspected",
         &format!(
             concat!(
-                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null"#,
+                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null false"#,
                 "\n",
                 r#""bb" "/reader-writer" [{{"Type":"bind","Source":"/","RW":false}},"#,
-                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null"#,
+                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null false"#,
                 "\n",
                 r#""cc" "/broad-writer" [{{"Type":"bind","Source":"{app}","RW":true}},"#,
-                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null"#,
+                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null false"#,
                 "\n",
             ),
             app = fx.path("data/alpha").display(),
@@ -3165,6 +3192,35 @@ fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
     assert!(log.find("start aa").unwrap() < log.find("start bb").unwrap());
 }
 
+#[test]
+fn restore_refuses_to_stop_an_auto_remove_container() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "changed after backup");
+    add_auto_remove_writer(&fx);
+
+    restore(&fx)
+        .args(["alpha", "--dry-run"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(AUTO_REMOVE_ERROR));
+    assert!(!fx.log().contains("__helper extract"));
+
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(AUTO_REMOVE_ERROR));
+    let log = fx.log();
+    assert!(log.contains("__helper extract"));
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
+    assert!(!log.contains("__helper exchange"));
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "changed after backup"
+    );
+    assert_eq!(fs::read_dir(fx.path("data")).unwrap().count(), 1);
+}
+
 fn replaced(fx: &Fixture) -> PathBuf {
     fs::read_dir(fx.path("data"))
         .unwrap()
@@ -3750,6 +3806,33 @@ fn a_stop_failure_marks_one_app_failed_and_restores_attempted_ids() {
 }
 
 #[test]
+fn backup_fails_only_the_app_that_would_stop_an_auto_remove_container() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    add_auto_remove_writer(&fx);
+
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(AUTO_REMOVE_ERROR));
+    assert!(!fx.path("backups").exists());
+
+    fx.create()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app alpha failed"))
+        .stderr(predicate::str::contains(AUTO_REMOVE_ERROR));
+    let log = fx.log();
+    assert!(log.contains("{{json .HostConfig.AutoRemove}}"));
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(manifest.contains("status = \"failed\""));
+}
+
+#[test]
 fn a_failed_restart_after_a_failed_stop_ends_the_run() {
     let fx = stop_fixture();
     fx.app("beta");
@@ -3793,7 +3876,15 @@ fn unreadable_bind_sources_do_not_block_backup_or_restore() {
     // Traversal is denied until we make the parent searchable again.
     fx.write("restricted/containers/entry", "");
     std::os::unix::fs::symlink(fx.path("restricted"), fx.path("alias")).unwrap();
-    let mount = container_line(&fx, "ee", "log", "alias/containers", "bridge", "null");
+    let mount = container_line(
+        &fx,
+        "ee",
+        "log",
+        "alias/containers",
+        "bridge",
+        "null",
+        false,
+    );
     let inspected = fs::read_to_string(fx.path("inspected")).unwrap();
     fx.write("inspected", &(inspected + &mount));
     fx.write("running", "aa\nbb\ncc\ndd\nee\n");

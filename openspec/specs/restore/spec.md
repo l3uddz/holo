@@ -119,6 +119,16 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 - **THEN** holo notes `<path> is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it` for the `.plex.restore-*` folder
 - **AND** it notes that the `.plex.replaced-*` folder holds old data from an earlier restore, and keeps both folders
 
+### Requirement: Auto-remove containers during restore
+
+If any container selected to stop, including a namespace dependent, has Docker auto-remove (`--rm`) enabled, holo SHALL name it and fail after unpacking and before stopping a container or swapping folders. holo SHALL remove the unpacked copy. A dry run SHALL end with the same error.
+
+#### Scenario: Restore with a container that Docker removes on stop
+
+- **GIVEN** `job` runs with `--rm` and binds `/opt/plex/config`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo unpacks the archive, names `job` in the error, removes the unpacked copy, and leaves `/opt/plex` and its containers alone
+
 ### Requirement: Owners on another host
 
 holo SHALL restore owners as recorded, except that when the target owner differs from the run's recorded owner, it SHALL give the target UID to files of the recorded UID and the target GID to files of the recorded GID, with a note. The target is the current config's `uid` and `gid`, else the restoring user's IDs. A config restored in the same command SHALL get the target `uid` and `gid`.
