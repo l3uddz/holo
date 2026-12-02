@@ -263,6 +263,7 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 ### Requirement: Commands in the terminal
 
 The screen SHALL run prompts, editors, env get and set, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access.
+Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal.
 
 #### Scenario: Return from a command
 
@@ -452,9 +453,11 @@ Sizes SHALL use the units of `holo backup ls`.
 
 #### Scenario: Remote list failed
 
-- **GIVEN** `rclone lsf` fails
+- **GIVEN** `rclone lsjson -R` fails
 - **WHEN** the backups view lists the remote
-- **THEN** the Remote line shows `cannot list` and the last line of rclone's error, and the table shows the local runs
+- **THEN** the Remote line shows `cannot list` and the first error that rclone reports
+- **AND** if rclone reports no error message, holo uses its last diagnostic when available
+- **AND** the table shows the local runs
 
 ### Requirement: Backup runs table
 
@@ -472,13 +475,13 @@ While the backups view shows, each refresh SHALL also read the runs in `backup_d
 
 #### Scenario: Slow remote
 
-- **GIVEN** `rclone lsf` takes a minute
+- **GIVEN** `rclone lsjson -R` takes a minute
 - **WHEN** the backups view lists the remote
 - **THEN** the Remote line shows `listing…`, and keys and refreshes keep working
 
 ### Requirement: When the remote is listed
 
-The screen SHALL list the remote with `rclone lsf` only when the view opens and the last list is missing, failed or older than five minutes, when the user presses `r` in the view, and when a command ends while the view shows. A command that ends in the stacks view SHALL make the next opening of the view list the remote.
+The screen SHALL list the remote with `rclone lsjson -R` only when the view opens and the last list is missing, failed or older than five minutes, when the user presses `r` in the view, and when a command ends while the view shows. A command that ends in the stacks view SHALL make the next opening of the view list the remote.
 
 #### Scenario: Command in the stacks view
 
