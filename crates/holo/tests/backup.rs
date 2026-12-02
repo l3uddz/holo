@@ -19,8 +19,15 @@ printf '%s\n' "$*" >> "$DOCKER_LOG"
 case "$1" in
   compose)
     if [ "$FAKE_COMPOSE_FAILURE" = 1 ]; then exit 1; fi
+    resolved=resolved.json
     case "$*" in
-      *--format*json*) if [ -f resolved.json ]; then cat resolved.json; else echo '{}'; fi ;;
+      *" --profile * config --format json")
+        if [ "$FAKE_COMPOSE_PROFILE_FAILURE" = 1 ]; then exit 1; fi
+        if [ -f resolved-all.json ]; then resolved=resolved-all.json; fi
+        ;;
+    esac
+    case "$*" in
+      *--format*json*) if [ -f "$resolved" ]; then cat "$resolved"; else echo '{}'; fi ;;
       *--services*) : ;;
       *) : ;;
     esac
@@ -715,7 +722,7 @@ fn a_backup_leaves_the_generated_files_alone() {
         }
         assert!(
             fx.log()
-                .contains("compose -f .compose.auto.view.yml config --format json\n"),
+                .contains("compose -f .compose.auto.view.yml --profile * config --format json\n"),
             "{dry_run}: {}",
             fx.log()
         );
@@ -907,6 +914,62 @@ fn backup_merges_rules_keeps_empty_folders_and_warns_about_uncovered_mounts() {
     for source in ["backup.toml", "holo.backup.exclude on web", "--exclude"] {
         assert!(manifest.contains(source), "{manifest}");
     }
+}
+
+#[test]
+fn backup_applies_skip_labels_from_inactive_profiles() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("job");
+    fx.write(
+        "stack/resolved-all.json",
+        &serde_json::json!({
+            "services": {"job": {
+                "profiles": ["nightly"],
+                "labels": {"holo.backup.skip": "true"},
+                "volumes": [{"type": "bind", "source": fx.path("data/job")}]
+            }}
+        })
+        .to_string(),
+    );
+
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("skip app job"));
+    let apps = fx.run().join("apps");
+    assert!(apps.join("alpha.tar.zst").is_file());
+    assert!(!apps.join("job.tar.zst").exists());
+}
+
+#[test]
+fn backup_applies_active_profile_labels_when_all_profiles_fail() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({
+            "services": {"web": {
+                "labels": {"holo.backup.exclude": "data"},
+                "volumes": [{"type": "bind", "source": fx.path("data/alpha")}]
+            }}
+        })
+        .to_string(),
+    );
+
+    fx.create()
+        .env("FAKE_COMPOSE_PROFILE_FAILURE", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("could not resolve stack").not());
+    assert!(fx.log().contains(concat!(
+        "compose -f .compose.auto.view.yml --profile * config --format json\n",
+        "compose -f .compose.auto.view.yml config --format json\n",
+    )));
+    assert_eq!(
+        members(&fx.run().join("apps/alpha.tar.zst")),
+        [PathBuf::from("./")]
+    );
 }
 
 #[test]

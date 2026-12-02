@@ -394,4 +394,17 @@ mod tests {
             "docker compose -f compose.yml -f .compose.auto.next.yml --profile * config --services"
         );
     }
+
+    #[test]
+    fn command_for_view_leaves_out_generated_overrides() {
+        let (tmp, stack) = stack_with(&["redis"], &[]);
+        for file in [BASE_FILE, labels::FILE, ingress::FILE] {
+            fs::write(tmp.path().join(file), "").unwrap();
+        }
+
+        assert_eq!(
+            command_for_view(&stack, ["config", "--format", "json"]).to_string(),
+            "docker compose -f compose.yml -f .compose.auto.view.yml config --format json"
+        );
+    }
 }
