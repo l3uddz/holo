@@ -104,24 +104,33 @@ pub fn shown(name: &str, value: &str) -> String {
     }
 }
 
-/// The stored variables and the file they live in.
-pub(crate) struct Store {
-    path: PathBuf,
-    values: BTreeMap<String, String>,
+pub(super) struct VariableValues(BTreeMap<String, String>);
+
+impl VariableValues {
+    pub(super) fn get(&self, name: &str) -> Option<&str> {
+        self.0.get(name).map(String::as_str)
+    }
 }
 
-impl fmt::Debug for Store {
+impl FromIterator<(String, String)> for VariableValues {
+    fn from_iter<T: IntoIterator<Item = (String, String)>>(entries: T) -> Self {
+        Self(entries.into_iter().collect())
+    }
+}
+
+impl fmt::Debug for VariableValues {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let masked: BTreeMap<&str, String> = self
-            .values
-            .iter()
-            .map(|(name, value)| (name.as_str(), mask(value)))
-            .collect();
-        f.debug_struct("Store")
-            .field("path", &self.path)
-            .field("values", &masked)
+        f.debug_map()
+            .entries(self.0.iter().map(|(name, value)| (name, mask(value))))
             .finish()
     }
+}
+
+/// The stored variables and the file they live in.
+#[derive(Debug)]
+pub(crate) struct Store {
+    path: PathBuf,
+    values: VariableValues,
 }
 
 impl Store {
@@ -148,7 +157,7 @@ impl Store {
         let values = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
         debug!(
             "loaded {} variable(s) from {}",
-            values.len(),
+            values.0.len(),
             path.display()
         );
         Ok(Self { path, values })
@@ -161,12 +170,13 @@ impl Store {
 
     /// The stored value of `name`.
     pub(crate) fn get(&self, name: &str) -> Option<&str> {
-        self.values.get(name).map(String::as_str)
+        self.values.get(name)
     }
 
     /// Every stored variable, sorted by name.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.values
+            .0
             .iter()
             .map(|(name, value)| (name.as_str(), value.as_str()))
     }
@@ -179,13 +189,13 @@ impl Store {
     /// a NUL character.
     pub(crate) fn set(&mut self, name: &str, value: &str) -> Result<()> {
         check_variable(name, value)?;
-        self.values.insert(name.to_owned(), value.to_owned());
+        self.values.0.insert(name.to_owned(), value.to_owned());
         Ok(())
     }
 
     /// Removes `name`. Returns whether it was stored.
     pub(crate) fn unset(&mut self, name: &str) -> bool {
-        self.values.remove(name).is_some()
+        self.values.0.remove(name).is_some()
     }
 
     /// Writes the variables to [`Store::path`] atomically, through a new
@@ -195,7 +205,7 @@ impl Store {
     ///
     /// Returns an error when the file or its directory cannot be written.
     pub(crate) fn save(&self) -> Result<()> {
-        let text = toml::to_string(&self.values).context("failed to render the variables")?;
+        let text = toml::to_string(&self.values.0).context("failed to render the variables")?;
         save::replace(&self.path, &text, save::Mode::Private)
     }
 }
@@ -216,7 +226,7 @@ pub(crate) fn check_variable(name: &str, value: &str) -> Result<()> {
 }
 
 /// Parses the file's text. Errors never quote the text, which holds secrets.
-fn parse(text: &str) -> Result<BTreeMap<String, String>> {
+fn parse(text: &str) -> Result<VariableValues> {
     let table: toml::Table = toml::from_str(text).map_err(|err| {
         let line = err.span().map_or(1, |span| line_of(text, span.start));
         anyhow!("invalid TOML at line {line}")
