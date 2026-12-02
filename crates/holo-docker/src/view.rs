@@ -79,8 +79,8 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
 /// # Errors
 ///
 /// Returns an error if a registered folder is not a stack, its services cannot
-/// be read, a visible entry or its `compose.yml` links to a missing target,
-/// or one registered stack is inside another.
+/// be read, a visible entry or one of its Compose files links to a missing
+/// target, or one registered stack is inside another.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
     // Refuse nested stacks before resolving Compose for any stack.
     let stacks = config
@@ -99,7 +99,7 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             // Restore also reads services from staged stacks, where external links can dangle.
             if let Some(link) = stack.dangling_link()? {
                 bail!(
-                    "{} is a link to a missing target, so holo cannot tell whether it holds a service; mount its target or remove the link",
+                    "{} is a link to a missing target, so holo cannot check it; mount its target or remove the link",
                     link.display()
                 );
             }
