@@ -195,7 +195,8 @@ const INDENT: &[u8] = b"    ";
 /// A signal that reaches `docker` while it starts the Compose plugin can
 /// make it print a flag error and its usage text, which reads as if holo
 /// passed a wrong flag. Once `stopping` says that holo forwarded a signal,
-/// that error and every line after it are dropped.
+/// that error and every line after it are dropped. After a line that starts
+/// with Compose's env file error, every later line is dropped too.
 fn copy_indented(
     mut input: impl BufRead,
     mut output: impl Write,
@@ -222,6 +223,9 @@ fn copy_indented(
         if writable && !dropping && !hidden(&line) {
             writable = write_indented(&mut output, &without_env_value(&line)).is_ok();
         }
+        // The rest of the message can continue a quoted value on the next
+        // lines, and the error ends Compose's output anyway.
+        dropping |= line.starts_with(ENV_ERROR);
     }
 }
 
@@ -238,14 +242,15 @@ pub(crate) fn is_layer_progress(line: &[u8]) -> bool {
         && line[12] == b' '
 }
 
-/// The first line of the Docker CLI's error for an unknown flag.
+/// How Compose's error for an env file it cannot load starts.
+const ENV_ERROR: &[u8] = b"failed to read ";
+
 /// Compose's error for a malformed env file, such as `failed to read
 /// /srv/app/.env: line 2: unterminated quoted value <value>`, can quote a
 /// value of that file. Such a line keeps the file and the line number, and
 /// holo hides the rest. Other lines stay as they are.
 fn without_env_value(line: &[u8]) -> Cow<'_, [u8]> {
-    const READ: &[u8] = b"failed to read ";
-    let Some(path) = find(line, READ).map(|start| start + READ.len()) else {
+    let Some(path) = find(line, ENV_ERROR).map(|start| start + ENV_ERROR.len()) else {
         return Cow::Borrowed(line);
     };
     let Some(mut end) = find(&line[path..], b": ").map(|colon| path + colon) else {
@@ -271,6 +276,7 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         .position(|window| window == needle)
 }
 
+/// The first line of the Docker CLI's error for an unknown flag.
 fn is_flag_error(line: &[u8]) -> bool {
     line.starts_with(b"unknown shorthand flag: ") || line.starts_with(b"unknown flag: ")
 }
@@ -350,6 +356,22 @@ mod tests {
                 shown
             );
         }
+    }
+
+    #[test]
+    fn lines_after_an_env_file_error_are_dropped() {
+        let input = b"failed to read /srv/app/web/app.env: required variable KEY is missing a value: first\n\
+            second line of the value\n";
+        assert_eq!(
+            indented(input),
+            b"    failed to read /srv/app/web/app.env (holo hides the rest: it can quote a value)\n"
+        );
+        let mid_line =
+            b"Error: failed to read /srv/app/.env: line 2: x\nContainer app-web-1 Started\n";
+        assert_eq!(
+            indented(mid_line),
+            b"    Error: failed to read /srv/app/.env: line 2 (holo hides the rest: it can quote a value)\n    Container app-web-1 Started\n"
+        );
     }
 
     #[test]

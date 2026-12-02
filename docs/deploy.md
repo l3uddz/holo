@@ -276,7 +276,8 @@ those messages can quote values.
   signal), and ends holo at once.
 - If holo shows `failed to read <file>: line <n>` and says that it hides
   the rest, Compose cannot read that env file. Compose's message can quote
-  a value, so holo leaves it out. Check that line and the lines above it:
+  a value, also over several lines, so holo leaves out the rest of it and
+  every later line. Check that line and the lines above it:
   an unclosed quote shows up at a later line.
 - If `up` warns `skipping host checks`, holo cannot read the resolved
   configuration. Run `holo docker config <stack>` for details.

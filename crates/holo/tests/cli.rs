@@ -89,6 +89,7 @@ case "$*" in
   *"config --quiet")
     if [ -e "$HOLO_TEST_DIR/bad-env" ]; then
       printf 'failed to read %s/.env: line 2: unterminated quoted value "env-s3cret\n' "$PWD" >&2
+      printf 'second-line-s3cret\n' >&2
       exit 1
     fi ;;
   *"config --format json"*)
@@ -1057,7 +1058,8 @@ fn compose_env_file_errors_never_show_a_value() {
         .stderr(predicate::str::contains(
             "/.env: line 2 (holo hides the rest: it can quote a value)",
         ))
-        .stderr(predicate::str::contains("env-s3cret").not());
+        .stderr(predicate::str::contains("env-s3cret").not())
+        .stderr(predicate::str::contains("second-line-s3cret").not());
 }
 
 #[test]
