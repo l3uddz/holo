@@ -100,11 +100,24 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 - **WHEN** the user restores `dockflare`
 - **THEN** `/opt/dockflare` is owned by uid 1000 with mode 2750
 
-#### Scenario: Killed during a restore
+#### Scenario: Recover containers after a killed restore
 
-- **GIVEN** holo was killed while it restored `plex`
+- **GIVEN** holo was killed while the containers of `plex` were stopped for a restore
 - **WHEN** the user next runs `holo backup create` or `holo restore`
-- **THEN** holo starts the containers it had stopped, and notes each `.plex.restore-*` folder as left from an interrupted restore and each `.plex.replaced-*` folder as old data from an earlier restore, without deleting either
+- **THEN** holo starts the containers it had stopped
+
+#### Scenario: Signal during container recovery
+
+- **GIVEN** a stop journal from an interrupted backup or restore, and Docker can start every container in it
+- **WHEN** `holo restore` receives SIGTERM while it starts a container from the journal
+- **THEN** holo finishes recovery, removes the journal, and exits with 130 before it applies any restore changes
+
+#### Scenario: Leftover restore folders
+
+- **GIVEN** `data_dir` holds a `.plex.restore-*` folder and a `.plex.replaced-*` folder
+- **WHEN** the user next runs `holo restore`
+- **THEN** holo notes `<path> is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it` for the `.plex.restore-*` folder
+- **AND** it notes that the `.plex.replaced-*` folder holds old data from an earlier restore, and keeps both folders
 
 ### Requirement: Owners on another host
 

@@ -94,7 +94,14 @@ impl Paths {
 
 pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
     let _lock = BackupLock::take(config.path())?;
-    crate::run::prepare(config, args.dry_run)?;
+    let interrupt = if args.dry_run {
+        crate::run::prepare(config, true)?;
+        None
+    } else {
+        let interrupt = Interrupt::new(config)?;
+        interrupt.finish("restore", crate::run::prepare(config, false))?;
+        Some(interrupt)
+    };
     let dir = verify::run_dir(config, &args.run)?;
     let manifest = Manifest::read(&dir)?;
     let remap = Remap {
@@ -104,12 +111,11 @@ pub(crate) fn run(args: &RestoreArgs, config: &Config) -> Result<ExitCode> {
         },
         to: Owner::current(config),
     };
-    if args.dry_run {
+    let Some(interrupt) = interrupt else {
         let plan = Plan::build(args, config, &dir, &manifest, remap)?;
         plan.preview(config, args.discard_old)?;
         return Ok(plan.status());
-    }
-    let interrupt = Interrupt::new(config)?;
+    };
     let result = restore(args, config, &dir, &manifest, remap, &interrupt);
     let (status, hint) = interrupt.finish("restore", result)?;
     print_hint(config, hint);
@@ -488,24 +494,38 @@ fn leftovers(data: &Path) -> Result<()> {
         if !name.starts_with('.') || !entry.file_type()?.is_dir() {
             continue;
         }
-        if name.contains(".replaced-") {
-            note!(
-                "{} holds old data from an earlier restore; remove it when you no longer need it",
-                entry.path().display()
-            );
-        } else if name.contains(".restore-") {
-            note!(
-                "{} is left from an interrupted restore; remove it",
-                entry.path().display()
-            );
+        if let Some(message) = leftover_note(&name) {
+            note!("{} {message}", entry.path().display());
         }
     }
     Ok(())
 }
 
+fn leftover_note(name: &str) -> Option<&'static str> {
+    if name.contains(".replaced-") {
+        Some("holds old data from an earlier restore; remove it when you no longer need it")
+    } else if name.contains(".restore-") {
+        Some(
+            "is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it",
+        )
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_restore_leftover_can_hold_an_unfinished_copy_or_old_data() {
+        assert_eq!(
+            leftover_note(".alpha.restore-20260301T000000Z"),
+            Some(
+                "is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it"
+            )
+        );
+    }
 
     #[test]
     fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {

@@ -327,6 +327,7 @@ fn start_containers(
     let mut error = None;
     for target in targets {
         let id = &target.id;
+        detail!("starting {}", target.name);
         let result = proc::containers(config, ["start", id], |stderr| {
             let summary = format!("Error: failed to start containers: {id}");
             stderr.lines().any(|line| missing(line, "container"))
@@ -334,7 +335,6 @@ fn start_containers(
                     .lines()
                     .all(|line| missing(line, "container") || line == summary)
         });
-        detail!("starting {}", target.name);
         if let Err(err) = result {
             warn!("cannot start container {}: {err:#}", target.name);
             failed.push(target);
