@@ -1587,6 +1587,27 @@ fn dry_run_reports_what_retention_would_remove_after_a_healthy_run() {
 }
 
 #[test]
+fn dry_run_keeps_the_healthy_run_when_an_app_would_fail() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    let earlier = fx.seed_run("20000101T000000Z");
+    fs::rename(fx.path("data/alpha"), fx.path("outside")).unwrap();
+    std::os::unix::fs::symlink(fx.path("outside"), fx.path("data/alpha")).unwrap();
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "is a link; holo backs up only real folders",
+        ))
+        .stderr(predicate::str::contains("would remove run").not());
+    assert!(earlier.join("manifest.toml").is_file());
+}
+
+#[test]
 fn failed_retention_returns_one_and_still_removes_other_old_runs() {
     if rustix::process::geteuid().as_raw() == 0 {
         // Root can remove files inside an unwritable directory.

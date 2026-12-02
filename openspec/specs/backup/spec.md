@@ -596,13 +596,19 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 
 ### Requirement: Local retention in the dry run
 
-A dry run SHALL list the local removals for a healthy new run and SHALL delete nothing. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command.
+A dry run SHALL list the local removals that the real run would make and SHALL delete nothing. A plan with a failed app SHALL count as an unhealthy new run, so it pushes out no healthy run. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command.
 
 #### Scenario: Preview local removals with a remote set
 
 - **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and there is one older healthy local run of this host
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo names the older run as a local removal if the remote listing and uploads succeed, runs no rclone command, and leaves the older run in place
+
+#### Scenario: Retention after a planning failure
+
+- **GIVEN** `backup_keep_local` is `1`, one healthy local run of this host, and an app whose data folder is a link
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo lists no local removal, keeps the healthy run, and exits with 1
 
 ### Requirement: Runs that are not on the remote stay
 

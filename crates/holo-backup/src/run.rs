@@ -645,7 +645,7 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
         local.push(LocalRun {
             name: manifest.time.clone(),
             host: Some(manifest.host.clone()),
-            healthy: true,
+            healthy: manifest.healthy(),
         });
     }
     let keep = keep_count(config, Key::BackupKeepLocal)?;
