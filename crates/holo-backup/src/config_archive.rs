@@ -603,11 +603,7 @@ fn protect_target(
     run: &Path,
     services: &BTreeSet<String>,
 ) -> Result<()> {
-    ensure!(
-        !run.starts_with(target) && !target.starts_with(run),
-        "restore destination {} overlaps the backup run",
-        target.display()
-    );
+    protect_run(target, run)?;
     let app = target
         .strip_prefix(data)
         .ok()
@@ -616,6 +612,15 @@ fn protect_target(
     ensure!(
         !data.starts_with(target) && !app.is_some_and(|name| services.contains(name)),
         "restore destination {} overlaps app data",
+        target.display()
+    );
+    Ok(())
+}
+
+pub(crate) fn protect_run(target: &Path, run: &Path) -> Result<()> {
+    ensure!(
+        !run.starts_with(target) && !target.starts_with(run),
+        "restore destination {} overlaps the backup run",
         target.display()
     );
     Ok(())
