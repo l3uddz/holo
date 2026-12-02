@@ -1,6 +1,6 @@
 //! Host preferences for holo.
 //!
-//! Preferences live in a TOML file (see [`default_path`]) and are exported to
+//! Preferences live in a TOML file (see [`Config::load`]) and are exported to
 //! `docker` and to plugins as `HOLO_*` variables, so Compose files and stack
 //! `.env` files can use them, for example `PUBLIC_DOMAIN=${HOLO_PUBLIC_DOMAIN}`.
 //! A `HOLO_*` variable already set in the environment overrides the file. The
@@ -27,7 +27,7 @@ use tracing::debug;
 pub use crate::cli::{ConfigArgs, run};
 pub use crate::env::{mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
-pub use crate::file::default_path;
+use crate::file::default_path;
 pub use crate::key::Key;
 pub use crate::lock::{BackupLock, BackupLockHeld};
 
@@ -65,7 +65,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Loads the file at [`default_path`], with overrides from the process
+    /// Loads the default config file, with overrides from the process
     /// environment.
     ///
     /// # Errors
