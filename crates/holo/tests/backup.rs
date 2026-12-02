@@ -1539,7 +1539,7 @@ fn a_dangling_service_folder_link_preserves_the_earlier_run() {
 
 fn assert_dangling_link_stops_backup(fx: &Fixture, link: &Path) {
     let message = format!(
-        "✗ {} is a link to a missing target, so holo cannot tell whether it holds a service; mount its target or remove the link\n",
+        "✗ {} is a link to a missing target, so holo cannot check it; mount its target or remove the link\n",
         link.display()
     );
     for dry_run in [false, true] {
@@ -1552,6 +1552,29 @@ fn assert_dangling_link_stops_backup(fx: &Fixture, link: &Path) {
             .assert()
             .code(1)
             .stderr(predicate::str::contains(&message));
+    }
+}
+
+#[test]
+fn backup_dry_run_refuses_dangling_links_to_rules_or_compose_overrides() {
+    for (file, reason) in [
+        ("backup.toml", "read its backup rules"),
+        ("compose.local.yml", "check it"),
+    ] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        let link = fx.path("stack/alpha").join(file);
+        std::os::unix::fs::symlink("missing", &link).unwrap();
+
+        fx.create()
+            .arg("--dry-run")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "✗ {} is a link to a missing target, so holo cannot {reason}; mount its target or remove the link\n",
+                link.display()
+            )));
+        assert!(!fx.path("backups").exists());
     }
 }
 

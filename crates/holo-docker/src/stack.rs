@@ -142,20 +142,11 @@ impl Stack {
             if kind.is_symlink() && !Lookup::Strict.exists(&path)? {
                 return Ok(Some(path));
             }
-            let path = path.join(SERVICE_FILE);
-            let is_link = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata.is_symlink(),
-                Err(err)
-                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
-                {
-                    false
+            for file in [SERVICE_FILE, LOCAL_FILE] {
+                let file = path.join(file);
+                if is_dangling_link(&file)? {
+                    return Ok(Some(file));
                 }
-                Err(err) => {
-                    return Err(err).with_context(|| format!("cannot read {}", path.display()));
-                }
-            };
-            if is_link && !Lookup::Strict.exists(&path)? {
-                return Ok(Some(path));
             }
         }
         Ok(None)
@@ -181,6 +172,17 @@ impl Stack {
             .into_iter()
             .filter(|service| service.name == name)
             .collect())
+    }
+}
+
+fn is_dangling_link(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => Ok(!Lookup::Strict.exists(path)?),
+        Ok(_) => Ok(false),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 

@@ -83,7 +83,7 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL also exit with 1 if holo cannot check a visible folder directly inside a stack for `compose.yml`, or if a visible entry of the stack folder, or its `compose.yml`, is a link to a missing target. holo SHALL also refuse a backup if a registered stack lies inside another registered stack.
+If a registered folder holds no service, base `compose.yml`, or `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL exit with 1 if holo cannot check a visible stack entry for `compose.yml`, or if that entry, its `compose.yml`, or its `compose.local.yml` links to a missing target. holo SHALL refuse a backup if a registered stack lies inside another registered stack.
 
 #### Scenario: Registered stack is unavailable
 
@@ -100,9 +100,10 @@ If a registered folder has no service, no base `compose.yml` and no `.holo-stack
 
 #### Scenario: Stack entry or its Compose file links to a missing target
 
-- **GIVEN** a visible entry directly inside a registered stack or its `compose.yml` links to a missing target
+- **GIVEN** a visible entry directly inside a registered stack, its `compose.yml`, or its `compose.local.yml` links to a missing target
 - **WHEN** the user runs `holo backup create` or its dry run
-- **THEN** holo names the link and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
+- **THEN** holo reports `<path> is a link to a missing target, so holo cannot check it; mount its target or remove the link`
+- **AND** holo exits with 1 before taking a snapshot, stopping containers, writing a run or applying retention
 
 #### Scenario: Registered stack inside another registered stack
 
@@ -339,11 +340,20 @@ holo SHALL leave out an app whose `backup.toml` has `skip = true`, or whose serv
 
 `<stack>/<name>/backup.toml` SHALL be optional and hold only `skip`, a boolean, and `exclude`, a list of strings. For a supported app name, holo SHALL fail on an unknown key or a wrong type, naming the file, before any snapshot or stop.
 
+For a supported app name, holo SHALL use the default rules if the file is absent. If the file links to a missing target, backup creation and its dry run SHALL fail.
+
 #### Scenario: Unknown key
 
 - **GIVEN** `backup.toml` with `exclude_dirs = ["x"]`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails, names the file and the key, and changes nothing
+
+#### Scenario: Backup settings file links to a missing target
+
+- **GIVEN** `backup.toml` for a service with a supported app name links to a missing target
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo reports `<file> is a link to a missing target, so holo cannot read its backup rules; mount its target or remove the link`
+- **AND** holo exits with 1 before taking a snapshot, stopping containers, writing a run or applying retention
 
 ### Requirement: Labels belong to the app their service binds
 
