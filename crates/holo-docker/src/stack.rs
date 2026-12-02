@@ -128,14 +128,21 @@ impl Stack {
         self.services_with(Lookup::Strict)
     }
 
-    pub(crate) fn dangling_service_file(&self) -> Result<Option<PathBuf>> {
+    pub(crate) fn dangling_link(&self) -> Result<Option<PathBuf>> {
         let read_error = || format!("failed to read {}", self.root.display());
         for entry in fs::read_dir(&self.root).with_context(read_error)? {
             let entry = entry.with_context(read_error)?;
             if entry.file_name().to_str().is_some_and(is_skipped) {
                 continue;
             }
-            let path = entry.path().join(SERVICE_FILE);
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if kind.is_symlink() && !Lookup::Strict.exists(&path)? {
+                return Ok(Some(path));
+            }
+            let path = path.join(SERVICE_FILE);
             let is_link = match fs::symlink_metadata(&path) {
                 Ok(metadata) => metadata.is_symlink(),
                 Err(err)
@@ -380,10 +387,25 @@ mod tests {
         fs::remove_file(&link).unwrap();
         std::os::unix::fs::symlink(&target, &link).unwrap();
         let stack = Stack::open(root).unwrap();
-        assert_eq!(stack.dangling_service_file().unwrap(), None);
+        assert_eq!(stack.dangling_link().unwrap(), None);
 
         fs::remove_file(target).unwrap();
-        assert_eq!(stack.dangling_service_file().unwrap(), Some(link));
+        assert_eq!(stack.dangling_link().unwrap(), Some(link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_only_the_visible_root_link_when_its_target_is_missing() {
+        let tmp = stack(&["regular"]);
+        let root = tmp.path();
+        let link = root.join("linked");
+        std::os::unix::fs::symlink("gone", root.join(".hidden")).unwrap();
+        std::os::unix::fs::symlink("regular", &link).unwrap();
+        let stack = Stack::open(root).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), None);
+
+        fs::rename(root.join("regular"), root.join("moved")).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), Some(link));
     }
 
     #[test]

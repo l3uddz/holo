@@ -516,9 +516,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports `cannot check the services of stack folder`, give the user
   that runs holo access to each folder in the stack, or move the unreadable
   folder out of the stack.
-- If holo reports that a service's `compose.yml` links to a missing file,
-  mount the filesystem that holds the file. If the link is obsolete, remove
-  it. The failed backup keeps earlier runs.
+- If holo reports a link to a missing target in a stack folder, mount the
+  filesystem that holds the target. If you no longer need the link, remove it.
+  The failed backup keeps earlier runs.
 - If holo reports `no app has a data folder in data_dir`, mount the
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.

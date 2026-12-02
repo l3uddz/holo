@@ -83,25 +83,26 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml` or if that file links to a missing file. holo skips `lost+found`.
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL also exit with 1 if holo cannot check a visible folder directly inside a stack for `compose.yml`, or if a visible entry of the stack folder, or its `compose.yml`, is a link to a missing target.
 
 #### Scenario: Registered stack is unavailable
 
 - **GIVEN** a registered stack's filesystem is missing and its folder is empty
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo reports that the folder is not a stack and preserves earlier runs
+- **THEN** holo names the stack and path, suggests mounting the filesystem or running `holo stack rm <name>`, and preserves earlier runs
 
 #### Scenario: Folder in a stack is unreadable
 
 - **GIVEN** holo cannot enter a folder directly inside a registered stack
 - **WHEN** the user runs `holo backup create` or its dry run
 - **THEN** holo reports `cannot check the services of stack folder <root>` and the error reading `compose.yml`, exits with 1, and preserves earlier runs
+- **AND** holo skips `lost+found` when checking folders
 
-#### Scenario: Service Compose file links to a missing file
+#### Scenario: Stack entry or its Compose file links to a missing target
 
-- **GIVEN** `<root>/<service>/compose.yml` in a registered stack links to a missing file
+- **GIVEN** a visible entry directly inside a registered stack or its `compose.yml` links to a missing target
 - **WHEN** the user runs `holo backup create` or its dry run
-- **THEN** holo names the link and the service and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
+- **THEN** holo names the link and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
 
 ### Requirement: App data
 
