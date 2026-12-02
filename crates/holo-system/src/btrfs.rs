@@ -300,10 +300,12 @@ fn space_line(space: Space) -> String {
 }
 
 fn reclaim_line(reclaim: Reclaim) -> String {
+    // With dynamic reclaim on, the kernel shows the threshold it
+    // calculates, not a fixed one, so dynamic comes first.
     let base = match reclaim.threshold {
         None => return "not supported by this kernel".to_owned(),
-        Some(threshold) if threshold > 0 => format!("on at {threshold}%"),
         Some(_) if reclaim.dynamic => "dynamic".to_owned(),
+        Some(threshold) if threshold > 0 => format!("on at {threshold}%"),
         Some(_) => return "off".to_owned(),
     };
     if reclaim.periodic {
@@ -380,6 +382,9 @@ mod tests {
         assert_eq!(line(Some(50), false, true), "on at 50%, periodic");
         assert_eq!(line(Some(0), true, false), "dynamic");
         assert_eq!(line(Some(0), true, true), "dynamic, periodic");
+        // The threshold that dynamic reclaim calculated.
+        assert_eq!(line(Some(50), true, false), "dynamic");
+        assert_eq!(line(Some(50), true, true), "dynamic, periodic");
     }
 
     #[test]

@@ -149,6 +149,15 @@ fn a_folder_inside_the_filesystem_and_a_running_balance_are_named() {
 }
 
 #[test]
+fn dynamic_reclaim_wins_over_the_threshold_it_calculated() {
+    let host = Host::new();
+    host.reclaim(40, 1, 0);
+    host.status(&host.path("opt"))
+        .success()
+        .stdout(predicate::str::contains("reclaim     dynamic\n"));
+}
+
+#[test]
 fn a_kernel_without_reclaim_settings_is_named() {
     let host = Host::new();
     for name in [
