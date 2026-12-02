@@ -328,6 +328,9 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   `build-musl`, `docker (classic)` and `docker (containerd)`) must pass,
   and force pushes and deletion are blocked. Renaming a CI job means
   updating the ruleset.
+- CodeRabbit reviews every pull request with the settings in
+  `.coderabbit.yaml`. Address or answer each of its findings before the
+  merge. Keep its path instructions in line with the rules in this file.
 - Track work in GitHub issues of this repository. Start each change on a
   short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
   `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the

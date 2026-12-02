@@ -1,0 +1,102 @@
+# yaml-language-server: $schema=https://coderabbit.ai/integrations/schema.v2.json
+#
+# CodeRabbit review configuration for holo.
+# AGENTS.md holds the repository rules that these instructions refer to.
+
+language: en-US
+tone_instructions: >-
+  Be brief and direct. Report bugs, risks, and broken repository rules.
+  Do not praise the change and do not suggest style changes.
+
+reviews:
+  profile: chill
+
+  # Request changes for blocking findings, and approve when every required
+  # thread is resolved. The PR author can still use "@coderabbitai approve".
+  auto_approvals:
+    enabled: true
+    allow_author_approval: true
+
+  # Keep the walkthrough short.
+  high_level_summary: true
+  poem: false
+  in_progress_fortune: false
+  sequence_diagrams: false
+  suggested_labels: false
+  suggested_reviewers: false
+
+  finishing_touches:
+    unit_tests:
+      enabled: false
+
+  pre_merge_checks:
+    title:
+      mode: error
+      requirements: >-
+        The title must use the Conventional Commits format
+        "<type>(<scope>)[!]: <summary>". The type is one of feat, fix, docs,
+        refactor, perf, test, build, ci, chore, style, or revert. The scope is
+        required and lowercase. The summary is imperative, has no trailing
+        period, and the whole title has at most 72 characters. The "!" is
+        optional and marks a breaking change.
+
+  path_filters:
+    - "!Cargo.lock"
+    - "!openspec/changes/archive/**"
+
+  path_instructions:
+    - path: "crates/**/*.rs"
+      instructions: >-
+        Focus on correctness: lost errors, error context, resource leaks,
+        process and signal handling, and behavior changes for existing stacks,
+        backups and configuration files. Code must not panic outside tests and
+        must not use unsafe. Libraries return anyhow::Result and only the
+        binary prints errors. Flag a log line, error or Debug output that can
+        show a token, a holo env value, an unmasked email, a header or a
+        signed download URL. Do not ask for doc comments and do not report
+        what rustfmt or clippy already checks.
+    - path: "crates/holo/tests/**"
+      instructions: >-
+        Check that each test asserts behavior and fails without the change.
+        Tests use fake docker, rclone and systemd scripts and local servers.
+        They must not need network access, a real Docker daemon or a btrfs
+        filesystem, except the ignored tests in docker_real.rs, which must
+        name every object holo-it-<random> and remove only such objects.
+    - path: "crates/holo-docker/src/templates/**"
+      instructions: >-
+        holo update rewrites these managed files on every host. A change must
+        raise that template's Template::version and the hash pinned in
+        template_versions_match_their_text, and must keep existing services
+        working: their data in data_dir, their compose.local.yml overrides and
+        the names other services use. A new image must keep the healthcheck
+        working, and the Docker calls it makes must stay within the socket
+        proxy's allow-list.
+    - path: "crates/holo-config/src/key.rs"
+      instructions: >-
+        This is the single list of preferences. Check that each new key has a
+        default and validation and that docs/ and openspec/specs/ describe it.
+    - path: ".github/workflows/**"
+      instructions: >-
+        ci.yml and docker.yml must call mise tasks rather than repeat their
+        commands. The ruleset on main requires the jobs check, test, deny,
+        msrv, build-musl, docker (classic) and docker (containerd); flag a
+        renamed or removed job. release.yml must check the tag against the
+        workspace version, and the release asset names must carry no version.
+    - path: "mise.toml"
+      instructions: >-
+        CI runs these tasks. Flag a change that makes mise run ci differ from
+        what ci.yml runs.
+    - path: "openspec/specs/**"
+      instructions: >-
+        The specs describe current observable behavior and follow the code.
+        Check that each changed requirement matches the code in this PR.
+    - path: "docs/**"
+      instructions: >-
+        Check that commands, options, preferences, defaults, output and
+        behavior match the code. Write plain English: short sentences, active
+        voice and present tense. Use documentation values only, such as
+        example.com and 192.0.2.0/24.
+    - path: "**"
+      instructions: >-
+        This repository is public. Flag real hostnames, IP addresses, domains,
+        usernames, tokens or other details of a real deployment.
