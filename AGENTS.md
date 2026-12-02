@@ -76,7 +76,7 @@ Cargo workspace; run commands from the repository root.
   `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
   uploads, downloads and removes runs on the backup remote. `combined.rs`
   joins the local and remote lists for `holo backup ls --all`.
-  `table.rs` formats the time column and aligns the run lists.
+  `table.rs` adds the age after each run name and aligns the run lists.
   `schedule.rs` writes, removes and shows the systemd user timer.
   `notify.rs` sends scheduled backup summaries and test messages to Pushover.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,

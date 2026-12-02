@@ -15,22 +15,13 @@ pub(crate) fn now() -> u64 {
         .map_or(0, |since| since.as_secs())
 }
 
-/// The start time of a run in UTC and its age, such as
-/// `2026-12-02 15:56 UTC (3h ago)`, or `-` for a name without a time.
-pub(crate) fn when(name: &str, now: u64) -> String {
+/// A run name followed by its age, such as `20261202T155647Z (3h ago)`.
+/// A name without a time stays as it is.
+pub(crate) fn name_and_age(name: &str, now: u64) -> String {
     let stamp = name.strip_suffix(".partial").unwrap_or(name);
-    let Some(seconds) = run_seconds(stamp) else {
-        return "-".to_owned();
-    };
-    let field = |from: usize, to: usize| stamp.get(from..to).unwrap_or("??");
-    format!(
-        "{}-{}-{} {}:{} UTC ({})",
-        field(0, 4),
-        field(4, 6),
-        field(6, 8),
-        field(9, 11),
-        field(11, 13),
-        ago(now.saturating_sub(seconds))
+    run_seconds(stamp).map_or_else(
+        || name.to_owned(),
+        |seconds| format!("{name} ({})", ago(now.saturating_sub(seconds))),
     )
 }
 
@@ -73,8 +64,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn when_shows_the_utc_time_and_age() {
-        let start = run_seconds("20261202T155647Z").unwrap();
+    fn the_age_follows_the_run_name() {
+        let name = "20261202T155647Z";
+        let start = run_seconds(name).unwrap();
         for (now, age) in [
             (start - 5, "just now"),
             (start + 59, "just now"),
@@ -83,16 +75,13 @@ mod tests {
             (start + 3 * 3_600 + 1, "3h ago"),
             (start + 86_400, "1d ago"),
         ] {
-            assert_eq!(
-                when("20261202T155647Z", now),
-                format!("2026-12-02 15:56 UTC ({age})")
-            );
+            assert_eq!(name_and_age(name, now), format!("{name} ({age})"));
         }
         assert_eq!(
-            when("20261202T155647Z.partial", start),
-            "2026-12-02 15:56 UTC (just now)"
+            name_and_age("20261202T155647Z.partial", start),
+            "20261202T155647Z.partial (just now)"
         );
-        assert_eq!(when("other", start), "-");
+        assert_eq!(name_and_age("other", start), "other");
     }
 
     #[test]

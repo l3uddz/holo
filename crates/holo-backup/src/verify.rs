@@ -23,7 +23,7 @@ pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
         .filter_map(readable)
         .map(|run| {
             total = total.saturating_add(run.bytes);
-            let mut row = vec![table::when(&run.name, now), run.name.clone()];
+            let mut row = vec![table::name_and_age(&run.name, now)];
             row.extend(local_fields(&run));
             row
         })
@@ -43,7 +43,7 @@ pub(crate) fn readable(run: LocalRun) -> Option<LocalRun> {
     Some(run)
 }
 
-/// The fields after the time and name on a line of `holo backup ls`: state, app
+/// The fields after the name and age on a line of `holo backup ls`: state, app
 /// count, size and modes.
 pub(crate) fn local_fields(run: &LocalRun) -> [String; 4] {
     let modes = if run.modes.is_empty() {

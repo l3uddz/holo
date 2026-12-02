@@ -1592,23 +1592,23 @@ fn regular_members(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     entries
 }
 
-/// The lines of a run list without the time column, with one space
-/// between the other columns.
+/// The lines of a run list without the age after each run name, with one
+/// space between the other columns.
 fn columns(stdout: &str) -> Vec<String> {
     stdout
         .lines()
         .map(|line| {
-            let rest = match line
-                .split_once(" ago)  ")
-                .or_else(|| line.split_once(" now)  "))
-            {
-                Some((time, rest)) => {
-                    assert!(time.contains(" UTC ("), "{line}");
-                    rest
-                }
-                None => line,
-            };
-            rest.split_whitespace().collect::<Vec<_>>().join(" ")
+            let words: Vec<_> = line.split_whitespace().collect();
+            if words.first() == Some(&"total") {
+                return words.join(" ");
+            }
+            let (name, age) = (words[0], words[1..=2].join(" "));
+            assert!(
+                age.starts_with('(') && (age.ends_with(" ago)") || age == "(just now)"),
+                "{line}"
+            );
+            assert!(line.starts_with(&format!("{name} {age}  ")), "{line}");
+            [&[name][..], &words[3..]].concat().join(" ")
         })
         .collect()
 }
@@ -1637,7 +1637,6 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
     let output = fx.holo().args(["backup", "ls"]).output().unwrap();
     output.clone().assert().success();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    assert!(stdout.starts_with("2026-01-03 00:00 UTC ("), "{stdout}");
     let lines = columns(&stdout);
     assert_eq!(lines.len(), 4);
     assert_eq!(

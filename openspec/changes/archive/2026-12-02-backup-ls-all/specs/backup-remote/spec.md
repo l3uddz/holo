@@ -34,7 +34,7 @@ holo SHALL warn about an unreadable local run and leave its local copy out of `h
 
 ### Requirement: List remote runs
 
-`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the start time, the run name, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
+`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the run name, its age, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
 
 #### Scenario: Remote runs listed
 

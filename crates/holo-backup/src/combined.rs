@@ -17,7 +17,7 @@ enum Entry {
 }
 
 impl Entry {
-    /// The cells of its line (time, name, place, state, count, size and
+    /// The cells of its line (name and age, place, state, count, size and
     /// modes) and its size.
     fn row(&self, now: u64) -> (Vec<String>, u64) {
         match self {
@@ -27,18 +27,13 @@ impl Entry {
                     Some(true) => "local+remote",
                     Some(false) => "local+remote(incomplete)",
                 };
-                let mut row = vec![
-                    table::when(&run.name, now),
-                    run.name.clone(),
-                    place.to_owned(),
-                ];
+                let mut row = vec![table::name_and_age(&run.name, now), place.to_owned()];
                 row.extend(local_fields(run));
                 (row, run.bytes)
             }
             Self::Remote(run) => {
                 let row = vec![
-                    table::when(&run.name, now),
-                    run.name.clone(),
+                    table::name_and_age(&run.name, now),
                     "remote".to_owned(),
                     run.state().to_owned(),
                     "-".to_owned(),
@@ -142,10 +137,10 @@ mod tests {
         );
         assert_eq!(
             text,
-            "2026-12-03 03:00 UTC (3h ago)  20261203T030000Z.partial  local+remote              incomplete  2 apps  10 B     snapshot\n\
-             2026-12-02 03:00 UTC (1d ago)  20261202T030000Z          local+remote              complete    2 apps  2.0 KiB  snapshot\n\
-             2026-12-01 03:00 UTC (2d ago)  20261201T030000Z          local+remote(incomplete)  failed: 1   2 apps  30 B     snapshot\n\
-             2026-11-30 03:00 UTC (3d ago)  20261130T030000Z          remote                    uploaded    -       1.0 KiB  -\n\
+            "20261203T030000Z.partial (3h ago)  local+remote              incomplete  2 apps  10 B     snapshot\n\
+             20261202T030000Z (1d ago)          local+remote              complete    2 apps  2.0 KiB  snapshot\n\
+             20261201T030000Z (2d ago)          local+remote(incomplete)  failed: 1   2 apps  30 B     snapshot\n\
+             20261130T030000Z (3d ago)          remote                    uploaded    -       1.0 KiB  -\n\
              total  4 runs  3.0 KiB\n"
         );
     }
@@ -158,8 +153,8 @@ mod tests {
         );
         assert_eq!(
             text,
-            "2026-12-02 03:00 UTC (1d ago)  20261202T030000Z  local   complete    2 apps  1 B  snapshot\n\
-             2026-12-01 03:00 UTC (2d ago)  20261201T030000Z  remote  incomplete  -       2 B  -\n\
+            "20261202T030000Z (1d ago)  local   complete    2 apps  1 B  snapshot\n\
+             20261201T030000Z (2d ago)  remote  incomplete  -       2 B  -\n\
              total  2 runs  3 B\n"
         );
     }

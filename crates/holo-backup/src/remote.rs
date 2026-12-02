@@ -86,9 +86,11 @@ impl<'a> Remote<'a> {
         let rows: Vec<_> = summaries(runs)
             .map(|run| {
                 total = total.saturating_add(run.bytes);
-                let when = table::when(&run.name, now);
-                let state = run.state().to_owned();
-                vec![when, run.name, state, size(run.bytes)]
+                vec![
+                    table::name_and_age(&run.name, now),
+                    run.state().to_owned(),
+                    size(run.bytes),
+                ]
             })
             .collect();
         let mut stdout = io::stdout().lock();
