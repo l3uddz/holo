@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use holo_config::Config;
 use serde_json::Value;
 
@@ -49,8 +49,6 @@ pub struct ComposeService {
 pub struct Bind {
     /// Path on the Docker host.
     pub source: PathBuf,
-    /// Whether the container mounts the source read-only.
-    pub read_only: bool,
 }
 
 /// Reads a registered stack's service directories, including disabled ones.
@@ -77,13 +75,13 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
 ///
 /// # Errors
 ///
-/// Returns an error if a registered stack or its service directories cannot be read.
+/// Returns an error if a registered folder is not a stack or its services cannot be read.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
     config
         .stacks()
         .iter()
         .map(|(name, root)| {
-            let stack = Stack::open(root)?;
+            let stack = open_registered_stack(name, root)?;
             let services = backup_services(root)?;
             let compose = Deployment::new(name, &stack, config)
                 .quiet()
@@ -100,6 +98,16 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             })
         })
         .collect()
+}
+
+fn open_registered_stack(name: &str, root: &Path) -> Result<Stack> {
+    let stack = Stack::open(root)?;
+    ensure!(
+        stack.is_stack(),
+        "stack {name} at {} is not a stack: it has no service, no compose.yml and no .holo-stack; if it is on another filesystem, mount it, or run holo stack rm {name}",
+        root.display()
+    );
+    Ok(stack)
 }
 
 fn project(value: &Value) -> Vec<ComposeService> {
@@ -129,7 +137,6 @@ fn project(value: &Value) -> Vec<ComposeService> {
                 match mount["type"].as_str() {
                     Some("bind") => projected.binds.push(Bind {
                         source: PathBuf::from(source),
-                        read_only: mount["read_only"].as_bool().unwrap_or_default(),
                     }),
                     Some("volume") => projected.volumes.push(source.to_owned()),
                     _ => {}
@@ -138,4 +145,26 @@ fn project(value: &Value) -> Vec<ComposeService> {
             projected
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_empty_registered_folder_needs_the_stack_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let err = open_registered_stack("media", root).err().unwrap();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "stack media at {} is not a stack: it has no service, no compose.yml and no .holo-stack; if it is on another filesystem, mount it, or run holo stack rm media",
+                root.display()
+            )
+        );
+
+        std::fs::write(root.join(".holo-stack"), "").unwrap();
+        assert!(open_registered_stack("media", root).is_ok());
+    }
 }

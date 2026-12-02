@@ -324,7 +324,6 @@ mod tests {
             ]),
             binds: vec![Bind {
                 source: root.join("alpha/cache"),
-                read_only: false,
             }],
             volumes: Vec::new(),
         };
@@ -344,7 +343,6 @@ mod tests {
 
         service.binds.push(Bind {
             source: root.join("beta"),
-            read_only: false,
         });
         let error = rules::apply_labels(&service, root, &mut apps).unwrap_err();
         assert!(error.to_string().contains("worker"));

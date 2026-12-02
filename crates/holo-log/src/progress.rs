@@ -256,10 +256,11 @@ fn progress_text(done: u64, total: Total, speed: u64, elapsed: Duration) -> Stri
     let _ = write!(line, " · {}/s", crate::size(speed));
     if elapsed >= MIN_TIME_LEFT_WINDOW
         && let Some((_, bytes)) = total
-        && let Some(seconds) = bytes.saturating_sub(done).checked_div(speed)
-        && seconds > 0
+        && let Some(left) = bytes.checked_sub(done)
+        && speed > 0
+        && left >= speed
     {
-        let _ = write!(line, " · about {} left", time_left(seconds));
+        let _ = write!(line, " · about {} left", time_left(left.div_ceil(speed)));
     }
     line
 }
@@ -391,12 +392,12 @@ mod tests {
             (
                 Total::Exact(total),
                 speed,
-                "12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:54 left",
+                "12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:55 left",
             ),
             (
                 Total::Estimate(total),
                 speed,
-                "12.4 GiB of ~38.2 GiB · 480.0 MiB/s · about 0:54 left",
+                "12.4 GiB of ~38.2 GiB · 480.0 MiB/s · about 0:55 left",
             ),
             (
                 Total::Estimate(done),
@@ -432,6 +433,14 @@ mod tests {
                 .sample(start + Duration::from_secs(3), 30, total)
                 .as_deref(),
             Some("30 B of 100 B · 10 B/s · about 0:07 left")
+        );
+    }
+
+    #[test]
+    fn time_left_rounds_up_to_a_whole_second() {
+        assert_eq!(
+            progress_text(81, Total::Exact(100), 10, WINDOW),
+            "81 B of 100 B · 10 B/s · about 0:02 left"
         );
     }
 

@@ -303,8 +303,9 @@ shows the result, duration, archive sizes, and any app failures. It also
 reports this run's upload, older runs still waiting for upload, the number
 of runs removed, and the free space in `backup_dir`. An interrupted run
 reports whether holo saved it. If `backup_min_free` skips a scheduled run,
-Pushover shows `skipped` and lists the free space, the estimate, the space
-left, and the minimum. `holo backup schedule show` reports the run as `failed`.
+Pushover shows `skipped` and lists the free space and the minimum. When
+holo has an estimate, it also lists the estimated run size and the space
+left after the run. `holo backup schedule show` reports the run as `failed`.
 
 To turn off notifications, run `holo config unset backup_notify`.
 
@@ -360,7 +361,8 @@ See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-op
 
 When the host supports snapshots, holo makes one read-only snapshot, and
 uses it for the apps that it contains. Apps on separate mounts or
-subvolumes use the stop-per-app mode. To back up an app with a subvolume
+subvolumes and apps that contain a mount use stop-per-app mode. holo saves
+each mount point inside an app as an empty folder. To back up an app with a subvolume
 deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
 holo saves the excluded folder empty. If the snapshot shows an empty
 subvolume folder that you have not excluded, holo fails that app. The
@@ -493,9 +495,15 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   free space or set `backup_dir` to a larger disk. holo stops before it writes
   the run or stops any containers.
 - If holo reports `skipped the backup`, free space or lower `backup_min_free`.
-  holo reports the free space, estimated run size, space left and minimum.
+  holo reports the free space and the minimum. When it has an estimate,
+  it also reports the estimated run size and the space left after the run.
   It exits with 1 before stopping containers, writing, uploading or removing
   a run.
+- If holo reports that a folder is inside a run folder of `backup_dir`,
+  set `backup_dir` to a location where removing old runs leaves that folder safe.
+- If holo reports that a registered folder is not a stack, mount its
+  filesystem if it is missing. If you no longer use the stack, remove it
+  from the registry with `holo stack rm <name>`.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
@@ -503,8 +511,7 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   see [Replace files that exist](#replace-files-that-exist).
 - If holo stops because of an interrupt, it starts the containers that it
   stopped. It reports any other error before it exits. After one signal,
-  a manual command exits with 130. A scheduled backup exits with 128 plus
-  the signal number, such as 143 for SIGTERM.
+  a manual command or a scheduled backup exits with 130.
   If something kills holo while it has containers stopped, the next backup
   or restore starts them first. It notes
   `recovering containers for <app>`. If Docker cannot start one, holo stops

@@ -1455,6 +1455,24 @@ fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
 }
 
 #[test]
+fn an_empty_registered_stack_fails_before_writing_or_removing_runs() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run("20000101T000000Z");
+    fs::remove_dir_all(fx.path("stack/alpha")).unwrap();
+    fs::remove_file(fx.path("stack/.holo-stack")).unwrap();
+
+    fx.create().assert().code(1).stderr(predicate::str::contains(
+        format!(
+            "stack media at {} is not a stack: it has no service, no compose.yml and no .holo-stack",
+            fx.path("stack").display()
+        ),
+    ));
+    assert!(earlier.join("manifest.toml").is_file());
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 1);
+}
+
+#[test]
 fn by_default_only_the_newest_healthy_run_stays() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -2823,7 +2841,7 @@ fn first_backup_compares_current_free_space_with_the_minimum() {
     fx.create().env("HOLO_BACKUP_MIN_FREE", "100G")
         .env("HOLO_TEST_FREE_SPACE", (60_u64 << 30).to_string())
         .assert().code(1).stderr(predicate::str::contains(
-            "! skipped the backup: backup_dir has 60.0 GiB free, the new run needs about 0 B, which would leave 60.0 GiB, less than backup_min_free 100.0 GiB"
+            "! skipped the backup: backup_dir has 60.0 GiB free, less than backup_min_free 100.0 GiB"
         ));
     assert!(!fx.path("backups").exists());
     assert!(!fx.log().contains("stop aa"));
@@ -3831,7 +3849,7 @@ fn an_app_on_its_own_mount_is_stopped_while_other_apps_use_the_snapshot() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            "has its own subvolume or mount; stopping the app",
+            "has its own subvolume or a mount in it; stopping the app",
         ));
     check_stop_order(&fx.log());
     let log = fx.log();
@@ -3841,6 +3859,34 @@ fn an_app_on_its_own_mount_is_stopped_while_other_apps_use_the_snapshot() {
     assert!(log.lines().any(|line| line.contains("__helper archive")
         && !line.contains(".holo-snapshot-")
         && line.contains("/alpha ")));
+}
+
+#[test]
+fn an_app_with_a_nested_mount_uses_stop_mode_when_a_snapshot_is_available() {
+    let fx = stop_fixture();
+    fx.write("data/alpha/cache/other-filesystem", "do not archive");
+    let mounts = mountinfo(
+        &fx,
+        &[
+            ("data", "rw,user_subvol_rm_allowed"),
+            ("data/alpha/cache", "rw"),
+        ],
+    );
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_MOUNTINFO", mounts)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (stopped)"))
+        .stderr(predicate::str::contains("skip mount point"));
+    assert!(
+        fs::read_to_string(fx.run().join("manifest.toml"))
+            .unwrap()
+            .contains("mode = \"stopped\"")
+    );
+    let archive = members(&fx.run().join("apps/alpha.tar.zst"));
+    assert!(archive.contains(&PathBuf::from("cache")));
+    assert!(!archive.contains(&PathBuf::from("cache/other-filesystem")));
 }
 
 #[test]
@@ -4492,7 +4538,10 @@ mod notifications {
             .code(1)
             .stderr(predicate::str::contains("! skipped the backup"));
         let end = backup_result(&server.received(2), "skipped", "1");
-        assert!(end.contains("60.0 GiB free, the new run needs about 0 B, which would leave 60.0 GiB, less than backup_min_free 100.0 GiB"), "{end}");
+        assert!(
+            end.contains("60.0 GiB free, less than backup_min_free 100.0 GiB"),
+            "{end}"
+        );
         assert!(!fx.path("backups").exists());
     }
 
