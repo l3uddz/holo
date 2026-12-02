@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind};
@@ -9,6 +10,8 @@ use rustix::fs::{
     self as at, AtFlags, CWD, Gid, Mode, RenameFlags, Timespec, Timestamps, Uid, XattrFlags,
 };
 use tar::{Entry, EntryType};
+
+use crate::archive::HEX_XATTR_PREFIX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Owner {
@@ -368,17 +371,34 @@ struct PaxTimes {
 }
 
 fn read_attr(key: &str, value: &[u8], attrs: &mut Vec<(String, Vec<u8>)>) -> Result<()> {
-    if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
-        ensure!(
-            !name.is_empty() && !name.contains('\0'),
-            "invalid extended attribute name"
-        );
-        // The extract helper has SETFCAP for file capabilities.
-        if !name.starts_with("security.") || name == "security.capability" {
-            attrs.push((name.to_owned(), value.to_vec()));
-        }
+    let (name, value) = if let Some(name) = key.strip_prefix("SCHILY.xattr.") {
+        (name, Cow::Borrowed(value))
+    } else if let Some(name) = key.strip_prefix(HEX_XATTR_PREFIX) {
+        (name, Cow::Owned(decode_attr_hex(value)?))
+    } else {
+        return Ok(());
+    };
+    ensure!(
+        !name.is_empty() && !name.contains('\0'),
+        "invalid extended attribute name"
+    );
+    // The extract helper has SETFCAP for file capabilities.
+    if !name.starts_with("security.") || name == "security.capability" {
+        attrs.push((name.to_owned(), value.into_owned()));
     }
     Ok(())
+}
+
+fn decode_attr_hex(value: &[u8]) -> Result<Vec<u8>> {
+    let (pairs, trailing) = value.as_chunks::<2>();
+    ensure!(
+        trailing.is_empty() && value.iter().all(u8::is_ascii_hexdigit),
+        "invalid hex extended attribute value"
+    );
+    pairs
+        .iter()
+        .map(|pair| Ok(u8::from_str_radix(std::str::from_utf8(pair)?, 16)?))
+        .collect()
 }
 
 fn parse_time(text: &str) -> Result<Timespec> {
@@ -498,6 +518,60 @@ mod tests {
         check_round_trip(&dest, time);
     }
 
+    #[test]
+    fn round_trip_preserves_attribute_values_with_line_feeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir(&src).unwrap();
+        let cases = [
+            (
+                "user.note",
+                b"a\nb".as_slice(),
+                "HOLO.xattr.hex.user.note",
+                b"610a62".as_slice(),
+            ),
+            (
+                "user.binary",
+                b"\0\n\xff",
+                "HOLO.xattr.hex.user.binary",
+                b"000aff",
+            ),
+            (
+                "user.plain",
+                b"\0=\xff",
+                "SCHILY.xattr.user.plain",
+                b"\0=\xff",
+            ),
+        ];
+        for (name, value, _, _) in cases {
+            at::lsetxattr(&src, name, value, XattrFlags::empty()).unwrap();
+        }
+
+        let mut bytes = Vec::new();
+        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        verify(bytes.as_slice(), identity()).unwrap();
+        let dest = dir.path().join("dest");
+        unpack(bytes.as_slice(), &dest, identity()).unwrap();
+
+        let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
+        let mut root = tar.entries().unwrap().next().unwrap().unwrap();
+        let records: HashMap<_, _> = root
+            .pax_extensions()
+            .unwrap()
+            .unwrap()
+            .map(|record| {
+                let record = record.unwrap();
+                (record.key().unwrap(), record.value_bytes())
+            })
+            .collect();
+        for (name, value, key, stored) in cases {
+            assert_eq!(records[key], stored, "{name}");
+            let mut restored = [0; 3];
+            let len = at::lgetxattr(&dest, name, &mut restored[..]).unwrap();
+            assert_eq!(&restored[..len], value, "{name}");
+        }
+    }
+
     fn prepare_sparse(path: &Path) {
         let mut file = fs::File::create(path).unwrap();
         file.seek(io::SeekFrom::Start(2 * 1024 * 1024)).unwrap();
@@ -576,28 +650,42 @@ mod tests {
 
     #[test]
     fn restore_keeps_file_capabilities_and_skips_other_security_attributes() {
-        let mut attrs = Vec::new();
-        for name in [
-            "security.selinux",
-            "security.ima",
-            "security.evm",
-            "security.SMACK64",
-            "security.capability.extra",
-            "security.capability",
-            "user.security.ima",
-            "system.posix_acl_access",
+        for (prefix, stored, decoded) in [
+            ("SCHILY.xattr.", b"\0\x01".as_slice(), [0, 1]),
+            ("HOLO.xattr.hex.", b"000a", [0, 10]),
         ] {
-            read_attr(&format!("SCHILY.xattr.{name}"), b"\0\x01", &mut attrs).unwrap();
-        }
-        assert_eq!(
-            attrs,
-            [
+            let mut attrs = Vec::new();
+            for name in [
+                "security.selinux",
+                "security.ima",
+                "security.evm",
+                "security.SMACK64",
+                "security.capability.extra",
                 "security.capability",
                 "user.security.ima",
-                "system.posix_acl_access"
-            ]
-            .map(|name| (name.to_owned(), vec![0, 1]))
-        );
+                "system.posix_acl_access",
+            ] {
+                read_attr(&format!("{prefix}{name}"), stored, &mut attrs).unwrap();
+            }
+            assert_eq!(
+                attrs,
+                [
+                    "security.capability",
+                    "user.security.ima",
+                    "system.posix_acl_access"
+                ]
+                .map(|name| (name.to_owned(), decoded.to_vec()))
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_hex_attribute_values_are_rejected() {
+        let mut attrs = Vec::new();
+        for value in [b"0".as_slice(), b"0g", b"+a", b"\xff0"] {
+            let error = read_attr("HOLO.xattr.hex.user.note", value, &mut attrs).unwrap_err();
+            assert_eq!(error.to_string(), "invalid hex extended attribute value");
+        }
     }
 
     #[test]
