@@ -39,6 +39,12 @@ App names SHALL follow the backup app name rule. If an address uses an unsupport
 - **WHEN** the user runs `holo restore latest media/my_app`
 - **THEN** holo restores `my_app`
 
+#### Scenario: App destination inside a restored stack
+
+- **GIVEN** the config file is missing, `latest` registers the stack `media` at `/srv/media` with the same files that are on disk, and `data_dir` is `/srv/media`
+- **WHEN** the user runs `holo restore latest` with or without `--dry-run`
+- **THEN** holo exits with 1, reports that `/srv/media/alpha` overlaps `/srv/media`, and writes no config or app data
+
 ### Requirement: Checks before any change
 
 Before applying a plan, holo SHALL check hashes and free space. Selected apps SHALL have completed archives and registered services in the current or restored stacks. holo SHALL refuse incomplete or newer runs, app subvolume roots, and mounts at or in app folders. It SHALL refuse selected app folders that overlap the run, even in a dry run. Failed checks SHALL leave live data and config intact. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as for backup.
@@ -81,7 +87,7 @@ Before applying a plan, holo SHALL check hashes and free space. Selected apps SH
 
 ### Requirement: App destinations and registered stacks
 
-When planning a restore, holo SHALL compare the real path of each selected app destination with the real paths of all stacks registered on this host. It SHALL refuse a destination that equals, is inside, or contains a stack folder. The check SHALL apply in a dry run. On overlap, holo SHALL name the app, the stack, and both paths, and tell the user to set `data_dir` outside the stacks and move the app data there. It SHALL exit with 1 before stopping a container or changing the app or stack files.
+When planning a restore, holo SHALL compare the real path of each selected app destination with the real paths of the stacks in the current and the restored configuration. It SHALL refuse a destination that equals, is inside, or contains a stack folder, even in a dry run. On overlap, holo SHALL name the app, the stack, and both paths, and tell the user to set `data_dir` outside the stacks and move the app data there. It SHALL exit with 1 before it stops a container or changes any file.
 
 #### Scenario: App destination inside a stack
 

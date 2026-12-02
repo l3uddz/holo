@@ -555,6 +555,24 @@ fn backup_refuses_app_data_that_overlaps_a_stack() {
 }
 
 #[test]
+fn a_dangling_data_link_fails_only_its_own_app() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+    std::os::unix::fs::symlink(fx.path("missing/alpha"), fx.path("data/alpha")).unwrap();
+
+    fx.create().args(["beta", "--dry-run"]).assert().success();
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app alpha failed"));
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
 fn archive_progress_reports_bytes_and_uses_an_earlier_size_only_as_an_estimate() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -3641,6 +3659,32 @@ fn restore_refuses_app_data_that_overlaps_a_stack() {
         );
     }
     assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn full_restore_refuses_app_data_in_a_stack_that_the_restored_config_registers() {
+    let fx = backed_up();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    let compose = fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap();
+
+    for extra in [&["--dry-run"][..], &["--discard-old"]] {
+        restore(&fx)
+            .args(extra)
+            .env("HOLO_BACKUP_DIR", fx.path("backups"))
+            .env("HOLO_DATA_DIR", fx.path("stack"))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "the data folder of app `alpha` ({}) overlaps stack `media` ({})",
+                fx.path("stack/alpha").display(),
+                fx.path("stack").display()
+            )));
+        assert_eq!(
+            fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap(),
+            compose
+        );
+        assert!(!fx.path("config/config.toml").exists());
+    }
 }
 
 #[test]

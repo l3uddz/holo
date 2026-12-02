@@ -159,12 +159,22 @@ fn has_data(app: &App, manifest: &mut Manifest) -> DataFolder {
     DataFolder::Failed
 }
 
-pub(crate) fn protect_stacks(
-    stacks: &BTreeMap<String, PathBuf>,
+pub(crate) fn protect_stacks<'a>(
+    stacks: impl IntoIterator<Item = (&'a String, &'a PathBuf)>,
     name: &str,
     folder: &Path,
 ) -> Result<()> {
-    let folder = manifest::existing_prefix(folder)?;
+    // A link that does not resolve fails for its own app later, so here
+    // only its parent folder must lie outside the stacks.
+    let folder = manifest::existing_prefix(folder).or_else(|err| {
+        let (Some(parent), Some(file)) = (folder.parent(), folder.file_name()) else {
+            return Err(err);
+        };
+        if !fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_symlink()) {
+            return Err(err);
+        }
+        Ok(manifest::existing_prefix(parent)?.join(file))
+    })?;
     for (stack, root) in stacks {
         let root = manifest::existing_prefix(root)?;
         ensure!(
