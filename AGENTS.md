@@ -322,22 +322,32 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   to it directly: every change lands through a pull request into `main` with
   passing CI.
 - The repository allows only merge commits (squash and rebase merges are
-  disabled) and deletes head branches on merge. A ruleset on `main`
-  enforces this: changes land only through a pull request with a merge
-  commit, the seven CI checks (`check`, `test`, `deny`, `msrv`,
-  `build-musl`, `docker (classic)` and `docker (containerd)`) must pass,
-  and force pushes and deletion are blocked. Renaming a CI job means
-  updating the ruleset.
-- CodeRabbit reviews every pull request with the settings in
-  `.coderabbit.yaml`. Address or answer each of its findings before the
-  merge. Keep its path instructions in line with the rules in this file.
+  disabled) and deletes head branches on merge. A ruleset on `main` enforces
+  this: changes land only through a pull request with a merge commit and one
+  approval, the seven CI checks (`check`, `test`, `deny`, `msrv`,
+  `build-musl`, `docker (classic)` and `docker (containerd)`) must pass, and
+  force pushes and deletion are blocked. A push dismisses the earlier
+  approvals, so every new commit needs a new approval. Renaming a CI job
+  means updating the ruleset.
+- CodeRabbit reviews pull requests with the settings in `.coderabbit.yaml`.
+  The repository has too few stars for automatic reviews, so ask for one
+  with a `@coderabbitai review` comment after each push, and again when
+  GitHub dismisses its approval because the merge base changed. CodeRabbit
+  approves once every thread it opened is resolved. The ruleset accepts an
+  approval from any collaborator other than the author. The owner is the
+  only collaborator, so on the owner's PRs the approval comes from
+  CodeRabbit. Address or answer each of its findings. Keep its path
+  instructions in line with the rules in this file.
 - Track work in GitHub issues of this repository. Start each change on a
   short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
   `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the
   PR that there is no issue. Never invent an issue number.
-- Commit the scoped change, push the branch and open the PR into `main`. A
-  human approves and merges it. Never approve, merge or enable auto-merge for
-  a PR into `main`.
+- Commit the scoped change, push the branch and open the PR into `main`.
+  When the repository owner is the PR author, enable auto-merge with a merge
+  commit and the default message, but only after CodeRabbit has reviewed the
+  latest commit and every finding is resolved. The PR then merges once it
+  has an approval and the seven checks pass. Never approve a PR yourself,
+  and never merge one while a CodeRabbit finding is open.
 
 ## Commits and pull requests
 
