@@ -439,7 +439,7 @@ When one app fails, holo SHALL delete its partial archive, go on with the others
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL make no snapshot, stop no container, and write no run folder.
+With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL print the mode line only when the plan has an app. It SHALL make no snapshot, stop no container, and write no run folder.
 
 #### Scenario: Plan only
 

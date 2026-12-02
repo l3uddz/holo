@@ -3018,6 +3018,20 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
 }
 
 #[test]
+fn backup_dry_run_without_apps_omits_the_mode_line() {
+    let fx = Fixture::new();
+    fs::create_dir(fx.path("data")).unwrap();
+    fx.create()
+        .arg("--dry-run")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("would take one read-only btrfs snapshot").not())
+        .stderr(predicate::str::contains("would read live data").not())
+        .stderr(predicate::str::contains("would stop containers per app").not());
+}
+
+#[test]
 fn first_dry_run_shows_only_free_space_for_an_existing_backup_dir() {
     let fx = Fixture::new();
     fx.app("alpha");
