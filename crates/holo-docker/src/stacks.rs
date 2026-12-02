@@ -279,9 +279,7 @@ pub(crate) fn create(config: &mut Config, name: &str) -> Result<PathBuf> {
     check_stack_nesting(&path, config.stacks(), MOVE_STACKS_DIR)?;
     fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
     create_stack_dir(&path, name)?;
-    if let Err(err) = config.add_stack_checked(name, &path, |registry| {
-        check_stack_nesting(&path, registry, MOVE_STACKS_DIR)
-    }) {
+    if let Err(err) = config.add_stack(name, &path) {
         remove_created(&path);
         return Err(err);
     }
@@ -404,9 +402,8 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
-    config.add_stack_checked(&name, &path, |registry| {
-        check_stack_nesting(&path, registry, "")
-    })?;
+    check_stack_nesting(&path, config.stacks(), "")?;
+    config.add_stack(&name, &path)?;
     stack.mark()?;
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
@@ -841,14 +838,13 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn add_checks_nesting_through_a_link_and_against_the_current_registry() {
+    fn add_checks_nesting_through_a_link() {
         let tmp = tree(&["outer/web", "outer/x/inner/db"]);
         let outer = tmp.path().join("outer");
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(outer.join("x/inner"), &alias).unwrap();
-        let mut stale = config_with(&tmp, &[]);
-        let mut current = config_with(&tmp, &[("outer", "outer")]);
-        let err = add(&mut stale, alias.to_str().unwrap(), None).unwrap_err();
+        let mut config = config_with(&tmp, &[("outer", "outer")]);
+        let err = add(&mut config, alias.to_str().unwrap(), None).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!(
@@ -857,7 +853,7 @@ mod tests {
                 outer.display()
             )
         );
-        assert!(!current.remove_stack("alias").unwrap());
+        assert_eq!(config.stacks().len(), 1);
     }
 
     #[test]

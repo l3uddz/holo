@@ -220,28 +220,12 @@ impl Config {
     /// clean, absolute UTF-8 with a directory name, the path or its directory
     /// name is already registered, or the file cannot be locked, read or saved.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
-        self.add_stack_checked(name, path, |_| Ok(()))
-    }
-
-    /// Registers a stack after running the caller's check on the registry
-    /// under the config lock.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same errors as [`Self::add_stack`] and any error from `check`.
-    pub fn add_stack_checked(
-        &mut self,
-        name: &str,
-        path: &Path,
-        check: impl FnOnce(&BTreeMap<String, PathBuf>) -> Result<()>,
-    ) -> Result<()> {
         file::validate_stack(name, path)?;
         self.change_file(|file| {
             ensure!(
                 !file.stacks.contains_key(name),
                 "a stack named `{name}` is already registered"
             );
-            check(&file.stacks)?;
             file::check_unique(&file.stacks, name, path)?;
             file.stacks.insert(name.to_owned(), path.to_path_buf());
             Ok(true)
