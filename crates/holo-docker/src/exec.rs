@@ -20,6 +20,8 @@ pub(crate) struct Cmd {
     /// Indexes of arguments that logs and errors show masked.
     secret_args: Vec<usize>,
     own_group: bool,
+    /// Output lines that [`Cmd::run`] does not show.
+    hidden: fn(&[u8]) -> bool,
 }
 
 impl Cmd {
@@ -35,6 +37,7 @@ impl Cmd {
             stdin: None,
             secret_args: Vec::new(),
             own_group: false,
+            hidden: |_| false,
         }
     }
 
@@ -45,6 +48,12 @@ impl Cmd {
 
     pub(crate) const fn own_group(mut self, enabled: bool) -> Self {
         self.own_group = enabled;
+        self
+    }
+
+    /// Hides the output lines for which `hidden` returns true.
+    pub(crate) fn hide_lines(mut self, hidden: fn(&[u8]) -> bool) -> Self {
+        self.hidden = hidden;
         self
     }
 
@@ -84,7 +93,12 @@ impl Cmd {
         // pipe only once they are closed.
         drop(command);
         let input = self.feed_stdin(&mut child);
-        copy_indented(BufReader::new(reader), out, interrupt::stopping);
+        copy_indented(
+            BufReader::new(reader),
+            out,
+            self.hidden,
+            interrupt::stopping,
+        );
         let status =
             interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
         input?;
@@ -172,15 +186,21 @@ impl Cmd {
 const INDENT: &[u8] = b"    ";
 
 /// Copies `input` to `output` line by line, each line indented, as soon as
-/// it is complete. A last line without a newline gets one. Bytes pass
-/// through unchanged. When `output` fails, the rest of `input` is still
-/// read, so the command never blocks on a full pipe.
+/// it is complete, except the lines that `hidden` matches. A last line
+/// without a newline gets one. Bytes pass through unchanged. When `output`
+/// fails, the rest of `input` is still read, so the command never blocks on
+/// a full pipe.
 ///
 /// A signal that reaches `docker` while it starts the Compose plugin can
 /// make it print a flag error and its usage text, which reads as if holo
 /// passed a wrong flag. Once `stopping` says that holo forwarded a signal,
 /// that error and every line after it are dropped.
-fn copy_indented(mut input: impl BufRead, mut output: impl Write, stopping: impl Fn() -> bool) {
+fn copy_indented(
+    mut input: impl BufRead,
+    mut output: impl Write,
+    hidden: fn(&[u8]) -> bool,
+    stopping: impl Fn() -> bool,
+) {
     let mut line = Vec::new();
     let mut writable = true;
     let mut dropping = false;
@@ -198,10 +218,23 @@ fn copy_indented(mut input: impl BufRead, mut output: impl Write, stopping: impl
             debug!("dropping Docker's usage text after the interrupt");
             dropping = true;
         }
-        if writable && !dropping {
+        if writable && !dropping && !hidden(&line) {
             writable = write_indented(&mut output, &line).is_ok();
         }
     }
+}
+
+/// A progress line of one image layer in Compose's plain output, such as
+/// `7eaa652d74a4 Downloading 1.081MB`: a 12-digit hexadecimal layer ID and
+/// a status. Compose prints several per layer, so a pull of a large image
+/// floods the log. The `Image … Pulled` lines and errors stay.
+pub(crate) fn is_layer_progress(line: &[u8]) -> bool {
+    let line = line.trim_ascii_start();
+    line.len() > 13
+        && line[..12]
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+        && line[12] == b' '
 }
 
 /// The first line of the Docker CLI's error for an unknown flag.
@@ -248,7 +281,7 @@ mod tests {
 
     fn copy(input: &[u8], stopping: bool) -> Vec<u8> {
         let mut out = Vec::new();
-        copy_indented(input, &mut out, || stopping);
+        copy_indented(input, &mut out, |_| false, || stopping);
         out
     }
 
@@ -286,6 +319,35 @@ mod tests {
     }
 
     #[test]
+    fn hides_layer_progress_and_keeps_image_lines() {
+        let pull = [
+            " Image example/app:1 Pulling",
+            " 1e6e7ca511b9 Already exists 0B",
+            " 7eaa652d74a4 Downloading 48.55kB",
+            " 7eaa652d74a4 Pull complete 0B",
+            " Image example/app:1 Pulled",
+            "Error response from daemon: manifest unknown",
+        ]
+        .join("\n");
+        let mut out = Vec::new();
+        copy_indented(pull.as_bytes(), &mut out, is_layer_progress, || false);
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "     Image example/app:1 Pulling\n     Image example/app:1 Pulled\n    \
+             Error response from daemon: manifest unknown\n"
+        );
+    }
+
+    #[test]
+    fn layer_progress_needs_a_layer_id_and_a_status() {
+        assert!(is_layer_progress(b"5a02ea32f356 Waiting 0B\n"));
+        assert!(!is_layer_progress(b"5a02ea32f356\n"));
+        assert!(!is_layer_progress(b"5A02EA32F356 Waiting\n"));
+        assert!(!is_layer_progress(b"Container 5a02ea32f356 Started\n"));
+        assert!(!is_layer_progress(b"5a02ea32f3561 Waiting\n"));
+    }
+
+    #[test]
     fn indents_each_line() {
         assert_eq!(indented(b"a\nb\n"), b"    a\n    b\n");
         assert_eq!(indented(b""), b"");
@@ -316,7 +378,7 @@ mod tests {
     #[test]
     fn a_failing_output_still_drains_the_input() {
         let mut input = Cursor::new(b"a\nb\nc\n".to_vec());
-        copy_indented(&mut input, Failing, || false);
+        copy_indented(&mut input, Failing, |_| false, || false);
         assert_eq!(input.position(), 6);
     }
 

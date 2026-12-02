@@ -109,7 +109,8 @@ stack, see [Park a stack](stacks.md#park-a-stack-holo-stack-disable).
    [DNS records](caddy.md#dns-records).
 10. If a token is set, it logs in to GHCR (GitHub Container Registry). See
     [GHCR login](#ghcr-login).
-11. It pulls the images.
+11. It pulls the images. It shows one line when each image starts and
+    ends, and hides the progress of each layer.
 12. It deletes eligible DNS records for services in the active Compose
     configuration, including services that switch to a tunnel route. It
     warns if an address record can still block a tunnel route.
