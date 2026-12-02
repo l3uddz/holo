@@ -8,10 +8,12 @@ A backup run is one folder that `holo backup create` writes. It holds the
 configuration, the stacks, and the app data of the apps that it covers. An
 app is one service with its data in `<data_dir>/<name>`.
 
-Run these commands with the [static release binary](../README.md#install)
+Run these commands with the [static release binary][install]
 and a local Docker daemon (background service). holo reads and writes app
 files in a helper container. That container runs the same binary as root,
 so that it can read and write files that belong to other users.
+
+[install]: https://github.com/l3uddz/holo/blob/main/README.md#install
 
 ## Back up and restore
 

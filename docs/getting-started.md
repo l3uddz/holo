@@ -11,12 +11,14 @@ user must be able to run `docker`.
 
 ## Install holo
 
-Install holo as [Install](../README.md#install) in the README says. Then
-make sure that holo runs:
+Install holo as [Install][install] in the README says. Then make sure that
+holo runs:
 
 ```sh
 holo --version
 ```
+
+[install]: https://github.com/l3uddz/holo/blob/main/README.md#install
 
 ## Set the user that containers run as
 
