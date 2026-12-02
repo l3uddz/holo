@@ -335,8 +335,12 @@ verdict     no balance needed
 - `reclaim` shows the setting from
   [Free empty chunks automatically](#free-empty-chunks-automatically).
 - `operation` appears while a balance runs.
-- `verdict` says whether a balance would return unused space: at least
-  1 GiB, in data chunks that are less than 75% used.
+- `verdict` says whether a balance would help. Unused space inside chunks
+  costs no disk space once it is trimmed, so holo suggests a balance only
+  when unallocated space is below 10% of the size and data chunks hold at
+  least 1 GiB of unused space. Without such space, btrfs cannot make new
+  chunks, and writes can fail with `No space left on device` while `df`
+  still shows free space.
 
 The command only reads. It needs no `sudo`.
 
@@ -378,7 +382,8 @@ when you mean to expose them.
 - `reclaim not supported by this kernel`: the kernel has no automatic
   reclaim. Run a balance after you delete a lot of data.
 - The image file stays large after you delete data: wait for the weekly
-  trim, or run `sudo fstrim -v /opt`. If `verdict` names unused space, run
-  the balance from
-  [Free empty chunks automatically](#free-empty-chunks-automatically)
-  first.
+  trim, or run `sudo fstrim -v /opt`.
+- `verdict` says that unallocated space is low: run the balance from
+  [Free empty chunks automatically](#free-empty-chunks-automatically).
+  If it says that the filesystem is nearly full, delete data or make the
+  filesystem larger.
