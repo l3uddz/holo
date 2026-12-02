@@ -1630,8 +1630,30 @@ fn a_dangling_compose_link_preserves_the_earlier_run() {
     fs::remove_file(&link).unwrap();
     std::os::unix::fs::symlink("missing.yml", &link).unwrap();
 
+    assert_dangling_link_stops_backup(&fx, &link);
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn a_dangling_service_folder_link_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("db");
+    let target = fx.path("outside");
+    let link = fx.path("stack/db");
+    fs::rename(&link, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let earlier = fx.seed_run(FIRST_RUN);
+    fs::remove_dir_all(target).unwrap();
+
+    assert_dangling_link_stops_backup(&fx, &link);
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/db.tar.zst").is_file());
+}
+
+fn assert_dangling_link_stops_backup(fx: &Fixture, link: &Path) {
     let message = format!(
-        "✗ {} is a link to a file that is missing, so holo cannot tell whether alpha is a service; mount its target or remove the link\n",
+        "✗ {} is a link to a missing target, so holo cannot tell whether it holds a service; mount its target or remove the link\n",
         link.display()
     );
     for dry_run in [false, true] {
@@ -1645,8 +1667,6 @@ fn a_dangling_compose_link_preserves_the_earlier_run() {
             .code(1)
             .stderr(predicate::str::contains(&message));
     }
-    assert_eq!(fx.run(), earlier);
-    assert!(earlier.join("apps/alpha.tar.zst").is_file());
 }
 
 #[test]

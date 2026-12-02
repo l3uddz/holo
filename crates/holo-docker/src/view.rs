@@ -78,7 +78,7 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
 /// # Errors
 ///
 /// Returns an error if a registered folder is not a stack, its services cannot
-/// be read, or a service's `compose.yml` links to a missing file.
+/// be read, or a visible entry or its `compose.yml` links to a missing target.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
     config
         .stacks()
@@ -87,14 +87,9 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             let stack = open_registered_stack(name, root)?;
             let services = backup_services(root)?;
             // Restore also reads services from staged stacks, where external links can dangle.
-            if let Some(link) = stack.dangling_service_file()? {
-                let service = link
-                    .parent()
-                    .and_then(Path::file_name)
-                    .unwrap_or_default()
-                    .to_string_lossy();
+            if let Some(link) = stack.dangling_link()? {
                 bail!(
-                    "{} is a link to a file that is missing, so holo cannot tell whether {service} is a service; mount its target or remove the link",
+                    "{} is a link to a missing target, so holo cannot tell whether it holds a service; mount its target or remove the link",
                     link.display()
                 );
             }
