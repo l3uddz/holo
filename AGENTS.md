@@ -329,19 +329,20 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   pass, and force pushes and deletion are blocked. Renaming a CI job means
   updating the ruleset.
 - CodeRabbit reviews every pull request with the settings in
-  `.coderabbit.yaml`, and its approval counts as the required one. It
-  approves once every thread it opened is resolved. Address or answer each
-  of its findings. Keep its path instructions in line with the rules in
-  this file.
+  `.coderabbit.yaml`. It approves once every thread it opened is resolved.
+  The ruleset accepts any approval, but GitHub does not let the author
+  approve their own PR, so on the owner's PRs the approval comes from
+  CodeRabbit. Address or answer each of its findings. Keep its path
+  instructions in line with the rules in this file.
 - Track work in GitHub issues of this repository. Start each change on a
   short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
   `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the
   PR that there is no issue. Never invent an issue number.
 - Commit the scoped change, push the branch and open the PR into `main`.
   When the repository owner is the PR author, enable auto-merge with a merge
-  commit and the default message: the PR merges once CodeRabbit approves and
-  the checks pass. Never approve a PR yourself, and never merge one while a
-  CodeRabbit finding is open.
+  commit and the default message: the PR merges once it has an approval and
+  the seven checks pass. Never approve a PR yourself, and never merge one
+  while a CodeRabbit finding is open.
 
 ## Commits and pull requests
 
