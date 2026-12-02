@@ -23,3 +23,10 @@
 .nav-wrapper {
   display: block;
 }
+
+/* On a phone, the page padding is enough. */
+@media only screen and (max-width: 600px) {
+  .content main {
+    padding-inline: 0;
+  }
+}
