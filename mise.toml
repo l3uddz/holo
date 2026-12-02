@@ -94,7 +94,7 @@ rm -rf dist
 mkdir dist
 # Asset names carry no version, so `releases/latest` always finds them.
 tar -czf "dist/holo-$target.tar.gz" --owner=0 --group=0 --numeric-owner \
-  -C "target/$target/release" holo -C "$PWD" LICENSE-APACHE LICENSE-MIT
+  -C "${CARGO_TARGET_DIR:-target}/$target/release" holo -C "$PWD" LICENSE-APACHE LICENSE-MIT
 (cd dist && sha256sum "holo-$target.tar.gz" > SHA256SUMS)
 '''
 
