@@ -229,7 +229,7 @@ When a snapshot is available and an app's folder is a mount point, contains a mo
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL resolve links in each writable bind source before comparing it with the app folder. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
+Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
 #### Scenario: Stop and start
 
@@ -254,6 +254,16 @@ Without a snapshot, holo SHALL stop, archive and restart one app at a time. It S
 - **GIVEN** the container `tunnel` binds `/opt/plex/certs` and has the label `holo.backup.stop: "false"`
 - **WHEN** holo backs up `plex` without a snapshot
 - **THEN** holo doesn't stop `tunnel`
+
+### Requirement: Resolve bind sources in stop mode
+
+In stop mode, holo SHALL resolve links in each writable bind source before comparing it with the app folder. When holo cannot enter a folder of the source, it SHALL resolve the path up to that folder and keep the rest as written. A source that is a link holo cannot resolve SHALL be an error.
+
+#### Scenario: Bind through a link and a closed folder
+
+- **GIVEN** `alias` links to the app folder `db`, holo cannot enter `db/private`, and a running container binds `alias/private/writer` writable
+- **WHEN** the backup runs in stop mode
+- **THEN** holo stops that container
 
 ### Requirement: Broad binds during stop per app
 

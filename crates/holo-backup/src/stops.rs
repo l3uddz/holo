@@ -446,6 +446,7 @@ impl Drop for Stopped<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn stops_a_writer_with_a_linked_bind_into_the_app() {
@@ -471,6 +472,39 @@ mod tests {
             .applies(&app, &data, false, &mut BTreeSet::new())
             .unwrap();
         assert!(matches!(choice, Choice::Stop));
+    }
+
+    #[test]
+    fn stops_a_writer_bound_through_a_link_before_a_closed_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap().join("data");
+        let app = data.join("db");
+        let private = app.join("private");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("writer"), "").unwrap();
+        std::os::unix::fs::symlink("db", data.join("alias")).unwrap();
+        let containers = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "abc",
+                "/writer",
+                [{"Type": "bind", "Source": data.join("alias/private/writer"), "RW": true}],
+                "bridge",
+                null
+            ]]))
+            .unwrap(),
+        );
+        let mode = fs::metadata(&private).unwrap().permissions();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&private).is_ok() {
+            fs::set_permissions(&private, mode).unwrap();
+            return;
+        }
+
+        let selection = containers.for_backup(&app, &data, &mut BTreeSet::new());
+        fs::set_permissions(&private, mode).unwrap();
+
+        let ids: Vec<_> = selection.unwrap().stop.into_iter().map(|t| t.id).collect();
+        assert_eq!(ids, ["abc"]);
     }
 
     #[test]
