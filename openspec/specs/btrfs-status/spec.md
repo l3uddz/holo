@@ -44,7 +44,7 @@ When `data_dir` is not the mount point of its filesystem, or the mount's root is
 
 ### Requirement: Reclaim setting
 
-The `reclaim` line SHALL show `on at <n>%` when the data `bg_reclaim_threshold` is above 0, `dynamic` when it is 0 and `dynamic_reclaim` is 1, and `off` otherwise. When `periodic_reclaim` is 1 and reclaim is not off, the line SHALL end with `, periodic`. It SHALL show `not supported by this kernel` when the threshold file does not exist.
+The `reclaim` line SHALL show `not supported by this kernel` when the data `bg_reclaim_threshold` file does not exist. Otherwise it SHALL show `dynamic` when `dynamic_reclaim` is 1, whatever the threshold, because the kernel then shows the threshold it calculates. Otherwise it SHALL show `on at <n>%` when the threshold is above 0, and `off` when it is 0. When `periodic_reclaim` is 1 and reclaim is not off, the line SHALL end with `, periodic`.
 
 #### Scenario: Reclaim off
 
@@ -57,6 +57,12 @@ The `reclaim` line SHALL show `on at <n>%` when the data `bg_reclaim_threshold` 
 - **GIVEN** `bg_reclaim_threshold` is 50 and `periodic_reclaim` is 1
 - **WHEN** the user runs `holo system btrfs status`
 - **THEN** stdout shows `reclaim  on at 50%, periodic`
+
+#### Scenario: Dynamic reclaim with a calculated threshold
+
+- **GIVEN** `dynamic_reclaim` is 1 and `bg_reclaim_threshold` shows 40
+- **WHEN** the user runs `holo system btrfs status`
+- **THEN** stdout shows `reclaim  dynamic`
 
 ### Requirement: Balance verdict
 

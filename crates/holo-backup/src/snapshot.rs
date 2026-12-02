@@ -207,11 +207,7 @@ fn btrfs_available() -> bool {
 }
 
 fn mount_allows_delete(data: &Path, mounts: &[Mount]) -> bool {
-    mounts
-        .iter()
-        .filter(|mount| data.starts_with(&mount.path))
-        .max_by_key(|mount| mount.path.components().count())
-        .is_some_and(|mount| mount.user_delete)
+    holo_system::mountinfo::containing(mounts, data).is_some_and(|mount| mount.user_delete)
 }
 
 fn remove(path: &Path) -> Result<()> {
