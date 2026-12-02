@@ -1,0 +1,23 @@
+## MODIFIED Requirements
+
+### Requirement: Secrets stay out of the output
+
+holo SHALL never print or log the output of `docker compose config --format json` or of the service listing, and SHALL discard their stderr, because they can hold resolved secrets. It SHALL not include such output in errors. It SHALL skip a `.env` line that it cannot parse, warn only with the number of skipped lines, and never show the line. When it forwards a Docker line that starts with `failed to read `, holo SHALL keep the file and any `line N` and hide the rest.
+
+#### Scenario: Secret in the resolved configuration
+
+- **GIVEN** the resolved configuration holds a secret value
+- **WHEN** the user runs `holo -vv docker up`
+- **THEN** the secret appears nowhere on stdout or stderr
+
+#### Scenario: Unparsable .env line
+
+- **GIVEN** the stack's `.env` holds a line that cannot be parsed
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo warns that it ignored 1 line, without showing it
+
+#### Scenario: Compose rejects an env file
+
+- **GIVEN** line 2 of the stack's `.env` opens a quoted value and never closes it
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo shows Compose's `failed to read <path>/.env: line 2` without the value, and exits 1

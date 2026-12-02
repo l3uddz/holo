@@ -86,6 +86,11 @@ case "$*" in
     else
       printf 'cloudflared\nredis\n'
     fi ;;
+  *"config --quiet")
+    if [ -e "$HOLO_TEST_DIR/bad-env" ]; then
+      printf 'failed to read %s/.env: line 2: unterminated quoted value "env-s3cret\n' "$PWD" >&2
+      exit 1
+    fi ;;
   *"config --format json"*)
     image=$(cat "$HOLO_TEST_DIR/image" 2>/dev/null || echo ghcr.io/owner/app:v1)
     printf '{"name":"stack","services":{"a":{"image":"%s","environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$image" "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
@@ -1039,6 +1044,20 @@ fn docker_enable_and_disable_toggle_the_marker() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("no service named `nope`"));
+}
+
+#[test]
+fn compose_env_file_errors_never_show_a_value() {
+    let fx = Fixture::new();
+    fx.write("bad-env", "");
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "/.env: line 2 (holo hides the rest: it can quote a value)",
+        ))
+        .stderr(predicate::str::contains("env-s3cret").not());
 }
 
 #[test]
