@@ -1559,6 +1559,30 @@ fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
 }
 
 #[test]
+fn a_dangling_env_link_fails_before_writing_or_removing_runs() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let path = fx.path("config/env.toml");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("missing.toml", &path).unwrap();
+
+    for args in [&[][..], &["--dry-run"][..]] {
+        fx.create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
+                path.display()
+            )));
+        assert_eq!(fx.run(), earlier);
+        assert!(earlier.join("manifest.toml").is_file());
+    }
+}
+
+#[test]
 fn by_default_only_the_newest_healthy_run_stays() {
     let fx = Fixture::new();
     fx.app("alpha");

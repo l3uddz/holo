@@ -172,6 +172,7 @@ Only the `docker` commands of holo get the detected value. Plugins see
 
 ## If something goes wrong
 
+- If `config.toml` or `env.toml` links to a missing target, mount the filesystem that holds the target or remove the link.
 - If Compose stops with `run holo config set docker_gid <gid>`, holo did
   not detect the GID of the socket. Set `docker_gid` as described in
   [The GID of the Docker socket](#the-gid-of-the-docker-socket).

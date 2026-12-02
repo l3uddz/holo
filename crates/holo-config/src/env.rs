@@ -6,12 +6,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+#[cfg(any(unix, test))]
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use tracing::{debug, warn};
 
+use crate::file::read_or_empty;
 use crate::save;
 
 /// File name of the store, in the config file's directory.
@@ -142,13 +144,7 @@ impl Store {
     ///
     /// As [`Store::load`].
     pub(crate) fn read(path: PathBuf) -> Result<Self> {
-        let text = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to read {}", path.display()));
-            }
-        };
+        let text = read_or_empty(&path)?;
         let values = parse(&text).with_context(|| format!("invalid {}", path.display()))?;
         debug!(
             "loaded {} variable(s) from {}",
@@ -286,6 +282,22 @@ mod tests {
         fs::write(&path, text).unwrap();
         let store = Store::load(path);
         (tmp, store)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_env_link_names_the_path() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join(FILE_NAME);
+        std::os::unix::fs::symlink("missing.toml", &path).unwrap();
+
+        assert_eq!(
+            Store::read(path.clone()).unwrap_err().to_string(),
+            format!(
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
+                path.display()
+            )
+        );
     }
 
     #[test]

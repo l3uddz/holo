@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -25,12 +26,30 @@ pub(crate) struct Contents {
 
 /// Reads `path`; a missing file is empty.
 pub(crate) fn read(path: &Path) -> Result<Contents> {
-    let text = match fs::read_to_string(path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(err) => return Err(err).with_context(|| format!("failed to read {}", path.display())),
-    };
+    let text = read_or_empty(path)?;
     parse(&text).with_context(|| format!("invalid config {}", path.display()))
+}
+
+/// Reads TOML text. An absent file defaults to empty text. A dangling link is an error.
+pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
+    let err = match fs::read_to_string(path) {
+        Ok(text) => return Ok(text),
+        Err(err) => err,
+    };
+    if err.kind() == ErrorKind::NotFound {
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => bail!(
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
+                path.display()
+            ),
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(String::new()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to check {}", path.display()));
+            }
+            Ok(_) => {}
+        }
+    }
+    Err(err).with_context(|| format!("failed to read {}", path.display()))
 }
 
 /// Writes `contents` to `path` atomically, through a new temporary file and
@@ -171,6 +190,31 @@ pub(crate) fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<Pat
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn absent_config_is_empty() {
+        let tmp = TempDir::new().unwrap();
+        let contents = read(&tmp.path().join("config.toml")).unwrap();
+        assert!(contents.values.is_empty());
+        assert!(contents.stacks.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_config_link_names_the_path() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::os::unix::fs::symlink("missing.toml", &path).unwrap();
+
+        assert_eq!(
+            read(&path).unwrap_err().to_string(),
+            format!(
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
+                path.display()
+            )
+        );
+    }
 
     #[test]
     fn default_path_precedence() {
