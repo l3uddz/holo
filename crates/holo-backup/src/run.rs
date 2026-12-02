@@ -200,9 +200,10 @@ impl ArchiveRun<'_> {
         manifest::create_backup_dir(self.base)?;
         let run = Run::start(self.base, &manifest.time)?;
         step!("archiving the config and stacks");
-        manifest
-            .archives
-            .push(config_archive::write(self.config, &run.partial)?);
+        let archive = config_archive::write(self.config, &run.partial)?;
+        let size = size(archive.size);
+        manifest.archives.push(archive);
+        done!("archived the config and stacks ({size})");
         self.interrupt.check()?;
         let mut snapshot = take_snapshot(self.host, self.live, apps.is_empty(), &manifest.time);
         let backup = Backup {
@@ -807,23 +808,19 @@ fn check_free_space(config: &Config, base: &Path, estimate: Option<u64>) -> Resu
 fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<bool> {
     let space = FreeSpace::read(base, estimate)?;
     let minimum = config.backup_min_free();
+    let after = space.after();
     let created = if base.exists() {
         ""
     } else {
         " (the run creates it)"
     };
-    let estimated = estimate
-        .or(config.get(Key::BackupMinFree).map(|_| 0))
+    let estimated = estimate.map_or_else(String::new, |bytes| {
+        format!(", estimated run size {}", size(bytes))
+    });
+    let remaining = after
+        .filter(|_| estimate.is_some() && minimum > 0)
         .map_or_else(String::new, |bytes| {
-            format!(", estimated run size {}", size(bytes))
-        });
-    let remaining = config
-        .get(Key::BackupMinFree)
-        .map_or_else(String::new, |_| {
-            format!(
-                ", {} left after the run",
-                size(space.after().unwrap_or_default())
-            )
+            format!(", {} left after the run", size(bytes))
         });
     note!(
         "{} free at {}{created}{estimated}{remaining}",
@@ -831,7 +828,7 @@ fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<
         base.display()
     );
     match estimate {
-        Some(estimate) if space.after().is_none() => {
+        Some(estimate) if after.is_none() => {
             warn!(
                 "the run would fail: {}",
                 insufficient_space(space.free, estimate)

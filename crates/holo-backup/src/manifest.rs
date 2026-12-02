@@ -339,7 +339,7 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
         {
             ensure!(
                 !is_timestamp(part.strip_suffix(".partial").unwrap_or(part).as_bytes()),
-                "{name} ({}) is inside the run folder {part} of backup_dir {}; holo removes old run folders",
+                "{name} ({}) is inside the run folder {part} of backup_dir {}; holo removes old run folders, so move it or change backup_dir",
                 resolved.display(),
                 dir.display()
             );
@@ -483,7 +483,7 @@ mod tests {
                 assert_eq!(
                     backup_dir(&config).unwrap_err().to_string(),
                     format!(
-                        "a registered stack ({}) is inside the run folder {relative} of backup_dir {}; holo removes old run folders",
+                        "a registered stack ({}) is inside the run folder {relative} of backup_dir {}; holo removes old run folders, so move it or change backup_dir",
                         root.display(),
                         base.display()
                     )

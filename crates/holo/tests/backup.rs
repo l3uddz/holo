@@ -1429,6 +1429,35 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
 }
 
 #[test]
+fn ls_warns_about_a_run_without_a_manifest_and_totals_only_listed_runs() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let good = fx.seed_run(SECOND_RUN);
+    let incomplete = fx.path("backups").join(FIRST_RUN);
+    fs::create_dir(&incomplete).unwrap();
+    let bytes = fs::metadata(good.join("holo.tar.zst")).unwrap().len()
+        + fs::metadata(good.join("apps/alpha.tar.zst")).unwrap().len();
+
+    fx.holo()
+        .args(["backup", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with(format!(
+            "{SECOND_RUN}  complete  1 app  "
+        )))
+        .stdout(predicate::str::ends_with(format!(
+            "\ntotal  1 run  {}\n",
+            holo_log::size(bytes)
+        )))
+        .stdout(predicate::str::contains(FIRST_RUN).not())
+        .stderr(predicate::str::contains(format!(
+            "read run {FIRST_RUN}: read {}",
+            incomplete.join("manifest.toml").display()
+        )))
+        .stderr(predicate::str::contains("the list leaves it out"));
+}
+
+#[test]
 fn retention_removes_old_runs_and_partials_but_leaves_other_entries() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -2806,6 +2835,7 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
 
     fx.create()
         .args(["--dry-run", "alpha"])
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
         .env("HOLO_TEST_FREE_SPACE", "0")
         .assert()
         .success()
@@ -2813,6 +2843,7 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
             "0 B free at {}, estimated run size {needed}",
             fx.path("backups").display()
         )))
+        .stderr(predicate::str::contains("left after the run").not())
         .stderr(predicate::str::contains(format!(
             "! the run would fail: backup_dir has 0 B free, and the new run needs about {needed}",
         )));
@@ -2954,19 +2985,39 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
 }
 
 #[test]
-fn backup_dry_run_says_nothing_of_creating_an_existing_backup_dir() {
+fn first_dry_run_shows_only_free_space_for_an_existing_backup_dir() {
     let fx = Fixture::new();
     fx.app("alpha");
     fs::create_dir(fx.path("backups")).unwrap();
     fx.create()
         .arg("--dry-run")
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
+        .env("HOLO_TEST_FREE_SPACE", (2_u64 << 30).to_string())
         .assert()
         .success()
         .stderr(predicate::str::contains(format!(
-            "free at {}\n",
+            "2.0 GiB free at {}\n",
             fx.path("backups").display()
         )))
+        .stderr(predicate::str::contains(
+            "no earlier run to estimate the size of this run",
+        ))
         .stderr(predicate::str::contains("the run creates it").not());
+}
+
+#[test]
+fn dry_run_with_zero_minimum_shows_the_estimate_without_space_left() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.seed_run(FIRST_RUN);
+    fx.create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_MIN_FREE", "0")
+        .env("HOLO_TEST_FREE_SPACE", (1_u64 << 30).to_string())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("estimated run size"))
+        .stderr(predicate::str::contains("left after the run").not());
 }
 
 #[test]
@@ -4194,6 +4245,16 @@ fn backup_of_one_address_archives_only_that_app() {
     let created = fx.create().arg("media/alpha").assert().success();
     let run = fx.run();
     assert!(run.join("holo.tar.zst").is_file());
+    let config_bytes = fs::metadata(run.join("holo.tar.zst")).unwrap().len();
+    let config_done = format!(
+        "✓ archived the config and stacks ({})",
+        holo_log::size(config_bytes)
+    );
+    let stderr = String::from_utf8_lossy(&created.get_output().stderr);
+    let config_start = stderr.find("→ archiving the config and stacks").unwrap();
+    let config_finished = stderr.find(&config_done).unwrap();
+    let app_start = stderr.find("→ archiving alpha").unwrap();
+    assert!(config_start < config_finished && config_finished < app_start);
     let bytes = fs::metadata(run.join("apps/alpha.tar.zst")).unwrap().len();
     created.stderr(predicate::str::contains(format!(
         "✓ archived alpha ({})",

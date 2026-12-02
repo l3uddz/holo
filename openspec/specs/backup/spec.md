@@ -79,7 +79,7 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 - **GIVEN** `backup_dir` is `/srv/backups` and the registered stack `media` is at `/srv/backups/20000101T000000Z.partial`
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo refuses the layout, explains that it removes old run folders, and writes no run
+- **THEN** holo refuses the layout, explains that it removes old run folders, tells the user to move the stack or change `backup_dir`, and writes no run
 
 ### Requirement: Registered stacks must be available
 
@@ -150,6 +150,11 @@ If no selected app has a data folder and the newest healthy local run for this h
 - **GIVEN** a file in a stack folder that the user can't read
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo warns and names the file, leaves it out of `holo.tar.zst`, lists it in the manifest, and finishes the run
+
+#### Scenario: Config archive written
+
+- **WHEN** holo finishes the config archive
+- **THEN** it logs `✓ archived the config and stacks (<size>)` with the size in the units of `holo backup ls`
 
 ### Requirement: Snapshot
 
@@ -449,7 +454,7 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 
 ### Requirement: List runs
 
-`holo backup ls` SHALL print one line per run in `backup_dir` to stdout, newest first, with the run name, its state (`complete`, `failed: <n>` or `incomplete`), the number of apps, the size and the modes. The app count SHALL read `1 app` or `<n> apps`. A finished run's size SHALL be the sum of its archives. An interrupted run's size SHALL be the sum of the files in its folder. Sizes SHALL use binary units with one decimal, such as `1.5 GiB`, or bytes below 1 KiB, such as `512 B`.
+`holo backup ls` SHALL list readable runs in `backup_dir` on stdout, newest first. Each line SHALL give the name, state (`complete`, `failed: <n>` or `incomplete`), count (`1 app` or `<n> apps`), size and modes. The size SHALL sum the archives for a finished run and the files for a partial run. Sizes SHALL use binary units with one decimal, or bytes below 1 KiB. holo SHALL warn about unreadable runs and continue the list.
 
 #### Scenario: Runs listed
 
@@ -457,9 +462,15 @@ With `--dry-run`, `holo backup create` SHALL print whether it would use a snapsh
 - **WHEN** the user runs `holo backup ls`
 - **THEN** stdout lists both, and marks the interrupted one `incomplete`
 
+#### Scenario: Unreadable run omitted
+
+- **GIVEN** a readable run and a finished run folder without a manifest
+- **WHEN** the user runs `holo backup ls`
+- **THEN** holo warns that the list leaves out the unreadable run, prints the readable run and its total, and exits with 0
+
 ### Requirement: Total of the runs
 
-After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>`, with `1 run` for one run, and the sum of the sizes on the lines above. It SHALL print no total line when there is no run.
+After the runs, `holo backup ls` SHALL print `total  <n> runs  <size>`, with `1 run` for one listed run, and the sum of the sizes on the lines above. It SHALL print no total line when the list is empty.
 
 #### Scenario: Total of the runs
 
@@ -691,7 +702,7 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 
 - **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
 - **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
-- **THEN** holo warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
+- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
 
 ### Requirement: Archive progress
 
@@ -739,10 +750,22 @@ After the space check passes, if free space in `backup_dir` minus the estimate (
 
 ### Requirement: Minimum free space in a dry run
 
-When `backup_min_free` is set, `holo backup create --dry-run` SHALL print the space left after the run next to the free space and the estimate. When the real run would skip, it SHALL warn `the run would be skipped` with the same sizes, list no containers to stop and no runs to upload or remove, and exit with 0 unless planning fails.
+`holo backup create --dry-run` SHALL print an estimated run size only when it has an estimate. It SHALL print space left after the run only when it has an estimate, `backup_min_free` is above 0 and the estimate fits. When the real run would skip, it SHALL warn `the run would be skipped` with the same sizes, list no containers to stop and no runs to upload or remove, and exit with 0 unless planning fails.
 
 #### Scenario: Dry run that would skip
 
 - **GIVEN** `backup_min_free` is `100G`, `backup_dir` has 150.0 GiB free, and the estimate is 80.0 GiB
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo prints `70.0 GiB left after the run`, warns that the run would be skipped, lists no stop, upload or removal, and exits with 0
+
+#### Scenario: Dry run without an estimate
+
+- **GIVEN** `backup_min_free` is set, and there is no earlier run for this host
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo prints the free space at `backup_dir` and notes that there is no earlier run to estimate the size
+
+#### Scenario: Dry run with no minimum
+
+- **GIVEN** `backup_min_free` is 0 and an estimate fits in the free space
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo prints the free space and estimate, with no space left after the run

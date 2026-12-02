@@ -105,6 +105,9 @@ The last line shows how many runs there are and the space they use:
 total  2 runs  3.3 GiB
 ```
 
+If holo cannot read a run, it warns and leaves that run out of the list and
+the total.
+
 An interrupted run has a `.partial` suffix. `latest` selects the newest finished run, which can contain failed
 apps.
 
@@ -137,8 +140,10 @@ holo config set backup_min_free 100G
 holo subtracts the estimated run size from the free space. If the space left
 would be less than the minimum, holo skips the backup. If it would equal the
 minimum, the backup runs. The estimate comes from an earlier run, so a new
-run can use more than the estimate. A dry run shows the space left. If the
-backup would skip, the dry run warns and lists no stops, uploads or removals.
+run can use more than the estimate. A dry run shows the space left after the
+run when the minimum is above zero and there is an estimate that fits.
+If the backup would skip, the dry run warns and lists no stops, uploads or
+removals.
 Use `0` or unset `backup_min_free` to turn off the minimum.
 
 To keep more healthy runs on this host, set `backup_keep_local`.
@@ -502,7 +507,7 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   It exits with 1 before stopping containers, writing, uploading or removing
   a run.
 - If holo reports that a folder is inside a run folder of `backup_dir`,
-  set `backup_dir` to a location where removing old runs leaves that folder safe.
+  move that folder or change `backup_dir`. holo removes old run folders.
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.
