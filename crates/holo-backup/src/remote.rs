@@ -184,6 +184,7 @@ impl<'a> Remote<'a> {
 
     fn upload(&self, dir: &Path, name: &str, existing: Option<&RemoteRun>) -> Result<()> {
         let path = self.run_path(name);
+        detail!("checking {name} before the upload");
         let local = files_for_upload(dir)?;
         if let Some(existing) = existing {
             check_remote_files(&local, &existing.files)?;
@@ -478,6 +479,9 @@ fn run_files(interrupt: &Interrupt, path: &str) -> Result<Files> {
     Ok(files)
 }
 
+/// The files of the local run `dir`, after checking every complete archive
+/// against the size and SHA-256 that its manifest records, so that a run
+/// whose bytes changed after the backup never counts as uploaded.
 fn files_for_upload(dir: &Path) -> Result<Files> {
     let files = local_files(dir)?;
     let manifest = Manifest::read(dir)?;
@@ -492,6 +496,8 @@ fn files_for_upload(dir: &Path) -> Result<Files> {
             "local archive {} is missing or has the wrong size",
             path.display()
         );
+        verify::checked_file(archive, &dir.join(&path))
+            .with_context(|| format!("local archive {} failed its check", path.display()))?;
     }
     Ok(files)
 }

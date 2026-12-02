@@ -213,6 +213,10 @@ count. When an upload fails, holo keeps the local runs that still belong
 on the remote and tries again after the next backup. If an upload or
 removal fails, the command exits with 1 after it tries the other runs.
 
+Before each upload, holo checks every archive of the run against the
+SHA-256 in its manifest. A run whose archives changed since the backup is
+not uploaded, so it never replaces an older good run on the remote.
+
 To retry uploads without writing a new run, use `holo backup upload`.
 It also removes old runs under the same rules as `holo backup create`.
 
@@ -606,6 +610,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo warns `upload interrupted; run holo backup upload to finish it`,
   the new backup is already on disk. Run `holo backup upload` to finish the
   upload and apply retention.
+- If holo warns that a local archive failed its check, the archive changed
+  after the backup, for example through a disk error. holo does not upload
+  that run. Run `holo backup verify <run>` to see which archives are
+  damaged, and check the disk.
 - If holo warns `cannot list backup remote`, check the remote with
   `rclone lsjson --stat <backup_remote>`. holo skips uploads and deletions
   until the listing works.
