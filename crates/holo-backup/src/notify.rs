@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, ensure};
 use holo_config::{BackupLockHeld, Config, Key};
 use holo_http::{Secret, agent, describe};
+use holo_log::done;
 use serde_json::Value;
 use tracing::warn;
 use ureq::Agent;
@@ -183,8 +184,9 @@ fn cut(text: &str, limit: usize) -> String {
 pub(crate) fn send_test(config: &Config) {
     if let Some(notifier) = Notifier::from_config(config) {
         let title = format!("holo notifications work on {}", notifier.host);
-        if let Err(err) = notifier.send(&title, "The backup schedule is installed.", "0") {
-            warn!("could not send the Pushover test notification: {err}");
+        match notifier.send(&title, "The backup schedule is installed.", "0") {
+            Ok(()) => done!("sent a Pushover test notification"),
+            Err(err) => warn!("could not send the Pushover test notification: {err}"),
         }
     }
 }
