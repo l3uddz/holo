@@ -74,7 +74,7 @@ Before applying a restore plan, holo SHALL check the required hashes, free space
 
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times, ACLs and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
 
 #### Scenario: App restored
 
@@ -118,6 +118,16 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 - **WHEN** the user next runs `holo restore`
 - **THEN** holo notes `<path> is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it` for the `.plex.restore-*` folder
 - **AND** it notes that the `.plex.replaced-*` folder holds old data from an earlier restore, and keeps both folders
+
+### Requirement: Restore app ACLs
+
+holo SHALL keep recorded ACLs, including the app folder's. A member without a recorded ACL SHALL have none after the restore, also when `data_dir` has a default ACL.
+
+#### Scenario: data_dir with a default ACL
+
+- **GIVEN** `data_dir` has a default ACL and the archive includes members with and without recorded ACLs
+- **WHEN** the user restores the app
+- **THEN** each restored member has only its recorded ACLs, including the app folder
 
 ### Requirement: Owners on another host
 
