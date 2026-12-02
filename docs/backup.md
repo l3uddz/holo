@@ -30,6 +30,8 @@ named `plex`. You can use the service name alone when it identifies the
 app.
 
 - Use a real folder at `<data_dir>/<name>` for each app.
+- Keep each app data folder separate from all registered stack folders.
+  Backup and restore refuse a folder that matches, is inside, or contains a stack folder.
 - Without an address, a backup covers the apps in every registered stack.
   It includes disabled services when they have a data folder.
 - Use a service folder name of up to 228 bytes, with no colon and no
@@ -511,6 +513,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   a run.
 - If holo reports that a folder is inside a run folder of `backup_dir`,
   move that folder or change `backup_dir`. holo removes old run folders.
+- If holo reports that an app data folder overlaps a stack, set `data_dir`
+  to a folder outside the stacks. Move the app data there.
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.

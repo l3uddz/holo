@@ -524,6 +524,30 @@ fn mode(path: &Path) -> u32 {
 }
 
 #[test]
+fn backup_refuses_app_data_that_overlaps_a_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+
+    for extra in [&[][..], &["--dry-run"], &["beta", "--dry-run"]] {
+        fx.create()
+            .args(extra)
+            .env("HOLO_DATA_DIR", fx.path("stack"))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "the data folder of app `alpha` ({}) overlaps stack `media` ({}); \
+                 holo backs up stack files and app data apart, so set data_dir to a folder outside \
+                 the stacks and move the app data there",
+                fx.path("stack/alpha").display(),
+                fx.path("stack").display()
+            )));
+        assert!(!fx.path("backups").exists());
+    }
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
 fn archive_progress_reports_bytes_and_uses_an_earlier_size_only_as_an_estimate() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -3377,6 +3401,34 @@ fn restore_refuses_a_run_inside_the_app_folder() {
         for (path, contents) in &run_files {
             assert_eq!(fs::read(path).unwrap(), *contents);
         }
+    }
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn restore_refuses_app_data_that_overlaps_a_stack() {
+    let fx = backed_up();
+    let compose = "services: {}\n# Edited after the backup\n";
+    fx.write("stack/alpha/compose.yml", compose);
+
+    for extra in [&["--dry-run"][..], &[]] {
+        restore(&fx)
+            .arg("alpha")
+            .args(extra)
+            .env("HOLO_DATA_DIR", fx.path("stack"))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "the data folder of app `alpha` ({}) overlaps stack `media` ({}); \
+                 holo backs up stack files and app data apart, so set data_dir to a folder outside \
+                 the stacks and move the app data there",
+                fx.path("stack/alpha").display(),
+                fx.path("stack").display()
+            )));
+        assert_eq!(
+            fs::read_to_string(fx.path("stack/alpha/compose.yml")).unwrap(),
+            compose
+        );
     }
     assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
