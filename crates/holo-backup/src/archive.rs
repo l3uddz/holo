@@ -13,6 +13,8 @@ use tracing::warn;
 
 use crate::walk::{self, Entry, Padded};
 
+pub(crate) const HEX_XATTR_PREFIX: &str = "HOLO.xattr.hex.";
+
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct Stats {
     pub bytes: u64,
@@ -391,9 +393,24 @@ fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
         let mut value = vec![0; size];
         let count = rustix::fs::lgetxattr(path, text, value.as_mut_slice())?;
         value.truncate(count);
-        attrs.push((format!("SCHILY.xattr.{text}"), value));
+        // The tar reader splits PAX records at line feeds.
+        if value.contains(&b'\n') {
+            attrs.push((format!("{HEX_XATTR_PREFIX}{text}"), hex_bytes(&value)));
+        } else {
+            attrs.push((format!("SCHILY.xattr.{text}"), value));
+        }
     }
     Ok(attrs)
+}
+
+fn hex_bytes(value: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut hex = Vec::with_capacity(value.len() * 2);
+    for &byte in value {
+        hex.push(DIGITS[usize::from(byte >> 4)]);
+        hex.push(DIGITS[usize::from(byte & 0x0f)]);
+    }
+    hex
 }
 
 fn precise_time(seconds: i64, nanos: i64) -> String {

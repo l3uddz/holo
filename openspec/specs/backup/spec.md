@@ -334,6 +334,13 @@ An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL star
 - **WHEN** the user runs `zstd -d < apps/plex.tar.zst | tar -x -C /tmp/plex`
 - **THEN** the files of `/opt/plex` appear in `/tmp/plex`
 
+#### Scenario: Extended attribute value contains a line feed
+
+- **GIVEN** an extended attribute whose value contains a line feed (`0x0A`)
+- **WHEN** holo writes the app archive
+- **THEN** it stores the value as lowercase hex in `HOLO.xattr.hex.<name>`
+- **AND** GNU tar skips that attribute during extraction and warns about the unknown keyword
+
 #### Scenario: Root-owned file
 
 - **GIVEN** `/opt/ss/config.toml` is owned by root with mode 0600
