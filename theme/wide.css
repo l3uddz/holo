@@ -30,3 +30,15 @@
     padding-inline: 0;
   }
 }
+
+/* Use Menlo for all text, with the usual monospace fonts after it. */
+:root {
+  --mono-font: Menlo, "Source Code Pro", Consolas, "DejaVu Sans Mono", monospace;
+}
+
+html,
+body,
+.content,
+.sidebar {
+  font-family: var(--mono-font);
+}

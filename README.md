@@ -19,20 +19,20 @@ holo <name> ...                             # runs the holo-<name> plugin
 
 ## Install
 
-Each release publishes a static x86_64 Linux binary, `holo-x86_64-unknown-linux-musl.tar.gz`, and its checksum (a value that lets you check that the file is intact) in `SHA256SUMS`. If you signed in to the [GitHub CLI](https://cli.github.com/), run these commands. They also work while the repository is private:
+Each release publishes a static x86_64 Linux binary and its checksum file, `SHA256SUMS`. Download both, check the archive and install the binary into `~/.local/bin`:
 
 ```sh
-gh release download --repo l3uddz/holo \
-  --pattern holo-x86_64-unknown-linux-musl.tar.gz --pattern SHA256SUMS
+cd "$(mktemp -d)"
+base=https://github.com/l3uddz/holo/releases/latest/download
+curl -fsSLO "$base/holo-x86_64-unknown-linux-musl.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
 sha256sum -c SHA256SUMS
 tar -xzf holo-x86_64-unknown-linux-musl.tar.gz holo
-install -m 0755 holo ~/.local/bin/holo
+install -D -m 0755 holo ~/.local/bin/holo
 holo --version
 ```
 
-Without a tag, `gh release download` fetches the latest release. To install a specific version, put a tag such as `v0.1.0` after `download`.
-
-Install holo into a folder that your user can write to, such as `~/.local/bin`, so that `holo update` can replace it later.
+Keep holo in a folder that your user can write to, so that `holo update` can replace it. [Getting started](https://l3uddz.github.io/holo/getting-started.html#install-holo) has the details.
 
 To install from source, run `cargo install --git https://github.com/l3uddz/holo --locked holo`, or run `mise run install` from a checkout.
 
