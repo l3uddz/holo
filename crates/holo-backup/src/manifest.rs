@@ -438,6 +438,31 @@ pub(crate) fn timestamp(seconds: u64) -> String {
     format!("{year:04}{month:02}{day:02}T{hour:02}{minute:02}{second:02}Z")
 }
 
+/// Seconds since the Unix epoch at the start of a run, from its name
+/// `YYYYMMDDTHHMMSSZ`, or `None` for another name.
+pub(crate) fn run_seconds(name: &str) -> Option<u64> {
+    if !is_timestamp(name.as_bytes()) {
+        return None;
+    }
+    let field = |from: usize, to: usize| name.get(from..to)?.parse::<u64>().ok();
+    let (month, day) = (field(4, 6)?, field(6, 8)?);
+    if !(1..=12).contains(&month) || day == 0 {
+        return None;
+    }
+    let days = days_from_civil(field(0, 4)?, month, day)?;
+    Some(days * 86_400 + field(9, 11)? * 3_600 + field(11, 13)? * 60 + field(13, 15)?)
+}
+
+fn days_from_civil(year: u64, month: u64, day: u64) -> Option<u64> {
+    // The inverse of `civil_date`, with years starting in March.
+    let year = year.checked_sub(u64::from(month <= 2))?;
+    let (era, yoe) = (year / 400, year % 400);
+    let mp = if month > 2 { month - 3 } else { month + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    (era * 146_097 + doe).checked_sub(719_468)
+}
+
 fn civil_date(days: u64) -> (u64, u64, u64) {
     // Shift to a March-based Gregorian year, then work in 400-year eras.
     let days = days + 719_468;
@@ -459,6 +484,21 @@ mod tests {
     use super::*;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
     use tempfile::tempdir;
+
+    #[test]
+    fn run_seconds_reverse_the_run_name() {
+        for seconds in [0, 951_782_400, 1_795_984_255, 4_107_542_399] {
+            assert_eq!(run_seconds(&timestamp(seconds)), Some(seconds));
+        }
+        for name in [
+            "20261302T000000Z",
+            "20261200T000000Z",
+            "19691231T235959Z",
+            "latest",
+        ] {
+            assert_eq!(run_seconds(name), None, "{name}");
+        }
+    }
 
     #[test]
     fn resolves_a_link_before_a_closed_folder() {

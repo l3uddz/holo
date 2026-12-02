@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -14,10 +14,10 @@ use tracing::warn;
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::notify::Summary;
-use crate::overview::{RemoteRun as RunSummary, size};
+use crate::overview::{RemoteRun as RunSummary, configured_dir, local_listing, size};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
-use crate::{rclone, run, verify};
+use crate::{combined, rclone, run, table, verify};
 
 type Files = BTreeMap<String, u64>;
 type Runs = BTreeMap<String, RemoteRun>;
@@ -81,14 +81,35 @@ impl<'a> Remote<'a> {
         let Some(runs) = self.checked_listing(self.runs())? else {
             return Ok(ExitCode::FAILURE);
         };
-        let mut stdout = io::stdout().lock();
+        let now = table::now();
         let mut total = 0_u64;
-        let count = runs.len();
-        for run in summaries(runs) {
-            writeln!(stdout, "{}  {}  {}", run.name, run.state(), size(run.bytes))?;
-            total = total.saturating_add(run.bytes);
-        }
-        verify::write_total(&mut stdout, count, total)?;
+        let rows: Vec<_> = summaries(runs)
+            .map(|run| {
+                total = total.saturating_add(run.bytes);
+                vec![
+                    table::name_and_age(&run.name, now),
+                    run.state().to_owned(),
+                    size(run.bytes),
+                ]
+            })
+            .collect();
+        let mut stdout = io::stdout().lock();
+        table::write_rows(&mut stdout, &rows)?;
+        verify::write_total(&mut stdout, rows.len(), total)?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn print_all(&self, base: &Path) -> Result<ExitCode> {
+        let Some(runs) = self.checked_listing(self.runs())? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        let local = local_listing(base)?.filter_map(verify::readable);
+        combined::write(
+            &mut io::stdout().lock(),
+            table::now(),
+            local,
+            summaries(runs),
+        )?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -334,6 +355,14 @@ pub(crate) fn ls(config: &Config, host: Option<&str>) -> Result<ExitCode> {
     let interrupt = Interrupt::new(config)?;
     let remote = Remote::new(config, &host, &interrupt)?;
     interrupt.finish("backup ls", remote.print_runs())
+}
+
+pub(crate) fn ls_all(config: &Config) -> Result<ExitCode> {
+    let base = configured_dir(config)?;
+    let host = manifest::host_name(config)?;
+    let interrupt = Interrupt::new(config)?;
+    let remote = Remote::new(config, &host, &interrupt)?;
+    interrupt.finish("backup ls", remote.print_all(&base))
 }
 
 pub(crate) fn download(config: &Config, run: &str, host: Option<&str>) -> Result<ExitCode> {

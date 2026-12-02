@@ -101,12 +101,15 @@ folder of the configuration file.
 Run folders use mode 0700, and their files use mode 0600. Keep copies
 private, because they contain secrets.
 
-`holo backup ls` shows the runs, newest first, with the size of each run.
-The last line shows how many runs there are and the space they use:
+`holo backup ls` shows the runs, newest first, in aligned columns. Each
+line starts with the run name, which is the time the run started in UTC,
+and how long ago that was. Then come the state, the number of apps, the size
+and the modes. The last line shows how many runs there are and the space
+they use:
 
 ```text
-20261202T030000Z  complete  3 apps  1.7 GiB  snapshot
-20261201T030000Z  complete  3 apps  1.6 GiB  snapshot
+20261202T030000Z (5h ago)  complete  3 apps  1.7 GiB  snapshot
+20261201T030000Z (1d ago)  complete  3 apps  1.6 GiB  snapshot
 total  2 runs  3.3 GiB
 ```
 
@@ -219,9 +222,31 @@ holo backup ls --remote
 holo backup ls --remote --host old-host
 ```
 
-The remote list shows each run's size and marks it `uploaded` or
-`incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
+The remote list shows each run's name, age and size, and marks it
+`uploaded` or `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
+
+To see the local runs and the remote runs in one list, use `--all`:
+
+```sh
+holo backup ls --all
+```
+
+```text
+20261202T030000Z (5h ago)  local         complete  3 apps  1.7 GiB  snapshot
+20261201T030000Z (1d ago)  local+remote  complete  3 apps  1.6 GiB  snapshot
+20261130T030000Z (2d ago)  remote        uploaded  -       1.6 GiB  -
+total  3 runs  4.9 GiB
+```
+
+Each run gets one line. The word after the age says where the run is:
+`local`, `remote`, or `local+remote` for a run in both places. A run with a
+local copy shows the fields of `holo backup ls`. If the remote copy of such a
+run has no manifest, the place is `local+remote(incomplete)`. The remote half
+lists only this host's folder, so you can't combine `--all` with `--remote`
+or `--host`. The local half lists every run in `backup_dir`, as
+`holo backup ls` does, including a run that you downloaded from another
+host.
 
 During a long upload or download, rclone reports byte counts once a second.
 holo uses them to show progress.

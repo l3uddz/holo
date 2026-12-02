@@ -145,6 +145,7 @@ mod tests {
             ("backup upload", &[], Terminal, true),
             ("backup download", &[], Terminal, false),
             ("backup ls", &["--remote"], Pane, false),
+            ("backup ls", &["--all"], Pane, false),
             ("backup schedule daily", &["--at=02:30"], Terminal, false),
             ("backup schedule weekly", &["--day=sat"], Terminal, false),
             ("backup schedule off", &[], Terminal, true),
