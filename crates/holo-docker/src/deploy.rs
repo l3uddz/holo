@@ -16,7 +16,7 @@ use crate::dns_plan::Phase;
 use crate::dotenv;
 use crate::exec::{self, Cmd};
 use crate::files::{self, Snapshot};
-use crate::ghcr::Credentials;
+use crate::ghcr::{self, Credentials};
 use crate::images;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::interrupt::{self, Interrupted};
@@ -228,7 +228,10 @@ impl<'a> Deployment<'a> {
         let prepared = self.prepare_host(before, &generated)?;
         self.ensure_networks(&prepared.wired.networks)?;
         let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.file)?;
-        self.login(dotenv)?;
+        self.login(
+            dotenv,
+            prepared.inspected.as_ref().map(|(config, _)| config),
+        )?;
 
         step!("pulling images");
         self.run(
@@ -873,8 +876,14 @@ impl<'a> Deployment<'a> {
     }
 
     /// Logs in to GHCR with credentials from the environment, `holo env`, or
-    /// the stack's parsed `.env`, in that order.
-    fn login(&self, dotenv: &HashMap<String, String>) -> Result<()> {
+    /// the stack's parsed `.env`, in that order, when the resolved `config`
+    /// needs it. Without `config` holo cannot tell, so it logs in whenever
+    /// a token is set.
+    fn login(&self, dotenv: &HashMap<String, String>, config: Option<&Value>) -> Result<()> {
+        if !config.is_none_or(ghcr::needed) {
+            note!("no image from ghcr.io; skipping GHCR login");
+            return Ok(());
+        }
         let vars = |key: &str| {
             std::env::var(key)
                 .ok()

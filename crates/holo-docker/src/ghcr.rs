@@ -1,11 +1,37 @@
-//! GHCR credentials from the environment, `holo env` or the stack's `.env`.
+//! GHCR credentials from the environment, `holo env` or the stack's `.env`,
+//! and whether a stack needs them.
 
 use std::collections::HashMap;
 use std::fmt;
 
 use anyhow::{Context as _, Result};
+use serde_json::Value;
 
 use crate::exec::Cmd;
+
+/// Whether the resolved configuration `config` needs a GHCR login: a
+/// service uses an image from `ghcr.io/`, or builds one, whose Dockerfile
+/// may pull from there.
+pub(crate) fn needed(config: &Value) -> bool {
+    const HOST: &str = "ghcr.io/";
+    let from_ghcr = |image: &str| {
+        image
+            .get(..HOST.len())
+            .is_some_and(|host| host.eq_ignore_ascii_case(HOST))
+    };
+    config
+        .get("services")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|services| services.values())
+        .any(|service| {
+            service.get("build").is_some()
+                || service
+                    .get("image")
+                    .and_then(Value::as_str)
+                    .is_some_and(from_ghcr)
+        })
+}
 
 /// `GHCR_USER` / `GHCR_TOKEN` for `docker login ghcr.io`.
 pub(crate) struct Credentials {
@@ -63,7 +89,28 @@ impl fmt::Debug for Credentials {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+
+    #[test]
+    fn needed_only_for_ghcr_images_or_builds() {
+        let cases = [
+            (json!({"image": "ghcr.io/owner/app:v1"}), true),
+            (json!({"image": "GHCR.IO/owner/app:v1"}), true),
+            (json!({"build": {"context": "."}}), true),
+            (json!({"image": "docker.io/library/nginx:1.27"}), false),
+            (json!({"image": "example.com/ghcr.io/app"}), false),
+            (json!({"image": "ghcr.io"}), false),
+            (json!({}), false),
+        ];
+        for (service, expected) in cases {
+            let config = json!({"services": {"a": {"image": "redis:7"}, "b": service}});
+            assert_eq!(needed(&config), expected, "{service}");
+        }
+        assert!(!needed(&json!({"services": {}})));
+        assert!(!needed(&json!({})));
+    }
 
     fn dotenv(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs

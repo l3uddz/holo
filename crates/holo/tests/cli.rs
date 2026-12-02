@@ -23,7 +23,8 @@ use tempfile::TempDir;
 /// lists no containers of the project, and answers
 /// `compose config --format json` with the project `stack`, a resolved
 /// secret, a diagnostic quoting it, and one bind mount inside and one
-/// outside the data directory. The project's folder listing prints the
+/// outside the data directory. Its service's image is the test's `image`,
+/// or `ghcr.io/owner/app:v1`. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 /// For service listing, it records the directory and uses `service-list` if
 /// present. With `terminate-inspect`, `terminate-listing`, `terminate-pull`
@@ -86,7 +87,8 @@ case "$*" in
       printf 'cloudflared\nredis\n'
     fi ;;
   *"config --format json"*)
-    printf '{"name":"stack","services":{"a":{"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
+    image=$(cat "$HOLO_TEST_DIR/image" 2>/dev/null || echo ghcr.io/owner/app:v1)
+    printf '{"name":"stack","services":{"a":{"image":"%s","environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$image" "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
 esac
 "#;
@@ -1175,6 +1177,34 @@ fn ghcr_credentials_from_holo_env_win_over_the_stack_env_and_the_user_is_masked(
             .contains("login ghcr.io -u someone --password-stdin\n")
     );
     assert_eq!(fx.read("login.stdin"), "stored-token");
+}
+
+#[test]
+fn docker_up_skips_the_ghcr_login_without_a_ghcr_image() {
+    let fx = Fixture::new();
+    fx.write("image", "docker.io/library/nginx:1.27");
+    fx.write("stack/.env", "GHCR_USER=someone\nGHCR_TOKEN=s3cret\n");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "\n· no image from ghcr.io; skipping GHCR login\n",
+        ))
+        .stderr(predicate::str::contains("logging in").not());
+    assert!(!fx.read("docker.log").contains("login"));
+    assert!(!fx.path("login.stdin").exists());
+}
+
+#[test]
+fn docker_up_logs_in_when_the_configuration_cannot_be_read() {
+    let fx = Fixture::new().with_bin("failing-pull");
+    fx.write("stack/.env", "GHCR_USER=someone\nGHCR_TOKEN=s3cret\n");
+    fx.holo().args(["docker", "up"]).assert().failure();
+    assert!(
+        fx.read("docker.log")
+            .contains("login ghcr.io -u someone --password-stdin\n")
+    );
 }
 
 #[test]

@@ -8,7 +8,7 @@ by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 
 | Command | What it does |
 | --- | --- |
-| `holo docker up [<stack>…]` | Write the generated Compose files, create missing networks and bind-mount paths, log in to GHCR, pull images, run `up -d --remove-orphans`, and remove replaced images |
+| `holo docker up [<stack>…]` | Write the generated Compose files, create missing networks and bind-mount paths, log in to GHCR when needed, pull images, run `up -d --remove-orphans`, and remove replaced images |
 | `holo docker down [<stack>…]` | Write the generated Compose files and run `down --remove-orphans` (keeps the network) |
 | `holo docker config [<stack>…]` | Write the generated Compose files and validate them with `docker compose config --quiet` |
 | `holo docker ls [<stack>…]` | List services and their enabled state |
@@ -106,8 +106,8 @@ stack, see [Park a stack](stacks.md#park-a-stack-holo-stack-disable).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
    [DNS records](caddy.md#dns-records).
-10. If a token is set, it logs in to GHCR (GitHub Container Registry). See
-    [GHCR login](#ghcr-login).
+10. If the stack uses an image from GHCR (GitHub Container Registry) and a
+    token is set, it logs in to GHCR. See [GHCR login](#ghcr-login).
 11. It pulls the images. It shows one line when each image starts and
     ends, and hides the progress of each layer.
 12. It deletes eligible DNS records for services in the active Compose
@@ -225,9 +225,17 @@ what the stacks of this host do. For the older behavior, see
 
 ### GHCR login
 
-When `GHCR_TOKEN` is set, holo runs `docker login ghcr.io` as `GHCR_USER`.
-`GHCR_USER` is the current user by default. holo gives the token on stdin
-and shows the user masked.
+holo logs in to GHCR only for a stack that needs it. A stack needs it when
+one of its services uses an image whose name starts with `ghcr.io/`, or
+builds an image, because a Dockerfile can pull from GHCR. holo reads the
+resolved configuration, so an image set through a variable counts too. For
+any other stack, `up` shows `· no image from ghcr.io; skipping GHCR login`.
+If holo cannot read the resolved configuration, it logs in whenever a token
+is set.
+
+When the stack needs the login and `GHCR_TOKEN` is set, holo runs
+`docker login ghcr.io` as `GHCR_USER`. `GHCR_USER` is the current user by
+default. holo gives the token on stdin and shows the user masked.
 
 For each of the two names, holo uses the first source with a non-empty
 value. It reads the environment of holo first, then `holo env`, and then the

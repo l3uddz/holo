@@ -67,7 +67,8 @@ pub struct DockerArgs {
 #[derive(Debug, Subcommand)]
 enum DockerCommand {
     /// Generate the Compose files, create the network and bind-mount paths,
-    /// log in to GHCR, pull, start, and remove the images the stack replaced
+    /// log in to GHCR when needed, pull, start, and remove the images the
+    /// stack replaced
     Up {
         /// Registered stacks, in this order [default: every registered stack]
         #[arg(value_name = "STACK")]
