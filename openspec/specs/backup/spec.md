@@ -34,7 +34,7 @@ Define how `holo backup` saves the host preferences and stacks and each app's fo
 
 ### Requirement: App names
 
-An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no colon, comma, double quote or control character. Service discovery excludes hidden folders and `lost+found`. In a run without addresses, holo SHALL warn and skip apps with unsupported names. If an address uses an unsupported name, holo SHALL report the reason and write no run.
+An app name SHALL be one UTF-8 service folder name of at most 228 bytes, with no colon or control character. Service discovery excludes hidden folders and `lost+found`. In a run without addresses, holo SHALL warn and skip apps with unsupported names. If an address uses an unsupported name, holo SHALL report the reason and write no run.
 
 #### Scenario: Unsupported service folder name
 
@@ -365,7 +365,7 @@ A backup and its dry run SHALL change none of a stack's generated files. holo SH
 ### Requirement: Helper container
 
 holo SHALL archive and unpack app data in a container that runs holo's own binary as root: `docker run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges` with only the capabilities the step needs, from a local image that holo makes with `docker import` from an empty archive when it is missing.
-For backup and restore, holo SHALL use `--mount type=bind` for every helper bind so Docker rejects a missing source path.
+holo SHALL use `--mount type=bind` with quoted source and target fields for every helper bind so Docker rejects a missing source.
 
 #### Scenario: First run
 

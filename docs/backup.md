@@ -32,11 +32,10 @@ app.
 - Use a real folder at `<data_dir>/<name>` for each app.
 - Without an address, a backup covers the apps in every registered stack.
   It includes disabled services when they have a data folder.
-- Use a service folder name of up to 228 bytes. Keep colons (`:`), commas
-  (`,`), double quotes (`"`), and control characters out of the name. The
-  byte limit leaves room for the suffix of a restore folder. Docker uses
-  these characters to separate the parts of a bind mount (a host folder
-  that a container can see).
+- Use a service folder name of up to 228 bytes, with no colon and no
+  control characters. The byte limit leaves room for the suffix of a
+  restore folder. Docker uses a colon to separate the parts of a bind
+  mount (a host folder that a container can see).
 - If a name breaks this rule, a backup without addresses warns and skips its
   app data. It still saves the service files with the stack. If you name
   that app in a backup or restore, holo reports the error.

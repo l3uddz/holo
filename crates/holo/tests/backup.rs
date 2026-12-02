@@ -77,8 +77,14 @@ case "$1" in
                 shift
                 ;;
             --mount)
-                source=${2#type=bind,source=}
-                source=${source%%,*}
+                source=${2#type=bind,\"source=}
+                source=${source%%'","target='*}
+                case "$source" in
+                    *'""'*)
+                        source=$(printf '%s.' "$source" | sed 's/""/"/g') || exit 125
+                        source=${source%.}
+                        ;;
+                esac
                 if [ ! -e "$source" ]; then
                     echo "docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: $source" >&2
                     exit 125
@@ -652,7 +658,7 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     let exe = exe.display();
     let source = source.display();
     let expected = format!(
-        " --cap-add DAC_READ_SEARCH --mount type=bind,source={source},target={source},readonly --mount type=bind,source={exe},target={exe},readonly --entrypoint {exe} holo-helper:empty __helper archive {source} "
+        r#" --cap-add DAC_READ_SEARCH --mount type=bind,"source={source}","target={source}",readonly --mount type=bind,"source={exe}","target={exe}",readonly --entrypoint {exe} holo-helper:empty __helper archive {source} "#
     );
     let line = log.lines().find(|line| line.contains(&expected)).unwrap();
     assert!(line.starts_with("run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges --label holo.helper=1 --name holo-helper-"), "{line}");
@@ -951,7 +957,7 @@ fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Docker bind paths cannot contain ':', ',' or '\"'",
+            "Docker bind paths cannot contain ':'",
         ));
     assert!(!fx.path("backups").exists());
     fx.create()
@@ -979,7 +985,7 @@ fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Docker bind paths cannot contain ':', ',' or '\"'",
+            "Docker bind paths cannot contain ':'",
         ));
     fx.write("data/my_app/data", "changed");
     restore(&fx).arg("--apps").assert().success();
@@ -1566,6 +1572,37 @@ fn by_default_only_the_newest_healthy_run_stays() {
     assert!(!first.exists());
     assert!(!second.exists());
     assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 1);
+}
+
+#[test]
+fn commas_in_app_and_data_paths_allow_backup_retention_and_restore() {
+    let fx = Fixture::new();
+    fx.app("old,db");
+    let data_dir = fx.path("data,live");
+    fs::rename(fx.path("data"), &data_dir).unwrap();
+    fx.holo()
+        .args(["config", "set", "data_dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+    let earlier = fx.seed_run(FIRST_RUN);
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    assert!(!earlier.exists());
+    assert!(fx.run().join("apps/old,db.tar.zst").is_file());
+
+    fx.holo()
+        .args(["config", "set", "data_dir"])
+        .arg(fx.path("other-data"))
+        .assert()
+        .success();
+    let file = data_dir.join("old,db/data");
+    fs::write(&file, "changed").unwrap();
+    restore(&fx).arg("--overwrite-config").assert().success();
+    assert_eq!(fs::read_to_string(file).unwrap(), "app data\n");
 }
 
 #[test]
