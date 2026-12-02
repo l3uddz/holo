@@ -402,10 +402,7 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
-    ensure!(
-        !config.stacks().contains_key(&name),
-        "a stack named `{name}` is already registered"
-    );
+    config.check_stack_name_free(&name)?;
     check_stack_nesting(&path, config.stacks(), "")?;
     config.add_stack(&name, &path)?;
     stack.mark()?;

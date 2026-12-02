@@ -83,6 +83,14 @@ fn parse_stacks(value: toml::Value) -> Result<BTreeMap<String, PathBuf>> {
     Ok(stacks)
 }
 
+pub(crate) fn check_stack_name_free(stacks: &BTreeMap<String, PathBuf>, name: &str) -> Result<()> {
+    ensure!(
+        !stacks.contains_key(name),
+        "a stack named `{name}` is already registered"
+    );
+    Ok(())
+}
+
 /// Fails when `path`, or its directory name, is already used by another
 /// stack. Compose names a project after its directory, so two stacks with
 /// the same directory name would remove each other's containers.
