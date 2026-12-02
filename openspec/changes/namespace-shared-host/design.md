@@ -22,7 +22,7 @@ Every user of the Docker socket can do anything with it. This design guards agai
 
 **Goals:**
 
-- One preference lets a second setup run on a shared host without collisions in any of these: Compose projects, networks and `.internal` aliases, app data, labels, routes, DNS records, backup helpers, backup runs, and the TUI.
+- One preference, together with the user's own domain, data folder and backup folders, lets a second setup run on a shared host without collisions in any of these: Compose projects, networks and `.internal` aliases, app data, labels, routes, DNS records, backup helpers, backup runs, and the TUI.
 - With no namespace, generated files and `docker compose` arguments stay byte for byte the same. The new commands are only read-only listings: one more `docker ps` in `up`, and a label on the backup helper.
 - If two setups both leave the namespace unset, the remaining collision becomes a refusal before `up` changes Docker.
 
@@ -39,18 +39,23 @@ Every user of the Docker socket can do anything with it. This design guards agai
 
 `holo-config/src/key.rs` gets `Key::Namespace`. It has no default and is exported as `HOLO_NAMESPACE`. A value is 1 to 32 characters of `a-z`, `0-9` and `-`, and starts and ends with a letter or digit. That makes it a lowercase DNS label, valid in Compose project names, network names, folder names and DNS record comments.
 
-`Config::load_from` in `lib.rs` computes the derived defaults, in the same way that it already computes the HOME-based defaults of `stacks_dir` and `backup_dir`:
+`Config::load_from` in `lib.rs` computes the derived network defaults, in the same way that it already computes the HOME-based defaults of `stacks_dir` and `backup_dir`:
 
 | key | no namespace | namespace `bob` |
 |---|---|---|
-| `data_dir` | `/opt` | `/opt/.holo-bob` |
 | `docker_network` | `holo` | `bob_holo` |
 | `tunnel_network` | `holo_tunnel` | `bob_holo_tunnel` |
 | `direct_network` | `holo_direct` | `bob_holo_direct` |
 
 An explicit value from the file or the environment wins. `holo config list` shows a derived value with the source `default`.
 
-**Why `/opt/.holo-<ns>`:** app names cannot start with `.` (`apps.rs` `name_error`), and the backup report of unregistered folders skips hidden folders. So the folder can never be an app folder of a setup that uses `/opt`, and the other setup's backups and restores never touch it. A plain `/opt/bob` would collide with an app named `bob`.
+**Own folders and domain are requirements.** Each user brings their own domain, data folder and backup folders. holo does not derive them:
+
+- `data_dir` keeps its default `/opt`. In a namespaced setup, `holo docker up`, `holo backup create` and `holo restore` refuse while `data_dir` still comes from that default, before they change anything. The error names `holo config set data_dir <folder>`, and says to choose a folder outside the other setup's data folder. `Config::require_own_data_dir` in `holo-config` performs the check, and each of these commands calls it first.
+- `backup_dir` already defaults to `~/holo-backups`, which is per user. The docs say that `backup_remote` must point at the user's own remote folder, so retention never sees the other setup's runs.
+- `public_domain` is the user's own domain in the user's own Cloudflare zone. Direct DNS records therefore never meet the other setup's records, and the record marker stays as it is.
+
+holo checks only `data_dir`, because it can't read another user's settings, and an app data collision loses the most.
 
 *Alternative:* add only a project prefix, and let the user set the other keys too. This was rejected, because one forgotten key makes a silent collision.
 
@@ -134,27 +139,19 @@ The folder is the last field, so a tab inside it doesn't break the parsing. The 
 
 *Rejected:* the old project check for setups without a namespace, and exact `working_dir=` filters. Both could refuse folders that hold hand-run projects or nested stacks.
 
-### D7. DNS record marker
-
-`dns_plan.rs` builds the marker `holo: ns=<namespace> stack=<stack> service=<service>` when a namespace is set, and keeps `holo: stack=<stack> service=<service>` otherwise. A namespaced setup never owns a record with the legacy marker, so it never deletes another setup's records. The existing 100-character limit still applies.
-
-### D8. TUI
+### D7. TUI
 
 `overview.rs` keeps the `holo.stack` join. With a namespace, it adds `--filter label=holo.namespace=<ns>`. Without one, it also prints the `holo.namespace` label and drops rows that carry it.
 
-### D9. Backup host name
+### D8. Code owners
 
-`manifest::host_name` returns `<system host name>-<namespace>` when `hostname` is unset and a namespace is set. The remote host folder and retention follow the host name. Setups that point `backup_remote` at the same folder therefore never expire each other's runs. An explicit `hostname` wins. The timer reads the config on every run, so no new `holo backup schedule` is needed.
-
-### D10. Code owners
-
-- **`holo-config`:** `key.rs` (key, validation, `ALL`), and `lib.rs` (derived defaults and the namespace accessor).
+- **`holo-config`:** `key.rs` (key, validation, `ALL`), and `lib.rs` (derived defaults, the namespace accessor and `require_own_data_dir`).
 - **`holo-docker`:**
   - Compose and stacks: `compose.rs` (`-p`), `stack.rs` (the namespace, and the `name:` and `COMPOSE_PROJECT_NAME` refusal), `project.rs` (D6 checks 1 to 3 and their parsing), `deploy.rs` (order).
   - Labels and routes: `labels.rs` (D4), `ingress.rs` (which kinds a stack routes and whether it defines a controller).
   - Infra: `infra.rs`, `scaffold.rs` and `stacks.rs` (D3).
-  - Other commands: `access.rs` (the check before stop), `dns_plan.rs` (D7), `overview.rs` (D8).
-- **`holo-backup`:** `helper.rs` (D5), `manifest.rs` (D9).
+  - Other commands: `access.rs` (the check before stop), `overview.rs` (D7), and `deploy.rs` (the `data_dir` check).
+- **`holo-backup`:** `helper.rs` (D5), and the `data_dir` check at the start of `create` and `restore`.
 
 No secrets are involved: the checks read labels, network names and paths only.
 
@@ -172,9 +169,9 @@ No secrets are involved: the checks read labels, network names and paths only.
 - **Moving a setup to a namespace:**
   1. `holo docker down` for every stack.
   2. `holo config set namespace <name>`.
-  3. Move the app data from `/opt/<service>` to `/opt/.holo-<name>/<service>`, or set `data_dir`.
+  3. `holo config set data_dir <own folder>`, and move the app data there. The folder must be outside the other setup's data folder.
   4. Copy named volumes to the new project's volumes, if the stacks use any.
   5. `holo docker up`.
 
-  Earlier backup runs stay under the old host name. To restore from them, run `holo backup download <run> --host <old host>`, then restore that run. Direct DNS records with the old marker are left in place, and holo warns about them as foreign records. The docs say to delete them in Cloudflare.
+  Earlier backup runs keep their paths, so a restore of an app copies it to the new `data_dir`.
 - **Rollback:** the same steps in reverse order.

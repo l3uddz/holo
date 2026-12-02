@@ -23,19 +23,19 @@ When `namespace` is set, holo SHALL pass `-p <namespace>-<folder project>` right
 
 ### Requirement: Defaults from the namespace
 
-When `namespace` is set and the key itself is not set, `data_dir` SHALL default to `/opt/.holo-<namespace>`, `docker_network` to `<namespace>_holo`, `tunnel_network` to `<namespace>_holo_tunnel`, and `direct_network` to `<namespace>_holo_direct`. A value from the config file or the environment SHALL win. `holo config list` SHALL show a derived value with the source `default`.
+When `namespace` is set and the key itself is not set, `docker_network` SHALL default to `<namespace>_holo`, `tunnel_network` to `<namespace>_holo_tunnel`, and `direct_network` to `<namespace>_holo_direct`. A value from the config file or the environment SHALL win. `holo config list` SHALL show a derived value with the source `default`.
 
 #### Scenario: Derived defaults
 
 - **GIVEN** `namespace` is `bob`, and no other key is set
 - **WHEN** holo runs `docker`
-- **THEN** `docker` receives `HOLO_NAMESPACE=bob`, `HOLO_DATA_DIR=/opt/.holo-bob`, `HOLO_DOCKER_NETWORK=bob_holo`, `HOLO_TUNNEL_NETWORK=bob_holo_tunnel` and `HOLO_DIRECT_NETWORK=bob_holo_direct`
+- **THEN** `docker` receives `HOLO_NAMESPACE=bob`, `HOLO_DOCKER_NETWORK=bob_holo`, `HOLO_TUNNEL_NETWORK=bob_holo_tunnel` and `HOLO_DIRECT_NETWORK=bob_holo_direct`
 
 #### Scenario: Explicit value wins
 
-- **GIVEN** `namespace` is `bob`, and `data_dir` is set to `/srv/bob`
-- **WHEN** the user runs `holo config get data_dir`
-- **THEN** stdout is `/srv/bob`
+- **GIVEN** `namespace` is `bob`, and `docker_network` is set to `apps`
+- **WHEN** the user runs `holo config get docker_network`
+- **THEN** stdout is `apps`
 
 ### Requirement: Project names set by hand
 
@@ -163,12 +163,18 @@ When `namespace` is set, the overview SHALL show only containers labelled `holo.
 - **WHEN** the user opens `holo tui`
 - **THEN** the overview of `media` does not show that container
 
-### Requirement: Backup host from the namespace
+### Requirement: Own data folder in a namespace
 
-When `namespace` is set and `hostname` is unset, holo SHALL name the host of backup runs `<system host name>-<namespace>`. An explicit `hostname` SHALL win.
+When `namespace` is set and `data_dir` comes from its default, `holo docker up`, `holo backup create` and `holo restore` SHALL fail before they change anything. The error SHALL name `holo config set data_dir <folder>` and say to choose a folder outside the other setup's data folder.
 
-#### Scenario: Run host in a namespace
+#### Scenario: Namespace without a data folder
 
-- **GIVEN** the system host name is `server1`, `namespace` is `bob`, and `hostname` is unset
-- **WHEN** the user runs `holo backup create` with `backup_remote` set
-- **THEN** the run belongs to the host `server1-bob`, and holo uploads it to the remote folder `server1-bob/`
+- **GIVEN** `namespace` is `bob`, and `data_dir` is not set
+- **WHEN** the user runs `holo docker up`, `holo backup create` or `holo restore latest`
+- **THEN** holo fails with an error that names `holo config set data_dir`, and runs no `docker` command that changes anything
+
+#### Scenario: Namespace with a data folder
+
+- **GIVEN** `namespace` is `bob`, and `data_dir` is set to `/srv/bob`
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo checks nothing more about `data_dir`, and bind-mount sources go under `/srv/bob`

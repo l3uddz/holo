@@ -10,11 +10,13 @@ Two users on one Docker host can each have their own holo setup, for example on 
 - **What a namespace changes.** When `namespace` is set to, for example, `bob`, the setup uses its own names:
   - Compose projects: `bob-<folder>`. holo passes `-p` to every `docker compose` command.
   - Networks: the defaults become `bob_holo`, `bob_holo_tunnel` and `bob_holo_direct`.
-  - App data: the default of `data_dir` becomes `/opt/.holo-bob`. This is a hidden folder, so it can never be an app folder of a setup that uses `/opt`.
   - Labels: every managed container gets `holo.namespace: bob`.
-  - DNS: the direct DNS record marker becomes `holo: ns=bob stack=<stack> service=<service>`.
-  - Backups: when `hostname` is unset, runs belong to the host `<system host name>-bob`.
 - **Explicit preferences.** A preference that is set explicitly always wins over a namespace default.
+- **What each user brings.** A setup with a namespace has its own domain, data folder and backup folders. These are requirements, not derived names:
+  - `data_dir` must be set explicitly in a setup with a namespace. `holo docker up`, `holo backup create` and `holo restore` refuse while it is still at its default `/opt`.
+  - `public_domain` names the user's own domain, so direct DNS records live in the user's own zone.
+  - `backup_dir` already defaults to the user's home. `backup_remote` must point at the user's own folder.
+  - The docs state all of these. holo checks only `data_dir`, because it can't read another user's settings.
 - **What a namespaced setup refuses:**
   - `name:` in a stack's `compose.yml` and `COMPOSE_PROJECT_NAME` in its `.env`, because `-p` would replace them silently.
   - The infra stack and the infra templates, because only one setup on a host can run Dockflare, Caddy and autoheal. That setup is the one without a namespace.
@@ -32,7 +34,8 @@ Two users on one Docker host can each have their own holo setup, for example on 
 - Ingress for a namespaced setup through another setup's infra, and more than one infra stack on a host.
 - Moving an existing setup's projects, volumes or app data for the user. The migration is a documented sequence of commands.
 - A lock across setups that closes the race between two first `up` commands at the same moment.
-- Guards for explicit preferences that point two setups at the same folder or network.
+- Guards for explicit preferences that point two setups at the same folder, network, domain or backup remote.
+- Changes to the direct DNS record marker or the backup host name. Each user's own domain and backup folders keep these apart.
 
 ## Capabilities
 
@@ -44,12 +47,11 @@ Two users on one Docker host can each have their own holo setup, for example on 
 
 - `host-preferences`: the key `namespace` joins the supported keys, its validation, and the keys whose defaults depend on it.
 - `stack-deployment`: `up` runs one more `docker ps` for the setup check, before the network step.
-- `direct-dns`: the record marker carries the namespace when one is set.
 - `backup`: helpers carry the owner's UID, and the sweep kills only the user's own stale helpers.
 
 ## Impact
 
-- **Preferences:** adds `namespace` / `HOLO_NAMESPACE`. The defaults of `data_dir`, `docker_network`, `tunnel_network` and `direct_network` depend on it, and so does the backup host name.
+- **Preferences:** adds `namespace` / `HOLO_NAMESPACE`. The defaults of `docker_network`, `tunnel_network` and `direct_network` depend on it. With a namespace, `data_dir` must be set explicitly.
 - **Generated files:** `.compose.auto.labels.yml` gets `holo.namespace` only when a namespace is set.
 - **Docker commands:**
   - `docker compose` gets `-p <namespace>-<folder>` only when a namespace is set.
@@ -57,8 +59,8 @@ Two users on one Docker host can each have their own holo setup, for example on 
   - The backup helper `docker run` gets `--label holo.helper.uid=<uid>`.
 - **Crates:**
   - `holo-config`: `key.rs` and `lib.rs`.
-  - `holo-docker`: `compose.rs`, `stack.rs`, `project.rs`, `labels.rs`, `deploy.rs`, `ingress.rs`, `infra.rs`, `scaffold.rs`, `access.rs`, `dns_plan.rs` and `overview.rs`.
-  - `holo-backup`: `helper.rs` and `manifest.rs`.
+  - `holo-docker`: `compose.rs`, `stack.rs`, `project.rs`, `labels.rs`, `deploy.rs`, `ingress.rs`, `infra.rs`, `scaffold.rs`, `access.rs` and `overview.rs`.
+  - `holo-backup`: `helper.rs`, and the `data_dir` check before a backup or restore.
 - **Existing stacks:** with no namespace set, they deploy as before, with the same project names, networks, paths, labels and generated files. The new setup check refuses `up` only when containers that holo manages come from a folder that no registered stack of this setup holds, such as another user's stack, or a stack that was unregistered while its containers still run. `docs/upgrade-notes.md` explains this, together with a stale helper from an older holo, which the sweep now leaves alone.
 - **Docs:**
   - A new "Shared hosts" section in `docs/configuration.md`, with the migration steps.

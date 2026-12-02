@@ -57,7 +57,7 @@ Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`,
 
 ### Requirement: Keys with defaults
 
-Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`1`), `backup_keep_remote` (`14`), `docker_network` (`holo`) and the ingress keys SHALL have defaults. When `namespace` is set, the defaults of `data_dir`, `docker_network`, `tunnel_network` and `direct_network` SHALL follow the namespace, as the shared-host capability gives them. `namespace` SHALL have no default.
+Only `data_dir` (`/opt`), `stacks_dir`, `backup_dir`, `backup_keep_local` (`1`), `backup_keep_remote` (`14`), `docker_network` (`holo`) and the ingress keys SHALL have defaults. When `namespace` is set, the defaults of `docker_network`, `tunnel_network` and `direct_network` SHALL follow the namespace, as the shared-host capability gives them. `namespace` SHALL have no default.
 
 #### Scenario: Backup retention defaults
 
