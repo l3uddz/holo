@@ -2634,6 +2634,34 @@ fn a_failed_upload_check_keeps_the_last_good_local_run() {
 }
 
 #[test]
+fn an_unchecked_damaged_run_never_sets_the_local_cutoff() {
+    let fx = Fixture::with_rclone();
+    let oldest = fx.seed_run(FIRST_RUN);
+    let middle = fx.seed_run(SECOND_RUN);
+    let newest = fx.seed_run(THIRD_RUN);
+    for run in [&middle, &newest] {
+        let archive = run.join("apps/alpha.tar.zst");
+        let mut bytes = fs::read(&archive).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&archive, bytes).unwrap();
+    }
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "local archive apps/alpha.tar.zst failed its check",
+        ));
+    for run in [&oldest, &middle, &newest] {
+        assert!(run.join("manifest.toml").is_file());
+    }
+}
+
+#[test]
 fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folders() {
     let fx = Fixture::with_rclone();
     fx.seed_run(FIRST_RUN);

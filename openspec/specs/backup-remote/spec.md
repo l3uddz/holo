@@ -125,7 +125,7 @@ holo SHALL run rclone with `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` unless that 
 
 ### Requirement: Checks before an upload
 
-Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size and the SHA-256 that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded. A run that fails its own check SHALL not count as healthy for local retention in that pass.
+Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size and the SHA-256 that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded. After a failed check, only local runs confirmed on the remote SHALL count toward `backup_keep_local` in that pass.
 
 #### Scenario: Archive missing locally
 
@@ -144,6 +144,12 @@ Before it uploads a run, holo SHALL check that every archive that the manifest m
 - **GIVEN** `backup_keep_local` and `backup_keep_remote` are 1, an older healthy local run, an empty remote, and a newer local run whose archive changed after the backup
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo warns that the archive failed its check, exits 1, and keeps both local runs
+
+#### Scenario: A newer unchecked run is damaged too
+
+- **GIVEN** `backup_keep_local` and `backup_keep_remote` are 1, an empty remote, an older healthy local run, and two newer local runs whose archives changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo checks only the newest run, warns that its archive failed its check, exits 1, and keeps all three local runs
 
 #### Scenario: Foreign file in the remote folder
 

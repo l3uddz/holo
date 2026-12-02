@@ -36,7 +36,7 @@ pub(crate) fn local_plan<'a>(
         local
             .iter()
             .filter(|run| run.finished() && run.healthy && run.host.as_deref() == Some(host))
-            .filter(|run| remote.is_none_or(|remote| !remote.failed_checks.contains(&run.name)))
+            .filter(|run| remote.is_none_or(|remote| remote.counts_locally(&run.name)))
             .map(|run| run.name.as_str()),
         keep,
     );
@@ -62,8 +62,7 @@ pub(crate) fn local_plan<'a>(
 pub(crate) struct RemotePlan<'a> {
     pub uploads: Vec<&'a LocalRun>,
     pub uploaded: BTreeMap<String, bool>,
-    /// Runs that failed their check before the upload in this pass. They
-    /// do not count as healthy for local retention.
+    /// Runs that failed their check before the upload in this pass.
     pub failed_checks: BTreeSet<String>,
     oldest: Option<String>,
 }
@@ -102,6 +101,14 @@ impl<'a> RemotePlan<'a> {
             failed_checks: BTreeSet::new(),
             oldest,
         }
+    }
+
+    /// Whether the local run `name` counts toward `backup_keep_local`. After
+    /// a failed check in this pass, other local runs may be damaged too, so
+    /// only runs confirmed on the remote count. A run that failed its check
+    /// is never among them.
+    fn counts_locally(&self, name: &str) -> bool {
+        self.failed_checks.is_empty() || self.uploaded.contains_key(name)
     }
 
     fn protects(&self, time: &str) -> bool {
@@ -254,6 +261,31 @@ mod tests {
         assert_eq!(
             local_plan(&later, "new", 1, Some(&remote)).delete,
             [FIRST, SECOND]
+        );
+    }
+
+    #[test]
+    fn after_a_failed_check_only_uploaded_runs_count_locally() {
+        let local = [run(FIRST, true), run(SECOND, true), run(THIRD, true)];
+        let mut remote = RemotePlan::new(&local, BTreeMap::new(), "new", 1);
+        remote.failed_checks.insert(THIRD.into());
+        assert_eq!(
+            local_plan(&local, "new", 1, Some(&remote)).delete,
+            [] as [&str; 0]
+        );
+
+        let later = [
+            run(FIRST, true),
+            run(SECOND, true),
+            run(THIRD, true),
+            run(FOURTH, true),
+        ];
+        let uploaded = BTreeMap::from([(FOURTH.into(), true)]);
+        let mut remote = RemotePlan::new(&later, uploaded, "new", 1);
+        remote.failed_checks.insert(THIRD.into());
+        assert_eq!(
+            local_plan(&later, "new", 1, Some(&remote)).delete,
+            [FIRST, SECOND, THIRD]
         );
     }
 
