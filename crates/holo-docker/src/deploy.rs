@@ -408,16 +408,23 @@ impl<'a> Deployment<'a> {
     }
 
     /// The configuration of the stack's services as Compose resolves them,
-    /// for backups. It changes none of the generated files: it resolves from
-    /// a temporary auto file, without the labels and ingress files, which
-    /// add nothing a backup reads. It may hold secrets, so it is never shown.
+    /// including every profile when possible. It resolves from a temporary
+    /// auto file, without the labels and ingress files. It may hold secrets,
+    /// so it is never shown.
     pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
         interrupt::check()?;
         let (staged, _) = compose::stage_as(self.stack, &self.network, compose::VIEW_AUTO_FILE)?;
-        let json = compose::command_for_view(self.stack, ["config", "--format", "json"])
-            .own_group(self.quiet)
-            .envs(&self.env)
-            .output(self.stack.root());
+        let run = |args: &[&str]| {
+            compose::command_for_view(self.stack, args.iter().copied())
+                .own_group(self.quiet)
+                .envs(&self.env)
+                .output(self.stack.root())
+        };
+        let json = run(&["--profile", "*", "config", "--format", "json"]).or_else(|err| {
+            let err = interrupt::before_recovery(err)?;
+            debug!("resolving all profiles failed ({err:#}), retrying active profiles");
+            run(&["config", "--format", "json"])
+        });
         drop(staged);
         compose::parse_config(&json?)
     }

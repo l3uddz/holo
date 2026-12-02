@@ -421,6 +421,9 @@ labels:
   holo.backup.stop: "false"
 ```
 
+holo reads labels from every Compose profile and retries with only the
+active profiles if Compose cannot read them all.
+
 - The file and the labels can set `skip` to true. An app address on the
   command line overrides that choice.
 - Use `holo.backup.stop: "false"` to keep a container running during a
