@@ -1531,6 +1531,38 @@ fn an_empty_registered_stack_fails_before_writing_or_removing_runs() {
 }
 
 #[test]
+fn a_dangling_compose_link_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    let earlier = fx.move_latest_run(FIRST_RUN);
+    let link = fx.path("stack/alpha/compose.yml");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("missing.yml", &link).unwrap();
+
+    let message = format!(
+        "✗ {} is a link to a file that is missing, so holo cannot tell whether alpha is a service; mount its target or remove the link\n",
+        link.display()
+    );
+    for dry_run in [false, true] {
+        let mut command = fx.create();
+        command.env("HOLO_BACKUP_KEEP_LOCAL", "1");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(&message));
+    }
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
 fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
     if rustix::process::geteuid().as_raw() == 0 {
         return; // Root can enter a folder with mode 000.
@@ -3092,6 +3124,20 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
 }
 
 #[test]
+fn backup_dry_run_without_apps_omits_the_mode_line() {
+    let fx = Fixture::new();
+    fs::create_dir(fx.path("data")).unwrap();
+    fx.create()
+        .arg("--dry-run")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("would take one read-only btrfs snapshot").not())
+        .stderr(predicate::str::contains("would read live data").not())
+        .stderr(predicate::str::contains("would stop containers per app").not());
+}
+
+#[test]
 fn first_dry_run_shows_only_free_space_for_an_existing_backup_dir() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -4528,6 +4574,28 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
             .lines()
             .any(|line| line.starts_with("compose ")
                 && line.split_whitespace().any(|arg| arg == "up"))
+    );
+}
+
+#[test]
+fn whole_restore_keeps_a_compose_link_to_a_file_outside_the_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("shared/beta.yml", "services: {}\n");
+    fs::create_dir(fx.path("stack/beta")).unwrap();
+    let link = fx.path("stack/beta/compose.yml");
+    let target = Path::new("../../shared/beta.yml");
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    fx.create().assert().success();
+    fs::remove_dir_all(fx.path("stack")).unwrap();
+    fs::remove_dir_all(fx.path("data")).unwrap();
+
+    restore(&fx).assert().success();
+
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
     );
 }
 
