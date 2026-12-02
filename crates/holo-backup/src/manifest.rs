@@ -367,7 +367,9 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
             let name = path
                 .file_name()
                 .with_context(|| format!("resolve {}", path.display()))?;
-            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+            // `parent` and `name` drop a trailing `/` or `/.`, which would make
+            // `lstat` follow the link.
+            if fs::symlink_metadata(parent.join(name)).is_ok_and(|meta| meta.is_symlink()) {
                 if err.kind() == ErrorKind::NotFound {
                     anyhow::bail!("{} is a dangling link", path.display());
                 }
@@ -454,6 +456,17 @@ mod tests {
         fs::set_permissions(&private, mode).unwrap();
 
         assert_eq!(resolved.unwrap(), writer);
+    }
+
+    #[test]
+    fn refuses_a_dangling_link_written_with_a_trailing_slash() {
+        let dir = tempdir().unwrap();
+        let link = dir.path().join("link");
+        symlink(dir.path().join("missing"), &link).unwrap();
+        for written in ["link/", "link/."] {
+            let err = existing_prefix(&dir.path().join(written)).unwrap_err();
+            assert!(err.to_string().ends_with("is a dangling link"), "{err}");
+        }
     }
 
     #[test]
