@@ -83,7 +83,7 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml`. holo skips `lost+found`.
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml` or if that file links to a missing file. holo skips `lost+found`.
 
 #### Scenario: Registered stack is unavailable
 
@@ -96,6 +96,12 @@ If a registered folder has no service, no base `compose.yml` and no `.holo-stack
 - **GIVEN** holo cannot enter a folder directly inside a registered stack
 - **WHEN** the user runs `holo backup create` or its dry run
 - **THEN** holo reports `cannot check the services of stack folder <root>` and the error reading `compose.yml`, exits with 1, and preserves earlier runs
+
+#### Scenario: Service Compose file links to a missing file
+
+- **GIVEN** `<root>/<service>/compose.yml` in a registered stack links to a missing file
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo names the link and the service and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
 
 ### Requirement: App data
 

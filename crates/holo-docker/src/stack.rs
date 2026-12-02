@@ -128,6 +128,32 @@ impl Stack {
         self.services_with(Lookup::Strict)
     }
 
+    pub(crate) fn dangling_service_file(&self) -> Result<Option<PathBuf>> {
+        let read_error = || format!("failed to read {}", self.root.display());
+        for entry in fs::read_dir(&self.root).with_context(read_error)? {
+            let entry = entry.with_context(read_error)?;
+            if entry.file_name().to_str().is_some_and(is_skipped) {
+                continue;
+            }
+            let path = entry.path().join(SERVICE_FILE);
+            let is_link = match fs::symlink_metadata(&path) {
+                Ok(metadata) => metadata.is_symlink(),
+                Err(err)
+                    if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+                {
+                    false
+                }
+                Err(err) => {
+                    return Err(err).with_context(|| format!("cannot read {}", path.display()));
+                }
+            };
+            if is_link && !Lookup::Strict.exists(&path)? {
+                return Ok(Some(path));
+            }
+        }
+        Ok(None)
+    }
+
     fn services_with(&self, lookup: Lookup) -> Result<Vec<Service>> {
         let read_error = || format!("failed to read {}", self.root.display());
         let mut services = Vec::new();
@@ -342,6 +368,22 @@ mod tests {
 
     fn ids(stack: &Stack) -> Vec<String> {
         stack.services().unwrap().iter().map(Service::id).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_dangling_service_file() {
+        let tmp = stack(&["regular", "linked"]);
+        let root = tmp.path();
+        let target = root.join("regular").join(SERVICE_FILE);
+        let link = root.join("linked").join(SERVICE_FILE);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let stack = Stack::open(root).unwrap();
+        assert_eq!(stack.dangling_service_file().unwrap(), None);
+
+        fs::remove_file(target).unwrap();
+        assert_eq!(stack.dangling_service_file().unwrap(), Some(link));
     }
 
     #[test]
