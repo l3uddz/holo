@@ -13,6 +13,7 @@ use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timest
 use crate::overview::{
     LocalRun, LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
 };
+use crate::signals::Cancelled;
 use crate::{config_archive, helper, table, walk};
 
 pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
@@ -126,7 +127,7 @@ pub(crate) fn archives_valid<'a>(
 }
 
 fn verify_archive(archive: &Archive, path: &Path, label: &Path, manifest: &Manifest) -> Result<()> {
-    let file = checked_file_as(archive, path, label)?;
+    let file = checked_file_as(archive, path, label, &|| false)?;
     if archive.kind == Kind::Config {
         return config_archive::verify(file, manifest.stacks.len());
     }
@@ -151,10 +152,25 @@ pub(crate) fn archive_path(dir: &Path, archive: &Archive) -> PathBuf {
 }
 
 pub(crate) fn checked_file(archive: &Archive, path: &Path) -> Result<File> {
-    checked_file_as(archive, path, path)
+    checked_file_as(archive, path, path, &|| false)
 }
 
-fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File> {
+/// Like [`checked_file`], but stops reading with [`Cancelled`] as soon as
+/// `cancelled` returns true.
+pub(crate) fn checked_file_until(
+    archive: &Archive,
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<File> {
+    checked_file_as(archive, path, path, cancelled)
+}
+
+fn checked_file_as(
+    archive: &Archive,
+    path: &Path,
+    label: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<File> {
     ensure!(
         archive.status == Status::Complete,
         "archive failed in this run"
@@ -165,7 +181,11 @@ fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File>
         "{} is not a regular archive file",
         label.display()
     );
-    let (hash, size) = helper::hash_copy(&mut file, io::sink(), |_| {})?;
+    let input = Cancellable {
+        inner: &mut file,
+        cancelled,
+    };
+    let (hash, size) = helper::hash_copy(input, io::sink(), |_| {})?;
     ensure!(
         Some(&hash) == archive.sha256.as_ref() && size == archive.size,
         "SHA-256 or size mismatch in {}",
@@ -173,6 +193,21 @@ fn checked_file_as(archive: &Archive, path: &Path, label: &Path) -> Result<File>
     );
     file.rewind()?;
     Ok(file)
+}
+
+/// A reader that fails with [`Cancelled`] once `cancelled` returns true.
+struct Cancellable<'a, R> {
+    inner: R,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl<R: io::Read> io::Read for Cancellable<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.cancelled)() {
+            return Err(io::Error::other(Cancelled));
+        }
+        self.inner.read(buf)
+    }
 }
 
 pub(crate) fn free_space(path: &Path) -> Result<u64> {
@@ -192,5 +227,30 @@ pub(crate) fn free_space(path: &Path) -> Result<u64> {
                 return Err(err).with_context(|| format!("read free space at {}", dir.display()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::io::Read as _;
+
+    use super::*;
+
+    #[test]
+    fn a_cancelled_hash_stops_between_blocks() {
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() > 2
+        };
+        let input = Cancellable {
+            inner: io::repeat(0).take(1 << 20),
+            cancelled: &cancelled,
+        };
+        let err = helper::hash_copy(input, io::sink(), |_| {}).unwrap_err();
+        let inner = err.downcast_ref::<io::Error>().and_then(io::Error::get_ref);
+        assert!(inner.is_some_and(<dyn std::error::Error + Send + Sync>::is::<Cancelled>));
+        assert_eq!(checks.get(), 3);
     }
 }

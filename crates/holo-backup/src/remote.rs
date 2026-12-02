@@ -16,7 +16,7 @@ use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::notify::Summary;
 use crate::overview::{RemoteRun as RunSummary, configured_dir, local_listing, size};
 use crate::retention::{self, LocalRun, RemotePlan};
-use crate::signals::Interrupt;
+use crate::signals::{Cancelled, Interrupt};
 use crate::{combined, rclone, run, table, verify};
 
 type Files = BTreeMap<String, u64>;
@@ -192,12 +192,16 @@ impl<'a> Remote<'a> {
         Ok(manifest.healthy())
     }
 
-    fn upload(&self, dir: &Path, name: &str, existing: Option<&RemoteRun>) -> Result<()> {
+    fn upload(
+        &self,
+        dir: &Path,
+        name: &str,
+        local: &Files,
+        existing: Option<&RemoteRun>,
+    ) -> Result<()> {
         let path = self.run_path(name);
-        detail!("checking {name} before the upload");
-        let local = files_for_upload(dir)?;
         if let Some(existing) = existing {
-            check_remote_files(&local, &existing.files)?;
+            check_remote_files(local, &existing.files)?;
         }
         let args = [
             dir.as_os_str(),
@@ -208,8 +212,8 @@ impl<'a> Remote<'a> {
         self.copy(name, args)?;
         detail!("checking {name} on the remote");
         let remote = run_files(self.interrupt, &path)?;
-        check_remote_files(&local, &remote)?;
-        check_sizes(&local, &remote)?;
+        check_remote_files(local, &remote)?;
+        check_sizes(local, &remote)?;
         rclone::run(
             self.interrupt,
             "check",
@@ -261,19 +265,39 @@ impl<'a> Remote<'a> {
             self.interrupt.check()?;
             let name = &run.name;
             step!("uploading {name}");
-            match self.upload(&base.join(name), name, runs.get(name)) {
-                Ok(()) => {
+            match self.upload_run(&base.join(name), name, runs.get(name))? {
+                Outcome::Uploaded => {
                     plan.uploaded.insert(name.clone(), run.healthy);
                     done!("uploaded {name}");
                 }
-                Err(err) => {
-                    self.interrupt.check()?;
-                    warn!("upload of {name} failed: {err:#}");
+                Outcome::CheckFailed => {
+                    plan.failed_checks.insert(name.clone());
                     failed = true;
                 }
+                Outcome::Failed => failed = true,
             }
         }
         Ok(failed)
+    }
+
+    /// Checks and uploads the run in `dir`, and logs a failure. Only an
+    /// interrupt is an error.
+    fn upload_run(&self, dir: &Path, name: &str, existing: Option<&RemoteRun>) -> Result<Outcome> {
+        detail!("checking {name} before the upload");
+        let checked = files_for_upload(dir, &|| self.interrupt.cancelled());
+        let (outcome, result) = match checked {
+            Ok(local) => (
+                Outcome::Failed,
+                self.upload(dir, name, &local, existing)
+                    .map(|()| Outcome::Uploaded),
+            ),
+            Err(err) => (Outcome::CheckFailed, Err(err)),
+        };
+        result.or_else(|err| {
+            self.interrupt.check()?;
+            warn!("upload of {name} failed: {err:#}");
+            Ok(outcome)
+        })
     }
 
     /// Removes the uploaded runs `names`: each manifest first becomes the
@@ -373,6 +397,14 @@ impl<'a> Remote<'a> {
         let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt, summary)?;
         Ok(finish_failed || upload_failed || expiry_failed || local_failed)
     }
+}
+
+/// How the upload of one run ended.
+enum Outcome {
+    Uploaded,
+    /// The local run failed its check before the upload.
+    CheckFailed,
+    Failed,
 }
 
 fn warn_pending(pending: usize, kept: usize) {
@@ -532,8 +564,9 @@ fn run_files(interrupt: &Interrupt, path: &str) -> Result<Files> {
 
 /// The files of the local run `dir`, after checking every complete archive
 /// against the size and SHA-256 that its manifest records, so that a run
-/// whose bytes changed after the backup never counts as uploaded.
-fn files_for_upload(dir: &Path) -> Result<Files> {
+/// whose bytes changed after the backup never counts as uploaded. It stops
+/// before each archive and between hash blocks once `cancelled` is true.
+fn files_for_upload(dir: &Path, cancelled: &dyn Fn() -> bool) -> Result<Files> {
     let files = local_files(dir)?;
     let manifest = Manifest::read(dir)?;
     for archive in manifest
@@ -541,13 +574,16 @@ fn files_for_upload(dir: &Path) -> Result<Files> {
         .iter()
         .filter(|archive| archive.status == Status::Complete)
     {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
         let path = verify::archive_path(Path::new(""), archive);
         ensure!(
             path.to_str().and_then(|path| files.get(path)) == Some(&archive.size),
             "local archive {} is missing or has the wrong size",
             path.display()
         );
-        verify::checked_file(archive, &dir.join(&path))
+        verify::checked_file_until(archive, &dir.join(&path), cancelled)
             .with_context(|| format!("local archive {} failed its check", path.display()))?;
     }
     Ok(files)
