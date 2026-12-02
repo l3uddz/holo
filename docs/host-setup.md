@@ -275,8 +275,8 @@ holo also tries this when you turn on scheduled backups.
 
 ### Set the timezone
 
-Scheduled backups and the names of backup runs use the host's local time.
-Check the time and the timezone:
+The backup timer runs in the `timezone` preference when you set it, and in
+the host's timezone otherwise. Check the time and the timezone:
 
 ```sh
 timedatectl
@@ -292,8 +292,16 @@ sudo timedatectl set-timezone Europe/London
 ## Install holo
 
 Install holo as [Getting started](getting-started.md#install-holo)
-describes. holo uses `/opt` as `data_dir` by default, so you do not need
-to set it.
+describes. It installs holo into `~/.local/bin`. zsh does not read
+`~/.bashrc`, so add that folder to your `PATH` in `~/.zshrc`:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc
+exec zsh
+holo --version
+```
+
+holo uses `/opt` as `data_dir` by default, so you do not need to set it.
 
 ## Check the host
 
@@ -350,8 +358,9 @@ holo backup create --dry-run
 Docker writes its own firewall rules. A port that a container publishes,
 such as `ports: ["8080:80"]`, is open to the internet even when `ufw`
 blocks it. holo's routes do not publish ports: Dockflare reaches services
-through the tunnel, and only Caddy publishes 80 and 443. Publish other
-ports only when you mean to expose them.
+through the tunnel. Of the templates, Caddy publishes 80 and 443, and
+Dockflare publishes its UI on `127.0.0.1` only. Publish other ports only
+when you mean to expose them.
 
 ## If something goes wrong
 

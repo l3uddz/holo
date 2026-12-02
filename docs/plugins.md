@@ -15,7 +15,7 @@ holo <name> [args...]
 
 If `<name>` is not a built-in command, holo runs `holo-<name> [args...]`.
 The built-in commands are `backup`, `config`, `docker`, `env`, `help`,
-`plugin`, `restore`, `stack`, `tui`, and `update`.
+`plugin`, `restore`, `stack`, `system`, `tui`, and `update`.
 holo looks for the plugin in two places:
 
 1. A plugin that you installed with `holo plugin add`.
