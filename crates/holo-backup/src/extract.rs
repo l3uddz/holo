@@ -862,7 +862,7 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
         let rules = ignore::gitignore::Gitignore::empty();
         let mut stream = Vec::new();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let stage = parent.join("stage");
         unpack(stream.as_slice(), &stage, identity()).unwrap();
 
@@ -892,7 +892,7 @@ mod tests {
         let mut recorded_acl = vec![0; acl.len()];
         let len = at::lgetxattr(&src, "system.posix_acl_access", &mut recorded_acl[..]).unwrap();
         stream.clear();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let stage = parent.join("stage-with-acl");
         unpack(stream.as_slice(), &stage, identity()).unwrap();
         let mut restored_acl = vec![0; acl.len()];
