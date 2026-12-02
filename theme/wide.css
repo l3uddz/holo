@@ -2,3 +2,24 @@
 :root {
   --content-max-width: 100%;
 }
+
+/* Keep the content clear of the window edges. */
+.content main {
+  box-sizing: border-box;
+  padding-inline: 2em;
+}
+
+/* Align tables with the text instead of centring them. */
+.content table {
+  margin-inline: 0;
+}
+
+/* Full-width content leaves no room for the side arrows, so always show
+   the arrows below the page instead. */
+.nav-wide-wrapper {
+  display: none;
+}
+
+.nav-wrapper {
+  display: block;
+}
