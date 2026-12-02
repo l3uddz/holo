@@ -279,13 +279,19 @@ When the ingress file declares `direct_network`, `up` SHALL look for a network w
 
 ### Requirement: Docker output stays off stdout
 
-holo SHALL send the output of the `docker` commands whose output it shows, such as `pull` and `up -d`, to stderr. It SHALL print nothing of the `docker` commands whose output it reads, such as `config`, `ps`, `inspect` and `image rm`, and SHALL discard their stderr. Stdout SHALL hold only command results.
+holo SHALL send the output of the `docker` commands whose output it shows, such as `pull` and `up -d`, to stderr. Of the output of `pull`, it SHALL hide the progress lines of single layers, which start with a layer ID of 12 lowercase hexadecimal digits, and show every other line. It SHALL print nothing of the `docker` commands whose output it reads, such as `config`, `ps`, `inspect` and `image rm`, and SHALL discard their stderr. Stdout SHALL hold only command results.
 
 #### Scenario: Pull output
 
 - **GIVEN** `docker compose pull` prints `Pulled`
 - **WHEN** the user runs `holo docker up`
 - **THEN** the line appears on stderr, and stdout stays empty
+
+#### Scenario: Layer progress of a pull
+
+- **GIVEN** `docker compose pull` prints `Image example/app:1 Pulling`, then progress lines of single layers such as `7eaa652d74a4 Downloading 1.081MB`, then `Image example/app:1 Pulled`
+- **WHEN** the user runs `holo docker up`
+- **THEN** stderr shows the two `Image` lines and no line that starts with a 12-digit hexadecimal layer ID
 
 #### Scenario: Removal output
 

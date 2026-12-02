@@ -14,7 +14,7 @@ use crate::compose::{self, IngressFile};
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
-use crate::exec::Cmd;
+use crate::exec::{self, Cmd};
 use crate::files::{self, Snapshot};
 use crate::ghcr::Credentials;
 use crate::images;
@@ -231,7 +231,10 @@ impl<'a> Deployment<'a> {
         self.login(dotenv)?;
 
         step!("pulling images");
-        self.compose(["pull"], prepared.wired.file)?;
+        self.run(
+            compose::command(self.stack, ["pull"], prepared.wired.file)
+                .hide_lines(exec::is_layer_progress),
+        )?;
         if let Some(records) = records.as_mut() {
             records.run(Phase::BeforeStart)?;
         }

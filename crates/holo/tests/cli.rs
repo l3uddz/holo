@@ -18,7 +18,8 @@ use predicates::prelude::*;
 use tempfile::TempDir;
 
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
-/// `login` stdin, remembers created networks, prints `Pulled` on `pull`,
+/// `login` stdin, remembers created networks, prints a layer's progress
+/// and `Pulled` on `pull`,
 /// lists no containers of the project, and answers
 /// `compose config --format json` with the project `stack`, a resolved
 /// secret, a diagnostic quoting it, and one bind mount inside and one
@@ -60,7 +61,7 @@ case "$*" in
       printf "Image busybox:1.36 Interrupted\nunknown shorthand flag: 'f' in -f\n\nUsage:  docker [OPTIONS] COMMAND [ARG...]\n\nRun 'docker --help' for more information\n"
       exit 125
     fi
-    echo Pulled ;;
+    printf ' 7eaa652d74a4 Downloading 1.081MB\nPulled\n' ;;
   *" up -d --remove-orphans")
     [ -e "$HOLO_TEST_DIR/terminate-up" ] && { kill -s TERM "$PPID"; exit 1; }
     true ;;
