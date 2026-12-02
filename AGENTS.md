@@ -119,9 +119,11 @@ Cargo workspace; run commands from the repository root.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
-- `docs/`: the user documentation, one plain Markdown page per topic, with
-  `docs/README.md` as the list of pages and the words holo uses. See
-  [Docs](#docs).
+- `docs/` holds the user documentation. `docs/README.md` lists the pages
+  and the words holo uses. `docs/SUMMARY.md` lists every page in the site
+  sidebar. See [Docs](#docs).
+- `book.toml` configures the site that `mise run docs` builds from `docs/`.
+  `.github/workflows/pages.yml` deploys it to GitHub Pages.
 - `mise.toml`: the developer tasks that CI also runs; `.github/workflows/ci.yml`
   calls them, and `.github/workflows/docker.yml` calls `test:docker`. `.github/workflows/release.yml` runs on a `v<version>` tag: it
   checks the tag against the workspace version, runs `mise run ci`, and
@@ -211,6 +213,9 @@ holo runs. The specs follow the code, not the archived designs.
 `docs/` holds the user documentation. The specs hold the exact behaviour;
 a page says what the user does and what they see.
 
+- `mise run docs` builds the site from `docs/`. The `pages.yml` workflow
+  deploys it to GitHub Pages.
+- Add every page to `docs/SUMMARY.md` in the order shown in `docs/README.md`.
 - If you change behaviour that a page describes, update that page in the
   same branch.
 - The README keeps what holo is, the example, install, one link for each
@@ -267,8 +272,8 @@ needs no Docker:
 - `mise run check`: `cargo fmt --check` and `taplo fmt --check`, clippy
   (`-D warnings`, pedantic and cargo groups, and cognitive complexity
   below 10 per function), rustdoc (`-D warnings`), `typos`, `actionlint`,
-  and `mise run links`, an offline `lychee` check of the links and heading
-  anchors in `README.md`, `AGENTS.md` and `docs/`.
+  `mise run docs` to build the site and check its sidebar, and
+  `mise run links` to check links and headings offline with `lychee`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
   `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
