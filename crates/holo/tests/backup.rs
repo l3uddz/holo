@@ -4320,6 +4320,8 @@ fn missing_config_preserves_the_earlier_run() {
     let fx = Fixture::new();
     fx.app("alpha");
     let earlier = fx.seed_run(FIRST_RUN);
+    let docker_log = fx.path("docker.log");
+    fs::remove_file(&docker_log).unwrap();
     let config_dir = fx.path("config");
     let config = config_dir.join("config.toml");
     fs::rename(&config_dir, fx.path("offline-config")).unwrap();
@@ -4351,8 +4353,35 @@ fn missing_config_preserves_the_earlier_run() {
         .code(1)
         .stderr(predicate::str::contains(message));
     assert!(!config_dir.exists());
+    assert!(!docker_log.exists());
     assert_eq!(fx.run(), earlier);
     assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn missing_config_recovers_stopped_containers_before_refusing_the_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let config = fx.path("config/config.toml");
+    fs::remove_file(&config).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks",
+            config.display()
+        )));
+    let log = fx.log();
+    assert!(log.lines().any(|line| line == "start aa"));
+    assert!(!log.contains("holo.helper=1"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert_eq!(fx.run(), earlier);
 }
 
 #[test]

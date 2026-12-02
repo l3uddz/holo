@@ -115,7 +115,7 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-If all selected app folders are missing, holo SHALL fail if this host's newest healthy local run archived any of those apps. A recreated app folder counts as present. holo SHALL also fail if the config file is missing and that run recorded a registered stack. In both cases, holo SHALL stop before checking free space, creating `backup_dir`, writing a run or applying retention. A dry run SHALL warn and exit with 0.
+holo SHALL refuse a backup if all selected app folders are missing and this host's newest healthy local run archived any of them. A recreated app folder counts as present. holo SHALL also refuse if the config file is missing and that run recorded a registered stack. In that case, a real run SHALL first recover containers listed in `backup-stopped`. holo SHALL stop before checking free space, creating `backup_dir`, writing a run or applying retention. A dry run SHALL warn and exit with 0.
 
 #### Scenario: Data filesystem is unavailable
 
@@ -143,10 +143,17 @@ If all selected app folders are missing, holo SHALL fail if this host's newest h
 
 #### Scenario: Config file is missing
 
-- **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
+- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and there is no `backup-stopped` journal
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo names the missing file and the earlier run, exits with 1 before writing any files, and preserves earlier runs
 - **AND** holo suggests mounting the filesystem, restoring the config with `holo restore <time> --config`, or writing a new config with `holo config set` or `holo stack add` if the user removed it on purpose
+
+#### Scenario: Missing config file after an interrupted run
+
+- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and `backup-stopped` lists a stopped container
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo starts the container and removes `backup-stopped` before it reports the missing config file and exits with 1
+- **AND** holo preserves earlier runs and writes no new run
 
 #### Scenario: Missing config file in a dry run
 

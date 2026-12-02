@@ -118,6 +118,12 @@ impl Create<'_> {
         mut notification: Option<&mut Notification>,
     ) -> Result<ExitCode> {
         if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
+            if stops::pending(self.config) {
+                let _lock =
+                    BackupLock::take(self.config.path()).with_context(|| message.clone())?;
+                let recovery = stops::recover(self.config).with_context(|| message.clone());
+                interrupt.finish("backup", recovery)?;
+            }
             anyhow::bail!("{message}");
         }
         let Prepared {
