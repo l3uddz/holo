@@ -1,5 +1,6 @@
 //! Running external programs (`docker`) from the stack root.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Write};
 use std::os::unix::process::CommandExt as _;
@@ -219,7 +220,7 @@ fn copy_indented(
             dropping = true;
         }
         if writable && !dropping && !hidden(&line) {
-            writable = write_indented(&mut output, &line).is_ok();
+            writable = write_indented(&mut output, &without_env_value(&line)).is_ok();
         }
     }
 }
@@ -238,6 +239,38 @@ pub(crate) fn is_layer_progress(line: &[u8]) -> bool {
 }
 
 /// The first line of the Docker CLI's error for an unknown flag.
+/// Compose's error for a malformed env file, such as `failed to read
+/// /srv/app/.env: line 2: unterminated quoted value <value>`, can quote a
+/// value of that file. Such a line keeps the file and the line number, and
+/// holo hides the rest. Other lines stay as they are.
+fn without_env_value(line: &[u8]) -> Cow<'_, [u8]> {
+    const READ: &[u8] = b"failed to read ";
+    let Some(path) = find(line, READ).map(|start| start + READ.len()) else {
+        return Cow::Borrowed(line);
+    };
+    let Some(mut end) = find(&line[path..], b": ").map(|colon| path + colon) else {
+        return Cow::Borrowed(line);
+    };
+    if let Some(number) = line[end + 2..].strip_prefix(b"line ") {
+        let digits = number
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count();
+        if digits > 0 {
+            end += 2 + b"line ".len() + digits;
+        }
+    }
+    let mut shown = line[..end].to_vec();
+    shown.extend_from_slice(b" (holo hides the rest: it can quote a value)");
+    Cow::Owned(shown)
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|window| window == needle)
+}
+
 fn is_flag_error(line: &[u8]) -> bool {
     line.starts_with(b"unknown shorthand flag: ") || line.starts_with(b"unknown flag: ")
 }
@@ -291,6 +324,33 @@ mod tests {
         Usage:  docker [OPTIONS] COMMAND [ARG...]\n\
         \n\
         Run 'docker --help' for more information\n";
+
+    #[test]
+    fn env_file_errors_keep_the_file_and_line_but_not_the_value() {
+        for (input, shown) in [
+            (
+                "failed to read /srv/app/.env: line 2: unterminated quoted value \"s3cret\n",
+                "    failed to read /srv/app/.env: line 2 (holo hides the rest: it can quote a value)\n",
+            ),
+            (
+                "failed to read /srv/app/.env: line 4: unexpected character \"=\" in variable name \"A B=s3cret\"\n",
+                "    failed to read /srv/app/.env: line 4 (holo hides the rest: it can quote a value)\n",
+            ),
+            (
+                "failed to read /srv/app/web/app.env: Invalid template: \"s3cret${\"\n",
+                "    failed to read /srv/app/web/app.env (holo hides the rest: it can quote a value)\n",
+            ),
+            (
+                "Container app-web-1 Started\n",
+                "    Container app-web-1 Started\n",
+            ),
+        ] {
+            assert_eq!(
+                String::from_utf8(indented(input.as_bytes())).unwrap(),
+                shown
+            );
+        }
+    }
 
     #[test]
     fn drops_the_usage_text_once_holo_forwarded_a_signal() {
