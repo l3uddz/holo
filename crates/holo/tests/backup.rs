@@ -3351,6 +3351,37 @@ fn restore_can_discard_old_data_or_handle_a_missing_folder() {
 }
 
 #[test]
+fn restore_refuses_a_run_inside_the_app_folder() {
+    let fx = backed_up();
+    let app = fx.path("data/alpha");
+    let run = app.join("backup-run");
+    fs::rename(fx.run(), &run).unwrap();
+    fx.write("data/alpha/data", "keep");
+    let run_files = ["manifest.toml", "holo.tar.zst", "apps/alpha.tar.zst"]
+        .map(|name| (run.join(name), fs::read(run.join(name)).unwrap()));
+
+    for extra in [&["--dry-run"][..], &[]] {
+        fx.holo()
+            .arg("restore")
+            .arg(&run)
+            .args(["alpha", "--discard-old"])
+            .args(extra)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "restore destination {} overlaps the backup run",
+                app.display()
+            )));
+        assert_eq!(fs::read_to_string(app.join("data")).unwrap(), "keep");
+        assert_eq!(fs::read_dir(fx.path("data")).unwrap().count(), 1);
+        for (path, contents) in &run_files {
+            assert_eq!(fs::read(path).unwrap(), *contents);
+        }
+    }
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
 fn restore_checks_every_archive_before_writing() {
     let fx = backed_up();
     fs::write(fx.run().join("apps/alpha.tar.zst"), "damaged").unwrap();
