@@ -526,6 +526,11 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   To restore the file, run `holo restore <time> --config` with the time that
   holo reports. If you removed it on purpose, use `holo config set` or
   `holo stack add` to write a new file. Then run the backup again.
+  holo looks for that earlier run in the `backup_dir` and under the host
+  name that apply without the file. If you set `backup_dir` or `hostname`
+  only in the file, holo does not find the earlier run. It then writes a
+  new run in the default folder. To get the file back in that case, run
+  `holo restore <run folder> --config` with the path of the earlier run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.

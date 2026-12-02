@@ -162,6 +162,12 @@ holo SHALL refuse if all selected app folders are missing and this host's newest
 - **THEN** holo starts the container and removes `backup-stopped`
 - **AND** holo then reports the `backup_dir` error and exits with 1
 
+#### Scenario: Missing config file that set backup_dir
+
+- **GIVEN** the missing config file set `backup_dir` or `hostname`, and no healthy run of this host is in the `backup_dir` that applies without it
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo finds no earlier run and writes a new run in the `backup_dir` that applies without the file
+
 #### Scenario: Missing config file in a dry run
 
 - **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
