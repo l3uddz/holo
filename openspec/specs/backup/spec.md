@@ -71,6 +71,28 @@ Before a run, holo SHALL create `backup_dir` with mode 0700 when it is missing. 
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails, names both preferences, and writes no run
 
+### Requirement: App data folders and registered stacks
+
+For every registered app with a valid name, holo SHALL compare the real path of `<data_dir>/<name>` with each registered stack's real path. It SHALL refuse an app folder that equals, is inside, or contains a stack folder, even with addresses or in a dry run. On overlap, holo SHALL name both folders, tell the user to set `data_dir` outside the stacks and move the app data, and exit with 1 before writing a run, stopping a container, or applying retention.
+
+#### Scenario: App folder equals a stack folder
+
+- **GIVEN** `data_dir` is `/opt`, the app `alpha` is registered, and a registered stack is at `/opt/alpha`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo exits with 1, reports the overlap, and writes no run
+
+#### Scenario: Data directory inside a stack
+
+- **GIVEN** the stack `media` is at `/srv/media`, contains the registered app `alpha`, and `data_dir` is `/srv/media/data`
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo exits with 1 and reports that `/srv/media/data/alpha` overlaps `/srv/media`
+
+#### Scenario: Stack inside the data directory outside all app folders
+
+- **GIVEN** `data_dir` is `/opt`, `media` is registered at `/opt/stacks/media`, and the registered app `alpha` has data in `/opt/alpha`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo accepts the layout because the stack shares no app folder
+
 ### Requirement: Protected folders inside run folders
 
 For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout where the real path of `data_dir`, the configuration folder or a registered stack is inside a run folder under `backup_dir`, including a `.partial` run. It SHALL name the protected folder, the run folder and `backup_dir`. A protected folder under another child of `backup_dir` is allowed.

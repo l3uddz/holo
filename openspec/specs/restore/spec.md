@@ -79,6 +79,17 @@ Before applying a plan, holo SHALL check hashes and free space. Selected apps SH
 - **WHEN** the user runs `holo restore latest nope`
 - **THEN** holo fails, names `nope`, and changes nothing
 
+### Requirement: App destinations and registered stacks
+
+When planning a restore, holo SHALL compare the real path of each selected app destination with the real paths of all stacks registered on this host. It SHALL refuse a destination that equals, is inside, or contains a stack folder. The check SHALL apply in a dry run. On overlap, holo SHALL name the app, the stack, and both paths, and tell the user to set `data_dir` outside the stacks and move the app data there. It SHALL exit with 1 before stopping a container or changing the app or stack files.
+
+#### Scenario: App destination inside a stack
+
+- **GIVEN** `latest` holds an archive for `alpha`, the stack `media` is registered at `/srv/media`, and `data_dir` is `/srv/media`
+- **WHEN** the user runs `holo restore latest alpha` with or without `--dry-run`
+- **THEN** holo exits with 1 and reports that `/srv/media/alpha` overlaps `/srv/media`
+- **AND** holo leaves the stack files untouched
+
 ### Requirement: Restore an app
 
 holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times, ACLs and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
