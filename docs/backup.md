@@ -13,7 +13,7 @@ and a local Docker daemon (background service). holo reads and writes app
 files in a helper container. That container runs the same binary as root,
 so that it can read and write files that belong to other users.
 
-[install]: https://github.com/l3uddz/holo/blob/main/README.md#install
+[install]: getting-started.md#install-holo
 
 ## Back up and restore
 

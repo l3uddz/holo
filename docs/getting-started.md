@@ -11,14 +11,48 @@ user must be able to run `docker`.
 
 ## Install holo
 
-Install holo as [Install][install] in the README says. Then make sure that
-holo runs:
+Each release has one file for x86_64 Linux,
+`holo-x86_64-unknown-linux-musl.tar.gz`, and a checksum file,
+`SHA256SUMS`. A checksum lets you check that the download is intact.
+Download both from the latest release, check the archive, and install the
+binary into `~/.local/bin`:
+
+```sh
+cd "$(mktemp -d)"
+base=https://github.com/l3uddz/holo/releases/latest/download
+curl -fsSLO "$base/holo-x86_64-unknown-linux-musl.tar.gz"
+curl -fsSLO "$base/SHA256SUMS"
+sha256sum -c SHA256SUMS
+tar -xzf holo-x86_64-unknown-linux-musl.tar.gz holo
+install -D -m 0755 holo ~/.local/bin/holo
+```
+
+`sha256sum` shows:
+
+```text
+holo-x86_64-unknown-linux-musl.tar.gz: OK
+```
+
+If `~/.local/bin` is not on your `PATH`, add it in your shell's startup
+file, such as `~/.bashrc`:
+
+```sh
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+Then make sure that holo runs:
 
 ```sh
 holo --version
 ```
 
-[install]: https://github.com/l3uddz/holo/blob/main/README.md#install
+Install holo into a folder that your user can write to, such as
+`~/.local/bin`. `holo update` replaces the binary in that folder, so it
+cannot update a copy in a folder that only root can write to, such as
+`/usr/local/bin`. See [Updating holo](updating.md).
+
+To install a specific version, replace `latest/download` with
+`download/<tag>`, such as `download/v0.17.2`.
 
 ## Set the user that containers run as
 
