@@ -4,7 +4,7 @@ use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStringExt as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// One line of mountinfo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,6 +42,15 @@ pub fn parse(input: &[u8]) -> Vec<Mount> {
         .split(|&b| b == b'\n')
         .filter_map(parse_line)
         .collect()
+}
+
+/// The deepest mount whose mount point contains `path`.
+#[must_use]
+pub fn containing<'m>(mounts: &'m [Mount], path: &Path) -> Option<&'m Mount> {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.path))
+        .max_by_key(|mount| mount.path.components().count())
 }
 
 fn parse_line(line: &[u8]) -> Option<Mount> {
@@ -125,6 +134,18 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn the_deepest_mount_holds_the_path() {
+        let mounts = parse(
+            b"1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / /opt rw - btrfs /dev/loop0 rw\n3 1 0:3 / /optional rw - tmpfs tmpfs rw\n",
+        );
+        let found = |path: &str| containing(&mounts, Path::new(path)).map(|m| m.fstype.clone());
+        assert_eq!(found("/opt/app").as_deref(), Some("btrfs"));
+        assert_eq!(found("/opt").as_deref(), Some("btrfs"));
+        assert_eq!(found("/optional/x").as_deref(), Some("tmpfs"));
+        assert_eq!(found("/srv").as_deref(), Some("ext4"));
     }
 
     #[test]
