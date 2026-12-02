@@ -35,7 +35,7 @@ use crate::stack::{LOCAL_FILE, Service, Stack};
 
 /// What the user asked `override` to do.
 pub(crate) struct Request<'a> {
-    /// The service's address, such as `web` or `home/app/web`.
+    /// The service's address, such as `web` or `home/web`.
     pub(crate) service: &'a str,
     /// `--label KEY=VALUE`, as given.
     pub(crate) labels: &'a [String],
