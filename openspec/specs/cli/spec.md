@@ -8,7 +8,7 @@ Define how the `holo` binary dispatches commands, reports progress, and runs ext
 
 ### Requirement: Built-in commands and plugins
 
-holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, `tui`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments. It SHALL use the managed plugin if installed, or the program from `PATH` otherwise. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
+holo SHALL provide the built-in commands `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, `system`, `tui`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments. It SHALL use the managed plugin if installed, or the program from `PATH` otherwise. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
 
 #### Scenario: Plugin receives its arguments
 

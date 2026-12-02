@@ -5,4 +5,4 @@
 
 ## 2. Host setup guide
 
-- [ ] 2.1 Commit as `docs(system): add a host setup guide`. Add `docs/host-setup.md`, list it in `docs/README.md` and `docs/SUMMARY.md`, point the snapshot setup in `docs/backup.md` to it, and finish with `mise run ci`.
+- [x] 2.1 Commit as `docs(system): add a host setup guide`. Add `docs/host-setup.md`, list it in `docs/README.md` and `docs/SUMMARY.md`, point the snapshot setup in `docs/backup.md` to it, and finish with `mise run ci`.
