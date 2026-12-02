@@ -163,7 +163,6 @@ impl Provider {
 }
 
 /// The wildcard application holo creates.
-#[derive(Debug)]
 pub struct Backstop<'a> {
     /// The public domain; the application covers `*.<domain>`.
     pub domain: &'a str,
@@ -293,12 +292,12 @@ fn text(value: &Value, key: &str) -> Option<String> {
 }
 
 fn parse_app(item: &Value) -> Result<App> {
-    let name = text(item, "name").unwrap_or_default();
+    let id = text(item, "id").context("an application has no ID")?;
     let destinations = destinations(item)
-        .with_context(|| format!("the application `{name}` has a destination holo cannot read"))?;
+        .with_context(|| format!("the application `{id}` has a destination holo cannot read"))?;
     Ok(App {
-        id: text(item, "id").context("an application has no ID")?,
-        name,
+        id,
+        name: text(item, "name").unwrap_or_default(),
         kind: text(item, "type").unwrap_or_default(),
         domain: text(item, "domain").unwrap_or_default(),
         destinations,
@@ -519,15 +518,16 @@ mod tests {
                 "GET",
                 "/client/v4/accounts/acc-1/access/apps?page=1&per_page=100",
                 one_page(json!([
-                    {"id": "a1", "name": "odd", "type": "self_hosted", "destinations": [destination]}
+                    {"id": "a1", "name": "me@example.com", "type": "self_hosted", "destinations": [destination]}
                 ])),
             );
             let err = fake.client().apps(Scope::Account("acc-1")).unwrap_err();
             let text = format!("{err:#}");
             assert!(
-                text.contains("`odd` has a destination holo cannot read"),
+                text.contains("`a1` has a destination holo cannot read"),
                 "{text}"
             );
+            assert!(!text.contains("me@example.com"), "{text}");
         }
     }
 

@@ -297,7 +297,6 @@ fn resolve(current: &Uri, location: &str) -> Result<Uri> {
     Ok(next)
 }
 
-/// The error for a final status, or `None` on success.
 /// Whether `location` starts with a URL scheme, such as `https:`.
 fn has_scheme(location: &str) -> bool {
     location.split_once(':').is_some_and(|(scheme, _)| {
@@ -308,6 +307,7 @@ fn has_scheme(location: &str) -> bool {
     })
 }
 
+/// The error for a final status, or `None` on success.
 fn status_error(
     status: u16,
     headers: &HeaderMap,

@@ -31,7 +31,6 @@ const UI_PORT: u64 = 5000;
 const DATA_TARGET: &str = "/app/data";
 
 /// What the run protects and for whom.
-#[derive(Debug)]
 pub(crate) struct Target {
     /// `<service>.<public_domain>`.
     pub(crate) hostname: String,
