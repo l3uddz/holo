@@ -630,7 +630,7 @@ fn preview(
     let estimate = Estimate::read(base, &manifest.host)?;
     if let Err(err) = estimate.check_app_data(&resolved, &manifest.data_dir) {
         warn!("the run would fail: {err}");
-        return Ok(ExitCode::SUCCESS);
+        return Ok(preview_status(&manifest));
     }
     let apps = resolved.apps;
     if preview_space(config, base, estimate.run_size(&apps))? {

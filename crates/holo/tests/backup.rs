@@ -4854,6 +4854,28 @@ fn missing_data_dir_or_empty_mount_point_preserves_the_earlier_run() {
 }
 
 #[test]
+fn dry_run_that_would_fail_still_reports_a_failed_app() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.app("beta");
+    fx.seed_run(FIRST_RUN);
+    fs::rename(fx.path("data/alpha"), fx.path("outside")).unwrap();
+    std::os::unix::fs::symlink(fx.path("outside"), fx.path("data/alpha")).unwrap();
+    fs::remove_dir_all(fx.path("data/beta")).unwrap();
+
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "is a link; holo backs up only real folders",
+        ))
+        .stderr(predicate::str::contains(
+            "the run would fail: no app has a data folder",
+        ));
+}
+
+#[test]
 fn missing_config_preserves_the_earlier_run() {
     let fx = Fixture::new();
     fx.app("alpha");

@@ -169,7 +169,7 @@ holo SHALL refuse if all selected app folders are missing and this host's newest
 
 - **GIVEN** the newest healthy local run for this host holds an archive for `plex`, and no selected app has a data folder
 - **WHEN** the user runs `holo backup create plex --dry-run`
-- **THEN** holo warns `the run would fail` and names the earlier run, lists no stop, upload or removal, and exits with 0
+- **THEN** holo warns `the run would fail` and names the earlier run, lists no stop, upload or removal, and exits with 0 unless planning fails for an app
 
 #### Scenario: First run or earlier run with only configuration
 
