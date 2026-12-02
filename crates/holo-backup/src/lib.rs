@@ -20,6 +20,7 @@ mod schedule;
 mod signals;
 mod snapshot;
 mod stops;
+mod table;
 mod verify;
 mod walk;
 

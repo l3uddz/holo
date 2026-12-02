@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
@@ -17,7 +17,7 @@ use crate::notify::Summary;
 use crate::overview::{RemoteRun as RunSummary, configured_dir, local_listing, size};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
-use crate::{combined, rclone, run, verify};
+use crate::{combined, rclone, run, table, verify};
 
 type Files = BTreeMap<String, u64>;
 type Runs = BTreeMap<String, RemoteRun>;
@@ -81,14 +81,19 @@ impl<'a> Remote<'a> {
         let Some(runs) = self.checked_listing(self.runs())? else {
             return Ok(ExitCode::FAILURE);
         };
-        let mut stdout = io::stdout().lock();
+        let now = table::now();
         let mut total = 0_u64;
-        let count = runs.len();
-        for run in summaries(runs) {
-            writeln!(stdout, "{}  {}  {}", run.name, run.state(), size(run.bytes))?;
-            total = total.saturating_add(run.bytes);
-        }
-        verify::write_total(&mut stdout, count, total)?;
+        let rows: Vec<_> = summaries(runs)
+            .map(|run| {
+                total = total.saturating_add(run.bytes);
+                let when = table::when(&run.name, now);
+                let state = run.state().to_owned();
+                vec![when, run.name, state, size(run.bytes)]
+            })
+            .collect();
+        let mut stdout = io::stdout().lock();
+        table::write_rows(&mut stdout, &rows)?;
+        verify::write_total(&mut stdout, rows.len(), total)?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -97,7 +102,12 @@ impl<'a> Remote<'a> {
             return Ok(ExitCode::FAILURE);
         };
         let local = local_listing(base)?.filter_map(verify::readable);
-        combined::write(&mut io::stdout().lock(), local, summaries(runs))?;
+        combined::write(
+            &mut io::stdout().lock(),
+            table::now(),
+            local,
+            summaries(runs),
+        )?;
         Ok(ExitCode::SUCCESS)
     }
 

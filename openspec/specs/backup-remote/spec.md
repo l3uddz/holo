@@ -252,7 +252,7 @@ After the uploads, holo SHALL work out the window again from the runs that are u
 
 ### Requirement: List remote runs
 
-`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the run name, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
+`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the start time, the run name, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
 
 #### Scenario: Remote runs listed
 
@@ -331,7 +331,7 @@ During the `rclone copy` of an upload and of a download, holo SHALL pass `--stat
 
 ### Requirement: List local and remote runs together
 
-`holo backup ls --all` SHALL print one line per run of this host on stdout, newest first, for `backup_dir` and the backup remote together. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the local name, the place, and the fields of `holo backup ls`. A run only on the remote SHALL give its name, `remote`, `uploaded` or `incomplete`, `-`, the size of its files, and `-`. The total line SHALL follow as in `holo backup ls`.
+`holo backup ls --all` SHALL print one line per run of this host on stdout, newest first, for `backup_dir` and the backup remote together. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the place after the name, then the fields of `holo backup ls`. A remote-only line SHALL give `remote`, `uploaded` or `incomplete`, `-`, its size, and `-`. The total line SHALL follow as in `holo backup ls`.
 
 #### Scenario: Runs in both places
 

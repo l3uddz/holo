@@ -1592,6 +1592,27 @@ fn regular_members(path: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     entries
 }
 
+/// The lines of a run list without the time column, with one space
+/// between the other columns.
+fn columns(stdout: &str) -> Vec<String> {
+    stdout
+        .lines()
+        .map(|line| {
+            let rest = match line
+                .split_once(" ago)  ")
+                .or_else(|| line.split_once(" now)  "))
+            {
+                Some((time, rest)) => {
+                    assert!(time.contains(" UTC ("), "{line}");
+                    rest
+                }
+                None => line,
+            };
+            rest.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect()
+}
+
 #[test]
 fn ls_lists_finished_and_partial_runs_newest_first() {
     let fx = Fixture::new();
@@ -1616,20 +1637,21 @@ fn ls_lists_finished_and_partial_runs_newest_first() {
     let output = fx.holo().args(["backup", "ls"]).output().unwrap();
     output.clone().assert().success();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<_> = stdout.lines().collect();
+    assert!(stdout.starts_with("2026-01-03 00:00 UTC ("), "{stdout}");
+    let lines = columns(&stdout);
     assert_eq!(lines.len(), 4);
     assert_eq!(
         lines[0],
-        "20260103T000000Z.partial  incomplete  0 apps  1.5 KiB  -"
+        "20260103T000000Z.partial incomplete 0 apps 1.5 KiB -"
     );
     for (line, expected) in lines[1..].iter().zip([
-        "20260102T000000Z  complete  1 app  ",
-        "20260101T000000Z  failed: 1  1 app  ",
+        "20260102T000000Z complete 1 app ",
+        "20260101T000000Z failed: 1 1 app ",
     ]) {
         assert!(line.starts_with(expected), "{line}");
         assert!(!line.contains("bytes"), "{line}");
     }
-    assert!(lines[3].starts_with("total  3 runs  "), "{}", lines[3]);
+    assert!(lines[3].starts_with("total 3 runs "), "{}", lines[3]);
 }
 
 #[test]
@@ -1642,13 +1664,16 @@ fn ls_warns_about_a_run_without_a_manifest_and_totals_only_listed_runs() {
     let bytes = fs::metadata(good.join("holo.tar.zst")).unwrap().len()
         + fs::metadata(good.join("apps/alpha.tar.zst")).unwrap().len();
 
-    fx.holo()
-        .args(["backup", "ls"])
+    let output = fx.holo().args(["backup", "ls"]).output().unwrap();
+    let lines = columns(&String::from_utf8(output.stdout.clone()).unwrap());
+    assert!(
+        lines[0].starts_with(&format!("{SECOND_RUN} complete 1 app ")),
+        "{}",
+        lines[0]
+    );
+    output
         .assert()
         .success()
-        .stdout(predicate::str::starts_with(format!(
-            "{SECOND_RUN}  complete  1 app  "
-        )))
         .stdout(predicate::str::ends_with(format!(
             "\ntotal  1 run  {}\n",
             holo_log::size(bytes)
@@ -2745,21 +2770,27 @@ fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
         &format!("remote/servers/old/{FIRST_RUN}/manifest.toml"),
         "old",
     );
-    fx.remote()
-        .args(["backup", "ls", "--remote"])
-        .assert()
-        .success()
-        .stdout(format!(
-            "{THIRD_RUN}  uploaded  10 B\n\
-             {SECOND_RUN}  incomplete  3 B\n\
-             {FIRST_RUN}  uploaded  6 B\n\
-             total  3 runs  19 B\n"
-        ));
-    fx.remote()
-        .args(["backup", "ls", "--remote", "--host", "old"])
-        .assert()
-        .success()
-        .stdout(format!("{FIRST_RUN}  uploaded  3 B\ntotal  1 run  3 B\n"));
+    let list = |args: &[&str]| {
+        let output = fx.remote().args(args).output().unwrap();
+        output.clone().assert().success();
+        columns(&String::from_utf8(output.stdout).unwrap())
+    };
+    assert_eq!(
+        list(&["backup", "ls", "--remote"]),
+        [
+            format!("{THIRD_RUN} uploaded 10 B"),
+            format!("{SECOND_RUN} incomplete 3 B"),
+            format!("{FIRST_RUN} uploaded 6 B"),
+            "total 3 runs 19 B".to_owned(),
+        ]
+    );
+    assert_eq!(
+        list(&["backup", "ls", "--remote", "--host", "old"]),
+        [
+            format!("{FIRST_RUN} uploaded 3 B"),
+            "total 1 run 3 B".to_owned()
+        ]
+    );
 }
 
 #[test]
@@ -2780,17 +2811,17 @@ fn combined_listing_shows_each_run_once_with_its_places() {
         .unwrap();
     output.clone().assert().success();
     let stdout = String::from_utf8(output.stdout).unwrap();
-    let lines: Vec<_> = stdout.lines().collect();
+    let lines = columns(&stdout);
     assert_eq!(lines.len(), 4, "{stdout}");
     for (line, expected) in lines.iter().zip([
-        format!("{THIRD_RUN}  local  complete  1 app  "),
-        format!("{SECOND_RUN}  local+remote  complete  1 app  "),
-        format!("{FIRST_RUN}  remote  uploaded  -  "),
+        format!("{THIRD_RUN} local complete 1 app "),
+        format!("{SECOND_RUN} local+remote complete 1 app "),
+        format!("{FIRST_RUN} remote uploaded - "),
     ]) {
         assert!(line.starts_with(&expected), "{line}");
     }
-    assert!(lines[2].ends_with("  -"), "{}", lines[2]);
-    assert!(lines[3].starts_with("total  3 runs  "), "{}", lines[3]);
+    assert!(lines[2].ends_with(" -"), "{}", lines[2]);
+    assert!(lines[3].starts_with("total 3 runs "), "{}", lines[3]);
 }
 
 #[test]

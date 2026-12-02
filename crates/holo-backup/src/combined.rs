@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::io;
 
 use crate::overview::{LocalRun, RemoteRun, size};
+use crate::table;
 use crate::verify::{local_fields, write_total};
 
 /// One run of the list, keyed by its name without `.partial`.
@@ -16,7 +17,9 @@ enum Entry {
 }
 
 impl Entry {
-    fn line(&self) -> (String, u64) {
+    /// The cells of its line (time, name, place, state, count, size and
+    /// modes) and its size.
+    fn row(&self, now: u64) -> (Vec<String>, u64) {
         match self {
             Self::Local(run, remote) => {
                 let place = match remote {
@@ -24,30 +27,57 @@ impl Entry {
                     Some(true) => "local+remote",
                     Some(false) => "local+remote(incomplete)",
                 };
-                let line = format!("{}  {place}  {}", run.name, local_fields(run));
-                (line, run.bytes)
+                let mut row = vec![
+                    table::when(&run.name, now),
+                    run.name.clone(),
+                    place.to_owned(),
+                ];
+                row.extend(local_fields(run));
+                (row, run.bytes)
             }
             Self::Remote(run) => {
-                let line = format!(
-                    "{}  remote  {}  -  {}  -",
-                    run.name,
-                    run.state(),
-                    size(run.bytes)
-                );
-                (line, run.bytes)
+                let row = vec![
+                    table::when(&run.name, now),
+                    run.name.clone(),
+                    "remote".to_owned(),
+                    run.state().to_owned(),
+                    "-".to_owned(),
+                    size(run.bytes),
+                    "-".to_owned(),
+                ];
+                (row, run.bytes)
             }
         }
     }
 }
 
-/// Writes one line per run, newest first, and the total line. A run with a
-/// local copy shows the fields of `holo backup ls`, and a run only on the
-/// remote shows its remote state and size.
+/// Writes one line per run, newest first, in aligned columns, and the total
+/// line. A run with a local copy shows the fields of `holo backup ls`, and a
+/// run only on the remote shows its remote state and size.
 pub(crate) fn write(
     out: &mut impl io::Write,
+    now: u64,
     local: impl IntoIterator<Item = LocalRun>,
     remote: impl IntoIterator<Item = RemoteRun>,
 ) -> io::Result<()> {
+    let mut total = 0_u64;
+    let rows: Vec<_> = join(local, remote)
+        .values()
+        .rev()
+        .map(|entry| {
+            let (row, bytes) = entry.row(now);
+            total = total.saturating_add(bytes);
+            row
+        })
+        .collect();
+    table::write_rows(out, &rows)?;
+    write_total(out, rows.len(), total)
+}
+
+fn join(
+    local: impl IntoIterator<Item = LocalRun>,
+    remote: impl IntoIterator<Item = RemoteRun>,
+) -> BTreeMap<String, Entry> {
     let mut runs = BTreeMap::new();
     for run in local {
         let key = run.name.strip_suffix(".partial").unwrap_or(&run.name);
@@ -61,18 +91,13 @@ pub(crate) fn write(
             }
         }
     }
-    let mut total = 0_u64;
-    for entry in runs.values().rev() {
-        let (line, bytes) = entry.line();
-        writeln!(out, "{line}")?;
-        total = total.saturating_add(bytes);
-    }
-    write_total(out, runs.len(), total)
+    runs
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::manifest::run_seconds;
     use crate::overview::LocalRunState;
 
     fn local(name: &str, state: LocalRunState, bytes: u64) -> LocalRun {
@@ -94,8 +119,9 @@ mod tests {
     }
 
     fn render(local: Vec<LocalRun>, remote: Vec<RemoteRun>) -> String {
+        let now = run_seconds("20261203T060000Z").unwrap();
         let mut out = Vec::new();
-        write(&mut out, local, remote).unwrap();
+        write(&mut out, now, local, remote).unwrap();
         String::from_utf8(out).unwrap()
     }
 
@@ -116,10 +142,10 @@ mod tests {
         );
         assert_eq!(
             text,
-            "20261203T030000Z.partial  local+remote  incomplete  2 apps  10 B  snapshot\n\
-             20261202T030000Z  local+remote  complete  2 apps  2.0 KiB  snapshot\n\
-             20261201T030000Z  local+remote(incomplete)  failed: 1  2 apps  30 B  snapshot\n\
-             20261130T030000Z  remote  uploaded  -  1.0 KiB  -\n\
+            "2026-12-03 03:00 UTC (3h ago)  20261203T030000Z.partial  local+remote              incomplete  2 apps  10 B     snapshot\n\
+             2026-12-02 03:00 UTC (1d ago)  20261202T030000Z          local+remote              complete    2 apps  2.0 KiB  snapshot\n\
+             2026-12-01 03:00 UTC (2d ago)  20261201T030000Z          local+remote(incomplete)  failed: 1   2 apps  30 B     snapshot\n\
+             2026-11-30 03:00 UTC (3d ago)  20261130T030000Z          remote                    uploaded    -       1.0 KiB  -\n\
              total  4 runs  3.0 KiB\n"
         );
     }
@@ -132,8 +158,8 @@ mod tests {
         );
         assert_eq!(
             text,
-            "20261202T030000Z  local  complete  2 apps  1 B  snapshot\n\
-             20261201T030000Z  remote  incomplete  -  2 B  -\n\
+            "2026-12-02 03:00 UTC (1d ago)  20261202T030000Z  local   complete    2 apps  1 B  snapshot\n\
+             2026-12-01 03:00 UTC (2d ago)  20261201T030000Z  remote  incomplete  -       2 B  -\n\
              total  2 runs  3 B\n"
         );
     }

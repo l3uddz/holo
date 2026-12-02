@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::{self, Seek as _, Write as _};
+use std::io::{self, Seek as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -13,19 +13,24 @@ use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timest
 use crate::overview::{
     LocalRun, LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
 };
-use crate::{config_archive, helper, walk};
+use crate::{config_archive, helper, table, walk};
 
 pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let base = configured_dir(config)?;
-    let mut stdout = io::stdout().lock();
+    let now = table::now();
     let mut total = 0_u64;
-    let mut count = 0;
-    for run in local_listing(&base)?.filter_map(readable) {
-        writeln!(stdout, "{}  {}", run.name, local_fields(&run))?;
-        total = total.saturating_add(run.bytes);
-        count += 1;
-    }
-    write_total(&mut stdout, count, total)?;
+    let rows: Vec<_> = local_listing(&base)?
+        .filter_map(readable)
+        .map(|run| {
+            total = total.saturating_add(run.bytes);
+            let mut row = vec![table::when(&run.name, now), run.name.clone()];
+            row.extend(local_fields(&run));
+            row
+        })
+        .collect();
+    let mut stdout = io::stdout().lock();
+    table::write_rows(&mut stdout, &rows)?;
+    write_total(&mut stdout, rows.len(), total)?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -38,21 +43,21 @@ pub(crate) fn readable(run: LocalRun) -> Option<LocalRun> {
     Some(run)
 }
 
-/// The fields after the name on a line of `holo backup ls`: state, app
+/// The fields after the time and name on a line of `holo backup ls`: state, app
 /// count, size and modes.
-pub(crate) fn local_fields(run: &LocalRun) -> String {
+pub(crate) fn local_fields(run: &LocalRun) -> [String; 4] {
     let modes = if run.modes.is_empty() {
         "-"
     } else {
         &run.modes
     };
     let noun = if run.apps == 1 { "app" } else { "apps" };
-    format!(
-        "{}  {} {noun}  {}  {modes}",
-        run.state,
-        run.apps,
-        size(run.bytes)
-    )
+    [
+        run.state.to_string(),
+        format!("{} {noun}", run.apps),
+        size(run.bytes),
+        modes.to_owned(),
+    ]
 }
 
 /// Writes the closing line of a run list: the number of runs and their

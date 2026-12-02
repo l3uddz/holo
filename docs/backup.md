@@ -101,14 +101,19 @@ folder of the configuration file.
 Run folders use mode 0700, and their files use mode 0600. Keep copies
 private, because they contain secrets.
 
-`holo backup ls` shows the runs, newest first, with the size of each run.
-The last line shows how many runs there are and the space they use:
+`holo backup ls` shows the runs, newest first, in aligned columns. Each
+line starts with the time the run started, in UTC, and how long ago that was.
+Then come the run name, the state, the number of apps, the size and the
+modes. The last line shows how many runs there are and the space they use:
 
 ```text
-20261202T030000Z  complete  3 apps  1.7 GiB  snapshot
-20261201T030000Z  complete  3 apps  1.6 GiB  snapshot
+2026-12-02 03:00 UTC (5h ago)  20261202T030000Z  complete  3 apps  1.7 GiB  snapshot
+2026-12-01 03:00 UTC (1d ago)  20261201T030000Z  complete  3 apps  1.6 GiB  snapshot
 total  2 runs  3.3 GiB
 ```
+
+Use the run name, such as `20261202T030000Z`, in `holo backup verify`,
+`holo backup download` and `holo restore`.
 
 If holo cannot read a run, it warns and leaves that run out of the list and
 the total.
@@ -219,8 +224,8 @@ holo backup ls --remote
 holo backup ls --remote --host old-host
 ```
 
-The remote list shows each run's size and marks it `uploaded` or
-`incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
+The remote list shows each run's start time, name and size, and marks it
+`uploaded` or `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
 To see the local runs and the remote runs in one list, use `--all`:
@@ -230,13 +235,13 @@ holo backup ls --all
 ```
 
 ```text
-20261202T030000Z  local  complete  3 apps  1.7 GiB  snapshot
-20261201T030000Z  local+remote  complete  3 apps  1.6 GiB  snapshot
-20261130T030000Z  remote  uploaded  -  1.6 GiB  -
+2026-12-02 03:00 UTC (5h ago)  20261202T030000Z  local         complete  3 apps  1.7 GiB  snapshot
+2026-12-01 03:00 UTC (1d ago)  20261201T030000Z  local+remote  complete  3 apps  1.6 GiB  snapshot
+2026-11-30 03:00 UTC (2d ago)  20261130T030000Z  remote        uploaded  -       1.6 GiB  -
 total  3 runs  4.9 GiB
 ```
 
-Each run gets one line. The word after the name says where the run is:
+Each run gets one line. The word after the run name says where the run is:
 `local`, `remote`, or `local+remote` for a run in both places. A run with a
 local copy shows the fields of `holo backup ls`. If the remote copy of such a
 run has no manifest, the place is `local+remote(incomplete)`. `--all` lists

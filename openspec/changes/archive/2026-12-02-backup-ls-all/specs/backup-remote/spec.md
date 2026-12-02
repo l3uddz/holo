@@ -2,7 +2,7 @@
 
 ### Requirement: List local and remote runs together
 
-`holo backup ls --all` SHALL print one line per run of this host on stdout, newest first, for `backup_dir` and the backup remote together. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the local name, the place, and the fields of `holo backup ls`. A run only on the remote SHALL give its name, `remote`, `uploaded` or `incomplete`, `-`, the size of its files, and `-`. The total line SHALL follow as in `holo backup ls`.
+`holo backup ls --all` SHALL print one line per run of this host on stdout, newest first, for `backup_dir` and the backup remote together. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the place after the name, then the fields of `holo backup ls`. A remote-only line SHALL give `remote`, `uploaded` or `incomplete`, `-`, its size, and `-`. The total line SHALL follow as in `holo backup ls`.
 
 #### Scenario: Runs in both places
 
@@ -31,6 +31,16 @@ holo SHALL warn about an unreadable local run and leave its local copy out of `h
 - **THEN** holo warns that it cannot list the backup remote, prints nothing on stdout, and exits with 1
 
 ## MODIFIED Requirements
+
+### Requirement: List remote runs
+
+`holo backup ls --remote [--host <host>]` SHALL print one line per run folder of the host on the remote to stdout, newest first, with the start time, the run name, `uploaded` or `incomplete`, and the size of its files in the units of `holo backup ls`. After the runs, it SHALL print the total line as `holo backup ls` does. `--host` SHALL choose the folder of another host.
+
+#### Scenario: Remote runs listed
+
+- **GIVEN** two uploaded runs on the remote and one folder without `manifest.toml`
+- **WHEN** the user runs `holo backup ls --remote`
+- **THEN** stdout lists the three runs with their sizes, marks the one without `manifest.toml` `incomplete`, and ends with `total  3 runs  <size>`
 
 ### Requirement: Remote commands take the backup lock
 
