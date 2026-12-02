@@ -25,13 +25,14 @@ pub(crate) struct Entry {
 pub(crate) fn read(
     source: &Path,
     workers: usize,
+    snapshot: bool,
     exclude: &Gitignore,
     consume: impl FnOnce(Receiver<Result<Entry>>) -> Result<()>,
 ) -> Result<u64> {
     let mounts = mount_points(&read_mountinfo()?);
     std::thread::scope(|scope| {
         let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
-        let thread = scope.spawn(move || walk(source, workers, exclude, &mounts, &send));
+        let thread = scope.spawn(move || walk(source, workers, snapshot, exclude, &mounts, &send));
         consume(recv)?;
         thread
             .join()
@@ -42,6 +43,7 @@ pub(crate) fn read(
 fn walk(
     source: &Path,
     workers: usize,
+    snapshot: bool,
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
@@ -53,7 +55,7 @@ fn walk(
         .build_parallel()
         .run(|| {
             Box::new(|item| match item {
-                Ok(entry) => visit(entry, source, exclude, mounts, send, &vanished),
+                Ok(entry) => visit(entry, source, snapshot, exclude, mounts, send, &vanished),
                 Err(err) if removed_from_walk(&err) => {
                     warn!("entry removed while read: {err}");
                     vanished.fetch_add(1, Ordering::Relaxed);
@@ -90,6 +92,7 @@ pub(crate) fn not_found(err: &anyhow::Error) -> bool {
 fn visit(
     entry: DirEntry,
     source: &Path,
+    snapshot: bool,
     exclude: &Gitignore,
     mounts: &HashSet<PathBuf>,
     send: &SyncSender<Result<Entry>>,
@@ -106,7 +109,7 @@ fn visit(
         return WalkState::Skip;
     }
     let path = entry.into_path();
-    let result = record(&path, mounted, ignored);
+    let result = record(&path, snapshot, mounted, ignored);
     if result.as_ref().is_err_and(not_found) {
         warn!("{} removed while read", path.display());
         vanished.fetch_add(1, Ordering::Relaxed);
@@ -122,12 +125,12 @@ fn visit(
     }
 }
 
-fn record(path: &Path, mounted: bool, ignored: bool) -> Result<Entry> {
+fn record(path: &Path, snapshot: bool, mounted: bool, ignored: bool) -> Result<Entry> {
     let mut meta =
         fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
-    // Check only folders whose contents we expect to read. A mount root
-    // can also have inode 2 on an ext2/3/4 filesystem.
-    if !mounted && !ignored {
+    // Inode 2 marks a subvolume placeholder only in a btrfs snapshot.
+    // Check only folders whose contents we expect to read.
+    if snapshot && !mounted && !ignored {
         check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
     }
     let contents = if !mounted && should_buffer(&meta) {

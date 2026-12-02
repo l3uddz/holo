@@ -3992,6 +3992,20 @@ fn an_app_with_a_nested_mount_uses_stop_mode_when_a_snapshot_is_available() {
 }
 
 #[test]
+fn a_stopped_read_archives_a_directory_with_inode_two() {
+    let fx = stop_fixture();
+    fx.write("data/alpha/placeholder/file", "app data\n");
+    fx.create()
+        .env("FAKE_DOCKER_PLACEHOLDER", "alpha")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("archiving alpha (stopped)"));
+    let archive = members(&fx.run().join("apps/alpha.tar.zst"));
+    assert!(archive.contains(&PathBuf::from("placeholder")));
+    assert!(archive.contains(&PathBuf::from("placeholder/file")));
+}
+
+#[test]
 fn an_empty_subvolume_placeholder_fails_only_its_app() {
     let fx = stop_fixture();
     fx.app("beta");

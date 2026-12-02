@@ -512,7 +512,7 @@ mod tests {
 
         let mut stream = Vec::new();
         let rules = ignore::gitignore::Gitignore::empty();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let dest = dir.path().join("dest");
         unpack(stream.as_slice(), &dest, identity()).unwrap();
         check_round_trip(&dest, time);
@@ -548,7 +548,14 @@ mod tests {
         }
 
         let mut bytes = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         verify(bytes.as_slice(), identity()).unwrap();
         let dest = dir.path().join("dest");
         unpack(bytes.as_slice(), &dest, identity()).unwrap();
@@ -634,7 +641,14 @@ mod tests {
         )
         .unwrap();
         let mut bytes = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
         let file = tar.entries().unwrap().nth(1).unwrap().unwrap();
         assert_eq!(file.header().mtime().unwrap(), 0);
@@ -785,8 +799,14 @@ mod tests {
         .unwrap();
 
         let mut stream = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut stream)
-            .unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut stream,
+        )
+        .unwrap();
         let dest = dir.path().join("dest");
         unpack(stream.as_slice(), &dest, identity()).unwrap();
         let meta = fs::metadata(dest.join("private")).unwrap();

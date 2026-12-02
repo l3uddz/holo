@@ -141,15 +141,17 @@ impl<'a> Helper<'a> {
         source: &Path,
         path: &Path,
         workers: u32,
+        snapshot: bool,
         total: Total,
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
         let name = self.next_name();
         let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
+        command.arg("archive").arg(source).arg(workers.to_string());
+        if snapshot {
+            command.arg("--snapshot");
+        }
         command
-            .arg("archive")
-            .arg(source)
-            .arg(workers.to_string())
             .args(
                 app.rules
                     .exclude
