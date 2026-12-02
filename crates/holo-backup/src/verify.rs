@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::extract::{self, Owner, Remap};
 use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timestamp};
 use crate::overview::{
-    LocalRun, LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
+    LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
 };
 use crate::{config_archive, helper, walk};
 
@@ -21,17 +21,10 @@ pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let mut total = 0_u64;
     let mut count = 0;
     for run in local_listing(&base)? {
-        let run = match run {
-            Ok(LocalRun {
-                state: LocalRunState::Unreadable(err),
-                ..
-            })
-            | Err(err) => {
-                warn!("{err:#}; the list leaves it out");
-                continue;
-            }
-            Ok(run) => run,
-        };
+        if let LocalRunState::Unreadable(err) = &run.state {
+            warn!("{err:#}; the list leaves it out");
+            continue;
+        }
         let modes = if run.modes.is_empty() {
             "-"
         } else {

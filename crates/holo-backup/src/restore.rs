@@ -236,7 +236,7 @@ impl Plan {
             let names = config
                 .as_ref()
                 .map_or_else(|| registered(current), |cfg| Ok(cfg.services.clone()))?;
-            plan_apps(dir, &data, &names, selected)?
+            plan_apps(dir, &data, &names, selected, current.stacks())?
         };
         leftovers(&data)?;
         if remap.from != remap.to {
@@ -330,6 +330,7 @@ fn plan_apps(
     data: &Path,
     names: &BTreeSet<String>,
     selected: Vec<&Archive>,
+    stacks: &BTreeMap<String, PathBuf>,
 ) -> Result<Vec<AppRestore>> {
     let host = Host::read(data)?;
     let time = manifest::now()?;
@@ -339,7 +340,7 @@ fn plan_apps(
         .fold(0_u64, u64::saturating_add);
     let apps = selected
         .into_iter()
-        .map(|archive| plan_app(archive, names, &host, dir, data, &time))
+        .map(|archive| plan_app(archive, names, &host, dir, data, &time, stacks))
         .collect::<Result<_>>()?;
     let free = verify::free_space(data)?;
     ensure!(
@@ -359,12 +360,15 @@ fn plan_app(
     dir: &Path,
     data: &Path,
     time: &str,
+    stacks: &BTreeMap<String, PathBuf>,
 ) -> Result<AppRestore> {
     let name = &archive.name;
     ensure!(names.contains(name), "app `{name}` is not registered");
+    let paths = Paths::new(data, name, time);
+    config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, dir)?;
+    crate::apps::protect_stacks(stacks, name, &paths.live)?;
     let file = verify::checked_file(archive, &verify::archive_path(dir, archive))
         .with_context(|| format!("check app {name} in run {}", dir.display()))?;
-    let paths = Paths::new(data, name, time);
     paths.check(host)?;
     Ok(AppRestore {
         name: name.clone(),

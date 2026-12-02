@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, Write as _};
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -123,9 +124,9 @@ impl<'a> Helper<'a> {
             command.args(["--cap-add", cap]);
         }
         command
-            .arg("-v")
+            .arg("--mount")
             .arg(mount(source, read_only)?)
-            .arg("-v")
+            .arg("--mount")
             .arg(mount(&self.exe, true)?)
             .arg("--entrypoint")
             .arg(&self.exe)
@@ -141,15 +142,17 @@ impl<'a> Helper<'a> {
         source: &Path,
         path: &Path,
         workers: u32,
+        snapshot: bool,
         total: Total,
     ) -> Result<Archived> {
         let file = manifest::private_file(path)?;
         let name = self.next_name();
         let mut command = self.command(source, &name, &["DAC_READ_SEARCH"], true)?;
+        command.arg("archive").arg(source).arg(workers.to_string());
+        if snapshot {
+            command.arg("--snapshot");
+        }
         command
-            .arg("archive")
-            .arg(source)
-            .arg(workers.to_string())
             .args(
                 app.rules
                     .exclude
@@ -295,15 +298,24 @@ fn send_archive(file: File, stdin: ChildStdin, progress: &Progress) -> Result<()
 }
 
 fn mount(path: &Path, readonly: bool) -> Result<OsString> {
-    ensure!(
-        !path.as_os_str().as_encoded_bytes().contains(&b':'),
-        "cannot bind a path containing ':'"
-    );
-    let mut mount = path.as_os_str().to_owned();
-    mount.push(":");
-    mount.push(path);
+    let path = path.as_os_str().as_bytes();
+    ensure!(!path.contains(&b':'), "cannot bind a path containing ':'");
+    // Docker parses --mount as CSV. Keep the original path bytes.
+    let mut escaped = Vec::with_capacity(path.len());
+    for &byte in path {
+        escaped.push(byte);
+        if byte == b'"' {
+            escaped.push(byte);
+        }
+    }
+    let escaped = OsString::from_vec(escaped);
+    let mut mount = OsString::from("type=bind,\"source=");
+    mount.push(&escaped);
+    mount.push("\",\"target=");
+    mount.push(&escaped);
+    mount.push("\"");
     if readonly {
-        mount.push(":ro");
+        mount.push(",readonly");
     }
     Ok(mount)
 }
@@ -447,6 +459,33 @@ pub(crate) fn sweep(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_mounts_quote_paths_and_reject_colons() {
+        let path = Path::new("/data/app files");
+        assert_eq!(
+            mount(path, true).unwrap(),
+            r#"type=bind,"source=/data/app files","target=/data/app files",readonly"#
+        );
+        assert_eq!(
+            mount(path, false).unwrap(),
+            r#"type=bind,"source=/data/app files","target=/data/app files""#
+        );
+        assert_eq!(
+            mount(Path::new("/data/a,b"), true).unwrap(),
+            r#"type=bind,"source=/data/a,b","target=/data/a,b",readonly"#
+        );
+        assert_eq!(
+            mount(Path::new("/data/a\"b"), false).unwrap(),
+            r#"type=bind,"source=/data/a""b","target=/data/a""b""#
+        );
+        assert_eq!(
+            mount(Path::new("/data/bad:name"), false)
+                .unwrap_err()
+                .to_string(),
+            "cannot bind a path containing ':'"
+        );
+    }
 
     #[test]
     fn the_helper_message_has_no_icons() {

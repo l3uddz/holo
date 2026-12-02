@@ -61,6 +61,10 @@ first. Unset `backup_keep_local`, `backup_keep_remote` and `backup_remote`
 with `holo config unset`. Older versions reject these keys in the
 configuration file.
 
+## App data folders
+
+If an app data folder overlaps a registered stack, set `data_dir` outside the stacks. Move the app data there before your next backup or restore.
+
 ## Hidden Compose files
 
 The Compose files that holo generates in each stack now start with a dot.

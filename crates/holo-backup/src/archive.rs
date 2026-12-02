@@ -51,6 +51,7 @@ struct Writer<W: Write> {
 pub(crate) fn write(
     source: &Path,
     workers: u32,
+    snapshot: bool,
     exclude: &ignore::gitignore::Gitignore,
     output: impl Write,
 ) -> Result<Stats> {
@@ -87,7 +88,7 @@ pub(crate) fn write(
             mounted: false,
         },
     )?;
-    let vanished = walk::read(&source, workers as usize, exclude, |entries| {
+    let vanished = walk::read(&source, workers as usize, snapshot, exclude, |entries| {
         for entry in entries {
             let entry = entry?;
             let relative = entry.path.strip_prefix(&source)?.to_path_buf();
@@ -494,6 +495,7 @@ mod tests {
         let stats = write(
             dir.path(),
             2,
+            false,
             &ignore::gitignore::Gitignore::empty(),
             &mut bytes,
         )
@@ -569,7 +571,14 @@ mod tests {
             rustix::fs::lsetxattr(&path, name, b"value", XattrFlags::empty()).unwrap();
         }
         let mut bytes = Vec::new();
-        let stats = write(&app, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        let stats = write(
+            &app,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         assert_eq!(stats.warnings, 2);
 
         let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
@@ -654,6 +663,7 @@ mod tests {
             write(
                 &link,
                 1,
+                false,
                 &ignore::gitignore::Gitignore::empty(),
                 &mut output
             )
@@ -713,7 +723,14 @@ mod tests {
         let source = app.join("sparse");
         write_fragmented_sparse(&source);
         let mut stream = Vec::new();
-        write(&app, 1, &ignore::gitignore::Gitignore::empty(), &mut stream).unwrap();
+        write(
+            &app,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut stream,
+        )
+        .unwrap();
 
         let owner = Owner {
             uid: rustix::process::geteuid().as_raw(),
@@ -769,6 +786,7 @@ mod tests {
         write(
             &app,
             2,
+            false,
             &ignore::gitignore::Gitignore::empty(),
             File::create(&archive).unwrap(),
         )

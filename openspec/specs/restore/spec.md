@@ -41,7 +41,7 @@ App names SHALL follow the backup app name rule. If an address uses an unsupport
 
 ### Requirement: Checks before any change
 
-Before applying a restore plan, holo SHALL check the required hashes, free space, and that selected apps have completed archives and registered services in the current or restored stacks. It SHALL refuse incomplete or newer runs and app folders that are subvolume roots, mount points, or contain mount points. Failed checks SHALL leave live data and config untouched. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as specified for backup.
+Before applying a plan, holo SHALL check hashes and free space. Selected apps SHALL have completed archives and registered services in the current or restored stacks. holo SHALL refuse incomplete or newer runs, app subvolume roots, and mounts at or in app folders. It SHALL refuse selected app folders that overlap the run, even in a dry run. Failed checks SHALL leave live data and config intact. Before planning, holo SHALL recover the stop journal and sweep helpers and snapshots as for backup.
 
 #### Scenario: Damaged archive
 
@@ -54,6 +54,13 @@ Before applying a restore plan, holo SHALL check the required hashes, free space
 - **GIVEN** `data_dir` has less free space than the apps hold
 - **WHEN** the user runs `holo restore latest`
 - **THEN** holo fails with the space needed and free, and changes nothing
+
+#### Scenario: Run inside a selected app folder
+
+- **GIVEN** `/opt/plex/backup-run` is a completed backup run for `plex`
+- **WHEN** the user runs `holo restore /opt/plex/backup-run plex --discard-old`, with or without `--dry-run`
+- **THEN** holo exits with 1 and reports `restore destination /opt/plex overlaps the backup run`
+- **AND** holo leaves the app and run folders untouched
 
 #### Scenario: App that failed in the run
 
@@ -72,9 +79,20 @@ Before applying a restore plan, holo SHALL check the required hashes, free space
 - **WHEN** the user runs `holo restore latest nope`
 - **THEN** holo fails, names `nope`, and changes nothing
 
+### Requirement: App destinations and registered stacks
+
+When planning a restore, holo SHALL compare the real path of each selected app destination with the real paths of all stacks registered on this host. It SHALL refuse a destination that equals, is inside, or contains a stack folder. The check SHALL apply in a dry run. On overlap, holo SHALL name the app, the stack, and both paths, and tell the user to set `data_dir` outside the stacks and move the app data there. It SHALL exit with 1 before stopping a container or changing the app or stack files.
+
+#### Scenario: App destination inside a stack
+
+- **GIVEN** `latest` holds an archive for `alpha`, the stack `media` is registered at `/srv/media`, and `data_dir` is `/srv/media`
+- **WHEN** the user runs `holo restore latest alpha` with or without `--dry-run`
+- **THEN** holo exits with 1 and reports that `/srv/media/alpha` overlaps `/srv/media`
+- **AND** holo leaves the stack files untouched
+
 ### Requirement: Restore an app
 
-holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times, ACLs and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
+holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app runs. It SHALL keep recorded owners, modes, exact times and extended attributes, including the app folder's. It SHALL skip `security.*` attributes except `security.capability`. It SHALL then stop containers that bind the folder or a path in it and their namespace dependents, swap the folders atomically, keep the old one as `.<name>.replaced-<time>`, and start them. A failed unpack SHALL change nothing else.
 
 #### Scenario: App restored
 
@@ -119,6 +137,16 @@ holo SHALL unpack the app into `<data_dir>/.<name>.restore-<time>` while the app
 - **THEN** holo notes `<path> is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it` for the `.plex.restore-*` folder
 - **AND** it notes that the `.plex.replaced-*` folder holds old data from an earlier restore, and keeps both folders
 
+### Requirement: Restore app ACLs
+
+holo SHALL keep recorded ACLs, including the app folder's. A member without a recorded ACL SHALL have none after the restore, also when `data_dir` has a default ACL.
+
+#### Scenario: data_dir with a default ACL
+
+- **GIVEN** `data_dir` has a default ACL and the archive includes members with and without recorded ACLs
+- **WHEN** the user restores the app
+- **THEN** each restored member has only its recorded ACLs, including the app folder
+
 ### Requirement: Owners on another host
 
 holo SHALL restore owners as recorded, except that when the target owner differs from the run's recorded owner, it SHALL give the target UID to files of the recorded UID and the target GID to files of the recorded GID, with a note. The target is the current config's `uid` and `gid`, else the restoring user's IDs. A config restored in the same command SHALL get the target `uid` and `gid`.
@@ -134,6 +162,16 @@ holo SHALL restore owners as recorded, except that when the target owner differs
 - **GIVEN** the target owner matches the run's owner
 - **WHEN** the user restores an app
 - **THEN** every file keeps its recorded owner and holo notes no mapping
+
+### Requirement: Auto-remove containers during restore
+
+If any container selected to stop, including a namespace dependent, has Docker auto-remove (`--rm`) enabled, holo SHALL name it and fail after unpacking and before stopping a container or swapping folders. holo SHALL remove the unpacked copy. A dry run SHALL end with the same error.
+
+#### Scenario: Restore with a container that Docker removes on stop
+
+- **GIVEN** `job` runs with `--rm` and binds `/opt/plex/config`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo unpacks the archive, names `job` in the error, removes the unpacked copy, and leaves `/opt/plex` and its containers alone
 
 ### Requirement: Old data kept aside
 
@@ -153,6 +191,12 @@ holo SHALL write the archived config file to the current config path and `env.to
 - **GIVEN** the archived `config.toml` or `env.toml` fails validation
 - **WHEN** holo checks the configuration before a restore
 - **THEN** holo fails with `the archived config.toml or env.toml is not valid for this holo: <cause>` and omits `env.toml` values from the error
+
+#### Scenario: Private staging folders
+
+- **GIVEN** a stack whose `.env` has mode 0644 inside a folder that only its owner can enter
+- **WHEN** holo restores the config and stacks, or checks them in a dry run
+- **THEN** holo stages the files in folders with mode 0700, so no other local user can read them, and applies the archived mode of each stack folder after the copy
 
 #### Scenario: New host with another home folder
 

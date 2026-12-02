@@ -350,10 +350,16 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
 
 /// Resolves existing ancestors too, so a folder that doesn't exist yet
 /// cannot bypass the containment check through a symlink at its parent.
+/// When a folder blocks traversal, keeps the names below it as written.
 pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
     match path.canonicalize() {
         Ok(real) => Ok(real),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::PermissionDenied
+            ) =>
+        {
             let parent = path
                 .parent()
                 .filter(|path| !path.as_os_str().is_empty())
@@ -361,20 +367,13 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
             let name = path
                 .file_name()
                 .with_context(|| format!("resolve {}", path.display()))?;
-            // A dangling link may become valid later, so refuse it.
-            ensure!(
-                !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()),
-                "{} is a dangling link",
-                path.display()
-            );
+            if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()) {
+                if err.kind() == ErrorKind::NotFound {
+                    anyhow::bail!("{} is a dangling link", path.display());
+                }
+                anyhow::bail!("cannot resolve the link {}: {err}", path.display());
+            }
             Ok(existing_prefix(parent)?.join(name))
-        }
-        Err(err) if err.kind() == ErrorKind::PermissionDenied => {
-            tracing::debug!(
-                "cannot resolve {}: {err}; using the original path",
-                path.display()
-            );
-            Ok(path.to_path_buf())
         }
         Err(err) => Err(err).with_context(|| format!("resolve {}", path.display())),
     }
@@ -432,7 +431,57 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
     use tempfile::tempdir;
+
+    #[test]
+    fn resolves_a_link_before_a_closed_folder() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap().join("data");
+        let private = data.join("db/private");
+        let writer = private.join("writer");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(&writer, "").unwrap();
+        symlink("db", data.join("alias")).unwrap();
+        let mode = fs::metadata(&private).unwrap().permissions();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&private).is_ok() {
+            fs::set_permissions(&private, mode).unwrap();
+            return;
+        }
+
+        let resolved = existing_prefix(&data.join("alias/private/writer"));
+        fs::set_permissions(&private, mode).unwrap();
+
+        assert_eq!(resolved.unwrap(), writer);
+    }
+
+    #[test]
+    fn refuses_a_link_into_a_closed_folder() {
+        let dir = tempdir().unwrap();
+        let data = dir.path().join("data");
+        let private = data.join("db/private");
+        let link = data.join("out");
+        fs::create_dir_all(&private).unwrap();
+        fs::write(private.join("writer"), "").unwrap();
+        symlink("db/private/writer", &link).unwrap();
+        let mode = fs::metadata(&private).unwrap().permissions();
+        fs::set_permissions(&private, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&private).is_ok() {
+            fs::set_permissions(&private, mode).unwrap();
+            return;
+        }
+
+        let resolved = existing_prefix(&link);
+        fs::set_permissions(&private, mode).unwrap();
+
+        assert!(
+            resolved
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("cannot resolve the link {}:", link.display()))
+        );
+    }
 
     #[test]
     fn only_run_timestamps_match() {

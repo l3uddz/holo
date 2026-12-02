@@ -518,3 +518,9 @@ In the backups view, `c` SHALL run `holo backup create` and `u` SHALL run `holo 
 
 - **WHEN** the user presses `v` on a run that is only on the remote
 - **THEN** the footer says that the run is not in `backup_dir`, and no command runs
+
+#### Scenario: Download with a partial copy
+
+- **GIVEN** an uploaded remote run and `<run>.partial` in `backup_dir`, left by an interrupted download
+- **WHEN** the user selects the remote run and presses `d`
+- **THEN** the footer says `An unfinished copy is in backup_dir. Remove it first.`, and no command runs

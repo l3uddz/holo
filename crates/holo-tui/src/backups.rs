@@ -100,6 +100,7 @@ impl Backups {
             self.rerun = true;
             return;
         }
+        self.stale = false;
         let (send, receive) = mpsc::channel();
         let list = Arc::clone(&self.list_remote);
         let started = thread::Builder::new()
@@ -137,7 +138,6 @@ impl Backups {
 
     fn finish_remote(&mut self, report: RemoteReport) {
         self.remote_job = None;
-        self.stale = false;
         self.last_remote = Some(report);
         self.rebuild_rows();
         if std::mem::take(&mut self.rerun) {
@@ -188,7 +188,7 @@ impl RunRow {
             read_local: match run.state {
                 LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
                 LocalRunState::Incomplete => Err("This run is incomplete."),
-                LocalRunState::Unreadable(_) => Err("The manifest for this run cannot be read."),
+                LocalRunState::Unreadable(_) => Err("This run cannot be read."),
             },
             download: Err("This run is already in backup_dir."),
         }
@@ -236,8 +236,8 @@ impl RunPlace {
 }
 
 fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
-    let mut rows: BTreeMap<_, _> = local
-        .unwrap_or_default()
+    let local_runs = local.unwrap_or_default();
+    let mut rows: BTreeMap<_, _> = local_runs
         .iter()
         .map(|run| (&run.name, RunRow::local(run)))
         .collect();
@@ -248,9 +248,23 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
                     row.place = RunPlace::Both;
                 }
             })
-            .or_insert_with(|| RunRow::remote(run, local.is_some()));
+            .or_insert_with(|| {
+                let mut row = RunRow::remote(run, local.is_some());
+                if row.download.is_ok() && has_partial_copy(local_runs, &run.name) {
+                    row.download = Err("An unfinished copy is in backup_dir. Remove it first.");
+                }
+                row
+            });
     }
     rows.into_values().rev().collect()
+}
+
+/// Whether `backup_dir` holds `<name>.partial`, which `holo backup download`
+/// refuses to replace.
+fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
+    local
+        .iter()
+        .any(|run| run.name.strip_suffix(".partial") == Some(name))
 }
 
 #[cfg(test)]
@@ -278,6 +292,47 @@ mod tests {
             location: "example:backups/host".into(),
             runs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_partial_copy_blocks_the_download_of_its_run() {
+        let local = [LocalRun {
+            name: "20261201T030000Z.partial".into(),
+            state: LocalRunState::Incomplete,
+            apps: 0,
+            bytes: 10,
+            modes: String::new(),
+        }];
+        let remote = ["20261201T030000Z", "20261202T030000Z"].map(|name| RemoteRun {
+            name: name.into(),
+            uploaded: true,
+            bytes: 10,
+        });
+        let rows = merge(Some(&local), &remote);
+        let download = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .map(|row| row.download)
+                .unwrap()
+        };
+        assert_eq!(
+            download("20261201T030000Z"),
+            Err("An unfinished copy is in backup_dir. Remove it first.")
+        );
+        assert_eq!(download("20261202T030000Z"), Ok(()));
+    }
+
+    #[test]
+    fn a_command_during_a_listing_lists_again_on_the_next_open() {
+        let mut backups = Backups::new(|| Ok(Some(empty_remote())));
+        backups.open(Instant::now());
+        backups.after_command(false);
+        backups.wait_for_remote();
+        assert!(!backups.listing());
+
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
     }
 
     #[test]

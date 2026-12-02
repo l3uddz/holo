@@ -1,0 +1,18 @@
+[book]
+title = "holo"
+src = "docs"
+
+[build]
+build-dir = "book"
+create-missing = false
+# Keep README.html for links to the glossary. The first chapter also renders as index.html.
+use-default-preprocessors = false
+
+[preprocessor.links]
+
+[output.html]
+site-url = "/holo/"
+git-repository-url = "https://github.com/l3uddz/holo"
+
+[output.html.search]
+enable = true

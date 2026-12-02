@@ -205,6 +205,9 @@ uses that network instead of `holo`.
 - With the default `data_dir` of `/opt`, holo prepares the bind mounts
   (host folders shared with containers) under `/opt` as before.
 
+To use backup and restore, keep each app data folder separate from all
+registered stack folders.
+
 Register the stack with `holo stack add`. Then run `holo docker config` to
 see the result before `holo docker up`.
 

@@ -9,7 +9,7 @@ use holo_docker::view::{self, ComposeService};
 use holo_log::note;
 use tracing::warn;
 
-use crate::manifest::{Archive, Kind, Manifest, Status};
+use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::rules::{self, Rules};
 
 pub(crate) struct App {
@@ -159,9 +159,30 @@ fn has_data(app: &App, manifest: &mut Manifest) -> DataFolder {
     DataFolder::Failed
 }
 
+pub(crate) fn protect_stacks(
+    stacks: &BTreeMap<String, PathBuf>,
+    name: &str,
+    folder: &Path,
+) -> Result<()> {
+    let folder = manifest::existing_prefix(folder)?;
+    for (stack, root) in stacks {
+        let root = manifest::existing_prefix(root)?;
+        ensure!(
+            !folder.starts_with(&root) && !root.starts_with(&folder),
+            "the data folder of app `{name}` ({}) overlaps stack `{stack}` ({}); \
+             holo backs up stack files and app data apart, so set data_dir to a folder outside \
+             the stacks and move the app data there",
+            folder.display(),
+            root.display()
+        );
+    }
+    Ok(())
+}
+
 fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
+    let stacks = config.stacks();
     let mut apps = BTreeMap::new();
-    for (stack, root) in config.stacks() {
+    for (stack, root) in stacks {
         for service in view::backup_services(root)? {
             let name = service.name;
             let unsupported = name_error(&name).is_some();
@@ -169,6 +190,7 @@ fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {
             let rules = if unsupported {
                 Rules::default()
             } else {
+                protect_stacks(stacks, &name, &source)?;
                 Rules::read(&service.dir)?
             };
             let app = App {
@@ -305,6 +327,23 @@ fn runtime_folder(data: &Path, name: &std::ffi::OsStr) -> bool {
 mod tests {
     use super::*;
     use holo_docker::view::Bind;
+
+    #[test]
+    fn app_folders_must_not_overlap_a_registered_stack() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().canonicalize().unwrap();
+        let root = data.join("stacks/media");
+        fs::create_dir_all(&root).unwrap();
+        let alias = data.join("alias");
+        std::os::unix::fs::symlink(&root, &alias).unwrap();
+        let stacks = BTreeMap::from([("media".to_owned(), root.clone())]);
+
+        for folder in [root.clone(), root.join("alpha"), data.join("stacks"), alias] {
+            let error = protect_stacks(&stacks, "alpha", &folder).unwrap_err();
+            assert!(error.to_string().contains("overlaps stack `media`"));
+        }
+        protect_stacks(&stacks, "alpha", &data.join("alpha")).unwrap();
+    }
 
     #[test]
     fn only_containerd_under_opt_is_a_runtime_folder() {

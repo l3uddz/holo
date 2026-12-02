@@ -8,10 +8,12 @@ A backup run is one folder that `holo backup create` writes. It holds the
 configuration, the stacks, and the app data of the apps that it covers. An
 app is one service with its data in `<data_dir>/<name>`.
 
-Run these commands with the [static release binary](../README.md#install)
+Run these commands with the [static release binary][install]
 and a local Docker daemon (background service). holo reads and writes app
 files in a helper container. That container runs the same binary as root,
 so that it can read and write files that belong to other users.
+
+[install]: https://github.com/l3uddz/holo/blob/main/README.md#install
 
 ## Back up and restore
 
@@ -30,6 +32,8 @@ named `plex`. You can use the service name alone when it identifies the
 app.
 
 - Use a real folder at `<data_dir>/<name>` for each app.
+- Keep each app data folder separate from all registered stack folders.
+  Backup and restore refuse a folder that matches, is inside, or contains a stack folder.
 - Without an address, a backup covers the apps in every registered stack.
   It includes disabled services when they have a data folder.
 - Use a service folder name of up to 228 bytes, with no colon and no
@@ -130,7 +134,8 @@ in `backup_dir`. It uses this host's newest healthy run to estimate the space fo
 earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
 If the estimate exceeds the free space, the dry run warns that the real
-run will fail. The warning includes both sizes, and the preview continues.
+run will fail. The warning includes both sizes, and the preview ends there,
+before it lists container stops or the runs it would remove.
 
 To leave free space for apps, set a minimum before you run a backup.
 
@@ -388,6 +393,8 @@ folder.
 
 Some containers share the network of another container, the provider.
 holo stops those containers first. It starts them again after the provider.
+If a container that holo must stop runs with `--rm`, holo fails the app
+before it stops any of its containers.
 
 If a container has a writable bind of all of `data_dir` or a parent
 folder, holo warns once and keeps it running for apps where it has no
@@ -420,6 +427,9 @@ labels:
     *.tmp
   holo.backup.stop: "false"
 ```
+
+holo reads labels from every Compose profile and retries with only the
+active profiles if Compose cannot read them all.
 
 - The file and the labels can set `skip` to true. An app address on the
   command line overrides that choice.
@@ -510,6 +520,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   a run.
 - If holo reports that a folder is inside a run folder of `backup_dir`,
   move that folder or change `backup_dir`. holo removes old run folders.
+- If holo reports that an app data folder overlaps a stack, set `data_dir`
+  to a folder outside the stacks. Move the app data there.
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.
@@ -526,19 +538,32 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.
   The failed backup keeps the earlier run.
+- If the configuration file is missing and the newest healthy local run for
+  this host recorded registered stacks, holo stops the backup. It keeps the
+  earlier run. If the folder is on another filesystem, mount that filesystem.
+  To restore the file, run `holo restore <time> --config` with the time that
+  holo reports. If you removed it on purpose, use `holo config set` or
+  `holo stack add` to write a new file. Then run the backup again.
+  holo looks for that earlier run in the `backup_dir` and under the host
+  name that apply without the file. If you set `backup_dir` or `hostname`
+  only in the file, holo does not find the earlier run. It then writes a
+  new run in the default folder. To get the file back in that case, run
+  `holo restore <run folder> --config` with the path of the earlier run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
 - If restore stops because a configuration file or stack folder differs,
   see [Replace files that exist](#replace-files-that-exist).
+- If holo reports `is removed when it stops (--rm)`, wait until the named
+  container ends or stop it yourself. Then run the backup or restore again.
 - If holo stops because of an interrupt, it starts the containers that it
   stopped. It reports any other error before it exits. After one signal,
   a manual command or a scheduled backup exits with 130.
   If something kills holo while it has containers stopped, the next backup
-  or restore starts them first. It notes
-  `recovering containers for <app>`. If Docker cannot start one, holo stops
-  and names the file `backup-stopped` next to the configuration file. Fix
-  the Docker error. Then run the command again.
+  or restore starts them first. A backup does this before it reads
+  `backup_dir`. holo notes `recovering containers for <app>`. If Docker
+  cannot start one, holo stops and names the file `backup-stopped` next to
+  the configuration file. Fix the Docker error. Then run the command again.
 - If a backup or restore fails because another command holds the backup lock,
   wait until that command finishes. Then try again.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with

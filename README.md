@@ -38,8 +38,8 @@ To install from source, run `cargo install --git https://github.com/l3uddz/holo 
 
 ## Documentation
 
-The [docs](docs/README.md) explain each task in plain English, and list
-the words holo uses.
+The [documentation site](https://l3uddz.github.io/holo/) explains each task
+in plain English and lists the words holo uses.
 
 - [Getting started](docs/getting-started.md): install holo, create a first stack and service, and deploy it.
 - [Configuration](docs/configuration.md): set host preferences with `holo config`, and store key settings with `holo env`.
