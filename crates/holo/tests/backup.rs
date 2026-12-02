@@ -2610,6 +2610,30 @@ fn a_changed_archive_never_replaces_the_last_good_remote_run() {
 }
 
 #[test]
+fn a_failed_upload_check_keeps_the_last_good_local_run() {
+    let fx = Fixture::with_rclone();
+    let older = fx.seed_run(FIRST_RUN);
+    let newer = fx.seed_run(SECOND_RUN);
+    let archive = newer.join("apps/alpha.tar.zst");
+    let mut bytes = fs::read(&archive).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&archive, bytes).unwrap();
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "local archive apps/alpha.tar.zst failed its check",
+        ));
+    assert!(older.join("manifest.toml").is_file());
+    assert!(newer.join("manifest.toml").is_file());
+}
+
+#[test]
 fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folders() {
     let fx = Fixture::with_rclone();
     fx.seed_run(FIRST_RUN);

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::manifest::is_timestamp;
 
@@ -36,6 +36,7 @@ pub(crate) fn local_plan<'a>(
         local
             .iter()
             .filter(|run| run.finished() && run.healthy && run.host.as_deref() == Some(host))
+            .filter(|run| remote.is_none_or(|remote| !remote.failed_checks.contains(&run.name)))
             .map(|run| run.name.as_str()),
         keep,
     );
@@ -61,6 +62,9 @@ pub(crate) fn local_plan<'a>(
 pub(crate) struct RemotePlan<'a> {
     pub uploads: Vec<&'a LocalRun>,
     pub uploaded: BTreeMap<String, bool>,
+    /// Runs that failed their check before the upload in this pass. They
+    /// do not count as healthy for local retention.
+    pub failed_checks: BTreeSet<String>,
     oldest: Option<String>,
 }
 
@@ -95,6 +99,7 @@ impl<'a> RemotePlan<'a> {
         Self {
             uploads,
             uploaded,
+            failed_checks: BTreeSet::new(),
             oldest,
         }
     }
@@ -230,6 +235,26 @@ mod tests {
         let plan = local_plan(&local, "new", 1, Some(&remote));
         assert_eq!(plan.delete, [FIRST, PARTIAL, SECOND]);
         assert_eq!(plan.kept_not_uploaded, 0);
+    }
+
+    #[test]
+    fn a_run_that_failed_its_upload_check_keeps_the_older_healthy_run() {
+        let local = [run(FIRST, true), run(SECOND, true)];
+        let mut remote = RemotePlan::new(&local, BTreeMap::new(), "new", 1);
+        remote.failed_checks.insert(SECOND.into());
+        assert_eq!(
+            local_plan(&local, "new", 1, Some(&remote)).delete,
+            [] as [&str; 0]
+        );
+
+        let later = [run(FIRST, true), run(SECOND, true), run(THIRD, true)];
+        let uploaded = BTreeMap::from([(FIRST.into(), true), (THIRD.into(), true)]);
+        let mut remote = RemotePlan::new(&later, uploaded, "new", 1);
+        remote.failed_checks.insert(SECOND.into());
+        assert_eq!(
+            local_plan(&later, "new", 1, Some(&remote)).delete,
+            [FIRST, SECOND]
+        );
     }
 
     #[test]
