@@ -277,12 +277,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let healthy = "20261201T030000Z";
         let partial = "20261202T030000Z.partial";
-        fs::create_dir(dir.path().join(healthy)).unwrap();
-        fs::write(
-            dir.path().join(healthy).join(manifest::MANIFEST_FILE),
-            "invalid",
-        )
+        let config = Config::load_from(dir.path().join("config.toml"), |key| match key {
+            "HOLO_BACKUP_DIR" => Some(dir.path().display().to_string()),
+            "HOLO_HOSTNAME" => Some("test-host".to_owned()),
+            _ => None,
+        })
         .unwrap();
+        let manifest = Manifest::new(&config, "1.0.0", healthy.to_owned()).unwrap();
+        manifest::Run::start(dir.path(), healthy)
+            .unwrap()
+            .finish(&manifest)
+            .unwrap();
         let closed = dir.path().join(partial).join("closed");
         fs::create_dir_all(closed.join("inner")).unwrap();
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
@@ -291,11 +296,6 @@ mod tests {
             fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
             return;
         }
-        let config = Config::load_from(dir.path().join("config.toml"), |key| {
-            (key == "HOLO_BACKUP_DIR").then(|| dir.path().display().to_string())
-        })
-        .unwrap();
-
         let runs = local_runs(&config);
         fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
         let names: Vec<_> = runs
@@ -307,6 +307,9 @@ mod tests {
             names.contains(&(partial.to_owned(), "unreadable".to_owned())),
             "{names:?}"
         );
-        assert!(names.iter().any(|(name, _)| name == healthy), "{names:?}");
+        assert!(
+            names.contains(&(healthy.to_owned(), "complete".to_owned())),
+            "{names:?}"
+        );
     }
 }
