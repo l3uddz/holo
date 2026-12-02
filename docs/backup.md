@@ -242,8 +242,11 @@ total  3 runs  4.9 GiB
 Each run gets one line. The word after the age says where the run is:
 `local`, `remote`, or `local+remote` for a run in both places. A run with a
 local copy shows the fields of `holo backup ls`. If the remote copy of such a
-run has no manifest, the place is `local+remote(incomplete)`. `--all` lists
-only this host, so you can't combine it with `--remote` or `--host`.
+run has no manifest, the place is `local+remote(incomplete)`. The remote half
+lists only this host's folder, so you can't combine `--all` with `--remote`
+or `--host`. The local half lists every run in `backup_dir`, as
+`holo backup ls` does, including a run that you downloaded from another
+host.
 
 During a long upload or download, rclone reports byte counts once a second.
 holo uses them to show progress.

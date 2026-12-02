@@ -2,7 +2,7 @@
 
 ### Requirement: List local and remote runs together
 
-`holo backup ls --all` SHALL print one line per run of this host on stdout, newest first, for `backup_dir` and the backup remote together. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the place after the name, then the fields of `holo backup ls`. A remote-only line SHALL give `remote`, `uploaded` or `incomplete`, `-`, its size, and `-`. The total line SHALL follow as in `holo backup ls`.
+`holo backup ls --all` SHALL print one line per run on stdout, newest first, for the runs that `holo backup ls` lists and the run folders of this host on the remote. A local `<run>.partial` folder and a remote folder `<run>` SHALL share one line. A line with a local copy SHALL give the place after the name, then the fields of `holo backup ls`. A remote-only line SHALL give `remote`, `uploaded` or `incomplete`, `-`, its size, and `-`. The total line SHALL follow as in `holo backup ls`.
 
 #### Scenario: Runs in both places
 
