@@ -257,6 +257,11 @@ fn backup_row(row: &RunRow, widths: [u16; 5]) -> Row<'static> {
     ])
 }
 
+/// `text` on one row: line breaks become spaces, and control characters go.
+fn one_line(text: &str) -> String {
+    clean(&text.replace(['\r', '\n'], " "))
+}
+
 fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     let mut title = Line::from(Span::styled(
         format!(" holo {}", app.catalog.version),
@@ -265,7 +270,7 @@ fn draw_header(frame: &mut Frame<'_>, area: Rect, app: &App, theme: Theme) {
     if let Some(error) = &app.config_error {
         title
             .spans
-            .push(Span::styled(format!("   {error}"), theme.error));
+            .push(Span::styled(format!("   {}", one_line(error)), theme.error));
         frame.render_widget(title, area);
         return;
     }
@@ -416,7 +421,7 @@ fn draw_services(
         Some(StackIssue::Missing(error) | StackIssue::Unreadable(error)) => {
             let [notice, table] =
                 Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-            frame.render_widget(Line::styled(error.as_str(), Theme::DIM), notice);
+            frame.render_widget(Line::styled(one_line(error), Theme::DIM), notice);
             table
         }
         None => inner,
@@ -721,6 +726,25 @@ mod tests {
 
     use crate::state::{self, Effect};
     use ratatui::style::{Color, Modifier};
+
+    #[test]
+    fn a_multi_line_config_error_stays_on_the_header_row() {
+        let mut app = example();
+        app.config_error = Some("TOML parse error at line 1\n  |\n1 | hostname = x".into());
+        let buffer = render(&mut app, 120, 20, Theme::color());
+        let text = screen_text(&buffer);
+        let header = text.lines().next().unwrap();
+        assert!(
+            header.contains("TOML parse error at line 1   | 1 | hostname = x"),
+            "{header}"
+        );
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|cell| !cell.symbol().contains('\n'))
+        );
+    }
 
     #[test]
     fn draws_columns_at_the_width_thresholds() {

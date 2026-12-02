@@ -493,7 +493,7 @@ fn check_stack_nesting(
     let clash = match nesting {
         StackNesting::Outer { name, path: outer } => {
             format!(
-                "{} is inside stack `{name}` ({})",
+                "{} is inside stack `{name}` ({}); holo does not support a stack inside another stack{hint}",
                 path.display(),
                 outer.display()
             )
@@ -502,13 +502,13 @@ fn check_stack_nesting(
             name, path: inner, ..
         } => {
             format!(
-                "stack `{name}` ({}) is inside {}",
+                "stack `{name}` ({}) is inside {}; holo does not support a stack inside another stack",
                 inner.display(),
                 path.display()
             )
         }
     };
-    bail!("{clash}; holo does not support a stack inside another stack{hint}")
+    bail!("{clash}")
 }
 
 fn list(config: &Config) -> Result<()> {
@@ -900,6 +900,25 @@ mod tests {
         let sibling = tmp.path().join("srv/media2");
         add(&mut config, sibling.to_str().unwrap(), None).unwrap();
         assert_eq!(config.stacks().get("media2"), Some(&sibling));
+    }
+
+    #[test]
+    fn create_around_a_registered_stack_does_not_blame_stacks_dir() {
+        let tmp = tree(&[]);
+        let home = tmp.path().join("stacks");
+        let mut config = config_with(&tmp, &[("inner", "stacks/media/x/inner")]);
+        config
+            .set(holo_config::Key::StacksDir, home.to_str().unwrap())
+            .unwrap();
+        let err = create(&mut config, "media").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "stack `inner` ({}) is inside {}; holo does not support a stack inside another stack",
+                home.join("media/x/inner").display(),
+                home.join("media").display()
+            )
+        );
     }
 
     #[test]
