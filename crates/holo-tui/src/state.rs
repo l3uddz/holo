@@ -1144,7 +1144,7 @@ mod tests {
             (BOTH, 'd', "This run is already in backup_dir."),
             (REMOTE, 'v', "This run is not in backup_dir."),
             (PARTIAL, 'v', "This run is incomplete."),
-            (UNREADABLE, 'v', "The manifest for this run cannot be read."),
+            (UNREADABLE, 'v', "This run cannot be read."),
             (NOT_UPLOADED, 'd', "This run is not uploaded."),
         ] {
             select_run(&mut app, name);

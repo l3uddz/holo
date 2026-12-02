@@ -188,7 +188,7 @@ impl RunRow {
             read_local: match run.state {
                 LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
                 LocalRunState::Incomplete => Err("This run is incomplete."),
-                LocalRunState::Unreadable(_) => Err("The manifest for this run cannot be read."),
+                LocalRunState::Unreadable(_) => Err("This run cannot be read."),
             },
             download: Err("This run is already in backup_dir."),
         }
