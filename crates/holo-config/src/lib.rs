@@ -86,6 +86,7 @@ impl Config {
     /// unknown keys or invalid values, or when an override is invalid. Also
     /// returns an error when `env.toml` next to it is invalid.
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let env_path = env::path_for(&path)?;
         let file::Contents { values, stacks } = file::read(&path)?;
         debug!(
             "loaded {} preference(s) from {}",
@@ -105,7 +106,7 @@ impl Config {
         let home = env("HOME");
         let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
         let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
-        let variables = env::Store::load(env::path_for(&path)?)?;
+        let variables = env::Store::load(env_path)?;
         let variable_overrides = variables
             .iter()
             .filter_map(|(name, _)| {
@@ -560,6 +561,25 @@ mod tests {
         );
         assert_eq!(config.variable("MISSING"), None);
         assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn config_named_env_toml_is_rejected_without_showing_contents() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("env.toml");
+
+        for contents in [
+            "TUNNEL_TOKEN = \"example-secret\n",
+            "TUNNEL_TOKEN = \"example-secret\"\n",
+        ] {
+            fs::write(&path, contents).unwrap();
+
+            let err = Config::load_from(path.clone(), no_env).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("cannot be named env.toml"), "{message}");
+            assert!(!message.contains("example-secret"), "{message}");
+            assert!(!message.contains("TUNNEL_TOKEN"), "{message}");
+        }
     }
 
     #[test]
