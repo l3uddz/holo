@@ -33,6 +33,11 @@ with `holo config unset`. Set the schedule again after you switch versions.
 
 ## Stacks inside other stacks
 
+`holo backup create`, `holo stack add` and `holo stack new` refuse a stack
+inside another registered stack. For the outer stack, `holo docker up` and
+`holo docker down` fail if a container in its Compose project has a folder
+label that points into the inner stack.
+
 If one registered stack is inside another, move the inner stack outside all
 registered stack folders. If it has running containers, stop them first with
 `holo docker down <name>`. Run `holo stack rm <name>` to unregister the stack.

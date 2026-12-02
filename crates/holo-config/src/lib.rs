@@ -21,7 +21,7 @@ mod save;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use tracing::debug;
 
 pub use crate::cli::{ConfigArgs, run};
@@ -210,6 +210,15 @@ impl Config {
         &self.stacks
     }
 
+    /// Checks whether the loaded registry already uses `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a stack named `name` is already registered.
+    pub fn check_stack_name_free(&self, name: &str) -> Result<()> {
+        file::check_stack_name_free(&self.stacks, name)
+    }
+
     /// Registers stack `name` at `path` (absolute), and saves the file under
     /// the lock. The name and path are checked against the file as it is
     /// under the lock.
@@ -222,10 +231,7 @@ impl Config {
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
         file::validate_stack(name, path)?;
         self.change_file(|file| {
-            ensure!(
-                !file.stacks.contains_key(name),
-                "a stack named `{name}` is already registered"
-            );
+            file::check_stack_name_free(&file.stacks, name)?;
             file::check_unique(&file.stacks, name, path)?;
             file.stacks.insert(name.to_owned(), path.to_path_buf());
             Ok(true)
