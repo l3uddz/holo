@@ -248,7 +248,9 @@ redirect, and holo never logs it, a `Location` value or an email in clear
 (`mask_email`). Only debug builds read `HOLO_CLOUDFLARE_API` and
 `HOLO_CLOUDFLARE_PROBE`. For notifications, Pushover credentials travel in
 POST request bodies to `https://api.pushover.net` with no redirects. holo
-never logs the credentials or the response body. Only debug builds read
+never logs the credentials or the raw response body. When the API rejects a
+request with a non-200 status, holo can log up to 200 characters from its JSON
+`errors` strings with the credentials masked. Only debug builds read
 `HOLO_PUSHOVER_API`, which accepts a local test server and bypasses proxies.
 
 ## Privacy

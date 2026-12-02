@@ -8,7 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config, Key};
-use holo_log::{Progress, Total, done, note, step};
+use holo_log::{Progress, Total, detail, done, note, step};
 use serde::Deserialize;
 use tracing::warn;
 
@@ -174,6 +174,7 @@ impl<'a> Remote<'a> {
             OsStr::new("/manifest.toml"),
         ];
         self.copy(name, args)?;
+        detail!("checking {name} on the remote");
         let remote = run_files(self.interrupt, &path)?;
         check_remote_files(&local, &remote)?;
         check_sizes(&local, &remote)?;

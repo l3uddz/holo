@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, ensure};
 use holo_config::{BackupLockHeld, Config, Key};
 use holo_http::{Secret, agent, describe};
+use serde_json::Value;
 use tracing::warn;
 use ureq::Agent;
 
@@ -90,20 +91,43 @@ impl Notifier {
             ])
             .map_err(|err| anyhow!(describe(&err)))?;
         let status = response.status().as_u16();
-        ensure!(status == 200, "HTTP status {status}");
         let answer = response
             .body_mut()
             .with_config()
             .limit(16 * 1024)
-            .read_to_vec()
-            .map_err(|err| anyhow!(describe(&err)))?;
-        let answer: serde_json::Value =
+            .read_to_vec();
+        if status != 200 {
+            let detail = answer
+                .ok()
+                .and_then(|body| self.rejection_text(&body))
+                .map_or_else(String::new, |text| format!(": {text}"));
+            return Err(anyhow!("HTTP status {status}{detail}"));
+        }
+        let answer = answer.map_err(|err| anyhow!(describe(&err)))?;
+        let answer: Value =
             serde_json::from_slice(&answer).map_err(|_| anyhow!("invalid API response"))?;
         ensure!(
-            answer.get("status").and_then(serde_json::Value::as_u64) == Some(1),
+            answer.get("status").and_then(Value::as_u64) == Some(1),
             "Pushover did not accept the message"
         );
         Ok(())
+    }
+
+    fn rejection_text(&self, body: &[u8]) -> Option<String> {
+        let answer: Value = serde_json::from_slice(body).ok()?;
+        let errors = answer["errors"]
+            .as_array()?
+            .iter()
+            .filter_map(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join("; ");
+        let masked = mask_response_text(
+            &errors,
+            &[self.app.expose(), self.user.expose(), &self.endpoint],
+        );
+        let text = masked.trim();
+        (!text.is_empty()).then(|| cut(text, 200))
     }
 
     fn backup(&self, action: &str, body: &str, priority: &str) {
@@ -112,6 +136,30 @@ impl Notifier {
             warn!("could not send the Pushover notification: {err}");
         }
     }
+}
+
+fn mask_response_text(text: &str, secrets: &[&str]) -> String {
+    let mut masked = String::with_capacity(text.len());
+    let mut hidden_until = 0;
+    // Look for matches even inside a redacted span so overlaps stay hidden.
+    for (start, ch) in text.char_indices() {
+        let length = secrets
+            .iter()
+            .copied()
+            .filter(|secret| text[start..].starts_with(*secret))
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        if start >= hidden_until {
+            if length == 0 {
+                masked.push(ch);
+            } else {
+                masked.push_str("***");
+            }
+        }
+        hidden_until = hidden_until.max(start + length);
+    }
+    masked.replace(char::is_control, " ")
 }
 
 fn test_origin() -> Result<Option<String>> {
@@ -361,4 +409,73 @@ fn app_count(count: usize) -> String {
 
 fn runs(count: usize) -> &'static str {
     if count == 1 { "run" } else { "runs" }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::thread;
+
+    use super::*;
+
+    const APP: &str = "fake-app-token";
+    const USER: &str = "token-fake-user";
+
+    #[test]
+    fn reports_only_readable_pushover_errors_and_masks_credentials() {
+        let echoed = serde_json::json!({
+            "errors": [format!("invalid {APP}"), 42, format!("invalid {USER}"), "fake-app-token-fake-user"]
+        });
+        for (body, expected) in [
+            (
+                r#"{"errors":["application token is invalid"]}"#.to_owned(),
+                "HTTP status 400: application token is invalid",
+            ),
+            (
+                echoed.to_string(),
+                "HTTP status 400: invalid ***; invalid ***; ***",
+            ),
+            ("bad response".to_owned(), "HTTP status 400"),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let notifier = Notifier {
+                http: agent(true).unwrap(),
+                endpoint: format!("http://{}/1/messages.json", listener.local_addr().unwrap()),
+                app: Secret::new(APP.to_owned()),
+                user: Secret::new(USER.to_owned()),
+                host: "example".to_owned(),
+            };
+            let server = thread::spawn(move || reject(&listener, &body));
+            let err = notifier
+                .send("test title", "test message", "0")
+                .unwrap_err();
+            assert_eq!(err.to_string(), expected);
+            server.join().unwrap();
+        }
+    }
+
+    fn reject(listener: &TcpListener, body: &str) {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut length = 0;
+        for line in reader.by_ref().lines() {
+            let line = line.unwrap();
+            if line.is_empty() {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                length = value.trim().parse().unwrap();
+            }
+        }
+        std::io::copy(&mut reader.by_ref().take(length), &mut std::io::sink()).unwrap();
+        write!(
+            reader.into_inner(),
+            "HTTP/1.1 400 Bad Request\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    }
 }
