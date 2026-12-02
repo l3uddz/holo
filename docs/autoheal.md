@@ -73,9 +73,10 @@ own services, add a `healthcheck` to their `compose.yml`.
 
 ## Healthchecks of the templates
 
-Each check runs every 30 seconds and can take 10 seconds. Three failures in
-a row make a container `unhealthy`. Failures in the first 60 seconds after a
-start do not count.
+Each check runs every 30 seconds and can take 10 seconds. Five failures in
+a row, about 2.5 minutes, make a container `unhealthy`. cloudflared gets ten,
+about 5 minutes, because it reconnects to Cloudflare on its own after a short
+network outage. Failures in the first 60 seconds after a start do not count.
 
 | Service | Healthy when |
 | --- | --- |

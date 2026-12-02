@@ -70,7 +70,7 @@ services:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:5000/ping"]
       interval: "30s"
       timeout: "10s"
-      retries: 3
+      retries: 5
       start_period: "60s"
     volumes:
       # Dockflare keeps its encrypted configuration and its key here.
@@ -103,7 +103,7 @@ services:
       test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
       interval: "30s"
       timeout: "10s"
-      retries: 3
+      retries: 5
       start_period: "60s"
     networks:
       "__NAME___internal": {}
@@ -138,7 +138,7 @@ services:
       test: ["CMD", "/healthcheck"]
       interval: "30s"
       timeout: "10s"
-      retries: 3
+      retries: 5
       start_period: "60s"
     volumes:
       - type: "bind"
@@ -156,11 +156,13 @@ services:
     # the healthcheck: it passes while the tunnel has a connection to
     # Cloudflare. Keep these flags in an override of command.
     command: ["tunnel", "--no-autoupdate", "--metrics", "127.0.0.1:20241", "run"]
+    # cloudflared reconnects to Cloudflare on its own, so the check allows
+    # about 5 minutes without a connection before autoheal restarts it.
     healthcheck:
       test: ["CMD", "cloudflared", "tunnel", "--metrics", "127.0.0.1:20241", "ready"]
       interval: "30s"
       timeout: "10s"
-      retries: 3
+      retries: 10
       start_period: "60s"
     environment:
       # cloudflared reads the token from here, never from its command line.

@@ -62,9 +62,9 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 8,
-            Self::Caddy => 5,
-            Self::Autoheal => 4,
+            Self::Dockflare => 9,
+            Self::Caddy => 6,
+            Self::Autoheal => 5,
         }
     }
 
@@ -462,9 +462,18 @@ mod tests {
 
     #[test]
     fn template_services_have_healthchecks() {
-        const TIMING: &str = "      interval: \"30s\"\n      timeout: \"10s\"\n      retries: 3\n      \
-                              start_period: \"60s\"\n";
-        let proxy = ("-socket-proxy", "      test: [\"CMD\", \"/healthcheck\"]\n");
+        let timing = |retries: u32| {
+            format!(
+                "      interval: \"30s\"\n      timeout: \"10s\"\n      retries: {retries}\n      \
+                 start_period: \"60s\"\n"
+            )
+        };
+        // cloudflared reconnects on its own, so it gets more retries.
+        let proxy = (
+            "-socket-proxy",
+            "      test: [\"CMD\", \"/healthcheck\"]\n",
+            5,
+        );
         let cases = [
             (
                 Template::Dockflare,
@@ -473,15 +482,18 @@ mod tests {
                         "",
                         "      test: [\"CMD\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \
                          \"http://127.0.0.1:5000/ping\"]\n",
+                        5,
                     ),
                     (
                         "-redis",
                         "      test: [\"CMD-SHELL\", \"redis-cli ping | grep -q PONG\"]\n",
+                        5,
                     ),
                     (
                         "-cloudflared",
                         "      test: [\"CMD\", \"cloudflared\", \"tunnel\", \"--metrics\", \
                          \"127.0.0.1:20241\", \"ready\"]\n",
+                        10,
                     ),
                     proxy,
                 ],
@@ -491,9 +503,9 @@ mod tests {
         ];
         for (template, checks) in cases {
             let text = from_template(template, "svc");
-            for (suffix, test) in checks {
+            for (suffix, test, retries) in checks {
                 let block = service_block(&text, &format!("svc{suffix}"));
-                let check = format!("    healthcheck:\n{test}{TIMING}");
+                let check = format!("    healthcheck:\n{test}{}", timing(retries));
                 assert!(block.contains(&check), "{template:?} svc{suffix}:\n{block}");
                 if suffix == "-socket-proxy" {
                     assert!(
@@ -543,8 +555,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                8,
-                "7b826e883425c2f2bfc1aa897c2c73a3a341d62d67f142ca0fa1572716a81ec4"
+                9,
+                "aebdec94ef7b03889b73771d2d1ab7d7312c0cb64d7c7441b31ea6d10e8f0b13"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -554,8 +566,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                5,
-                "dbfced9e90dc35c445a8b359c541a82afb0889ff61ae2aa647263bd4fa87b2f5"
+                6,
+                "59397643fd16368251b71966901739d1f7a20b7bb07b2a856bc48dd4183699de"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
@@ -565,8 +577,8 @@ mod tests {
                 managed::sha256(AUTOHEAL.as_bytes()).as_str()
             ),
             (
-                4,
-                "d2d8e18c4870eba4140cda95ecea9539591181068443c669092cfe38e2108832"
+                5,
+                "99ada4b8a961d065066bee92cbc5be129e4b4696ff13fac6a944feedda46b352"
             ),
             "autoheal.yml changed: raise Template::Autoheal's version and update this hash"
         );

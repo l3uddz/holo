@@ -5,6 +5,15 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## More time before autoheal restarts a template service
+
+`holo update` raises the Dockflare template to version 9, Caddy to 6, and
+autoheal to 5. Their healthchecks now allow more failures in a row before a
+restart: 10 for cloudflared, 5 for the others. See
+[Healthchecks of the templates](autoheal.md#healthchecks-of-the-templates).
+Run `holo docker up infra` once. It recreates the containers whose
+healthcheck changed, which drops the tunnel for a few seconds.
+
 ## `holo docker access` is removed
 
 `holo docker access` no longer exists. Dockflare's own login protects its
