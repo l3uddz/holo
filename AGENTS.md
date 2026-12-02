@@ -331,12 +331,13 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   means updating the ruleset.
 - CodeRabbit reviews pull requests with the settings in `.coderabbit.yaml`.
   The repository has too few stars for automatic reviews, so ask for one
-  with a `@coderabbitai review` comment after each push. CodeRabbit approves
-  once every thread it opened is resolved. The ruleset accepts an approval
-  from any collaborator other than the author. The owner is the only
-  collaborator, so on the owner's PRs the approval comes from CodeRabbit.
-  Address or answer each of its findings. Keep its path instructions in line
-  with the rules in this file.
+  with a `@coderabbitai review` comment after each push, and again when
+  GitHub dismisses its approval because the merge base changed. CodeRabbit
+  approves once every thread it opened is resolved. The ruleset accepts an
+  approval from any collaborator other than the author. The owner is the
+  only collaborator, so on the owner's PRs the approval comes from
+  CodeRabbit. Address or answer each of its findings. Keep its path
+  instructions in line with the rules in this file.
 - Track work in GitHub issues of this repository. Start each change on a
   short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
   `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the
