@@ -231,7 +231,7 @@ impl Coverage {
         self.volumes.extend(service.volumes.iter().cloned());
         for bind in rules::bind_sources(service, data)? {
             if bind.starts_with(data) && !apps.iter().any(|app| bind.starts_with(&app.source)) {
-                self.binds.insert(bind.into_owned());
+                self.binds.insert(bind);
             }
         }
         Ok(())

@@ -1,7 +1,6 @@
-use std::borrow::Cow;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Component, Path};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_docker::view::ComposeService;
@@ -114,36 +113,36 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
     Ok(())
 }
 
-pub(crate) fn bind_sources<'a>(
-    service: &'a ComposeService,
-    data: &Path,
-) -> Result<Vec<Cow<'a, Path>>> {
-    service
+pub(crate) fn bind_sources(service: &ComposeService, data: &Path) -> Result<Vec<PathBuf>> {
+    let mut sources = service
         .binds
         .iter()
-        .map(|bind| bind_source(&bind.source, data))
-        .collect()
+        .map(|bind| bind_source(&bind.source))
+        .collect::<Result<Vec<_>>>()?;
+    sources.retain(|source| source.starts_with(data));
+    Ok(sources)
 }
 
-// An unrelated absolute path can reach data_dir only through a link or "..".
-pub(crate) fn bind_source<'a>(source: &'a Path, data: &Path) -> Result<Cow<'a, Path>> {
-    if !source.is_absolute() || source.components().any(|part| part == Component::ParentDir) {
-        return Ok(Cow::Owned(existing_prefix(source)?));
-    }
-    if !source.starts_with(data)
-        && !data.starts_with(source)
-        && source
-            .ancestors()
-            .any(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_symlink()))
-    {
-        return Ok(Cow::Owned(existing_prefix(source)?));
-    }
-    Ok(Cow::Borrowed(source))
+pub(crate) fn bind_source(source: &Path) -> Result<PathBuf> {
+    existing_prefix(source)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_a_link_in_data_before_a_missing_bind_suffix() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        fs::create_dir(data.join("db")).unwrap();
+        std::os::unix::fs::symlink("db", data.join("alias")).unwrap();
+
+        assert_eq!(
+            bind_source(&data.join("alias/x")).unwrap(),
+            data.join("db/x")
+        );
+    }
 
     #[test]
     fn patterns_follow_gitignore_precedence_and_depth() {
