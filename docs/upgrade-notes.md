@@ -31,6 +31,15 @@ If you return to a version that does not support notifications, run
 `holo backup schedule off` first. Unset `backup_notify` and `backup_min_free`
 with `holo config unset`. Set the schedule again after you switch versions.
 
+## Stacks inside other stacks
+
+If one registered stack is inside another, move the inner stack outside all
+registered stack folders. If it has running containers, stop them first with
+`holo docker down <name>`. Run `holo stack rm <name>` to unregister the stack.
+Move the folder and keep its name. Register it again with
+`holo stack add <new path>`. If it had a custom name, pass it with `--name`.
+If you stopped its containers, start them again with `holo docker up <name>`.
+
 ## Backup retention
 
 The next `holo backup create` removes runs older than the newest healthy

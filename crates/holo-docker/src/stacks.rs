@@ -254,6 +254,7 @@ fn set_enabled(config: &Config, name: &str, enabled: bool) -> Result<()> {
 
 /// The error when `stacks_dir` has no value.
 const NO_STACKS_DIR: &str = "stacks_dir has no value because HOME is not set; set it with `holo config set stacks_dir <dir>`";
+const MOVE_STACKS_DIR: &str = "; set stacks_dir to a folder outside that stack";
 
 /// `holo stack new`: creates and registers the stack `name`, and says how
 /// to add a service.
@@ -275,9 +276,12 @@ pub(crate) fn create(config: &mut Config, name: &str) -> Result<PathBuf> {
     let home = config.stacks_dir().context(NO_STACKS_DIR)?;
     check_free(config, name)?;
     let path = home.join(name);
+    check_stack_nesting(&path, config.stacks(), MOVE_STACKS_DIR)?;
     fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
     create_stack_dir(&path, name)?;
-    if let Err(err) = config.add_stack(name, &path) {
+    if let Err(err) = config.add_stack_checked(name, &path, |registry| {
+        check_stack_nesting(&path, registry, MOVE_STACKS_DIR)
+    }) {
         remove_created(&path);
         return Err(err);
     }
@@ -400,7 +404,9 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
-    config.add_stack(&name, &path)?;
+    config.add_stack_checked(&name, &path, |registry| {
+        check_stack_nesting(&path, registry, "")
+    })?;
     stack.mark()?;
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
@@ -421,6 +427,79 @@ fn enclosing_stack<'a>(config: &Config, path: &'a Path) -> Option<&'a Path> {
         .values()
         .any(|stack| canonical.is_some() && stack.canonicalize().ok() == canonical);
     (registered || parent.join(MARKER).is_file()).then_some(parent)
+}
+
+pub(crate) enum StackNesting<'a> {
+    Outer {
+        name: &'a str,
+        path: &'a Path,
+    },
+    Inner {
+        name: &'a str,
+        path: &'a Path,
+        resolved: PathBuf,
+    },
+}
+
+/// Finds registered stacks that contain `path` or are inside it.
+pub(crate) fn stack_nesting<'a>(
+    path: &Path,
+    registry: &'a BTreeMap<String, PathBuf>,
+) -> impl Iterator<Item = StackNesting<'a>> + use<'a> {
+    let here = path
+        .canonicalize()
+        .or_else(|err| match (err.kind(), path.parent(), path.file_name()) {
+            (io::ErrorKind::NotFound, Some(parent), Some(name)) => {
+                parent.canonicalize().map(|parent| parent.join(name))
+            }
+            _ => Err(err),
+        })
+        .unwrap_or_else(|_| path.to_path_buf());
+    registry.iter().filter_map(move |(name, path)| {
+        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if resolved == here {
+            None
+        } else if resolved.starts_with(&here) {
+            Some(StackNesting::Inner {
+                name,
+                path,
+                resolved,
+            })
+        } else if here.starts_with(&resolved) {
+            Some(StackNesting::Outer { name, path })
+        } else {
+            None
+        }
+    })
+}
+
+fn check_stack_nesting(
+    path: &Path,
+    registry: &BTreeMap<String, PathBuf>,
+    hint: &str,
+) -> Result<()> {
+    let Some(nesting) = stack_nesting(path, registry).next() else {
+        return Ok(());
+    };
+    let clash = match nesting {
+        StackNesting::Outer { name, path: outer } => {
+            format!(
+                "{} is inside stack `{name}` ({})",
+                path.display(),
+                outer.display()
+            )
+        }
+        StackNesting::Inner {
+            name, path: inner, ..
+        } => {
+            format!(
+                "stack `{name}` ({}) is inside {}",
+                inner.display(),
+                path.display()
+            )
+        }
+    };
+    bail!("{clash}; holo does not support a stack inside another stack{hint}")
 }
 
 fn list(config: &Config) -> Result<()> {
@@ -727,6 +806,91 @@ mod tests {
         assert_eq!(enclosing_stack(&config, &plex), Some(stack.as_path()));
         fs::write(tmp.path().join("home").join(MARKER), "").unwrap();
         assert!(enclosing_stack(&config, &infra).is_some());
+    }
+
+    #[test]
+    fn add_refuses_a_stack_inside_or_around_a_registered_stack() {
+        let tmp = tree(&["outer/web", "outer/x/inner/db"]);
+        let outer = tmp.path().join("outer");
+        let inner = outer.join("x/inner");
+        let mut config = config_with(&tmp, &[("outer", "outer")]);
+        let err = add(&mut config, inner.to_str().unwrap(), None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is inside stack `outer` ({}); holo does not support a stack inside another stack",
+                inner.display(),
+                outer.display()
+            )
+        );
+        assert_eq!(config.stacks().len(), 1);
+
+        config.remove_stack("outer").unwrap();
+        config.add_stack("inner", &inner).unwrap();
+        let err = add(&mut config, outer.to_str().unwrap(), None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "stack `inner` ({}) is inside {}; holo does not support a stack inside another stack",
+                inner.display(),
+                outer.display()
+            )
+        );
+        assert_eq!(config.stacks().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_checks_nesting_through_a_link_and_against_the_current_registry() {
+        let tmp = tree(&["outer/web", "outer/x/inner/db"]);
+        let outer = tmp.path().join("outer");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(outer.join("x/inner"), &alias).unwrap();
+        let mut stale = config_with(&tmp, &[]);
+        let mut current = config_with(&tmp, &[("outer", "outer")]);
+        let err = add(&mut stale, alias.to_str().unwrap(), None).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is inside stack `outer` ({}); holo does not support a stack inside another stack",
+                alias.display(),
+                outer.display()
+            )
+        );
+        assert!(!current.remove_stack("alias").unwrap());
+    }
+
+    #[test]
+    fn add_accepts_a_sibling_with_the_same_path_prefix() {
+        let tmp = tree(&["srv/media/web", "srv/media2/db"]);
+        let mut config = config_with(&tmp, &[("media", "srv/media")]);
+        let sibling = tmp.path().join("srv/media2");
+        add(&mut config, sibling.to_str().unwrap(), None).unwrap();
+        assert_eq!(config.stacks().get("media2"), Some(&sibling));
+    }
+
+    #[test]
+    fn create_refuses_a_stacks_dir_at_or_inside_a_registered_stack() {
+        let tmp = tree(&["outer/web"]);
+        let outer = tmp.path().join("outer");
+        let mut config = config_with(&tmp, &[("outer", "outer")]);
+        for home in [outer.clone(), outer.join("collections")] {
+            config
+                .set(holo_config::Key::StacksDir, home.to_str().unwrap())
+                .unwrap();
+            let inner = home.join("inner");
+            let err = create(&mut config, "inner").unwrap_err();
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "{} is inside stack `outer` ({}); holo does not support a stack inside another stack; set stacks_dir to a folder outside that stack",
+                    inner.display(),
+                    outer.display()
+                )
+            );
+            assert!(!inner.exists());
+            assert_eq!(config.stacks().len(), 1);
+        }
     }
 
     #[test]

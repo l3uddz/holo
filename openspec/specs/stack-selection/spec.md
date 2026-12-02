@@ -147,6 +147,28 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 - **WHEN** the user runs `holo stack add /srv/b/prod --name other`
 - **THEN** holo refuses it, because both stacks would be Compose project `prod`
 
+### Requirement: Registered stacks must not be nested
+
+`holo stack add` and stack creation SHALL refuse a stack that lies inside a registered stack or contains one. holo SHALL compare the path components after resolving symlinks where possible. It SHALL name the paths and the registered stack. When creation fails for this reason, holo SHALL suggest setting `stacks_dir` to a folder outside that stack.
+
+#### Scenario: Register a stack inside a registered stack
+
+- **GIVEN** `media` is registered at `/srv/media` and `/srv/media/x/inner` holds a stack
+- **WHEN** the user runs `holo stack add /srv/media/x/inner`
+- **THEN** holo names both paths, reports that the new stack lies inside `media`, and registers nothing
+
+#### Scenario: Register a stack around a registered stack
+
+- **GIVEN** `inner` is registered at `/srv/media/x/inner` and `/srv/media` holds a stack
+- **WHEN** the user runs `holo stack add /srv/media`
+- **THEN** holo names both paths, reports that `inner` lies inside the new stack, and registers nothing
+
+#### Scenario: Create a stack inside a registered stack
+
+- **GIVEN** `stacks_dir` is `/srv/media/stacks` and `media` is registered at `/srv/media`
+- **WHEN** the user runs `holo stack new inner`
+- **THEN** holo refuses and tells the user to set `stacks_dir` to a folder outside `media`
+
 ### Requirement: List and remove stacks
 
 `holo stack ls` SHALL print one line per registered stack on stdout: `enabled` or `disabled` padded to 9 characters, then the name and path, and SHALL mark a directory that no longer exists with `(missing)`. A missing directory SHALL show `enabled`. `holo stack rm <name>` SHALL unregister the stack and leave its files alone, and SHALL fail for an unknown name.

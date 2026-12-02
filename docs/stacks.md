@@ -66,6 +66,11 @@ With `--name`, holo registers the stack under that name. If you omit
 holo reports the taken name before it checks for a Compose project name
 clash.
 
+`holo stack add` refuses a folder inside a registered stack or a folder
+that contains one. holo follows links when it checks the paths. If
+`stacks_dir` is a registered stack folder or lies inside one, set it to a
+folder outside that stack before you run `holo stack new`.
+
 ### List and unregister stacks
 
 `holo stack ls` shows each stack as `enabled` or `disabled`, with its name
@@ -130,10 +135,11 @@ remove the containers of the other.
 
 Before `holo docker up`, `holo docker down`, and `holo docker access` change
 Docker, holo lists the containers of the stack Compose project. Each
-container has a label with the folder that it comes from. If a label names
-a folder outside the stack folder, or a folder that holo cannot read, holo
-refuses the stack. The error names the project and that folder, and holo
-changes nothing in Docker for the stack. The generated `.compose.auto*.yml`
+container has a label with the folder that it comes from. holo refuses the
+stack if a label names an unreadable folder or a folder outside the stack.
+It also refuses a label that names a folder inside another registered stack,
+including a stack within the one you deploy. The error names the project and
+the folder. holo changes nothing in Docker for the stack. The generated `.compose.auto*.yml`
 files in the stack folder stay as they were. A container with no folder label,
 or with a folder that no longer exists, does not count. A stack that you
 moved still deploys.

@@ -83,7 +83,7 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL also exit with 1 if holo cannot check a visible folder directly inside a stack for `compose.yml`, or if a visible entry of the stack folder, or its `compose.yml`, is a link to a missing target.
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL also exit with 1 if holo cannot check a visible folder directly inside a stack for `compose.yml`, or if a visible entry of the stack folder, or its `compose.yml`, is a link to a missing target. holo SHALL also refuse a backup if a registered stack lies inside another registered stack.
 
 #### Scenario: Registered stack is unavailable
 
@@ -103,6 +103,12 @@ If a registered folder has no service, no base `compose.yml` and no `.holo-stack
 - **GIVEN** a visible entry directly inside a registered stack or its `compose.yml` links to a missing target
 - **WHEN** the user runs `holo backup create` or its dry run
 - **THEN** holo names the link and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
+
+#### Scenario: Registered stack inside another registered stack
+
+- **GIVEN** the registry lists `media` at `/srv/media` and `inner` at `/srv/media/x/inner`
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo names both stacks and their paths and suggests moving `inner` out or running `holo stack rm inner`. It exits with 1 before writing a run or applying retention.
 
 ### Requirement: App data
 
