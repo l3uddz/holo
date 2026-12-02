@@ -1697,6 +1697,33 @@ fn assert_dangling_link_stops_backup(fx: &Fixture, link: &Path) {
 }
 
 #[test]
+fn nested_registered_stacks_fail_and_preserve_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+
+    fx.write("stack/collections/inner/.holo-stack", "");
+    let outer = fx.path("stack");
+    let inner = outer.join("collections/inner");
+    let config = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    fx.write(
+        "config/config.toml",
+        &format!("{config}nested = \"{}\"\n", inner.display()),
+    );
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "stack `nested` ({}) is inside stack `media` ({}); holo does not back up a stack inside another stack; move it out, or run holo stack rm nested",
+            inner.display(), outer.display()
+        )));
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
 fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
     if rustix::process::geteuid().as_raw() == 0 {
         return; // Root can enter a folder with mode 000.

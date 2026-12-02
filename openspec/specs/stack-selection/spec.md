@@ -128,7 +128,7 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 ### Requirement: Registration rules
 
-A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, free of `..`, and have a directory name. holo SHALL refuse a name or path that is already registered. It SHALL also refuse matching directory names because they give both stacks the same Compose project name. It SHALL report a taken stack name before a path or directory name clash.
+A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, free of `..`, and have a directory name. holo SHALL refuse a name that is already registered. It SHALL refuse a path that is already registered, also through a link. It SHALL also refuse matching directory names because they give both stacks the same Compose project name. It SHALL report a taken stack name before a path or directory name clash.
 
 #### Scenario: Filesystem root as a stack path
 
@@ -146,6 +146,43 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 - **GIVEN** `/srv/a/prod` is registered as `prod`
 - **WHEN** the user runs `holo stack add /srv/b/prod --name other`
 - **THEN** holo refuses it, because both stacks would be Compose project `prod`
+
+#### Scenario: Link to a registered stack folder
+
+- **GIVEN** `/srv/media` is registered as `media` and `/srv/mirror` links to it
+- **WHEN** the user runs `holo stack add /srv/mirror`
+- **THEN** holo reports that `/srv/mirror` is already registered as `media` at `/srv/media` and registers nothing
+
+### Requirement: Registered stacks must not be nested
+
+`holo stack add` and stack creation SHALL refuse a stack that lies inside a registered stack or contains one. holo SHALL compare the path components after resolving symlinks where possible. It SHALL name the paths and the registered stack. When creation fails for this reason, holo SHALL suggest setting `stacks_dir` to a folder outside that stack.
+
+If a path does not exist yet, holo SHALL resolve links in the existing part of that path before comparing it.
+
+#### Scenario: Register a stack inside a registered stack
+
+- **GIVEN** `media` is registered at `/srv/media` and `/srv/media/x/inner` holds a stack
+- **WHEN** the user runs `holo stack add /srv/media/x/inner`
+- **THEN** holo names both paths, reports that the new stack lies inside `media`, and registers nothing
+
+#### Scenario: Register a stack around a registered stack
+
+- **GIVEN** `inner` is registered at `/srv/media/x/inner` and `/srv/media` holds a stack
+- **WHEN** the user runs `holo stack add /srv/media`
+- **THEN** holo names both paths, reports that `inner` lies inside the new stack, and registers nothing
+
+#### Scenario: Create a stack inside a registered stack
+
+- **GIVEN** `stacks_dir` is `/srv/media/stacks` and `media` is registered at `/srv/media`
+- **WHEN** the user runs `holo stack new inner`
+- **THEN** holo refuses and tells the user to set `stacks_dir` to a folder outside `media`
+
+#### Scenario: Create a stack through a link above missing folders
+
+- **GIVEN** `outer` is registered at `/srv/outer` and `/srv/alias` links to `/srv/outer`
+- **AND** `stacks_dir` is `/srv/alias/missing` and that folder does not exist
+- **WHEN** the user runs `holo stack new inner`
+- **THEN** holo exits with 1, names `outer`, and creates no folders or registry entries
 
 ### Requirement: List and remove stacks
 

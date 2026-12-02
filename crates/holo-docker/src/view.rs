@@ -10,6 +10,7 @@ use serde_json::Value;
 use crate::compose;
 use crate::deploy::Deployment;
 use crate::stack::Stack;
+use crate::stacks::{StackNesting, stack_nesting};
 
 /// A registered stack and the outcome of resolving its Compose configuration.
 pub struct StackView {
@@ -78,14 +79,23 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
 /// # Errors
 ///
 /// Returns an error if a registered folder is not a stack, its services cannot
-/// be read, or a visible entry or its `compose.yml` links to a missing target.
+/// be read, a visible entry or its `compose.yml` links to a missing target,
+/// or one registered stack is inside another.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
-    config
+    // Refuse nested stacks before resolving Compose for any stack.
+    let stacks = config
         .stacks()
         .iter()
         .map(|(name, root)| {
             let stack = open_registered_stack(name, root)?;
-            let services = backup_services(root)?;
+            check_backup_nesting(config, name, root)?;
+            Ok((name, stack))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    stacks
+        .into_iter()
+        .map(|(name, stack)| {
+            let services = backup_services(stack.root())?;
             // Restore also reads services from staged stacks, where external links can dangle.
             if let Some(link) = stack.dangling_link()? {
                 bail!(
@@ -107,6 +117,23 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             })
         })
         .collect()
+}
+
+fn check_backup_nesting(config: &Config, name: &str, root: &Path) -> Result<()> {
+    let Some(nesting) = stack_nesting(root, config.stacks()).next() else {
+        return Ok(());
+    };
+    let ((inner, inner_path), (outer, outer_path)) = match nesting {
+        StackNesting::Inner {
+            name: inner, path, ..
+        } => ((inner, path), (name, root)),
+        StackNesting::Outer { name: outer, path } => ((name, root), (outer, path)),
+    };
+    bail!(
+        "stack `{inner}` ({}) is inside stack `{outer}` ({}); holo does not back up a stack inside another stack; move it out, or run holo stack rm {inner}",
+        inner_path.display(),
+        outer_path.display()
+    )
 }
 
 fn open_registered_stack(name: &str, root: &Path) -> Result<Stack> {

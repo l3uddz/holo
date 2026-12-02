@@ -16,6 +16,7 @@ use tracing::debug;
 
 use crate::exec::Cmd;
 use crate::infra;
+use crate::stacks::{StackNesting, stack_nesting};
 
 /// The Compose label that holds the folder a container was started from.
 const FOLDER_LABEL: &str = "com.docker.compose.project.working_dir";
@@ -50,11 +51,11 @@ pub(crate) fn check(
     .envs(env)
     .output(root)
     .with_context(|| format!("could not list the containers of the Compose project {project}"))?;
-    let inner: Vec<_> = registry
-        .iter()
-        .filter(|(name, _)| *name != stack)
-        .filter_map(|(_, path)| path.canonicalize().ok())
-        .filter(|path| path != &own && path.starts_with(&own))
+    let inner: Vec<_> = stack_nesting(&own, registry)
+        .filter_map(|nesting| match nesting {
+            StackNesting::Inner { name, resolved, .. } if name != stack => Some(resolved),
+            _ => None,
+        })
         .collect();
     let other = out
         .lines()

@@ -531,6 +531,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports a link to a missing target in a stack folder, mount the
   filesystem that holds the target. If you no longer need the link, remove it.
   The failed backup keeps earlier runs.
+- If holo reports that one registered stack is inside another, move the
+  inner stack outside the outer stack. If you no longer use the inner stack,
+  run `holo stack rm <name>` with its name. The failed backup keeps earlier runs.
 - If holo reports `no app has a data folder in data_dir`, mount the
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.

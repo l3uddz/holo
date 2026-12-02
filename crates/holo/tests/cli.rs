@@ -1359,18 +1359,70 @@ fn docker_down_refuses_a_project_that_another_folder_uses() {
 }
 
 #[test]
+fn stack_add_refuses_a_stack_inside_another_stack() {
+    let fx = Fixture::unregistered();
+    fx.write("outer/plex/compose.yml", "services: {}\n");
+    fx.write("outer/collections/Media/web/compose.yml", "services: {}\n");
+    fx.register("outer");
+    let before = fx.read("config.toml");
+    let inner = fx.path("outer/collections/Media");
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&inner)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "{} is inside stack `outer` ({}); holo does not support a stack inside another stack",
+            inner.display(),
+            fx.path("outer").display()
+        )));
+    assert_eq!(fx.read("config.toml"), before);
+}
+
+#[test]
+fn stack_add_refuses_a_link_to_a_registered_stack() {
+    let fx = Fixture::new();
+    let stack = fx.path("stack");
+    let mirror = fx.path("mirror");
+    std::os::unix::fs::symlink(&stack, &mirror).unwrap();
+    let before = fx.read("config.toml");
+
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&mirror)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "{} is already registered as `stack` ({})",
+            mirror.display(),
+            stack.display()
+        )));
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&mirror)
+        .args(["--name", "stack"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "a stack named `stack` is already registered",
+        ));
+    assert_eq!(fx.read("config.toml"), before);
+}
+
+#[test]
 fn docker_up_and_down_refuse_a_project_shared_with_a_nested_stack() {
     let fx = Fixture::unregistered().with_bin("ingress");
     fx.write("media/plex/compose.yml", "services: {}\n");
     fx.write("media/collections/Media/web/compose.yml", "services: {}\n");
-    fx.register("media");
     let inner = fx.path("media/collections/Media");
-    fx.holo()
-        .args(["stack", "add"])
-        .arg(&inner)
-        .args(["--name", "inner"])
-        .assert()
-        .success();
+    fx.write(
+        "config.toml",
+        &format!(
+            "[stacks]\nmedia = \"{}\"\ninner = \"{}\"\n",
+            fx.path("media").display(),
+            inner.display()
+        ),
+    );
     fx.write("resolved.json", r#"{"name":"media","services":{}}"#);
     fx.write("project-containers", &format!("c1 {}\n", inner.display()));
 
@@ -3155,6 +3207,24 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
         .assert()
         .success()
         .stdout(format!("enabled   media  {}\n", fx.path("stack").display()));
+}
+
+#[test]
+fn stack_new_refuses_to_create_missing_folders_through_a_link_into_a_stack() {
+    let fx = Fixture::unregistered();
+    fx.write("outer/web/compose.yml", "services: {}\n");
+    fx.register("outer");
+    std::os::unix::fs::symlink(fx.path("outer"), fx.path("alias")).unwrap();
+    fx.set("stacks_dir", fx.path("alias/missing").to_str().unwrap());
+    let before = fx.read("config.toml");
+
+    fx.holo()
+        .args(["stack", "new", "inner"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is inside stack `outer`"));
+    assert!(!fx.path("outer/missing").exists());
+    assert_eq!(fx.read("config.toml"), before);
 }
 
 #[test]
