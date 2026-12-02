@@ -65,6 +65,7 @@ With `--name`, holo registers the stack under that name. If you omit
 `--name`, holo uses the folder name. If the name is already registered,
 holo reports the taken name before it checks for a Compose project name
 clash.
+holo refuses a second registration of the same folder, even through a link.
 
 `holo stack add` refuses a folder inside a registered stack or a folder
 that contains one. holo follows links when it checks the paths. If
