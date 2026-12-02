@@ -405,7 +405,7 @@ fn tunnel_services(active: Option<&Active<'_>>) -> BTreeSet<String> {
 }
 
 /// The line for a failed `step`. A 401 or 403 is quiet for a stack without
-/// direct services: an Access-only token would warn on every `up`.
+/// direct services: a token without DNS permissions would warn on every `up`.
 fn failure(step: &str, err: &anyhow::Error, has_direct: bool) -> Line {
     let refused = err
         .downcast_ref::<ApiError>()

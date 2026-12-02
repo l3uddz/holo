@@ -139,7 +139,6 @@ mod tests {
             ("env get", &[], Terminal, false),
             ("env set", &[], Terminal, false),
             ("docker override", &[], Terminal, false),
-            ("docker access", &["--yes"], Terminal, false),
             ("backup create", &[], Terminal, true),
             ("backup create", &["--dry-run"], Terminal, false),
             ("backup upload", &[], Terminal, true),

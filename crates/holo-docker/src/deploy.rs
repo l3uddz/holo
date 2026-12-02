@@ -398,18 +398,6 @@ impl<'a> Deployment<'a> {
         }
     }
 
-    /// Generates the files and returns the configuration `up` would use,
-    /// tunnel routes included. It may hold secrets, so it is never shown.
-    pub(crate) fn resolved(&self) -> Result<Value> {
-        let generated = self.generate(false)?;
-        self.note_removed(&generated);
-        let first = self.clear_ingress_on_error(self.inspect(IngressFile::Omit))?;
-        if self.wire_ingress(&first)?.is_empty() {
-            return Ok(first);
-        }
-        self.inspect(IngressFile::Include)
-    }
-
     /// The configuration of the stack's services as Compose resolves them,
     /// including every profile when possible. It resolves from a temporary
     /// auto file, without the labels and ingress files. It may hold secrets,
@@ -428,40 +416,6 @@ impl<'a> Deployment<'a> {
         });
         drop(staged);
         compose::parse_config(&json?)
-    }
-
-    /// Stops the running containers of `service` in the Compose project
-    /// `project`, found by their Compose labels, so it works without a
-    /// valid Compose file. Succeeds only when none of them is still running.
-    pub(crate) fn stop_service(&self, project: &str, service: &str) -> Result<()> {
-        let running = || -> Result<Vec<String>> {
-            let out = Cmd::new(
-                "docker",
-                [
-                    "ps".to_owned(),
-                    "-q".to_owned(),
-                    "--filter".to_owned(),
-                    format!("label=com.docker.compose.project={project}"),
-                    "--filter".to_owned(),
-                    format!("label=com.docker.compose.service={service}"),
-                ],
-            )
-            .envs(&self.env)
-            .output(self.stack.root())?;
-            Ok(out.split_whitespace().map(str::to_owned).collect())
-        };
-        let ids = running()?;
-        if ids.is_empty() {
-            return Ok(());
-        }
-        let mut args = vec!["stop".to_owned()];
-        args.extend(ids);
-        Cmd::new("docker", args)
-            .envs(&self.env)
-            .output(self.stack.root())?;
-        let left = running()?;
-        anyhow::ensure!(left.is_empty(), "{} container(s) still run", left.len());
-        Ok(())
     }
 
     /// Generates the Compose file and validates the combined configuration.

@@ -4519,7 +4519,8 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
             "https://dockflare.example.com: public, behind Dockflare's own login",
         ))
         .stderr(predicate::str::contains(
-            "`holo docker access dockflare --email <you>`, with `--group <id>`",
+            "to turn the UI route off, run \
+             `holo docker override dockflare --label dockflare.enable=false`",
         ));
     let compose = fx.read("home/holo/infra/dockflare/compose.yml");
     assert!(

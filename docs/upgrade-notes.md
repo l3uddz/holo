@@ -5,6 +5,22 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## `holo docker access` is removed
+
+`holo docker access` no longer exists. Dockflare's own login protects its
+UI. Give it a strong password, or
+[turn the UI route off](dockflare.md#turn-the-ui-route-off).
+
+- A route that the command set up keeps working. Its labels stay in the
+  `compose.local.yml` of the Dockflare service, and Dockflare keeps
+  applying them. To go back to the public route behind Dockflare's login,
+  remove those labels with `holo docker override dockflare --unset-label`.
+- holo uses `CLOUDFLARE_API_TOKEN` only for the DNS records of direct
+  routes now. It needs only `Zone: Zone: Read` and `Zone: DNS: Edit`. You
+  can remove the Access permissions from the token.
+- `holo update` raises the Dockflare template to version 8. Only a comment
+  changes, so the service stays the same.
+
 ## Stricter host preference rules
 
 holo stops when it loads a preference that breaks one of the new rules.
@@ -158,9 +174,8 @@ needs an override or a tunnel rule that you wrote by hand.
      dashboard, including entries that you created by hand. No hostname must
      point to `<name>:5000`.
 
-  If you cannot wait, first add the wildcard Access application. Then do
-  steps 2 and 3 of [Do it by hand](dockflare.md#do-it-by-hand), so that
-  Access protects the rule.
+  If you cannot wait, follow
+  [Stopping the route at once](dockflare.md#stopping-the-route-at-once).
 - `network_mode` in an override of `<name>-cloudflared`. Version 3 lists
   networks for cloudflared, and Compose refuses both together. Remove
   `network_mode`.
