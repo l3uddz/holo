@@ -13,6 +13,7 @@ use-default-preprocessors = false
 [output.html]
 site-url = "/holo/"
 git-repository-url = "https://github.com/l3uddz/holo"
+additional-css = ["theme/wide.css"]
 
 [output.html.search]
 enable = true

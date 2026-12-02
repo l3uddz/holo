@@ -1,0 +1,4 @@
+/* Use the full width of the window, so that tables rarely need to scroll. */
+:root {
+  --content-max-width: 100%;
+}

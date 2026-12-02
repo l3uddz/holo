@@ -14,6 +14,10 @@ as `media/plex`, when two stacks have that name.
 holo docker new whoami --image traefik/whoami:v1.10
 ```
 
+Without a stack in the address, holo uses the only registered stack apart
+from `infra`. If you have more stacks, name one: `holo docker new
+media/whoami`.
+
 holo creates `whoami/compose.yml` from its general template for images:
 
 - The container runs as `uid` and `gid` from `holo config`.
