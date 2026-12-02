@@ -65,7 +65,8 @@ pub(crate) fn run(config: &Config, command: &ScheduleCommand) -> Result<ExitCode
 }
 
 pub(crate) fn status() -> Result<ScheduleStatus> {
-    UnitFiles::new()?.status()
+    let units = UnitFiles::new()?;
+    UnitFiles::status(units.installed()?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -163,6 +164,18 @@ impl Schedule {
             time: time.strip_suffix(":00")?.parse().ok()?,
         })
     }
+
+    /// The arguments of `holo backup schedule` that install this schedule.
+    fn command_args(self) -> String {
+        match self.day {
+            Some(day) => format!(
+                "weekly --day {} --at {}",
+                day.calendar().to_ascii_lowercase(),
+                self.time
+            ),
+            None => format!("daily --at {}", self.time),
+        }
+    }
 }
 
 impl fmt::Display for Schedule {
@@ -253,13 +266,14 @@ impl UnitFiles {
 
     fn show(&self, config: &Config) -> Result<()> {
         let mut stdout = io::stdout().lock();
-        let status = self.status()?;
+        let schedule = self.installed()?;
         let notify = config.get(Key::BackupNotify).unwrap_or("off");
-        if let ScheduleStatus::On { text, .. } = &status
+        if let Some(schedule) = schedule
             && notify == "pushover"
         {
-            note_old_schedule(text)?;
+            note_old_schedule(schedule)?;
         }
+        let status = Self::status(schedule)?;
         match status {
             ScheduleStatus::Off => writeln!(stdout, "off")?,
             ScheduleStatus::On {
@@ -277,11 +291,16 @@ impl UnitFiles {
         Ok(())
     }
 
-    fn status(&self) -> Result<ScheduleStatus> {
-        let Some(contents) = read_managed(&self.folder.join(TIMER))? else {
+    fn installed(&self) -> Result<Option<Schedule>> {
+        read_managed(&self.folder.join(TIMER))?
+            .map(|contents| Schedule::read_timer(&contents))
+            .transpose()
+    }
+
+    fn status(schedule: Option<Schedule>) -> Result<ScheduleStatus> {
+        let Some(schedule) = schedule else {
             return Ok(ScheduleStatus::Off);
         };
-        let schedule = Schedule::read_timer(&contents)?;
         let timer = show_properties(TIMER, "--property=NextElapseUSecRealtime")?;
         let service = show_properties(
             SERVICE,
@@ -405,7 +424,7 @@ fn enable_linger() {
     }
 }
 
-fn note_old_schedule(schedule: &str) -> Result<()> {
+fn note_old_schedule(schedule: Schedule) -> Result<()> {
     let properties = String::from_utf8(systemctl(&["show", SERVICE, "-p", "ExecStart"])?.stdout)
         .context("systemctl show gave invalid UTF-8")?;
     let command = property(&properties, "ExecStart");
@@ -413,22 +432,13 @@ fn note_old_schedule(schedule: &str) -> Result<()> {
         && !command
             .split_ascii_whitespace()
             .any(|arg| arg == "--scheduled")
-        && let Some(args) = reinstall_args(schedule)
     {
         note!(
-            "the schedule was set by an older holo and sends no notifications; run holo backup schedule {args} again"
+            "the schedule was set by an older holo and sends no notifications; run holo backup schedule {} again",
+            schedule.command_args()
         );
     }
     Ok(())
-}
-
-fn reinstall_args(schedule: &str) -> Option<String> {
-    let fields: Vec<_> = schedule.split_ascii_whitespace().collect();
-    match fields.as_slice() {
-        ["weekly", day, time] => Some(format!("weekly --day {day} --at {time}")),
-        ["daily", time] => Some(format!("daily --at {time}")),
-        _ => None,
-    }
 }
 
 fn show_properties(unit: &str, properties: &str) -> Result<String> {
@@ -523,12 +533,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reinstall_hint_keeps_the_installed_day_and_time() {
-        for (schedule, args) in [
-            ("weekly sat 02:30", "weekly --day sat --at 02:30"),
-            ("daily 04:15", "daily --at 04:15"),
+    fn command_args_reinstall_the_same_day_and_time() {
+        for (calendar, args) in [
+            ("*-*-* 04:15:00", "daily --at 04:15"),
+            ("Sat *-*-* 02:30:00", "weekly --day sat --at 02:30"),
         ] {
-            assert_eq!(reinstall_args(schedule).as_deref(), Some(args));
+            let schedule = Schedule::from_calendar(calendar).unwrap();
+            assert_eq!(schedule.command_args(), args);
         }
     }
 
