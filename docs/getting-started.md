@@ -68,6 +68,10 @@ You see:
 ✓ created /home/alice/holo/media/whoami/compose.yml; review it, then run `holo docker up media`
 ```
 
+holo puts the service in `media`, because it is the only stack apart from
+`infra`, the stack for host-wide services. If you have more stacks, name the
+stack in the address, such as `holo docker new media/whoami`.
+
 holo writes `whoami/compose.yml` in the stack. Read the file to see what
 holo generated. See [Services](services.md) for what the file holds and how
 to change it.
