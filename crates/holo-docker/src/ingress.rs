@@ -386,7 +386,10 @@ fn route_labels(
             vec![
                 ("dockflare.enable", "true".to_owned()),
                 ("dockflare.hostname", hostname.to_owned()),
-                ("dockflare.service", format!("http://{target}:{port}")),
+                (
+                    "dockflare.service",
+                    format!("http://{}", socket(target, port)),
+                ),
                 ("dockflare.access.groups", group.to_owned()),
             ]
         }
@@ -781,6 +784,18 @@ mod tests {
         let out = fx.render(&services);
         assert!(out.contains("dockflare.service: \"http://192.0.2.10:32400\""));
         assert!(!out.contains("networks:"));
+    }
+
+    #[test]
+    fn host_mode_tunnel_routes_bracket_ipv6_addresses() {
+        let mut fx = Fixture::new();
+        fx.lan_ip = Some("2001:db8::10");
+        let out = fx.render(&json!({"media": {
+            "labels": {"holo.ingress": "private", "holo.port": "32400"},
+            "network_mode": "host"
+        }}));
+
+        assert!(out.contains("dockflare.service: \"http://[2001:db8::10]:32400\""));
     }
 
     #[test]

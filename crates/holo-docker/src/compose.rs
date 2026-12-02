@@ -52,18 +52,28 @@ fn render<'a>(network: &str, enabled: impl IntoIterator<Item = &'a Service>) -> 
 
 /// One include entry: the service's `compose.yml`, or a `path` list with its
 /// local override after it, so Compose merges the two into one service. The
-/// list quotes its paths, so a directory name such as `web #2` stays intact;
-/// the plain entry keeps the form existing stacks already generate.
+/// list quotes its paths. A single path keeps the plain form for names made
+/// of ASCII letters, digits, underscores, periods and hyphens.
 fn include_entry(service: &Service) -> String {
     let compose = format!("./{}", service.compose_path());
-    match service.local_path() {
-        Some(local) => format!(
+    if let Some(local) = service.local_path() {
+        return format!(
             "  - path:\n      - {}\n      - {}\n",
             yaml_string(&compose),
             yaml_string(&format!("./{local}"))
-        ),
-        None => format!("  - {compose}\n"),
+        );
     }
+
+    let plain = service
+        .name()
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'));
+    let path = if plain {
+        compose
+    } else {
+        yaml_string(&compose)
+    };
+    format!("  - {path}\n")
 }
 
 /// A staged auto file, removed if publishing does not consume it.
@@ -279,6 +289,16 @@ mod tests {
                  include:\n  - ./cloudflared/compose.yml\n  - ./dozzle/compose.yml\n  - ./redis/compose.yml\n"
             )
         );
+    }
+
+    #[test]
+    fn quotes_only_the_single_include_that_needs_it() {
+        let (tmp, stack) = stack_with(&["web #2", "web"], &[]);
+
+        stage(&stack, "holo").unwrap().0.publish().unwrap();
+
+        let auto = fs::read_to_string(tmp.path().join(AUTO_FILE)).unwrap();
+        assert!(auto.ends_with("include:\n  - \"./web #2/compose.yml\"\n  - ./web/compose.yml\n"));
     }
 
     #[test]
