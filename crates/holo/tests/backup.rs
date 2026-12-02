@@ -582,17 +582,38 @@ fn a_dangling_data_link_fails_only_its_own_app() {
     let fx = Fixture::new();
     fx.app("alpha");
     fx.app("beta");
+    // Real services bind their data folders, and their containers run.
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({
+            "services": {
+                "alpha": {"volumes": [{"type": "bind", "source": fx.path("data/alpha")}]},
+                "beta": {"volumes": [{"type": "bind", "source": fx.path("data/beta")}]}
+            }
+        })
+        .to_string(),
+    );
+    fx.write("running", "aa\nbb\n");
+    let containers = [
+        container_line(&fx, "aa", "alpha", "data/alpha", "bridge", "null", false),
+        container_line(&fx, "bb", "beta", "data/beta", "bridge", "null", false),
+    ];
+    fx.write("inspected", &containers.concat());
     fs::remove_dir_all(fx.path("data/alpha")).unwrap();
     std::os::unix::fs::symlink(fx.path("missing/alpha"), fx.path("data/alpha")).unwrap();
 
     fx.create().args(["beta", "--dry-run"]).assert().success();
     fx.create()
-        .env("HOLO_TEST_SNAPSHOT", "1")
         .assert()
         .code(1)
         .stderr(predicate::str::contains("app alpha failed"));
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    let log = fx.log();
+    assert!(
+        log.contains("stop bb\n") && log.contains("start bb\n"),
+        "{log}"
+    );
 }
 
 #[test]
@@ -2615,6 +2636,25 @@ fn a_missing_rclone_is_reported_after_the_run_is_written() {
         .stderr(predicate::str::contains(
             "Install rclone or unset backup_remote",
         ));
+}
+
+#[test]
+fn upload_says_when_no_local_run_belongs_to_this_host() {
+    let fx = Fixture::with_rclone();
+    fx.create().assert().success();
+    fx.holo()
+        .args(["config", "set", "hostname", "other"])
+        .assert()
+        .success();
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "· no finished local run of host `other` to upload",
+        ))
+        .stderr(predicate::str::contains("every run is on the remote").not());
 }
 
 #[test]

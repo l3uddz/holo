@@ -216,6 +216,12 @@ After `holo backup create` writes a run, and when the user runs `holo backup upl
 - **WHEN** the user runs `holo backup upload` and every local run in the window is uploaded
 - **THEN** holo notes `· every run is on the remote` and exits with 0
 
+#### Scenario: No local run of this host
+
+- **GIVEN** every finished local run belongs to another host
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo notes ``· no finished local run of host `<hostname>` to upload`` and exits with 0
+
 #### Scenario: Downloaded run of another host
 
 - **GIVEN** `backup_dir` holds a run that `holo backup download --host old` fetched

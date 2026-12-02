@@ -164,17 +164,7 @@ pub(crate) fn protect_stacks<'a>(
     name: &str,
     folder: &Path,
 ) -> Result<()> {
-    // A link that does not resolve fails for its own app later, so here
-    // only its parent folder must lie outside the stacks.
-    let folder = manifest::existing_prefix(folder).or_else(|err| {
-        let (Some(parent), Some(file)) = (folder.parent(), folder.file_name()) else {
-            return Err(err);
-        };
-        if !fs::symlink_metadata(folder).is_ok_and(|meta| meta.is_symlink()) {
-            return Err(err);
-        }
-        Ok(manifest::existing_prefix(parent)?.join(file))
-    })?;
+    let folder = manifest::existing_prefix_or_dangling(folder)?;
     for (stack, root) in stacks {
         let root = manifest::existing_prefix(root)?;
         ensure!(

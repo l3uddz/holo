@@ -14,7 +14,7 @@ impl LocalRun {
         is_timestamp(time.as_bytes()).then_some(time)
     }
 
-    fn finished(&self) -> bool {
+    pub(crate) fn finished(&self) -> bool {
         self.time() == Some(self.name.as_str())
     }
 }
