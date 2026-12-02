@@ -30,6 +30,10 @@ pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Resul
         args,
     };
     if args.dry_run {
+        if let Some(message) = request.missing_config_message()? {
+            warn!("the run would fail: {message}");
+            return Ok(ExitCode::SUCCESS);
+        }
         let Prepared {
             _lock,
             base,
@@ -69,6 +73,27 @@ struct Prepared {
 }
 
 impl Create<'_> {
+    fn missing_config_message(&self) -> Result<Option<String>> {
+        // Taking the backup lock can create the missing config folder.
+        let path = self.config.path();
+        if path
+            .try_exists()
+            .with_context(|| format!("check the config file {}", path.display()))?
+        {
+            return Ok(None);
+        }
+        let base = manifest::backup_dir(self.config)?;
+        let host = manifest::host_name(self.config)?;
+        let estimate = Estimate::read(&base, &host)?;
+        let Some(time) = estimate.run.filter(|_| estimate.stacks) else {
+            return Ok(None);
+        };
+        Ok(Some(format!(
+            "the config file {} is missing, but run {time} recorded registered stacks; if its folder is on another filesystem, mount it; to put it back, run holo restore {time} --config; if you removed it on purpose, run holo config set or holo stack add first, which writes a new one",
+            path.display()
+        )))
+    }
+
     fn prepare(&self) -> Result<Prepared> {
         let lock = BackupLock::take(self.config.path())?;
         let host = prepare(self.config, self.args.dry_run)?;
@@ -92,6 +117,9 @@ impl Create<'_> {
         interrupt: &Interrupt,
         mut notification: Option<&mut Notification>,
     ) -> Result<ExitCode> {
+        if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
+            anyhow::bail!("{message}");
+        }
         let Prepared {
             _lock,
             base,
@@ -659,6 +687,7 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
 #[derive(Default)]
 struct Estimate {
     run: Option<String>,
+    stacks: bool,
     config: Option<u64>,
     apps: BTreeMap<String, u64>,
 }
@@ -682,6 +711,7 @@ impl Estimate {
     fn from_manifest(name: String, manifest: Manifest) -> Self {
         let mut estimate = Self {
             run: Some(name),
+            stacks: !manifest.stacks.is_empty(),
             ..Self::default()
         };
         for archive in manifest.archives {

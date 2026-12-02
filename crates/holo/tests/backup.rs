@@ -4316,6 +4316,64 @@ fn missing_data_dir_or_empty_mount_point_preserves_the_earlier_run() {
 }
 
 #[test]
+fn missing_config_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let config_dir = fx.path("config");
+    let config = config_dir.join("config.toml");
+    fs::rename(&config_dir, fx.path("offline-config")).unwrap();
+    let message = format!(
+        "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks; if its folder is on another filesystem, mount it; to put it back, run holo restore {FIRST_RUN} --config; if you removed it on purpose, run holo config set or holo stack add first, which writes a new one",
+        config.display()
+    );
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "the run would fail: {message}"
+        )))
+        .stderr(predicate::str::contains("stop container").not())
+        .stderr(predicate::str::contains("would upload").not())
+        .stderr(predicate::str::contains("would remove run").not());
+    assert!(!config_dir.exists());
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(message));
+    assert!(!config_dir.exists());
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn existing_config_allows_backup_after_unregistering_the_last_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    fx.holo().args(["stack", "rm", "media"]).assert().success();
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+
+    let run = fx.run();
+    assert_ne!(run, earlier);
+    assert!(members(&run.join("holo.tar.zst")).contains(&PathBuf::from("config/config.toml")));
+    assert!(!run.join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
 fn a_config_only_backup_succeeds_without_an_earlier_app_archive() {
     let fx = Fixture::new();
     fx.write("stack/alpha/compose.yml", "services: {}\n");

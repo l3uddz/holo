@@ -115,7 +115,7 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-If no selected app has a data folder and the newest healthy local run for this host holds an archive for a selected app with a missing folder, holo SHALL fail before checking free space, writing a run or applying retention. A dry run SHALL warn and exit with 0. A folder recreated at an empty mount point counts as present.
+If all selected app folders are missing, holo SHALL fail if this host's newest healthy local run archived any of those apps. A recreated app folder counts as present. holo SHALL also fail if the config file is missing and that run recorded a registered stack. In both cases, holo SHALL stop before checking free space, creating `backup_dir`, writing a run or applying retention. A dry run SHALL warn and exit with 0.
 
 #### Scenario: Data filesystem is unavailable
 
@@ -140,6 +140,25 @@ If no selected app has a data folder and the newest healthy local run for this h
 - **GIVEN** the newest healthy local run for this host holds archives of `plex` and `caddy`, and only `caddy` still has a data folder
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo notes that `plex` has no data folder and writes a healthy run with the config and `caddy` archives
+
+#### Scenario: Config file is missing
+
+- **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo names the missing file and the earlier run, exits with 1 before writing any files, and preserves earlier runs
+- **AND** holo suggests mounting the filesystem, restoring the config with `holo restore <time> --config`, or writing a new config with `holo config set` or `holo stack add` if the user removed it on purpose
+
+#### Scenario: Missing config file in a dry run
+
+- **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo warns `the run would fail: <message>` with the same message as a real run, lists no stop, upload or removal, and exits with 0
+
+#### Scenario: Existing config file has no registered stacks
+
+- **GIVEN** the config file exists and has no registered stack, and the newest healthy local run for this host recorded one or more stacks
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo writes a healthy run with only the config archive
 
 ### Requirement: Config archive
 

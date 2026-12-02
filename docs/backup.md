@@ -520,6 +520,12 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.
   The failed backup keeps the earlier run.
+- If the configuration file is missing and the newest healthy local run for
+  this host recorded registered stacks, holo stops the backup. It keeps the
+  earlier run. If the folder is on another filesystem, mount that filesystem.
+  To restore the file, run `holo restore <time> --config` with the time that
+  holo reports. If you removed it on purpose, use `holo config set` or
+  `holo stack add` to write a new file. Then run the backup again.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
