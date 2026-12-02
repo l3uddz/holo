@@ -47,10 +47,8 @@ services:
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
     # A public tunnel route to this UI at __NAME__.<public_domain>, behind
     # Dockflare's own login page and no Cloudflare Access: the Access group
-    # public-default-bypass lets everyone through to that login. To put the
-    # route behind Cloudflare Access, run
-    # `holo docker access __NAME__ --email <you>`, or set these labels in
-    # compose.local.yml. To turn the route off:
+    # public-default-bypass lets everyone through to that login. Set a strong
+    # password in the setup wizard. To turn the route off:
     #   holo docker override __NAME__ --label dockflare.enable=false
     #   holo docker up infra
     # holo plans no route for it and never puts this service on the tunnel

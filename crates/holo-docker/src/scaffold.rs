@@ -62,7 +62,7 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 7,
+            Self::Dockflare => 8,
             Self::Caddy => 5,
             Self::Autoheal => 4,
         }
@@ -543,8 +543,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                7,
-                "40ec00d82022b57017ebc244f5ea32258eec418b2507ed5e62e792a394907e19"
+                8,
+                "7b826e883425c2f2bfc1aa897c2c73a3a341d62d67f142ca0fa1572716a81ec4"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );

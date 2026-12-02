@@ -65,7 +65,6 @@ impl Reply {
 #[derive(Debug, Clone)]
 pub(crate) struct Seen {
     pub(crate) method: String,
-    pub(crate) path: String,
     pub(crate) authorization: Option<String>,
     pub(crate) body: String,
 }
@@ -152,7 +151,6 @@ fn answer(stream: TcpStream, state: &Mutex<State>) {
         let mut state = state.lock().unwrap();
         state.seen.push(Seen {
             method: method.clone(),
-            path: path.clone(),
             authorization,
             body: String::from_utf8(body).unwrap(),
         });

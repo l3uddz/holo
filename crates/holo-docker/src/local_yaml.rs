@@ -104,24 +104,6 @@ pub(crate) fn apply(
     Ok((text, applied))
 }
 
-/// The keys of a map of `service` in `text`, each with its value when it
-/// is quoted. A plain value is `None`, as Compose may read another type.
-pub(crate) fn entries(
-    text: &str,
-    service: &str,
-    map: Map,
-) -> Result<Vec<(String, Option<String>)>, Refused> {
-    let doc = Doc::parse(text)?;
-    let found = doc.locate(service, map)?;
-    Ok(found.map.map_or_default(|block| {
-        block
-            .entries
-            .into_iter()
-            .map(|entry| (entry.key, entry.value))
-            .collect()
-    }))
-}
-
 fn apply_one(text: &str, service: &str, edit: Edit<'_>) -> Result<(String, Applied), Refused> {
     let doc = Doc::parse(text)?;
     let found = doc.locate(service, edit.map())?;
@@ -767,6 +749,25 @@ fn render_same(doc: &Doc<'_>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The keys of a map of `service` in `text`, each with its value when
+    /// it is quoted. A plain value is `None`, as Compose may read another
+    /// type.
+    fn entries(
+        text: &str,
+        service: &str,
+        map: Map,
+    ) -> Result<Vec<(String, Option<String>)>, Refused> {
+        let doc = Doc::parse(text)?;
+        let found = doc.locate(service, map)?;
+        Ok(found.map.map_or_default(|block| {
+            block
+                .entries
+                .into_iter()
+                .map(|entry| (entry.key, entry.value))
+                .collect()
+        }))
+    }
 
     #[test]
     fn lists_the_entries_of_a_map() {

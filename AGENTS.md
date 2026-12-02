@@ -41,12 +41,7 @@ Cargo workspace; run commands from the repository root.
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and
-  `environment` of a `compose.local.yml` line by line, `access.rs` is
-  `holo docker access` (checks, questions, deploy, verification, and the
-  stop on failure), `access_plan.rs` holds its pure checks of Access
-  applications, policies, Dockflare groups and resolved labels,
-  `dockflare_state.rs` reads one access group and one rule from Dockflare's
-  `state.json` for `--group`, `dns.rs` creates and deletes the DNS records
+  `environment` of a `compose.local.yml` line by line, `dns.rs` creates and deletes the DNS records
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
   decisions (marker, what to create, what to delete, the warnings), and
   `exec.rs` runs `docker` and shows its output indented under the step.
@@ -85,13 +80,11 @@ Cargo workspace; run commands from the repository root.
   the periodic detail lines when stderr goes to a log.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and the debug-only test origins.
-- `crates/holo-cloudflare`: the Cloudflare API client for
-  `holo docker access` and the DNS records of direct routes. `token.rs` reads
-  `CLOUDFLARE_API_TOKEN` and lists the permissions, `client.rs` sends
-  requests and reads every page of a list, `zones.rs` finds the zone and
-  verifies the token, `dns.rs` lists, reads, creates and deletes DNS
-  records, `access.rs` reads and creates Access applications, and `probe.rs`
-  checks that a route redirects to the Access login.
+- `crates/holo-cloudflare`: the Cloudflare API client for the DNS records
+  of direct routes. `token.rs` reads `CLOUDFLARE_API_TOKEN` and lists the
+  permissions, `client.rs` sends requests and reads every page of a list,
+  `zones.rs` finds the zone and verifies the token, and `dns.rs` lists,
+  reads, creates and deletes DNS records.
 - `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
   releases from the GitHub API and follows redirects itself, `release.rs`
   parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
@@ -116,7 +109,7 @@ Cargo workspace; run commands from the repository root.
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
-  `cloudflare-access`, `direct-dns`, `backup`, `backup-remote`,
+  `direct-dns`, `backup`, `backup-remote`,
   `backup-schedule`, `restore` and `terminal-ui`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
@@ -178,9 +171,7 @@ file in `crates/holo-docker/src/templates/` must raise that template's
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
 A change of the Dockflare template's image must also recheck, against that
-version's source, the fields of Dockflare's `state.json` that
-`dockflare_state.rs` reads and how Dockflare applies an access group, and
-how Dockflare creates, overwrites and deletes its `CNAME` and when it
+version's source, how Dockflare creates, overwrites and deletes its `CNAME` and when it
 reconciles, which `dns.rs` relies on for a switch between Caddy and the
 tunnel. A change of the Caddy template's image must recheck, against that
 version's source, the Docker calls of caddy-docker-proxy against the socket
@@ -251,9 +242,8 @@ and no log line or error names a header or a download URL, because those
 carry signed query strings. Only debug builds read `HOLO_GITHUB_API`, so a
 release binary can't be pointed at another API. In the same way, the
 Cloudflare token goes only to `https://api.cloudflare.com`, never on a
-redirect, and holo never logs it, a `Location` value or an email in clear
-(`mask_email`). Only debug builds read `HOLO_CLOUDFLARE_API` and
-`HOLO_CLOUDFLARE_PROBE`. For notifications, Pushover credentials travel in
+redirect, and holo never logs it or a `Location` value. Only debug builds
+read `HOLO_CLOUDFLARE_API`. For notifications, Pushover credentials travel in
 POST request bodies to `https://api.pushover.net` with no redirects. holo
 never logs the credentials or the raw response body. When the API rejects a
 request with a non-200 status, holo can log up to 200 characters from its JSON
@@ -278,9 +268,7 @@ needs no Docker:
   `mise run links` to check links and headings offline with `lychee`.
 - `mise run test`: unit tests and the end-to-end tests in
   `crates/holo/tests/cli.rs`, which put fake `docker` and plugin scripts on
-  `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/access.rs`,
-  which run `holo docker access` against a local fake of the Cloudflare
-  API, in `crates/holo/tests/images.rs`, which run the image step of
+  `PATH` and use a temporary `HOLO_CONFIG`, in `crates/holo/tests/images.rs`, which run the image step of
   `holo docker up` against a fake `docker` that models containers and
   tags, in `crates/holo/tests/dns.rs`, which run the DNS records of
   `holo docker up` and `down` against the same kind of fake, and in

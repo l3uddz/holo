@@ -50,7 +50,7 @@ enum Method {
 /// An answer that was not a success, by status and Cloudflare's codes.
 #[derive(Debug)]
 pub struct ApiError {
-    /// What holo asked for, such as `listing Access applications`.
+    /// What holo asked for, such as `listing DNS records`.
     pub what: String,
     /// The HTTP status.
     pub status: u16,

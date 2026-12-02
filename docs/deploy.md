@@ -17,7 +17,6 @@ by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from the general template of holo. See [Services](services.md) |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template. See [Services](services.md) |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then validate the stack. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
-| `holo docker access <service> --email <address> [--login <name> \| --group <id>] [--check] [--yes]` | Put the UI route of a Dockflare service behind Cloudflare Access, then prove it. See [Dockflare](dockflare.md#put-the-ui-behind-cloudflare-access) |
 
 `up`, `down`, `config`, and `ls` act on the stacks that you name, in that
 order. If you name none, they act on every registered stack, with the

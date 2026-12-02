@@ -568,69 +568,6 @@ When a stack has the marker `.holo-stack` but no service directory and no base `
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo deploys `edge`, notes that `media` has no services, and exits with success
 
-### Requirement: Infra template services stay in the infra stack
-
-`holo docker up` SHALL refuse a stack other than `infra` with an enabled service from an infra template before any `docker` command, and `holo docker access` before any Cloudflare request or question. The error SHALL name each such service and the move: `holo docker down <stack>`, `holo stack new infra` unless registered, the folder into `infra`, then `holo docker up`. `config` SHALL warn, and `down` SHALL work as before.
-
-#### Scenario: Up of a stack with a Dockflare service
-
-- **GIVEN** the registered stack `base` has the enabled service `dockflare` from the `dockflare` template
-- **WHEN** the user runs `holo docker up base`
-- **THEN** holo fails with an error that names `base/dockflare`, the infra stack, `holo docker down base` and `holo stack new infra`, and runs no `docker` command
-
-#### Scenario: Up of every stack
-
-- **GIVEN** the stacks `base` and `infra` are registered, and `base` holds a service from the `caddy` template
-- **WHEN** the user runs `holo docker up`
-- **THEN** holo deploys `infra`, then fails at `base` with that error
-
-#### Scenario: Disabled template service
-
-- **GIVEN** the stack `base` holds a disabled service from the `autoheal` template and no other template service
-- **WHEN** the user runs `holo docker up base`
-- **THEN** holo deploys `base`, because `up` does not deploy the disabled service
-
-#### Scenario: Edited template file
-
-- **GIVEN** the user edited the body of `base/dockflare/compose.yml`, and its `# holo-template:` line names the `dockflare` template
-- **WHEN** the user runs `holo docker up base`
-- **THEN** holo refuses the stack
-
-#### Scenario: Unreadable template header
-
-- **GIVEN** the stack `base` has `web/compose.yml`, whose first line starts with `# holo-template:` but cannot be parsed
-- **WHEN** the user runs `holo docker up base`
-- **THEN** holo does not refuse the stack for `web`
-
-#### Scenario: Template service in infra
-
-- **GIVEN** the registered stack `infra` holds `dockflare` from the `dockflare` template
-- **WHEN** the user runs `holo docker up infra`
-- **THEN** holo deploys `infra`
-
-#### Scenario: Config and down still work
-
-- **GIVEN** the registered stack `base` holds `dockflare` from the `dockflare` template
-- **WHEN** the user runs `holo docker config base`, then `holo docker down base`
-- **THEN** `config` logs a warning that names `base/dockflare` and the infra stack, and validates the stack
-- **AND** `down` runs `docker compose down` for `base`
-
-#### Scenario: Access to a service of that stack
-
-- **GIVEN** the registered stack `base` holds `dockflare` from the `dockflare` template
-- **WHEN** the user runs `holo docker access dockflare --email user@example.com`
-- **THEN** holo fails with that error, before it sends any request to Cloudflare or asks anything
-
-### Requirement: Access on a disabled stack
-
-`holo docker access <service>` SHALL fail before any check or change when the service's stack is disabled, with the message that `holo docker up` gives for that stack. This includes `--check`.
-
-#### Scenario: Access refused
-
-- **GIVEN** the disabled stack `media` with the service `plex`
-- **WHEN** the user runs `holo docker access plex --check`
-- **THEN** holo fails, names `holo stack enable media`, and sends no request to Cloudflare
-
 ### Requirement: One folder for each Compose project
 
 Before `up` and `down` change Docker, holo SHALL list the project's containers and folder labels with the `docker compose` environment. If a label names a folder outside the stack folder, a folder inside another registered stack that lies inside the stack folder, or an unreadable folder, holo SHALL name the project and folder, give a fix, and fail before any further Docker command for the stack. holo SHALL ignore missing labels and vanished folders. A failed listing SHALL fail the command.
@@ -737,7 +674,7 @@ holo SHALL log `generated .compose.auto.yml for network <network> with <n> servi
 - for `holo docker config`, right after it writes the files;
 - for `holo docker up`, once the project folder check passes or holo skips the host checks, and never when the check refuses the stack.
 
-`holo docker down` and `holo docker access` SHALL log the line only at debug level. The `up` inside `holo docker access` logs it like any `up`.
+`holo docker down` SHALL log the line only at debug level.
 
 #### Scenario: Refused up
 
@@ -821,3 +758,50 @@ holo SHALL never put back the staged auto file `.compose.auto.next.yml`. `up` an
 - **GIVEN** a killed run left `.compose.auto.next.yml` in the stack root
 - **WHEN** a signal interrupts `holo docker up` before Compose starts to change the containers
 - **THEN** holo puts back the other generated files and no `.compose.auto.next.yml` remains
+
+### Requirement: Infra template services belong in the infra stack
+
+`holo docker up` SHALL refuse a stack other than `infra` with an enabled service from an infra template before any `docker` command. The error SHALL name each such service and the move: `holo docker down <stack>`, `holo stack new infra` unless registered, the folder into `infra`, then `holo docker up`. `config` SHALL warn, and `down` SHALL work as before.
+
+#### Scenario: Up of a stack with a Dockflare service
+
+- **GIVEN** the registered stack `base` has the enabled service `dockflare` from the `dockflare` template
+- **WHEN** the user runs `holo docker up base`
+- **THEN** holo fails with an error that names `base/dockflare`, the infra stack, `holo docker down base` and `holo stack new infra`, and runs no `docker` command
+
+#### Scenario: Up of every stack
+
+- **GIVEN** the stacks `base` and `infra` are registered, and `base` holds a service from the `caddy` template
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo deploys `infra`, then fails at `base` with that error
+
+#### Scenario: Disabled template service
+
+- **GIVEN** the stack `base` holds a disabled service from the `autoheal` template and no other template service
+- **WHEN** the user runs `holo docker up base`
+- **THEN** holo deploys `base`, because `up` does not deploy the disabled service
+
+#### Scenario: Edited template file
+
+- **GIVEN** the user edited the body of `base/dockflare/compose.yml`, and its `# holo-template:` line names the `dockflare` template
+- **WHEN** the user runs `holo docker up base`
+- **THEN** holo refuses the stack
+
+#### Scenario: Unreadable template header
+
+- **GIVEN** the stack `base` has `web/compose.yml`, whose first line starts with `# holo-template:` but cannot be parsed
+- **WHEN** the user runs `holo docker up base`
+- **THEN** holo does not refuse the stack for `web`
+
+#### Scenario: Template service in infra
+
+- **GIVEN** the registered stack `infra` holds `dockflare` from the `dockflare` template
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo deploys `infra`
+
+#### Scenario: Config and down still work
+
+- **GIVEN** the registered stack `base` holds `dockflare` from the `dockflare` template
+- **WHEN** the user runs `holo docker config base`, then `holo docker down base`
+- **THEN** `config` logs a warning that names `base/dockflare` and the infra stack, and validates the stack
+- **AND** `down` runs `docker compose down` for `base`

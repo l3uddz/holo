@@ -251,7 +251,7 @@ Every other command runs in the terminal itself, with your keyboard. Only
 the commands in the list above run in the Output pane. A command that asks
 you something, opens an editor, or prints a secret always gets the
 terminal. Examples are `holo env get`, `holo env set`,
-`holo docker override`, `holo docker access`, `holo backup create`,
+`holo docker override`, `holo backup create`,
 `holo restore`, `holo update`, and every plugin. `holo backup create` runs
 in the terminal, so that a second Ctrl-C cannot kill it while it starts
 the containers that it stopped.

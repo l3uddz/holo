@@ -8,14 +8,11 @@
 //! exported as `HOLO_*` variables. Commands act on registered stacks, named
 //! on the command line, or on every one; they never read the current folder.
 
-mod access;
-mod access_plan;
 mod address;
 mod compose;
 mod deploy;
 mod dns;
 mod dns_plan;
-mod dockflare_state;
 mod dotenv;
 mod exec;
 mod files;
@@ -131,30 +128,6 @@ enum DockerCommand {
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
-    /// Put the Dockflare UI route behind Cloudflare Access through the
-    /// Cloudflare API: check first, ask before each change, then verify
-    Access {
-        /// Service from the Dockflare template: `name` or `stack/name`
-        service: String,
-        /// Email address that may log in (repeatable, required)
-        #[arg(long = "email", value_name = "ADDRESS", required = true)]
-        emails: Vec<String>,
-        /// Login method to offer, by name or type, such as google (repeatable;
-        /// default: every login method of the account)
-        #[arg(long = "login", value_name = "NAME")]
-        logins: Vec<String>,
-        /// Take the route's policy from this Dockflare access group, made
-        /// in Dockflare's UI, instead of a custom rule; the group sets the
-        /// login methods
-        #[arg(long, value_name = "ID", conflicts_with = "logins")]
-        group: Option<String>,
-        /// Only run the read-only checks, and verify the route when it is on
-        #[arg(long)]
-        check: bool,
-        /// Make every change without asking
-        #[arg(long, conflicts_with = "check")]
-        yes: bool,
-    },
     /// Create a service from holo's template or a built-in one
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
@@ -209,24 +182,6 @@ fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
     match &args.command {
         DockerCommand::Enable { service } => set_enabled(&config, service, true),
         DockerCommand::Disable { service } => set_enabled(&config, service, false),
-        DockerCommand::Access {
-            service,
-            emails,
-            logins,
-            group,
-            check,
-            yes,
-        } => access::run(
-            &config,
-            &access::Options {
-                service,
-                emails,
-                logins,
-                group: group.as_deref(),
-                check: *check,
-                yes: *yes,
-            },
-        ),
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
             overrides::check(&request)?;
@@ -464,9 +419,8 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
     );
     detail!("6. then use the UI at https://{name}.{domain}: public, behind Dockflare's own login");
     detail!(
-        "7. optional: to put the UI behind Cloudflare Access, run \
-         `holo docker access {name} --email <you>`, with `--group <id>` to use a Dockflare \
-         access group"
+        "7. optional: to turn the UI route off, run \
+         `holo docker override {name} --label dockflare.enable=false`, then `holo docker up {stack}`"
     );
 }
 

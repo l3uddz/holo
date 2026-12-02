@@ -24,7 +24,6 @@ const PREFILLS: &[(&str, &str, Prefill)] = &[
     ("docker enable", "service", Prefill::Service),
     ("docker disable", "service", Prefill::Service),
     ("docker override", "service", Prefill::Service),
-    ("docker access", "service", Prefill::Service),
 ];
 
 const EXCLUDED: &[(&str, &str)] = &[

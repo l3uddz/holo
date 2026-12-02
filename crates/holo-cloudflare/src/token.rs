@@ -8,15 +8,8 @@ use holo_http::Secret;
 /// `holo env`.
 pub const TOKEN_VAR: &str = "CLOUDFLARE_API_TOKEN";
 
-/// The permissions holo's commands need: `Zone: DNS: Edit` for the DNS
-/// records of direct routes, the others for `holo docker access`.
-pub const PERMISSIONS: [&str; 5] = [
-    "Zone: Zone: Read",
-    "Zone: DNS: Edit",
-    "Zone: Access: Apps and Policies: Read",
-    "Account: Access: Apps and Policies: Edit",
-    "Account: Access: Organizations, Identity Providers, and Groups: Read",
-];
+/// The permissions holo needs for the DNS records of direct routes.
+pub const PERMISSIONS: [&str; 2] = ["Zone: Zone: Read", "Zone: DNS: Edit"];
 
 /// The permissions, for an error.
 pub(crate) fn permissions() -> String {

@@ -77,12 +77,25 @@ holo manages records only when all of these are true:
 
 If not, holo sends no request to Cloudflare. When a stack with direct routes
 has no `public_ip` or no token, `up` logs one line that says what is
-missing. Other commands, such as `holo docker config`, `disable`, and
-`access`, never change DNS records.
+missing. Other commands, such as `holo docker config` and `disable`, never
+change DNS records.
 
-For DNS records, the token needs `Zone: Zone: Read` and `Zone: DNS: Edit`.
-See [The token](dockflare.md#the-token). holo learns that a permission is
-missing only from the Cloudflare response, and then warns.
+### The token
+
+Create a Cloudflare API token (My Profile > API Tokens) for your zone, with
+the permissions `Zone: Zone: Read` and `Zone: DNS: Edit`. Store it:
+
+```sh
+holo env set CLOUDFLARE_API_TOKEN
+```
+
+holo reads `CLOUDFLARE_API_TOKEN` from its environment first, then from
+`holo env`. It sends the token only to `https://api.cloudflare.com`. Like
+every `holo env` variable, the token also goes to `docker` and to plugins.
+This token is not the token that you type into the Dockflare setup wizard.
+
+holo learns that a permission is missing only from the Cloudflare response,
+and then warns.
 
 ### What holo creates
 
@@ -146,8 +159,7 @@ for this reason.
 3. If Compose does not recreate the container, restart it, or start a
    reconciliation (sync) in Dockflare, as the log line says.
 
-Run `holo docker up` before `holo docker access`, because only `up` deletes
-the record. If the name still has an address record that holo must not
+Only `up` deletes the record. If the name still has an address record that holo must not
 delete (such as one that you created by hand), `up` warns. That record
 blocks the Dockflare `CNAME`. Delete the record. Then restart the service
 or start a reconciliation in Dockflare.

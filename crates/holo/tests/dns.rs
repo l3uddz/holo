@@ -362,10 +362,6 @@ impl Fixture {
             .env(
                 "HOLO_CLOUDFLARE_API",
                 format!("http://{}", self.server.addr),
-            )
-            .env(
-                "HOLO_CLOUDFLARE_PROBE",
-                format!("http://{}", self.server.addr),
             );
         cmd
     }
@@ -971,7 +967,7 @@ fn a_missing_permission_warns_and_deploys() {
 }
 
 #[test]
-fn a_tunnel_only_stack_stays_quiet_with_an_access_token() {
+fn a_tunnel_only_stack_stays_quiet_with_a_refused_token() {
     let fx = Fixture::new();
     fx.resolve("media", &[("plex", PUBLIC), ("web", WEB)]);
     fx.refuse(&["GET", "POST", "DELETE"]);

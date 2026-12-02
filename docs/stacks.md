@@ -134,7 +134,7 @@ users each have a stack folder named `media`, both stacks use the `media`
 project. Running `holo docker up` or `down` on one stack can then stop or
 remove the containers of the other.
 
-Before `holo docker up`, `holo docker down`, and `holo docker access` change
+Before `holo docker up` and `holo docker down` change
 Docker, holo lists the containers of the stack Compose project. Each
 container has a label with the folder that it comes from. holo refuses the
 stack if a label names an unreadable folder or a folder outside the stack.
@@ -183,9 +183,8 @@ runs once on the host and serves every stack.
   one, even when the first one is disabled.
 - `holo docker up` runs `infra` first, so the tunnel and the proxy run
   before the apps that use them. `holo docker down` stops it last.
-- `holo docker up` and `holo docker access` refuse a stack other than
-  `infra` that holds an enabled service from one of these templates. They
-  say how to move it. `holo docker config` warns, and `holo docker down`
+- `holo docker up` refuses a stack other than `infra` that holds an
+  enabled service from one of these templates. It says how to move it. `holo docker config` warns, and `holo docker down`
   works as before.
 
 Put your apps in other stacks. `holo docker new <name> --image <image>`
