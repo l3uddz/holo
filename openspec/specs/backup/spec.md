@@ -83,7 +83,7 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml`. holo skips `lost+found`.
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml` or if that file links to a missing file. holo skips `lost+found`.
 
 #### Scenario: Registered stack is unavailable
 
@@ -96,6 +96,12 @@ If a registered folder has no service, no base `compose.yml` and no `.holo-stack
 - **GIVEN** holo cannot enter a folder directly inside a registered stack
 - **WHEN** the user runs `holo backup create` or its dry run
 - **THEN** holo reports `cannot check the services of stack folder <root>` and the error reading `compose.yml`, exits with 1, and preserves earlier runs
+
+#### Scenario: Service Compose file links to a missing file
+
+- **GIVEN** `<root>/<service>/compose.yml` in a registered stack links to a missing file
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo names the link and the service and tells the user to mount the target or remove the link. It exits with 1 before writing a run or applying retention.
 
 ### Requirement: App data
 
@@ -115,7 +121,7 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-If no selected app has a data folder and the newest healthy local run for this host holds an archive for a selected app with a missing folder, holo SHALL fail before checking free space, writing a run or applying retention. A dry run SHALL warn and exit with 0. A folder recreated at an empty mount point counts as present.
+holo SHALL refuse if all selected app folders are missing and this host's newest healthy local run archived any of them. Recreated folders count as present. holo SHALL refuse if the config file is missing and that run recorded a registered stack. For a missing config file, a real run SHALL first recover containers listed in `backup-stopped`, before it reads `backup_dir`. holo SHALL stop before free space checks, creating `backup_dir`, writing a run or retention. A dry run SHALL warn and exit 0.
 
 #### Scenario: Data filesystem is unavailable
 
@@ -140,6 +146,45 @@ If no selected app has a data folder and the newest healthy local run for this h
 - **GIVEN** the newest healthy local run for this host holds archives of `plex` and `caddy`, and only `caddy` still has a data folder
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo notes that `plex` has no data folder and writes a healthy run with the config and `caddy` archives
+
+#### Scenario: Config file is missing
+
+- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and there is no `backup-stopped` journal
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo names the missing file and the earlier run, exits with 1 before writing any files, and preserves earlier runs
+- **AND** holo suggests mounting the filesystem, restoring the config with `holo restore <time> --config`, or writing a new config with `holo config set` or `holo stack add` if the user removed it on purpose
+
+#### Scenario: Missing config file after an interrupted run
+
+- **GIVEN** the config file is missing, the newest healthy local run for this host recorded a registered stack, and `backup-stopped` lists a stopped container
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo starts the container and removes `backup-stopped` before it reports the missing config file and exits with 1
+- **AND** holo preserves earlier runs and writes no new run
+
+#### Scenario: Missing config file and unreadable backup_dir after an interrupted run
+
+- **GIVEN** the config file is missing, `backup_dir` is unreadable, and `backup-stopped` lists a stopped container
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo starts the container and removes `backup-stopped`
+- **AND** holo then reports the `backup_dir` error and exits with 1
+
+#### Scenario: Missing config file that set backup_dir
+
+- **GIVEN** the missing config file set `backup_dir` or `hostname`, and no healthy run of this host is in the `backup_dir` that applies without it
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo finds no earlier run and writes a new run in the `backup_dir` that applies without the file
+
+#### Scenario: Missing config file in a dry run
+
+- **GIVEN** the config file is missing and the newest healthy local run for this host recorded a registered stack
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo warns `the run would fail: <message>` with the same message as a real run, lists no stop, upload or removal, and exits with 0
+
+#### Scenario: Existing config file has no registered stacks
+
+- **GIVEN** the config file exists and has no registered stack, and the newest healthy local run for this host recorded one or more stacks
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo writes a healthy run with only the config archive
 
 ### Requirement: Config archive
 
@@ -365,12 +410,19 @@ A backup and its dry run SHALL change none of a stack's generated files. holo SH
 ### Requirement: Helper container
 
 holo SHALL archive and unpack app data in a container that runs holo's own binary as root: `docker run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges` with only the capabilities the step needs, from a local image that holo makes with `docker import` from an empty archive when it is missing.
+holo SHALL use `--mount type=bind` with quoted source and target fields for every helper bind so Docker rejects a missing source.
 
 #### Scenario: First run
 
 - **GIVEN** no image `holo-helper:empty`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo runs `docker import` once to make it, and pulls no image
+
+#### Scenario: App folder disappears after planning
+
+- **GIVEN** a healthy run holds the app's data and `backup_keep_local` is 1
+- **WHEN** the app folder disappears after planning and before the backup helper starts
+- **THEN** the app fails, the folder remains absent, and holo keeps the earlier run
 
 #### Scenario: Helper left by a killed run
 
@@ -433,7 +485,7 @@ When one app fails, holo SHALL delete its partial archive, go on with the others
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL make no snapshot, stop no container, and write no run folder.
+With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL print the mode line only when the plan has an app. It SHALL make no snapshot, stop no container, and write no run folder.
 
 #### Scenario: Plan only
 
@@ -702,7 +754,7 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 
 - **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
 - **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
-- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
+- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, lists no stop, upload or removal, writes no run, and exits with 0
 
 ### Requirement: Archive progress
 

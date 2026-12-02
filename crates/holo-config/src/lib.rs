@@ -61,7 +61,7 @@ pub struct Config {
     backup_default: Option<String>,
     variables: env::Store,
     /// Stored variables that a non-empty environment variable overrides.
-    variable_overrides: BTreeMap<String, String>,
+    variable_overrides: env::VariableValues,
 }
 
 impl Config {
@@ -86,6 +86,7 @@ impl Config {
     /// unknown keys or invalid values, or when an override is invalid. Also
     /// returns an error when `env.toml` next to it is invalid.
     pub fn load_from(path: PathBuf, env: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let env_path = env::path_for(&path)?;
         let file::Contents { values, stacks } = file::read(&path)?;
         debug!(
             "loaded {} preference(s) from {}",
@@ -105,7 +106,7 @@ impl Config {
         let home = env("HOME");
         let stacks_default = home_default(home.as_deref(), Key::StacksDir, "holo");
         let backup_default = home_default(home.as_deref(), Key::BackupDir, "holo-backups");
-        let variables = env::Store::load(env::path_for(&path)?)?;
+        let variables = env::Store::load(env_path)?;
         let variable_overrides = variables
             .iter()
             .filter_map(|(name, _)| {
@@ -287,7 +288,7 @@ impl Config {
         let stored = self
             .variables
             .iter()
-            .filter(|(name, _)| !self.variable_overrides.contains_key(*name))
+            .filter(|(name, _)| self.variable_overrides.get(name).is_none())
             .map(|(name, value)| (name.to_owned(), value.to_owned()));
         preferences.chain(stored).collect()
     }
@@ -305,7 +306,7 @@ impl Config {
     pub fn variable(&self, name: &str) -> Option<(&str, Source)> {
         let stored = self.variables.get(name)?;
         Some(match self.variable_overrides.get(name) {
-            Some(value) => (value.as_str(), Source::Env),
+            Some(value) => (value, Source::Env),
             None => (stored, Source::File),
         })
     }
@@ -560,6 +561,45 @@ mod tests {
         );
         assert_eq!(config.variable("MISSING"), None);
         assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn debug_masks_stored_variables_and_environment_overrides() {
+        let (_tmp, path) = config_file("");
+        fs::write(
+            path.with_file_name("env.toml"),
+            "TUNNEL_TOKEN = \"stored-example\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(path, |name| {
+            (name == "TUNNEL_TOKEN").then(|| "override-from-shell".to_owned())
+        })
+        .unwrap();
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("stored-example"), "{debug}");
+        assert!(!debug.contains("override-from-shell"), "{debug}");
+        assert!(debug.contains("s********e"), "{debug}");
+        assert!(debug.contains("o********l"), "{debug}");
+    }
+
+    #[test]
+    fn config_named_env_toml_is_rejected_without_showing_contents() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("env.toml");
+
+        for contents in [
+            "TUNNEL_TOKEN = \"example-secret\n",
+            "TUNNEL_TOKEN = \"example-secret\"\n",
+        ] {
+            fs::write(&path, contents).unwrap();
+
+            let err = Config::load_from(path.clone(), no_env).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(message.contains("cannot be named env.toml"), "{message}");
+            assert!(!message.contains("example-secret"), "{message}");
+            assert!(!message.contains("TUNNEL_TOKEN"), "{message}");
+        }
     }
 
     #[test]

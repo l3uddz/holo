@@ -56,7 +56,12 @@ case "$1" in
     if [ "$FAKE_KILL_FAIL" = 1 ]; then exit 1; fi
     if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
     ;;
-  image) test -f "$FAKE_ROOT/image" ;;
+  image)
+    if [ "$2" = inspect ] && [ -n "$FAKE_REMOVE_APP_ON_IMAGE_INSPECT" ]; then
+        rm -rf -- "$FAKE_ROOT/data/$FAKE_REMOVE_APP_ON_IMAGE_INSPECT" || exit 1
+    fi
+    test -f "$FAKE_ROOT/image"
+    ;;
   import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
   run)
     if [ "$FAKE_STATIC_ERROR" = 1 ]; then
@@ -64,7 +69,29 @@ case "$1" in
         exit 255
     fi
     while [ "$1" != --entrypoint ]; do
-        if [ "$1" = --name ]; then name=$2; fi
+        case "$1" in
+            --name) name=$2; shift ;;
+            -v)
+                source=${2%%:*}
+                [ -e "$source" ] || mkdir -p -- "$source" || exit 125
+                shift
+                ;;
+            --mount)
+                source=${2#type=bind,\"source=}
+                source=${source%%'","target='*}
+                case "$source" in
+                    *'""'*)
+                        source=$(printf '%s.' "$source" | sed 's/""/"/g') || exit 125
+                        source=${source%.}
+                        ;;
+                esac
+                if [ ! -e "$source" ]; then
+                    echo "docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: $source" >&2
+                    exit 125
+                fi
+                shift
+                ;;
+        esac
         shift
     done
     exe=$2
@@ -631,7 +658,7 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     let exe = exe.display();
     let source = source.display();
     let expected = format!(
-        " --cap-add DAC_READ_SEARCH -v {source}:{source}:ro -v {exe}:{exe}:ro --entrypoint {exe} holo-helper:empty __helper archive {source} "
+        r#" --cap-add DAC_READ_SEARCH --mount type=bind,"source={source}","target={source}",readonly --mount type=bind,"source={exe}","target={exe}",readonly --entrypoint {exe} holo-helper:empty __helper archive {source} "#
     );
     let line = log.lines().find(|line| line.contains(&expected)).unwrap();
     assert!(line.starts_with("run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges --label holo.helper=1 --name holo-helper-"), "{line}");
@@ -1504,6 +1531,38 @@ fn an_empty_registered_stack_fails_before_writing_or_removing_runs() {
 }
 
 #[test]
+fn a_dangling_compose_link_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    let earlier = fx.move_latest_run(FIRST_RUN);
+    let link = fx.path("stack/alpha/compose.yml");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("missing.yml", &link).unwrap();
+
+    let message = format!(
+        "✗ {} is a link to a file that is missing, so holo cannot tell whether alpha is a service; mount its target or remove the link\n",
+        link.display()
+    );
+    for dry_run in [false, true] {
+        let mut command = fx.create();
+        command.env("HOLO_BACKUP_KEEP_LOCAL", "1");
+        if dry_run {
+            command.arg("--dry-run");
+        }
+        command
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(&message));
+    }
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
 fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
     if rustix::process::geteuid().as_raw() == 0 {
         return; // Root can enter a folder with mode 000.
@@ -1532,6 +1591,30 @@ fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
 }
 
 #[test]
+fn a_dangling_env_link_fails_before_writing_or_removing_runs() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let path = fx.path("config/env.toml");
+    fs::remove_file(&path).unwrap();
+    std::os::unix::fs::symlink("missing.toml", &path).unwrap();
+
+    for args in [&[][..], &["--dry-run"][..]] {
+        fx.create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
+                path.display()
+            )));
+        assert_eq!(fx.run(), earlier);
+        assert!(earlier.join("manifest.toml").is_file());
+    }
+}
+
+#[test]
 fn by_default_only_the_newest_healthy_run_stays() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -1548,6 +1631,37 @@ fn by_default_only_the_newest_healthy_run_stays() {
 }
 
 #[test]
+fn commas_in_app_and_data_paths_allow_backup_retention_and_restore() {
+    let fx = Fixture::new();
+    fx.app("old,db");
+    let data_dir = fx.path("data,live");
+    fs::rename(fx.path("data"), &data_dir).unwrap();
+    fx.holo()
+        .args(["config", "set", "data_dir"])
+        .arg(&data_dir)
+        .assert()
+        .success();
+    let earlier = fx.seed_run(FIRST_RUN);
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+    assert!(!earlier.exists());
+    assert!(fx.run().join("apps/old,db.tar.zst").is_file());
+
+    fx.holo()
+        .args(["config", "set", "data_dir"])
+        .arg(fx.path("other-data"))
+        .assert()
+        .success();
+    let file = data_dir.join("old,db/data");
+    fs::write(&file, "changed").unwrap();
+    restore(&fx).arg("--overwrite-config").assert().success();
+    assert_eq!(fs::read_to_string(file).unwrap(), "app data\n");
+}
+
+#[test]
 fn failed_runs_never_push_a_healthy_run_out() {
     let fx = Fixture::new();
     fx.app("alpha");
@@ -1558,6 +1672,27 @@ fn failed_runs_never_push_a_healthy_run_out() {
     fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
     assert!(healthy.join("manifest.toml").is_file());
     assert!(failed.join("manifest.toml").is_file());
+}
+
+#[test]
+fn an_app_folder_lost_after_planning_does_not_replace_a_healthy_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let source = fx.path("data/alpha");
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("FAKE_REMOVE_APP_ON_IMAGE_INSPECT", "alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "app alpha failed: the backup helper failed (exit status: 125): docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: {}",
+            source.display()
+        )));
+
+    assert!(!source.exists());
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
 }
 
 #[test]
@@ -2837,9 +2972,12 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
     fx.create()
         .args(["--dry-run", "alpha"])
         .env("HOLO_BACKUP_MIN_FREE", "1G")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
         .env("HOLO_TEST_FREE_SPACE", "0")
         .assert()
         .success()
+        .stderr(predicate::str::contains("would remove run").not())
+        .stderr(predicate::str::contains("stop container").not())
         .stderr(predicate::str::contains(format!(
             "0 B free at {}, estimated run size {needed}",
             fx.path("backups").display()
@@ -2983,6 +3121,20 @@ fn backup_dry_run_displays_its_plan_without_mutating_docker_or_btrfs() {
         assert!(!fx.path("backups").exists());
         assert!(!fx.path("btrfs.log").exists());
     }
+}
+
+#[test]
+fn backup_dry_run_without_apps_omits_the_mode_line() {
+    let fx = Fixture::new();
+    fs::create_dir(fx.path("data")).unwrap();
+    fx.create()
+        .arg("--dry-run")
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("would take one read-only btrfs snapshot").not())
+        .stderr(predicate::str::contains("would read live data").not())
+        .stderr(predicate::str::contains("would stop containers per app").not());
 }
 
 #[test]
@@ -3196,6 +3348,37 @@ fn restore_can_discard_old_data_or_handle_a_missing_folder() {
         );
         assert_eq!(fs::read_dir(fx.path("data")).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn restore_refuses_a_run_inside_the_app_folder() {
+    let fx = backed_up();
+    let app = fx.path("data/alpha");
+    let run = app.join("backup-run");
+    fs::rename(fx.run(), &run).unwrap();
+    fx.write("data/alpha/data", "keep");
+    let run_files = ["manifest.toml", "holo.tar.zst", "apps/alpha.tar.zst"]
+        .map(|name| (run.join(name), fs::read(run.join(name)).unwrap()));
+
+    for extra in [&["--dry-run"][..], &[]] {
+        fx.holo()
+            .arg("restore")
+            .arg(&run)
+            .args(["alpha", "--discard-old"])
+            .args(extra)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!(
+                "restore destination {} overlaps the backup run",
+                app.display()
+            )));
+        assert_eq!(fs::read_to_string(app.join("data")).unwrap(), "keep");
+        assert_eq!(fs::read_dir(fx.path("data")).unwrap().count(), 1);
+        for (path, contents) in &run_files {
+            assert_eq!(fs::read(path).unwrap(), *contents);
+        }
+    }
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
 }
 
 #[test]
@@ -4316,6 +4499,146 @@ fn missing_data_dir_or_empty_mount_point_preserves_the_earlier_run() {
 }
 
 #[test]
+fn missing_config_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let docker_log = fx.path("docker.log");
+    fs::remove_file(&docker_log).unwrap();
+    let config_dir = fx.path("config");
+    let config = config_dir.join("config.toml");
+    fs::rename(&config_dir, fx.path("offline-config")).unwrap();
+    let message = format!(
+        "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks; if its folder is on another filesystem, mount it; to put it back, run holo restore {FIRST_RUN} --config; if you removed it on purpose, run holo config set or holo stack add first, which writes a new one",
+        config.display()
+    );
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "the run would fail: {message}"
+        )))
+        .stderr(predicate::str::contains("stop container").not())
+        .stderr(predicate::str::contains("would upload").not())
+        .stderr(predicate::str::contains("would remove run").not());
+    assert!(!config_dir.exists());
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(message));
+    assert!(!config_dir.exists());
+    assert!(!docker_log.exists());
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn missing_config_recovers_stopped_containers_before_refusing_the_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let config = fx.path("config/config.toml");
+    fs::remove_file(&config).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks",
+            config.display()
+        )));
+    let log = fx.log();
+    assert!(log.lines().any(|line| line == "start aa"));
+    assert!(!log.contains("holo.helper=1"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert_eq!(fx.run(), earlier);
+}
+
+#[test]
+fn missing_config_recovers_stopped_containers_before_reading_backup_dir() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert!(fx.log().lines().any(|line| line == "start aa"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert!(backup_dir.is_file());
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn missing_config_with_unreadable_backup_dir_leaves_stopped_containers_in_dry_run() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    let journal = "app = 'alpha'\nids = ['aa']\n";
+    fx.write("config/backup-stopped", journal);
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert_eq!(
+        fs::read_to_string(fx.path("config/backup-stopped")).unwrap(),
+        journal
+    );
+    assert!(!fx.path("config/backup.lock").exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn existing_config_allows_backup_after_unregistering_the_last_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    fx.holo().args(["stack", "rm", "media"]).assert().success();
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+
+    let run = fx.run();
+    assert_ne!(run, earlier);
+    assert!(members(&run.join("holo.tar.zst")).contains(&PathBuf::from("config/config.toml")));
+    assert!(!run.join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
 fn a_config_only_backup_succeeds_without_an_earlier_app_archive() {
     let fx = Fixture::new();
     fx.write("stack/alpha/compose.yml", "services: {}\n");
@@ -4422,6 +4745,28 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
             .lines()
             .any(|line| line.starts_with("compose ")
                 && line.split_whitespace().any(|arg| arg == "up"))
+    );
+}
+
+#[test]
+fn whole_restore_keeps_a_compose_link_to_a_file_outside_the_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write("shared/beta.yml", "services: {}\n");
+    fs::create_dir(fx.path("stack/beta")).unwrap();
+    let link = fx.path("stack/beta/compose.yml");
+    let target = Path::new("../../shared/beta.yml");
+    std::os::unix::fs::symlink(target, &link).unwrap();
+    fx.create().assert().success();
+    fs::remove_dir_all(fx.path("stack")).unwrap();
+    fs::remove_dir_all(fx.path("data")).unwrap();
+
+    restore(&fx).assert().success();
+
+    assert_eq!(fs::read_link(&link).unwrap(), target);
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "app data\n"
     );
 }
 

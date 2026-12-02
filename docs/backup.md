@@ -130,7 +130,8 @@ in `backup_dir`. It uses this host's newest healthy run to estimate the space fo
 earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
 If the estimate exceeds the free space, the dry run warns that the real
-run will fail. The warning includes both sizes, and the preview continues.
+run will fail. The warning includes both sizes, and the preview ends there,
+before it lists container stops or the runs it would remove.
 
 To leave free space for apps, set a minimum before you run a backup.
 
@@ -516,10 +517,24 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports `cannot check the services of stack folder`, give the user
   that runs holo access to each folder in the stack, or move the unreadable
   folder out of the stack.
+- If holo reports that a service's `compose.yml` links to a missing file,
+  mount the filesystem that holds the file. If the link is obsolete, remove
+  it. The failed backup keeps earlier runs.
 - If holo reports `no app has a data folder in data_dir`, mount the
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.
   The failed backup keeps the earlier run.
+- If the configuration file is missing and the newest healthy local run for
+  this host recorded registered stacks, holo stops the backup. It keeps the
+  earlier run. If the folder is on another filesystem, mount that filesystem.
+  To restore the file, run `holo restore <time> --config` with the time that
+  holo reports. If you removed it on purpose, use `holo config set` or
+  `holo stack add` to write a new file. Then run the backup again.
+  holo looks for that earlier run in the `backup_dir` and under the host
+  name that apply without the file. If you set `backup_dir` or `hostname`
+  only in the file, holo does not find the earlier run. It then writes a
+  new run in the default folder. To get the file back in that case, run
+  `holo restore <run folder> --config` with the path of the earlier run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
@@ -529,10 +544,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   stopped. It reports any other error before it exits. After one signal,
   a manual command or a scheduled backup exits with 130.
   If something kills holo while it has containers stopped, the next backup
-  or restore starts them first. It notes
-  `recovering containers for <app>`. If Docker cannot start one, holo stops
-  and names the file `backup-stopped` next to the configuration file. Fix
-  the Docker error. Then run the command again.
+  or restore starts them first. A backup does this before it reads
+  `backup_dir`. holo notes `recovering containers for <app>`. If Docker
+  cannot start one, holo stops and names the file `backup-stopped` next to
+  the configuration file. Fix the Docker error. Then run the command again.
 - If a backup or restore fails because another command holds the backup lock,
   wait until that command finishes. Then try again.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with

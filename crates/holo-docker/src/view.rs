@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use serde_json::Value;
 
@@ -77,7 +77,8 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
 ///
 /// # Errors
 ///
-/// Returns an error if a registered folder is not a stack or its services cannot be read.
+/// Returns an error if a registered folder is not a stack, its services cannot
+/// be read, or a service's `compose.yml` links to a missing file.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
     config
         .stacks()
@@ -85,6 +86,18 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
         .map(|(name, root)| {
             let stack = open_registered_stack(name, root)?;
             let services = backup_services(root)?;
+            // Restore also reads services from staged stacks, where external links can dangle.
+            if let Some(link) = stack.dangling_service_file()? {
+                let service = link
+                    .parent()
+                    .and_then(Path::file_name)
+                    .unwrap_or_default()
+                    .to_string_lossy();
+                bail!(
+                    "{} is a link to a file that is missing, so holo cannot tell whether {service} is a service; mount its target or remove the link",
+                    link.display()
+                );
+            }
             let compose = Deployment::new(name, &stack, config)
                 .quiet()
                 .resolved_for_backup()

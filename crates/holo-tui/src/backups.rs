@@ -100,6 +100,7 @@ impl Backups {
             self.rerun = true;
             return;
         }
+        self.stale = false;
         let (send, receive) = mpsc::channel();
         let list = Arc::clone(&self.list_remote);
         let started = thread::Builder::new()
@@ -137,7 +138,6 @@ impl Backups {
 
     fn finish_remote(&mut self, report: RemoteReport) {
         self.remote_job = None;
-        self.stale = false;
         self.last_remote = Some(report);
         self.rebuild_rows();
         if std::mem::take(&mut self.rerun) {
@@ -188,7 +188,7 @@ impl RunRow {
             read_local: match run.state {
                 LocalRunState::Complete | LocalRunState::Failed(_) => Ok(()),
                 LocalRunState::Incomplete => Err("This run is incomplete."),
-                LocalRunState::Unreadable(_) => Err("The manifest for this run cannot be read."),
+                LocalRunState::Unreadable(_) => Err("This run cannot be read."),
             },
             download: Err("This run is already in backup_dir."),
         }
@@ -320,6 +320,19 @@ mod tests {
             Err("An unfinished copy is in backup_dir. Remove it first.")
         );
         assert_eq!(download("20261202T030000Z"), Ok(()));
+    }
+
+    #[test]
+    fn a_command_during_a_listing_lists_again_on_the_next_open() {
+        let mut backups = Backups::new(|| Ok(Some(empty_remote())));
+        backups.open(Instant::now());
+        backups.after_command(false);
+        backups.wait_for_remote();
+        assert!(!backups.listing());
+
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
     }
 
     #[test]

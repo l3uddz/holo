@@ -362,9 +362,10 @@ fn plan_app(
 ) -> Result<AppRestore> {
     let name = &archive.name;
     ensure!(names.contains(name), "app `{name}` is not registered");
+    let paths = Paths::new(data, name, time);
+    config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, dir)?;
     let file = verify::checked_file(archive, &verify::archive_path(dir, archive))
         .with_context(|| format!("check app {name} in run {}", dir.display()))?;
-    let paths = Paths::new(data, name, time);
     paths.check(host)?;
     Ok(AppRestore {
         name: name.clone(),

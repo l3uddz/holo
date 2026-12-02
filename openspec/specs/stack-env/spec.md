@@ -8,7 +8,13 @@ Define how `holo env` stores key settings for stacks on the host and passes them
 
 ### Requirement: Env file location
 
-holo SHALL store the variables in `env.toml`, in the directory of the config file path as given, without resolving symlinks. A missing file SHALL mean that no variables are stored. When the config file path itself names that `env.toml`, holo SHALL fail and say to rename the config file. `holo env path` SHALL print the path on stdout.
+holo SHALL store the variables in `env.toml`, in the directory of the config file path as given, without resolving symlinks. A missing file SHALL mean that no variables are stored. When `env.toml` is a link to a missing target, holo SHALL fail when it loads the stored variables. When the config file path itself names that `env.toml`, holo SHALL fail before it reads that file and say to rename the config file. `holo env path` SHALL print the path on stdout.
+
+#### Scenario: Env file links to a missing target
+
+- **GIVEN** `env.toml` is a link to a missing target
+- **WHEN** the user runs a command that loads stored variables
+- **THEN** holo exits with code 1 and reports `<path> is a link to a missing target, so holo cannot read it; mount its target or remove the link`
 
 #### Scenario: Next to HOLO_CONFIG
 
@@ -25,8 +31,10 @@ holo SHALL store the variables in `env.toml`, in the directory of the config fil
 #### Scenario: Config file named env.toml
 
 - **GIVEN** `HOLO_CONFIG=/tmp/holo/env.toml`
+- **AND** the file exists and holds a line that is not TOML
 - **WHEN** the user runs any holo command
 - **THEN** holo fails with an error that says the config file cannot be named `env.toml`
+- **AND** no content of the file appears in the output
 
 ### Requirement: Variable names
 

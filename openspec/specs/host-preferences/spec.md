@@ -8,7 +8,13 @@ Define the host preferences that `holo config` stores and that holo exports as `
 
 ### Requirement: Config file location
 
-holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml`, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
+holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml`, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When the file is a link to a missing target, holo SHALL fail when it loads preferences. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
+
+#### Scenario: Config file links to a missing target
+
+- **GIVEN** the config file is a link to a missing target
+- **WHEN** the user runs a command that loads preferences
+- **THEN** holo exits with code 1 and reports `<path> is a link to a missing target, so holo cannot read it; mount its target or remove the link`
 
 #### Scenario: Override with HOLO_CONFIG
 
