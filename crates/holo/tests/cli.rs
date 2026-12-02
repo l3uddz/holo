@@ -5195,6 +5195,8 @@ fn override_puts_back_a_deleted_file_when_the_check_fails() {
     let fx = override_fixture();
     let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
     fx.write(REDIS_LOCAL, local);
+    let path = fx.path(REDIS_LOCAL);
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
     fail_quiet(&fx, "1\n");
     fx.holo()
         .args(["docker", "override", "redis", "--unset-label", "a"])
@@ -5205,6 +5207,10 @@ fn override_puts_back_a_deleted_file_when_the_check_fails() {
             "the change makes the stack's configuration invalid",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
 }
 
 #[test]

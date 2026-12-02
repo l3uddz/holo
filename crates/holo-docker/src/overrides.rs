@@ -342,15 +342,15 @@ impl Override<'_> {
     }
 
     /// Puts the override back as it was, unless it changed since holo wrote
-    /// or deleted it. Gives whether it did. A deleted file comes back with
-    /// the user's umask, not its old mode.
+    /// or deleted it. A deleted file comes back with its original owner,
+    /// group, mode and ACL. Gives whether the restore succeeded.
     fn restore(&self, dir: &Dir, old: Option<&Version>, written: Option<&Version>) -> bool {
         let restored = match (old, written) {
             (Some(old), Some(written)) => dir
                 .replace(LOCAL_FILE, written, &old.bytes)
                 .map(|published| drop(self.keep(published))),
             (Some(old), None) => dir
-                .create(LOCAL_FILE, &old.bytes)
+                .recreate(LOCAL_FILE, old)
                 .map(|published| drop(self.keep(published))),
             (None, Some(written)) => dir.remove(LOCAL_FILE, written),
             (None, None) => Ok(()),
