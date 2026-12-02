@@ -486,8 +486,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 
 - `.<name>.replaced-<time>` holds the old data of an earlier restore.
   Remove it when you no longer need it.
-- An interrupted restore leaves a folder with `.restore-` in its name.
-  Remove it.
+- A folder with `.restore-` in its name is left from an interrupted restore.
+  It holds an unfinished copy, or your old data if the restore stopped at
+  its last step. Check it before you remove it.
 
 ## If something goes wrong
 

@@ -44,6 +44,7 @@ case "$1" in
     if [ "$FAKE_STOP_FAIL" = "$2" ]; then echo 'test stop failure' >&2; exit 1; fi
     ;;
   start)
+    if [ "$FAKE_TERM_ON_START" = "$2" ]; then kill -TERM "$PPID"; sleep 0.1; fi
     if [ "$FAKE_START_MISSING" = "$2" ]; then
         echo "Error response from daemon: No such container: $2" >&2
         echo "Error: failed to start containers: $2" >&2
@@ -3195,7 +3196,7 @@ fn restore_dry_run_prints_what_would_change_without_a_helper() {
         .assert()
         .success()
         .stderr(predicate::str::contains(
-            ".alpha.restore-20260301T000000Z is left from an interrupted restore; remove it",
+            ".alpha.restore-20260301T000000Z is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it",
         ))
         .stderr(predicate::str::contains(
             ".alpha.replaced-20260201T000000Z holds old data from an earlier restore; remove it \
@@ -3563,6 +3564,22 @@ fn restore_recovers_even_if_the_run_cannot_be_planned() {
         .code(1)
         .stderr(predicate::str::contains("no finished backup runs"));
     assert!(fx.log().contains("start aa\n"));
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn restore_finishes_journal_recovery_when_interrupted() {
+    let fx = Fixture::new();
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+
+    restore(&fx)
+        .env("FAKE_TERM_ON_START", "aa")
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("recovering containers for alpha"))
+        .stderr(predicate::str::contains("restore interrupted"));
+    assert!(fx.log().lines().any(|line| line == "start aa"));
     assert!(!fx.path("config/backup-stopped").exists());
 }
 
