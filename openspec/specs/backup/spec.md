@@ -702,7 +702,7 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 
 - **GIVEN** the estimate for the new run exceeds the free space of `backup_dir`
 - **WHEN** the user runs `holo backup create --dry-run` and the rest of the preview succeeds
-- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, writes no run, and exits with 0
+- **THEN** holo prints the free space and the estimate, with no space left after the run. It warns `the run would fail: backup_dir has <free> free, and the new run needs about <estimate>`, lists no stop, upload or removal, writes no run, and exits with 0
 
 ### Requirement: Archive progress
 
