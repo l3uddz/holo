@@ -12,7 +12,7 @@ use tracing::warn;
 use crate::proc;
 use crate::signals::Interrupt;
 
-const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .HostConfig.NetworkMode}} {{json (index .Config.Labels \"holo.backup.stop\")}}";
+const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .HostConfig.NetworkMode}} {{json (index .Config.Labels \"holo.backup.stop\")}} {{json .HostConfig.AutoRemove}}";
 
 pub(crate) struct Containers(Vec<Container>);
 
@@ -37,7 +37,7 @@ enum Choice {
 }
 
 #[derive(Deserialize)]
-struct Container(String, String, Vec<Mount>, String, Option<String>);
+struct Container(String, String, Vec<Mount>, String, Option<String>, bool);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -112,6 +112,17 @@ impl Containers {
         }
         let providers = self.providers();
         add_dependents(&providers, &mut chosen);
+        if let Some(container) = chosen
+            .iter()
+            .map(|&i| &self.0[i])
+            .find(|container| container.5)
+        {
+            anyhow::bail!(
+                "container {} is removed when it stops (--rm), so holo cannot start it again; \
+                 wait until it ends or stop it, then run again",
+                container.name()
+            );
+        }
         Ok(Selection {
             stop: ordered(&self.0, &providers, &chosen)?,
             // A dependent of a stopped provider stops with it, label or not.
@@ -466,6 +477,7 @@ mod tests {
             }],
             "bridge".to_owned(),
             None,
+            false,
         );
 
         let choice = writer
@@ -489,7 +501,8 @@ mod tests {
                 "/writer",
                 [{"Type": "bind", "Source": data.join("alias/private/writer"), "RW": true}],
                 "bridge",
-                null
+                null,
+                false
             ]]))
             .unwrap(),
         );
@@ -505,6 +518,34 @@ mod tests {
 
         let ids: Vec<_> = selection.unwrap().stop.into_iter().map(|t| t.id).collect();
         assert_eq!(ids, ["abc"]);
+    }
+
+    #[test]
+    fn refuses_an_auto_remove_writer_or_namespace_dependent() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let app = data.join("db");
+        fs::create_dir(&app).unwrap();
+        for (writer, dependent, name) in [(true, false, "writer"), (false, true, "dependent")] {
+            let containers = Containers(
+                serde_json::from_value(serde_json::json!([
+                    ["aa", "/writer", [{"Type": "bind", "Source": &app, "RW": true}], "bridge", null, writer],
+                    ["bb", "/dependent", [], "container:aa", null, dependent]
+                ]))
+                .unwrap(),
+            );
+
+            let error = containers
+                .select(&app, &data, false, &mut BTreeSet::new())
+                .err()
+                .unwrap();
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("container {name} is removed when it stops (--rm)")),
+                "{error}"
+            );
+        }
     }
 
     #[test]

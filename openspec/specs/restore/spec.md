@@ -163,6 +163,16 @@ holo SHALL restore owners as recorded, except that when the target owner differs
 - **WHEN** the user restores an app
 - **THEN** every file keeps its recorded owner and holo notes no mapping
 
+### Requirement: Auto-remove containers during restore
+
+If any container selected to stop, including a namespace dependent, has Docker auto-remove (`--rm`) enabled, holo SHALL name it and fail after unpacking and before stopping a container or swapping folders. holo SHALL remove the unpacked copy. A dry run SHALL end with the same error.
+
+#### Scenario: Restore with a container that Docker removes on stop
+
+- **GIVEN** `job` runs with `--rm` and binds `/opt/plex/config`
+- **WHEN** the user runs `holo restore latest plex`
+- **THEN** holo unpacks the archive, names `job` in the error, removes the unpacked copy, and leaves `/opt/plex` and its containers alone
+
 ### Requirement: Old data kept aside
 
 holo SHALL keep the replaced folder as `<data_dir>/.<name>.replaced-<time>` and name it in a note. With `--discard-old`, holo SHALL delete it after the containers run again.
