@@ -146,7 +146,7 @@ exec zsh
 Then install the tools for every folder:
 
 ```sh
-mise use -g gh btop topgrade rclone
+mise use -g gh btop topgrade rclone zoxide fzf
 ```
 
 - `gh` is the GitHub CLI.
@@ -154,8 +154,23 @@ mise use -g gh btop topgrade rclone
 - `topgrade` updates the system packages and the tools in one run.
 - `rclone` uploads backups to a remote. See
   [Backup and restore](backup.md).
+- `zoxide` gives you the `z` command, which jumps to a folder that you
+  used before from a part of its name, such as `z media`.
+- `fzf` finds items in a list as you type. In zsh, `Ctrl+R` searches your
+  command history, and `Ctrl+T` finds a file.
 
 `mise ls --global` lists the tools and their versions.
+
+Turn on zoxide and fzf in zsh. Add the lines after the mise line in
+`~/.zshrc`, because mise puts both tools on your `PATH`:
+
+```sh
+cat >> ~/.zshrc <<'EOF'
+eval "$(zoxide init zsh)"
+source <(fzf --zsh)
+EOF
+exec zsh
+```
 
 ## Make /opt a btrfs filesystem
 
