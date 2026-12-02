@@ -4468,6 +4468,146 @@ fn missing_data_dir_or_empty_mount_point_preserves_the_earlier_run() {
 }
 
 #[test]
+fn missing_config_preserves_the_earlier_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let docker_log = fx.path("docker.log");
+    fs::remove_file(&docker_log).unwrap();
+    let config_dir = fx.path("config");
+    let config = config_dir.join("config.toml");
+    fs::rename(&config_dir, fx.path("offline-config")).unwrap();
+    let message = format!(
+        "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks; if its folder is on another filesystem, mount it; to put it back, run holo restore {FIRST_RUN} --config; if you removed it on purpose, run holo config set or holo stack add first, which writes a new one",
+        config.display()
+    );
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "the run would fail: {message}"
+        )))
+        .stderr(predicate::str::contains("stop container").not())
+        .stderr(predicate::str::contains("would upload").not())
+        .stderr(predicate::str::contains("would remove run").not());
+    assert!(!config_dir.exists());
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_DATA_DIR", fx.path("data"))
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(message));
+    assert!(!config_dir.exists());
+    assert!(!docker_log.exists());
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
+}
+
+#[test]
+fn missing_config_recovers_stopped_containers_before_refusing_the_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let config = fx.path("config/config.toml");
+    fs::remove_file(&config).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "the config file {} is missing, but run {FIRST_RUN} recorded registered stacks",
+            config.display()
+        )));
+    let log = fx.log();
+    assert!(log.lines().any(|line| line == "start aa"));
+    assert!(!log.contains("holo.helper=1"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert_eq!(fx.run(), earlier);
+}
+
+#[test]
+fn missing_config_recovers_stopped_containers_before_reading_backup_dir() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert!(fx.log().lines().any(|line| line == "start aa"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert!(backup_dir.is_file());
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn missing_config_with_unreadable_backup_dir_leaves_stopped_containers_in_dry_run() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    let journal = "app = 'alpha'\nids = ['aa']\n";
+    fx.write("config/backup-stopped", journal);
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert_eq!(
+        fs::read_to_string(fx.path("config/backup-stopped")).unwrap(),
+        journal
+    );
+    assert!(!fx.path("config/backup.lock").exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn existing_config_allows_backup_after_unregistering_the_last_stack() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    fx.holo().args(["stack", "rm", "media"]).assert().success();
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .assert()
+        .success();
+
+    let run = fx.run();
+    assert_ne!(run, earlier);
+    assert!(members(&run.join("holo.tar.zst")).contains(&PathBuf::from("config/config.toml")));
+    assert!(!run.join("apps/alpha.tar.zst").exists());
+}
+
+#[test]
 fn a_config_only_backup_succeeds_without_an_earlier_app_archive() {
     let fx = Fixture::new();
     fx.write("stack/alpha/compose.yml", "services: {}\n");

@@ -524,6 +524,17 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   filesystem that holds the data. If the data is gone for good, create the
   app folders again. `holo docker up` creates them for enabled services.
   The failed backup keeps the earlier run.
+- If the configuration file is missing and the newest healthy local run for
+  this host recorded registered stacks, holo stops the backup. It keeps the
+  earlier run. If the folder is on another filesystem, mount that filesystem.
+  To restore the file, run `holo restore <time> --config` with the time that
+  holo reports. If you removed it on purpose, use `holo config set` or
+  `holo stack add` to write a new file. Then run the backup again.
+  holo looks for that earlier run in the `backup_dir` and under the host
+  name that apply without the file. If you set `backup_dir` or `hostname`
+  only in the file, holo does not find the earlier run. It then writes a
+  new run in the default folder. To get the file back in that case, run
+  `holo restore <run folder> --config` with the path of the earlier run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.
@@ -533,10 +544,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   stopped. It reports any other error before it exits. After one signal,
   a manual command or a scheduled backup exits with 130.
   If something kills holo while it has containers stopped, the next backup
-  or restore starts them first. It notes
-  `recovering containers for <app>`. If Docker cannot start one, holo stops
-  and names the file `backup-stopped` next to the configuration file. Fix
-  the Docker error. Then run the command again.
+  or restore starts them first. A backup does this before it reads
+  `backup_dir`. holo notes `recovering containers for <app>`. If Docker
+  cannot start one, holo stops and names the file `backup-stopped` next to
+  the configuration file. Fix the Docker error. Then run the command again.
 - If a backup or restore fails because another command holds the backup lock,
   wait until that command finishes. Then try again.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with
