@@ -62,10 +62,9 @@ fn write_stack(
     prefix: &Path,
     info: &mut Archive,
 ) -> Result<()> {
-    let filter = |entry: &ignore::DirEntry| !generated(entry.file_name());
     let walker = ignore::WalkBuilder::new(root)
         .standard_filters(false)
-        .filter_entry(filter)
+        .filter_entry(keep_stack_entry)
         .sort_by_file_name(OsStr::cmp)
         .build();
     tar.follow_symlinks(false);
@@ -81,8 +80,11 @@ fn write_stack(
     Ok(())
 }
 
-fn generated(name: &OsStr) -> bool {
-    name.to_str().is_some_and(|name| {
+fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
+    if entry.depth() != 1 || entry.file_type().is_some_and(|kind| kind.is_dir()) {
+        return true;
+    }
+    !entry.file_name().to_str().is_some_and(|name| {
         let name = name.strip_prefix('.').unwrap_or(name);
         name.starts_with("compose.auto")
             && Path::new(name).extension().is_some_and(|ext| ext == "yml")
@@ -394,7 +396,9 @@ fn stage_config(input: &ConfigInput<'_>) -> Result<Destinations> {
         "HOLO_UID" | "HOLO_GID" => None,
         _ => std::env::var(key).ok(),
     })
-    .map_err(|_| anyhow::anyhow!("archived config.toml or env.toml is invalid"))?;
+    .map_err(|err| {
+        anyhow::anyhow!("the archived config.toml or env.toml is not valid for this holo: {err:#}")
+    })?;
     let stacks = paths_for_stacks(&parsed, input.manifest)?;
     let data = manifest::existing_prefix(&parsed.data_dir())?;
     let mut writes = plan_preferences(input, &archived, &parsed, &stacks)?;
@@ -850,7 +854,7 @@ fn apply_directory_modes(root: &Path, modes: &DirectoryModes) -> Result<()> {
 fn stack_walk(root: &Path) -> ignore::Walk {
     ignore::WalkBuilder::new(root)
         .standard_filters(false)
-        .filter_entry(|entry| entry.depth() == 0 || !generated(entry.file_name()))
+        .filter_entry(keep_stack_entry)
         .build()
 }
 
@@ -893,6 +897,101 @@ pub(crate) fn report_preferences(config: &Config) {
 mod tests {
     use super::*;
     use tar::EntryType;
+
+    #[test]
+    fn generated_names_are_excluded_only_for_non_directories_in_the_stack_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let stack = root.join("media");
+        let service = "compose.auto-reports.yml";
+        fs::create_dir_all(stack.join(service)).unwrap();
+        fs::create_dir_all(stack.join("web/conf")).unwrap();
+        let kept = [
+            ("compose.auto-reports.yml/compose.yml", "services: {}\n"),
+            ("web/conf/compose.auto.yml", "nested\n"),
+        ];
+        for (path, body) in kept {
+            fs::write(stack.join(path), body).unwrap();
+        }
+        let generated = [".compose.auto.yml", "compose.auto.labels.yml"];
+        for path in generated {
+            fs::write(stack.join(path), "generated\n").unwrap();
+        }
+        let file = root.join("config.toml");
+        fs::write(&file, format!("[stacks]\nmedia = '{}'\n", stack.display())).unwrap();
+        let config = Config::load_from(file, |_| None).unwrap();
+        let mut manifest = Manifest::new(&config, "0.10.0", "20260301T000000Z".to_owned()).unwrap();
+        let run = root.join("run");
+        fs::create_dir(&run).unwrap();
+        manifest.archives.push(write(&config, &run).unwrap());
+
+        let plan =
+            ConfigPlan::build(&config, &run, &manifest, Owner::current(&config), false).unwrap();
+        assert!(plan.services.contains(service));
+        let stack_write = plan
+            .writes
+            .iter()
+            .find(|write| write.target == stack)
+            .unwrap();
+        assert!(matches!(stack_write.action, Action::Skip));
+        let staged = stack_write.stage().unwrap();
+        for (path, body) in kept {
+            assert_eq!(fs::read_to_string(staged.path().join(path)).unwrap(), body);
+        }
+        assert_eq!(
+            generated.map(|path| stack_write.source.join(path).exists()),
+            [false, false]
+        );
+    }
+
+    #[test]
+    fn invalid_archived_preferences_report_the_key_or_line_without_the_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("live/config.toml"), |_| None).unwrap();
+        let time = "20260301T000000Z";
+        let manifest = Manifest::new(&config, "0.10.0", time.to_owned()).unwrap();
+        let staged = dir.path().join("staged");
+        fs::create_dir_all(staged.join("config")).unwrap();
+        let input = ConfigInput {
+            current: &config,
+            manifest: &manifest,
+            temp: &staged,
+            modes: &BTreeMap::new(),
+            skipped: &[],
+            owner: Owner::current(&config),
+            overwrite: false,
+            time,
+        };
+        for (file, text, expected, hidden) in [
+            (
+                "config.toml",
+                "public_domain = \"Example.com\"\n",
+                "public_domain must be in lower case",
+                "Example.com",
+            ),
+            (
+                "env.toml",
+                "OK = 'value'\nBROKEN = private-value\n",
+                "invalid TOML at line 2",
+                "private-value",
+            ),
+        ] {
+            let archived = staged.join("config").join(file);
+            fs::write(&archived, text).unwrap();
+            let Err(err) = stage_config(&input) else {
+                panic!("accepted invalid {file}");
+            };
+            let message = err.to_string();
+            assert!(
+                message.starts_with(
+                    "the archived config.toml or env.toml is not valid for this holo: "
+                )
+            );
+            assert!(message.contains(expected), "{message}");
+            assert!(!message.contains(hidden), "{message}");
+            fs::remove_file(archived).unwrap();
+        }
+    }
 
     #[test]
     fn invalid_config_members_leave_the_staging_parent_empty() {

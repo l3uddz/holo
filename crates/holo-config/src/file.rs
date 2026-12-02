@@ -153,7 +153,7 @@ fn render(contents: &Contents) -> Result<String> {
 /// # Errors
 ///
 /// Returns an error when none of those variables is set.
-pub fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
+pub(crate) fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
     let non_empty = |name: &str| {
         var(name)
             .filter(|value| !value.is_empty())

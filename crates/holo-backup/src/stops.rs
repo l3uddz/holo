@@ -160,8 +160,8 @@ impl Container {
             if !restore && !mount.writable {
                 continue;
             }
-            let source = crate::rules::bind_source(&mount.source, data)?;
-            if !restore && data.starts_with(source.as_ref()) {
+            let source = crate::rules::bind_source(&mount.source)?;
+            if !restore && data.starts_with(&source) {
                 broad.get_or_insert(source);
             } else {
                 affected |= source.starts_with(app);
@@ -446,6 +446,32 @@ impl Drop for Stopped<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stops_a_writer_with_a_linked_bind_into_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let app = data.join("db");
+        fs::create_dir(&app).unwrap();
+        let alias = data.join("alias");
+        std::os::unix::fs::symlink("db", &alias).unwrap();
+        let writer = Container(
+            "abc".to_owned(),
+            "db".to_owned(),
+            vec![Mount {
+                kind: "bind".to_owned(),
+                source: alias,
+                writable: true,
+            }],
+            "bridge".to_owned(),
+            None,
+        );
+
+        let choice = writer
+            .applies(&app, &data, false, &mut BTreeSet::new())
+            .unwrap();
+        assert!(matches!(choice, Choice::Stop));
+    }
 
     #[test]
     fn a_journal_without_names_shows_short_ids() {

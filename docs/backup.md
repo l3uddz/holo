@@ -89,7 +89,8 @@ folder of the configuration file.
 - `manifest.toml` lists the files, modes, hashes and failures.
 - `holo.tar.zst` holds the configuration, any key settings from `env.toml`,
   and every registered stack. It includes the local Compose overrides, and
-  leaves out the generated `.compose.auto*.yml` files and their former names.
+  leaves out the generated `.compose.auto*.yml` files and their former names
+  in the stack root.
   holo reports stack files that it cannot read in the manifest.
 - Each run holds a full copy of the apps that it covers.
 
@@ -470,7 +471,8 @@ then restores the app data.
 - If the containers use other IDs than your user, set the target `uid` and
   `gid` before you restore. Restore maps the recorded IDs to the target IDs,
   and keeps root and other owners.
-- Extended attributes store extra information about a file. Restore skips
+- Extended attributes store extra information about a file. Backup warns
+  and skips an attribute if its name contains `=` or a line feed. Restore skips
   those with names that start with `security.`, except `security.capability`.
   The target host can apply its own SELinux labels.
 

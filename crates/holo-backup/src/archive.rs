@@ -117,8 +117,16 @@ impl<W: Write> Writer<W> {
             Err(err) => return Err(err),
         };
         let entry = Entry { meta, ..entry };
+        for name in pax.skipped {
+            let name = name.escape_ascii();
+            self.warning(format_args!(
+                "attribute {name} of {} is not backed up: its name holds = or a line feed",
+                entry.path.display()
+            ));
+        }
         self.tar.append_pax_extensions(
-            pax.iter()
+            pax.records
+                .iter()
                 .map(|(key, value)| (key.as_str(), value.as_slice())),
         )?;
         let mut header = Header::new_gnu();
@@ -182,7 +190,10 @@ impl<W: Write> Writer<W> {
     }
 }
 
-type PaxFields = Vec<(String, Vec<u8>)>;
+struct PaxFields {
+    records: Vec<(String, Vec<u8>)>,
+    skipped: Vec<Vec<u8>>,
+}
 
 fn prepare(entry: &Entry) -> Result<(Metadata, Option<File>, Option<PathBuf>, PaxFields)> {
     let path = &entry.path;
@@ -383,11 +394,16 @@ fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
         names.truncate(count);
     }
     let atime = precise_time(meta.atime(), meta.atime_nsec());
-    let mut attrs = vec![
+    let mut records = vec![
         ("mtime".to_owned(), mtime.into_bytes()),
         ("atime".to_owned(), atime.into_bytes()),
     ];
+    let mut skipped = Vec::new();
     for name in names.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        if name.contains(&b'=') || name.contains(&b'\n') {
+            skipped.push(name.to_vec());
+            continue;
+        }
         let text = std::str::from_utf8(name).context("invalid attribute name")?;
         let size = rustix::fs::lgetxattr_query(path, text)?;
         let mut value = vec![0; size];
@@ -395,12 +411,12 @@ fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
         value.truncate(count);
         // The tar reader splits PAX records at line feeds.
         if value.contains(&b'\n') {
-            attrs.push((format!("{HEX_XATTR_PREFIX}{text}"), hex_bytes(&value)));
+            records.push((format!("{HEX_XATTR_PREFIX}{text}"), hex_bytes(&value)));
         } else {
-            attrs.push((format!("SCHILY.xattr.{text}"), value));
+            records.push((format!("SCHILY.xattr.{text}"), value));
         }
     }
-    Ok(attrs)
+    Ok(PaxFields { records, skipped })
 }
 
 fn hex_bytes(value: &[u8]) -> Vec<u8> {
@@ -538,6 +554,61 @@ mod tests {
             }
             _ => 0,
         }
+    }
+
+    #[test]
+    fn skips_attribute_names_that_break_pax_records() {
+        use crate::extract::{Owner, Remap, unpack};
+
+        let dir = tempdir().unwrap();
+        let app = dir.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let path = app.join("file");
+        fs::write(&path, b"sample").unwrap();
+        for name in ["user.a=b", "user.a\nb", "user.ok"] {
+            rustix::fs::lsetxattr(&path, name, b"value", XattrFlags::empty()).unwrap();
+        }
+        let mut bytes = Vec::new();
+        let stats = write(&app, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        assert_eq!(stats.warnings, 2);
+
+        let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
+        let mut entry = tar.entries().unwrap().nth(1).unwrap().unwrap();
+        assert_eq!(entry.path().unwrap(), Path::new("file"));
+        let attributes: Vec<_> = entry
+            .pax_extensions()
+            .unwrap()
+            .unwrap()
+            .map(|record| record.unwrap().key().unwrap().to_owned())
+            .filter(|key| key.starts_with("SCHILY.xattr.") || key.starts_with(HEX_XATTR_PREFIX))
+            .collect();
+        assert_eq!(attributes, ["SCHILY.xattr.user.ok"]);
+
+        let owner = Owner {
+            uid: rustix::process::geteuid().as_raw(),
+            gid: rustix::process::getegid().as_raw(),
+        };
+        let dest = dir.path().join("dest");
+        unpack(
+            bytes.as_slice(),
+            &dest,
+            Remap {
+                from: owner,
+                to: owner,
+            },
+        )
+        .unwrap();
+        let restored = dest.join("file");
+        let mut names = [0; 128];
+        let size = rustix::fs::llistxattr(&restored, names.as_mut_slice()).unwrap();
+        let user_names: Vec<_> = names[..size]
+            .split(|&byte| byte == 0)
+            .filter(|name| name.starts_with(b"user."))
+            .collect();
+        assert_eq!(user_names, [b"user.ok"]);
+        let mut value = [0; 16];
+        let size = rustix::fs::lgetxattr(&restored, "user.ok", value.as_mut_slice()).unwrap();
+        assert_eq!(&value[..size], b"value");
     }
 
     #[test]

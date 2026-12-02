@@ -109,6 +109,12 @@ Each `--email` SHALL be one address of the form `local@domain`. The local part S
 - **WHEN** the user runs `holo docker access dockflare --email 'a$b@example.com'`
 - **THEN** holo fails with an error that an `--email` is not a plain email address, and the error does not contain `a$b`
 
+#### Scenario: Command line the user enters
+
+- **GIVEN** the user starts `holo docker access dockflare --email me@example.com` from `holo tui`
+- **WHEN** holo shows the command before it runs it
+- **THEN** the command shows the address in clear, as a shell does, because the line the user enters is not a log (see terminal-ui)
+
 ### Requirement: Zone and account
 
 holo SHALL find the zone by its name: first the route's hostname, then each parent domain, down to a name of two labels. It SHALL use the first zone found. That zone SHALL be active, and SHALL be `public_domain` or one of its parents; a zone for the hostname itself SHALL be an error. The zone's account SHALL serve all later requests. holo SHALL log the zone's name and ID and the account ID. With no zone, holo SHALL fail and name `Zone: Zone: Read`.

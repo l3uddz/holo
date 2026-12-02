@@ -148,6 +148,12 @@ holo SHALL keep the replaced folder as `<data_dir>/.<name>.replaced-<time>` and 
 
 holo SHALL write the archived config file to the current config path and `env.toml` next to it, mode 0600, after it parses them as a config. It SHALL write each stack's files to its recorded path and restore the archived folder modes. When a stack was under the default `stacks_dir` of the backed-up host and the restored config sets no `stacks_dir`, holo SHALL put it under the current default `stacks_dir` and register that path.
 
+#### Scenario: Invalid archived config or environment file
+
+- **GIVEN** the archived `config.toml` or `env.toml` fails validation
+- **WHEN** holo checks the configuration before a restore
+- **THEN** holo fails with `the archived config.toml or env.toml is not valid for this holo: <cause>` and omits `env.toml` values from the error
+
 #### Scenario: New host with another home folder
 
 - **GIVEN** a run from a host where `HOME=/home/alice`, with the stack `media` at `/home/alice/holo/media` and no `stacks_dir` set, and a new host with `HOME=/home/bob` and no config file

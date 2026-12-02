@@ -22,7 +22,6 @@ use clap::{Args, Subcommand};
 use holo_config::Config;
 
 pub use crate::plugins::{is_plugin_name, plugin_path};
-pub use crate::release::Version;
 
 /// Arguments of `holo update`.
 #[derive(Debug, Args)]

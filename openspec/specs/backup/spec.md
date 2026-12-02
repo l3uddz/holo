@@ -143,7 +143,7 @@ If no selected app has a data folder and the newest healthy local run for this h
 
 ### Requirement: Config archive
 
-`holo.tar.zst` SHALL hold the config file, `env.toml` when it exists, and the files of every registered stack, including `.env`, `.holo-stack`, `.disabled` and `compose.local.yml`, and SHALL exclude the generated `.compose.auto*.yml` files and their former names `compose.auto*.yml`. holo SHALL write it first, as the user. holo SHALL skip a stack file that the user can't read with a warning that names it, and list it in the manifest.
+`holo.tar.zst` SHALL hold the config file, `env.toml` when it exists, and the files of every registered stack, including `.env`, `.holo-stack`, `.disabled` and `compose.local.yml`, and SHALL exclude the generated `.compose.auto*.yml` files and their former names `compose.auto*.yml` in the stack root. holo SHALL write it first, as the user. holo SHALL skip a stack file that the user can't read with a warning that names it, and list it in the manifest.
 
 #### Scenario: Unreadable stack file
 
@@ -229,7 +229,7 @@ When a snapshot is available and an app's folder is a mount point, contains a mo
 
 ### Requirement: Stop per app
 
-Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
+Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL resolve links in each writable bind source before comparing it with the app folder. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
 #### Scenario: Stop and start
 
@@ -386,7 +386,7 @@ holo SHALL archive and unpack app data in a container that runs holo's own binar
 
 ### Requirement: Archive contents
 
-An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL start with the app folder and keep owners, modes, exact times, extended attributes, ACLs, hard links and sparse files. holo SHALL skip sockets, warn for FIFOs and devices, and include mounted folders as empty members with a warning. It SHALL warn when entries change or disappear during reading, skip entries that disappear before their headers, and fail an app whose root disappears.
+An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL start with the app folder and keep owners, modes, exact times, extended attributes, ACLs, hard links and sparse files. holo SHALL warn and skip each attribute with `=` or a line feed in its name. It SHALL skip sockets, warn for FIFOs and devices, and archive mounted folders empty with a warning. It SHALL warn for changed or missing entries, skip entries missing before their headers, and fail if the app root disappears.
 
 #### Scenario: Readable without holo
 

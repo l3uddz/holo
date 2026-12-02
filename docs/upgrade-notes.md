@@ -14,7 +14,8 @@ your shell.
 
 - Write `public_domain` in lower case, for example `example.com`.
 - Use only digits `0` to `9` for `uid`, `gid`, and `docker_gid`. For example,
-  change `"+1000"` to `"1000"`.
+  change `"+1000"` to `"1000"`. holo also refuses `4294967295`, which Linux
+  reads as "leave the owner unchanged".
 - Replace an `autoheal_label` that starts with `holo.` with a label such as
   `autoheal`. holo reserves `holo.` for its own labels.
 

@@ -49,7 +49,9 @@ version, and then one of these:
 - `failed`: the check of the file failed. A stack that holo cannot scan
   shows as `<stack>  failed`.
 
-`--check` exits with 1 only for a `failed` line. It does not take `--force`.
+`--check` exits with 1 for a `failed` line. It also exits with 1 when holo
+cannot read its own latest release; then it prints the error and no table.
+It does not take `--force`.
 It compares the files with the templates of the holo that runs it. So after
 an update of holo, `holo update` can still rewrite files that `--check`
 showed as `up to date`.
