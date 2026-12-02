@@ -2,6 +2,7 @@
 
 mod apps;
 mod archive;
+mod combined;
 mod config_archive;
 mod extract;
 mod helper;
@@ -49,11 +50,14 @@ enum BackupCommand {
     /// List backup runs, newest first.
     Ls {
         /// List runs on the backup remote.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "all")]
         remote: bool,
         /// List the remote runs of this host.
         #[arg(long, requires = "remote")]
         host: Option<String>,
+        /// List local runs and the runs on the backup remote in one list.
+        #[arg(long)]
+        all: bool,
     },
     /// Upload missing runs and apply retention without writing a new run.
     Upload,
@@ -138,7 +142,10 @@ enum HelperCommand {
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
     match &args.command {
         BackupCommand::Create(args) => run::create(config, version, args),
-        BackupCommand::Ls { remote: true, host } => remote::ls(config, host.as_deref()),
+        BackupCommand::Ls { all: true, .. } => remote::ls_all(config),
+        BackupCommand::Ls {
+            remote: true, host, ..
+        } => remote::ls(config, host.as_deref()),
         BackupCommand::Ls { .. } => verify::ls(config),
         BackupCommand::Upload => remote::upload(config),
         BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),

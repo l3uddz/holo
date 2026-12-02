@@ -223,6 +223,25 @@ The remote list shows each run's size and marks it `uploaded` or
 `incomplete`. Its last line shows the total size on the remote. An incomplete remote run has no manifest. Use `--host`
 to list runs in another host's folder on the same remote.
 
+To see the local runs and the remote runs in one list, use `--all`:
+
+```sh
+holo backup ls --all
+```
+
+```text
+20261202T030000Z  local  complete  3 apps  1.7 GiB  snapshot
+20261201T030000Z  local+remote  complete  3 apps  1.6 GiB  snapshot
+20261130T030000Z  remote  uploaded  -  1.6 GiB  -
+total  3 runs  4.9 GiB
+```
+
+Each run gets one line. The word after the name says where the run is:
+`local`, `remote`, or `local+remote` for a run in both places. A run with a
+local copy shows the fields of `holo backup ls`. If the remote copy of such a
+run has no manifest, the place is `local+remote(incomplete)`. `--all` lists
+only this host, so you can't combine it with `--remote` or `--host`.
+
 During a long upload or download, rclone reports byte counts once a second.
 holo uses them to show progress.
 

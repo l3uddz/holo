@@ -14,10 +14,10 @@ use tracing::warn;
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::notify::Summary;
-use crate::overview::{RemoteRun as RunSummary, size};
+use crate::overview::{RemoteRun as RunSummary, configured_dir, local_listing, size};
 use crate::retention::{self, LocalRun, RemotePlan};
 use crate::signals::Interrupt;
-use crate::{rclone, run, verify};
+use crate::{combined, rclone, run, verify};
 
 type Files = BTreeMap<String, u64>;
 type Runs = BTreeMap<String, RemoteRun>;
@@ -89,6 +89,15 @@ impl<'a> Remote<'a> {
             total = total.saturating_add(run.bytes);
         }
         verify::write_total(&mut stdout, count, total)?;
+        Ok(ExitCode::SUCCESS)
+    }
+
+    fn print_all(&self, base: &Path) -> Result<ExitCode> {
+        let Some(runs) = self.checked_listing(self.runs())? else {
+            return Ok(ExitCode::FAILURE);
+        };
+        let local = local_listing(base)?.filter_map(verify::readable);
+        combined::write(&mut io::stdout().lock(), local, summaries(runs))?;
         Ok(ExitCode::SUCCESS)
     }
 
@@ -334,6 +343,14 @@ pub(crate) fn ls(config: &Config, host: Option<&str>) -> Result<ExitCode> {
     let interrupt = Interrupt::new(config)?;
     let remote = Remote::new(config, &host, &interrupt)?;
     interrupt.finish("backup ls", remote.print_runs())
+}
+
+pub(crate) fn ls_all(config: &Config) -> Result<ExitCode> {
+    let base = configured_dir(config)?;
+    let host = manifest::host_name(config)?;
+    let interrupt = Interrupt::new(config)?;
+    let remote = Remote::new(config, &host, &interrupt)?;
+    interrupt.finish("backup ls", remote.print_all(&base))
 }
 
 pub(crate) fn download(config: &Config, run: &str, host: Option<&str>) -> Result<ExitCode> {

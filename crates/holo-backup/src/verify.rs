@@ -11,7 +11,7 @@ use tracing::warn;
 use crate::extract::{self, Owner, Remap};
 use crate::manifest::{Archive, CONFIG_ARCHIVE, Kind, Manifest, Status, is_timestamp};
 use crate::overview::{
-    LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
+    LocalRun, LocalRunState, configured_dir, is_partial, local_listing, run_folders, size,
 };
 use crate::{config_archive, helper, walk};
 
@@ -20,30 +20,39 @@ pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
     let mut stdout = io::stdout().lock();
     let mut total = 0_u64;
     let mut count = 0;
-    for run in local_listing(&base)? {
-        if let LocalRunState::Unreadable(err) = &run.state {
-            warn!("{err:#}; the list leaves it out");
-            continue;
-        }
-        let modes = if run.modes.is_empty() {
-            "-"
-        } else {
-            &run.modes
-        };
-        let noun = if run.apps == 1 { "app" } else { "apps" };
-        writeln!(
-            stdout,
-            "{}  {}  {} {noun}  {}  {modes}",
-            run.name,
-            run.state,
-            run.apps,
-            size(run.bytes)
-        )?;
+    for run in local_listing(&base)?.filter_map(readable) {
+        writeln!(stdout, "{}  {}", run.name, local_fields(&run))?;
         total = total.saturating_add(run.bytes);
         count += 1;
     }
     write_total(&mut stdout, count, total)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Keeps a run whose manifest could be read, and warns about any other.
+pub(crate) fn readable(run: LocalRun) -> Option<LocalRun> {
+    if let LocalRunState::Unreadable(err) = &run.state {
+        warn!("{err:#}; the list leaves it out");
+        return None;
+    }
+    Some(run)
+}
+
+/// The fields after the name on a line of `holo backup ls`: state, app
+/// count, size and modes.
+pub(crate) fn local_fields(run: &LocalRun) -> String {
+    let modes = if run.modes.is_empty() {
+        "-"
+    } else {
+        &run.modes
+    };
+    let noun = if run.apps == 1 { "app" } else { "apps" };
+    format!(
+        "{}  {} {noun}  {}  {modes}",
+        run.state,
+        run.apps,
+        size(run.bytes)
+    )
 }
 
 /// Writes the closing line of a run list: the number of runs and their

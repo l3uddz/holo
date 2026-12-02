@@ -2763,11 +2763,73 @@ fn remote_listing_shows_presence_and_size_of_runs_for_the_selected_host() {
 }
 
 #[test]
+fn combined_listing_shows_each_run_once_with_its_places() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.seed_run(SECOND_RUN);
+    fx.write(
+        &format!("remote/servers/host/{SECOND_RUN}/manifest.toml"),
+        "marker",
+    );
+    fx.seed_run(THIRD_RUN);
+    let output = fx
+        .remote()
+        .args(["backup", "ls", "--all"])
+        .output()
+        .unwrap();
+    output.clone().assert().success();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines: Vec<_> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "{stdout}");
+    for (line, expected) in lines.iter().zip([
+        format!("{THIRD_RUN}  local  complete  1 app  "),
+        format!("{SECOND_RUN}  local+remote  complete  1 app  "),
+        format!("{FIRST_RUN}  remote  uploaded  -  "),
+    ]) {
+        assert!(line.starts_with(&expected), "{line}");
+    }
+    assert!(lines[2].ends_with("  -"), "{}", lines[2]);
+    assert!(lines[3].starts_with("total  3 runs  "), "{}", lines[3]);
+}
+
+#[test]
+fn combined_listing_fails_without_output_when_the_remote_cannot_be_listed() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fs::create_dir_all(fx.path("remote/servers")).unwrap();
+    fx.remote()
+        .args(["backup", "ls", "--all"])
+        .env("FAKE_RCLONE_UNREADABLE", "1")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("cannot list backup remote"));
+}
+
+#[test]
+fn combined_listing_rejects_remote_and_host() {
+    let fx = Fixture::with_rclone();
+    for args in [
+        &["backup", "ls", "--all", "--remote"][..],
+        &["backup", "ls", "--all", "--remote", "--host", "old"][..],
+    ] {
+        fx.remote()
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("cannot be used with"));
+    }
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
 fn remote_commands_require_backup_remote() {
     let fx = Fixture::with_rclone();
     for args in [
         &["backup", "upload"][..],
         &["backup", "ls", "--remote"][..],
+        &["backup", "ls", "--all"][..],
         &["backup", "download", "latest"][..],
     ] {
         fx.holo()
