@@ -235,10 +235,16 @@ For notifications, holo SHALL send the token and the user key only in the body o
 
 ### Requirement: Test notification
 
-When `backup_notify` is set, `holo backup schedule daily` and `weekly` SHALL send a test message after they install the timer. When the test fails, holo SHALL warn with the reason, and the schedule SHALL stay installed.
+When `backup_notify` is set, `holo backup schedule daily` and `weekly` SHALL send a test message after they install the timer. When the test succeeds, holo SHALL say that it sent the test notification. When the test fails, holo SHALL warn with the reason, and the schedule SHALL stay installed.
 
 #### Scenario: Wrong token
 
 - **GIVEN** `backup_notify` is `pushover` and `PUSHOVER_APP_TOKEN` is wrong
 - **WHEN** the user runs `holo backup schedule daily`
 - **THEN** the timer is installed, holo warns that the test notification failed, and exits with 0
+
+#### Scenario: Test sent
+
+- **GIVEN** `backup_notify` is `pushover` and the credentials are right
+- **WHEN** the user runs `holo backup schedule daily`
+- **THEN** the timer is installed, holo says that it sent a Pushover test notification, and exits with 0

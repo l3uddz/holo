@@ -303,7 +303,8 @@ holo backup schedule daily
 ```
 
 If you use a weekly schedule, run `holo backup schedule weekly` with your
-usual day and time. When holo installs the timer, it sends a test message.
+usual day and time. When holo installs the timer, it sends a test message
+and says `sent a Pushover test notification`.
 Use `holo backup schedule show` to see `notify: pushover`.
 
 Like other `holo env` variables, the credentials sit in `env.toml`, go into

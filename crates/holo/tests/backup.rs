@@ -5796,16 +5796,22 @@ mod notifications {
                 .unwrap();
             no_secrets(&output);
             let diagnostic = String::from_utf8_lossy(&output.stderr);
-            if let Some(reason) = reason {
-                assert!(
-                    diagnostic.contains(&format!(
-                        "could not send the Pushover test notification: {reason}"
-                    )),
-                    "{diagnostic}"
-                );
-            } else {
-                assert!(!diagnostic.contains("could not send"), "{diagnostic}");
-            }
+            let (expected, unexpected) = reason.map_or_else(
+                || {
+                    (
+                        "sent a Pushover test notification".to_owned(),
+                        "could not send",
+                    )
+                },
+                |reason| {
+                    (
+                        format!("could not send the Pushover test notification: {reason}"),
+                        "sent a Pushover test",
+                    )
+                },
+            );
+            assert!(diagnostic.contains(&expected), "{diagnostic}");
+            assert!(!diagnostic.contains(unexpected), "{diagnostic}");
             output.assert().success();
             let messages = server.received(1);
             assert_eq!(
