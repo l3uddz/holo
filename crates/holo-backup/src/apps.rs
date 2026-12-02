@@ -27,6 +27,11 @@ pub(crate) struct Plan {
     addressed: bool,
 }
 
+pub(crate) struct Resolved {
+    pub apps: Vec<App>,
+    pub missing: Vec<String>,
+}
+
 impl Plan {
     pub(crate) fn load(
         config: &Config,
@@ -46,17 +51,24 @@ impl Plan {
         })
     }
 
-    pub(crate) fn resolve(mut self, config: &Config, manifest: &mut Manifest) -> Result<Vec<App>> {
+    pub(crate) fn resolve(mut self, config: &Config, manifest: &mut Manifest) -> Result<Resolved> {
         coverage(config, &self.data, &mut self.apps, manifest)?;
-        let mut planned = Vec::new();
+        let mut apps = Vec::new();
+        let mut missing = Vec::new();
         for mut app in self.apps {
-            if !selected(&app, self.addressed) || !has_data(&app, manifest) {
+            if !selected(&app, self.addressed) {
                 continue;
             }
-            app.rules.exclude.extend_from_slice(&self.cli.exclude);
-            planned.push(app);
+            match has_data(&app, manifest) {
+                DataFolder::Present => {
+                    app.rules.exclude.extend_from_slice(&self.cli.exclude);
+                    apps.push(app);
+                }
+                DataFolder::Missing => missing.push(app.name),
+                DataFolder::Failed => {}
+            }
         }
-        Ok(planned)
+        Ok(Resolved { apps, missing })
     }
 }
 
@@ -110,10 +122,16 @@ fn selected(app: &App, addressed: bool) -> bool {
     }
 }
 
-fn has_data(app: &App, manifest: &mut Manifest) -> bool {
+enum DataFolder {
+    Present,
+    Missing,
+    Failed,
+}
+
+fn has_data(app: &App, manifest: &mut Manifest) -> DataFolder {
     let path = &app.source;
     let error = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_dir() => return true,
+        Ok(meta) if meta.is_dir() => return DataFolder::Present,
         Ok(meta) if meta.is_symlink() => {
             format!(
                 "{} is a link; holo backs up only real folders in data_dir",
@@ -123,7 +141,7 @@ fn has_data(app: &App, manifest: &mut Manifest) -> bool {
         Ok(_) => format!("{} is not a data folder", path.display()),
         Err(err) if err.kind() == ErrorKind::NotFound => {
             note!("{} has no data folder", app.name);
-            return false;
+            return DataFolder::Missing;
         }
         Err(err) => format!("inspect {}: {err}", path.display()),
     };
@@ -138,7 +156,7 @@ fn has_data(app: &App, manifest: &mut Manifest) -> bool {
     archive.error = Some(error);
     archive.failure_stage = Some("data folder");
     manifest.archives.push(archive);
-    false
+    DataFolder::Failed
 }
 
 fn registered(config: &Config, data: &Path) -> Result<BTreeMap<String, App>> {

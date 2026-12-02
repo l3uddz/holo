@@ -83,13 +83,19 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`.
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml`. holo skips `lost+found`.
 
 #### Scenario: Registered stack is unavailable
 
 - **GIVEN** a registered stack's filesystem is missing and its folder is empty
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo reports that the folder is not a stack and preserves earlier runs
+
+#### Scenario: Folder in a stack is unreadable
+
+- **GIVEN** holo cannot enter a folder directly inside a registered stack
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo reports `cannot check the services of stack folder <root>` and the error reading `compose.yml`, exits with 1, and preserves earlier runs
 
 ### Requirement: App data
 
@@ -106,6 +112,34 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 - **GIVEN** a service whose Compose file mounts the named volume `cache`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo warns that the volume `cache` is not backed up, and finishes the run
+
+### Requirement: Preserve earlier app data when all selected app folders are missing
+
+If no selected app has a data folder and the newest healthy local run for this host holds an archive for a selected app with a missing folder, holo SHALL fail before checking free space, writing a run or applying retention. A dry run SHALL warn and exit with 0. A folder recreated at an empty mount point counts as present.
+
+#### Scenario: Data filesystem is unavailable
+
+- **GIVEN** the newest healthy local run for this host holds an archive for `plex`, and `data_dir` is missing or empty
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo reports that no app has a data folder and names the earlier run, exits with 1, and preserves earlier runs
+
+#### Scenario: Missing data in a dry run
+
+- **GIVEN** the newest healthy local run for this host holds an archive for `plex`, and no selected app has a data folder
+- **WHEN** the user runs `holo backup create plex --dry-run`
+- **THEN** holo warns `the run would fail` and names the earlier run, lists no stop, upload or removal, and exits with 0
+
+#### Scenario: First run or earlier run with only configuration
+
+- **GIVEN** no selected app has a data folder, and this host has no earlier healthy local run or its newest healthy local run holds only configuration
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo writes a healthy run with only the config archive
+
+#### Scenario: One of two app folders is missing
+
+- **GIVEN** the newest healthy local run for this host holds archives of `plex` and `caddy`, and only `caddy` still has a data folder
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo notes that `plex` has no data folder and writes a healthy run with the config and `caddy` archives
 
 ### Requirement: Config archive
 
@@ -639,7 +673,7 @@ On a terminal, holo SHALL update one line for the oldest running step at most fi
 
 ### Requirement: Space check before a backup
 
-Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run in `backup_dir`: the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
+Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run for this host in `backup_dir`: the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
 
 #### Scenario: Disk too small
 
@@ -661,7 +695,7 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 
 ### Requirement: Archive progress
 
-While holo archives an app, the progress line SHALL count the compressed bytes that holo has written. Its total SHALL be an estimate: the size of that app's complete archive in the newest healthy run in `backup_dir`. Without such a run, the line SHALL show the bytes done and the speed only.
+While holo archives an app, the progress line SHALL count the compressed bytes that holo has written. Its total SHALL be an estimate: the size of that app's complete archive in the newest healthy run for this host in `backup_dir`. Without such a run, the line SHALL show the bytes done and the speed only.
 
 #### Scenario: First backup of an app
 

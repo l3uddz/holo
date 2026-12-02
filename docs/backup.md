@@ -57,7 +57,8 @@ left once its speed covers at least three seconds and at least one whole
 second remains.
 
 While holo archives an app, it counts the compressed bytes it writes.
-The size of that app's archive in the newest healthy run gives an estimate.
+The size of that app's archive in the newest healthy run for this host gives
+an estimate.
 A `~` marks this estimate, as in `12.4 GiB of ~38.2 GiB`. Once the bytes
 written pass the estimate, holo shows the bytes written and the speed.
 
@@ -120,7 +121,7 @@ holo removes the old run only after the new run is complete. So
 `backup_dir` needs room for two runs while a backup runs.
 
 Before holo writes a run or stops any containers, it checks the free space
-in `backup_dir`. It uses the newest healthy run to estimate the space for
+in `backup_dir`. It uses this host's newest healthy run to estimate the space for
 `holo.tar.zst` and any selected app archives in that run. If holo has no
 earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
@@ -505,6 +506,13 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.
+- If holo reports `cannot check the services of stack folder`, give the user
+  that runs holo access to each folder in the stack, or move the unreadable
+  folder out of the stack.
+- If holo reports `no app has a data folder in data_dir`, mount the
+  filesystem that holds the data. If the data is gone for good, create the
+  app folders again. `holo docker up` creates them for enabled services.
+  The failed backup keeps the earlier run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.

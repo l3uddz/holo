@@ -10,7 +10,7 @@ use holo_log::{Total, detail, done, note, step};
 use tracing::warn;
 
 use crate::CreateArgs;
-use crate::apps::{App, Plan};
+use crate::apps::{App, Plan, Resolved};
 use crate::config_archive;
 use crate::helper::{self, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
@@ -172,12 +172,12 @@ impl ArchiveRun<'_> {
         mut notification: Option<&mut Notification>,
     ) -> Result<(Manifest, bool)> {
         let mut manifest = Manifest::new(self.config, version, manifest::now()?)?;
-        let apps = plan.resolve(self.config, &mut manifest)?;
+        let resolved = plan.resolve(self.config, &mut manifest)?;
         self.interrupt.check()?;
         if let Some(notification) = notification.as_deref_mut() {
-            notification.start(&manifest.time, &apps);
+            notification.start(&manifest.time, &resolved.apps);
         }
-        let outcome = self.archive(&apps, &mut manifest);
+        let outcome = self.archive(&resolved, &mut manifest);
         if let Some(notification) = notification {
             let summary = &mut notification.summary;
             summary.record_archives(&manifest.archives);
@@ -190,9 +190,11 @@ impl ArchiveRun<'_> {
         Ok((manifest, outcome?))
     }
 
-    fn archive(&self, apps: &[App], manifest: &mut Manifest) -> Result<bool> {
+    fn archive(&self, resolved: &Resolved, manifest: &mut Manifest) -> Result<bool> {
         self.interrupt.check()?;
-        let estimate = Estimate::read(self.base)?;
+        let estimate = Estimate::read(self.base, &manifest.host)?;
+        estimate.check_app_data(resolved, &manifest.data_dir)?;
+        let apps = &resolved.apps;
         check_free_space(self.config, self.base, estimate.run_size(apps))?;
         self.interrupt.check()?;
         manifest::create_backup_dir(self.base)?;
@@ -584,8 +586,13 @@ fn preview(
     live: bool,
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
-    let apps = plan.resolve(config, &mut manifest)?;
-    let estimate = Estimate::read(base)?;
+    let resolved = plan.resolve(config, &mut manifest)?;
+    let estimate = Estimate::read(base, &manifest.host)?;
+    if let Err(err) = estimate.check_app_data(&resolved, &manifest.data_dir) {
+        warn!("the run would fail: {err}");
+        return Ok(ExitCode::SUCCESS);
+    }
+    let apps = resolved.apps;
     if preview_space(config, base, estimate.run_size(&apps))? {
         return Ok(preview_status(&manifest));
     }
@@ -650,27 +657,32 @@ fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Resul
 
 #[derive(Default)]
 struct Estimate {
+    run: Option<String>,
     config: Option<u64>,
     apps: BTreeMap<String, u64>,
 }
 
 impl Estimate {
-    fn read(base: &Path) -> Result<Self> {
-        for (_, dir) in run_folders(base)? {
+    fn read(base: &Path, host: &str) -> Result<Self> {
+        for (name, dir) in run_folders(base)? {
             if is_partial(&dir) {
                 continue;
             }
             if let Ok(manifest) = Manifest::read(&dir)
+                && manifest.host == host
                 && manifest.healthy()
             {
-                return Ok(Self::from_manifest(manifest));
+                return Ok(Self::from_manifest(name, manifest));
             }
         }
         Ok(Self::default())
     }
 
-    fn from_manifest(manifest: Manifest) -> Self {
-        let mut estimate = Self::default();
+    fn from_manifest(name: String, manifest: Manifest) -> Self {
+        let mut estimate = Self {
+            run: Some(name),
+            ..Self::default()
+        };
         for archive in manifest.archives {
             match archive.kind {
                 Kind::Config => estimate.config = Some(archive.size),
@@ -680,6 +692,22 @@ impl Estimate {
             }
         }
         estimate
+    }
+
+    fn check_app_data(&self, resolved: &Resolved, data: &Path) -> Result<()> {
+        if let Some(time) = &self.run
+            && resolved.apps.is_empty()
+            && resolved
+                .missing
+                .iter()
+                .any(|name| self.apps.contains_key(name))
+        {
+            anyhow::bail!(
+                "no app has a data folder in data_dir {}, but run {time} holds app data; if data_dir is on another filesystem, mount it; if the data is gone for good, create the app folders again (holo docker up does it for enabled services)",
+                data.display()
+            );
+        }
+        Ok(())
     }
 
     fn run_size(&self, apps: &[App]) -> Option<u64> {

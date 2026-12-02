@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use serde_json::Value;
 
@@ -15,8 +15,6 @@ use crate::stack::Stack;
 pub struct StackView {
     /// Registered stack name.
     pub name: String,
-    /// Registered stack directory.
-    pub root: PathBuf,
     /// Service directories, including disabled ones.
     pub services: Vec<ServiceView>,
     /// The subset of Compose used by backup.
@@ -57,16 +55,20 @@ pub struct Bind {
 ///
 /// Returns an error if the stack or its services cannot be read.
 pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
-    Stack::open(root)?.services().map(|services| {
-        services
-            .iter()
-            .map(|service| ServiceView {
-                name: service.name().to_owned(),
-                dir: service.dir().to_path_buf(),
-                enabled: service.is_enabled(),
-            })
-            .collect()
-    })
+    let services = Stack::open(root)?.services_strictly().with_context(|| {
+        format!(
+            "cannot check the services of stack folder {}; make every folder in it readable for holo, or move the folder out of the stack",
+            root.display()
+        )
+    })?;
+    Ok(services
+        .iter()
+        .map(|service| ServiceView {
+            name: service.name().to_owned(),
+            dir: service.dir().to_path_buf(),
+            enabled: service.is_enabled(),
+        })
+        .collect())
 }
 
 /// Resolves each registered stack quietly, without changing its generated
@@ -92,7 +94,6 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
                 });
             Ok(StackView {
                 name: name.clone(),
-                root: root.clone(),
                 services,
                 compose,
             })
