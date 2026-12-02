@@ -69,7 +69,7 @@ impl Origin {
 
 /// Whether `host` is a loopback name that a test server may use.
 #[must_use]
-pub fn is_loopback(host: &str) -> bool {
+fn is_loopback(host: &str) -> bool {
     host == "127.0.0.1" || host.eq_ignore_ascii_case("localhost")
 }
 

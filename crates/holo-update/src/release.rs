@@ -29,7 +29,7 @@ const BINARY_LIMIT: u64 = 128 * 1024 * 1024;
 
 /// A version as `MAJOR.MINOR.PATCH`, ordered by number.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub struct Version {
+pub(crate) struct Version {
     major: u64,
     minor: u64,
     patch: u64,
@@ -38,7 +38,7 @@ pub struct Version {
 impl Version {
     /// Parses a bare `MAJOR.MINOR.PATCH`, such as an installed version.
     #[must_use]
-    pub fn parse(text: &str) -> Option<Self> {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split('.').map(number);
         let version = Self {
             major: parts.next()??,
@@ -50,7 +50,7 @@ impl Version {
 
     /// Parses a release tag: `v` followed by `MAJOR.MINOR.PATCH`.
     #[must_use]
-    pub fn from_tag(tag: &str) -> Option<Self> {
+    pub(crate) fn from_tag(tag: &str) -> Option<Self> {
         tag.strip_prefix('v').and_then(Self::parse)
     }
 }
