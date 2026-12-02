@@ -236,8 +236,8 @@ impl RunPlace {
 }
 
 fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
-    let mut rows: BTreeMap<_, _> = local
-        .unwrap_or_default()
+    let local_runs = local.unwrap_or_default();
+    let mut rows: BTreeMap<_, _> = local_runs
         .iter()
         .map(|run| (&run.name, RunRow::local(run)))
         .collect();
@@ -248,9 +248,23 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
                     row.place = RunPlace::Both;
                 }
             })
-            .or_insert_with(|| RunRow::remote(run, local.is_some()));
+            .or_insert_with(|| {
+                let mut row = RunRow::remote(run, local.is_some());
+                if row.download.is_ok() && has_partial_copy(local_runs, &run.name) {
+                    row.download = Err("An unfinished copy is in backup_dir. Remove it first.");
+                }
+                row
+            });
     }
     rows.into_values().rev().collect()
+}
+
+/// Whether `backup_dir` holds `<name>.partial`, which `holo backup download`
+/// refuses to replace.
+fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
+    local
+        .iter()
+        .any(|run| run.name.strip_suffix(".partial") == Some(name))
 }
 
 #[cfg(test)]
@@ -278,6 +292,34 @@ mod tests {
             location: "example:backups/host".into(),
             runs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_partial_copy_blocks_the_download_of_its_run() {
+        let local = [LocalRun {
+            name: "20261201T030000Z.partial".into(),
+            state: LocalRunState::Incomplete,
+            apps: 0,
+            bytes: 10,
+            modes: String::new(),
+        }];
+        let remote = ["20261201T030000Z", "20261202T030000Z"].map(|name| RemoteRun {
+            name: name.into(),
+            uploaded: true,
+            bytes: 10,
+        });
+        let rows = merge(Some(&local), &remote);
+        let download = |name: &str| {
+            rows.iter()
+                .find(|row| row.name == name)
+                .map(|row| row.download)
+                .unwrap()
+        };
+        assert_eq!(
+            download("20261201T030000Z"),
+            Err("An unfinished copy is in backup_dir. Remove it first.")
+        );
+        assert_eq!(download("20261202T030000Z"), Ok(()));
     }
 
     #[test]
