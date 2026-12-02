@@ -117,7 +117,7 @@ fn reports_a_sparse_image_at_the_top_of_the_filesystem() {
          data        2.0 GiB used of 7.0 GiB allocated\n\
          metadata    5.0 MiB used of 1.0 GiB allocated\n\
          reclaim     off\n\
-         verdict     5.0 GiB of data chunks is unused; a balance can return it\n",
+         verdict     no balance needed\n",
         opt = opt.display(),
         image = image.display(),
     ));
@@ -195,4 +195,17 @@ fn a_missing_data_dir_fails() {
             "data_dir {} does not exist",
             missing.display()
         )));
+}
+
+#[test]
+fn low_unallocated_space_with_unused_chunks_suggests_a_balance() {
+    let host = Host::new();
+    host.write("devices/loop0/size", &(20 * GIB / 512).to_string());
+    host.space("data", 16 * GIB, 10 * GIB, 16 * GIB);
+    host.status(&host.path("opt"))
+        .success()
+        .stdout(predicate::str::contains("size        20.0 GiB, 2.0 GiB unallocated\n"))
+        .stdout(predicate::str::ends_with(
+            "verdict     unallocated space is low; a balance can return 6.0 GiB of unused data chunks\n",
+        ));
 }

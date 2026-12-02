@@ -224,7 +224,10 @@ fn write(report: &Report, out: &mut impl Write) -> io::Result<()> {
     if let Some(operation) = &report.operation {
         lines.push(("operation", format!("{operation} running")));
     }
-    lines.push(("verdict", verdict(report.data)));
+    lines.push((
+        "verdict",
+        verdict(report.size, unallocated(report), report.data),
+    ));
     let width = lines
         .iter()
         .map(|(label, _)| label.len())
@@ -272,14 +275,19 @@ fn image_line(image: &Image) -> String {
     }
 }
 
-fn size_line(report: &Report) -> String {
+/// The space that no chunk uses, counting DUP chunks twice.
+fn unallocated(report: &Report) -> u64 {
     let chunks = [report.data, report.metadata, report.system]
         .iter()
         .fold(0_u64, |sum, space| sum.saturating_add(space.on_devices));
+    report.size.saturating_sub(chunks)
+}
+
+fn size_line(report: &Report) -> String {
     format!(
         "{}, {} unallocated",
         size(report.size),
-        size(report.size.saturating_sub(chunks))
+        size(unallocated(report))
     )
 }
 
@@ -305,18 +313,21 @@ fn reclaim_line(reclaim: Reclaim) -> String {
     }
 }
 
-/// Whether a balance would return unused space in data chunks: at least
-/// 1 GiB of it, with data using under 75 % of its chunks.
-fn verdict(data: Space) -> String {
+/// Whether a balance would help: only when unallocated space is below
+/// 10 % of the size, since unused space in chunks costs no disk space once
+/// it is trimmed, and only with at least 1 GiB of unused data chunks.
+fn verdict(size_bytes: u64, unallocated: u64, data: Space) -> String {
     let slack = data.allocated.saturating_sub(data.used);
-    let sparse = u128::from(data.used) * 4 < u128::from(data.allocated) * 3;
-    if slack >= GIB && sparse {
+    let low = u128::from(unallocated) * 10 < u128::from(size_bytes);
+    if !low {
+        "no balance needed".to_owned()
+    } else if slack >= GIB {
         format!(
-            "{} of data chunks is unused; a balance can return it",
+            "unallocated space is low; a balance can return {} of unused data chunks",
             size(slack)
         )
     } else {
-        "no balance needed".to_owned()
+        "the filesystem is nearly full; a balance would not help".to_owned()
     }
 }
 
@@ -333,16 +344,25 @@ mod tests {
     }
 
     #[test]
-    fn verdict_needs_a_gib_of_slack_in_mostly_empty_chunks() {
+    fn verdict_needs_low_space_and_a_gib_of_unused_chunks() {
         assert_eq!(
-            verdict(data(7 * GIB, 2 * GIB)),
-            "5.0 GiB of data chunks is unused; a balance can return it"
+            verdict(20 * GIB, GIB, data(16 * GIB, 10 * GIB)),
+            "unallocated space is low; a balance can return 6.0 GiB of unused data chunks"
         );
-        assert_eq!(verdict(data(7 * GIB, 13 * GIB / 2)), "no balance needed");
-        // Under 75 % used, but less than 1 GiB to gain.
-        assert_eq!(verdict(data(GIB, GIB / 4)), "no balance needed");
-        // 1 GiB of slack, but chunks 80 % full.
-        assert_eq!(verdict(data(5 * GIB, 4 * GIB)), "no balance needed");
+        assert_eq!(
+            verdict(20 * GIB, GIB, data(16 * GIB, 31 * GIB / 2)),
+            "the filesystem is nearly full; a balance would not help"
+        );
+        // Plenty of unallocated space: unused chunks cost nothing once trimmed.
+        assert_eq!(
+            verdict(256 * GIB, 247 * GIB, data(7 * GIB, 2 * GIB)),
+            "no balance needed"
+        );
+        // Exactly 10 % unallocated is not low.
+        assert_eq!(
+            verdict(20 * GIB, 2 * GIB, data(16 * GIB, 10 * GIB)),
+            "no balance needed"
+        );
     }
 
     #[test]
