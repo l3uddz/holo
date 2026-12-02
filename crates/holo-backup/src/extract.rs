@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{
     self as at, AtFlags, CWD, Gid, Mode, RenameFlags, Timespec, Timestamps, Uid, XattrFlags,
 };
+use rustix::io::Errno;
 use tar::{Entry, EntryType};
 
 use crate::archive::HEX_XATTR_PREFIX;
@@ -72,13 +73,29 @@ struct Metadata {
 
 pub(crate) fn unpack(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
     crate::manifest::private_dir(dest)?;
-    let result = unpack_members(input, dest, remap);
-    result.map_err(|err| match remove(dest) {
+    let extraction = clear_inherited_acl(dest).and_then(|()| unpack_members(input, dest, remap));
+    extraction.map_err(|err| match remove(dest) {
         Ok(()) => err,
         Err(cleanup) => err.context(format!(
             "could not clean up the failed extraction: {cleanup:#}"
         )),
     })
+}
+
+fn clear_inherited_acl(dest: &Path) -> Result<()> {
+    for name in ["system.posix_acl_access", "system.posix_acl_default"] {
+        match at::lremovexattr(dest, name) {
+            Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => (),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("clear the inherited ACL of {}", dest.display()));
+            }
+        }
+    }
+    // A default ACL can mask the owner's mode bits at mkdir. Removing the
+    // inherited ACL leaves those bits masked, so set the private mode again.
+    at::chmodat(CWD, dest, Mode::RWXU, AtFlags::empty())
+        .with_context(|| format!("set private permissions on {}", dest.display()))
 }
 
 fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
@@ -800,6 +817,68 @@ mod tests {
         )
         .unwrap();
         assert_eq!(&restored_acl[..len], acl);
+    }
+
+    #[test]
+    fn restore_keeps_recorded_acls_and_drops_inherited_acls() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("parent");
+        fs::create_dir(&parent).unwrap();
+        let acl = sample_acl();
+        match at::lsetxattr(
+            &parent,
+            "system.posix_acl_default",
+            &acl,
+            XattrFlags::empty(),
+        ) {
+            Err(Errno::NOTSUP) => return,
+            result => result.unwrap(),
+        }
+
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("folder")).unwrap();
+        let file = src.join("folder/file");
+        fs::write(&file, "sample data").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let rules = ignore::gitignore::Gitignore::empty();
+        let mut stream = Vec::new();
+        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        let stage = parent.join("stage");
+        unpack(stream.as_slice(), &stage, identity()).unwrap();
+
+        for path in ["", "folder", "folder/file"] {
+            assert_eq!(
+                at::lgetxattr_query(stage.join(path), "system.posix_acl_access"),
+                Err(Errno::NODATA),
+                "access ACL on {path:?}"
+            );
+            assert_eq!(
+                fs::metadata(stage.join(path)).unwrap().permissions().mode(),
+                fs::metadata(src.join(path)).unwrap().permissions().mode(),
+                "mode on {path:?}"
+            );
+        }
+        for path in ["", "folder"] {
+            assert_eq!(
+                at::lgetxattr_query(stage.join(path), "system.posix_acl_default"),
+                Err(Errno::NODATA),
+                "default ACL on {path:?}"
+            );
+        }
+
+        at::lsetxattr(&src, "system.posix_acl_access", &acl, XattrFlags::empty()).unwrap();
+        // Give the owner permission to traverse the source directory.
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o750)).unwrap();
+        let mut recorded_acl = vec![0; acl.len()];
+        let len = at::lgetxattr(&src, "system.posix_acl_access", &mut recorded_acl[..]).unwrap();
+        stream.clear();
+        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        let stage = parent.join("stage-with-acl");
+        unpack(stream.as_slice(), &stage, identity()).unwrap();
+        let mut restored_acl = vec![0; acl.len()];
+        let restored_len =
+            at::lgetxattr(&stage, "system.posix_acl_access", &mut restored_acl[..]).unwrap();
+        assert_eq!(&restored_acl[..restored_len], &recorded_acl[..len]);
     }
 
     fn sample_acl() -> Vec<u8> {
