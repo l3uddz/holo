@@ -12,6 +12,7 @@ holo docker up                              # deploy every registered stack
 holo tui                                    # view stacks in a terminal
 holo backup create                          # save the configuration, stacks and app data
 holo backup verify latest                   # check the newest finished run
+holo system btrfs status                    # see how the btrfs filesystem of data_dir uses its space
 holo update                                 # update holo, its plugins and templates
 holo plugin add health example/holo-health  # install a plugin from its releases
 holo <name> ...                             # runs the holo-<name> plugin

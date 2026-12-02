@@ -707,6 +707,13 @@ dependencies = [
 [[package]]
 name = "holo-system"
 version = "0.17.8"
+dependencies = [
+ "anyhow",
+ "clap",
+ "holo-config",
+ "holo-log",
+ "tempfile",
+]
 
 [[package]]
 name = "holo-tui"

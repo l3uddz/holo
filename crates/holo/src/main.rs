@@ -57,6 +57,9 @@ enum Command {
     /// Register Docker stacks so commands can target them by name
     Stack(holo_docker::StackArgs),
 
+    /// Check the host, such as the btrfs filesystem of `data_dir`
+    System(holo_system::SystemArgs),
+
     /// View stacks and run holo commands in a terminal UI
     Tui,
 
@@ -118,6 +121,7 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         }
         Command::Restore(args) => holo_backup::run_restore(&args, &config),
         Command::Stack(args) => holo_docker::run_stack(&args, config).map(success),
+        Command::System(args) => holo_system::run(&args, &config).map(success),
         Command::Tui => holo_tui::run(command_tree()).map(success),
         Command::Update(args) => holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::External(command_line) => plugin::run(&command_line, &config, level),

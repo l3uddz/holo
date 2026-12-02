@@ -94,6 +94,10 @@ Cargo workspace; run commands from the repository root.
   hand-off to the new binary after a self-update), `plugin_cli.rs` is
   `holo plugin`, and
   `table.rs` prints aligned columns.
+- `crates/holo-system`: `holo system`. `btrfs.rs` is `holo system btrfs
+  status`, which reads `/sys/fs/btrfs` and the mount table as the user and
+  reports the btrfs filesystem that holds `data_dir`. `mountinfo.rs` parses
+  `/proc/self/mountinfo` for this command and for `holo-backup`.
 - `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
   `refresh.rs` reloads configuration and reads the stacks, local backup runs
   and schedule in the background. `backups.rs` keeps the backup rows and
@@ -273,14 +277,16 @@ needs no Docker:
   tags, in `crates/holo/tests/dns.rs`, which run the DNS records of
   `holo docker up` and `down` against the same kind of fake, and in
   `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
-  against local servers in place of the GitHub API, and in
+  against local servers in place of the GitHub API, in
+  `crates/holo/tests/system.rs`, which run `holo system btrfs status`
+  against a fake sysfs tree and mount table, and in
   `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
   helper with the same arguments and streams. A fake `btrfs` copies folders.
   Fake `rclone`, `systemctl`, `systemd-analyze` and `loginctl` cover remote
   backups and schedules in temporary folders.
   Only debug builds accept `HOLO_TEST_SNAPSHOT=1` to use that fake without a
   btrfs filesystem. Debug builds also accept `HOLO_TEST_MOUNTINFO` to read
-  mount data from a fixture, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
+  mount data from a fixture, `HOLO_TEST_SYSFS` to read sysfs from a folder, `HOLO_TEST_PLACEHOLDER` to report inode 2 at
   one path, and `HOLO_TEST_ARCHIVE_ENOSPC=1` to write the app stream to
   `/dev/full` and exercise disk-full cleanup. `HOLO_TEST_FREE_SPACE` reports
   a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time

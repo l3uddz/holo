@@ -1,3 +1,49 @@
-//! Host checks for holo, and the mount table that other crates read.
+//! `holo system`: checks of the host that holo runs on, and the mount
+//! table that other crates read.
 
+mod btrfs;
 pub mod mountinfo;
+
+use anyhow::Result;
+use clap::{Args, Subcommand};
+use holo_config::Config;
+
+/// Arguments for `holo system`.
+#[derive(Debug, Args)]
+pub struct SystemArgs {
+    #[command(subcommand)]
+    command: SystemCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum SystemCommand {
+    /// Check the btrfs filesystem that holds `data_dir`
+    Btrfs(BtrfsArgs),
+}
+
+#[derive(Debug, Args)]
+struct BtrfsArgs {
+    #[command(subcommand)]
+    command: BtrfsCommand,
+}
+
+#[derive(Debug, Subcommand)]
+enum BtrfsCommand {
+    /// Show how the filesystem uses its space, and whether a balance would help
+    Status,
+}
+
+/// Runs `holo system`.
+///
+/// # Errors
+///
+/// Fails when the command fails, such as when `data_dir` is not on btrfs.
+pub fn run(args: &SystemArgs, config: &Config) -> Result<()> {
+    match &args.command {
+        SystemCommand::Btrfs(btrfs) => match btrfs.command {
+            BtrfsCommand::Status => {
+                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock())
+            }
+        },
+    }
+}
