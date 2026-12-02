@@ -680,13 +680,14 @@ fn check_config_members(fx: &Fixture, run: &Path) {
         "stacks/0/.holo-stack",
         "stacks/0/.env",
         "stacks/0/media/.disabled",
+        // holo generates files only in the stack root, so this one is the user's.
+        "stacks/0/media/compose.auto.ingress.yml",
     ] {
         assert!(config.contains(&PathBuf::from(member)), "{config:?}");
     }
     for member in [
         "stacks/0/.compose.auto.yml",
         "stacks/0/.compose.auto.ingress.yml",
-        "stacks/0/media/compose.auto.ingress.yml",
     ] {
         assert!(!config.contains(&PathBuf::from(member)), "{config:?}");
     }
