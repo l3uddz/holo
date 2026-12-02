@@ -154,13 +154,19 @@ holo SHALL attach each service that asks for `public` or `private`, and each tun
 
 ### Requirement: Host-mode services
 
-For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`, as before. For a direct route only, it SHALL set `holo.caddy.reverse_proxy` to `<lan_ip>:<port>`, with an IPv6 `lan_ip` in brackets. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
+For a service with `network_mode: host`, holo SHALL attach no network. For a tunnel route it SHALL set `dockflare.service` to `http://<lan_ip>:<port>`. For a direct route it SHALL set `holo.caddy.reverse_proxy` to `<lan_ip>:<port>`. For both route types, holo SHALL put an IPv6 `lan_ip` in brackets. When `lan_ip` is unset, holo SHALL warn that the service needs `lan_ip` and wire no route. For any other `network_mode`, such as `service:vpn` or `none`, holo SHALL warn and wire no route.
 
 #### Scenario: Host-mode service
 
 - **GIVEN** `lan_ip` is `192.0.2.10` and the service `media` with `network_mode: host`, `holo.ingress: private`, and `holo.port: "32400"`
 - **WHEN** holo writes the ingress file
 - **THEN** `media` gets `dockflare.service: "http://192.0.2.10:32400"` and no `networks` entry
+
+#### Scenario: Tunnel host-mode service with an IPv6 address
+
+- **GIVEN** `lan_ip` is `2001:db8::10` and the service `media` with `network_mode: host`, `holo.ingress: private`, and `holo.port: "32400"`
+- **WHEN** holo writes the ingress file
+- **THEN** `media` gets `dockflare.service: "http://[2001:db8::10]:32400"` and no `networks` entry
 
 #### Scenario: Shared network namespace
 

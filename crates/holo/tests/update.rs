@@ -1530,8 +1530,10 @@ fn one_stack_failing_leaves_the_others_updated() {
     let gone = fx.stack("alpha", &[("gone/compose.yml", &old("gone"))]);
     fs::remove_dir_all(&gone).unwrap();
     let bad = fx.stack("beta", &[("fine/compose.yml", &old("fine"))]);
-    fs::create_dir(bad.join(OsStr::from_bytes(b"bad\xff"))).unwrap();
     let plain = "services: {}\n";
+    let invalid_service = bad.join(OsStr::from_bytes(b"bad\xff"));
+    fs::create_dir(&invalid_service).unwrap();
+    fs::write(invalid_service.join("compose.yml"), plain).unwrap();
     let good = fx.stack(
         "gamma",
         &[

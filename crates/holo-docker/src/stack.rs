@@ -252,18 +252,15 @@ impl Service {
     /// A service for a root entry, or `None` for skipped entries, files and
     /// directories without a `compose.yml`.
     fn from_entry(entry: &DirEntry, lookup: Lookup) -> Result<Option<Self>> {
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            bail!(
-                "service directory name is not UTF-8: {}",
-                entry.path().display()
-            );
-        };
-
         let dir = entry.path();
-        if is_skipped(name) || !lookup.exists(&dir.join(SERVICE_FILE))? {
+        let file_name = entry.file_name();
+        let name = file_name.to_str();
+        if name.is_some_and(is_skipped) || !lookup.exists(&dir.join(SERVICE_FILE))? {
             return Ok(None);
         }
+        let Some(name) = name else {
+            bail!("service directory name is not UTF-8: {}", dir.display());
+        };
 
         let local = dir.join(LOCAL_FILE).is_file();
         Ok(Some(Self {
@@ -363,6 +360,43 @@ mod tests {
         fs::write(tmp.path().join(MARKER), "").unwrap();
         let stack = Stack::open(tmp.path()).unwrap();
         assert_eq!(ids(&stack), ["real"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_a_non_utf8_file_in_the_stack_root() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = stack(&["web"]);
+        let name = std::ffi::OsStr::from_bytes(b"notes-\xff");
+        fs::write(tmp.path().join(name), "").unwrap();
+
+        let stack = Stack::open(tmp.path()).unwrap();
+        assert_eq!(ids(&stack), ["web"]);
+        let strict = stack.services_strictly().unwrap();
+        assert_eq!(
+            strict.iter().map(Service::name).collect::<Vec<_>>(),
+            ["web"]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_non_utf8_service_directory() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = stack(&[]);
+        let name = std::ffi::OsStr::from_bytes(b"web-\xff");
+        let dir = tmp.path().join(name);
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join(SERVICE_FILE), "services: {}\n").unwrap();
+
+        let stack = Stack::open(tmp.path()).unwrap();
+        for result in [stack.services(), stack.services_strictly()] {
+            let error = result.err().unwrap().to_string();
+            assert!(
+                error.contains("service directory name is not UTF-8"),
+                "{error}"
+            );
+        }
     }
 
     #[cfg(unix)]
