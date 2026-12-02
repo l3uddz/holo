@@ -419,9 +419,9 @@ impl<'a> Deployment<'a> {
                 .envs(&self.env)
                 .output(self.stack.root())
         };
-        let json = run(&["--profile", "*", "config", "--format", "json"]).or_else(|err| {
+        let json = run_with_profile_fallback(&["config", "--format", "json"], run, |err| {
             debug!("resolving all profiles failed ({err:#}), retrying active profiles");
-            run(&["config", "--format", "json"])
+            Ok(())
         });
         drop(staged);
         compose::parse_config(&json?)
@@ -617,11 +617,10 @@ impl<'a> Deployment<'a> {
                 .envs(&self.env)
                 .output(self.stack.root())
         };
-        let every: Vec<&str> = ["--profile", "*"].iter().chain(args).copied().collect();
-        run(&every).or_else(|err| {
+        run_with_profile_fallback(args, run, |err| {
             let err = interrupt::before_recovery(err)?;
             debug!("listing services of every profile failed ({err:#}); listing active ones");
-            run(args)
+            Ok(())
         })
     }
 
@@ -962,6 +961,18 @@ impl<'a> Deployment<'a> {
     fn run(&self, cmd: Cmd) -> Result<()> {
         cmd.envs(&self.env).run(self.stack.root())
     }
+}
+
+fn run_with_profile_fallback(
+    args: &[&str],
+    run: impl Fn(&[&str]) -> Result<String>,
+    before_fallback: impl FnOnce(anyhow::Error) -> Result<()>,
+) -> Result<String> {
+    let every: Vec<&str> = ["--profile", "*"].iter().chain(args).copied().collect();
+    run(&every).or_else(|err| {
+        before_fallback(err)?;
+        run(args)
+    })
 }
 
 /// Whether holo's own environment sets `name` to a non-empty value.
