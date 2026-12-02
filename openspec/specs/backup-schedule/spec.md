@@ -144,13 +144,13 @@ A run that the timer starts SHALL be an ordinary `holo backup create` with every
 
 ### Requirement: Schedule from an older holo
 
-When `backup_notify` is set and the service file's command lacks `--scheduled`, `holo backup schedule show` SHALL note on stderr that the schedule was set by an older holo and sends no notifications, and name the command that sets it again.
+When `backup_notify` is set and the service file's command lacks `--scheduled`, `holo backup schedule show` SHALL note on stderr that the schedule was set by an older holo and sends no notifications. It SHALL give the command that sets it again, with the installed time as `--at` and, for a weekly schedule, the installed day as `--day`.
 
 #### Scenario: Old service file
 
-- **GIVEN** `backup_notify` is `pushover`, and the service runs `holo backup create`
+- **GIVEN** `backup_notify` is `pushover`, the schedule is `weekly sat 02:30`, and the service runs `holo backup create`
 - **WHEN** the user runs `holo backup schedule show`
-- **THEN** stderr says to run `holo backup schedule daily` or `weekly` again
+- **THEN** stderr says to run `holo backup schedule weekly --day sat --at 02:30` again
 
 ### Requirement: Scheduled notifications
 
@@ -212,6 +212,16 @@ A notification that holo cannot send SHALL only cause a warning that names neith
 - **GIVEN** a scheduled run, and Pushover does not answer
 - **WHEN** holo sends the start message
 - **THEN** holo warns that it could not send the notification after at most 10 seconds, and the backup runs and exits as without notifications
+
+### Requirement: Pushover rejection details
+
+For a Pushover response with a status other than 200, holo SHALL report the HTTP status. It SHALL read at most 16 KiB of the response body and, when it can read JSON `errors` strings, append them joined with `; `. It SHALL mask both credentials and the request URL as `***`, replace control characters with spaces, and limit the text to 200 characters. Without readable errors, holo SHALL report the status alone.
+
+#### Scenario: Pushover rejects an application token
+
+- **GIVEN** the API answers with HTTP 400 and `{"errors":["application token is invalid"]}`
+- **WHEN** holo sends a message
+- **THEN** holo warns with `HTTP status 400: application token is invalid`
 
 ### Requirement: Notification secrets
 

@@ -1603,6 +1603,7 @@ fn rclone_copy_stats_show_progress_during_upload_and_download() {
             .unwrap();
         assert!(details.contains("    1.0 MiB of 4.0 MiB · "), "{stderr}");
         if step == "uploading" {
+            assert!(details.contains(&format!("    checking {FIRST_RUN} on the remote")));
             fs::remove_dir_all(&local).unwrap();
         }
     }
@@ -2711,7 +2712,10 @@ fn schedule_show_maps_systemd_start_time_and_result() {
 #[test]
 fn schedule_show_points_out_an_old_service_when_notifications_are_enabled() {
     let fx = Fixture::with_systemd();
-    fx.schedule("weekly").assert().success();
+    fx.schedule("weekly")
+        .args(["--day", "sat", "--at", "02:30"])
+        .assert()
+        .success();
     for (command, old) in [
         ("{ argv[]=/usr/bin/holo backup create ; }", true),
         (
@@ -2726,7 +2730,8 @@ fn schedule_show_points_out_an_old_service_when_notifications_are_enabled() {
             .assert()
             .success()
             .stdout(predicate::str::contains("notify: pushover\n"));
-        let message = predicate::str::contains("run holo backup schedule weekly again");
+        let message =
+            predicate::str::contains("run holo backup schedule weekly --day sat --at 02:30 again");
         if old {
             output.stderr(message);
         } else {
@@ -4821,6 +4826,12 @@ mod notifications {
                 Some("Pushover did not accept the message"),
             ),
             ("daily", 403, APP, Some("HTTP status 403")),
+            (
+                "daily",
+                400,
+                r#"{"errors":["application token is invalid"]}"#,
+                Some("HTTP status 400: application token is invalid"),
+            ),
         ] {
             let fx = Fixture::with_systemd();
             credentials(&fx);

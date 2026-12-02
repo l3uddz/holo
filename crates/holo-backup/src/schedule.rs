@@ -413,17 +413,22 @@ fn note_old_schedule(schedule: &str) -> Result<()> {
         && !command
             .split_ascii_whitespace()
             .any(|arg| arg == "--scheduled")
+        && let Some(args) = reinstall_args(schedule)
     {
-        let action = if schedule.starts_with("weekly ") {
-            "weekly"
-        } else {
-            "daily"
-        };
         note!(
-            "the schedule was set by an older holo and sends no notifications; run holo backup schedule {action} again"
+            "the schedule was set by an older holo and sends no notifications; run holo backup schedule {args} again"
         );
     }
     Ok(())
+}
+
+fn reinstall_args(schedule: &str) -> Option<String> {
+    let fields: Vec<_> = schedule.split_ascii_whitespace().collect();
+    match fields.as_slice() {
+        ["weekly", day, time] => Some(format!("weekly --day {day} --at {time}")),
+        ["daily", time] => Some(format!("daily --at {time}")),
+        _ => None,
+    }
 }
 
 fn show_properties(unit: &str, properties: &str) -> Result<String> {
@@ -516,6 +521,16 @@ fn escape_unit_value(value: &OsStr) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reinstall_hint_keeps_the_installed_day_and_time() {
+        for (schedule, args) in [
+            ("weekly sat 02:30", "weekly --day sat --at 02:30"),
+            ("daily 04:15", "daily --at 04:15"),
+        ] {
+            assert_eq!(reinstall_args(schedule).as_deref(), Some(args));
+        }
+    }
 
     #[test]
     fn timer_files_render_the_daily_and_weekly_calendars() {

@@ -551,8 +551,7 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   that has `XDG_RUNTIME_DIR` set. On a host without systemd, run
   `holo backup create` from another scheduler.
 - If `holo backup schedule show` says an older schedule sends no
-  notifications, set the schedule again with `holo backup schedule daily`
-  or `holo backup schedule weekly`.
+  notifications, run the command it shows to keep the same day and time.
 - If the test message fails or a scheduled run sends no messages, read the
   warning in the command output or the journal. If a credential is missing,
   store it with `holo env set`. Set the schedule again to send another test.
