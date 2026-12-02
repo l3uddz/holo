@@ -303,10 +303,7 @@ fn check_new_name(name: &str) -> Result<()> {
 /// Checks the registry before anything is created; registering checks
 /// again under the lock.
 fn check_free(config: &Config, name: &str) -> Result<()> {
-    ensure!(
-        !config.stacks().contains_key(name),
-        "a stack named `{name}` is already registered"
-    );
+    config.check_stack_name_free(name)?;
     if let Some((other, path)) = config
         .stacks()
         .iter()
