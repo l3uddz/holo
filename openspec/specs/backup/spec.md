@@ -83,19 +83,33 @@ For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout wh
 
 ### Requirement: Registered stacks must be available
 
-If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`. Backup creation and its dry run SHALL also exit with 1 if holo cannot check any visible folder directly inside a stack for `compose.yml`. holo skips `lost+found`.
+If a registered folder holds no service, base `compose.yml`, or `.holo-stack`, holo SHALL fail before writing a run or applying retention. Backup creation and its dry run SHALL exit with 1 if holo cannot check a visible stack entry for `compose.yml`, or if that entry, its `compose.yml`, or its `compose.local.yml` links to a missing target. holo SHALL refuse a backup if a registered stack lies inside another registered stack.
 
 #### Scenario: Registered stack is unavailable
 
 - **GIVEN** a registered stack's filesystem is missing and its folder is empty
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo reports that the folder is not a stack and preserves earlier runs
+- **THEN** holo names the stack and path, suggests mounting the filesystem or running `holo stack rm <name>`, and preserves earlier runs
 
 #### Scenario: Folder in a stack is unreadable
 
 - **GIVEN** holo cannot enter a folder directly inside a registered stack
 - **WHEN** the user runs `holo backup create` or its dry run
 - **THEN** holo reports `cannot check the services of stack folder <root>` and the error reading `compose.yml`, exits with 1, and preserves earlier runs
+- **AND** holo skips `lost+found` when checking folders
+
+#### Scenario: Stack entry or its Compose file links to a missing target
+
+- **GIVEN** a visible entry directly inside a registered stack, its `compose.yml`, or its `compose.local.yml` links to a missing target
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo reports `<path> is a link to a missing target, so holo cannot check it; mount its target or remove the link`
+- **AND** holo exits with 1 before taking a snapshot, stopping containers, writing a run or applying retention
+
+#### Scenario: Registered stack inside another registered stack
+
+- **GIVEN** the registry lists `media` at `/srv/media` and `inner` at `/srv/media/x/inner`
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo names both stacks and their paths and suggests moving `inner` out or running `holo stack rm inner`. It exits with 1 before writing a run or applying retention.
 
 ### Requirement: App data
 
@@ -326,11 +340,20 @@ holo SHALL leave out an app whose `backup.toml` has `skip = true`, or whose serv
 
 `<stack>/<name>/backup.toml` SHALL be optional and hold only `skip`, a boolean, and `exclude`, a list of strings. For a supported app name, holo SHALL fail on an unknown key or a wrong type, naming the file, before any snapshot or stop.
 
+For a supported app name, holo SHALL use the default rules if the file is absent. If the file links to a missing target, backup creation and its dry run SHALL fail.
+
 #### Scenario: Unknown key
 
 - **GIVEN** `backup.toml` with `exclude_dirs = ["x"]`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails, names the file and the key, and changes nothing
+
+#### Scenario: Backup settings file links to a missing target
+
+- **GIVEN** `backup.toml` for a service with a supported app name links to a missing target
+- **WHEN** the user runs `holo backup create` or its dry run
+- **THEN** holo reports `<file> is a link to a missing target, so holo cannot read its backup rules; mount its target or remove the link`
+- **AND** holo exits with 1 before taking a snapshot, stopping containers, writing a run or applying retention
 
 ### Requirement: Labels belong to the app their service binds
 
@@ -433,7 +456,7 @@ When one app fails, holo SHALL delete its partial archive, go on with the others
 
 ### Requirement: Dry run
 
-With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL make no snapshot, stop no container, and write no run folder.
+With `--dry-run`, `holo backup create` SHALL print whether it would use a snapshot, a stop or neither, and why; each app with its folder, its exclude patterns and their sources, and the containers it would stop; the skipped apps; the warnings; and the free space of `backup_dir`. It SHALL print the mode line only when the plan has an app. It SHALL make no snapshot, stop no container, and write no run folder.
 
 #### Scenario: Plan only
 

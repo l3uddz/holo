@@ -597,7 +597,7 @@ fn preview(
     if preview_space(config, base, estimate.run_size(&apps))? {
         return Ok(preview_status(&manifest));
     }
-    let snapshot = preview_mode(host, live);
+    let snapshot = !apps.is_empty() && preview_mode(host, live);
     let jobs = apps
         .iter()
         .map(|app| {

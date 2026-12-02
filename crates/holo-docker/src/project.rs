@@ -4,8 +4,8 @@
 //! folders with the same name share a project, and `up -d --remove-orphans`
 //! from one of them removes the containers of the other. Before `up` and
 //! `down` change anything, holo lists the project's containers with the
-//! folder Compose started each one from, and refuses a folder outside the
-//! stack folder.
+//! folder Compose started each one from. It refuses a folder outside the
+//! stack or in another registered stack nested inside it.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -16,14 +16,14 @@ use tracing::debug;
 
 use crate::exec::Cmd;
 use crate::infra;
+use crate::stacks::{StackNesting, stack_nesting};
 
 /// The Compose label that holds the folder a container was started from.
 const FOLDER_LABEL: &str = "com.docker.compose.project.working_dir";
 
-/// Fails when a container of `project` comes from a folder outside `root`,
-/// the folder of the registered stack `stack`. `env` is the environment of
-/// `docker compose`, and `registry` holds every registered stack, for the
-/// hint.
+/// Fails when a container of `project` comes from outside `root` or from
+/// another registered stack nested within `root`. `env` is the environment
+/// of `docker compose`, and `registry` holds every registered stack.
 pub(crate) fn check(
     env: &[(String, String)],
     root: &Path,
@@ -51,11 +51,17 @@ pub(crate) fn check(
     .envs(env)
     .output(root)
     .with_context(|| format!("could not list the containers of the Compose project {project}"))?;
+    let inner: Vec<_> = stack_nesting(&own, registry)
+        .filter_map(|nesting| match nesting {
+            StackNesting::Inner { name, resolved, .. } if name != stack => Some(resolved),
+            _ => None,
+        })
+        .collect();
     let other = out
         .lines()
         .filter_map(parse_line)
         .map(|(_, folder)| folder)
-        .find(|folder| another_folder(folder, Path::new(folder).canonicalize(), &own));
+        .find(|folder| another_folder(folder, Path::new(folder).canonicalize(), &own, &inner));
     if let Some(folder) = other {
         bail!(clash(&Clash {
             stack,
@@ -79,15 +85,20 @@ fn parse_line(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Whether the folder label `label`, which resolved to `resolved`, names a
-/// folder outside the canonical stack folder `own`. A missing label and a
-/// folder that is gone don't count. Any other error counts: a folder that
-/// holo may not read is most likely another user's.
-fn another_folder(label: &str, resolved: io::Result<PathBuf>, own: &Path) -> bool {
+/// folder outside the canonical stack folder `own` or inside an `inner`
+/// registered stack. A missing label and a vanished folder don't count.
+/// An unreadable folder could belong to another user, so other errors count.
+fn another_folder(
+    label: &str,
+    resolved: io::Result<PathBuf>,
+    own: &Path,
+    inner: &[PathBuf],
+) -> bool {
     if label.is_empty() {
         return false;
     }
     match resolved {
-        Ok(folder) => !folder.starts_with(own),
+        Ok(folder) => !folder.starts_with(own) || inner.iter().any(|root| folder.starts_with(root)),
         Err(err)
             if matches!(
                 err.kind(),
@@ -222,7 +233,7 @@ mod tests {
         ];
         for (label, result, expected) in resolved {
             let result = result.map(PathBuf::from).map_err(io::Error::from);
-            assert_eq!(another_folder(label, result, own), expected, "{label}");
+            assert_eq!(another_folder(label, result, own, &[]), expected, "{label}");
         }
     }
 
@@ -231,6 +242,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("stack");
         std::fs::create_dir_all(root.join("plex")).unwrap();
+        let inner = root.join("collections/Media");
+        let inner_service = inner.join("web");
+        std::fs::create_dir_all(&inner_service).unwrap();
+        let inner_roots = [inner.canonicalize().unwrap()];
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&root, &link).unwrap();
         let own = root.canonicalize().unwrap();
@@ -238,11 +253,13 @@ mod tests {
         std::fs::write(&file, "").unwrap();
         let check = |path: &Path| {
             let label = path.to_str().unwrap();
-            another_folder(label, path.canonicalize(), &own)
+            another_folder(label, path.canonicalize(), &own, &inner_roots)
         };
         assert!(!check(&root));
         assert!(!check(&link));
         assert!(!check(&root.join("plex")));
+        assert!(check(&inner));
+        assert!(check(&inner_service));
         assert!(!check(&dir.path().join("gone")));
         assert!(!check(&file.join("below")));
         assert!(check(dir.path()));

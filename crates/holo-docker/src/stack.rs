@@ -128,6 +128,30 @@ impl Stack {
         self.services_with(Lookup::Strict)
     }
 
+    pub(crate) fn dangling_link(&self) -> Result<Option<PathBuf>> {
+        let read_error = || format!("failed to read {}", self.root.display());
+        for entry in fs::read_dir(&self.root).with_context(read_error)? {
+            let entry = entry.with_context(read_error)?;
+            if entry.file_name().to_str().is_some_and(is_skipped) {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if kind.is_symlink() && !Lookup::Strict.exists(&path)? {
+                return Ok(Some(path));
+            }
+            for file in [SERVICE_FILE, LOCAL_FILE] {
+                let file = path.join(file);
+                if is_dangling_link(&file)? {
+                    return Ok(Some(file));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn services_with(&self, lookup: Lookup) -> Result<Vec<Service>> {
         let read_error = || format!("failed to read {}", self.root.display());
         let mut services = Vec::new();
@@ -148,6 +172,17 @@ impl Stack {
             .into_iter()
             .filter(|service| service.name == name)
             .collect())
+    }
+}
+
+fn is_dangling_link(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_symlink() => Ok(!Lookup::Strict.exists(path)?),
+        Ok(_) => Ok(false),
+        Err(err) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            Ok(false)
+        }
+        Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),
     }
 }
 
@@ -342,6 +377,37 @@ mod tests {
 
     fn ids(stack: &Stack) -> Vec<String> {
         stack.services().unwrap().iter().map(Service::id).collect()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_a_dangling_service_file() {
+        let tmp = stack(&["regular", "linked"]);
+        let root = tmp.path();
+        let target = root.join("regular").join(SERVICE_FILE);
+        let link = root.join("linked").join(SERVICE_FILE);
+        fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let stack = Stack::open(root).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), None);
+
+        fs::remove_file(target).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), Some(link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finds_only_the_visible_root_link_when_its_target_is_missing() {
+        let tmp = stack(&["regular"]);
+        let root = tmp.path();
+        let link = root.join("linked");
+        std::os::unix::fs::symlink("gone", root.join(".hidden")).unwrap();
+        std::os::unix::fs::symlink("regular", &link).unwrap();
+        let stack = Stack::open(root).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), None);
+
+        fs::rename(root.join("regular"), root.join("moved")).unwrap();
+        assert_eq!(stack.dangling_link().unwrap(), Some(link));
     }
 
     #[test]
