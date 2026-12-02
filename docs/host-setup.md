@@ -123,11 +123,13 @@ sudo usermod -aG docker "$USER"
 Log out and log in again. Then check that Docker runs without `sudo`:
 
 ```sh
+docker ps
 docker compose version
 ```
 
-You see a line such as `Docker Compose version v2.40.0`. holo needs
-v2.20.3 or later.
+`docker ps` shows a header line, such as `CONTAINER ID   IMAGE   ...`,
+with no `permission denied` error. `docker compose version` shows a line
+such as `Docker Compose version v2.40.0`. holo needs v2.20.3 or later.
 
 Members of the `docker` group can control the whole host through Docker.
 Add only users that you trust.
@@ -248,9 +250,11 @@ rest of their data and free them. It does this on its own when you set two
 values of the filesystem:
 
 - `bg_reclaim_threshold`: btrfs frees a data chunk once less than this
-  percentage of it is used.
+  percentage of it is used. This needs kernel 5.19 or later.
 - `periodic_reclaim`: btrfs also checks the chunks that are already mostly
-  empty. This needs kernel 6.11 or later. `uname -r` shows your kernel.
+  empty. This needs kernel 6.11 or later.
+
+`uname -r` shows your kernel.
 
 These values reset at each boot. A `tmpfiles.d` file sets them again after
 the filesystems are mounted:
@@ -264,7 +268,9 @@ EOF
 sudo systemd-tmpfiles --create /etc/tmpfiles.d/btrfs-reclaim.conf
 ```
 
-On a kernel older than 6.11, leave out the `periodic_reclaim` line.
+On an older kernel, leave out the line of each value that it lacks.
+`ls /sys/fs/btrfs/$(findmnt -no UUID /opt)/allocation/data/` lists the
+values that your kernel has.
 
 Do not add `nofail` to the `/opt` line in `/etc/fstab`. With `nofail`, the
 `tmpfiles.d` file can run before `/opt` is mounted.
@@ -350,7 +356,7 @@ mounted at  /opt
 data_dir    /opt, the top of the filesystem
 device      /dev/loop0
 image file  /var/lib/opt.btrfs: 2.1 GiB on disk, 256.0 GiB in size
-size        256.0 GiB, 247.0 GiB unallocated
+size        256.0 GiB, 251.5 GiB unallocated
 data        1.9 GiB used of 2.5 GiB allocated
 metadata    5.3 MiB used of 1.0 GiB allocated
 reclaim     on at 50%, periodic
