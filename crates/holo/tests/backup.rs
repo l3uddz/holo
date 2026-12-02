@@ -555,6 +555,29 @@ fn backup_refuses_app_data_that_overlaps_a_stack() {
 }
 
 #[test]
+fn verbose_backup_and_restore_log_each_helper_command() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let mut backup = fx.holo();
+    backup
+        .args(["-v", "backup", "create"])
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("docker run --rm -i --pull never"))
+        .stderr(predicate::str::contains("--mount type=bind,\"source="))
+        .stderr(predicate::str::contains("__helper archive"));
+
+    let mut restore = fx.holo();
+    restore
+        .args(["-v", "restore", "latest", "alpha", "--discard-old"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("__helper extract"))
+        .stderr(predicate::str::contains("__helper exchange"));
+}
+
+#[test]
 fn a_dangling_data_link_fails_only_its_own_app() {
     let fx = Fixture::new();
     fx.app("alpha");

@@ -10,7 +10,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{Progress, Total};
 use sha2::{Digest as _, Sha256};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::apps::App;
 use crate::archive::Stats;
@@ -89,6 +89,14 @@ impl<'a> Helper<'a> {
         Ok(())
     }
 
+    /// Starts a helper container and logs its full `docker run` line at
+    /// debug level. The arguments hold paths, app names and exclusions,
+    /// never a secret.
+    fn spawn<'s>(&'s self, name: &'s str, command: &mut Command) -> Result<(Child, Ticket<'s>)> {
+        debug!("run {}", shown(command));
+        self.interrupt.spawn(name, command)
+    }
+
     fn command(
         &self,
         source: &Path,
@@ -162,7 +170,7 @@ impl<'a> Helper<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, ticket) = self.interrupt.spawn(&name, &mut command)?;
+        let (mut child, ticket) = self.spawn(&name, &mut command)?;
         let stdout = child
             .stdout
             .take()
@@ -250,7 +258,7 @@ impl<'a> Helper<'a> {
         input: Option<(&str, ExtractInput)>,
     ) -> Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let (child, ticket) = self.interrupt.spawn(name, command)?;
+        let (child, ticket) = self.spawn(name, command)?;
         let (output, sent) = match input {
             Some((app, input)) => wait_extract(child, ticket, app, input),
             None => (ticket.wait_with_output(child), Ok(())),
@@ -454,6 +462,15 @@ pub(crate) fn sweep(config: &Config) -> Result<()> {
         proc::docker_output(config, ["kill", id])?;
     }
     Ok(())
+}
+
+/// `command` as one line: the program and each argument, separated by spaces.
+fn shown(command: &Command) -> String {
+    std::iter::once(command.get_program())
+        .chain(command.get_args())
+        .map(|arg| arg.to_string_lossy())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[cfg(test)]

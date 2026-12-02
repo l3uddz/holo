@@ -505,6 +505,16 @@ holo SHALL use `--mount type=bind` with quoted source and target fields for ever
 - **WHEN** the helper container fails to start it
 - **THEN** holo fails and says to use the static release binary
 
+### Requirement: Helper command in the debug log
+
+With `-v`, holo SHALL log each helper's full `docker run` command at debug level before it starts the helper.
+
+#### Scenario: Helper command at debug level
+
+- **GIVEN** the app `plex` has a data folder
+- **WHEN** the user runs `holo -v backup create plex`
+- **THEN** a debug line shows `docker run --rm -i` with both `--mount type=bind,"source=…",…` fields and `__helper archive`
+
 ### Requirement: Archive contents
 
 An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL start with the app folder and keep owners, modes, exact times, extended attributes, ACLs, hard links and sparse files. holo SHALL warn and skip each attribute with `=` or a line feed in its name. It SHALL skip sockets, warn for FIFOs and devices, and archive mounted folders empty with a warning. It SHALL warn for changed or missing entries, skip entries missing before their headers, and fail if the app root disappears.
