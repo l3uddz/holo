@@ -535,10 +535,10 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   stopped. It reports any other error before it exits. After one signal,
   a manual command or a scheduled backup exits with 130.
   If something kills holo while it has containers stopped, the next backup
-  or restore starts them first. It notes
-  `recovering containers for <app>`. If Docker cannot start one, holo stops
-  and names the file `backup-stopped` next to the configuration file. Fix
-  the Docker error. Then run the command again.
+  or restore starts them first. A backup does this before it reads
+  `backup_dir`. holo notes `recovering containers for <app>`. If Docker
+  cannot start one, holo stops and names the file `backup-stopped` next to
+  the configuration file. Fix the Docker error. Then run the command again.
 - If a backup or restore fails because another command holds the backup lock,
   wait until that command finishes. Then try again.
 - If holo cannot use a snapshot, the dry run says why. Compare the host with

@@ -115,7 +115,7 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-holo SHALL refuse a backup if all selected app folders are missing and this host's newest healthy local run archived any of them. A recreated app folder counts as present. holo SHALL also refuse if the config file is missing and that run recorded a registered stack. In that case, a real run SHALL first recover containers listed in `backup-stopped`. holo SHALL stop before checking free space, creating `backup_dir`, writing a run or applying retention. A dry run SHALL warn and exit with 0.
+holo SHALL refuse if all selected app folders are missing and this host's newest healthy local run archived any of them. Recreated folders count as present. holo SHALL refuse if the config file is missing and that run recorded a registered stack. For a missing config file, a real run SHALL first recover containers listed in `backup-stopped`, before it reads `backup_dir`. holo SHALL stop before free space checks, creating `backup_dir`, writing a run or retention. A dry run SHALL warn and exit 0.
 
 #### Scenario: Data filesystem is unavailable
 
@@ -154,6 +154,13 @@ holo SHALL refuse a backup if all selected app folders are missing and this host
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo starts the container and removes `backup-stopped` before it reports the missing config file and exits with 1
 - **AND** holo preserves earlier runs and writes no new run
+
+#### Scenario: Missing config file and unreadable backup_dir after an interrupted run
+
+- **GIVEN** the config file is missing, `backup_dir` is unreadable, and `backup-stopped` lists a stopped container
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo starts the container and removes `backup-stopped`
+- **AND** holo then reports the `backup_dir` error and exits with 1
 
 #### Scenario: Missing config file in a dry run
 

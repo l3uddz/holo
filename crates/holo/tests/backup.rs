@@ -4385,6 +4385,59 @@ fn missing_config_recovers_stopped_containers_before_refusing_the_run() {
 }
 
 #[test]
+fn missing_config_recovers_stopped_containers_before_reading_backup_dir() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    fx.write("docker.log", "");
+    fx.write("config/backup-stopped", "app = 'alpha'\nids = ['aa']\n");
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert!(fx.log().lines().any(|line| line == "start aa"));
+    assert!(!fx.path("config/backup-stopped").exists());
+    assert!(backup_dir.is_file());
+    assert!(!fx.path("backups").exists());
+}
+
+#[test]
+fn missing_config_with_unreadable_backup_dir_leaves_stopped_containers_in_dry_run() {
+    let fx = Fixture::new();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    let journal = "app = 'alpha'\nids = ['aa']\n";
+    fx.write("config/backup-stopped", journal);
+    fx.write("existing", "aa\n");
+    fx.write("backup-file", "");
+    let backup_dir = fx.path("backup-file");
+
+    fx.create()
+        .env("HOLO_BACKUP_DIR", &backup_dir)
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "read {}: Not a directory",
+            backup_dir.display()
+        )));
+
+    assert_eq!(
+        fs::read_to_string(fx.path("config/backup-stopped")).unwrap(),
+        journal
+    );
+    assert!(!fx.path("config/backup.lock").exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn existing_config_allows_backup_after_unregistering_the_last_stack() {
     let fx = Fixture::new();
     fx.app("alpha");
