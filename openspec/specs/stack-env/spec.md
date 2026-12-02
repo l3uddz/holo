@@ -31,10 +31,10 @@ holo SHALL store the variables in `env.toml`, in the directory of the config fil
 #### Scenario: Config file named env.toml
 
 - **GIVEN** `HOLO_CONFIG=/tmp/holo/env.toml`
-- **GIVEN** the file exists and holds a line that is not TOML
+- **AND** the file exists and holds a line that is not TOML
 - **WHEN** the user runs any holo command
 - **THEN** holo fails with an error that says the config file cannot be named `env.toml`
-- **THEN** no content of the file appears in the output
+- **AND** no content of the file appears in the output
 
 ### Requirement: Variable names
 
