@@ -322,9 +322,12 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   to it directly: every change lands through a pull request into `main` with
   passing CI.
 - The repository allows only merge commits (squash and rebase merges are
-  disabled) and deletes head branches on merge. GitHub does not enforce
-  branch protection on `main` yet; a ruleset follows when the repository is
-  public. Follow these rules as if it did.
+  disabled) and deletes head branches on merge. A ruleset on `main`
+  enforces this: changes land only through a pull request with a merge
+  commit, the seven CI checks (`check`, `test`, `deny`, `msrv`,
+  `build-musl`, `docker (classic)` and `docker (containerd)`) must pass,
+  and force pushes and deletion are blocked. Renaming a CI job means
+  updating the ruleset.
 - Track work in GitHub issues of this repository. Start each change on a
   short-lived branch from `main`, named `<type>/<issue>-<slug>`, such as
   `fix/12-network-name`. Without an issue, use `<type>/<slug>` and say in the
