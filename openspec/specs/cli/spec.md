@@ -126,7 +126,7 @@ At the default level and with `-q`, each log line SHALL start with the icon of i
 
 #### Scenario: Steps, results and notes
 
-- **WHEN** the user runs `holo docker up` without `GHCR_TOKEN`
+- **WHEN** the user runs `holo docker up` on a stack with an image from `ghcr.io`, without `GHCR_TOKEN`
 - **THEN** stderr shows `· GHCR_TOKEN not set; skipping GHCR login`, `→ pulling images` and `✓ stack is up`
 
 #### Scenario: Warnings and errors
