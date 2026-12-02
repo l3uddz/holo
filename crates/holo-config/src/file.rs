@@ -121,7 +121,7 @@ pub(crate) fn validate_stack(name: &str, path: &Path) -> Result<()> {
     ensure!(
         path.components()
             .all(|part| matches!(part, Component::RootDir | Component::Normal(_))),
-        "stack `{name}` path must not contain `.` or `..`"
+        "stack `{name}` path must not contain `..`"
     );
     ensure!(
         path.file_name().is_some(),
@@ -238,11 +238,16 @@ mod tests {
             "[stacks]\nedge = \"relative\"\n",
             "[stacks]\n\"-bad\" = \"/srv\"\n",
             "[stacks]\nedge = 1\n",
-            "[stacks]\nedge = \"/srv/x/../edge\"\n",
             "[stacks]\na = \"/srv/edge\"\nb = \"/srv/edge\"\n",
             "[stacks]\na = \"/srv/a/prod\"\nb = \"/srv/b/prod\"\n",
         ] {
             assert!(parse(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn stack_paths_refuse_parent_components() {
+        let err = parse("[stacks]\nedge = \"/srv/x/../edge\"\n").unwrap_err();
+        assert_eq!(err.to_string(), "stack `edge` path must not contain `..`");
     }
 }

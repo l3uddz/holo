@@ -44,7 +44,7 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup
 
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`, and `backup_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses. `public_domain` and `hostname` SHALL be DNS labels joined by `.`. `uid`, `gid`, and `docker_gid` SHALL be unsigned 32-bit numbers.
+Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`, and `backup_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses.
 
 #### Scenario: Invalid value
 
@@ -62,15 +62,29 @@ Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`,
 - **WHEN** the user runs `holo config set tunnel_network -tunnel`
 - **THEN** holo fails with an error that `tunnel_network` must start with a letter or digit
 
+#### Scenario: Relative stacks home
+
+- **WHEN** the user runs `holo config set stacks_dir stacks`
+- **THEN** holo fails with an error that `stacks_dir` must be an absolute path, and leaves the file unchanged
+
+### Requirement: Domain and ID validation
+
+`public_domain` SHALL be lower-case DNS labels joined by `.`. `hostname` SHALL be DNS labels joined by `.` and SHALL accept upper-case letters. `uid`, `gid`, and `docker_gid` SHALL contain only ASCII digits and fit in an unsigned 32-bit integer.
+
 #### Scenario: Invalid Docker GID
 
 - **WHEN** the user runs `holo config set docker_gid docker`
 - **THEN** holo fails with an error that `docker_gid` must be a number, and leaves the file unchanged
 
-#### Scenario: Relative stacks home
+#### Scenario: Upper-case public domain
 
-- **WHEN** the user runs `holo config set stacks_dir stacks`
-- **THEN** holo fails with an error that `stacks_dir` must be an absolute path, and leaves the file unchanged
+- **WHEN** the user runs `holo config set public_domain Example.com`
+- **THEN** holo fails with `public_domain must be in lower case` and leaves the file unchanged
+
+#### Scenario: ID with a leading plus sign
+
+- **WHEN** the user runs `holo config set uid +1000`, or sets `gid` or `docker_gid` to the same value
+- **THEN** holo fails with an error that the key must use digits `0` to `9` only, and leaves the file unchanged
 
 ### Requirement: Integer values
 
@@ -194,7 +208,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 ### Requirement: Changes run one at a time
 
-Every command that changes the config file or `env.toml` SHALL first take an exclusive lock on the lock file next to the config file. Under the lock, holo SHALL read the file again, apply its change to what it read, save it, and only then release the lock. While another command holds the lock, holo SHALL log at `info` that it waits, with the path of the file it changes, and wait. A change that changes nothing SHALL write no file. Commands that only read SHALL take no lock.
+`holo config`, `holo env`, and `holo stack` SHALL take an exclusive lock next to the config file before changing it or `env.toml`. Under the lock, holo SHALL reread the file, apply and save the change, then release the lock. If the lock is held, holo SHALL log at `info` that it waits, with the path of the file it changes, and wait. An operation with no change SHALL write no file. Read-only commands and `holo restore` SHALL take no preference lock.
 
 #### Scenario: Concurrent preference changes
 
@@ -243,7 +257,7 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 
 ### Requirement: Autoheal preference
 
-`autoheal_label` SHALL name the label that holo adds for autoheal, with no default. Its value SHALL start with a letter or digit and hold only letters, digits, `_`, `.` and `-`. holo SHALL refuse the value `all`, which autoheal reads as "every container".
+`autoheal_label` SHALL name the label that holo adds for autoheal, with no default. Its value SHALL start with a letter or digit and hold only letters, digits, `_`, `.` and `-`. holo SHALL refuse the value `all`, which autoheal reads as "every container". holo SHALL refuse values that start with `holo.`, which it uses for its own labels.
 
 #### Scenario: Set the label name
 
@@ -252,7 +266,7 @@ The lock file SHALL be `.<config file name>.lock` in the config file's directory
 
 #### Scenario: Refused values
 
-- **WHEN** the user runs `holo config set autoheal_label all`, or a value with `=` or a space
+- **WHEN** the user runs `holo config set autoheal_label all`, or sets a value that starts with `holo.` or contains `=` or a space
 - **THEN** holo fails with an error that names `autoheal_label`, and saves nothing
 
 ### Requirement: Stacks home
