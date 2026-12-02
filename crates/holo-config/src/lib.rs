@@ -61,7 +61,7 @@ pub struct Config {
     backup_default: Option<String>,
     variables: env::Store,
     /// Stored variables that a non-empty environment variable overrides.
-    variable_overrides: BTreeMap<String, String>,
+    variable_overrides: env::VariableValues,
 }
 
 impl Config {
@@ -288,7 +288,7 @@ impl Config {
         let stored = self
             .variables
             .iter()
-            .filter(|(name, _)| !self.variable_overrides.contains_key(*name))
+            .filter(|(name, _)| self.variable_overrides.get(name).is_none())
             .map(|(name, value)| (name.to_owned(), value.to_owned()));
         preferences.chain(stored).collect()
     }
@@ -306,7 +306,7 @@ impl Config {
     pub fn variable(&self, name: &str) -> Option<(&str, Source)> {
         let stored = self.variables.get(name)?;
         Some(match self.variable_overrides.get(name) {
-            Some(value) => (value.as_str(), Source::Env),
+            Some(value) => (value, Source::Env),
             None => (stored, Source::File),
         })
     }
@@ -561,6 +561,26 @@ mod tests {
         );
         assert_eq!(config.variable("MISSING"), None);
         assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn debug_masks_stored_variables_and_environment_overrides() {
+        let (_tmp, path) = config_file("");
+        fs::write(
+            path.with_file_name("env.toml"),
+            "TUNNEL_TOKEN = \"stored-example\"\n",
+        )
+        .unwrap();
+        let config = Config::load_from(path, |name| {
+            (name == "TUNNEL_TOKEN").then(|| "override-from-shell".to_owned())
+        })
+        .unwrap();
+
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("stored-example"), "{debug}");
+        assert!(!debug.contains("override-from-shell"), "{debug}");
+        assert!(debug.contains("s********e"), "{debug}");
+        assert!(debug.contains("o********l"), "{debug}");
     }
 
     #[test]
