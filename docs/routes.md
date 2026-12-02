@@ -179,10 +179,11 @@ holo docker up <stack>
 
 ## If something goes wrong
 
-holo never fails a command because of a route. It logs a warning and skips
-the route in these cases:
+holo never fails a command because of a route. If `public_domain` is unset,
+holo logs one note per stack and skips the routes that need it.
 
-- `public_domain` is not set.
+holo skips the route and logs a warning in each case below.
+
 - `holo.ingress` or `holo.port` is not valid.
 - The service name is not a valid hostname, or another registered stack
   uses it.

@@ -260,6 +260,25 @@ impl Dir {
         self.check_size(name, contents)?;
         let mut staged = Staged::create(self, name, 0o666)?;
         staged.write(contents)?;
+        self.publish_new(name, contents, staged)
+    }
+
+    /// Puts back a deleted file with the contents, owner, group, mode and ACL
+    /// of `old`. Fails, and changes nothing, when `name` exists by then.
+    pub(crate) fn recreate(&self, name: &str, old: &Version) -> Result<Published> {
+        self.check_size(name, &old.bytes)?;
+        let mut staged = Staged::create(self, name, 0o600)?;
+        staged.write(&old.bytes)?;
+        keep_attributes(&staged.file, old, &self.path(name))?;
+        self.publish_new(name, &old.bytes, staged)
+    }
+
+    fn publish_new(
+        &self,
+        name: &str,
+        contents: &[u8],
+        mut staged: Staged<'_>,
+    ) -> Result<Published> {
         staged.file.sync_all().with_context(|| staged.failed())?;
         let version = self.version(name, &staged.file, contents.to_vec())?;
         self.publish(name, &mut staged)?;
@@ -709,6 +728,26 @@ pub(crate) mod tests {
         assert_eq!(fs::read_to_string(&file).unwrap(), "new\n");
         assert_eq!(mode(&file), 0o600);
         assert!(dir.is_current("a.yml", &new));
+        assert_eq!(entries(&path), 1);
+    }
+
+    #[test]
+    fn recreates_a_private_file_only_when_the_name_is_free() {
+        let (_tmp, path, dir) = service();
+        let file = path.join("a.yml");
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&file, Permissions::from_mode(0o600)).unwrap();
+        let old = dir.read("a.yml").unwrap().unwrap();
+        fs::remove_file(&file).unwrap();
+
+        dir.recreate("a.yml", &old).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+        assert_eq!(mode(&file), 0o600);
+
+        fs::write(&file, "another save\n").unwrap();
+        let err = dir.recreate("a.yml", &old).unwrap_err();
+        assert!(err.to_string().contains("appeared while"), "{err}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), "another save\n");
         assert_eq!(entries(&path), 1);
     }
 

@@ -5,6 +5,19 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Stricter host preference rules
+
+holo stops when it loads a preference that breaks one of the new rules.
+If the file contains that value, edit `config.toml` by hand before you run
+holo again. If you set a `HOLO_*` variable with that value, correct it in
+your shell.
+
+- Write `public_domain` in lower case, for example `example.com`.
+- Use only digits `0` to `9` for `uid`, `gid`, and `docker_gid`. For example,
+  change `"+1000"` to `"1000"`.
+- Replace an `autoheal_label` that starts with `holo.` with a label such as
+  `autoheal`. holo reserves `holo.` for its own labels.
+
 ## Notifications for scheduled backups
 
 Schedules set by older versions still run backups and send no messages. To
@@ -239,5 +252,5 @@ to a holo with local overrides, rename or remove any unrelated
 
 Older holo versions ran `docker image prune -a -f` for the whole host on
 each `up`. holo now removes only the images that the stack replaced. See
-[Replaced images](deploy.md). To remove the images that holo leaves behind,
-run `docker image prune -a` by hand when nothing needs them.
+[Replaced images](deploy.md#replaced-images). To remove the images that holo
+leaves behind, run `docker image prune -a` by hand when nothing needs them.

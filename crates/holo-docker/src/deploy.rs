@@ -438,6 +438,7 @@ impl<'a> Deployment<'a> {
                     format!("label=com.docker.compose.service={service}"),
                 ],
             )
+            .envs(&self.env)
             .output(self.stack.root())?;
             Ok(out.split_whitespace().map(str::to_owned).collect())
         };
@@ -447,7 +448,9 @@ impl<'a> Deployment<'a> {
         }
         let mut args = vec!["stop".to_owned()];
         args.extend(ids);
-        Cmd::new("docker", args).output(self.stack.root())?;
+        Cmd::new("docker", args)
+            .envs(&self.env)
+            .output(self.stack.root())?;
         let left = running()?;
         anyhow::ensure!(left.is_empty(), "{} container(s) still run", left.len());
         Ok(())

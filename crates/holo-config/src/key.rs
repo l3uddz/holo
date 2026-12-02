@@ -221,6 +221,10 @@ impl Key {
                     value != "all",
                     "{name} cannot be `all`, which autoheal reads as every container"
                 );
+                ensure!(
+                    !value.starts_with("holo."),
+                    "{name} cannot start with holo., which holo uses for its own labels"
+                );
             }
             Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => ensure!(
                 is_simple_name(value),
@@ -233,13 +237,25 @@ impl Key {
                     "{name} must be an IP address"
                 );
             }
-            Self::PublicDomain | Self::Hostname => ensure!(
+            Self::PublicDomain => {
+                ensure!(
+                    is_dns_name(value),
+                    "{name} must contain only letters, digits, '-' and '.'"
+                );
+                ensure!(
+                    !value.bytes().any(|byte| byte.is_ascii_uppercase()),
+                    "{name} must be in lower case"
+                );
+            }
+            Self::Hostname => ensure!(
                 is_dns_name(value),
                 "{name} must contain only letters, digits, '-' and '.'"
             ),
-            Self::Uid | Self::Gid | Self::DockerGid => {
-                ensure!(value.parse::<u32>().is_ok(), "{name} must be a number");
-            }
+            Self::Uid | Self::Gid | Self::DockerGid => ensure!(
+                value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok(),
+                "{name} must be a number from 0 to {} written with digits 0 to 9 only",
+                u32::MAX
+            ),
             Self::Timezone
             | Self::User
             | Self::DockflarePublicGroup
@@ -429,6 +445,7 @@ mod tests {
             (Key::LanIp, "fd00::1"),
             (Key::PublicDomain, "example.com"),
             (Key::Hostname, "server-1"),
+            (Key::Hostname, "NUC"),
             (Key::Timezone, "Europe/London"),
             (Key::Uid, "1000"),
             (Key::DockerGid, "989"),
@@ -451,10 +468,14 @@ mod tests {
             (Key::StacksDir, "/"),
             (Key::StacksDir, "/home/a b/holo"),
             (Key::PublicIp, "nope"),
+            (Key::PublicDomain, "Example.com"),
             (Key::PublicDomain, "bad_domain.com"),
             (Key::PublicDomain, "a..b"),
             (Key::Hostname, "-x"),
             (Key::Uid, "-1"),
+            (Key::Uid, "+1000"),
+            (Key::Gid, "+1000"),
+            (Key::DockerGid, "+1000"),
             (Key::DockerGid, "docker"),
             (Key::DockerGid, "4294967296"),
             (Key::User, "a b"),
@@ -466,6 +487,8 @@ mod tests {
             (Key::AutohealLabel, "autoheal=true"),
             (Key::AutohealLabel, "a b"),
             (Key::AutohealLabel, "-autoheal"),
+            (Key::AutohealLabel, "holo.stack"),
+            (Key::AutohealLabel, "holo.managed"),
         ];
         for (key, value) in invalid {
             assert!(key.validate(value).is_err(), "{key:?}={value}");

@@ -38,6 +38,16 @@ Before `up`, `down`, and `config`, holo SHALL write `.compose.auto.yml` in the s
 - **WHEN** holo generates the file
 - **THEN** the default network is `name: "edge"`
 
+### Requirement: Quoting a single include path
+
+For an include without a local override, holo SHALL leave the path unquoted if the service directory name contains only ASCII letters, digits, underscores, periods and hyphens. Otherwise, holo SHALL double-quote the path and write each `$` as `$$` so that Compose reads it literally.
+
+#### Scenario: Service directory with a space and hash
+
+- **GIVEN** the enabled service directory `web #2` without a `compose.local.yml`
+- **WHEN** holo generates the file
+- **THEN** the include entry is `- "./web #2/compose.yml"`
+
 ### Requirement: Disabled services
 
 A service SHALL be disabled when its directory holds a regular file named `.disabled`. holo SHALL leave a disabled service out of `.compose.auto.yml`. A `.disabled` directory or other non-regular entry SHALL NOT disable the service.

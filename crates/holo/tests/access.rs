@@ -37,9 +37,14 @@ const RULES: &str = r#"[{"name":"holo-owner","decision":"allow","include":[{"ema
 /// `up-fails`. The image step lists `image-containers` and `image-inspect`,
 /// which `up` replaces with their `-after` files, finds the images and
 /// their tags in `image-tags`, and `image rm` always fails. The project
-/// folder check lists `project-folders`.
+/// folder check lists `project-folders`. The safety stop commands also
+/// record the value of `HOLO_PUBLIC_DOMAIN`.
 const DOCKER: &str = r##"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+case "$*" in
+  "ps -q --filter label=com.docker.compose.project="*" --filter label=com.docker.compose.service="*|"stop "*)
+    printf '%s %s\n' "$1" "$HOLO_PUBLIC_DOMAIN" >> "$HOLO_TEST_DIR/stop-env.log" ;;
+esac
 case "$*" in
   "context inspect"*) true ;;
   "network ls"*) echo bridge ;;
@@ -847,6 +852,10 @@ fn stops_the_ui_when_the_route_answers_without_a_login() {
     let log = fx.docker_log();
     assert!(log.contains("ps -q --filter label=com.docker.compose.project=stack --filter label=com.docker.compose.service=dockflare"), "{log}");
     assert!(log.contains("stop abc123"), "{log}");
+    assert_eq!(
+        fs::read_to_string(fx.path("stop-env.log")).unwrap(),
+        "ps example.com\nstop example.com\nps example.com\n"
+    );
     assert_eq!(fx.local(), None);
 }
 

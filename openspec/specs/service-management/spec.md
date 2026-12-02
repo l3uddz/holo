@@ -764,13 +764,19 @@ Every hint of `override` SHALL name the service by its full id `<stack>/<name>`,
 
 ### Requirement: Override file writes
 
-holo SHALL write `compose.local.yml`, the editor's skeleton included, as a whole, so a reader never sees a partly written file, and SHALL refuse contents larger than 1 MiB. A file holo creates SHALL never replace a file that appeared meanwhile, and SHALL get the user's umask. When holo rewrites an existing file, it SHALL keep its owner, group, mode, and access ACL. A save that holo displaces SHALL be kept.
+holo SHALL write `compose.local.yml`, the editor's skeleton included, as a whole, so a reader never sees a partly written file, and SHALL refuse contents larger than 1 MiB. A file holo creates SHALL never replace a file that appeared meanwhile. When holo creates an override from scratch, it SHALL apply the user's umask. When holo rewrites an existing file or restores a file it deleted, it SHALL keep its owner, group, mode, and access ACL. A save that holo displaces SHALL be kept.
 
 #### Scenario: Private file
 
 - **GIVEN** `compose.local.yml` has mode `0600`
 - **WHEN** the user runs `holo docker override web --label a=1`
 - **THEN** the file still has mode `0600`
+
+#### Scenario: Rollback of a deleted private file
+
+- **GIVEN** `compose.local.yml` has mode `0600` and contains only the label `a`
+- **WHEN** the user runs `holo docker override web --unset-label a` and validation fails
+- **THEN** holo restores the file with its original contents and mode `0600`
 
 ### Requirement: Override values stay out of logs
 
