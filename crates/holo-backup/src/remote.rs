@@ -203,9 +203,26 @@ impl<'a> Remote<'a> {
         rclone::copy(self.interrupt, args, &progress)
     }
 
-    fn upload_missing(&self, base: &Path, runs: &Runs, plan: &mut RemotePlan<'_>) -> Result<bool> {
-        if plan.uploads.is_empty() {
+    fn note_nothing_to_upload(&self, local: &[LocalRun]) {
+        let own = local
+            .iter()
+            .any(|run| run.finished() && run.host.as_deref() == Some(self.host));
+        if own {
             note!("every run is on the remote");
+        } else {
+            note!("no finished local run of host `{}` to upload", self.host);
+        }
+    }
+
+    fn upload_missing(
+        &self,
+        base: &Path,
+        runs: &Runs,
+        plan: &mut RemotePlan<'_>,
+        local: &[LocalRun],
+    ) -> Result<bool> {
+        if plan.uploads.is_empty() {
+            self.note_nothing_to_upload(local);
         }
         let mut failed = false;
         for run in &plan.uploads {
@@ -271,7 +288,7 @@ impl<'a> Remote<'a> {
             return Ok(true);
         };
         let mut plan = RemotePlan::new(&local, uploaded, self.host, keep);
-        let upload = self.upload_missing(base, &runs, &mut plan);
+        let upload = self.upload_missing(base, &runs, &mut plan, &local);
         if let Some(summary) = summary.as_deref_mut() {
             summary.record_uploads(&plan);
         }

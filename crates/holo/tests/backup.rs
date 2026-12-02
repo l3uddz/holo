@@ -2639,6 +2639,25 @@ fn a_missing_rclone_is_reported_after_the_run_is_written() {
 }
 
 #[test]
+fn upload_says_when_no_local_run_belongs_to_this_host() {
+    let fx = Fixture::with_rclone();
+    fx.create().assert().success();
+    fx.holo()
+        .args(["config", "set", "hostname", "other"])
+        .assert()
+        .success();
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "· no finished local run of host `other` to upload",
+        ))
+        .stderr(predicate::str::contains("every run is on the remote").not());
+}
+
+#[test]
 fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() {
     let fx = Fixture::with_rclone();
     let old = fx.seed_run(FIRST_RUN);
