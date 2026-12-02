@@ -623,9 +623,11 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   damaged `manifest.toml`. holo never deletes it. Remove the folder with
   `rclone purge` if you do not need it.
 - If `holo backup ls --remote` shows a run as `incomplete`, an upload or a
-  removal stopped half way. holo never deletes such a folder. A later
-  upload of the same local run completes it. Otherwise remove it with
-  `rclone purge`.
+  removal stopped half way. holo finishes a removal on the next upload or
+  backup: before it deletes a run, it renames the run's `manifest.toml` to
+  `holo-expiring`, and later runs purge every folder with that file. holo
+  never deletes an incomplete upload. A later upload of the same local run
+  completes it. Otherwise remove it with `rclone purge`.
 - If `holo backup schedule` says that holo did not write a unit file,
   another tool owns `holo-backup.service` or `holo-backup.timer`. Move that
   file away. Then set the schedule again.

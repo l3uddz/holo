@@ -22,6 +22,11 @@ use crate::{combined, rclone, run, table, verify};
 type Files = BTreeMap<String, u64>;
 type Runs = BTreeMap<String, RemoteRun>;
 
+/// The file that marks a run folder whose removal started: expiry moves
+/// `manifest.toml` to it before the purge, so a later run can finish a
+/// purge that failed, while other folders without a manifest stay.
+const EXPIRING_FILE: &str = "holo-expiring";
+
 #[derive(Default)]
 struct RemoteRun {
     files: Files,
@@ -30,6 +35,11 @@ struct RemoteRun {
 impl RemoteRun {
     fn uploaded(&self) -> bool {
         self.files.contains_key(MANIFEST_FILE)
+    }
+
+    /// Whether the removal of this run started and did not finish.
+    fn expiring(&self) -> bool {
+        !self.uploaded() && self.files.contains_key(EXPIRING_FILE)
     }
 
     fn size(&self) -> u64 {
@@ -266,6 +276,8 @@ impl<'a> Remote<'a> {
         Ok(failed)
     }
 
+    /// Removes the uploaded runs `names`: each manifest first becomes the
+    /// expiry marker, then the folder goes.
     fn expire(&self, names: Vec<&str>, mut summary: Option<&mut Summary>) -> Result<bool> {
         let mut failed = false;
         for name in names {
@@ -273,25 +285,63 @@ impl<'a> Remote<'a> {
             let path = self.run_path(name);
             let removed = rclone::run(
                 self.interrupt,
-                "deletefile",
-                [format!("{path}/{MANIFEST_FILE}")],
+                "moveto",
+                [
+                    format!("{path}/{MANIFEST_FILE}"),
+                    format!("{path}/{EXPIRING_FILE}"),
+                ],
             )
             .and_then(|_| rclone::run(self.interrupt, "purge", [path]));
-            match removed {
-                Ok(_) => {
-                    if let Some(summary) = summary.as_deref_mut() {
-                        summary.removed_remote += 1;
-                    }
-                    note!("removed run {name} from the remote");
-                }
-                Err(err) => {
-                    self.interrupt.check()?;
-                    warn!("cannot remove run {name} from the remote: {err:#}");
-                    failed = true;
-                }
+            failed |= self.record_removal(name, removed, summary.as_deref_mut(), "removed")?;
+        }
+        Ok(failed)
+    }
+
+    /// Purges the run folders whose removal started in an earlier run and
+    /// failed, and drops them from `runs`.
+    fn finish_expiries(&self, runs: &mut Runs, mut summary: Option<&mut Summary>) -> Result<bool> {
+        let names: Vec<String> = runs
+            .iter()
+            .filter(|(_, run)| run.expiring())
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut failed = false;
+        for name in names {
+            self.interrupt.check()?;
+            let removed = rclone::run(self.interrupt, "purge", [self.run_path(&name)]);
+            let ok = removed.is_ok();
+            failed |=
+                self.record_removal(&name, removed, summary.as_deref_mut(), "finished removing")?;
+            if ok {
+                runs.remove(&name);
             }
         }
         Ok(failed)
+    }
+
+    /// Logs and counts one removal. Returns whether it failed; an
+    /// interrupt is an error.
+    fn record_removal<T>(
+        &self,
+        name: &str,
+        removed: Result<T>,
+        summary: Option<&mut Summary>,
+        verb: &str,
+    ) -> Result<bool> {
+        match removed {
+            Ok(_) => {
+                if let Some(summary) = summary {
+                    summary.removed_remote += 1;
+                }
+                note!("{verb} run {name} from the remote");
+                Ok(false)
+            }
+            Err(err) => {
+                self.interrupt.check()?;
+                warn!("cannot remove run {name} from the remote: {err:#}");
+                Ok(true)
+            }
+        }
     }
 
     fn maintain(
@@ -306,9 +356,10 @@ impl<'a> Remote<'a> {
             let uploaded = self.uploaded(base, &runs, &local)?;
             Ok((runs, uploaded))
         });
-        let Some((runs, uploaded)) = self.checked_listing(listing)? else {
+        let Some((mut runs, uploaded)) = self.checked_listing(listing)? else {
             return Ok(true);
         };
+        let finish_failed = self.finish_expiries(&mut runs, summary.as_deref_mut())?;
         let mut plan = RemotePlan::new(&local, uploaded, self.host, keep);
         let upload = self.upload_missing(base, &runs, &mut plan, &local);
         if let Some(summary) = summary.as_deref_mut() {
@@ -320,7 +371,7 @@ impl<'a> Remote<'a> {
         let local_plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
         warn_pending(plan.pending_count(), local_plan.kept_not_uploaded);
         let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt, summary)?;
-        Ok(upload_failed || expiry_failed || local_failed)
+        Ok(finish_failed || upload_failed || expiry_failed || local_failed)
     }
 }
 

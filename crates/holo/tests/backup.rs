@@ -284,7 +284,7 @@ print(json.dumps([
         target=$(path "$2")
         if within_max_size "$source"; then cp -- "$source" "$target"; fi
         ;;
-    deletefile) block_if_requested; rm -- "$(path "$1")" ;;
+    moveto) block_if_requested; mv -- "$(path "$1")" "$(path "$2")" ;;
     purge) [ "${FAKE_RCLONE_PURGE_FAILURE-}" != 1 ]; rm -r -- "$(path "$1")" ;;
     *) exit 2 ;;
 esac
@@ -2516,7 +2516,7 @@ fn a_newer_failed_upload_does_not_expire_an_uploaded_run() {
     assert!(log.contains(&format!(
         "cat --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml"
     )));
-    assert!(!log.contains("deletefile "));
+    assert!(!log.contains("moveto "));
     assert!(!log.contains("purge "));
 }
 
@@ -2630,14 +2630,45 @@ fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folde
     assert!(fx.path(&foreign).is_file());
     let log = fx.rclone_log();
     assert!(log.contains(&format!(
-        "deletefile --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml\n\
+        "moveto --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml copy:servers/host/{FIRST_RUN}/holo-expiring\n\
          purge --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}\n"
     )));
 }
 
 #[test]
+fn a_failed_purge_is_finished_by_the_next_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    // An interrupted upload has no marker and must stay.
+    let partial = format!("remote/servers/host/{SECOND_RUN}/holo.tar.zst");
+    fx.write(&partial, "unfinished archive");
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_PURGE_FAILURE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "cannot remove run {FIRST_RUN} from the remote"
+        )));
+    assert!(!old.join("manifest.toml").exists());
+    assert!(old.join("holo-expiring").is_file());
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "finished removing run {FIRST_RUN} from the remote"
+        )));
+    assert!(!old.exists());
+    assert!(fx.path(&partial).is_file());
+}
+
+#[test]
 fn term_after_the_run_is_written_warns_and_stops_upload_or_retention() {
-    for operation in ["copy", "deletefile"] {
+    for operation in ["copy", "moveto"] {
         let fx = Fixture::with_rclone();
         fx.seed_run(FIRST_RUN);
         let remote = fx.move_to_remote(FIRST_RUN, "host");
@@ -2660,8 +2691,8 @@ fn term_after_the_run_is_written_warns_and_stops_upload_or_retention() {
         assert!(remote.join("manifest.toml").is_file());
         assert!(local.join("manifest.toml").is_file());
         let log = fx.rclone_log();
-        assert_eq!(log.contains("copyto "), operation == "deletefile");
-        assert_eq!(log.contains("deletefile "), operation == "deletefile");
+        assert_eq!(log.contains("copyto "), operation == "moveto");
+        assert_eq!(log.contains("moveto "), operation == "moveto");
         assert!(!log.contains("purge "));
     }
 }
