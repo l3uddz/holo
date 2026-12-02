@@ -182,6 +182,12 @@ holo SHALL write the archived config file to the current config path and `env.to
 - **WHEN** holo checks the configuration before a restore
 - **THEN** holo fails with `the archived config.toml or env.toml is not valid for this holo: <cause>` and omits `env.toml` values from the error
 
+#### Scenario: Private staging folders
+
+- **GIVEN** a stack whose `.env` has mode 0644 inside a folder that only its owner can enter
+- **WHEN** holo restores the config and stacks, or checks them in a dry run
+- **THEN** holo stages the files in folders with mode 0700, so no other local user can read them, and applies the archived mode of each stack folder after the copy
+
 #### Scenario: New host with another home folder
 
 - **GIVEN** a run from a host where `HOME=/home/alice`, with the stack `media` at `/home/alice/holo/media` and no `stacks_dir` set, and a new host with `HOME=/home/bob` and no config file

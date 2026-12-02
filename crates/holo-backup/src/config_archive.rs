@@ -277,7 +277,7 @@ impl ConfigPlan {
 }
 
 fn unpack_config(file: File, parent: &Path, stacks: usize) -> Result<(TempDir, DirectoryModes)> {
-    let dir = tempfile::tempdir_in(parent)?;
+    let dir = private_dir_in(parent)?;
     let root = dir.path();
     let mut modes = BTreeMap::new();
     config_members(file, stacks, |entry, path| {
@@ -680,7 +680,7 @@ impl WritePlan {
         let parent = parent(&self.target);
         fs::create_dir_all(parent)?;
         if self.source.is_dir() {
-            let stage = tempfile::tempdir_in(parent)?;
+            let stage = private_dir_in(parent)?;
             copy_tree(&self.source, stage.path())?;
             apply_directory_modes(stage.path(), &self.modes)?;
             Ok(Stage::Directory(stage))
@@ -845,6 +845,14 @@ fn copy_tree(root: &Path, target: &Path) -> Result<()> {
         copy_entry(path, &target, &meta, entry.depth())?;
     }
     Ok(())
+}
+
+/// A temporary folder that only the owner can enter, so staged stack files
+/// such as `.env` stay private until their archived modes are applied.
+fn private_dir_in(parent: &Path) -> io::Result<TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
 }
 
 fn apply_directory_modes(root: &Path, modes: &DirectoryModes) -> Result<()> {
@@ -1047,6 +1055,41 @@ mod tests {
             }
             assert_eq!(fs::read_dir(root.path()).unwrap().count(), 0, "{members:?}");
         }
+    }
+
+    #[test]
+    fn unpacks_the_config_archive_into_a_private_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let mut tar = Builder::new(Vec::new());
+        raw_member(&mut tar, EntryType::Regular, "config/env.toml");
+        let mut file = tempfile::tempfile().unwrap();
+        zstd::stream::copy_encode(tar.into_inner().unwrap().as_slice(), &mut file, 1).unwrap();
+        io::Seek::rewind(&mut file).unwrap();
+
+        let (staged, _) = unpack_config(file, root.path(), 1).unwrap();
+        assert_eq!(mode_of(staged.path()), 0o700);
+    }
+
+    #[test]
+    fn a_staged_stack_gets_its_archived_mode_after_the_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        fs::create_dir(&source).unwrap();
+        fs::write(source.join(".env"), "KEY=value\n").unwrap();
+        for mode in [0o755, 0o750] {
+            let write = WritePlan {
+                source: source.clone(),
+                target: dir.path().join("target/media"),
+                action: Action::Write,
+                modes: BTreeMap::from([(PathBuf::new(), mode)]),
+            };
+            let staged = write.stage().unwrap();
+            assert_eq!(mode_of(staged.path()), mode);
+        }
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     fn raw_member(tar: &mut Builder<Vec<u8>>, kind: EntryType, path: &str) {
