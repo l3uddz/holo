@@ -437,7 +437,7 @@ For a supported app name, holo SHALL use the default rules if the file is absent
 
 - **GIVEN** `backup.toml` for a service with a supported app name links to a missing target
 - **WHEN** the user runs `holo backup create` or its dry run
-- **THEN** holo reports `<file> is a link to a missing target, so holo cannot read its backup rules; mount its target or remove the link`
+- **THEN** holo reports `<file> is a link to a missing target, so holo cannot read it; mount its target or remove the link`
 - **AND** holo exits with 1 before taking a snapshot, stopping containers, writing a run or applying retention
 
 ### Requirement: Labels belong to the app their service binds

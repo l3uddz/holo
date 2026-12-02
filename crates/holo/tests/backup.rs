@@ -1699,7 +1699,7 @@ fn assert_dangling_link_stops_backup(fx: &Fixture, link: &Path) {
 #[test]
 fn backup_dry_run_refuses_dangling_links_to_rules_or_compose_overrides() {
     for (file, reason) in [
-        ("backup.toml", "read its backup rules"),
+        ("backup.toml", "read it"),
         ("compose.local.yml", "check it"),
     ] {
         let fx = Fixture::new();

@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use holo_config::Config;
+use holo_config::{Config, dangling_link_error};
 use serde_json::Value;
 
 use crate::compose;
@@ -98,10 +98,7 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             let services = backup_services(stack.root())?;
             // Restore also reads services from staged stacks, where external links can dangle.
             if let Some(link) = stack.dangling_link()? {
-                bail!(
-                    "{} is a link to a missing target, so holo cannot check it; mount its target or remove the link",
-                    link.display()
-                );
+                return Err(dangling_link_error(&link, "check it"));
             }
             let compose = Deployment::new(name, &stack, config)
                 .quiet()
