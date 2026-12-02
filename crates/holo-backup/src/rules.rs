@@ -1,8 +1,7 @@
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
+use holo_config::read_or_empty;
 use holo_docker::view::ComposeService;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
@@ -29,19 +28,7 @@ struct Settings {
 impl Rules {
     pub(crate) fn read(dir: &Path) -> Result<Self> {
         let file = dir.join("backup.toml");
-        let input = match fs::read_to_string(&file) {
-            Err(err) if err.kind() == ErrorKind::NotFound => match fs::symlink_metadata(&file) {
-                Ok(metadata) if metadata.is_symlink() => bail!(
-                    "{} is a link to a missing target, so holo cannot read its backup rules; mount its target or remove the link",
-                    file.display()
-                ),
-                Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Self::default()),
-                Ok(_) => Err(err),
-                Err(err) => Err(err),
-            },
-            result => result,
-        }
-        .with_context(|| format!("read {}", file.display()))?;
+        let input = read_or_empty(&file)?;
         let settings: Settings = toml::from_str(&input).map_err(|_| {
             anyhow::anyhow!(
                 "{} must contain only a boolean skip and a list of exclude strings",
@@ -137,6 +124,8 @@ pub(crate) fn bind_source(source: &Path) -> Result<PathBuf> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
@@ -188,7 +177,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "{} is a link to a missing target, so holo cannot read its backup rules; mount its target or remove the link",
+                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
                 file.display()
             )
         );

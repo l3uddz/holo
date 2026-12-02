@@ -28,6 +28,7 @@ pub use crate::cli::{ConfigArgs, run};
 pub use crate::env::{mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 use crate::file::default_path;
+pub use crate::file::{dangling_link_error, read_or_empty};
 pub use crate::key::Key;
 pub use crate::lock::{BackupLock, BackupLockHeld};
 

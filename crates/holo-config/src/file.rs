@@ -30,18 +30,20 @@ pub(crate) fn read(path: &Path) -> Result<Contents> {
     parse(&text).with_context(|| format!("invalid config {}", path.display()))
 }
 
-/// Reads TOML text. An absent file defaults to empty text. A dangling link is an error.
-pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
+/// Reads a UTF-8 file. An absent file gives an empty string.
+///
+/// # Errors
+///
+/// Returns an error if the path is a link to a missing target or the file
+/// cannot be read.
+pub fn read_or_empty(path: &Path) -> Result<String> {
     let err = match fs::read_to_string(path) {
         Ok(text) => return Ok(text),
         Err(err) => err,
     };
     if err.kind() == ErrorKind::NotFound {
         match fs::symlink_metadata(path) {
-            Ok(meta) if meta.is_symlink() => bail!(
-                "{} is a link to a missing target, so holo cannot read it; mount its target or remove the link",
-                path.display()
-            ),
+            Ok(meta) if meta.is_symlink() => return Err(dangling_link_error(path, "read it")),
             Err(err) if err.kind() == ErrorKind::NotFound => return Ok(String::new()),
             Err(err) => {
                 return Err(err).with_context(|| format!("failed to check {}", path.display()));
@@ -50,6 +52,16 @@ pub(crate) fn read_or_empty(path: &Path) -> Result<String> {
         }
     }
     Err(err).with_context(|| format!("failed to read {}", path.display()))
+}
+
+/// Builds the error for a link to a missing target.
+/// Use `what` to describe what holo cannot do, such as `"read it"`.
+#[must_use]
+pub fn dangling_link_error(path: &Path, what: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "{} is a link to a missing target, so holo cannot {what}; mount its target or remove the link",
+        path.display()
+    )
 }
 
 /// Writes `contents` to `path` atomically, through a new temporary file and
