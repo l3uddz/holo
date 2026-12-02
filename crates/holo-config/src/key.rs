@@ -445,7 +445,7 @@ mod tests {
             (Key::LanIp, "fd00::1"),
             (Key::PublicDomain, "example.com"),
             (Key::Hostname, "server-1"),
-            (Key::Hostname, "NUC"),
+            (Key::Hostname, "Server-1"),
             (Key::Timezone, "Europe/London"),
             (Key::Uid, "1000"),
             (Key::DockerGid, "989"),
