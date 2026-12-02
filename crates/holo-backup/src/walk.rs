@@ -1,7 +1,6 @@
 use std::collections::HashSet;
 use std::fs::{self, File, Metadata, OpenOptions};
 use std::io::{self, ErrorKind, Read as _};
-use std::os::unix::ffi::OsStringExt as _;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -203,72 +202,15 @@ pub(crate) fn open_file_as(path: &Path, label: &Path) -> Result<File> {
         .with_context(|| format!("read {}", label.display()))
 }
 
-pub(crate) struct Mount {
-    pub path: PathBuf,
-    pub user_delete: bool,
-}
-
 pub(crate) fn read_mountinfo() -> io::Result<Vec<u8>> {
-    #[cfg(debug_assertions)]
-    if let Some(path) = std::env::var_os("HOLO_TEST_MOUNTINFO") {
-        return fs::read(path);
-    }
-    fs::read("/proc/self/mountinfo")
+    holo_system::mountinfo::read()
 }
 
 pub(crate) fn mount_points(input: &[u8]) -> HashSet<PathBuf> {
-    mount_info(input)
+    holo_system::mountinfo::parse(input)
         .into_iter()
         .map(|mount| mount.path)
         .collect()
-}
-
-pub(crate) fn mount_info(input: &[u8]) -> Vec<Mount> {
-    input
-        .split(|&b| b == b'\n')
-        .filter_map(parse_mount)
-        .collect()
-}
-
-fn parse_mount(line: &[u8]) -> Option<Mount> {
-    let fields: Vec<_> = line
-        .split(u8::is_ascii_whitespace)
-        .filter(|field| !field.is_empty())
-        .collect();
-    let mount = fields.get(4)?;
-    let opts = fields.get(5)?;
-    let end = fields.iter().position(|field| *field == b"-")?;
-    let super_opts = fields.get(end + 3)?;
-    let allows = |options: &[u8]| {
-        options
-            .split(|&b| b == b',')
-            .any(|option| option == b"user_subvol_rm_allowed")
-    };
-    Some(Mount {
-        path: PathBuf::from(std::ffi::OsString::from_vec(unescape(mount))),
-        user_delete: allows(opts) || allows(super_opts),
-    })
-}
-
-fn unescape(mut input: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    while let Some((&first, rest)) = input.split_first() {
-        if let [
-            b'\\',
-            a @ b'0'..=b'3',
-            b @ b'0'..=b'7',
-            c @ b'0'..=b'7',
-            tail @ ..,
-        ] = input
-        {
-            bytes.push((a - b'0') * 64 + (b - b'0') * 8 + (c - b'0'));
-            input = tail;
-        } else {
-            bytes.push(first);
-            input = rest;
-        }
-    }
-    bytes
 }
 
 /// Supplies exactly the advertised number of bytes. A file that shrank

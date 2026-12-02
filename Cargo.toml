@@ -23,6 +23,7 @@ holo-docker = { path = "crates/holo-docker", version = "0.17.2" }
 holo-http = { path = "crates/holo-http", version = "0.17.2" }
 holo-log = { path = "crates/holo-log", version = "0.17.2" }
 holo-tui = { path = "crates/holo-tui", version = "0.17.2" }
+holo-system = { path = "crates/holo-system", version = "0.17.2" }
 holo-update = { path = "crates/holo-update", version = "0.17.2" }
 ignore = "0.4.25"
 predicates = "3.1.4"
