@@ -77,11 +77,13 @@ impl fmt::Display for Refused {
 /// The file the editor form starts from: comments and the service's key,
 /// which Compose accepts as it is.
 pub(crate) fn skeleton(service: &str) -> String {
+    let comment = service.escape_debug();
+    let key = quote(service);
     format!(
-        "# Changes to the service {service} on this host. holo merges this file over\n\
+        "# Changes to the service {comment} on this host. holo merges this file over\n\
          # compose.yml next to it, and `holo update` never changes it. See \"Local\n\
          # overrides\" in holo's docs/services.md for the merge rules.\n\
-         services:\n  \"{service}\":\n    # labels:\n    #   holo.ingress: \"private\"\n\
+         services:\n  {key}:\n    # labels:\n    #   holo.ingress: \"private\"\n\
          \x20   # environment:\n    #   TZ: \"UTC\"\n"
     )
 }
@@ -824,6 +826,19 @@ mod tests {
                 1
             )
         );
+    }
+
+    #[test]
+    fn the_skeleton_of_an_odd_service_name_stays_editable() {
+        for service in ["web\"1", "a\\b", "line\nfeed"] {
+            let text = skeleton(service);
+            assert_eq!(text.lines().count(), skeleton("web").lines().count());
+            let (edited, _) = apply(&text, service, &[label("a", "1")]).unwrap();
+            assert_eq!(
+                entries(&edited, service, Map::Labels).unwrap(),
+                [("a".to_owned(), Some("1".to_owned()))]
+            );
+        }
     }
 
     #[test]
