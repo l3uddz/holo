@@ -2940,9 +2940,12 @@ fn backup_needs_room_for_the_config_and_selected_apps_before_it_stops_them() {
     fx.create()
         .args(["--dry-run", "alpha"])
         .env("HOLO_BACKUP_MIN_FREE", "1G")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
         .env("HOLO_TEST_FREE_SPACE", "0")
         .assert()
         .success()
+        .stderr(predicate::str::contains("would remove run").not())
+        .stderr(predicate::str::contains("stop container").not())
         .stderr(predicate::str::contains(format!(
             "0 B free at {}, estimated run size {needed}",
             fx.path("backups").display()

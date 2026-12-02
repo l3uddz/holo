@@ -130,7 +130,8 @@ in `backup_dir`. It uses this host's newest healthy run to estimate the space fo
 earlier archive to estimate from, it uses zero for the check below. A dry run
 shows the estimate next to the free space when holo has one.
 If the estimate exceeds the free space, the dry run warns that the real
-run will fail. The warning includes both sizes, and the preview continues.
+run will fail. The warning includes both sizes, and the preview ends there,
+before it lists container stops or the runs it would remove.
 
 To leave free space for apps, set a minimum before you run a backup.
 

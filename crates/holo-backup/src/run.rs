@@ -833,6 +833,7 @@ fn preview_space(config: &Config, base: &Path, estimate: Option<u64>) -> Result<
                 "the run would fail: {}",
                 insufficient_space(space.free, estimate)
             );
+            return Ok(true);
         }
         None => note!("no earlier run to estimate the size of this run"),
         Some(_) => {}
