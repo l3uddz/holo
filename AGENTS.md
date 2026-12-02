@@ -322,12 +322,13 @@ Add or update tests with every behavior change. Keep `Cargo.lock` committed.
   to it directly: every change lands through a pull request into `main` with
   passing CI.
 - The repository allows only merge commits (squash and rebase merges are
-  disabled) and deletes head branches on merge. A ruleset on `main`
-  enforces this: changes land only through a pull request with a merge
-  commit and one approval, the seven CI checks (`check`, `test`, `deny`,
-  `msrv`, `build-musl`, `docker (classic)` and `docker (containerd)`) must
-  pass, and force pushes and deletion are blocked. Renaming a CI job means
-  updating the ruleset.
+  disabled) and deletes head branches on merge. A ruleset on `main` enforces
+  this: changes land only through a pull request with a merge commit and one
+  approval, the seven CI checks (`check`, `test`, `deny`, `msrv`,
+  `build-musl`, `docker (classic)` and `docker (containerd)`) must pass, and
+  force pushes and deletion are blocked. A push dismisses the earlier
+  approvals, so every new commit needs a new approval. Renaming a CI job
+  means updating the ruleset.
 - CodeRabbit reviews pull requests with the settings in `.coderabbit.yaml`.
   The repository has too few stars for automatic reviews, so ask for one
   with a `@coderabbitai review` comment after each push. CodeRabbit approves
