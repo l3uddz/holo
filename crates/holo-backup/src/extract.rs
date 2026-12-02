@@ -529,7 +529,7 @@ mod tests {
 
         let mut stream = Vec::new();
         let rules = ignore::gitignore::Gitignore::empty();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let dest = dir.path().join("dest");
         unpack(stream.as_slice(), &dest, identity()).unwrap();
         check_round_trip(&dest, time);
@@ -565,7 +565,14 @@ mod tests {
         }
 
         let mut bytes = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         verify(bytes.as_slice(), identity()).unwrap();
         let dest = dir.path().join("dest");
         unpack(bytes.as_slice(), &dest, identity()).unwrap();
@@ -651,7 +658,14 @@ mod tests {
         )
         .unwrap();
         let mut bytes = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut bytes).unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut bytes,
+        )
+        .unwrap();
         let mut tar = tar::Archive::new(zstd::Decoder::new(bytes.as_slice()).unwrap());
         let file = tar.entries().unwrap().nth(1).unwrap().unwrap();
         assert_eq!(file.header().mtime().unwrap(), 0);
@@ -802,8 +816,14 @@ mod tests {
         .unwrap();
 
         let mut stream = Vec::new();
-        crate::archive::write(&src, 1, &ignore::gitignore::Gitignore::empty(), &mut stream)
-            .unwrap();
+        crate::archive::write(
+            &src,
+            1,
+            false,
+            &ignore::gitignore::Gitignore::empty(),
+            &mut stream,
+        )
+        .unwrap();
         let dest = dir.path().join("dest");
         unpack(stream.as_slice(), &dest, identity()).unwrap();
         let meta = fs::metadata(dest.join("private")).unwrap();
@@ -842,7 +862,7 @@ mod tests {
         fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
         let rules = ignore::gitignore::Gitignore::empty();
         let mut stream = Vec::new();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let stage = parent.join("stage");
         unpack(stream.as_slice(), &stage, identity()).unwrap();
 
@@ -872,7 +892,7 @@ mod tests {
         let mut recorded_acl = vec![0; acl.len()];
         let len = at::lgetxattr(&src, "system.posix_acl_access", &mut recorded_acl[..]).unwrap();
         stream.clear();
-        crate::archive::write(&src, 1, &rules, &mut stream).unwrap();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
         let stage = parent.join("stage-with-acl");
         unpack(stream.as_slice(), &stage, identity()).unwrap();
         let mut restored_acl = vec![0; acl.len()];

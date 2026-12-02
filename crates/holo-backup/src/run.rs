@@ -556,7 +556,14 @@ impl Job<'_> {
         let app = self.app;
         let mut archive = self.record();
         let path = dir.join("apps").join(format!("{}.tar.zst", app.name));
-        match helper.archive(app, &self.source, &path, workers, self.total) {
+        match helper.archive(
+            app,
+            &self.source,
+            &path,
+            workers,
+            self.mode == "snapshot",
+            self.total,
+        ) {
             Ok(result) => {
                 archive.sha256 = Some(result.sha256);
                 archive.size = result.stats.bytes;

@@ -109,6 +109,8 @@ enum HelperCommand {
         source: PathBuf,
         workers: u32,
         #[arg(long)]
+        snapshot: bool,
+        #[arg(long)]
         exclude: Vec<String>,
     },
     Extract {
@@ -164,11 +166,13 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
         HelperCommand::Archive {
             source,
             workers,
+            snapshot,
             exclude,
         } => {
             let stats = archive::write(
                 &source,
                 workers,
+                snapshot,
                 &rules::matcher(exclude.iter().map(String::as_str))?,
                 std::io::stdout().lock(),
             )?;
