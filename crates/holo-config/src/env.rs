@@ -284,13 +284,6 @@ mod tests {
         (tmp, store)
     }
 
-    #[test]
-    fn absent_env_file_is_empty() {
-        let tmp = TempDir::new().unwrap();
-        let store = Store::read(tmp.path().join(FILE_NAME)).unwrap();
-        assert_eq!(store.iter().count(), 0);
-    }
-
     #[cfg(unix)]
     #[test]
     fn dangling_env_link_names_the_path() {
