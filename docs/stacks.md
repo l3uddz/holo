@@ -227,7 +227,7 @@ If the stack still has `core/` or `app/` folders from an older holo, see
 - If `holo docker up` refuses a stack because it holds a service from the
   `dockflare`, `caddy`, or `autoheal` template, move that service to `infra`.
   The error says how.
-- If `holo docker up`, `down`, or `access` says that containers of another
+- If `holo docker up` or `down` says that containers of another
   folder also use the Compose project, another folder uses the same
   project name. See [Shared hosts](#shared-hosts).
 - If `holo docker up` skips a new stack with a note, the stack has no
