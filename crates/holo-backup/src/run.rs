@@ -548,11 +548,11 @@ impl Job<'_> {
 
 fn mode_for(host: &Host, path: &Path, snapshot: bool) -> Result<&'static str> {
     if snapshot {
-        if !host.has_app_root(path)? {
+        if !(host.has_app_root(path)? || host.has_mount_below(path)) {
             return Ok("snapshot");
         }
         note!(
-            "{} has its own subvolume or mount; stopping the app",
+            "{} has its own subvolume or a mount in it; stopping the app",
             path.display()
         );
     }
@@ -739,7 +739,13 @@ impl FreeSpace {
     }
 
     fn shortfall(self, minimum: u64) -> String {
-        let estimate = self.estimate.unwrap_or_default();
+        let Some(estimate) = self.estimate else {
+            return format!(
+                "backup_dir has {} free, less than backup_min_free {}",
+                size(self.free),
+                size(minimum)
+            );
+        };
         format!(
             "backup_dir has {} free, the new run needs about {}, which would leave {}, less than backup_min_free {}",
             size(self.free),
@@ -887,6 +893,18 @@ fn storage_full(err: &anyhow::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortfall_without_an_estimate_reports_only_free_space_and_minimum() {
+        let space = FreeSpace {
+            free: 60,
+            estimate: None,
+        };
+        assert_eq!(
+            space.shortfall(100),
+            "backup_dir has 60 B free, less than backup_min_free 100 B"
+        );
+    }
 
     struct FullDisk;
 

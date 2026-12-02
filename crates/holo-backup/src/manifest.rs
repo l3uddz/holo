@@ -9,6 +9,8 @@ use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key, Source};
 use serde::{Deserialize, Serialize};
 
+use crate::extract::Owner;
+
 pub(crate) const CONFIG_ARCHIVE: &str = "holo.tar.zst";
 pub(crate) const MANIFEST_FILE: &str = "manifest.toml";
 
@@ -91,8 +93,7 @@ impl Manifest {
                 labels_unread: false,
             })
             .collect();
-        let uid = owner(config, Key::Uid, rustix::process::geteuid().as_raw());
-        let gid = owner(config, Key::Gid, rustix::process::getegid().as_raw());
+        let Owner { uid, gid } = Owner::current(config);
         Ok(Self {
             format: 1,
             version: version.to_owned(),
@@ -189,13 +190,6 @@ pub(crate) fn check_host_name(host: &str) -> Result<()> {
         "the host name must be one path component. Set the hostname preference"
     );
     Ok(())
-}
-
-fn owner(config: &Config, key: Key, fallback: u32) -> u32 {
-    config
-        .get(key)
-        .and_then(|value| value.parse().ok())
-        .unwrap_or(fallback)
 }
 
 impl Archive {
@@ -333,12 +327,23 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
             .map(|root| ("a registered stack", root)),
     );
     for (name, root) in protected {
+        let resolved = existing_prefix(&root)?;
         ensure!(
-            !dir.starts_with(existing_prefix(&root)?),
+            !dir.starts_with(&resolved),
             "backup_dir {} is inside {name} ({})",
             dir.display(),
             root.display()
         );
+        if let Ok(relative) = resolved.strip_prefix(&dir)
+            && let Some(part) = relative.iter().next().and_then(std::ffi::OsStr::to_str)
+        {
+            ensure!(
+                !is_timestamp(part.strip_suffix(".partial").unwrap_or(part).as_bytes()),
+                "{name} ({}) is inside the run folder {part} of backup_dir {}; holo removes old run folders",
+                resolved.display(),
+                dir.display()
+            );
+        }
     }
     Ok(dir)
 }
@@ -447,6 +452,46 @@ mod tests {
     fn formats_utc_dates_and_leap_days() {
         assert_eq!(timestamp(0), "19700101T000000Z");
         assert_eq!(timestamp(1_709_210_576), "20240229T124256Z");
+    }
+
+    #[test]
+    fn backup_dir_rejects_stacks_inside_run_folders() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("backups");
+        let config_dir = dir.path().join("config");
+        fs::create_dir(&config_dir).unwrap();
+        let config_path = config_dir.join("config.toml");
+        for (relative, protected) in [
+            ("20000101T000000Z", true),
+            ("20000101T000000Z.partial", true),
+            ("stacks/media", false),
+        ] {
+            let root = base.join(relative);
+            fs::create_dir_all(&root).unwrap();
+            fs::write(
+                &config_path,
+                format!(
+                    "data_dir = {:?}\nbackup_dir = {:?}\n[stacks]\nmedia = {:?}\n",
+                    dir.path().join("data"),
+                    base,
+                    root,
+                ),
+            )
+            .unwrap();
+            let config = Config::load_from(config_path.clone(), |_| None).unwrap();
+            if protected {
+                assert_eq!(
+                    backup_dir(&config).unwrap_err().to_string(),
+                    format!(
+                        "a registered stack ({}) is inside the run folder {relative} of backup_dir {}; holo removes old run folders",
+                        root.display(),
+                        base.display()
+                    )
+                );
+            } else {
+                assert_eq!(backup_dir(&config).unwrap(), base);
+            }
+        }
     }
 
     #[test]

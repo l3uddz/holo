@@ -71,6 +71,26 @@ Before a run, holo SHALL create `backup_dir` with mode 0700 when it is missing. 
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails, names both preferences, and writes no run
 
+### Requirement: Protected folders inside run folders
+
+For `holo backup create`, `upload` and `download`, holo SHALL refuse a layout where the real path of `data_dir`, the configuration folder or a registered stack is inside a run folder under `backup_dir`, including a `.partial` run. It SHALL name the protected folder, the run folder and `backup_dir`. A protected folder under another child of `backup_dir` is allowed.
+
+#### Scenario: Stack in a run folder
+
+- **GIVEN** `backup_dir` is `/srv/backups` and the registered stack `media` is at `/srv/backups/20000101T000000Z.partial`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo refuses the layout, explains that it removes old run folders, and writes no run
+
+### Requirement: Registered stacks must be available
+
+If a registered folder has no service, no base `compose.yml` and no `.holo-stack`, holo SHALL fail before writing a run or applying retention. It SHALL name the stack and its path and suggest mounting its filesystem or running `holo stack rm <name>`.
+
+#### Scenario: Registered stack is unavailable
+
+- **GIVEN** a registered stack's filesystem is missing and its folder is empty
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo reports that the folder is not a stack and preserves earlier runs
+
 ### Requirement: App data
 
 An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths relative to that folder and include disabled services. It SHALL note missing data folders and fail any app whose data folder is a symlink. Once per run it SHALL warn for each named volume and each bind source under `data_dir` outside all app folders.
@@ -160,7 +180,7 @@ When the backup helper fails an app, the warning and the manifest's `error` SHAL
 
 ### Requirement: App on its own subvolume
 
-When an app's folder is a mount point or a subvolume root of its own, holo SHALL note that the snapshot can't hold it and stop per app for that app. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path. If an exclusion matches that folder, holo SHALL archive the folder empty and continue backing up the app.
+When a snapshot is available and an app's folder is a mount point, contains a mount point or is a subvolume root of its own, holo SHALL note `<path> has its own subvolume or a mount in it; stopping the app` and use stop mode. When the snapshot holds an empty subvolume folder deeper inside an app, that app SHALL fail, naming the path. If an exclusion matches that folder, holo SHALL archive the folder empty and continue backing up the app.
 
 #### Scenario: App folder is a subvolume
 
@@ -496,7 +516,7 @@ The dry run SHALL give the free space of `backup_dir` in binary units with one d
 
 ### Requirement: Local retention
 
-After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs, holo SHALL delete nothing.
+After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs of this host in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs of this host, holo SHALL delete nothing.
 
 #### Scenario: Old runs removed
 
@@ -572,13 +592,13 @@ When holo cannot delete a run, it SHALL warn with the run and the error, go on w
 
 ### Requirement: Progress line
 
-During a long step, holo SHALL show progress. It gives the bytes done, ` of <total>` when holo knows the total (`~<total>` for an estimate), and the speed over about the last ten seconds. When the total is known and the speed covers at least three seconds of samples, it SHALL show `about <time> left` if at least one whole second remains. Sizes SHALL use the units of `holo backup ls`. The progress line SHALL never show at the debug log level, or in a dry run.
+During a long step, holo SHALL show bytes done, ` of <total>` if known (`~<total>` for estimates), and speed over about ten seconds. With a known total and at least three seconds of speed samples, it SHALL show `about <time> left` when at least one second remains, rounding up to a whole second. Sizes SHALL use the units of `holo backup ls`. holo SHALL hide progress in a dry run or at the debug log level.
 
 #### Scenario: Known total
 
 - **GIVEN** an archive of 38.2 GiB, of which holo has handled 12.4 GiB at 480 MiB/s measured over at least three seconds
 - **WHEN** the progress line updates
-- **THEN** it reads `12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:54 left`
+- **THEN** it reads `12.4 GiB of 38.2 GiB · 480.0 MiB/s · about 0:55 left`
 
 #### Scenario: Estimate passed
 
@@ -650,7 +670,7 @@ While holo archives an app, the progress line SHALL count the compressed bytes t
 
 ### Requirement: Minimum free space
 
-After the space check passes and `backup_min_free` is set, holo SHALL subtract the estimate, or 0 without one, from the free space of `backup_dir`. When the result is less than `backup_min_free`, holo SHALL skip the backup before it stops any container. It SHALL warn with the free space, the estimate, the space left and the minimum, write no run, upload nothing, delete no run, and exit with 1. An equal result SHALL go on.
+After the space check passes, if free space in `backup_dir` minus the estimate (or 0 without one) falls below `backup_min_free`, holo SHALL skip the backup before stopping containers. It SHALL warn with the free space and minimum, plus the estimate and space left when it has an estimate. It SHALL write no run, upload nothing, delete no run, and exit with 1. A result equal to the minimum SHALL proceed.
 
 #### Scenario: Margin too small
 
@@ -662,7 +682,7 @@ After the space check passes and `backup_min_free` is set, holo SHALL subtract t
 
 - **GIVEN** `backup_min_free` is `100G`, no earlier run, and `backup_dir` has 60.0 GiB free
 - **WHEN** the user runs `holo backup create`
-- **THEN** holo skips the backup, because 60.0 GiB is less than 100.0 GiB
+- **THEN** holo notes that there is no earlier run and warns `skipped the backup: backup_dir has 60.0 GiB free, less than backup_min_free 100.0 GiB. Free space, or lower backup_min_free`
 
 #### Scenario: Enough margin
 

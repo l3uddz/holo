@@ -35,7 +35,7 @@ pub(crate) fn local_plan<'a>(
     let oldest = oldest_healthy(
         local
             .iter()
-            .filter(|run| run.finished() && run.healthy)
+            .filter(|run| run.finished() && run.healthy && run.host.as_deref() == Some(host))
             .map(|run| run.name.as_str()),
         keep,
     );
@@ -203,6 +203,14 @@ mod tests {
         let plan = local_plan(&local, "new", 1, None);
         assert_eq!(plan.delete, [SECOND]);
         assert_eq!(plan.other_hosts, [(FIRST, "old")]);
+    }
+
+    #[test]
+    fn newer_runs_of_another_host_do_not_push_out_our_healthy_run() {
+        let local = [run(FIRST, true), other_host(SECOND), other_host(THIRD)];
+        let plan = local_plan(&local, "new", 1, None);
+        assert_eq!(plan.delete, [] as [&str; 0]);
+        assert_eq!(plan.other_hosts, [(SECOND, "old"), (THIRD, "old")]);
     }
 
     #[test]

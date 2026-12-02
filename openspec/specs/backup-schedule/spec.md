@@ -194,7 +194,8 @@ The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `inter
 
 - **GIVEN** a scheduled run that `backup_min_free` skips
 - **WHEN** holo skips it
-- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the free space, the estimate, the space left and the minimum, while `holo backup schedule show` shows the last run as `failed`
+- **THEN** Pushover receives `Backup skipped on <host>` at priority 1, with the free space and minimum, plus the estimate and space left when holo has an estimate
+- **AND** `holo backup schedule show` shows the last run as `failed`
 
 #### Scenario: Older upload failed
 
