@@ -752,11 +752,11 @@ fn a_backup_folder_inside_data_is_refused() {
 fn unreadable_stack_files_are_skipped() {
     let fx = Fixture::new();
     fx.write("stack/private", "");
-    fx.write("stack/restricted/file", "");
+    fx.write("stack/settings/restricted/file", "");
     fx.write("stack/becomes-unreadable", "original");
     let unreadable = fx.path("stack/becomes-unreadable");
     let path = fx.path("stack/private");
-    let restricted = fx.path("stack/restricted");
+    let restricted = fx.path("stack/settings/restricted");
     fs::set_permissions(&restricted, fs::Permissions::from_mode(0o000)).unwrap();
     fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
     if fs::File::open(&path).is_ok() {
@@ -1472,6 +1472,34 @@ fn an_empty_registered_stack_fails_before_writing_or_removing_runs() {
     ));
     assert!(earlier.join("manifest.toml").is_file());
     assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 1);
+}
+
+#[test]
+fn an_unreadable_service_folder_fails_and_preserves_the_earlier_run() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return; // Root can enter a folder with mode 000.
+    }
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let service = fx.path("stack/alpha");
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o000)).unwrap();
+    let results = [fx.create().output(), fx.create().arg("--dry-run").output()];
+    fs::set_permissions(&service, fs::Permissions::from_mode(0o700)).unwrap();
+
+    for result in results {
+        result
+            .unwrap()
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("cannot check the services"))
+            .stderr(predicate::str::contains(format!(
+                "cannot read {}",
+                service.join("compose.yml").display()
+            )));
+    }
+    assert_eq!(fx.run(), earlier);
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
 }
 
 #[test]
@@ -4178,14 +4206,86 @@ fn backup_of_one_address_archives_only_that_app() {
 #[test]
 fn a_service_without_data_is_reported_and_has_no_archive() {
     let fx = Fixture::new();
-    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    fx.app("alpha");
     fx.app("beta");
+    fx.seed_run(FIRST_RUN);
+    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
     fx.create()
         .assert()
         .success()
         .stderr(predicate::str::contains("alpha has no data folder"));
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
+}
+
+#[test]
+fn missing_data_dir_or_empty_mount_point_preserves_the_earlier_run() {
+    for empty_mount_point in [false, true] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        let earlier = fx.seed_run(FIRST_RUN);
+        let data = fx.path("data");
+        fs::rename(&data, fx.path("offline")).unwrap();
+        if empty_mount_point {
+            fs::create_dir(&data).unwrap();
+        }
+        let message = format!(
+            "no app has a data folder in data_dir {}, but run {FIRST_RUN} holds app data; if data_dir is on another filesystem, mount it; if the data is gone for good, create the app folders again (holo docker up does it for enabled services)",
+            data.display()
+        );
+
+        fx.remote_create()
+            .arg("--dry-run")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(format!(
+                "the run would fail: {message}"
+            )))
+            .stderr(predicate::str::contains("stop container").not())
+            .stderr(predicate::str::contains("would upload").not())
+            .stderr(predicate::str::contains("would remove run").not());
+
+        fx.create()
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(message));
+        assert_eq!(fx.run(), earlier);
+        assert!(earlier.join("apps/alpha.tar.zst").is_file());
+    }
+}
+
+#[test]
+fn a_config_only_backup_succeeds_without_an_earlier_app_archive() {
+    let fx = Fixture::new();
+    fx.write("stack/alpha/compose.yml", "services: {}\n");
+    for has_earlier in [false, true] {
+        if has_earlier {
+            fx.move_latest_run(FIRST_RUN);
+        }
+        fx.create()
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("alpha has no data folder"));
+        let run = fx.run();
+        assert!(run.join("holo.tar.zst").is_file());
+        assert!(!run.join("apps/alpha.tar.zst").exists());
+    }
+}
+
+#[test]
+fn a_run_from_another_host_does_not_require_local_app_data() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().env("HOLO_HOSTNAME", "old").assert().success();
+    let earlier = fx.move_latest_run(FIRST_RUN);
+    fs::remove_dir_all(fx.path("data")).unwrap();
+
+    fx.create()
+        .env("HOLO_HOSTNAME", "current")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("no earlier run to estimate"));
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
 }
 
 #[test]
@@ -4571,7 +4671,11 @@ mod notifications {
     #[test]
     fn a_run_that_cannot_fit_sends_one_failure_after_start() {
         let fx = stop_fixture();
-        let previous = fx.seed_run(FIRST_RUN);
+        fx.create()
+            .env("HOLO_HOSTNAME", "server1")
+            .assert()
+            .success();
+        let previous = fx.move_latest_run(FIRST_RUN);
         credentials(&fx);
         let server = Server::accepting();
         scheduled(&mut fx.create(), &server)
