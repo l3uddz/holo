@@ -2547,15 +2547,22 @@ fn a_shell_size_filter_cannot_skip_an_archive() {
         .unwrap()
         .set_len(size)
         .unwrap();
+    let hash = sha256_hex(&fs::read(old.join("holo.tar.zst")).unwrap());
     let manifest = old.join("manifest.toml");
     let contents = fs::read_to_string(&manifest).unwrap();
-    let size_line = contents
-        .lines()
-        .find(|line| line.starts_with("size = "))
-        .unwrap();
+    let first = |prefix: &str| {
+        contents
+            .lines()
+            .find(|line| line.starts_with(prefix))
+            .unwrap()
+            .to_owned()
+    };
+    let (size_line, hash_line) = (first("size = "), first("sha256 = "));
     fs::write(
         &manifest,
-        contents.replacen(size_line, &format!("size = {size}"), 1),
+        contents
+            .replacen(&size_line, &format!("size = {size}"), 1)
+            .replacen(&hash_line, &format!("sha256 = \"{hash}\""), 1),
     )
     .unwrap();
 
@@ -2569,6 +2576,37 @@ fn a_shell_size_filter_cannot_skip_an_archive() {
         size
     );
     assert!(remote.join("manifest.toml").is_file());
+}
+
+#[test]
+fn a_changed_archive_never_replaces_the_last_good_remote_run() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let old = fx.move_to_remote(FIRST_RUN, "host");
+    let newer = fx.seed_run(SECOND_RUN);
+    // Same size, other bytes: only the SHA-256 in the manifest catches it.
+    let archive = newer.join("apps/alpha.tar.zst");
+    let mut bytes = fs::read(&archive).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    fs::write(&archive, bytes).unwrap();
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "checking {SECOND_RUN} before the upload"
+        )))
+        .stderr(predicate::str::contains(
+            "local archive apps/alpha.tar.zst failed its check",
+        ));
+    assert!(old.join("manifest.toml").is_file());
+    let dest = fx.remote_host("host").join(SECOND_RUN);
+    assert!(!dest.join("manifest.toml").exists());
+    assert!(!dest.join("apps/alpha.tar.zst").exists());
+    assert!(!fx.rclone_log().contains("purge "));
 }
 
 #[test]
@@ -5941,4 +5979,15 @@ mod notifications {
         assert_eq!(end.chars().count(), 1024);
         assert!(end.ends_with('…'));
     }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    Sha256::digest(bytes)
+        .iter()
+        .fold(String::new(), |mut hex, byte| {
+            write!(hex, "{byte:02x}").unwrap();
+            hex
+        })
 }
