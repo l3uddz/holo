@@ -1,0 +1,387 @@
+//! `holo system btrfs status`: how the btrfs filesystem of `data_dir` uses
+//! its space, read from `/sys/fs/btrfs` as the user.
+
+use std::fs;
+use std::io::{self, Write};
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail};
+use holo_log::size;
+
+use crate::mountinfo::{self, Mount};
+
+const GIB: u64 = 1024 * 1024 * 1024;
+
+/// One block group type, such as data, in `allocation/<type>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Space {
+    /// Bytes in chunks of this type.
+    allocated: u64,
+    /// Bytes in use in those chunks.
+    used: u64,
+    /// Bytes the chunks take on the devices, twice `allocated` for DUP.
+    on_devices: u64,
+}
+
+/// The automatic reclaim settings of the data block groups.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Reclaim {
+    /// `None` when the kernel has no `bg_reclaim_threshold`.
+    threshold: Option<u64>,
+    dynamic: bool,
+    periodic: bool,
+}
+
+/// A loop device's image file.
+#[derive(Debug)]
+struct Image {
+    path: PathBuf,
+    /// Apparent size and size on disk, when holo can read them.
+    sizes: Option<(u64, u64)>,
+}
+
+/// Everything the report shows.
+#[derive(Debug)]
+struct Report {
+    uuid: String,
+    mount: Mount,
+    data_dir: PathBuf,
+    images: Vec<Image>,
+    size: u64,
+    data: Space,
+    metadata: Space,
+    system: Space,
+    reclaim: Reclaim,
+    operation: Option<String>,
+}
+
+/// Prints the report for the filesystem that holds `data_dir`.
+///
+/// # Errors
+///
+/// Fails when `data_dir` does not exist or is not on btrfs, or when the
+/// filesystem's allocation files cannot be read.
+pub(crate) fn status(data_dir: &Path, out: &mut impl Write) -> Result<()> {
+    let report = read(data_dir)?;
+    write(&report, out).context("write the report")
+}
+
+fn read(data_dir: &Path) -> Result<Report> {
+    let data_dir = fs::canonicalize(data_dir)
+        .with_context(|| format!("data_dir {} does not exist", data_dir.display()))?;
+    let mounts = mountinfo::parse(&mountinfo::read().context("read the mounts")?);
+    let mount = containing(&mounts, &data_dir)
+        .filter(|mount| mount.fstype == "btrfs")
+        .cloned()
+        .with_context(|| {
+            format!(
+                "data_dir {} is not on a btrfs filesystem",
+                data_dir.display()
+            )
+        })?;
+    let root = sys_root().join("fs/btrfs");
+    let device = device_name(&mount.source);
+    let uuid = filesystem(&root, &device)?;
+    let fs_dir = root.join(&uuid);
+    let devices = fs_dir.join("devices");
+    let allocation = fs_dir.join("allocation");
+    Ok(Report {
+        images: images(&devices)?,
+        size: device_sizes(&devices)?,
+        data: space(&allocation.join("data"))?,
+        metadata: space(&allocation.join("metadata"))?,
+        system: space(&allocation.join("system"))?,
+        reclaim: reclaim(&allocation.join("data")),
+        operation: operation(&fs_dir),
+        uuid,
+        mount,
+        data_dir,
+    })
+}
+
+/// The root of sysfs. Debug builds read `HOLO_TEST_SYSFS` in its place.
+fn sys_root() -> PathBuf {
+    #[cfg(debug_assertions)]
+    if let Some(path) = std::env::var_os("HOLO_TEST_SYSFS") {
+        return PathBuf::from(path);
+    }
+    PathBuf::from("/sys")
+}
+
+/// The deepest mount whose mount point contains `path`.
+fn containing<'m>(mounts: &'m [Mount], path: &Path) -> Option<&'m Mount> {
+    mounts
+        .iter()
+        .filter(|mount| path.starts_with(&mount.path))
+        .max_by_key(|mount| mount.path.components().count())
+}
+
+/// The kernel's name of the block device `source`, such as `dm-1` for a
+/// `/dev/mapper` link.
+fn device_name(source: &Path) -> String {
+    let resolved = fs::canonicalize(source).unwrap_or_else(|_| source.to_path_buf());
+    resolved
+        .file_name()
+        .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
+}
+
+/// The UUID of the filesystem under `root` (`/sys/fs/btrfs`) that has the
+/// device `device`.
+fn filesystem(root: &Path, device: &str) -> Result<String> {
+    let entries = fs::read_dir(root).with_context(|| format!("read {}", root.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("read {}", root.display()))?;
+        if !device.is_empty() && entry.path().join("devices").join(device).exists() {
+            return Ok(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    bail!(
+        "no btrfs filesystem under {} has the device {device}",
+        root.display()
+    )
+}
+
+fn read_number(path: &Path) -> Result<u64> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    text.trim()
+        .parse()
+        .with_context(|| format!("{} holds no number", path.display()))
+}
+
+fn space(dir: &Path) -> Result<Space> {
+    Ok(Space {
+        allocated: read_number(&dir.join("total_bytes"))?,
+        used: read_number(&dir.join("bytes_used"))?,
+        on_devices: read_number(&dir.join("disk_total"))?,
+    })
+}
+
+/// The total size of the devices, from their `size` in 512-byte sectors.
+fn device_sizes(devices: &Path) -> Result<u64> {
+    let mut total = 0_u64;
+    for entry in fs::read_dir(devices).with_context(|| format!("read {}", devices.display()))? {
+        let entry = entry.with_context(|| format!("read {}", devices.display()))?;
+        let sectors = read_number(&entry.path().join("size"))?;
+        total = total.saturating_add(sectors.saturating_mul(512));
+    }
+    Ok(total)
+}
+
+/// The image files of the devices that are loop devices.
+fn images(devices: &Path) -> Result<Vec<Image>> {
+    let mut images = Vec::new();
+    for entry in fs::read_dir(devices).with_context(|| format!("read {}", devices.display()))? {
+        let entry = entry.with_context(|| format!("read {}", devices.display()))?;
+        let Ok(backing) = fs::read_to_string(entry.path().join("loop/backing_file")) else {
+            continue;
+        };
+        let path = PathBuf::from(backing.trim_end_matches('\n'));
+        let sizes = fs::metadata(&path)
+            .ok()
+            .map(|meta| (meta.len(), meta.blocks().saturating_mul(512)));
+        images.push(Image { path, sizes });
+    }
+    images.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(images)
+}
+
+fn reclaim(data: &Path) -> Reclaim {
+    let flag = |name: &str| read_number(&data.join(name)).is_ok_and(|value| value == 1);
+    Reclaim {
+        threshold: read_number(&data.join("bg_reclaim_threshold")).ok(),
+        dynamic: flag("dynamic_reclaim"),
+        periodic: flag("periodic_reclaim"),
+    }
+}
+
+/// The running exclusive operation, such as `balance`, if any.
+fn operation(fs_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(fs_dir.join("exclusive_operation")).ok()?;
+    let operation = text.trim();
+    (!operation.is_empty() && operation != "none").then(|| operation.to_owned())
+}
+
+fn write(report: &Report, out: &mut impl Write) -> io::Result<()> {
+    let mut lines = vec![
+        ("filesystem", report.uuid.clone()),
+        ("mounted at", mounted_at(&report.mount)),
+        ("data_dir", data_dir_line(report)),
+        ("device", report.mount.source.display().to_string()),
+    ];
+    lines.extend(
+        report
+            .images
+            .iter()
+            .map(|image| ("image file", image_line(image))),
+    );
+    lines.extend([
+        ("size", size_line(report)),
+        ("data", space_line(report.data)),
+        ("metadata", space_line(report.metadata)),
+        ("reclaim", reclaim_line(report.reclaim)),
+    ]);
+    if let Some(operation) = &report.operation {
+        lines.push(("operation", format!("{operation} running")));
+    }
+    lines.push(("verdict", verdict(report.data)));
+    let width = lines
+        .iter()
+        .map(|(label, _)| label.len())
+        .max()
+        .unwrap_or(0);
+    for (label, value) in lines {
+        writeln!(out, "{label:width$}  {value}")?;
+    }
+    Ok(())
+}
+
+fn mounted_at(mount: &Mount) -> String {
+    if mount.root == Path::new("/") {
+        mount.path.display().to_string()
+    } else {
+        format!(
+            "{} (subvolume {})",
+            mount.path.display(),
+            mount.root.display()
+        )
+    }
+}
+
+fn data_dir_line(report: &Report) -> String {
+    let top = report.data_dir == report.mount.path && report.mount.root == Path::new("/");
+    if top {
+        format!("{}, the top of the filesystem", report.data_dir.display())
+    } else {
+        format!(
+            "{}, inside the filesystem; reclaim and balance act on all of it",
+            report.data_dir.display()
+        )
+    }
+}
+
+fn image_line(image: &Image) -> String {
+    match image.sizes {
+        Some((apparent, on_disk)) => format!(
+            "{}: {} on disk, {} in size",
+            image.path.display(),
+            size(on_disk),
+            size(apparent)
+        ),
+        None => image.path.display().to_string(),
+    }
+}
+
+fn size_line(report: &Report) -> String {
+    let chunks = [report.data, report.metadata, report.system]
+        .iter()
+        .fold(0_u64, |sum, space| sum.saturating_add(space.on_devices));
+    format!(
+        "{}, {} unallocated",
+        size(report.size),
+        size(report.size.saturating_sub(chunks))
+    )
+}
+
+fn space_line(space: Space) -> String {
+    format!(
+        "{} used of {} allocated",
+        size(space.used),
+        size(space.allocated)
+    )
+}
+
+fn reclaim_line(reclaim: Reclaim) -> String {
+    let base = match reclaim.threshold {
+        None => return "not supported by this kernel".to_owned(),
+        Some(threshold) if threshold > 0 => format!("on at {threshold}%"),
+        Some(_) if reclaim.dynamic => "dynamic".to_owned(),
+        Some(_) => return "off".to_owned(),
+    };
+    if reclaim.periodic {
+        format!("{base}, periodic")
+    } else {
+        base
+    }
+}
+
+/// Whether a balance would return unused space in data chunks: at least
+/// 1 GiB of it, with data using under 75 % of its chunks.
+fn verdict(data: Space) -> String {
+    let slack = data.allocated.saturating_sub(data.used);
+    let sparse = u128::from(data.used) * 4 < u128::from(data.allocated) * 3;
+    if slack >= GIB && sparse {
+        format!(
+            "{} of data chunks is unused; a balance can return it",
+            size(slack)
+        )
+    } else {
+        "no balance needed".to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data(allocated: u64, used: u64) -> Space {
+        Space {
+            allocated,
+            used,
+            on_devices: allocated,
+        }
+    }
+
+    #[test]
+    fn verdict_needs_a_gib_of_slack_in_mostly_empty_chunks() {
+        assert_eq!(
+            verdict(data(7 * GIB, 2 * GIB)),
+            "5.0 GiB of data chunks is unused; a balance can return it"
+        );
+        assert_eq!(verdict(data(7 * GIB, 13 * GIB / 2)), "no balance needed");
+        // Under 75 % used, but less than 1 GiB to gain.
+        assert_eq!(verdict(data(GIB, GIB / 4)), "no balance needed");
+        // 1 GiB of slack, but chunks 80 % full.
+        assert_eq!(verdict(data(5 * GIB, 4 * GIB)), "no balance needed");
+    }
+
+    #[test]
+    fn reclaim_line_names_each_mode() {
+        let line = |threshold, dynamic, periodic| {
+            reclaim_line(Reclaim {
+                threshold,
+                dynamic,
+                periodic,
+            })
+        };
+        assert_eq!(line(None, false, false), "not supported by this kernel");
+        assert_eq!(line(Some(0), false, true), "off");
+        assert_eq!(line(Some(50), false, false), "on at 50%");
+        assert_eq!(line(Some(50), false, true), "on at 50%, periodic");
+        assert_eq!(line(Some(0), true, false), "dynamic");
+        assert_eq!(line(Some(0), true, true), "dynamic, periodic");
+    }
+
+    #[test]
+    fn the_deepest_mount_holds_the_path() {
+        let mounts = mountinfo::parse(
+            b"1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / /opt rw - btrfs /dev/loop0 rw\n3 1 0:3 / /optional rw - tmpfs tmpfs rw\n",
+        );
+        let found = |path: &str| containing(&mounts, Path::new(path)).map(|m| m.fstype.clone());
+        assert_eq!(found("/opt/app").as_deref(), Some("btrfs"));
+        assert_eq!(found("/opt").as_deref(), Some("btrfs"));
+        assert_eq!(found("/optional/x").as_deref(), Some("tmpfs"));
+        assert_eq!(found("/srv").as_deref(), Some("ext4"));
+    }
+
+    #[test]
+    fn device_names_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("dm-1");
+        fs::write(&target, "").unwrap();
+        let link = dir.path().join("vg0-opt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert_eq!(device_name(&link), "dm-1");
+        assert_eq!(device_name(Path::new("/nonexistent/loop7")), "loop7");
+    }
+}

@@ -363,7 +363,10 @@ A snapshot records a filesystem at one moment. A btrfs snapshot captures the
 disk state as if power cut out at that moment. A database can use its
 journal to recover when it starts from that state.
 
-To use snapshots, do these steps:
+On a new server, [Set up a host](host-setup.md#make-opt-a-btrfs-filesystem)
+makes `/opt` a btrfs filesystem with the right mount options, and you can
+skip these steps. To use snapshots on a host that you already have, do
+these steps:
 
 1. Install `btrfs-progs` on the host.
 2. Make `data_dir` a btrfs subvolume (a folder that btrfs can snapshot on

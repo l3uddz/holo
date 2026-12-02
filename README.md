@@ -12,6 +12,7 @@ holo docker up                              # deploy every registered stack
 holo tui                                    # view stacks in a terminal
 holo backup create                          # save the configuration, stacks and app data
 holo backup verify latest                   # check the newest finished run
+holo system btrfs status                    # see how the btrfs filesystem of data_dir uses its space
 holo update                                 # update holo, its plugins and templates
 holo plugin add health example/holo-health  # install a plugin from its releases
 holo <name> ...                             # runs the holo-<name> plugin
@@ -41,6 +42,7 @@ To install from source, run `cargo install --git https://github.com/l3uddz/holo 
 The [documentation site](https://l3uddz.github.io/holo/) explains each task
 in plain English and lists the words holo uses.
 
+- [Set up a host](docs/host-setup.md): prepare a new Debian or Ubuntu server for holo, with a btrfs `/opt`.
 - [Getting started](docs/getting-started.md): install holo, create a first stack and service, and deploy it.
 - [Configuration](docs/configuration.md): set host preferences with `holo config`, and store key settings with `holo env`.
 - [Stacks](docs/stacks.md): create, register, enable, and disable stacks, and use the infra stack.

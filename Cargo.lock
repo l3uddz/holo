@@ -601,6 +601,7 @@ dependencies = [
  "holo-config",
  "holo-docker",
  "holo-log",
+ "holo-system",
  "holo-tui",
  "holo-update",
  "predicates",
@@ -623,6 +624,7 @@ dependencies = [
  "holo-docker",
  "holo-http",
  "holo-log",
+ "holo-system",
  "ignore",
  "rustix",
  "serde",
@@ -700,6 +702,17 @@ dependencies = [
  "rustix",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "holo-system"
+version = "0.17.8"
+dependencies = [
+ "anyhow",
+ "clap",
+ "holo-config",
+ "holo-log",
+ "tempfile",
 ]
 
 [[package]]
