@@ -106,40 +106,36 @@ pub enum ScheduleStatus {
 /// # Errors
 ///
 /// Returns an error if `backup_dir` is unset or its folders cannot be listed.
-/// A run with an unreadable manifest stays in the list with zero apps and bytes.
+/// A run that cannot be read stays in the list with zero apps and bytes.
 pub fn local_runs(config: &Config) -> Result<Vec<LocalRun>> {
-    local_listing(&configured_dir(config)?)?.collect()
+    Ok(local_listing(&configured_dir(config)?)?.collect())
 }
 
-pub(crate) fn local_listing(base: &Path) -> Result<impl Iterator<Item = Result<LocalRun>> + use<>> {
+pub(crate) fn local_listing(base: &Path) -> Result<impl Iterator<Item = LocalRun> + use<>> {
     Ok(run_folders(base)?
         .into_iter()
         .map(|(name, dir)| summarize_local(name, &dir)))
 }
 
-fn summarize_local(name: String, dir: &Path) -> Result<LocalRun> {
-    if is_partial(dir) {
-        return Ok(LocalRun {
-            name,
-            state: LocalRunState::Incomplete,
-            apps: 0,
-            bytes: folder_size(dir)?,
-            modes: String::new(),
-        });
-    }
-    let manifest = match Manifest::read(dir).with_context(|| format!("read run {name}")) {
-        Ok(manifest) => manifest,
-        Err(err) => {
-            return Ok(LocalRun {
-                name,
-                state: LocalRunState::Unreadable(err),
-                apps: 0,
-                bytes: 0,
-                modes: String::new(),
-            });
+fn summarize_local(name: String, dir: &Path) -> LocalRun {
+    let read = if is_partial(dir) {
+        folder_size(dir).map(|bytes| (LocalRunState::Incomplete, bytes))
+    } else {
+        match Manifest::read(dir) {
+            Ok(manifest) => return summarize_manifest(name, &manifest),
+            Err(err) => Err(err),
         }
     };
-    Ok(summarize_manifest(name, &manifest))
+    let (state, bytes) = read
+        .with_context(|| format!("read run {name}"))
+        .unwrap_or_else(|err| (LocalRunState::Unreadable(err), 0));
+    LocalRun {
+        name,
+        state,
+        apps: 0,
+        bytes,
+        modes: String::new(),
+    }
 }
 
 fn summarize_manifest(name: String, manifest: &Manifest) -> LocalRun {
@@ -271,6 +267,49 @@ mod tests {
         assert_eq!(
             format!("{err:#}"),
             format!("read run {name}: invalid run manifest")
+        );
+    }
+
+    #[test]
+    fn an_unreadable_partial_run_does_not_hide_the_others() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let healthy = "20261201T030000Z";
+        let partial = "20261202T030000Z.partial";
+        let config = Config::load_from(dir.path().join("config.toml"), |key| match key {
+            "HOLO_BACKUP_DIR" => Some(dir.path().display().to_string()),
+            "HOLO_HOSTNAME" => Some("test-host".to_owned()),
+            _ => None,
+        })
+        .unwrap();
+        let manifest = Manifest::new(&config, "1.0.0", healthy.to_owned()).unwrap();
+        manifest::Run::start(dir.path(), healthy)
+            .unwrap()
+            .finish(&manifest)
+            .unwrap();
+        let closed = dir.path().join(partial).join("closed");
+        fs::create_dir_all(closed.join("inner")).unwrap();
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::read_dir(&closed).is_ok() {
+            // Root can read the folder anyway.
+            fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let runs = local_runs(&config);
+        fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+        let names: Vec<_> = runs
+            .unwrap()
+            .into_iter()
+            .map(|run| (run.name, run.state.to_string()))
+            .collect();
+        assert!(
+            names.contains(&(partial.to_owned(), "unreadable".to_owned())),
+            "{names:?}"
+        );
+        assert!(
+            names.contains(&(healthy.to_owned(), "complete".to_owned())),
+            "{names:?}"
         );
     }
 }
