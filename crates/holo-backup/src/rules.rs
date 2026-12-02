@@ -8,7 +8,7 @@ use serde::Deserialize;
 use tracing::warn;
 
 use crate::apps::{App, name_error};
-use crate::manifest::{Rule, existing_prefix};
+use crate::manifest::{Rule, existing_prefix_or_dangling};
 
 #[derive(Default)]
 pub(crate) struct Rules {
@@ -118,8 +118,10 @@ pub(crate) fn bind_sources(service: &ComposeService, data: &Path) -> Result<Vec<
     Ok(sources)
 }
 
+/// The real path of a bind source. A dangling link stays a link under its
+/// real parent folder, so it fails only the app that uses it.
 pub(crate) fn bind_source(source: &Path) -> Result<PathBuf> {
-    existing_prefix(source)
+    existing_prefix_or_dangling(source)
 }
 
 #[cfg(test)]

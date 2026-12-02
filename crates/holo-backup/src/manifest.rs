@@ -381,6 +381,30 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Like [`existing_prefix`], but a dangling link at `path` itself resolves
+/// to its real parent folder joined with its name. The app or container
+/// that uses the link fails on its own later; the link must not stop the
+/// planning of every other app.
+pub(crate) fn existing_prefix_or_dangling(path: &Path) -> Result<PathBuf> {
+    existing_prefix(path).or_else(|err| {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(err);
+        };
+        let link = parent.join(name);
+        let dangling = fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_symlink())
+            && matches!(fs::metadata(&link), Err(err) if err.kind() == ErrorKind::NotFound);
+        if !dangling {
+            return Err(err);
+        }
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        Ok(existing_prefix(parent)?.join(name))
+    })
+}
+
 pub(crate) fn create_backup_dir(path: &Path) -> Result<()> {
     fs::DirBuilder::new()
         .recursive(true)
@@ -485,14 +509,32 @@ mod tests {
             return;
         }
 
-        let resolved = existing_prefix(&link);
+        let resolved = [existing_prefix(&link), existing_prefix_or_dangling(&link)];
         fs::set_permissions(&private, mode).unwrap();
 
-        assert!(
-            resolved
-                .unwrap_err()
-                .to_string()
-                .contains(&format!("cannot resolve the link {}:", link.display()))
+        for resolved in resolved {
+            assert!(
+                resolved
+                    .unwrap_err()
+                    .to_string()
+                    .contains(&format!("cannot resolve the link {}:", link.display()))
+            );
+        }
+    }
+
+    #[test]
+    fn a_dangling_link_resolves_through_its_parent_only_when_asked() {
+        let dir = tempdir().unwrap();
+        let real = dir.path().canonicalize().unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        symlink(&real, dir.path().join("alias")).unwrap();
+        let link = dir.path().join("alias/app");
+        symlink(dir.path().join("missing"), &link).unwrap();
+
+        assert!(existing_prefix(&link).is_err());
+        assert_eq!(
+            existing_prefix_or_dangling(&link).unwrap(),
+            real.join("app")
         );
     }
 

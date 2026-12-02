@@ -352,13 +352,19 @@ If a selected container uses `--rm`, holo SHALL fail the app without stopping it
 
 ### Requirement: Resolve bind sources in stop mode
 
-In stop mode, holo SHALL resolve links in each writable bind source before comparing it with the app folder. When holo cannot enter a folder of the source, it SHALL resolve the path up to that folder and keep the rest as written. A source that is a link holo cannot resolve SHALL be an error.
+In stop mode, holo SHALL resolve links in each writable bind source before comparing it with the app folder. When holo cannot enter a folder of the source, it SHALL resolve the path up to that folder and keep the rest as written. A source that is a link holo cannot resolve SHALL be an error, except a dangling link, which SHALL resolve to its real parent folder joined with its name, so that it fails only its own app.
 
 #### Scenario: Bind through a link and a closed folder
 
 - **GIVEN** `alias` links to the app folder `db`, holo cannot enter `db/private`, and a running container binds `alias/private/writer` writable
 - **WHEN** the backup runs in stop mode
 - **THEN** holo stops that container
+
+#### Scenario: Dangling bind source
+
+- **GIVEN** the app `alpha` has a running container whose bind source `<data_dir>/alpha` is now a link to a missing folder, and the app `beta` has its own container and data
+- **WHEN** the user runs `holo backup create`
+- **THEN** `alpha` fails, holo stops and starts the container of `beta` and archives `beta`, and holo exits with 1
 
 ### Requirement: Broad binds during stop per app
 
