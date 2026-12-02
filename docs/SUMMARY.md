@@ -2,6 +2,7 @@
 
 [Introduction](README.md)
 
+- [Set up a host](host-setup.md)
 - [Getting started](getting-started.md)
 - [Configuration](configuration.md)
 - [Stacks](stacks.md)

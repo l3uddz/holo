@@ -7,7 +7,8 @@ uses, see [Words holo uses](README.md#words-holo-uses).
 ## Before you start
 
 You need a Linux host with Docker and Docker Compose v2.20.3 or later. Your
-user must be able to run `docker`.
+user must be able to run `docker`. To prepare a new server, see
+[Set up a host](host-setup.md).
 
 ## Install holo
 

@@ -1,6 +1,7 @@
 # holo docs
 
-These pages tell you how to run Docker services on a host with holo. Start
+These pages tell you how to run Docker services on a host with holo. For a
+new server, start with [Set up a host](host-setup.md). Otherwise start
 with [Getting started](getting-started.md). Then read the page for the task
 that you have.
 
@@ -8,6 +9,7 @@ that you have.
 
 | Page | What it helps you do |
 | --- | --- |
+| [Set up a host](host-setup.md) | Prepare a new Debian or Ubuntu server with Docker, a btrfs `/opt` and the tools that holo uses, and check its btrfs space |
 | [Getting started](getting-started.md) | Install holo, create a first stack and service, and deploy it |
 | [Configuration](configuration.md) | Set host preferences with `holo config` and key settings with `holo env` |
 | [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |
