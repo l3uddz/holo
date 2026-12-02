@@ -69,7 +69,7 @@ Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`,
 
 ### Requirement: Domain and ID validation
 
-`public_domain` SHALL be lower-case DNS labels joined by `.`. `hostname` SHALL be DNS labels joined by `.` and SHALL accept upper-case letters. `uid`, `gid`, and `docker_gid` SHALL contain only ASCII digits and fit in an unsigned 32-bit integer.
+`public_domain` SHALL be lower-case DNS labels joined by `.`. `hostname` SHALL be DNS labels joined by `.` and SHALL accept upper-case letters. `uid`, `gid`, and `docker_gid` SHALL contain only ASCII digits and fit in an unsigned 32-bit integer, and SHALL not be `4294967295`, which Linux reads as "leave the owner unchanged".
 
 #### Scenario: Invalid Docker GID
 
@@ -85,6 +85,11 @@ Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`,
 
 - **WHEN** the user runs `holo config set uid +1000`, or sets `gid` or `docker_gid` to the same value
 - **THEN** holo fails with an error that the key must use digits `0` to `9` only, and leaves the file unchanged
+
+#### Scenario: ID that means no change
+
+- **WHEN** the user runs `holo config set uid 4294967295`, or sets `gid` or `docker_gid` to the same value
+- **THEN** holo fails with `uid must be a number from 0 to 4294967294 written with digits 0 to 9 only`, and leaves the file unchanged
 
 ### Requirement: Integer values
 
@@ -173,7 +178,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 - **GIVEN** an empty config file and `HOME=/home/alice`
 - **WHEN** holo runs `docker`
-- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_STACKS_DIR=/home/alice/holo`, `HOLO_BACKUP_DIR=/home/alice/holo-backups`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
+- **THEN** `docker` receives `HOLO_DATA_DIR=/opt`, `HOLO_STACKS_DIR=/home/alice/holo`, `HOLO_BACKUP_DIR=/home/alice/holo-backups`, `HOLO_BACKUP_KEEP_LOCAL=1`, `HOLO_BACKUP_KEEP_REMOTE=14`, `HOLO_DOCKER_NETWORK=holo`, `HOLO_TUNNEL_NETWORK=holo_tunnel`, `HOLO_DIRECT_NETWORK=holo_direct`, `HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass`, and `HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default`, and no variable for an unset key
 
 #### Scenario: Nothing stored
 

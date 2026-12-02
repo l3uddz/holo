@@ -57,7 +57,8 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](autoheal.md) |
 
 Use only the digits `0` to `9` for `uid`, `gid`, and `docker_gid`. Each ID
-must be in the range `0` to `4294967295`.
+must be in the range `0` to `4294967294`. On Linux, `4294967295` means
+"leave the owner unchanged", so holo refuses it.
 
 The `autoheal_label` cannot start with `holo.` because holo reserves that
 prefix for its own labels.

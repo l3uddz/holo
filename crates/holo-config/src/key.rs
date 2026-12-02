@@ -252,9 +252,10 @@ impl Key {
                 "{name} must contain only letters, digits, '-' and '.'"
             ),
             Self::Uid | Self::Gid | Self::DockerGid => ensure!(
-                value.bytes().all(|byte| byte.is_ascii_digit()) && value.parse::<u32>().is_ok(),
+                value.bytes().all(|byte| byte.is_ascii_digit())
+                    && value.parse::<u32>().is_ok_and(|id| id != u32::MAX),
                 "{name} must be a number from 0 to {} written with digits 0 to 9 only",
-                u32::MAX
+                u32::MAX - 1
             ),
             Self::Timezone
             | Self::User
@@ -295,7 +296,7 @@ fn check_backup_remote(value: &str) -> Result<()> {
 }
 
 /// Checks a host directory: absolute, not the filesystem root, and
-/// without `.` or `..`.
+/// without `..`.
 fn check_host_dir(name: &str, value: &str) -> Result<()> {
     let path = Path::new(value);
     ensure!(path.is_absolute(), "{name} must be an absolute path");
@@ -448,6 +449,9 @@ mod tests {
             (Key::Hostname, "Server-1"),
             (Key::Timezone, "Europe/London"),
             (Key::Uid, "1000"),
+            (Key::Uid, "4294967294"),
+            (Key::Gid, "4294967294"),
+            (Key::DockerGid, "4294967294"),
             (Key::DockerGid, "989"),
             (Key::TunnelNetwork, "holo_tunnel"),
             (Key::DirectNetwork, "holo_direct"),
@@ -478,6 +482,9 @@ mod tests {
             (Key::DockerGid, "+1000"),
             (Key::DockerGid, "docker"),
             (Key::DockerGid, "4294967296"),
+            (Key::Uid, "4294967295"),
+            (Key::Gid, "4294967295"),
+            (Key::DockerGid, "4294967295"),
             (Key::User, "a b"),
             (Key::Timezone, ""),
             (Key::TunnelNetwork, "-tunnel"),
