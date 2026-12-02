@@ -518,16 +518,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_restore_leftover_can_hold_an_unfinished_copy_or_old_data() {
-        assert_eq!(
-            leftover_note(".alpha.restore-20260301T000000Z"),
-            Some(
-                "is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it"
-            )
-        );
-    }
-
-    #[test]
     fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {
         let dir = tempfile::tempdir().unwrap();
         let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();

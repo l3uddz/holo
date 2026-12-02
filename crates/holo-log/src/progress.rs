@@ -442,6 +442,10 @@ mod tests {
             progress_text(81, Total::Exact(100), 10, WINDOW),
             "81 B of 100 B · 10 B/s · about 0:02 left"
         );
+        assert_eq!(
+            progress_text(90, Total::Exact(100), 10, WINDOW),
+            "90 B of 100 B · 10 B/s · about 0:01 left"
+        );
     }
 
     #[test]

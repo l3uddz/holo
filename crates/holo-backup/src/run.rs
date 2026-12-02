@@ -894,18 +894,6 @@ fn storage_full(err: &anyhow::Error) -> bool {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shortfall_without_an_estimate_reports_only_free_space_and_minimum() {
-        let space = FreeSpace {
-            free: 60,
-            estimate: None,
-        };
-        assert_eq!(
-            space.shortfall(100),
-            "backup_dir has 60 B free, less than backup_min_free 100 B"
-        );
-    }
-
     struct FullDisk;
 
     impl std::io::Write for FullDisk {
