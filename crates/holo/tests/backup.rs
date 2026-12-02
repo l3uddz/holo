@@ -56,7 +56,12 @@ case "$1" in
     if [ "$FAKE_KILL_FAIL" = 1 ]; then exit 1; fi
     if [ -f "$FAKE_ROOT/$2.pid" ]; then kill -KILL "$(cat "$FAKE_ROOT/$2.pid")"; fi
     ;;
-  image) test -f "$FAKE_ROOT/image" ;;
+  image)
+    if [ "$2" = inspect ] && [ -n "$FAKE_REMOVE_APP_ON_IMAGE_INSPECT" ]; then
+        rm -rf -- "$FAKE_ROOT/data/$FAKE_REMOVE_APP_ON_IMAGE_INSPECT" || exit 1
+    fi
+    test -f "$FAKE_ROOT/image"
+    ;;
   import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
   run)
     if [ "$FAKE_STATIC_ERROR" = 1 ]; then
@@ -64,7 +69,23 @@ case "$1" in
         exit 255
     fi
     while [ "$1" != --entrypoint ]; do
-        if [ "$1" = --name ]; then name=$2; fi
+        case "$1" in
+            --name) name=$2; shift ;;
+            -v)
+                source=${2%%:*}
+                [ -e "$source" ] || mkdir -p -- "$source" || exit 125
+                shift
+                ;;
+            --mount)
+                source=${2#type=bind,source=}
+                source=${source%%,*}
+                if [ ! -e "$source" ]; then
+                    echo "docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: $source" >&2
+                    exit 125
+                fi
+                shift
+                ;;
+        esac
         shift
     done
     exe=$2
@@ -631,7 +652,7 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
     let exe = exe.display();
     let source = source.display();
     let expected = format!(
-        " --cap-add DAC_READ_SEARCH -v {source}:{source}:ro -v {exe}:{exe}:ro --entrypoint {exe} holo-helper:empty __helper archive {source} "
+        " --cap-add DAC_READ_SEARCH --mount type=bind,source={source},target={source},readonly --mount type=bind,source={exe},target={exe},readonly --entrypoint {exe} holo-helper:empty __helper archive {source} "
     );
     let line = log.lines().find(|line| line.contains(&expected)).unwrap();
     assert!(line.starts_with("run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges --label holo.helper=1 --name holo-helper-"), "{line}");
@@ -930,7 +951,7 @@ fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Docker bind paths cannot contain ':'",
+            "Docker bind paths cannot contain ':', ',' or '\"'",
         ));
     assert!(!fx.path("backups").exists());
     fx.create()
@@ -958,7 +979,7 @@ fn unsupported_service_names_do_not_block_backup_or_restore_of_other_apps() {
         .assert()
         .failure()
         .stderr(predicate::str::contains(
-            "Docker bind paths cannot contain ':'",
+            "Docker bind paths cannot contain ':', ',' or '\"'",
         ));
     fx.write("data/my_app/data", "changed");
     restore(&fx).arg("--apps").assert().success();
@@ -1558,6 +1579,27 @@ fn failed_runs_never_push_a_healthy_run_out() {
     fx.create().env("FAKE_FAILED_APP", "alpha").assert().code(1);
     assert!(healthy.join("manifest.toml").is_file());
     assert!(failed.join("manifest.toml").is_file());
+}
+
+#[test]
+fn an_app_folder_lost_after_planning_does_not_replace_a_healthy_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let earlier = fx.seed_run(FIRST_RUN);
+    let source = fx.path("data/alpha");
+
+    fx.create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("FAKE_REMOVE_APP_ON_IMAGE_INSPECT", "alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "app alpha failed: the backup helper failed (exit status: 125): docker: Error response from daemon: invalid mount config for type \"bind\": bind source path does not exist: {}",
+            source.display()
+        )));
+
+    assert!(!source.exists());
+    assert!(earlier.join("apps/alpha.tar.zst").is_file());
 }
 
 #[test]

@@ -5,6 +5,15 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Backup app names and helper paths
+
+Backup and restore now refuse commas and double quotes in app names and
+in paths that the helper container opens. If an earlier run contains an
+app name with either character, use the version of holo that wrote the
+run to verify or restore it. Before you back up again, rename the affected
+service and its data folder. Move the holo binary or `data_dir` if its
+path contains either character.
+
 ## Stricter host preference rules
 
 holo stops when it loads a preference that breaks one of the new rules.

@@ -84,8 +84,8 @@ pub(crate) fn name_error(name: &str) -> Option<&'static str> {
     // the longest name derived from the app name during backup or restore.
     if name.len() > 228 {
         Some("use at most 228 bytes")
-    } else if name.contains(':') {
-        Some("Docker bind paths cannot contain ':'")
+    } else if name.contains([':', ',', '"']) {
+        Some("Docker bind paths cannot contain ':', ',' or '\"'")
     } else if name.is_empty()
         || name.starts_with('.')
         || name == "lost+found"

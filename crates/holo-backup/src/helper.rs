@@ -123,9 +123,9 @@ impl<'a> Helper<'a> {
             command.args(["--cap-add", cap]);
         }
         command
-            .arg("-v")
+            .arg("--mount")
             .arg(mount(source, read_only)?)
-            .arg("-v")
+            .arg("--mount")
             .arg(mount(&self.exe, true)?)
             .arg("--entrypoint")
             .arg(&self.exe)
@@ -296,14 +296,19 @@ fn send_archive(file: File, stdin: ChildStdin, progress: &Progress) -> Result<()
 
 fn mount(path: &Path, readonly: bool) -> Result<OsString> {
     ensure!(
-        !path.as_os_str().as_encoded_bytes().contains(&b':'),
-        "cannot bind a path containing ':'"
+        !path
+            .as_os_str()
+            .as_encoded_bytes()
+            .iter()
+            .any(|byte| matches!(byte, b':' | b',' | b'"')),
+        "cannot bind a path containing ':', ',' or '\"'"
     );
-    let mut mount = path.as_os_str().to_owned();
-    mount.push(":");
+    let mut mount = OsString::from("type=bind,source=");
+    mount.push(path);
+    mount.push(",target=");
     mount.push(path);
     if readonly {
-        mount.push(":ro");
+        mount.push(",readonly");
     }
     Ok(mount)
 }
@@ -447,6 +452,22 @@ pub(crate) fn sweep(config: &Config) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn helper_mounts_use_bind_options_and_reject_reserved_characters() {
+        let path = Path::new("/data/app files");
+        assert_eq!(
+            mount(path, true).unwrap(),
+            "type=bind,source=/data/app files,target=/data/app files,readonly"
+        );
+        assert_eq!(
+            mount(path, false).unwrap(),
+            "type=bind,source=/data/app files,target=/data/app files"
+        );
+        for path in ["/data/bad:name", "/data/bad,name", "/data/bad\"name"] {
+            assert!(mount(Path::new(path), false).is_err(), "{path}");
+        }
+    }
 
     #[test]
     fn the_helper_message_has_no_icons() {
