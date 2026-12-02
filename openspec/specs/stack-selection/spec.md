@@ -128,7 +128,7 @@ When `up`, `down`, `config`, or `ls` acts on more than one stack, it SHALL run t
 
 ### Requirement: Registration rules
 
-A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, free of `..`, and have a directory name. holo SHALL refuse a name or path that is already registered. It SHALL also refuse matching directory names because they give both stacks the same Compose project name. It SHALL report a taken stack name before a path or directory name clash.
+A stack name SHALL start with a letter or digit and use only letters, digits, `_`, `.`, and `-`. A stack path SHALL be absolute, UTF-8, free of `..`, and have a directory name. holo SHALL refuse a name that is already registered. It SHALL refuse a path that is already registered, also through a link. It SHALL also refuse matching directory names because they give both stacks the same Compose project name. It SHALL report a taken stack name before a path or directory name clash.
 
 #### Scenario: Filesystem root as a stack path
 
@@ -146,6 +146,12 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 - **GIVEN** `/srv/a/prod` is registered as `prod`
 - **WHEN** the user runs `holo stack add /srv/b/prod --name other`
 - **THEN** holo refuses it, because both stacks would be Compose project `prod`
+
+#### Scenario: Link to a registered stack folder
+
+- **GIVEN** `/srv/media` is registered as `media` and `/srv/mirror` links to it
+- **WHEN** the user runs `holo stack add /srv/mirror`
+- **THEN** holo reports that `/srv/mirror` is already registered as `media` at `/srv/media` and registers nothing
 
 ### Requirement: Registered stacks must not be nested
 

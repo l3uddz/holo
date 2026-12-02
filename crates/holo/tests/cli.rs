@@ -1380,6 +1380,36 @@ fn stack_add_refuses_a_stack_inside_another_stack() {
 }
 
 #[test]
+fn stack_add_refuses_a_link_to_a_registered_stack() {
+    let fx = Fixture::new();
+    let stack = fx.path("stack");
+    let mirror = fx.path("mirror");
+    std::os::unix::fs::symlink(&stack, &mirror).unwrap();
+    let before = fx.read("config.toml");
+
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&mirror)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "{} is already registered as `stack` ({})",
+            mirror.display(),
+            stack.display()
+        )));
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(&mirror)
+        .args(["--name", "stack"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "a stack named `stack` is already registered",
+        ));
+    assert_eq!(fx.read("config.toml"), before);
+}
+
+#[test]
 fn docker_up_and_down_refuse_a_project_shared_with_a_nested_stack() {
     let fx = Fixture::unregistered().with_bin("ingress");
     fx.write("media/plex/compose.yml", "services: {}\n");

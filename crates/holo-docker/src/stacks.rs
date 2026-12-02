@@ -402,6 +402,10 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         Some(name) => name.to_owned(),
         None => stack.name()?,
     };
+    ensure!(
+        !config.stacks().contains_key(&name),
+        "a stack named `{name}` is already registered"
+    );
     check_stack_nesting(&path, config.stacks(), "")?;
     config.add_stack(&name, &path)?;
     stack.mark()?;
@@ -478,6 +482,17 @@ fn check_stack_nesting(
     registry: &BTreeMap<String, PathBuf>,
     hint: &str,
 ) -> Result<()> {
+    let resolved = resolve_stack_path(path);
+    if let Some((name, registered)) = registry
+        .iter()
+        .find(|(_, registered)| resolve_stack_path(registered) == resolved)
+    {
+        bail!(
+            "{} is already registered as `{name}` ({})",
+            path.display(),
+            registered.display()
+        );
+    }
     let Some(nesting) = stack_nesting(path, registry).next() else {
         return Ok(());
     };
@@ -857,6 +872,31 @@ mod tests {
             )
         );
         assert_eq!(config.stacks().len(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn add_refuses_a_link_to_a_registered_stack() {
+        let tmp = tree(&["media/web"]);
+        let media = tmp.path().join("media");
+        let mirror = tmp.path().join("mirror");
+        std::os::unix::fs::symlink(&media, &mirror).unwrap();
+        let mut config = config_with(&tmp, &[("media", "media")]);
+
+        let err = add(&mut config, mirror.to_str().unwrap(), None).unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "{} is already registered as `media` ({})",
+                mirror.display(),
+                media.display()
+            )
+        );
+        assert_eq!(
+            config.stacks(),
+            &BTreeMap::from([("media".to_owned(), media)])
+        );
     }
 
     #[test]
