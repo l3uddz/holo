@@ -344,7 +344,7 @@ The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supp
 
 ### Requirement: Reading the stacks
 
-holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -f .compose.auto.view.yml --profile * config --format json`. The view file matches the auto file from `holo docker config`. On failure, holo SHALL retry without `--profile *` unless interrupted. It SHALL log the steps at debug level only. If the stack does not resolve, holo SHALL warn with the stack and error, use only `backup.toml` rules, and record that its labels were unread in the manifest.
+holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -f .compose.auto.view.yml --profile * config --format json`. The view file matches the auto file from `holo docker config`. On failure, holo SHALL retry without `--profile *`. It SHALL log the steps at debug level only. If the stack does not resolve, holo SHALL warn with the stack and error, use only `backup.toml` rules, and record that its labels were unread in the manifest.
 
 #### Scenario: Stack that doesn't resolve
 

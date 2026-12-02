@@ -412,7 +412,6 @@ impl<'a> Deployment<'a> {
     /// auto file, without the labels and ingress files. It may hold secrets,
     /// so it is never shown.
     pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
-        interrupt::check()?;
         let (staged, _) = compose::stage_as(self.stack, &self.network, compose::VIEW_AUTO_FILE)?;
         let run = |args: &[&str]| {
             compose::command_for_view(self.stack, args.iter().copied())
@@ -421,7 +420,6 @@ impl<'a> Deployment<'a> {
                 .output(self.stack.root())
         };
         let json = run(&["--profile", "*", "config", "--format", "json"]).or_else(|err| {
-            let err = interrupt::before_recovery(err)?;
             debug!("resolving all profiles failed ({err:#}), retrying active profiles");
             run(&["config", "--format", "json"])
         });
