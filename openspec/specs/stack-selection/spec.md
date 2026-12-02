@@ -151,6 +151,8 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 
 `holo stack add` and stack creation SHALL refuse a stack that lies inside a registered stack or contains one. holo SHALL compare the path components after resolving symlinks where possible. It SHALL name the paths and the registered stack. When creation fails for this reason, holo SHALL suggest setting `stacks_dir` to a folder outside that stack.
 
+If a path does not exist yet, holo SHALL resolve links in the existing part of that path before comparing it.
+
 #### Scenario: Register a stack inside a registered stack
 
 - **GIVEN** `media` is registered at `/srv/media` and `/srv/media/x/inner` holds a stack
@@ -168,6 +170,13 @@ A stack name SHALL start with a letter or digit and use only letters, digits, `_
 - **GIVEN** `stacks_dir` is `/srv/media/stacks` and `media` is registered at `/srv/media`
 - **WHEN** the user runs `holo stack new inner`
 - **THEN** holo refuses and tells the user to set `stacks_dir` to a folder outside `media`
+
+#### Scenario: Create a stack through a link above missing folders
+
+- **GIVEN** `outer` is registered at `/srv/outer` and `/srv/alias` links to `/srv/outer`
+- **AND** `stacks_dir` is `/srv/alias/missing` and that folder does not exist
+- **WHEN** the user runs `holo stack new inner`
+- **THEN** holo exits with 1, names `outer`, and creates no folders or registry entries
 
 ### Requirement: List and remove stacks
 

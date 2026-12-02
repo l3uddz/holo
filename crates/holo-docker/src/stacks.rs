@@ -438,22 +438,25 @@ pub(crate) enum StackNesting<'a> {
     },
 }
 
+// Keep the original path if no ancestor can be resolved.
+fn resolve_stack_path(path: &Path) -> PathBuf {
+    path.ancestors()
+        .find_map(|ancestor| {
+            let resolved = ancestor.canonicalize().ok()?;
+            let rest = path.strip_prefix(ancestor).ok()?;
+            Some(resolved.join(rest))
+        })
+        .unwrap_or_else(|| path.to_path_buf())
+}
+
 /// Finds registered stacks that contain `path` or are inside it.
 pub(crate) fn stack_nesting<'a>(
     path: &Path,
     registry: &'a BTreeMap<String, PathBuf>,
 ) -> impl Iterator<Item = StackNesting<'a>> + use<'a> {
-    let here = path
-        .canonicalize()
-        .or_else(|err| match (err.kind(), path.parent(), path.file_name()) {
-            (io::ErrorKind::NotFound, Some(parent), Some(name)) => {
-                parent.canonicalize().map(|parent| parent.join(name))
-            }
-            _ => Err(err),
-        })
-        .unwrap_or_else(|_| path.to_path_buf());
+    let here = resolve_stack_path(path);
     registry.iter().filter_map(move |(name, path)| {
-        let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+        let resolved = resolve_stack_path(path);
         if resolved == here {
             None
         } else if resolved.starts_with(&here) {
@@ -887,6 +890,37 @@ mod tests {
             assert!(!inner.exists());
             assert_eq!(config.stacks().len(), 1);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nesting_resolves_a_link_above_two_missing_folders() {
+        let tmp = tree(&["outer/web"]);
+        let outer = tmp.path().join("outer");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&outer, &alias).unwrap();
+        let config = config_with(&tmp, &[("outer", "outer")]);
+
+        assert!(matches!(
+            stack_nesting(&alias.join("missing/inner"), config.stacks()).next(),
+            Some(StackNesting::Outer { name: "outer", path }) if path == outer
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn nesting_resolves_a_link_above_a_missing_registered_stack() {
+        let tmp = tree(&["outer/web"]);
+        let outer = tmp.path().join("outer");
+        let alias = tmp.path().join("alias");
+        std::os::unix::fs::symlink(&outer, &alias).unwrap();
+        let config = config_with(&tmp, &[("inner", "alias/missing/inner")]);
+
+        assert!(matches!(
+            stack_nesting(&outer, config.stacks()).next(),
+            Some(StackNesting::Inner { name: "inner", path, resolved })
+                if path == alias.join("missing/inner") && resolved == outer.join("missing/inner")
+        ));
     }
 
     #[test]

@@ -3180,6 +3180,24 @@ fn stack_new_refuses_and_leaves_nothing_behind() {
 }
 
 #[test]
+fn stack_new_refuses_to_create_missing_folders_through_a_link_into_a_stack() {
+    let fx = Fixture::unregistered();
+    fx.write("outer/web/compose.yml", "services: {}\n");
+    fx.register("outer");
+    std::os::unix::fs::symlink(fx.path("outer"), fx.path("alias")).unwrap();
+    fx.set("stacks_dir", fx.path("alias/missing").to_str().unwrap());
+    let before = fx.read("config.toml");
+
+    fx.holo()
+        .args(["stack", "new", "inner"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("is inside stack `outer`"));
+    assert!(!fx.path("outer/missing").exists());
+    assert_eq!(fx.read("config.toml"), before);
+}
+
+#[test]
 fn stack_add_reads_a_bare_name_from_stacks_dir() {
     let fx = Fixture::unregistered();
     fx.write("home/holo/base/web/compose.yml", "services: {}\n");
