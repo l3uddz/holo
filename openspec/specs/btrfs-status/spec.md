@@ -2,7 +2,7 @@
 
 ## Purpose
 
-TBD - created by archiving change host-setup-btrfs-status. Update Purpose after archive.
+Define what `holo system btrfs status` reports about the btrfs filesystem that holds `data_dir`, read without root and without changing anything.
 
 ## Requirements
 

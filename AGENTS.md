@@ -114,7 +114,7 @@ Cargo workspace; run commands from the repository root.
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
-  `backup-schedule`, `restore` and `terminal-ui`.
+  `backup-schedule`, `restore`, `terminal-ui` and `btrfs-status`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
