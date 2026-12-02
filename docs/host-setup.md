@@ -24,7 +24,7 @@ sudo apt install -y ca-certificates curl git unzip zsh htop vnstat btrfs-progs
 
 ## Turn on security updates
 
-`unattended-upgrades` installs security updates every day. It does not
+`unattended-upgrades` installs updates every day. It does not
 restart the host.
 
 ```sh
@@ -35,6 +35,22 @@ sudo dpkg-reconfigure -plow unattended-upgrades
 Answer `Yes` when it asks whether to download and install updates
 automatically. Ubuntu turns this on by default, so on Ubuntu the package is
 usually there already.
+
+On Ubuntu, the default settings install only security updates. On Debian,
+they also install the updates of each Debian point release. To install only
+security updates on Debian, turn off the line for those updates:
+
+```sh
+sudo sed -i -E 's|^(\s*)("origin=Debian,codename=\$\{distro_codename\},label=Debian";)|\1// \2|' /etc/apt/apt.conf.d/50unattended-upgrades
+```
+
+Then check which updates it allows:
+
+```sh
+sudo unattended-upgrade --dry-run --debug 2>&1 | grep "Allowed origins"
+```
+
+You see only origins with `label=Debian-Security`.
 
 Some updates, such as a new kernel, need a restart. Restart the host at a
 time that suits you.
