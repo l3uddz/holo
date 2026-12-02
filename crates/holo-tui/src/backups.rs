@@ -100,6 +100,7 @@ impl Backups {
             self.rerun = true;
             return;
         }
+        self.stale = false;
         let (send, receive) = mpsc::channel();
         let list = Arc::clone(&self.list_remote);
         let started = thread::Builder::new()
@@ -137,7 +138,6 @@ impl Backups {
 
     fn finish_remote(&mut self, report: RemoteReport) {
         self.remote_job = None;
-        self.stale = false;
         self.last_remote = Some(report);
         self.rebuild_rows();
         if std::mem::take(&mut self.rerun) {
@@ -278,6 +278,19 @@ mod tests {
             location: "example:backups/host".into(),
             runs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_command_during_a_listing_lists_again_on_the_next_open() {
+        let mut backups = Backups::new(|| Ok(Some(empty_remote())));
+        backups.open(Instant::now());
+        backups.after_command(false);
+        backups.wait_for_remote();
+        assert!(!backups.listing());
+
+        backups.open(Instant::now());
+        assert!(backups.listing());
+        backups.wait_for_remote();
     }
 
     #[test]
