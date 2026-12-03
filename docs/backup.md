@@ -211,7 +211,8 @@ After each upload, holo compares the remote copy with the local run. On a
 remote with hashes, such as Google Drive, it uses `rclone check`. On a
 `crypt` remote it uses `rclone cryptcheck`, which needs a remote with
 hashes under the `crypt` remote. If rclone can compare only sizes, holo
-warns once.
+warns once. This also happens on a remote that lists a hash but has none
+for some files, such as a Swift object above its 5 GiB chunk size.
 
 holo keeps the newest 14 healthy runs and all newer runs on the remote by
 default. Use `holo config set backup_keep_remote <count>` to change the
