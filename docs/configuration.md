@@ -162,10 +162,17 @@ group read and write permissions, holo gives its GID to `docker` as
 Dockflare socket proxy can then open the socket through that group without
 running as root.
 
-holo detects nothing in these setups: rootless Docker, user-namespace
-remapping, Docker Desktop, a remote daemon (background service), or another
-socket path. holo does not support them automatically. In these setups, set
-`docker_gid` to the GID that the container sees on the mounted socket.
+holo detects nothing in these setups: rootless Docker, Docker Desktop, a
+remote daemon (background service), or another socket path. holo does not
+support them automatically. In these setups, set `docker_gid` to the GID
+that the container sees on the mounted socket.
+
+With user-namespace remapping, Docker maps the user and group IDs of a
+container to other IDs on the host. holo still detects the GID of the
+socket on the host, because the socket looks like the usual one. holo
+cannot tell how Docker maps IDs inside a container. The socket proxy may
+then fail to open the socket, and `docker_gid` does not change that. holo
+does not support this setup.
 
 The socket proxy of each template mounts `/var/run/docker.sock` from the
 host. If Docker listens on another socket, `docker_gid` is not enough: also
