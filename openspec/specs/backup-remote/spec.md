@@ -242,7 +242,7 @@ After `holo backup create` writes a run, and when the user runs `holo backup upl
 
 ### Requirement: Remote expiry
 
-After the uploads, holo SHALL work out the window again from the runs that are uploaded now, and SHALL delete each uploaded run of its host outside it: first `rclone moveto` renames its `manifest.toml` to `holo-expiring`, then `rclone purge` deletes the folder. It SHALL log `· removed run <name> from the remote` for each. holo SHALL never delete a folder with neither file, a folder outside its host's folder, or a name that is not a run time.
+After the uploads, holo SHALL work out the window again from the runs that are uploaded now, and SHALL delete each uploaded run of its host outside it: first `rclone moveto` renames `manifest.toml` to `holo-expiring`, then `rclone delete --exclude /holo-expiring` and `rclone purge` delete the folder, marker last. It SHALL log `· removed run <name> from the remote` for each. holo SHALL never delete a folder with neither file, a folder outside its host's folder, or a name that is not a run time.
 
 #### Scenario: Old remote runs removed
 
@@ -378,11 +378,11 @@ holo SHALL warn about an unreadable local run and leave its local copy out of `h
 
 ### Requirement: Finish an interrupted expiry
 
-After it lists the remote and before its uploads, each upload or backup SHALL purge every run folder of its host that has `holo-expiring` and no `manifest.toml`, and log `· finished removing run <name> from the remote`. A purge that fails SHALL warn, name the run, and make the command exit with 1 after the other steps.
+After it lists the remote and before its uploads, each upload or backup SHALL remove, in the same steps, every run folder of its host that has `holo-expiring` and no `manifest.toml`, and log `· finished removing run <name> from the remote`. A removal that fails SHALL warn, name the run, and make the command exit with 1 after the other steps.
 
 #### Scenario: Purge failed in an earlier run
 
-- **GIVEN** the purge of an expired run failed, so its folder holds `holo-expiring` and archives but no `manifest.toml`
+- **GIVEN** the removal of an expired run failed half way, so its folder holds `holo-expiring` and some archives but no `manifest.toml`
 - **WHEN** the user runs `holo backup upload`
-- **THEN** holo purges the folder and logs `· finished removing run <name> from the remote`
+- **THEN** holo removes the folder and logs `· finished removing run <name> from the remote`
 - **AND** a folder without `manifest.toml` and without `holo-expiring` stays in place

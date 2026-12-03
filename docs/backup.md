@@ -626,7 +626,8 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If `holo backup ls --remote` shows a run as `incomplete`, an upload or a
   removal stopped half way. holo finishes a removal on the next upload or
   backup: before it deletes a run, it renames the run's `manifest.toml` to
-  `holo-expiring`, and later runs purge every folder with that file. holo
+  `holo-expiring`, deletes the other files, and deletes that file last.
+  Later runs finish every folder that still has it. holo
   never deletes an incomplete upload. A later upload of the same local run
   completes it. Otherwise remove it with `rclone purge`.
 - If `holo backup schedule` says that holo did not write a unit file,
