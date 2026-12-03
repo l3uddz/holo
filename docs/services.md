@@ -84,6 +84,30 @@ These three are infra templates. Each creates a service for the whole host,
 which goes to the [infra stack](stacks.md#the-infra-stack). A template takes
 no `--public`, `--private`, or `--direct`. The same name rules apply.
 
+## Conventions that holo checks
+
+`holo docker config` and `holo docker up` warn when a service breaks one of
+these conventions. The general template follows all of them. A warning
+never stops the command, and it never shows a value.
+
+| Check | The service should |
+| --- | --- |
+| `user` | Set `user:`, such as `"${HOLO_UID}:${HOLO_GID}"`, so it does not run as root |
+| `mounts` | Keep writable bind mounts under `data_dir` or the stack folder, so `holo backup` covers them |
+| `secrets` | Read a secret as `${NAME}` from [`holo env`](configuration.md), not as a literal value. holo checks `environment` keys with `TOKEN`, `PASSWORD`, `PASSWD`, `SECRET`, `KEY` or `APIKEY` as a word, apart from keys that end in `_FILE` |
+| `literals` | Write `${HOLO_TIMEZONE}` and `${HOLO_UID}:${HOLO_GID}` instead of the same values as text, so they follow the preferences |
+
+If a service needs an exception, such as an image that must start as root,
+turn that check off with a label on the service:
+
+```yaml
+labels:
+  holo.check.user: "false"
+```
+
+holo does not check the services of a managed template file, because holo
+writes them.
+
 ## Local overrides
 
 A local override is the file `compose.local.yml` in a service folder. It
@@ -198,6 +222,9 @@ this kind. To make it managed, see
 
 ## If something goes wrong
 
+- If holo warns that a service breaks a convention, change the service as
+  the warning says, or turn that check off with its label. See
+  [Conventions that holo checks](#conventions-that-holo-checks).
 - If holo refuses to edit `compose.local.yml` with flags, the file has
   something that holo cannot edit line by line. holo changes nothing. The
   error names the line and tells you to use the editor. holo refuses:

@@ -1,0 +1,256 @@
+//! Warnings about services that break holo's conventions. They never stop a
+//! command: a service that needs an exception carries the label
+//! `holo.check.<check>: "false"`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Map, Value};
+
+/// The host facts the checks compare a service with.
+pub(crate) struct Host {
+    pub(crate) data_dir: PathBuf,
+    pub(crate) root: PathBuf,
+    pub(crate) timezone: Option<String>,
+    /// `uid:gid`, when both preferences are set.
+    pub(crate) ids: Option<String>,
+}
+
+/// The warnings for the services of a stack. `resolved` is the output of
+/// `docker compose config --format json`, and `raw` the same without
+/// interpolation, when holo could read it. Services in `skip` come from a
+/// managed template file. A warning names keys and paths, never a value
+/// from the environment.
+pub(crate) fn check(
+    resolved: &Value,
+    raw: Option<&Value>,
+    skip: &BTreeSet<String>,
+    host: &Host,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    for (name, service) in services(resolved) {
+        if skip.contains(name) {
+            continue;
+        }
+        let checked = |check: &str| {
+            let label = format!("holo.check.{check}");
+            service
+                .get("labels")
+                .and_then(|labels| labels.get(&label))
+                .and_then(Value::as_str)
+                != Some("false")
+        };
+        let raw = raw
+            .and_then(|raw| raw.get("services"))
+            .and_then(|services| services.get(name));
+        if checked("user") {
+            warnings.extend(user(name, service));
+        }
+        if checked("mounts") {
+            warnings.extend(mounts(name, service, host));
+        }
+        if let Some(raw) = raw {
+            if checked("secrets") {
+                warnings.extend(secrets(name, raw));
+            }
+            if checked("literals") {
+                warnings.extend(literals(name, raw, host));
+            }
+        }
+    }
+    warnings
+}
+
+fn services(config: &Value) -> impl Iterator<Item = (&String, &Value)> {
+    config
+        .get("services")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::iter)
+}
+
+fn user(name: &str, service: &Value) -> Option<String> {
+    let set = service
+        .get("user")
+        .and_then(Value::as_str)
+        .is_some_and(|user| !user.trim().is_empty());
+    (!set).then(|| {
+        format!(
+            "service {name} sets no `user:`, so it runs as the image's user, often root; \
+             add `user: \"${{HOLO_UID}}:${{HOLO_GID}}\"`, or the label \
+             `holo.check.user: \"false\"` when the image must start as root"
+        )
+    })
+}
+
+fn mounts(name: &str, service: &Value, host: &Host) -> Vec<String> {
+    service
+        .get("volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
+        .filter(|volume| volume.get("read_only").and_then(Value::as_bool) != Some(true))
+        .filter_map(|volume| volume.get("source").and_then(Value::as_str))
+        .map(Path::new)
+        .filter(|source| !source.starts_with(&host.data_dir) && !source.starts_with(&host.root))
+        .map(|source| {
+            format!(
+                "service {name} mounts {} outside data_dir and the stack, so `holo backup` \
+                 does not cover it; keep the data in `${{HOLO_DATA_DIR}}/{name}`, mount it \
+                 read-only, or add the label `holo.check.mounts: \"false\"`",
+                source.display()
+            )
+        })
+        .collect()
+}
+
+/// Environment keys whose literal value looks like a secret. Only the key
+/// goes into the warning.
+fn secrets(name: &str, raw: &Value) -> Vec<String> {
+    environment(raw)
+        .filter(|(key, value)| is_secret_key(key) && !value.is_empty() && !value.contains('$'))
+        .map(|(key, _)| {
+            format!(
+                "service {name} sets {key} to a literal value, which looks like a secret; \
+                 store it with `holo env set {key}` and write `${{{key}}}`, or add the \
+                 label `holo.check.secrets: \"false\"`"
+            )
+        })
+        .collect()
+}
+
+fn literals(name: &str, raw: &Value, host: &Host) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let tz = environment(raw)
+        .find(|(key, _)| *key == "TZ")
+        .map(|(_, value)| value);
+    if tz.is_some() && tz == host.timezone.as_deref() {
+        warnings.push(hint(name, "TZ", "${HOLO_TIMEZONE}"));
+    }
+    let user = raw.get("user").and_then(Value::as_str);
+    if user.is_some() && user == host.ids.as_deref() {
+        warnings.push(hint(name, "user", "${HOLO_UID}:${HOLO_GID}"));
+    }
+    warnings
+}
+
+fn hint(name: &str, field: &str, variable: &str) -> String {
+    format!(
+        "service {name} writes the host's {field} as a literal; write `{variable}` so it \
+         follows the preference, or add the label `holo.check.literals: \"false\"`"
+    )
+}
+
+/// The `environment` entries of a service with a string value. Compose
+/// writes them as a map in its JSON output.
+fn environment(service: &Value) -> impl Iterator<Item = (&str, &str)> {
+    service
+        .get("environment")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(Map::iter)
+        .filter_map(|(key, value)| Some((key.as_str(), value.as_str()?)))
+}
+
+/// Whether a variable name holds a secret, such as `API_TOKEN` or
+/// `DB_PASSWORD`, but not `POSTGRES_PASSWORD_FILE`, which holds a path.
+fn is_secret_key(key: &str) -> bool {
+    const WORDS: [&str; 6] = ["TOKEN", "PASSWORD", "PASSWD", "SECRET", "KEY", "APIKEY"];
+    let upper = key.to_ascii_uppercase();
+    let words = upper.split(['_', '-', '.']).collect::<Vec<_>>();
+    words.last() != Some(&"FILE") && words.iter().any(|word| WORDS.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn host() -> Host {
+        Host {
+            data_dir: PathBuf::from("/opt"),
+            root: PathBuf::from("/srv/stacks/apps"),
+            timezone: Some("Europe/London".to_owned()),
+            ids: Some("1000:1000".to_owned()),
+        }
+    }
+
+    fn warnings(resolved: &Value, raw: &Value) -> Vec<String> {
+        check(resolved, Some(raw), &BTreeSet::new(), &host())
+    }
+
+    #[test]
+    fn a_service_that_follows_the_conventions_gets_no_warning() {
+        let resolved = json!({"services": {"web": {
+            "user": "1000:1000",
+            "environment": {"TZ": "Europe/London", "API_TOKEN": "s3cr3t"},
+            "volumes": [
+                {"type": "bind", "source": "/opt/web", "target": "/data"},
+                {"type": "bind", "source": "/srv/stacks/apps/web/config.yml", "target": "/c"},
+                {"type": "bind", "source": "/etc/localtime", "target": "/etc/localtime", "read_only": true},
+                {"type": "volume", "source": "cache", "target": "/cache"}
+            ]
+        }}});
+        let raw = json!({"services": {"web": {
+            "user": "${HOLO_UID}:${HOLO_GID}",
+            "environment": {"TZ": "${HOLO_TIMEZONE}", "API_TOKEN": "${API_TOKEN}", "DB_PASSWORD_FILE": "/run/secrets/db"}
+        }}});
+        assert_eq!(warnings(&resolved, &raw), Vec::<String>::new());
+    }
+
+    #[test]
+    fn warns_once_for_each_broken_convention_without_values() {
+        let resolved = json!({"services": {"web": {
+            "environment": {"API_KEY": "hunter2"},
+            "volumes": [{"type": "bind", "source": "/home/user/web", "target": "/data"}]
+        }}});
+        let raw = json!({"services": {"web": {
+            "user": "1000:1000",
+            "environment": {"API_KEY": "hunter2", "TZ": "Europe/London", "MONKEY": "x", "EMPTY_TOKEN": ""}
+        }}});
+        let found = warnings(&resolved, &raw);
+        let starts = found
+            .iter()
+            .map(|warning| warning.split(';').next().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            starts,
+            [
+                "service web sets no `user:`, so it runs as the image's user, often root",
+                "service web mounts /home/user/web outside data_dir and the stack, so `holo backup` does not cover it",
+                "service web sets API_KEY to a literal value, which looks like a secret",
+                "service web writes the host's TZ as a literal",
+                "service web writes the host's user as a literal",
+            ]
+        );
+        assert!(!found.iter().any(|warning| warning.contains("hunter2")));
+    }
+
+    #[test]
+    fn a_label_turns_off_one_check_and_managed_services_are_skipped() {
+        let resolved = json!({"services": {
+            "web": {"labels": {"holo.check.user": "false"}},
+            "caddy-socket-proxy": {
+                "volumes": [{"type": "bind", "source": "/var/run/docker.sock", "target": "/var/run/docker.sock"}]
+            }
+        }});
+        let skip = BTreeSet::from(["caddy-socket-proxy".to_owned()]);
+        assert_eq!(check(&resolved, None, &skip, &host()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn names_a_secret_by_its_words() {
+        for (key, secret) in [
+            ("API_TOKEN", true),
+            ("DB_PASSWORD", true),
+            ("APIKEY", true),
+            ("secret_key", true),
+            ("POSTGRES_PASSWORD_FILE", false),
+            ("MONKEY", false),
+            ("KEYBOARD_LAYOUT", false),
+        ] {
+            assert_eq!(is_secret_key(key), secret, "{key}");
+        }
+    }
+}
