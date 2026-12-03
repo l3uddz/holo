@@ -106,6 +106,12 @@ the file at that moment can still lose its save.
 
 holo never rewrites a file at the current version, edited or not.
 
+If you keep your stacks in a git repository, commit the files that
+`holo update` rewrote. holo does not commit them. Until you do, a
+`git reset --hard` or `git checkout` of those files puts the old template
+versions back, and the next `holo docker up` deploys them and recreates
+those containers.
+
 For what changed in each template version, see
 [Upgrade notes](upgrade-notes.md#template-versions).
 
