@@ -64,7 +64,7 @@ The screen SHALL list registered stacks in the order of `holo docker ls`. It SHA
 
 ### Requirement: Refresh
 
-The screen SHALL reload configuration and refresh every three seconds. It SHALL also refresh when the user presses `r` or an action ends. Each refresh SHALL use one host-wide `docker ps -a` filtered by `label=holo.managed=true`.
+The screen SHALL reload configuration and refresh every three seconds. It SHALL also refresh when the user presses `r` or an action ends. Each refresh SHALL use one host-wide `docker ps -a` filtered by `label=holo.managed=true`. While another command holds the terminal, at most one refresh SHALL wait, and no further refresh SHALL run.
 
 #### Scenario: Docker unavailable
 
@@ -81,6 +81,12 @@ The screen SHALL reload configuration and refresh every three seconds. It SHALL 
 - **WHEN** a refresh queries Docker
 - **THEN** it requests only the stack and Compose service labels, state, status, the holo ingress kind and hostname, and the `dockflare.enable` and `dockflare.hostname` labels
 - **AND** it matches the stack label to the registered directory name and ignores containers outside those directories
+
+#### Scenario: Long command in the terminal
+
+- **GIVEN** the user started `holo backup create` from the screen, and the terminal waits for Enter
+- **WHEN** a minute passes
+- **THEN** no more than two refreshes have run since the command started
 
 ### Requirement: Keyboard navigation
 
