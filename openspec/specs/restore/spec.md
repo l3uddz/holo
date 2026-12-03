@@ -244,6 +244,12 @@ holo SHALL skip identical config files and stack folders, ignoring skipped archi
 - **WHEN** the user runs `holo restore latest`
 - **THEN** holo notes that the config and stacks are unchanged, and restores the apps
 
+#### Scenario: Skipped member whose name is not UTF-8
+
+- **GIVEN** a stack folder with a Unix socket whose name has a byte that is not UTF-8, which the backup skipped and listed in the manifest with U+FFFD
+- **WHEN** the user runs `holo restore latest --config` and the stack has not changed
+- **THEN** holo ignores the socket in the comparison and skips the stack as identical
+
 ### Requirement: Review a new host
 
 After it restores the config, holo SHALL list the preferences that depend on the host, `hostname`, `public_ip`, `lan_ip`, `uid`, `gid`, `docker_gid` and `data_dir`, with their restored values, and say to check them with `holo config` before `holo docker up`.
