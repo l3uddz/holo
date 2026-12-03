@@ -19,11 +19,12 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
   2. `docker compose -f .compose.auto.next.yml --profile * config --services`
   3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
   4. `docker ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label "com.docker.compose.project.working_dir"}}`
-  5. `docker network ls --format {{.Name}}`
-  6. `docker network create --label holo.managed=true holo`
-  7. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml pull`
-  8. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
-  9. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans`
+  5. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json`
+  6. `docker network ls --format {{.Name}}`
+  7. `docker network create --label holo.managed=true holo`
+  8. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml pull`
+  9. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
+  10. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans`
 - **AND** holo logs `GHCR_TOKEN not set; skipping GHCR login`
 - **AND** holo never runs `docker image prune`
 - **AND** a second `holo docker up` does not create the network again
@@ -151,13 +152,15 @@ When `holo docker config` writes `.compose.auto.ingress.yml` from the resolved c
 
 #### Scenario: Stack with a tunnel route
 
-- **GIVEN** a stack where one service asks for a public route and `public_domain` is set
+- **GIVEN** a stack where one service asks for a public route, `public_domain` is set, and `docker_gid` is not set
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo runs, in this order:
-  1. `docker compose -f .compose.auto.next.yml --profile * config --services`
-  2. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet`
-  3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
-  4. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet`
+  1. `docker context inspect --format {{.Endpoints.docker.Host}}`
+  2. `docker compose -f .compose.auto.next.yml --profile * config --services`
+  3. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet`
+  4. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json`
+  5. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json`
+  6. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet`
 
 ### Requirement: Service names across stacks
 

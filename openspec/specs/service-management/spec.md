@@ -235,7 +235,7 @@ The `<name>` service SHALL run Dockflare in external mode (`USE_EXTERNAL_CLOUDFL
 
 ### Requirement: Dockflare web UI
 
-The `<name>` service SHALL publish container port 5000 on host port 5000 at `127.0.0.1` only, in the long port syntax, whatever `lan_ip` is. The template SHALL add no `holo.ingress` label, so holo plans no tunnel route for the UI and never adds `<name>` to `tunnel_network`. Its comments SHALL say how to reach the UI through an SSH tunnel, that a wider binding belongs in `compose.local.yml` after the setup wizard is done, and how to turn on the UI route.
+The `<name>` service SHALL publish container port 5000 on host port 5000 at `127.0.0.1` only, in the long port syntax, whatever `lan_ip` is. The template SHALL add no `holo.ingress` label, so holo plans no tunnel route for the UI and never adds `<name>` to `tunnel_network`. Its comments SHALL say how to reach the setup wizard through an SSH tunnel, that the UI route serves the UI after the wizard is done, and how to turn that route off.
 
 #### Scenario: Host with a LAN address
 

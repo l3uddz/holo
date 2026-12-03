@@ -49,7 +49,7 @@ in plain English and lists the words holo uses.
 - [Deploying stacks](docs/deploy.md): use `holo docker up`, `down`, `config`, and `ls`, and learn what `up` does.
 - [Services](docs/services.md): add a service, change it on one host, and keep managed template files up to date.
 - [Routes](docs/routes.md): reach a service through the tunnel or through Caddy.
-- [Dockflare](docs/dockflare.md): set up the tunnel, reach its UI, and put the UI behind Cloudflare Access.
+- [Dockflare](docs/dockflare.md): set up the tunnel, reach its UI, and keep that UI safe.
 - [Caddy](docs/caddy.md): set up direct routes, manage their DNS records, and learn what they expose.
 - [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
 - [Terminal UI](docs/tui.md): see stacks and run holo commands on one screen with `holo tui`.
