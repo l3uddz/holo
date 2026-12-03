@@ -491,6 +491,10 @@ labels:
   holo.backup.stop: "false"
 ```
 
+Write `$$` for a literal `$` in a label, as in every Compose value. holo
+reads the label as the container gets it, so `/$$RECYCLE.BIN/` excludes
+`/$RECYCLE.BIN/`.
+
 holo reads labels from every Compose profile and retries with only the
 active profiles if Compose cannot read them all.
 

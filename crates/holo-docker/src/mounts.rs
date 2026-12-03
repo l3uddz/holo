@@ -9,6 +9,8 @@ use anyhow::{Context as _, Result};
 use holo_log::detail;
 use serde_json::Value;
 
+use crate::compose;
+
 /// Bind-mount sources strictly inside `data_dir`, from the resolved
 /// configuration (`docker compose config --format json`).
 pub(crate) fn bind_sources(config: &Value, data_dir: &Path) -> BTreeSet<PathBuf> {
@@ -22,7 +24,7 @@ pub(crate) fn bind_sources(config: &Value, data_dir: &Path) -> BTreeSet<PathBuf>
     volumes
         .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
         .filter_map(|volume| volume.get("source").and_then(Value::as_str))
-        .map(PathBuf::from)
+        .map(|source| PathBuf::from(compose::unescape(source)))
         .filter(|source| source.starts_with(data_dir) && source != data_dir)
         .collect()
 }
@@ -115,6 +117,19 @@ mod tests {
         assert_eq!(
             sources.into_iter().collect::<Vec<_>>(),
             [PathBuf::from("/opt/a"), PathBuf::from("/opt/b/config.yml")]
+        );
+    }
+
+    #[test]
+    fn reads_a_doubled_dollar_sign_as_one() {
+        let config = serde_json::json!({"services":{"a":{"volumes":[
+            {"type":"bind","source":"/opt/da$$ta/a","target":"/data"}
+        ]}}});
+        assert_eq!(
+            bind_sources(&config, Path::new("/opt/da$ta"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [PathBuf::from("/opt/da$ta/a")]
         );
     }
 

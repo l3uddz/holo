@@ -133,6 +133,12 @@ pub(crate) fn stage_as(
     Ok((staged, enabled))
 }
 
+/// A string value from interpolated `docker compose config` output as the
+/// container gets it. That output doubles every `$`, so `$$` is one `$`.
+pub(crate) fn unescape(value: &str) -> String {
+    value.replace("$$", "$")
+}
+
 /// A YAML double-quoted scalar that Compose reads literally: `$` is escaped
 /// as `$$` so it is never interpolated, and a JSON string is valid YAML.
 pub(crate) fn yaml_string(value: &str) -> String {
