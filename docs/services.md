@@ -203,6 +203,8 @@ this kind. To make it managed, see
     end at its end, when holo would add lines after it. Add a line end at
     the end of the file, or use the editor.
   - A quoted value that goes on over several lines.
+  - A `|` or `>` block scalar whose `|` or `>` stands alone on its line. Put
+    it after the key, as in `TOKEN: |`, or use the editor.
   - A byte order mark (invisible bytes some editors put at the start of a
     file), or a `services:` key that does not start at the left margin.
   - A comment, or a line of only spaces, that would join a block scalar
