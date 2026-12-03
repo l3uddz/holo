@@ -5461,6 +5461,26 @@ fn override_refuses_files_and_links_it_cannot_edit() {
 }
 
 #[test]
+fn override_refuses_to_change_a_scalar_at_the_end_of_the_file() {
+    let fx = Fixture::new();
+    let open = "services:\n  cloudflared:\n    environment:\n      TOKEN: |\n        s3cret-value";
+    fx.write(REDIS_LOCAL, open);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "b=2"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "line 5: a block scalar without a line end at the end of the file",
+        ))
+        .stderr(predicate::str::contains(
+            "edit it with `holo docker override stack/redis`",
+        ))
+        .stderr(predicate::str::contains("s3cret-value").not());
+    assert_eq!(fx.read(REDIS_LOCAL), open);
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn override_keeps_a_private_mode() {
     let fx = Fixture::new();
     fx.write(REDIS_LOCAL, "services:\n  redis:\n    image: \"x\"\n");

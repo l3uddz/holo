@@ -197,6 +197,9 @@ this kind. To make it managed, see
   - `!reset`, and inherited entries (`<<: *defaults`).
   - A YAML `|+` or `>+` block scalar (multi-line string) anywhere in the
     file.
+  - A `|` or `>` block scalar on the last lines of a file that has no line
+    end at its end, when holo would add lines after it. Add a line end at
+    the end of the file, or use the editor.
 - If every edit fails the check, the stack was already not valid. The check
   covers the whole stack. Run `holo docker config` to see why.
 - If Compose stops with `run holo config set uid <uid>` or `gid <gid>`, set
