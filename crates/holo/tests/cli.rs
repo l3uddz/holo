@@ -1911,6 +1911,28 @@ fn assert_cannot_check(output: &std::process::Output, root: &Path) {
 }
 
 #[test]
+fn docker_up_refuses_a_stack_whose_only_service_folder_is_closed() {
+    let fx = Fixture::new();
+    fx.write("solo/.holo-stack", "");
+    fx.write("solo/redis/compose.yml", "services: {}\n");
+    fx.register("solo");
+    let redis = fx.path("solo/redis");
+    fs::set_permissions(&redis, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&redis).is_ok() {
+        // Root enters every folder.
+        fs::set_permissions(&redis, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let output = fx.holo().args(["docker", "up", "solo"]).output().unwrap();
+    fs::set_permissions(&redis, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_cannot_check(&output, &fx.path("solo"));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("nothing starts"), "{stderr}");
+    let log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+    assert!(!log.contains("compose"), "{log}");
+}
+
+#[test]
 fn docker_up_and_config_refuse_a_service_folder_holo_cannot_enter() {
     let fx = Fixture::new();
     fx.holo().args(["docker", "up"]).assert().success();
