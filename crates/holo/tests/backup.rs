@@ -1001,6 +1001,28 @@ fn a_skipped_stack_file_whose_name_is_not_utf8_still_finishes_the_run() {
 }
 
 #[test]
+fn a_skipped_socket_whose_name_is_not_utf8_keeps_the_stack_identical() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Fixture::new();
+    let path = fx
+        .path("stack")
+        .join(std::ffi::OsStr::from_bytes(b"sock\xe9"));
+    drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack/sock\u{FFFD}"));
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "skip identical {}",
+            fx.path("stack").display()
+        )));
+}
+
+#[test]
 fn backup_is_built_in_and_the_helper_is_hidden() {
     let fx = Fixture::new();
     let help = fx.holo().arg("--help").output().unwrap();

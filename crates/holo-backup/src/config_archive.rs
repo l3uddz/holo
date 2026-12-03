@@ -742,7 +742,7 @@ fn same_content(
         let mut skipped = skipped.clone();
         let target = fingerprint(&target.canonicalize()?, &mut skipped)?;
         let source = fingerprint(source, &mut skipped)?;
-        let compare = |path: &Path| !path.ancestors().any(|ancestor| skipped.contains(ancestor));
+        let compare = |path: &Path| !is_skipped(path, &skipped);
         return Ok(source
             .iter()
             .filter(|(path, _)| compare(path))
@@ -752,6 +752,15 @@ fn same_content(
         return Ok(hash(source)? == hash(target)?);
     }
     Ok(false)
+}
+
+/// Whether `path` or a folder above it was skipped. The manifest spells a
+/// name that is not UTF-8 with U+FFFD, so the lossy spelling counts too.
+fn is_skipped(path: &Path, skipped: &BTreeSet<PathBuf>) -> bool {
+    path.ancestors().any(|ancestor| {
+        skipped.contains(ancestor)
+            || skipped.contains(Path::new(ancestor.to_string_lossy().as_ref()))
+    })
 }
 
 #[derive(PartialEq, Eq)]
@@ -774,10 +783,7 @@ fn fingerprint(root: &Path, skipped: &mut BTreeSet<PathBuf>) -> Result<BTreeMap<
         };
         let path = entry.path();
         let relative = path.strip_prefix(root)?;
-        if relative
-            .ancestors()
-            .any(|ancestor| skipped.contains(ancestor))
-        {
+        if is_skipped(relative, skipped) {
             continue;
         }
         match fingerprint_member(&entry) {
