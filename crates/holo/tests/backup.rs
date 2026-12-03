@@ -285,7 +285,24 @@ print(json.dumps([
         if within_max_size "$source"; then cp -- "$source" "$target"; fi
         ;;
     moveto) block_if_requested; mv -- "$(path "$1")" "$(path "$2")" ;;
-    purge) [ "${FAKE_RCLONE_PURGE_FAILURE-}" != 1 ]; rm -r -- "$(path "$1")" ;;
+    delete)
+        [ "$2 $3" = "--exclude /holo-expiring" ]
+        folder=$(path "$1")
+        if [ "${FAKE_RCLONE_DELETE_FAILURE-}" = 1 ]; then
+            # Like a backend that deletes file by file and fails half way.
+            find "$folder" -type f ! -path "$folder/holo-expiring" -print -quit | xargs rm --
+            exit 1
+        fi
+        find "$folder" -type f ! -path "$folder/holo-expiring" -delete
+        ;;
+    purge)
+        if [ "${FAKE_RCLONE_PURGE_FAILURE-}" = 1 ]; then
+            # Like a backend that deletes file by file: the marker goes first.
+            rm -f -- "$(path "$1")/holo-expiring"
+            exit 1
+        fi
+        rm -r -- "$(path "$1")"
+        ;;
     *) exit 2 ;;
 esac
 "#;
@@ -2683,12 +2700,13 @@ fn expiry_removes_the_marker_first_and_preserves_incomplete_and_other_host_folde
     let log = fx.rclone_log();
     assert!(log.contains(&format!(
         "moveto --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}/manifest.toml copy:servers/host/{FIRST_RUN}/holo-expiring\n\
+         delete --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN} --exclude /holo-expiring\n\
          purge --log-level NOTICE --use-json-log copy:servers/host/{FIRST_RUN}\n"
     )));
 }
 
 #[test]
-fn a_failed_purge_is_finished_by_the_next_run() {
+fn a_removal_that_stops_half_way_is_finished_by_the_next_run() {
     let fx = Fixture::with_rclone();
     fx.seed_run(FIRST_RUN);
     let old = fx.move_to_remote(FIRST_RUN, "host");
@@ -2697,7 +2715,7 @@ fn a_failed_purge_is_finished_by_the_next_run() {
     fx.write(&partial, "unfinished archive");
     fx.remote_create()
         .env("HOLO_BACKUP_KEEP_REMOTE", "1")
-        .env("FAKE_RCLONE_PURGE_FAILURE", "1")
+        .env("FAKE_RCLONE_DELETE_FAILURE", "1")
         .assert()
         .code(1)
         .stderr(predicate::str::contains(format!(
@@ -2705,6 +2723,11 @@ fn a_failed_purge_is_finished_by_the_next_run() {
         )));
     assert!(!old.join("manifest.toml").exists());
     assert!(old.join("holo-expiring").is_file());
+    // One archive went, the other stays with the marker.
+    assert_ne!(
+        old.join("holo.tar.zst").is_file(),
+        old.join("apps/alpha.tar.zst").is_file()
+    );
 
     fx.remote()
         .args(["backup", "upload"])

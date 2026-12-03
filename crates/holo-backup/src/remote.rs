@@ -315,13 +315,22 @@ impl<'a> Remote<'a> {
                     format!("{path}/{EXPIRING_FILE}"),
                 ],
             )
-            .and_then(|_| rclone::run(self.interrupt, "purge", [path]));
+            .and_then(|_| self.remove_run(&path));
             failed |= self.record_removal(name, removed, summary.as_deref_mut(), "removed")?;
         }
         Ok(failed)
     }
 
-    /// Purges the run folders whose removal started in an earlier run and
+    /// Removes the run folder `path` whose manifest is already the expiry
+    /// marker. The marker goes last, with the folder, so a removal that
+    /// stops half way always leaves it for the next run to finish.
+    fn remove_run(&self, path: &str) -> Result<()> {
+        let marker = format!("/{EXPIRING_FILE}");
+        rclone::run(self.interrupt, "delete", [path, "--exclude", &marker])?;
+        rclone::run(self.interrupt, "purge", [path]).map(drop)
+    }
+
+    /// Removes the run folders whose removal started in an earlier run and
     /// failed, and drops them from `runs`.
     fn finish_expiries(&self, runs: &mut Runs, mut summary: Option<&mut Summary>) -> Result<bool> {
         let names: Vec<String> = runs
@@ -332,7 +341,7 @@ impl<'a> Remote<'a> {
         let mut failed = false;
         for name in names {
             self.interrupt.check()?;
-            let removed = rclone::run(self.interrupt, "purge", [self.run_path(&name)]);
+            let removed = self.remove_run(&self.run_path(&name));
             let ok = removed.is_ok();
             failed |=
                 self.record_removal(&name, removed, summary.as_deref_mut(), "finished removing")?;
