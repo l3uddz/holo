@@ -109,7 +109,7 @@ fn apply_one(text: &str, service: &str, edit: Edit<'_>) -> Result<(String, Appli
     let found = doc.locate(service, edit.map())?;
     match edit {
         Edit::Set { map, key, value } => set(&doc, &found, service, (map, key, value)),
-        Edit::Unset { key, .. } => Ok(unset(&doc, &found, key)),
+        Edit::Unset { key, .. } => unset(&doc, &found, key),
     }
 }
 
@@ -127,6 +127,9 @@ struct Doc<'a> {
     /// line end and the file has no line end after it: a line holo adds
     /// at the end would add a line end to that value.
     open_end: Option<usize>,
+    /// Each line that ended a block scalar, with the indentation of the
+    /// line that opened the scalar.
+    scalar_ends: Vec<(usize, usize)>,
 }
 
 /// How a block scalar treats the line ends at its end: its header's
@@ -142,6 +145,7 @@ enum Chomp {
 }
 
 const OPEN_END: &str = "a block scalar without a line end at the end of the file";
+const EXPOSED: &str = "a comment or spaces that would join a block scalar";
 
 /// A key line and the lines under it, up to `end`.
 #[derive(Clone, Copy)]
@@ -198,6 +202,7 @@ impl<'a> Doc<'a> {
         // block scalar whose body the scan is in. Its body is text, so it
         // is not checked.
         let mut scalar: Option<(usize, usize, Chomp)> = None;
+        let mut scalar_ends = Vec::new();
         for (index, line) in lines.iter().enumerate() {
             let body = line.text.trim_start_matches(' ');
             let indent = line.text.len() - body.len();
@@ -205,6 +210,7 @@ impl<'a> Doc<'a> {
                 if body.trim_start_matches(BLANK).is_empty() || indent > parent {
                     continue;
                 }
+                scalar_ends.push((index, parent));
                 scalar = None;
             }
             if let Some(reason) = line_problem(line.text) {
@@ -230,6 +236,7 @@ impl<'a> Doc<'a> {
             lines,
             newline,
             open_end,
+            scalar_ends,
         })
     }
 
@@ -332,13 +339,13 @@ impl<'a> Doc<'a> {
 
     /// Where a new line at `indent` goes in `block`: after its last content
     /// line and after every line deeper than `indent`, such as the lines of
-    /// a block scalar that look like comments, or after its header when it
-    /// has none.
+    /// a block scalar that look like comments or hold only spaces, which
+    /// can be part of its value, or after its header when it has none.
     fn after_last(&self, block: Block, indent: usize) -> usize {
         let belongs = |index: usize| {
             let text = self.lines[index].text;
             let body = text.trim_start_matches(' ');
-            self.indent(index).is_some() || (!body.is_empty() && text.len() - body.len() > indent)
+            self.indent(index).is_some() || text.len() - body.len() > indent
         };
         (block.header + 1..block.end)
             .rev()
@@ -783,12 +790,12 @@ fn check_open_end(doc: &Doc<'_>, change: &Change) -> Result<(), Refused> {
     }
 }
 
-fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> (String, Applied) {
+fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> Result<(String, Applied), Refused> {
     let Some(map) = &found.map else {
-        return (render_same(doc), Applied::NotSet);
+        return Ok((render_same(doc), Applied::NotSet));
     };
     let Some(entry) = map.entries.iter().find(|entry| entry.key == key) else {
-        return (render_same(doc), Applied::NotSet);
+        return Ok((render_same(doc), Applied::NotSet));
     };
     let mut lines = vec![entry.index];
     if map.entries.len() == 1 {
@@ -801,7 +808,30 @@ fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> (String, Applied) {
             lines.push(block.header);
         }
     }
-    (doc.render(&Change::Remove(lines)), Applied::Removed)
+    check_exposed(doc, &lines)?;
+    Ok((doc.render(&Change::Remove(lines)), Applied::Removed))
+}
+
+/// Refuses removing the line that ended a block scalar when a comment or a
+/// line of spaces after it, deeper than the scalar's key, would then join
+/// the scalar's value.
+fn check_exposed(doc: &Doc<'_>, removed: &[usize]) -> Result<(), Refused> {
+    for &(end, parent) in doc
+        .scalar_ends
+        .iter()
+        .filter(|(end, _)| removed.contains(end))
+    {
+        for index in (end + 1..doc.lines.len()).filter(|index| !removed.contains(index)) {
+            if doc.indent(index).is_some() {
+                break;
+            }
+            let text = doc.lines[index].text;
+            if text.len() - text.trim_start_matches(' ').len() > parent {
+                return Err(refuse(index, EXPOSED));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn render_same(doc: &Doc<'_>) -> String {
@@ -867,6 +897,56 @@ mod tests {
 
     fn refused(text: &str) -> Refused {
         apply(text, "web", &[label("b", "2")]).unwrap_err()
+    }
+
+    #[test]
+    fn refuses_an_unset_that_joins_a_comment_to_a_block_scalar() {
+        let unset = |text: &str| apply(text, "web", &[unset_label("a")]);
+        let comment = "services:\n  web:\n    command: |-\n      alpha\n    labels:\n      # why this label\n      a: \"1\"\n";
+        assert_eq!(unset(comment).unwrap_err(), refuse(5, EXPOSED));
+        let spaces = format!(
+            "services:\n  web:\n    command: |-\n      alpha\n    labels:\n{}\n      a: \"1\"\n",
+            " ".repeat(8)
+        );
+        assert_eq!(unset(&spaces).unwrap_err(), refuse(5, EXPOSED));
+        // The scalar is in the service above, and the header of the
+        // emptied service goes too.
+        let above = format!(
+            "services:\n  db:\n    command: |-\n      alpha\n  web:\n    labels:\n      a: \"1\"\n{}\n",
+            " ".repeat(8)
+        );
+        assert_eq!(unset(&above).unwrap_err(), refuse(7, EXPOSED));
+
+        // No scalar above, a comment no deeper than the scalar's key, and
+        // a map that keeps another entry stay allowed.
+        let plain =
+            "services:\n  web:\n    image: \"x\"\n    labels:\n      # why\n      a: \"1\"\n";
+        assert!(unset(plain).is_ok());
+        let shallow = "services:\n  web:\n    command: |-\n      alpha\n    labels:\n    # why\n      a: \"1\"\n";
+        assert!(unset(shallow).is_ok());
+        let kept = "services:\n  web:\n    command: |-\n      alpha\n    labels:\n      # why\n      a: \"1\"\n      b: \"2\"\n";
+        assert!(unset(kept).is_ok());
+    }
+
+    #[test]
+    fn keeps_a_line_of_spaces_at_the_end_of_a_block_scalar() {
+        let spaces = " ".repeat(10);
+        // A new map in the service, a new service, and the end of a file
+        // without a line end: the line of spaces stays in the scalar.
+        let own = format!(
+            "services:\n  web:\n    environment:\n      TOKEN: |-\n        alpha\n{spaces}\n"
+        );
+        assert_eq!(
+            edit(&own, &[label("x", "y")]),
+            format!("{own}    labels:\n      \"x\": \"y\"\n")
+        );
+        let other = own.replace("web", "db");
+        assert_eq!(
+            edit(&other, &[label("x", "y")]),
+            format!("{other}  \"web\":\n    labels:\n      \"x\": \"y\"\n")
+        );
+        let open = own.trim_end_matches('\n');
+        assert!(edit(open, &[label("x", "y")]).starts_with(&format!("{open}\n    labels:")));
     }
 
     #[test]

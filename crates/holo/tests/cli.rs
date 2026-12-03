@@ -5481,6 +5481,45 @@ fn override_refuses_to_change_a_scalar_at_the_end_of_the_file() {
 }
 
 #[test]
+fn override_keeps_a_line_of_spaces_at_the_end_of_a_scalar() {
+    let fx = Fixture::new();
+    let scalar = format!(
+        "services:\n  redis:\n    environment:\n      TOKEN: |\n        s3cret-value\n{}\n",
+        " ".repeat(10)
+    );
+    fx.write(REDIS_LOCAL, &scalar);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "b=2"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("s3cret-value").not());
+    assert_eq!(
+        fx.read(REDIS_LOCAL),
+        format!("{scalar}    labels:\n      \"b\": \"2\"\n")
+    );
+}
+
+#[test]
+fn override_refuses_an_unset_that_joins_a_comment_to_a_scalar() {
+    let fx = Fixture::new();
+    let text = "services:\n  redis:\n    command: |-\n      --save 60\n    labels:\n      # s3cret-note\n      a: \"1\"\n";
+    fx.write(REDIS_LOCAL, text);
+    fx.holo()
+        .args(["docker", "override", "redis", "--unset-label", "a"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "line 6: a comment or spaces that would join a block scalar",
+        ))
+        .stderr(predicate::str::contains(
+            "edit it with `holo docker override stack/redis`",
+        ))
+        .stderr(predicate::str::contains("s3cret-note").not());
+    assert_eq!(fx.read(REDIS_LOCAL), text);
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn override_keeps_a_private_mode() {
     let fx = Fixture::new();
     fx.write(REDIS_LOCAL, "services:\n  redis:\n    image: \"x\"\n");
