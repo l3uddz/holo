@@ -23,7 +23,19 @@ UI. Give it a strong password, or
 - A route that the command set up keeps working. Its labels stay in the
   `compose.local.yml` of the Dockflare service, and Dockflare keeps
   applying them. To go back to the public route behind Dockflare's login,
-  remove those labels with `holo docker override dockflare --unset-label`.
+  remove those labels and deploy again:
+
+  ```sh
+  holo docker override dockflare \
+    --unset-label dockflare.enable \
+    --unset-label dockflare.access.groups \
+    --unset-label dockflare.access.policy \
+    --unset-label dockflare.access.custom_rules \
+    --unset-label dockflare.access.allowed_idps
+  holo docker up infra
+  ```
+
+  If a label is not in the file, holo notes it and goes on.
 - holo uses `CLOUDFLARE_API_TOKEN` only for the DNS records of direct
   routes now. It needs only `Zone: Zone: Read` and `Zone: DNS: Edit`. You
   can remove the Access permissions from the token.
