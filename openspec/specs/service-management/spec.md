@@ -1148,6 +1148,12 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 - **WHEN** the user runs `holo docker new infra/watch-socket-proxy --image redis:7`, or `holo docker new infra/watch --image redis:7`
 - **THEN** holo fails with an error that the `autoheal` service `watchdog` defines a Compose service of that name, and creates nothing
 
+#### Scenario: Empty mount point
+
+- **GIVEN** the registered stack `media` is an empty folder, as an unmounted filesystem leaves it
+- **WHEN** the user runs `holo docker new media/redis --image redis:7`
+- **THEN** holo fails with an error that `media` is not a stack, which says to mount it or run `holo stack rm media`, and creates nothing
+
 ### Requirement: Fixed names of template networks
 
 Every network that a built-in template declares SHALL have the Docker name `holo_` followed by its key, such as `holo_dockflare_internal` for the key `dockflare_internal`, whatever the stack's folder or Compose project is called. The keys SHALL stay `<name>_internal` and `<name>_egress`, so overrides and the networks of services keep working. The shared networks SHALL keep the names of their preferences.

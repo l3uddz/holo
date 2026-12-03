@@ -219,6 +219,9 @@ this kind. To make it managed, see
   covers the whole stack. Run `holo docker config` to see why.
 - If Compose stops with `run holo config set uid <uid>` or `gid <gid>`, set
   those preferences.
+- If `holo docker new` says that a stack `is not a stack`, its folder has
+  no service, no `compose.yml` and no `.holo-stack`. If the stack is on
+  another filesystem, mount it. Otherwise run `holo stack rm <name>`.
 - If `holo docker new` refuses a name, the name breaks the name rules above,
   another registered stack uses it, the service already exists, or a
   template service in the same stack uses it for a helper.

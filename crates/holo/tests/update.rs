@@ -1244,6 +1244,7 @@ fn current() -> u32 {
         let tmp = TempDir::new().unwrap();
         let root = tmp.path().join("probe");
         fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(".holo-stack"), "").unwrap();
         let config = tmp.path().join("config.toml");
         fs::write(
             &config,

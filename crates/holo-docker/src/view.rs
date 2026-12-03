@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, bail};
 use holo_config::{Config, dangling_link_error};
 use serde_json::Value;
 
@@ -103,7 +103,7 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
         .stacks()
         .iter()
         .map(|(name, root)| {
-            let stack = open_registered_stack(name, root)?;
+            let stack = Stack::open_registered(name, root)?;
             check_backup_nesting(config, name, root)?;
             Ok((name, stack))
         })
@@ -147,16 +147,6 @@ fn check_backup_nesting(config: &Config, name: &str, root: &Path) -> Result<()> 
         inner_path.display(),
         outer_path.display()
     )
-}
-
-fn open_registered_stack(name: &str, root: &Path) -> Result<Stack> {
-    let stack = Stack::open(root)?;
-    ensure!(
-        stack.is_stack(),
-        "stack {name} at {} is not a stack: it has no service, no compose.yml and no .holo-stack; if it is on another filesystem, mount it, or run holo stack rm {name}",
-        root.display()
-    );
-    Ok(stack)
 }
 
 fn project(value: &Value) -> Vec<ComposeService> {
@@ -204,7 +194,7 @@ mod tests {
     fn an_empty_registered_folder_needs_the_stack_marker() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let err = open_registered_stack("media", root).err().unwrap();
+        let err = Stack::open_registered("media", root).err().unwrap();
         assert_eq!(
             err.to_string(),
             format!(
@@ -214,6 +204,6 @@ mod tests {
         );
 
         std::fs::write(root.join(".holo-stack"), "").unwrap();
-        assert!(open_registered_stack("media", root).is_ok());
+        assert!(Stack::open_registered("media", root).is_ok());
     }
 }

@@ -11,7 +11,7 @@ use std::fs::{self, DirEntry};
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 
 /// Optional hand-written base file in the stack root.
 pub(crate) const BASE_FILE: &str = "compose.yml";
@@ -46,6 +46,19 @@ pub(crate) struct Stack {
 impl Stack {
     /// The stack at `root`, which must be a directory in the flat layout.
     /// holo opens only registered stacks, by their registered path.
+    /// Opens the registered stack `name` at `root`, which must be a stack:
+    /// a folder with no service, no `compose.yml` and no `.holo-stack` may
+    /// be the empty mount point of a filesystem that is not mounted.
+    pub(crate) fn open_registered(name: &str, root: &Path) -> Result<Self> {
+        let stack = Self::open(root)?;
+        ensure!(
+            stack.is_stack(),
+            "stack {name} at {} is not a stack: it has no service, no compose.yml and no .holo-stack; if it is on another filesystem, mount it, or run holo stack rm {name}",
+            root.display()
+        );
+        Ok(stack)
+    }
+
     pub(crate) fn open(root: &Path) -> Result<Self> {
         if !root.is_dir() {
             bail!("{} is not a directory", root.display());
