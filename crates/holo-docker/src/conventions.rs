@@ -4,6 +4,8 @@
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
@@ -100,6 +102,7 @@ fn mounts(name: &str, service: &Value, host: &Host) -> Vec<String> {
         .filter_map(|volume| volume.get("source").and_then(Value::as_str))
         .map(Path::new)
         .filter(|source| !source.starts_with(&host.data_dir) && !source.starts_with(&host.root))
+        .filter(|source| !is_socket(source))
         .map(|source| {
             // Backup covers `data_dir/<service folder>`, so a helper
             // container keeps its data in the folder of its service.
@@ -116,6 +119,12 @@ fn mounts(name: &str, service: &Value, host: &Host) -> Vec<String> {
             )
         })
         .collect()
+}
+
+/// Whether `path` is a Unix socket on the host, such as the Docker socket.
+/// A socket holds no data, so `holo backup` has nothing to cover.
+fn is_socket(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|meta| meta.file_type().is_socket())
 }
 
 /// The name to store a secret under with `holo env set`: the key itself,
@@ -285,6 +294,18 @@ mod tests {
         }});
         let skip = BTreeSet::from(["caddy-socket-proxy".to_owned()]);
         assert_eq!(check(&resolved, None, &skip, &host()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_writable_socket_mount_gets_no_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("docker.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let resolved = json!({"services": {"web": {
+            "user": "1000:1000",
+            "volumes": [{"type": "bind", "source": socket, "target": "/var/run/docker.sock"}]
+        }}});
+        assert_eq!(warnings(&resolved, &json!({})), Vec::<String>::new());
     }
 
     #[test]
