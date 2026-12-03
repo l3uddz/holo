@@ -16,7 +16,7 @@ that you have.
 | [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
-| [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and put the UI behind Cloudflare Access |
+| [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and keep that UI safe |
 | [Caddy](caddy.md) | Set up direct routes, manage their DNS records, and learn what they expose |
 | [Autoheal](autoheal.md) | Restart containers whose healthcheck fails |
 | [Terminal UI](tui.md) | See the stacks of a host on one screen, and run holo commands from it |
