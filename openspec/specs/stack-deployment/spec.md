@@ -152,7 +152,7 @@ When `holo docker config` writes `.compose.auto.ingress.yml` from the resolved c
 
 #### Scenario: Stack with a tunnel route
 
-- **GIVEN** a stack where one service asks for a public route and `public_domain` is set
+- **GIVEN** a stack where one service asks for a public route, `public_domain` is set, and `docker_gid` is not set
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo runs, in this order:
   1. `docker context inspect --format {{.Endpoints.docker.Host}}`
