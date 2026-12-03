@@ -440,7 +440,7 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
 /// stack once its last service is gone.
 fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
     infra::check(name, stack)?;
-    if stack.has_base_file() || !stack.services()?.is_empty() {
+    if stack.has_base_file() || !stack.services_checked()?.is_empty() {
         if stack.mark()? {
             debug!("wrote the stack marker of {name}");
         }

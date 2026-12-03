@@ -972,3 +972,9 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 - **GIVEN** the same stack
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo runs `docker compose … down --remove-orphans`, as for any other stack
+
+#### Scenario: Only service folder holo cannot enter
+
+- **GIVEN** a stack with the marker `.holo-stack`, no base `compose.yml`, and one service `redis` whose folder holo may not enter
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo fails with the same error, instead of noting that the stack has no services, and runs no `docker compose` command
