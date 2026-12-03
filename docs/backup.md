@@ -263,6 +263,8 @@ suggests `-v`. With `-v`, holo shows the diagnostic messages as they arrive.
 
 Choose an uploaded run from the remote list. To copy the newest uploaded
 run, use `latest`. If the run belongs to another host, pass `--host`.
+holo reads the run's manifest first. With `latest`, holo skips a run whose
+manifest it cannot read, warns, and takes the next older one.
 
 ```sh
 holo backup ls --remote --host old-host

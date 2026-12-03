@@ -3032,6 +3032,48 @@ fn an_older_download_is_private_and_can_be_restored() {
 }
 
 #[test]
+fn download_skips_a_remote_run_whose_manifest_is_cut_short() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.seed_run(SECOND_RUN);
+    let damaged = fx.move_to_remote(SECOND_RUN, "host");
+    let manifest = damaged.join("manifest.toml");
+    let text = fs::read_to_string(&manifest).unwrap();
+    fs::write(&manifest, &text[..text.len() / 2]).unwrap();
+
+    fx.remote()
+        .args(["backup", "download", SECOND_RUN])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "backup run {SECOND_RUN} has no readable manifest on the remote"
+        )));
+    assert!(
+        !fx.path("backups")
+            .join(format!("{SECOND_RUN}.partial"))
+            .exists()
+    );
+
+    fx.remote()
+        .args(["backup", "download", "latest"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "cannot read remote run {SECOND_RUN}"
+        )))
+        .stderr(predicate::str::contains(format!(
+            "✓ downloaded {FIRST_RUN}"
+        )));
+    assert!(
+        fx.path("backups")
+            .join(FIRST_RUN)
+            .join("manifest.toml")
+            .is_file()
+    );
+}
+
+#[test]
 fn latest_download_from_an_old_host_can_have_a_failed_app() {
     let fx = Fixture::with_rclone();
     fx.create()
