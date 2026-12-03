@@ -56,6 +56,6 @@ stack on the host.
 ## Check
 
 - A value set in the shell environment wins over the stored one for that
-  run. `holo config list` shows such a value as `(from HOLO_...)`.
+  run. `holo env list` marks such a value `(from the environment)`.
 
 Details: https://l3uddz.github.io/holo/configuration.html
