@@ -1,0 +1,576 @@
+//! Offer to save repository changes after a successful deployment command.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::io::{self, IsTerminal as _, Write as _};
+use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStrExt as _;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use holo_log::{detail, done, note, step};
+use tracing::{debug, warn};
+
+#[derive(Clone, Copy)]
+pub(crate) enum Action {
+    Up,
+    Down,
+}
+
+impl Action {
+    const fn name(self) -> &'static str {
+        match self {
+            Self::Up => "up",
+            Self::Down => "down",
+        }
+    }
+}
+
+pub(crate) fn offer(stacks: &[(String, PathBuf)], action: Action) {
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    offer_with(stacks, action, terminal.then_some(ask));
+}
+
+fn offer_with(
+    stacks: &[(String, PathBuf)],
+    action: Action,
+    mut ask: Option<impl FnMut(&str) -> bool>,
+) {
+    for repo in repositories(stacks) {
+        if let Err(error) = repo.offer(action, ask.as_mut()) {
+            warn!("git in {:?}: {error:#}", repo.top);
+        }
+    }
+}
+
+struct Repository<'a> {
+    top: PathBuf,
+    scope: &'a str,
+}
+
+fn repositories(stacks: &[(String, PathBuf)]) -> Vec<Repository<'_>> {
+    let mut repos: Vec<Repository<'_>> = Vec::new();
+    for (name, root) in stacks {
+        let Ok(top) = read_git(root, &["rev-parse", "--show-toplevel"]) else {
+            debug!("skipping git in {root:?}: git or a work tree is unavailable");
+            continue;
+        };
+        let top = Path::new(OsStr::from_bytes(without_newline(&top)));
+        if let Some(repo) = repos.iter_mut().find(|repo| repo.top == top) {
+            repo.scope = "stacks";
+        } else {
+            repos.push(Repository {
+                top: top.to_owned(),
+                scope: name,
+            });
+        }
+    }
+    repos
+}
+
+impl Repository<'_> {
+    fn offer(&self, action: Action, ask: Option<&mut impl FnMut(&str) -> bool>) -> Result<()> {
+        let status = read_git(
+            &self.top,
+            &[
+                "--no-optional-locks",
+                "status",
+                "--porcelain=v1",
+                "-z",
+                "--untracked-files=all",
+                "--no-renames",
+            ],
+        )?;
+        let mut changes = changes(&status);
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let Some(ask) = ask else {
+            self.print_commands(changes.len());
+            return Ok(());
+        };
+        note!("git changes in {:?}", self.top);
+        for path in changes.keys() {
+            detail!("{path:?}");
+        }
+        confirm_env_files(&mut changes, ask);
+        if !changes.is_empty()
+            && ask(&format!(
+                "Commit {} changed files in {}? [y/N]",
+                changes.len(),
+                self.top.to_string_lossy().escape_debug()
+            ))
+        {
+            self.commit(action, &changes)?;
+            self.offer_push(ask)?;
+        }
+        Ok(())
+    }
+
+    fn print_commands(&self, count: usize) {
+        note!("{count} changed files in {:?}", self.top);
+        let top = shell_path(&self.top);
+        note!("git -C {top} add -A");
+        note!("git -C {top} commit");
+        note!("git -C {top} push");
+    }
+
+    fn commit(&self, action: Action, changes: &BTreeMap<&Path, Change>) -> Result<()> {
+        check_deletions(&self.top, changes)?;
+        let to_stage = changes
+            .iter()
+            .filter_map(|(path, change)| (*change != Change::StagedDeletion).then_some(path))
+            .collect::<Vec<_>>();
+        step!("committing stack changes in {:?}", self.top);
+        // A staged deletion has already left the index. git add would reject
+        // that path, but git commit can still select it from HEAD.
+        if !to_stage.is_empty() {
+            run_git(
+                git(&self.top)
+                    .args(["--literal-pathspecs", "add", "-A", "--"])
+                    .args(to_stage),
+                "add",
+            )?;
+        }
+        let message = format!(
+            "chore({}): update stack files after holo docker {}",
+            self.scope,
+            action.name()
+        );
+        run_git(
+            git(&self.top)
+                .args(["--literal-pathspecs", "commit", "-m", &message, "--"])
+                .args(changes.keys()),
+            "commit",
+        )?;
+        done!("committed stack changes");
+        Ok(())
+    }
+
+    fn offer_push(&self, ask: &mut impl FnMut(&str) -> bool) -> Result<()> {
+        let Ok(label) = read_git(
+            &self.top,
+            &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        ) else {
+            return Ok(());
+        };
+        let upstream = OsStr::from_bytes(without_newline(&label));
+        let branch = read_git(&self.top, &["symbolic-ref", "HEAD"])?;
+        let target = read_git(
+            &self.top,
+            &[
+                OsStr::new("for-each-ref"),
+                OsStr::new("--format=%(upstream:remotename)%00%(upstream:remoteref)"),
+                OsStr::from_bytes(without_newline(&branch)),
+            ],
+        )?;
+        let (remote, reference) = push_target(&target)?;
+        if ask(&format!("Push to {}? [y/N]", upstream.to_string_lossy())) {
+            step!("pushing stack changes");
+            run_git(
+                git(&self.top)
+                    .args(["push", "--no-follow-tags", "--"])
+                    .arg(remote)
+                    .arg(reference),
+                "push",
+            )?;
+            done!("pushed stack changes");
+        }
+        Ok(())
+    }
+}
+
+fn push_target(output: &[u8]) -> Result<(&OsStr, OsString)> {
+    let mut fields = without_newline(output).split(|byte| *byte == 0);
+    let remote = fields
+        .next()
+        .filter(|field| !field.is_empty())
+        .context("missing upstream remote")?;
+    let target = fields
+        .next()
+        .filter(|field| field.starts_with(b"refs/"))
+        .context("missing upstream ref")?;
+    let mut reference = OsString::from("HEAD:");
+    reference.push(OsStr::from_bytes(target));
+    Ok((OsStr::from_bytes(remote), reference))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Change {
+    Ordinary,
+    Deleted,
+    StagedDeletion,
+    UntrackedEnv,
+}
+
+fn changes(status: &[u8]) -> BTreeMap<&Path, Change> {
+    // Rename detection is off, so every record names exactly one path.
+    status
+        .split(|byte| *byte == 0)
+        .filter_map(|record| {
+            let (code, path) = record.split_at_checked(3)?;
+            let path = Path::new(OsStr::from_bytes(path));
+            let name = path.file_name()?.as_bytes();
+            if name.starts_with(b".compose.auto") && name.ends_with(b".yml") {
+                return None;
+            }
+            let change = match code {
+                b"?? " if name == b".env" => Change::UntrackedEnv,
+                b"D  " => Change::StagedDeletion,
+                b"AD " => return None, // An addition already removed from the work tree.
+                [_, b'D', b' '] => Change::Deleted,
+                _ => Change::Ordinary,
+            };
+            // Git lists untracked files last. A recreated path takes precedence
+            // over the staged deletion of the old file at the same path.
+            Some((path, change))
+        })
+        .collect()
+}
+
+fn check_deletions(top: &Path, changes: &BTreeMap<&Path, Change>) -> Result<()> {
+    for (path, change) in changes {
+        if matches!(change, Change::Deleted | Change::StagedDeletion) {
+            check_deleted_path(top, path)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_deleted_path(top: &Path, path: &Path) -> Result<()> {
+    match top.join(path).symlink_metadata() {
+        Ok(_) => bail!(
+            "cannot commit the deletion of {} because another entry replaced it",
+            path.to_string_lossy().escape_debug()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "cannot check the deletion of {}",
+                path.to_string_lossy().escape_debug()
+            )
+        }),
+    }
+}
+
+fn confirm_env_files(changes: &mut BTreeMap<&Path, Change>, ask: &mut impl FnMut(&str) -> bool) {
+    let count = changes
+        .values()
+        .filter(|change| **change == Change::UntrackedEnv)
+        .count();
+    if count > 0
+        && !ask(&format!(
+            "{count} untracked .env file(s) may hold secrets. Commit them too? Say yes only for a private repository. [y/N]"
+        ))
+    {
+        changes.retain(|_, change| *change != Change::UntrackedEnv);
+    }
+}
+
+fn ask(question: &str) -> bool {
+    {
+        let mut stderr = io::stderr().lock();
+        if write!(stderr, "{question} ")
+            .and_then(|()| stderr.flush())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).is_ok() && is_yes(&answer)
+}
+
+fn is_yes(answer: &str) -> bool {
+    let answer = answer.trim();
+    answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
+}
+
+fn shell_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+    {
+        path.into_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+fn git(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    #[cfg(test)]
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+fn read_git(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+    let output = git(root)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .context("cannot run git")?;
+    ensure!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr).trim_end()
+    );
+    Ok(output.stdout)
+}
+
+fn without_newline(bytes: &[u8]) -> &[u8] {
+    bytes.strip_suffix(b"\n").unwrap_or(bytes)
+}
+
+fn run_git(command: &mut Command, operation: &str) -> Result<()> {
+    // Keep the terminal for hooks, signing and credentials. Git prints its
+    // own diagnostics before we report a failed operation.
+    let stderr = io::stderr()
+        .as_fd()
+        .try_clone_to_owned()
+        .context("cannot redirect git output")?;
+    let status = command
+        .stdout(stderr)
+        .status()
+        .with_context(|| format!("cannot run git {operation}"))?;
+    ensure!(status.success(), "git {operation} failed ({status})");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    struct TestRepo(TempDir);
+
+    impl TestRepo {
+        fn new() -> Option<Self> {
+            match Command::new("git").arg("--version").output() {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+                result => assert!(result.unwrap().status.success()),
+            }
+            let repo = Self(TempDir::new().unwrap());
+            repo.run(&["init", "-q", "-b", "work"]);
+            repo.run(&["config", "user.name", "Example"]);
+            repo.run(&["config", "user.email", "git@example.com"]);
+            repo.write("media/compose.yml", "services: {}\n");
+            repo.run(&["add", "-A"]);
+            repo.run(&["commit", "-qm", "Initial stack"]);
+            Some(repo)
+        }
+
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+
+        fn run(&self, args: &[&str]) -> String {
+            String::from_utf8(read_git(self.path(), args).unwrap()).unwrap()
+        }
+
+        fn write(&self, path: &str, text: &str) {
+            let path = self.path().join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, text).unwrap();
+        }
+
+        fn stack(&self, name: &str) -> (String, PathBuf) {
+            (name.to_owned(), self.path().join(name))
+        }
+
+        fn head(&self) -> String {
+            self.run(&["rev-parse", "HEAD"])
+        }
+
+        fn committed_paths(&self) -> String {
+            self.run(&["diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD"])
+        }
+
+        fn offer(&self, answers: &[&str]) -> Vec<String> {
+            scripted_offer(&[self.stack("media")], Action::Up, answers)
+        }
+
+        fn upstream(&self) -> TempDir {
+            let bare = TempDir::new().unwrap();
+            read_git(bare.path(), &["init", "--bare", "-q"]).unwrap();
+            self.run(&["remote", "add", "origin", bare.path().to_str().unwrap()]);
+            self.run(&["push", "-u", "origin", "HEAD:refs/heads/deployed"]);
+            bare
+        }
+    }
+
+    fn scripted_offer(
+        stacks: &[(String, PathBuf)],
+        action: Action,
+        answers: &[&str],
+    ) -> Vec<String> {
+        let mut questions = Vec::new();
+        let mut answers = answers.iter();
+        offer_with(
+            stacks,
+            action,
+            Some(|question: &str| {
+                questions.push(question.to_owned());
+                is_yes(answers.next().expect("unexpected question"))
+            }),
+        );
+        assert!(answers.next().is_none(), "expected more questions");
+        questions
+    }
+
+    #[test]
+    fn committing_uses_literal_paths_and_leaves_generated_files_staged() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/.compose.auto.yml", "generated\n");
+        repo.run(&["add", "media/.compose.auto.yml"]);
+        repo.write("media/.compose.aut[o].yml", "services: {}\n");
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+
+        let questions = repo.offer(&["YES"]);
+        assert!(questions[0].starts_with("Commit 2 changed files"));
+        assert_eq!(
+            repo.run(&["log", "-1", "--format=%s"]),
+            "chore(media): update stack files after holo docker up\n"
+        );
+        assert_eq!(
+            repo.committed_paths(),
+            "media/.compose.aut[o].yml\nmedia/compose.yml\n"
+        );
+        assert_eq!(
+            repo.run(&["diff", "--cached", "--name-only"]),
+            "media/.compose.auto.yml\n"
+        );
+    }
+
+    #[test]
+    fn pressing_enter_leaves_the_index_and_head_unchanged() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+        let head = repo.head();
+
+        repo.offer(&["\n"]);
+        assert_eq!(repo.head(), head);
+        assert_eq!(repo.run(&["diff", "--cached", "--name-only"]), "");
+    }
+
+    #[test]
+    fn untracked_env_requires_separate_consent_and_tracked_env_does_not() {
+        for (answer, expected) in [
+            ("n", "common/.env\nmedia/compose.yml\n"),
+            ("YeS", "common/.env\nmedia/.env\nmedia/compose.yml\n"),
+        ] {
+            let Some(repo) = TestRepo::new() else { return };
+            repo.write("common/.env", "SETTING=first\n");
+            repo.run(&["add", "common/.env"]);
+            repo.run(&["commit", "-qm", "Track shared env"]);
+            repo.write("common/.env", "SETTING=second\n");
+            repo.write("media/.env", "SETTING=example\n");
+            repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+
+            let questions = repo.offer(&[answer, "y"]);
+            assert!(questions[0].starts_with("1 untracked .env file(s) may hold secrets"));
+            assert_eq!(repo.committed_paths(), expected);
+        }
+    }
+
+    #[test]
+    fn stacks_sharing_a_repository_get_one_commit() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("apps/compose.yml", "services: {}\n");
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+
+        let questions = scripted_offer(
+            &[repo.stack("apps"), repo.stack("media")],
+            Action::Down,
+            &["y"],
+        );
+        assert!(questions[0].starts_with("Commit 2 changed files"));
+        assert_eq!(
+            repo.committed_paths(),
+            "apps/compose.yml\nmedia/compose.yml\n"
+        );
+        assert_eq!(
+            repo.run(&["log", "-1", "--format=%s"]),
+            "chore(stacks): update stack files after holo docker down\n"
+        );
+    }
+
+    #[test]
+    fn only_generated_files_produce_no_offer() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/.compose.auto.yml", "generated\n");
+        repo.write("media/service/.compose.auto.ingress.yml", "generated\n");
+
+        repo.offer(&[]);
+    }
+
+    #[test]
+    fn staged_and_unstaged_deletions_are_committed() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/obsolete.yml", "services: {}\n");
+        repo.run(&["add", "-A"]);
+        repo.run(&["commit", "-qm", "Track obsolete file"]);
+        repo.run(&["rm", "media/obsolete.yml"]);
+        fs::remove_file(repo.path().join("media/compose.yml")).unwrap();
+
+        repo.offer(&["y"]);
+        assert_eq!(repo.run(&["ls-tree", "-r", "HEAD"]), "");
+    }
+
+    #[test]
+    fn a_rejected_commit_keeps_head_and_skips_the_push_offer() {
+        let Some(repo) = TestRepo::new() else { return };
+        let _upstream = repo.upstream();
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+        repo.write(
+            ".git/hooks/pre-commit",
+            "#!/bin/sh\necho 'Commit rejected' >&2\nexit 1\n",
+        );
+        fs::set_permissions(
+            repo.path().join(".git/hooks/pre-commit"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        let head = repo.head();
+
+        let repository = Repository {
+            top: repo.path().to_owned(),
+            scope: "media",
+        };
+        let error = repository
+            .offer(
+                Action::Up,
+                Some(&mut |question: &str| {
+                    assert!(question.starts_with("Commit "));
+                    true
+                }),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("git commit failed"));
+        assert_eq!(repo.head(), head);
+    }
+
+    #[test]
+    fn push_targets_the_upstream_even_if_push_default_is_nothing() {
+        let Some(repo) = TestRepo::new() else { return };
+        let bare = repo.upstream();
+        repo.run(&["config", "push.default", "nothing"]);
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+
+        let questions = repo.offer(&["y", "y"]);
+        assert_eq!(questions[1], "Push to origin/deployed? [y/N]");
+        assert_eq!(
+            read_git(bare.path(), &["rev-parse", "refs/heads/deployed"]).unwrap(),
+            repo.head().as_bytes()
+        );
+    }
+}
