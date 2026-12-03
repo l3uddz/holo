@@ -167,6 +167,26 @@ remapping, Docker Desktop, a remote daemon (background service), or another
 socket path. holo does not support them automatically. In these setups, set
 `docker_gid` to the GID that the container sees on the mounted socket.
 
+The socket proxy of each template mounts `/var/run/docker.sock` from the
+host. If Docker listens on another socket, `docker_gid` is not enough: also
+mount that socket in the proxy with a
+[local override](services.md#local-overrides). For example, for the
+service `dockflare`, put this in `dockflare/compose.local.yml`:
+
+```yaml
+services:
+  dockflare-socket-proxy:
+    volumes:
+      - type: "bind"
+        source: "/run/user/1000/docker.sock"
+        target: "/var/run/docker.sock"
+        read_only: true
+```
+
+Compose replaces the template's mount, because both use the same path in
+the container. Then run `holo docker up` again. holo does not test these
+setups.
+
 Only the `docker` commands of holo get the detected value. Plugins see
 `HOLO_DOCKER_GID` only when `docker_gid` is set.
 
@@ -175,6 +195,9 @@ Only the `docker` commands of holo get the detected value. Plugins see
 - If `config.toml` or `env.toml` links to a missing target, mount the filesystem that holds the target or remove the link.
 - If Compose stops with `run holo config set docker_gid <gid>`, holo did
   not detect the GID of the socket. Set `docker_gid` as described in
+  [The GID of the Docker socket](#the-gid-of-the-docker-socket).
+- If a socket proxy cannot reach Docker on a host where Docker listens on
+  another socket, mount that socket in the proxy as described in
   [The GID of the Docker socket](#the-gid-of-the-docker-socket).
 - If Compose stops with a hint such as `run holo config set uid <uid>`, set
   that preference.
