@@ -363,13 +363,16 @@ Free in backup_dir 59.2 GiB
 ```
 
 The title shows the result, such as `Backup finished on <host>`. The apps
-come largest first. A `Failed` line lists any app failures. The `Remote`
-line also counts older runs still waiting for upload. The `Cleanup` line
-appears only when holo removed runs. An interrupted run reports whether
-holo saved it. If `backup_min_free` skips a scheduled run,
-Pushover shows `skipped` and lists the free space and the minimum. When
-holo has an estimate, it also lists the estimated run size and the space
-left after the run. `holo backup schedule show` reports the run as `failed`.
+come largest first. If the message would grow past Pushover's limit of
+1,024 characters, it shows the largest apps that fit and then `• … <N>
+more apps`, and keeps every labelled line. A `Failed` line lists any app
+failures. The `Remote` line also counts older runs still waiting for
+upload. The `Cleanup` line appears only when holo removed runs. An
+interrupted run reports whether holo saved it. If `backup_min_free` skips
+a scheduled run, Pushover shows `skipped` and lists the free space and the
+minimum. When holo has an estimate, it also lists the estimated run size
+and the space left after the run. `holo backup schedule show` reports the
+run as `failed`.
 
 To turn off notifications, run `holo config unset backup_notify`.
 

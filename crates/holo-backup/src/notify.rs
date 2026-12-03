@@ -17,6 +17,8 @@ use crate::{Interrupted, Skipped};
 
 const API: &str = "https://api.pushover.net";
 const TIMEOUT: Duration = Duration::from_secs(10);
+/// The longest message body Pushover takes, in characters.
+const BODY_LIMIT: usize = 1024;
 
 struct Notifier {
     http: Agent,
@@ -86,7 +88,7 @@ impl Notifier {
                 ("token", self.app.expose()),
                 ("user", self.user.expose()),
                 ("title", &cut(title, 250)),
-                ("message", &cut_markup(body, 1024)),
+                ("message", &cut_markup(body, BODY_LIMIT)),
                 ("priority", priority),
                 ("html", "1"),
             ])
@@ -354,7 +356,10 @@ impl Summary {
         } else {
             "failed"
         };
-        (action, self.body(Some(self.upload.description())))
+        (
+            action,
+            self.body(Some(self.upload.description()), BODY_LIMIT),
+        )
     }
 
     fn interrupted(&self) -> String {
@@ -368,38 +373,69 @@ impl Summary {
         if self.name.is_empty() {
             status.to_owned()
         } else {
-            format!("{status}\n{}", self.body(upload))
+            let limit = BODY_LIMIT.saturating_sub(chars(status) + 1);
+            format!("{status}\n{}", self.body(upload, limit))
         }
     }
 
-    fn body(&self, upload: Option<&str>) -> String {
+    /// The lines of a summary in at most `limit` characters. Every labelled
+    /// line stays; the app rows and the failure list shrink to fit.
+    fn body(&self, upload: Option<&str>, limit: usize) -> String {
         let took = duration(self.since.elapsed().as_secs());
-        let mut lines = vec![
+        let head = [
             label("Run", &format!("{}, took {took}", run_time(&self.name))),
             label(
                 "Apps",
                 &format!("{}, {}", self.apps.len(), size(self.bytes)),
             ),
         ];
+        let tail = [
+            self.remote(upload).map(|remote| label("Remote", &remote)),
+            self.cleanup().map(|cleanup| label("Cleanup", &cleanup)),
+            self.free
+                .map(|free| label("Free in backup_dir", &size(free))),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+        let fixed = head.iter().chain(&tail).map(|line| chars(line) + 1).sum();
+        let mut room = limit.saturating_sub(fixed);
+        let rows = self.app_rows();
+        let reserve = if rows.is_empty() {
+            0
+        } else {
+            chars(&more_apps(rows.len())) + 1
+        };
+        let failed = self.failed_line(room.saturating_sub(reserve));
+        room = room.saturating_sub(failed.as_ref().map_or(0, |line| chars(line) + 1));
+        let mut lines = head.to_vec();
+        if !rows.is_empty() {
+            lines.push(fit(&rows, "\n", room.saturating_sub(1), more_apps));
+        }
+        lines.extend(failed);
+        lines.extend(tail);
+        lines.join("\n")
+    }
+
+    /// One row per app, largest first.
+    fn app_rows(&self) -> Vec<String> {
         let mut apps = self.apps.iter().collect::<Vec<_>>();
         apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        lines.extend(
-            apps.iter()
-                .map(|(name, bytes)| format!("• {} {}", escape(name), size(*bytes))),
-        );
-        if !self.failures.is_empty() {
-            lines.push(label("Failed", &escape(&self.failures.join(", "))));
+        apps.iter()
+            .map(|(name, bytes)| format!("• {} {}", escape(name), size(*bytes)))
+            .collect()
+    }
+
+    fn failed_line(&self, room: usize) -> Option<String> {
+        if self.failures.is_empty() {
+            return None;
         }
-        if let Some(remote) = self.remote(upload) {
-            lines.push(label("Remote", &remote));
-        }
-        if let Some(cleanup) = self.cleanup() {
-            lines.push(label("Cleanup", &cleanup));
-        }
-        if let Some(free) = self.free {
-            lines.push(label("Free in backup_dir", &size(free)));
-        }
-        lines.join("\n")
+        let failures = self.failures.iter().map(|f| escape(f)).collect::<Vec<_>>();
+        let prefix = chars(&label("Failed", ""));
+        let text = fit(&failures, ", ", room.saturating_sub(prefix), |rest| {
+            format!("… {rest} more")
+        });
+        Some(label("Failed", &text))
     }
 
     fn remote(&self, upload: Option<&str>) -> Option<String> {
@@ -428,6 +464,37 @@ impl Summary {
         .collect::<Vec<_>>();
         (!parts.is_empty()).then(|| format!("removed {}", parts.join(" and ")))
     }
+}
+
+/// Joins whole items that fit in `room` characters, and names the rest
+/// with `more` when they do not all fit.
+fn fit(items: &[String], separator: &str, room: usize, more: impl Fn(usize) -> String) -> String {
+    let all = items.join(separator);
+    if chars(&all) <= room {
+        return all;
+    }
+    let step = chars(separator);
+    let marker = chars(&more(items.len()));
+    let mut used = 0;
+    let kept = items
+        .iter()
+        .take_while(|item| {
+            used += chars(item) + step;
+            used + marker <= room
+        })
+        .count();
+    let mut shown = items[..kept].to_vec();
+    shown.push(more(items.len() - kept));
+    shown.join(separator)
+}
+
+fn more_apps(rest: usize) -> String {
+    let noun = if rest == 1 { "app" } else { "apps" };
+    format!("• … {rest} more {noun}")
+}
+
+fn chars(text: &str) -> usize {
+    text.chars().count()
 }
 
 /// One line of a message, with its label in bold for Pushover's HTML mode.
@@ -527,6 +594,78 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("Cleanup"), "{body}");
+    }
+
+    fn long_summary(apps: u64, failures: usize) -> Summary {
+        let mut summary = summary();
+        summary.apps = (1..=apps)
+            .map(|n| (format!("application-{n:02}"), n << 20))
+            .collect();
+        summary.failures = (0..failures)
+            .map(|n| format!("plex{n} (archive)"))
+            .collect();
+        summary.older_pending = 2;
+        summary
+    }
+
+    fn assert_fits(body: &str, limit: usize) {
+        assert!(chars(body) <= limit, "{} characters", chars(body));
+        assert_eq!(cut_markup(body, BODY_LIMIT), body);
+        for line in [
+            "\n<b>Remote</b> uploaded; 2 older runs are not on the remote yet",
+            "\n<b>Cleanup</b> removed 1 local run",
+            "\n<b>Free in backup_dir</b> 59.0 GiB",
+        ] {
+            assert!(body.contains(line), "{line}: {body}");
+        }
+    }
+
+    #[test]
+    fn keeps_every_labelled_line_and_the_largest_apps_in_a_long_summary() {
+        let (_, body) = long_summary(60, 1).message(&Err(anyhow!("app failed")));
+        assert_fits(&body, BODY_LIMIT);
+        assert!(body.contains("\n<b>Failed</b> plex0 (archive)\n"), "{body}");
+        let rows = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("• application-"))
+            .map(|row| row.split_once(' ').unwrap().0.parse::<u64>().unwrap())
+            .collect::<Vec<_>>();
+        let more = body
+            .lines()
+            .find_map(|line| line.strip_prefix("• … "))
+            .and_then(|line| line.strip_suffix(" more apps"))
+            .unwrap()
+            .parse::<u64>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            (60 - rows.len() as u64 + 1..=60).rev().collect::<Vec<_>>()
+        );
+        assert_eq!(rows.len() as u64 + more, 60);
+    }
+
+    #[test]
+    fn ends_a_long_failure_list_with_a_count() {
+        let (_, body) = long_summary(3, 200).message(&Err(anyhow!("apps failed")));
+        assert_fits(&body, BODY_LIMIT);
+        let failed = body
+            .lines()
+            .find(|line| line.starts_with("<b>Failed</b> "))
+            .unwrap();
+        assert!(failed.ends_with(" more"), "{failed}");
+        assert!(failed.contains(", … "), "{failed}");
+    }
+
+    #[test]
+    fn fits_an_interrupted_summary_with_its_status_line() {
+        let mut summary = long_summary(60, 1);
+        summary.published = false;
+        let body = summary.interrupted();
+        assert!(
+            body.starts_with("the run was not saved\n<b>Run</b> "),
+            "{body}"
+        );
+        assert_fits(&body, BODY_LIMIT);
     }
 
     #[test]

@@ -209,6 +209,13 @@ The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `inter
 - **WHEN** the run ends
 - **THEN** Pushover receives the request with `html=1`, and the body has the lines `<b>Run</b> 2026-12-03 06:00 UTC, took 21s`, `<b>Apps</b> 2, 77.0 MiB`, `• ss 77.0 MiB`, `• dockflare 3.0 KiB`, `<b>Remote</b> uploaded`, `<b>Cleanup</b> removed 1 local run` and `<b>Free in backup_dir</b>` with the free space
 
+#### Scenario: More apps than fit
+
+- **GIVEN** a scheduled run that saves 60 apps, in which `plex` fails
+- **WHEN** the run ends
+- **THEN** the body is at most 1,024 characters, keeps the `Failed` line with `plex` and the `Remote`, `Cleanup` and `Free in backup_dir` lines, and shows the largest apps that fit as whole lines, followed by `• … <N> more apps`
+- **AND** a failure list that does not fit ends with `… <N> more`
+
 ### Requirement: Notification failures
 
 A notification that holo cannot send SHALL only cause a warning that names neither the URL nor the credentials. It SHALL never change the result of the backup. When `backup_notify` is set but a credential variable is missing, holo SHALL warn once, say to set it with `holo env set`, and go on.

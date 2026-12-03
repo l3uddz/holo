@@ -6293,11 +6293,11 @@ mod notifications {
     }
 
     #[test]
-    fn notification_titles_and_bodies_end_in_an_ellipsis_at_the_limit() {
+    fn notification_titles_and_start_bodies_end_in_an_ellipsis_and_end_bodies_fit() {
         let fx = stop_fixture();
         credentials(&fx);
         let host = "server.".repeat(50) + "example";
-        for number in 0..14 {
+        for number in 0..16 {
             fx.app(&format!("app-{number}-{}", "é".repeat(60)));
         }
         let server = Server::accepting();
@@ -6312,9 +6312,13 @@ mod notifications {
             assert_eq!(title.chars().count(), 250);
             assert!(title.ends_with('…'));
         }
+        let start = &requests[0].form["message"];
+        assert_eq!((start.chars().count(), start.ends_with('…')), (1024, true));
         let end = &requests[1].form["message"];
-        assert_eq!(end.chars().count(), 1024);
-        assert!(end.ends_with('…'));
+        let fitted = end.chars().count() <= 1024
+            && end.contains(" more apps\n<b>Remote</b> not set")
+            && !end.ends_with('…');
+        assert!(fitted, "{end}");
     }
 }
 
