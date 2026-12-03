@@ -177,6 +177,10 @@ holo docker override whoami --label holo.ingress=none
 holo docker up <stack>
 ```
 
+This does not turn off the route of the Dockflare UI, which comes from the
+Dockflare service's own labels. See
+[Turn the UI route off](dockflare.md#turn-the-ui-route-off).
+
 ## If something goes wrong
 
 holo never fails a command because of a route. If `public_domain` is unset,

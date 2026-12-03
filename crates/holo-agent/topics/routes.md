@@ -58,8 +58,18 @@ network too.
 
 ## Turn a route off on this host
 
+These steps turn off a route that comes from `holo.ingress`:
+
 1. `holo docker override <service> --label holo.ingress=none`
 2. `holo docker up <stack>` when the user asks.
+
+The Dockflare UI route comes from the `dockflare.*` labels of the
+`dockflare` service, not from `holo.ingress`, so these steps leave it up.
+Never add `holo.ingress` to the `dockflare` service. To turn the UI route
+off, run `holo docker override dockflare --label dockflare.enable=false`,
+then `holo docker up infra` when the user asks. Dockflare removes the route
+only after its grace period, 8 hours by default. Details:
+https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
 
 ## Check
 
@@ -67,5 +77,8 @@ network too.
   read every warning of `holo docker config <stack>`.
 - After `holo docker up`, a warning about no running container with
   `holo.ingress.controller` means the tunnel or Caddy is not running.
+- A private route is public if Dockflare cannot find its Access group.
+  Ask the user to open it in a private browser window and confirm the
+  Cloudflare Access login.
 
 Details: https://l3uddz.github.io/holo/routes.html
