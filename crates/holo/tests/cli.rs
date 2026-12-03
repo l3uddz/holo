@@ -6285,3 +6285,72 @@ fn override_keeps_an_invalid_editor_save() {
         ));
     assert!(fx.read(REDIS_LOCAL).ends_with("    image: [\n"));
 }
+
+#[test]
+fn agent_prints_the_overview_and_host_facts_without_secret_values() {
+    let fx = Fixture::new();
+    fx.write(
+        "env.toml",
+        "CLOUDFLARE_API_TOKEN = \"agent-secret-value\"\n",
+    );
+    fs::set_permissions(fx.path("env.toml"), fs::Permissions::from_mode(0o600)).unwrap();
+    let output = fx.holo().arg("agent").output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    for expected in [
+        "## This host",
+        &format!("- holo {}", env!("CARGO_PKG_VERSION")),
+        &format!("- Configuration file: {}", fx.path("config.toml").display()),
+        "data_dir",
+        &format!("enabled   stack  {}", fx.path("stack").display()),
+        "(names only): `CLOUDFLARE_API_TOKEN`",
+        "holo agent <topic>",
+    ] {
+        assert!(stdout.contains(expected), "{expected}: {stdout}");
+    }
+    let secret = ["agent-secret-value", "agent-", "-value"];
+    assert!(!secret.iter().any(|part| stdout.contains(part)), "{stdout}");
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn agent_says_when_no_stack_is_registered() {
+    let fx = Fixture::unregistered();
+    fx.holo()
+        .arg("agent")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("None yet."))
+        .stdout(predicate::str::contains("(names only): none"));
+}
+
+#[test]
+fn agent_prints_topics_in_the_order_given_without_host_facts() {
+    let fx = Fixture::new();
+    let output = fx
+        .holo()
+        .args(["agent", "services", "overrides"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let titles = stdout
+        .lines()
+        .filter(|line| line.starts_with("# "))
+        .collect::<Vec<_>>();
+    assert_eq!(titles.len(), 2, "{stdout}");
+    assert!(stdout.find("compose.local.yml") > stdout.find("holo docker new"));
+    assert!(!stdout.contains("## This host"), "{stdout}");
+}
+
+#[test]
+fn agent_lists_the_topics_for_an_unknown_one() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["agent", "nope"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "stacks, services, overrides, routes, env, backup, update",
+        ));
+}

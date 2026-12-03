@@ -1,0 +1,71 @@
+# Routes
+
+How to reach a service at `<service>.<public_domain>`, such as `web.example.com`.
+
+## Ask for a route
+
+Give the service two labels in its `compose.yml` or `compose.local.yml`:
+
+```yaml
+services:
+  web:
+    labels:
+      holo.ingress: public   # public, private, direct or none
+      holo.port: "8080"      # the container port
+```
+
+- `public`: through the Cloudflare tunnel, open to everyone.
+- `private`: through the tunnel, behind a Cloudflare Access login.
+- `direct`: through Caddy on ports 80 and 443 of the host, outside Cloudflare.
+- `none`: no route.
+
+Every route needs `public_domain`. Check it with
+`holo config get public_domain`. A tunnel route needs the `dockflare`
+service in `infra`, a direct route the `caddy` service.
+
+For a new service, `holo docker new <stack>/<name> --image <image> --public 80`
+writes the labels. For one that exists, use
+`holo docker override <service> --label holo.ingress=private` and
+`holo docker override <service> --label holo.port=8080`.
+
+Then run `holo docker config <stack>`, and `holo docker up <stack>` when the
+user asks. holo writes the route into `.compose.auto.ingress.yml` and joins
+the service to `tunnel_network` or `direct_network`. It keeps the default
+network too.
+
+## Custom rules
+
+- Tunnel: for a custom hostname or path rules, set your own `dockflare.*`
+  labels and keep `holo.ingress: public` or `private`. holo then only adds
+  the tunnel network and writes no Access group: set `dockflare.access.groups`
+  yourself. Without `holo.ingress`, the service never joins the network.
+- Direct: your own `holo.caddy` labels win, and holo only adds the network.
+  Labels that start with plain `caddy` do nothing. Do not set
+  `caddy_ingress_network`.
+- A service on `network_mode: host` needs `lan_ip`. Any other
+  `network_mode` gets no route.
+
+## DNS records of direct routes
+
+- holo manages them only when `public_domain`, `public_ip` and the key
+  setting `CLOUDFLARE_API_TOKEN` are set.
+- `holo docker up` creates an `A` or `AAAA` record to `public_ip` for each
+  direct route, with the comment `holo: stack=<stack> service=<service>`.
+- `holo docker up` deletes the records of its own services that are no
+  longer direct. `holo docker down` keeps the records of direct services.
+- holo never changes a record and never deletes one without its marker.
+- Dockflare creates and deletes the `CNAME` of tunnel routes itself.
+
+## Turn a route off on this host
+
+1. `holo docker override <service> --label holo.ingress=none`
+2. `holo docker up <stack>` when the user asks.
+
+## Check
+
+- holo never fails a command because of a route. It warns and skips it, so
+  read every warning of `holo docker config <stack>`.
+- After `holo docker up`, a warning about no running container with
+  `holo.ingress.controller` means the tunnel or Caddy is not running.
+
+Details: https://l3uddz.github.io/holo/routes.html

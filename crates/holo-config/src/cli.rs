@@ -70,7 +70,7 @@ fn unset(config: &mut Config, key: Key) -> Result<()> {
 pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
     let mut out = io::stdout().lock();
     match args.command.as_ref().unwrap_or(&ConfigCommand::List) {
-        ConfigCommand::List => list(&config, &mut out)?,
+        ConfigCommand::List => write_preferences(&config, &mut out)?,
         ConfigCommand::Get { key } => {
             let value = config
                 .get(*key)
@@ -86,7 +86,13 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
 
 /// Prints a table of every key, its variable and its effective value. Column
 /// widths follow the longest key and variable names.
-fn list(config: &Config, out: &mut impl io::Write) -> Result<()> {
+/// Writes every preference with its variable and value, as `holo config list`
+/// prints them.
+///
+/// # Errors
+///
+/// Fails when `out` cannot be written.
+pub fn write_preferences(config: &Config, out: &mut impl io::Write) -> Result<()> {
     const GUTTER: usize = 2;
     let key_width = Key::ALL
         .iter()

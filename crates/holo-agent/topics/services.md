@@ -1,0 +1,65 @@
+# Services
+
+How to add, check, deploy, disable and remove a service.
+
+## Add a service from an image
+
+1. Run `holo docker new <stack>/<name> --image <image>`. Name the stack when
+   more than one stack other than `infra` is registered.
+2. To add a route at once, add one of `--public 80`, `--private 80` or
+   `--direct 80` with the container port, for example
+   `holo docker new <stack>/<name> --image <image> --public 80`.
+3. Edit the new `<name>/compose.yml`. It is yours to change.
+4. Run `holo docker config <stack>` and fix every warning.
+5. Deploy with `holo docker up <stack>` only when the user asks.
+
+A name is a short lowercase DNS label: letters, digits and `-`, starting
+and ending with a letter or digit. holo refuses a name it cannot use and
+says why. It must be unique across all registered stacks. holo never
+overwrites a service that exists.
+
+## Add a host-wide service from a template
+
+- `holo docker new dockflare --template dockflare`: the Cloudflare tunnel.
+- `holo docker new caddy --template caddy`: direct routes through Caddy.
+- `holo docker new autoheal --template autoheal`: restarts unhealthy containers.
+
+holo puts these in the infra stack. A host has one of each. A template takes
+no route flag. The file it makes is a managed template file: never edit it.
+Follow the next steps that holo prints.
+
+## Conventions in compose.yml
+
+- Run as the host user: `user: "${HOLO_UID}:${HOLO_GID}"`.
+- Set the time zone: `TZ=${HOLO_TIMEZONE}`.
+- Keep app data in a bind mount from `${HOLO_DATA_DIR}/<name>`. holo creates
+  missing bind-mount paths under `data_dir` on `holo docker up`.
+- Keep the Compose service name equal to the folder name. Give helper
+  containers names such as `<name>-db`, unique within the stack.
+- Read secrets as `${NAME}` from `holo env`, never as literal values.
+- A service that names no `networks` joins `docker_network`. Keep it so.
+- If autoheal runs, give the service a healthcheck that really passes in
+  that image, or none at all. A failing check makes autoheal restart it
+  over and over.
+
+## Turn a service off or on
+
+- `holo docker disable <service>` writes `.disabled`. The next
+  `holo docker up <stack>` stops its containers.
+- `holo docker enable <service>` removes it.
+
+## Remove a service
+
+1. Ask the user first.
+2. Run `holo docker disable <service>`, then `holo docker up <stack>`.
+3. Delete the service folder.
+4. App data stays in `${HOLO_DATA_DIR}/<name>`. Delete it only when the user
+   asks.
+
+## Check
+
+- `holo docker ls` lists services and their state.
+- `holo docker config <stack>` must end with `configuration is valid` and
+  show no warning.
+
+Details: https://l3uddz.github.io/holo/services.html
