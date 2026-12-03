@@ -146,6 +146,7 @@ enum Chomp {
 
 const OPEN_END: &str = "a block scalar without a line end at the end of the file";
 const EXPOSED: &str = "a comment or spaces that would join a block scalar";
+const OPEN_QUOTE: &str = "a quoted value over several lines";
 
 /// A key line and the lines under it, up to `end`.
 #[derive(Clone, Copy)]
@@ -197,12 +198,17 @@ fn refuse(index: usize, reason: &'static str) -> Refused {
 
 impl<'a> Doc<'a> {
     fn parse(text: &'a str) -> Result<Self, Refused> {
+        if text.starts_with('\u{feff}') {
+            return Err(refuse(0, "a byte order mark"));
+        }
         let lines: Vec<Line<'a>> = text.split_inclusive('\n').map(split_end).collect();
         // The indentation, line and chomping of the line that opened the
         // block scalar whose body the scan is in. Its body is text, so it
         // is not checked.
         let mut scalar: Option<(usize, usize, Chomp)> = None;
         let mut scalar_ends = Vec::new();
+        // The depth of the flow collections open at the end of a line.
+        let mut flow = 0;
         for (index, line) in lines.iter().enumerate() {
             let body = line.text.trim_start_matches(' ');
             let indent = line.text.len() - body.len();
@@ -215,6 +221,9 @@ impl<'a> Doc<'a> {
             }
             if let Some(reason) = line_problem(line.text) {
                 return Err(refuse(index, reason));
+            }
+            if open_quote(body.as_bytes(), &mut flow) {
+                return Err(refuse(index, OPEN_QUOTE));
             }
             match block_scalar(body) {
                 Some(Chomp::Keep) => {
@@ -360,6 +369,10 @@ impl<'a> Doc<'a> {
             map: None,
             indents: [2, 4, 6],
         };
+        let first = (0..self.lines.len()).find_map(|index| Some((index, self.indent(index)?)));
+        if let Some((index, 1..)) = first {
+            return Err(refuse(index, "an indented top-level key"));
+        }
         let top: Vec<usize> = (0..self.lines.len())
             .filter(|&index| self.indent(index) == Some(0))
             .collect();
@@ -515,6 +528,84 @@ const BLANK: [char; 2] = [' ', '\t'];
 /// Whether a line's text, without its indentation, is a sequence item.
 fn is_item(body: &str) -> bool {
     body == "-" || body.starts_with(['-']) && body[1..].starts_with(BLANK)
+}
+
+/// Whether a line, without its indentation, leaves a quoted scalar open at
+/// its end. A quote opens a scalar only where a value starts: at the start
+/// of the line, after a sequence or key indicator, or in a flow collection.
+/// `flow` holds the depth of the flow collections open before the line, and
+/// the depth after it on return.
+fn open_quote(body: &[u8], flow: &mut usize) -> bool {
+    let mut start = true;
+    let mut at = 0;
+    while let Some(&byte) = body.get(at) {
+        let blank_before = at == 0 || is_blank(body[at - 1]);
+        let blank_after = body.get(at + 1).is_none_or(|&next| is_blank(next));
+        match byte {
+            b' ' | b'\t' => {}
+            b'#' if blank_before => return false,
+            b'"' | b'\'' if start => match quoted_len(&body[at + 1..], byte) {
+                Some(len) => {
+                    at += len;
+                    start = false;
+                }
+                None => return true,
+            },
+            b'!' | b'&' if start => at = skip_word(body, at),
+            _ => start = next_start(byte, start, blank_after, flow),
+        }
+        at += 1;
+    }
+    false
+}
+
+fn is_blank(byte: u8) -> bool {
+    byte == b' ' || byte == b'\t'
+}
+
+/// The index of the last byte of the word that starts at `at`.
+fn skip_word(body: &[u8], at: usize) -> usize {
+    body[at..]
+        .iter()
+        .position(|&byte| is_blank(byte))
+        .map_or(body.len(), |len| at + len)
+        - 1
+}
+
+/// The length of a quoted scalar's text and its closing `quote`, or `None`
+/// when the line ends before the closing quote.
+fn quoted_len(rest: &[u8], quote: u8) -> Option<usize> {
+    let mut at = 0;
+    while let Some(&byte) = rest.get(at) {
+        if byte == quote {
+            if quote == b'\'' && rest.get(at + 1) == Some(&b'\'') {
+                at += 2;
+                continue;
+            }
+            return Some(at + 1);
+        }
+        at += if quote == b'"' && byte == b'\\' { 2 } else { 1 };
+    }
+    None
+}
+
+/// Whether a value may start after `byte`, which is not a blank, a comment
+/// or a quote.
+fn next_start(byte: u8, start: bool, blank_after: bool, flow: &mut usize) -> bool {
+    match byte {
+        b'[' | b'{' if start => {
+            *flow += 1;
+            true
+        }
+        b']' | b'}' if *flow > 0 => {
+            *flow -= 1;
+            false
+        }
+        b',' if *flow > 0 => true,
+        b':' => blank_after || *flow > 0,
+        b'-' | b'?' => start && blank_after,
+        _ => false,
+    }
 }
 
 /// A problem of any line: a tab in its indentation, or a document marker.
@@ -1240,6 +1331,73 @@ mod tests {
     }
 
     #[test]
+    fn refuses_a_quoted_value_over_several_lines() {
+        for (text, line) in [
+            (
+                "services:\n  web:\n    environment:\n      TEXT: 'first\n    #second'\n",
+                4,
+            ),
+            (
+                "services:\n  web:\n    environment:\n      TEXT: \"first\n    #second\"\n",
+                4,
+            ),
+            ("services:\n  web:\n    command: 'sh -c\n    #x'\n", 3),
+            (
+                "services:\n  db:\n    command: \"a\n    #b\"\n  web:\n    image: \"x\"\n",
+                3,
+            ),
+            ("services:\n  web:\n    command: [\"a\", 'b\n    #c']\n", 3),
+            (
+                "services:\n  web:\n    environment:\n      TEXT: !!str 'first\n    #x'\n",
+                4,
+            ),
+            (
+                "services:\n  web:\n    command:\n      - 'a\n      #b'\n",
+                4,
+            ),
+            (
+                "services:\n  web:\n    environment:\n      ? 'A\n      #B'\n      : x\n",
+                4,
+            ),
+        ] {
+            assert_eq!(refused(text), refuse(line - 1, OPEN_QUOTE), "{text}");
+        }
+        // Quotes that close on their line, or that sit inside a plain value
+        // or a comment, are no reason to refuse.
+        for text in [
+            "services:\n  web:\n    environment:\n      A: don't\n",
+            "services:\n  web:\n    environment:\n      B: \"x\" # 'c\n",
+            "services:\n  web:\n    environment:\n      C: 'it''s'\n      D: \"a\\\"b\"\n",
+            "services:\n  web:\n    environment:\n      \"E\": 'x'\n",
+            "services:\n  web:\n    command: sh -c 'echo\n      hi'\n",
+            "services:\n  web:\n    command: [\"a\", 'b, c', \"d\"]\n",
+        ] {
+            assert!(apply(text, "web", &[label("b", "2")]).is_ok(), "{text}");
+        }
+    }
+
+    #[test]
+    fn refuses_a_byte_order_mark_and_an_indented_top_level() {
+        let bom = "\u{feff}services:\n  web:\n    labels:\n      a: \"1\"\n";
+        let indented = "  services:\n    web:\n      labels:\n        a: \"1\"\n";
+        for text in [bom, indented] {
+            for edit in [label("b", "2"), unset_label("a")] {
+                let reason = apply(text, "web", &[edit]).unwrap_err().reason;
+                assert!(
+                    ["a byte order mark", "an indented top-level key"].contains(&reason),
+                    "{reason}"
+                );
+            }
+        }
+        assert_eq!(refused(bom), refuse(0, "a byte order mark"));
+        let after_comment = "# notes\n  services: {}\n";
+        assert_eq!(
+            refused(after_comment),
+            refuse(1, "an indented top-level key")
+        );
+    }
+
+    #[test]
     fn refuses_what_it_cannot_edit() {
         let cases = [
             (
@@ -1276,7 +1434,7 @@ mod tests {
             (
                 "services:\n  web:\n    labels:\n      a: \"x\n",
                 4,
-                "an unterminated quoted value",
+                OPEN_QUOTE,
             ),
             (
                 "services:\n  web:\n    labels:\n      a: x\n        y\n",

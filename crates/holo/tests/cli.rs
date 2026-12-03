@@ -5520,6 +5520,36 @@ fn override_refuses_an_unset_that_joins_a_comment_to_a_scalar() {
 }
 
 #[test]
+fn override_refuses_files_the_line_editor_misreads() {
+    let fx = Fixture::new();
+    let quoted =
+        "services:\n  redis:\n    environment:\n      TEXT: 'first-s3cret\n    #second-s3cret'\n";
+    let bom = "\u{feff}services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    for (text, args, message) in [
+        (
+            quoted,
+            ["--label", "a=1"],
+            "line 4: a quoted value over several lines",
+        ),
+        (bom, ["--unset-label", "a"], "line 1: a byte order mark"),
+    ] {
+        fx.write(REDIS_LOCAL, text);
+        fx.holo()
+            .args(["docker", "override", "redis"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(message))
+            .stderr(predicate::str::contains(
+                "edit it with `holo docker override stack/redis`",
+            ))
+            .stderr(predicate::str::contains("s3cret").not());
+        assert_eq!(fx.read(REDIS_LOCAL), text);
+    }
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
 fn override_keeps_a_private_mode() {
     let fx = Fixture::new();
     fx.write(REDIS_LOCAL, "services:\n  redis:\n    image: \"x\"\n");

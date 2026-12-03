@@ -664,7 +664,7 @@ An edit flag SHALL change only the lines of the entries it sets or removes, and 
 
 ### Requirement: Files the flags cannot edit
 
-An edit flag SHALL refuse a file it cannot edit line by line, and write nothing. It edits only a block map of one-line entries under `labels` or `environment`, without links, tabs in indentation, document markers, `|+` or `>+` scalars, merge keys, anchors, aliases, tags, or escapes it can't read around the service. The error SHALL name the file, a line number, and the reason, never the line's text, and SHALL point to the editor form.
+An edit flag SHALL refuse a file it cannot edit line by line, and write nothing. It edits only a block map of one-line entries under `labels` or `environment`, without links, tabs in indentation, document markers, a byte order mark, an indented top level, multi-line quotes, `|+` or `>+` scalars, merge keys, anchors, aliases, tags, or escapes it can't read around the service. The error SHALL name the file, a line number, and the reason, never the line's text, and SHALL point to the editor form.
 
 #### Scenario: Labels as a list
 
@@ -719,6 +719,18 @@ An edit flag SHALL refuse a file it cannot edit line by line, and write nothing.
 - **GIVEN** the service `web` holds `command: |-`, then `labels:` with a comment deeper than `command` and the one label `a`
 - **WHEN** the user runs `holo docker override web --unset-label a`
 - **THEN** holo fails with an error that names the file and the comment's line, never shows the comment, and the file is unchanged
+
+#### Scenario: Quoted value over several lines
+
+- **GIVEN** `compose.local.yml` holds `TEXT: 'first` under `environment`, and the quote closes on the next line, `    #second'`
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo fails with an error that names the file and the line of `TEXT`, never shows the value, and the file is unchanged
+
+#### Scenario: Byte order mark or indented top level
+
+- **GIVEN** `compose.local.yml` starts with a UTF-8 byte order mark, or its `services:` key is indented, and it sets the label `a` for `web`
+- **WHEN** the user runs `holo docker override web --unset-label a`
+- **THEN** holo fails the same way, and the file is unchanged
 
 ### Requirement: Check after an edit flag
 
