@@ -214,14 +214,23 @@ struct Diagnostics {
     // rclone logs follow-on errors after the cause, such as a failed
     // chtimes after a failed mkdir, so the first error names the cause.
     first_error: Option<String>,
+    // The file and the reason of the first error, to tell a follow-on
+    // error from an error on another file.
+    first_cause: Option<(String, String)>,
     more_errors: bool,
 }
 
 impl Diagnostics {
-    fn record_error(&mut self, message: &str) {
-        match &self.first_error {
-            None => self.first_error = Some(message.to_owned()),
-            Some(first) => self.more_errors |= !message.contains(first.as_str()),
+    fn record_error(&mut self, object: &str, reason: &str, shown: &str) {
+        match &self.first_cause {
+            None => {
+                self.first_cause = Some((object.to_owned(), reason.to_owned()));
+                self.first_error = Some(shown.to_owned());
+            }
+            Some((first_object, first_reason)) => {
+                self.more_errors |=
+                    object != first_object || !reason.contains(first_reason.as_str());
+            }
         }
     }
 
@@ -233,11 +242,21 @@ impl Diagnostics {
                 }
                 return None;
             }
-            if let (Some(level), Some(message)) = (log["level"].as_str(), log["msg"].as_str()) {
-                if level == "error" {
-                    self.record_error(message);
+            if let (Some(level), Some(reason)) = (log["level"].as_str(), log["msg"].as_str()) {
+                if level != "error" {
+                    return Some(reason.to_owned());
                 }
-                return Some(message.to_owned());
+                // An error names its file in `object`, as rclone's text log
+                // does before the colon. Other levels put the whole remote
+                // there, so only errors show it.
+                let object = log["object"].as_str().unwrap_or_default();
+                let shown = if object.is_empty() {
+                    reason.to_owned()
+                } else {
+                    format!("{object}: {reason}")
+                };
+                self.record_error(object, reason, &shown);
+                return Some(shown);
             }
         }
         Some(String::from_utf8_lossy(line).into_owned())
@@ -330,6 +349,25 @@ mod tests {
         assert_eq!(drive_upload_limit(None), Some("true"));
         assert_eq!(drive_upload_limit(Some(OsStr::new("false"))), None);
         assert_eq!(drive_upload_limit(Some(OsStr::new("true"))), None);
+    }
+
+    #[test]
+    fn errors_name_their_file_and_errors_on_other_files_count_as_more() {
+        let stderr = br#"{"level":"error","msg":"md5 differ","object":"apps/alpha.tar.zst"}
+{"level":"error","msg":"md5 differ","object":"holo.tar.zst"}
+"#;
+        let diagnostics = read_diagnostics(stderr.as_slice(), None, |_| {}).unwrap();
+        assert_eq!(
+            diagnostics.first_error.as_deref(),
+            Some("apps/alpha.tar.zst: md5 differ")
+        );
+        assert!(diagnostics.more_errors);
+
+        let follow_on = br#"{"level":"error","msg":"mkdir failed","object":"apps"}
+{"level":"error","msg":"chtimes failed: mkdir failed","object":"apps"}
+"#;
+        let diagnostics = read_diagnostics(follow_on.as_slice(), None, |_| {}).unwrap();
+        assert!(!diagnostics.more_errors);
     }
 
     #[test]
