@@ -278,8 +278,10 @@ the offer.
 If you run the command in a terminal, holo lists the changed files and
 asks whether to commit them. Press Enter to leave them as they are.
 If holo finds untracked env files, it asks about them separately. These
-are files named `.env`, `.env.<name>` or `<name>.env`, and `env.toml`,
-where `holo env` keeps its values. They can hold secrets. If such a file
+are files named `.env`, `.env.<name>` or `<name>.env`, `env.toml`,
+where `holo env` keeps its values, and `env.toml.<name>`, such as the
+`env.toml.replaced-<time>` copy that a restore keeps. They can hold
+secrets. If such a file
 is already tracked, holo lists it with the other changes. After a commit,
 holo asks whether to push if the branch has an upstream, the branch it
 tracks.

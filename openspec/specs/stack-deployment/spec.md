@@ -923,7 +923,7 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 
 #### Scenario: Untracked env file
 
-- **GIVEN** an untracked `media/plex/.env`, `.env.<name>`, `<name>.env` or `env.toml`, and a changed `media/plex/compose.yml`
+- **GIVEN** an untracked `media/plex/.env`, `.env.<name>`, `<name>.env`, `env.toml` or `env.toml.<name>`, and a changed `media/plex/compose.yml`
 - **WHEN** the user runs `holo docker up media` on a terminal and answers no to the question about `.env` files, then yes to the commit
 - **THEN** holo commits only `media/plex/compose.yml`
 
