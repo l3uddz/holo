@@ -1120,6 +1120,34 @@ fn backup_merges_rules_keeps_empty_folders_and_warns_about_uncovered_mounts() {
 }
 
 #[test]
+fn backup_reads_a_doubled_dollar_sign_in_labels_as_one() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    for path in ["$RECYCLE.BIN/sample", "kept"] {
+        fx.write(&format!("data/alpha/{path}"), "data");
+    }
+    // Interpolated `docker compose config` output doubles every `$`.
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({"services": {"web": {
+            "labels": {"holo.backup.exclude": "/$$RECYCLE.BIN/"},
+            "volumes": [{"type": "bind", "source": fx.path("data/alpha")}]
+        }}})
+        .to_string(),
+    );
+    fx.create().assert().success();
+    let mut paths = members(&fx.run().join("apps/alpha.tar.zst"));
+    paths.sort();
+    assert_eq!(
+        paths,
+        ["./", "$RECYCLE.BIN", "data", "kept"].map(PathBuf::from)
+    );
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(manifest.contains("/$RECYCLE.BIN/"), "{manifest}");
+    assert!(!manifest.contains("$$"), "{manifest}");
+}
+
+#[test]
 fn backup_applies_skip_labels_from_inactive_profiles() {
     let fx = Fixture::new();
     fx.app("alpha");

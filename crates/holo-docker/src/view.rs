@@ -160,7 +160,9 @@ fn project(value: &Value) -> Vec<ComposeService> {
                 .into_iter()
                 .flatten()
                 .filter(|(name, _)| name.starts_with("holo.backup."))
-                .filter_map(|(name, value)| Some((name.clone(), value.as_str()?.to_owned())))
+                .filter_map(|(name, value)| {
+                    Some((name.clone(), compose::unescape(value.as_str()?)))
+                })
                 .collect();
             let volumes = service["volumes"].as_array().into_iter().flatten();
             let mut projected = ComposeService {
@@ -175,7 +177,7 @@ fn project(value: &Value) -> Vec<ComposeService> {
                 };
                 match mount["type"].as_str() {
                     Some("bind") => projected.binds.push(Bind {
-                        source: PathBuf::from(source),
+                        source: PathBuf::from(compose::unescape(source)),
                     }),
                     Some("volume") => projected.volumes.push(source.to_owned()),
                     _ => {}
