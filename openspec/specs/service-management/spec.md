@@ -1057,7 +1057,7 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 ### Requirement: Create a service from an image
 
-`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label other than `core` and `app`. holo SHALL refuse a name that a directory of that stack, or a service of another registered stack, already has, and never overwrite a file.
+`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label of 2 or more characters but not `core` or `app`. holo SHALL refuse a name that a directory of that stack, or a service of another stack, already has, and never overwrite a file.
 
 #### Scenario: New app service
 
@@ -1123,6 +1123,12 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 - **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new web_ui --image nginx:1.27`, or uses the name `web-`
 - **THEN** holo fails with an error that the name must be a lowercase DNS label, and creates nothing
+
+#### Scenario: Name of one character
+
+- **GIVEN** one stack is registered
+- **WHEN** the user runs `holo docker new x --image redis:7`
+- **THEN** holo fails with an error that the name needs 2 to 63 characters, and creates nothing
 
 #### Scenario: Name of an old group folder
 

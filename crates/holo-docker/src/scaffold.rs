@@ -121,9 +121,11 @@ pub(crate) struct Ingress {
 /// Refuses a service name that is no lowercase DNS label, or that is the
 /// name of a folder of the old layout.
 pub(crate) fn check_name(name: &str) -> Result<()> {
+    // Compose needs at least two characters in `container_name`, which
+    // every template sets to the name.
     ensure!(
-        is_dns_label(name),
-        "service name `{name}` must be a lowercase DNS label: 1 to 63 lowercase letters, \
+        is_dns_label(name) && name.len() >= 2,
+        "service name `{name}` must be a lowercase DNS label: 2 to 63 lowercase letters, \
          digits and '-', starting and ending with a letter or digit"
     );
     ensure!(
@@ -824,13 +826,14 @@ mod tests {
         let (_tmp, stack) = empty_stack();
         let long = "a".repeat(64);
         for name in [
-            "", "Web", "-web", "web-", "web_ui", "we b", "a/b", "a.b", &long,
+            "", "x", "Web", "-web", "web-", "web_ui", "we b", "a/b", "a.b", &long,
         ] {
             assert!(
                 create(&stack, name, image("nginx", None)).is_err(),
                 "{name}"
             );
         }
+        assert!(create(&stack, "ab", image("nginx", None)).is_ok());
         assert!(create(&stack, "web", image("", None)).is_err());
         assert!(create(&stack, "web", image("nginx latest", None)).is_err());
     }
