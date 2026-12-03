@@ -125,7 +125,7 @@ holo SHALL run rclone with `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` unless that 
 
 ### Requirement: Checks before an upload
 
-Before it uploads a run, holo SHALL check that every archive that the manifest marks complete is in the run folder with the size and the SHA-256 that the manifest records. holo SHALL not upload into a remote run folder that holds a file the local run does not have. In both cases holo SHALL warn, name the file, and leave the run not uploaded. After a failed check, only local runs confirmed on the remote SHALL count toward `backup_keep_local` in that pass.
+Before it uploads a run, holo SHALL check that every archive the manifest marks complete is in the run folder with the size and SHA-256 the manifest records, and SHALL not upload into a remote run folder that holds a file the local run lacks. In both cases holo SHALL warn, name the file, and leave the run not uploaded. After a failed archive check, only local runs confirmed on the remote SHALL count toward `backup_keep_local` in that pass; a foreign file counts like a failed copy.
 
 #### Scenario: Archive missing locally
 
