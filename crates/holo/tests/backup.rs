@@ -5785,10 +5785,11 @@ mod notifications {
             for secret in [APP, USER] {
                 assert!(!self.headers.contains(secret));
             }
-            assert_eq!(self.form["token"], APP);
-            assert_eq!(self.form["user"], USER);
-            assert_eq!(self.form["priority"], priority);
-            assert_eq!(self.form["title"], title);
+            let field = |name: &str| self.form[name].as_str();
+            assert_eq!(
+                ["token", "user", "priority", "title", "html"].map(field),
+                [APP, USER, priority, title, "1"]
+            );
             &self.form["message"]
         }
     }
@@ -5901,11 +5902,15 @@ mod notifications {
 
     fn backup_result(requests: &[Request], action: &str, priority: &str) -> String {
         let start = requests[0].assert_message("Backup started on server1", "0");
-        let (run, apps) = start.split_once(" · ").unwrap();
-        assert_eq!(apps, "1 app: alpha");
+        let (run, apps) = start.split_once('\n').unwrap();
+        assert!(
+            run.starts_with("<b>Run</b> ") && run.ends_with(" UTC"),
+            "{run}"
+        );
+        assert_eq!(apps, "<b>Apps</b> 1: alpha");
         let end = requests[1].assert_message(&format!("Backup {action} on server1"), priority);
         if action != "skipped" {
-            assert!(end.contains(&format!("{run} in ")), "{end}");
+            assert!(end.contains(&format!("{run}, took ")), "{end}");
         }
         end.to_owned()
     }
@@ -5928,15 +5933,13 @@ mod notifications {
         let config = fs::metadata(fx.run().join("holo.tar.zst")).unwrap().len();
         assert!(
             end.contains(&format!(
-                "1 app, {}: alpha {}",
+                "<b>Apps</b> 1, {}\n• alpha {}",
                 holo_log::size(archive + config),
                 holo_log::size(archive)
             )),
             "{end}"
         );
-        assert!(end.contains(
-            "\nno remote\nremoved 0 local runs, 0 remote runs\nbackup_dir has 12.0 GiB free"
-        ));
+        assert!(end.contains("\n<b>Remote</b> not set\n<b>Free in backup_dir</b> 12.0 GiB"));
     }
 
     #[test]
@@ -5949,7 +5952,7 @@ mod notifications {
             .assert()
             .code(1);
         let end = backup_result(&server.received(2), "failed", "1");
-        assert!(end.contains("failed: alpha (archive)"), "{end}");
+        assert!(end.contains("\n<b>Failed</b> alpha (archive)"), "{end}");
         assert!(!end.contains("test archive failure"), "{end}");
     }
 
@@ -5990,7 +5993,7 @@ mod notifications {
                 "Free space or set backup_dir to a larger disk",
             ));
         let end = backup_result(&server.received(2), "failed", "1");
-        assert!(end.contains("backup_dir has 0 B free"), "{end}");
+        assert!(end.ends_with("\n<b>Free in backup_dir</b> 0 B"), "{end}");
         assert_eq!(fx.run(), previous);
     }
 
@@ -6104,13 +6107,16 @@ mod notifications {
             let server = Server::accepting();
             scheduled(&mut command, &server).assert().code(1);
             let end = backup_result(&server.received(2), "failed", "1");
-            assert!(end.lines().any(|line| line == upload), "{failure}: {end}");
+            assert!(
+                end.contains(&format!("\n<b>Remote</b> {upload}")),
+                "{failure}: {end}"
+            );
             assert_eq!(
                 end.contains("1 older run is not on the remote yet"),
                 older_pending,
                 "{end}"
             );
-            assert!(end.contains("removed 0 local runs, 0 remote runs"), "{end}");
+            assert!(!end.contains("<b>Cleanup</b>"), "{end}");
         }
     }
 
@@ -6133,7 +6139,10 @@ mod notifications {
             .assert()
             .success();
         let end = backup_result(&server.received(2), "finished", "0");
-        assert!(end.contains("removed 1 local run, 1 remote run"), "{end}");
+        assert!(
+            end.contains("\n<b>Cleanup</b> removed 1 local run and 1 remote run\n"),
+            "{end}"
+        );
         assert!(!fx.path(&format!("backups/{SECOND_RUN}")).exists());
         assert!(!fx.remote_host("server1").join(FIRST_RUN).exists());
     }

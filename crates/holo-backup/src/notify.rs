@@ -1,4 +1,3 @@
-use std::fmt::Write as _;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
@@ -87,8 +86,9 @@ impl Notifier {
                 ("token", self.app.expose()),
                 ("user", self.user.expose()),
                 ("title", &cut(title, 250)),
-                ("message", &cut(body, 1024)),
+                ("message", &cut_markup(body, 1024)),
                 ("priority", priority),
+                ("html", "1"),
             ])
             .map_err(|err| anyhow!(describe(&err)))?;
         let status = response.status().as_u16();
@@ -181,6 +181,24 @@ fn cut(text: &str, limit: usize) -> String {
     text.to_owned()
 }
 
+/// Cuts a message, and drops a tag, entity or bold label that the cut split,
+/// so Pushover can still read the HTML.
+fn cut_markup(text: &str, limit: usize) -> String {
+    let cut = cut(text, limit);
+    let Some(kept) = cut.strip_suffix('…') else {
+        return cut;
+    };
+    let end = [("<", ">"), ("&", ";"), ("<b>", "</b>")]
+        .into_iter()
+        .filter_map(|(open, close)| {
+            let start = kept.rfind(open)?;
+            (!kept[start..].contains(close)).then_some(start)
+        })
+        .min()
+        .unwrap_or(kept.len());
+    format!("{}…", &kept[..end])
+}
+
 pub(crate) fn send_test(config: &Config) {
     if let Some(notifier) = Notifier::from_config(config) {
         let title = format!("holo notifications work on {}", notifier.host);
@@ -226,15 +244,16 @@ impl Notification {
         name.clone_into(&mut self.summary.name);
         let names = apps
             .iter()
-            .map(|app| app.name.as_str())
+            .map(|app| escape(&app.name))
             .collect::<Vec<_>>()
             .join(", ");
-        let line = app_count(apps.len());
-        let body = if names.is_empty() {
-            format!("{name} · {line}")
+        let count = apps.len();
+        let apps = if names.is_empty() {
+            count.to_string()
         } else {
-            format!("{name} · {line}: {names}")
+            format!("{count}: {names}")
         };
+        let body = [label("Run", &run_time(name)), label("Apps", &apps)].join("\n");
         self.notifier.backup("started", &body, "0");
     }
 
@@ -248,7 +267,7 @@ impl Notification {
 pub(crate) struct Summary {
     since: Instant,
     name: String,
-    apps: Vec<String>,
+    apps: Vec<(String, u64)>,
     failures: Vec<String>,
     bytes: u64,
     published: bool,
@@ -270,7 +289,7 @@ enum Upload {
 impl Upload {
     fn description(&self) -> &'static str {
         match self {
-            Self::NoRemote => "no remote",
+            Self::NoRemote => "not set",
             Self::NotStarted => "not uploaded",
             Self::Pending => "upload failed",
             Self::Uploaded => "uploaded",
@@ -284,8 +303,7 @@ impl Summary {
             self.bytes = self.bytes.saturating_add(archive.size);
             match (archive.status, archive.kind) {
                 (Status::Complete, Kind::App) => {
-                    self.apps
-                        .push(format!("{} {}", archive.name, size(archive.size)));
+                    self.apps.push((archive.name.clone(), archive.size));
                 }
                 (Status::Failed, Kind::App) => {
                     let stage = archive.failure_stage.unwrap_or("archive");
@@ -317,7 +335,7 @@ impl Summary {
     fn message(&self, outcome: &Result<ExitCode>) -> (&'static str, String) {
         if let Err(err) = outcome {
             if let Some(skip) = err.downcast_ref::<Skipped>() {
-                return ("skipped", skip.to_string());
+                return ("skipped", escape(&skip.to_string()));
             }
             if err.is::<Interrupted>() {
                 return ("interrupted", self.interrupted());
@@ -355,58 +373,96 @@ impl Summary {
     }
 
     fn body(&self, upload: Option<&str>) -> String {
-        let seconds = self.since.elapsed().as_secs();
-        let mut body = format!(
-            "{} in {}m {:02}s\n{}, {}",
-            self.name,
-            seconds / 60,
-            seconds % 60,
-            app_count(self.apps.len()),
-            size(self.bytes)
+        let took = duration(self.since.elapsed().as_secs());
+        let mut lines = vec![
+            label("Run", &format!("{}, took {took}", run_time(&self.name))),
+            label(
+                "Apps",
+                &format!("{}, {}", self.apps.len(), size(self.bytes)),
+            ),
+        ];
+        let mut apps = self.apps.iter().collect::<Vec<_>>();
+        apps.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        lines.extend(
+            apps.iter()
+                .map(|(name, bytes)| format!("• {} {}", escape(name), size(*bytes))),
         );
-        if !self.apps.is_empty() {
-            let _ = write!(body, ": {}", self.apps.join(", "));
-        }
         if !self.failures.is_empty() {
-            let _ = write!(body, "\nfailed: {}", self.failures.join(", "));
+            lines.push(label("Failed", &escape(&self.failures.join(", "))));
         }
-        if let Some(upload) = upload {
-            let _ = write!(body, "\n{upload}");
+        if let Some(remote) = self.remote(upload) {
+            lines.push(label("Remote", &remote));
         }
-        self.append_maintenance(&mut body);
-        body
+        if let Some(cleanup) = self.cleanup() {
+            lines.push(label("Cleanup", &cleanup));
+        }
+        if let Some(free) = self.free {
+            lines.push(label("Free in backup_dir", &size(free)));
+        }
+        lines.join("\n")
     }
 
-    fn append_maintenance(&self, body: &mut String) {
-        if self.older_pending > 0 {
+    fn remote(&self, upload: Option<&str>) -> Option<String> {
+        let older = (self.older_pending > 0).then(|| {
             let runs = if self.older_pending == 1 {
                 "run is"
             } else {
                 "runs are"
             };
-            let _ = write!(
-                body,
-                "\n{} older {runs} not on the remote yet",
-                self.older_pending
-            );
+            format!("{} older {runs} not on the remote yet", self.older_pending)
+        });
+        match (upload, older) {
+            (Some(upload), Some(older)) => Some(format!("{upload}; {older}")),
+            (upload, older) => upload.map(str::to_owned).or(older),
         }
-        let _ = write!(
-            body,
-            "\nremoved {} local {}, {} remote {}",
-            self.removed_local,
-            runs(self.removed_local),
-            self.removed_remote,
-            runs(self.removed_remote)
-        );
-        if let Some(free) = self.free {
-            let _ = write!(body, "\nbackup_dir has {} free", size(free));
-        }
+    }
+
+    fn cleanup(&self) -> Option<String> {
+        let parts = [
+            (self.removed_local, "local"),
+            (self.removed_remote, "remote"),
+        ]
+        .into_iter()
+        .filter(|(count, _)| *count > 0)
+        .map(|(count, place)| format!("{count} {place} {}", runs(count)))
+        .collect::<Vec<_>>();
+        (!parts.is_empty()).then(|| format!("removed {}", parts.join(" and ")))
     }
 }
 
-fn app_count(count: usize) -> String {
-    let noun = if count == 1 { "app" } else { "apps" };
-    format!("{count} {noun}")
+/// One line of a message, with its label in bold for Pushover's HTML mode.
+fn label(name: &str, value: &str) -> String {
+    format!("<b>{name}</b> {value}")
+}
+
+/// Escapes text for Pushover's HTML mode.
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// The time of a run from its name, such as `2026-12-03 06:00 UTC`.
+fn run_time(name: &str) -> String {
+    if !manifest::is_timestamp(name.as_bytes()) {
+        return escape(name);
+    }
+    format!(
+        "{}-{}-{} {}:{} UTC",
+        &name[..4],
+        &name[4..6],
+        &name[6..8],
+        &name[9..11],
+        &name[11..13]
+    )
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds % 3600 / 60),
+    }
 }
 
 fn runs(count: usize) -> &'static str {
@@ -423,6 +479,77 @@ mod tests {
 
     const APP: &str = "fake-app-token";
     const USER: &str = "token-fake-user";
+
+    fn summary() -> Summary {
+        Summary {
+            since: Instant::now(),
+            name: "20261203T060045Z".to_owned(),
+            apps: vec![
+                ("dockflare".to_owned(), 3 << 10),
+                ("a&b".to_owned(), 77 << 20),
+            ],
+            failures: Vec::new(),
+            bytes: (77 << 20) + (3 << 10),
+            published: true,
+            upload: Upload::Uploaded,
+            older_pending: 0,
+            removed_local: 1,
+            removed_remote: 0,
+            free: Some(59 << 30),
+        }
+    }
+
+    #[test]
+    fn writes_one_labelled_line_per_fact_and_leaves_out_zero_counts() {
+        let (action, body) = summary().message(&Ok(ExitCode::SUCCESS));
+        assert_eq!(action, "finished");
+        assert_eq!(
+            body,
+            "<b>Run</b> 2026-12-03 06:00 UTC, took 0s\n\
+             <b>Apps</b> 2, 77.0 MiB\n\
+             • a&amp;b 77.0 MiB\n\
+             • dockflare 3.0 KiB\n\
+             <b>Remote</b> uploaded\n\
+             <b>Cleanup</b> removed 1 local run\n\
+             <b>Free in backup_dir</b> 59.0 GiB"
+        );
+    }
+
+    #[test]
+    fn joins_older_uploads_to_the_remote_line_and_drops_an_empty_cleanup() {
+        let mut summary = summary();
+        summary.older_pending = 2;
+        summary.removed_local = 0;
+        summary.free = None;
+        let (_, body) = summary.message(&Ok(ExitCode::SUCCESS));
+        assert!(
+            body.ends_with("\n<b>Remote</b> uploaded; 2 older runs are not on the remote yet"),
+            "{body}"
+        );
+        assert!(!body.contains("Cleanup"), "{body}");
+    }
+
+    #[test]
+    fn shows_durations_and_run_times_for_people() {
+        for (seconds, text) in [(21, "21s"), (65, "1m 05s"), (3_725, "1h 02m")] {
+            assert_eq!(duration(seconds), text);
+        }
+        assert_eq!(run_time("20261203T060045Z"), "2026-12-03 06:00 UTC");
+        assert_eq!(run_time("<odd>"), "&lt;odd&gt;");
+    }
+
+    #[test]
+    fn cuts_a_message_without_leaving_a_split_tag_entity_or_label() {
+        for (text, limit, cut) in [
+            ("ab<b>Run</b> x", 5, "ab…"),
+            ("abcd<b>Run</b> x", 9, "abcd…"),
+            ("abc&amp;d e f g", 6, "abc…"),
+            ("<b>A</b> bc<b>Remote</b> uploaded", 13, "<b>A</b> bc…"),
+        ] {
+            assert_eq!(cut_markup(text, limit), cut, "{text}");
+        }
+        assert_eq!(cut_markup("<b>A</b> b", 1024), "<b>A</b> b");
+    }
 
     #[test]
     fn reports_only_readable_pushover_errors_and_masks_credentials() {

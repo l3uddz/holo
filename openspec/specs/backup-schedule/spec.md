@@ -182,7 +182,7 @@ When `backup_notify` is `pushover` and holo runs `backup create --scheduled`, ho
 
 ### Requirement: Notification messages
 
-The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `interrupted on <host>`, and give the run and its duration, the apps with sizes, failed apps by category, this run's upload, the runs deleted, and the free space. holo SHALL cut a title to 250 and a body to 1,024 characters, counting the closing `…`. Failed, skipped and interrupted messages SHALL use priority 1, others 0.
+The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `interrupted on <host>`. It SHALL use Pushover HTML with a bold label per line for the run time and duration, the apps largest first, failed apps by category, the upload, nonzero runs deleted, and the free space. holo SHALL cut a title to 250 and a body to 1,024 characters, counting the closing `…`, and never split a tag. Failed, skipped and interrupted messages SHALL use priority 1, others 0.
 
 #### Scenario: Failed app
 
@@ -202,6 +202,12 @@ The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `inter
 - **GIVEN** a scheduled run uploads its own run, and an older run still fails to upload
 - **WHEN** the run ends
 - **THEN** the end message says this run was uploaded and that 1 older run is not on the remote yet
+
+#### Scenario: Readable summary
+
+- **GIVEN** a scheduled run `20261203T060045Z` that saves `ss` (77.0 MiB) and `dockflare` (3.0 KiB) in 21 seconds, uploads the run, and removes 1 local run and no remote run
+- **WHEN** the run ends
+- **THEN** Pushover receives the request with `html=1`, and the body has the lines `<b>Run</b> 2026-12-03 06:00 UTC, took 21s`, `<b>Apps</b> 2, 77.0 MiB`, `• ss 77.0 MiB`, `• dockflare 3.0 KiB`, `<b>Remote</b> uploaded`, `<b>Cleanup</b> removed 1 local run` and `<b>Free in backup_dir</b>` with the free space
 
 ### Requirement: Notification failures
 
