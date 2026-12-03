@@ -381,6 +381,12 @@ holo SHALL refuse a stack whose root has a `core` or `app` folder without its ow
 - **WHEN** the user runs `holo stack disable --help`
 - **THEN** the help says that disabling `infra` keeps `holo docker up` from starting or updating the tunnel, the proxy and autoheal
 
+#### Scenario: Empty mount point
+
+- **GIVEN** the registered stack `media` is an empty folder, as an unmounted filesystem leaves it
+- **WHEN** the user runs `holo stack disable media` or `holo stack enable media`
+- **THEN** holo fails with an error that `media` is not a stack, which says to mount it or run `holo stack rm media`, and writes no `.disabled` file
+
 ### Requirement: Disabled stacks in every-stack commands
 
 With no stack names:

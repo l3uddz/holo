@@ -231,7 +231,8 @@ fn set_enabled(config: &Config, name: &str, enabled: bool) -> Result<()> {
         .stacks()
         .get(name)
         .ok_or_else(|| target::unknown(config, name))?;
-    let stack = Stack::open(path).with_context(|| format!("registered stack `{name}`"))?;
+    let stack =
+        Stack::open_registered(name, path).with_context(|| format!("registered stack `{name}`"))?;
     let state = if enabled { "enabled" } else { "disabled" };
     if !stack.set_enabled(enabled)? {
         note!("stack `{name}` is already {state}");
