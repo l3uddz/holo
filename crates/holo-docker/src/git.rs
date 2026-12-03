@@ -39,7 +39,7 @@ fn offer_with(
 ) {
     for repo in repositories(stacks) {
         if let Err(error) = repo.offer(action, ask.as_mut()) {
-            warn!("git in {:?}: {error:#}", repo.top);
+            warn!("git in {}: {error:#}", repo.top.display());
         }
     }
 }
@@ -53,7 +53,10 @@ fn repositories(stacks: &[(String, PathBuf)]) -> Vec<Repository<'_>> {
     let mut repos: Vec<Repository<'_>> = Vec::new();
     for (name, root) in stacks {
         let Ok(top) = read_git(root, &["rev-parse", "--show-toplevel"]) else {
-            debug!("skipping git in {root:?}: git or a work tree is unavailable");
+            debug!(
+                "skipping git in {}: git or a work tree is unavailable",
+                root.display()
+            );
             continue;
         };
         let top = Path::new(OsStr::from_bytes(without_newline(&top)));
@@ -90,9 +93,9 @@ impl Repository<'_> {
             self.print_commands(changes.len());
             return Ok(());
         };
-        note!("git changes in {:?}", self.top);
+        note!("git changes in {}", self.top.display());
         for path in changes.keys() {
-            detail!("{path:?}");
+            detail!("{}", path.display());
         }
         confirm_env_files(&mut changes, ask);
         if !changes.is_empty()
@@ -109,11 +112,13 @@ impl Repository<'_> {
     }
 
     fn print_commands(&self, count: usize) {
-        note!("{count} changed files in {:?}", self.top);
+        note!("{count} changed files in {}", self.top.display());
+        // No `add -A`: it would also stage untracked `.env` files.
         let top = shell_path(&self.top);
-        note!("git -C {top} add -A");
-        note!("git -C {top} commit");
-        note!("git -C {top} push");
+        note!("review them: git -C {top} status");
+        note!("keep them: git -C {top} add <files>");
+        note!("then: git -C {top} commit");
+        note!("then: git -C {top} push");
     }
 
     fn commit(&self, action: Action, changes: &BTreeMap<&Path, Change>) -> Result<()> {
@@ -122,7 +127,7 @@ impl Repository<'_> {
             .iter()
             .filter_map(|(path, change)| (*change != Change::StagedDeletion).then_some(path))
             .collect::<Vec<_>>();
-        step!("committing stack changes in {:?}", self.top);
+        step!("committing stack changes in {}", self.top.display());
         // A staged deletion has already left the index. git add would reject
         // that path, but git commit can still select it from HEAD.
         if !to_stage.is_empty() {

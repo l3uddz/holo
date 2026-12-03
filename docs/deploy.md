@@ -283,10 +283,10 @@ lists it with the other changes. After a commit, holo asks whether to
 push if the branch has an upstream, the branch it tracks.
 
 If standard input or standard error is not connected to a terminal, holo
-shows the change count and prints git commands for you to run. Before you
-stage files yourself, use `git status` to review all changes. The printed
-`git add -A` command stages every change in the repository that git
-does not ignore.
+asks nothing. It shows the change count and the git commands to review,
+add, commit and push the files. Review the changes with `git status` first,
+and add only the files you want to keep. Never add a `.env` file to a
+repository that others can read.
 
 ## If something goes wrong
 

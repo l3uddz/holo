@@ -1436,11 +1436,11 @@ fn docker_up_and_down_print_git_commands_without_staging_or_committing() {
             .success()
             .stdout("")
             .stderr(predicate::str::contains(format!(
-                "1 changed files in \"{}\"",
+                "1 changed files in {}",
                 top.display()
             )))
             .stderr(predicate::str::contains(format!(
-                "git -C {} add -A",
+                "git -C {} status",
                 top.display()
             )))
             .stderr(predicate::str::contains(format!(
