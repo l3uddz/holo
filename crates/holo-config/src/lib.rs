@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result};
 use tracing::debug;
 
-pub use crate::cli::{ConfigArgs, run};
+pub use crate::cli::{ConfigArgs, run, write_preferences};
 pub use crate::env::{mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 use crate::file::default_path;

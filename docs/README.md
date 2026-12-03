@@ -20,6 +20,7 @@ that you have.
 | [Caddy](caddy.md) | Set up direct routes, manage their DNS records, and learn what they expose |
 | [Autoheal](autoheal.md) | Restart containers whose healthcheck fails |
 | [Terminal UI](tui.md) | See the stacks of a host on one screen, and run holo commands from it |
+| [Coding agents](agents.md) | Let a coding agent change your stacks, with the rules and commands from `holo agent` |
 | [Backup and restore](backup.md) | Back up a host, check that a backup is intact, and restore it on the same host or on a new host |
 | [Updating holo](updating.md) | Update holo, its plugins, and its template files |
 | [Upgrade notes](upgrade-notes.md) | Move an older host or service to the current version |

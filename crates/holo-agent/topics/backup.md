@@ -1,0 +1,71 @@
+# Backup and restore
+
+How to include a service in backups, and how to back up, verify and restore.
+
+## Make a service backup-ready
+
+- Keep its data in a real folder at `${HOLO_DATA_DIR}/<service>`, named like
+  the service folder. A backup covers that folder.
+- Keep that folder outside every registered stack folder.
+- Use bind mounts, not named volumes. holo warns about named volumes and
+  about bind sources under `data_dir` outside the app folders: they are not
+  in the backup.
+- Set rules in `backup.toml` next to the service's `compose.yml`:
+
+  ```toml
+  skip = false
+  exclude = ["/cache/", "*.tmp", "logs/**/debug.log"]
+  ```
+
+- Or set labels on the Compose service that binds the app folder:
+  `holo.backup.skip`, `holo.backup.exclude` (one pattern per line) and
+  `holo.backup.stop: "false"` to keep a container running.
+- Patterns use `.gitignore` syntax, relative to the app folder.
+
+## Back up
+
+1. Plan first: `holo backup create --dry-run`. Read every warning and note.
+2. Back up all apps when the user asks: `holo backup create`.
+3. Back up one app: `holo backup create <service>`. Add an exclusion for one
+   run: `holo backup create <service> --exclude <path>`.
+4. Use `holo backup create --live` only when the user accepts files from
+   different moments.
+
+A run holds the configuration, `env.toml`, every registered stack and the
+app data. It leaves out `.compose.auto*.yml`. Runs contain secrets: never
+copy or share one.
+
+## List and verify runs
+
+- `holo backup ls`: local runs, newest first.
+- `holo backup ls --all`: local and remote runs in one list.
+- `holo backup verify latest` or `holo backup verify <run>`: checks the
+  hashes and archives of a run.
+- `holo backup upload`: uploads missing runs to `backup_remote`.
+- `holo backup download <run>`: copies a run from the remote.
+
+## Restore
+
+Restore only when the user asks.
+
+1. Preview: `holo restore <run> <service> --dry-run`.
+2. Show the user the result and get a yes.
+3. Run `holo restore <run> <service>`.
+
+An app restore stops the app's containers and keeps the old data as
+`.<service>.replaced-<time>` in `data_dir`. Never add `--discard-old`,
+`--overwrite-config`, `--config` or `--apps` unless the user asks. A restore
+without an address also writes the configuration and stacks.
+
+## Schedule
+
+- Show it: `holo backup schedule show`. Turn it off: `holo backup schedule off`.
+- Set it when the user asks: `holo backup schedule daily --at 03:00` or
+  `holo backup schedule weekly --day sun --at 03:00`.
+
+## Check
+
+- After you add a service, run `holo backup create --dry-run` and make sure
+  it lists the new app without a warning.
+
+Details: https://l3uddz.github.io/holo/backup.html

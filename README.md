@@ -53,6 +53,7 @@ in plain English and lists the words holo uses.
 - [Caddy](docs/caddy.md): set up direct routes, manage their DNS records, and learn what they expose.
 - [Autoheal](docs/autoheal.md): restart containers whose healthcheck fails.
 - [Terminal UI](docs/tui.md): see stacks and run holo commands on one screen with `holo tui`.
+- [Coding agents](docs/agents.md): let a coding agent change your stacks, with the rules from `holo agent`.
 - [Backup and restore](docs/backup.md): back up a host, check that a backup is intact, and restore it.
 - [Updating holo](docs/updating.md): update holo, its plugins, and its template files.
 - [Upgrade notes](docs/upgrade-notes.md): move an older host or service to the current version.

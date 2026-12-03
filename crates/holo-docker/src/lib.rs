@@ -48,7 +48,7 @@ use tracing::{debug, warn};
 
 pub use crate::interrupt::Interrupted;
 pub use crate::stack::is_dns_label;
-pub use crate::stacks::{StackArgs, run_stack};
+pub use crate::stacks::{StackArgs, run_stack, write_stacks};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 
 use crate::address::Address;

@@ -1,0 +1,24 @@
+[package]
+name = "holo-agent"
+description = "Instructions for coding agents that work with holo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "docker", "agents"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+holo-config.workspace = true
+holo-docker.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

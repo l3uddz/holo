@@ -13,6 +13,7 @@
 - [Caddy](caddy.md)
 - [Autoheal](autoheal.md)
 - [Terminal UI](tui.md)
+- [Coding agents](agents.md)
 - [Backup and restore](backup.md)
 - [Updating holo](updating.md)
 - [Upgrade notes](upgrade-notes.md)
