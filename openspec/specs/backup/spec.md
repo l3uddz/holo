@@ -318,7 +318,7 @@ When a snapshot is available and an app's folder is a mount point, contains a mo
 
 Without a snapshot, holo SHALL stop, archive and restart one app at a time. It SHALL stop running containers with writable binds in the app folder, except those with `holo.backup.stop: "false"`, and their namespace dependents. It SHALL start providers first. Container discovery or stop failures SHALL fail the affected app. holo SHALL try the remaining apps.
 
-If a selected container uses `--rm`, holo SHALL fail the app without stopping its containers. A dry run SHALL return the same error.
+A selected container that uses `--rm` or is paused SHALL fail the app before any stop, also in a dry run.
 
 #### Scenario: Stop and start
 
@@ -349,6 +349,12 @@ If a selected container uses `--rm`, holo SHALL fail the app without stopping it
 - **GIVEN** `job` runs with `--rm` and has a writable bind in `plex`, and another app can be archived
 - **WHEN** holo runs a stop-per-app backup
 - **THEN** holo names `job`, fails `plex` at the `stop` stage without stopping any of its containers, archives the other app, and exits with 1
+
+#### Scenario: Paused container
+
+- **GIVEN** the paused container `worker` has a writable bind in `plex`, and another app can be archived
+- **WHEN** holo runs a stop-per-app backup
+- **THEN** holo names `worker`, says that Docker resumes a paused container to stop it, fails `plex` without stopping any of its containers, archives the other app, and exits with 1
 
 ### Requirement: Resolve bind sources in stop mode
 
