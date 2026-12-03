@@ -387,20 +387,41 @@ impl<'a> Deployment<'a> {
         })
     }
 
-    /// The project folder check of `down`. Without the project name it only
-    /// warns: `docker compose down` then shows Compose's own error.
+    /// The project folder check of `down`. A missing `env_file` fails
+    /// `config` but not `down`, so a failed read is tried again without
+    /// env files. Without the project name it only warns: `docker compose
+    /// down` then shows Compose's own error.
     fn check_project_on_down(&self, before: &Snapshot) -> Result<()> {
-        match self
+        let first = match self
             .inspect(IngressFile::Omit)
             .and_then(|config| compose::project_name(&config))
         {
+            Ok(project) => return self.check_project_keeping(&project, before),
+            Err(err) => interrupt::before_recovery(err)?,
+        };
+        match self.project_without_env_files() {
             Ok(project) => self.check_project_keeping(&project, before),
             Err(err) => {
                 let err = interrupt::before_recovery(err)?;
-                warn!("not checking the folders of the stack's Compose project: {err:#}");
+                debug!("reading the project name without env files failed: {err:#}");
+                warn!("not checking the folders of the stack's Compose project: {first:#}");
                 Ok(())
             }
         }
+    }
+
+    /// The project name as Compose reads it without the services'
+    /// `env_file`s. The output may hold secrets, so it is never shown.
+    fn project_without_env_files(&self) -> Result<String> {
+        let json = compose::command(
+            self.stack,
+            ["config", "--no-env-resolution", "--format", "json"],
+            IngressFile::Omit,
+        )
+        .own_group(self.quiet)
+        .envs(&self.env)
+        .output(self.stack.root())?;
+        compose::project_name(&compose::parse_config(&json)?)
     }
 
     /// The configuration of the stack's services as Compose resolves them,

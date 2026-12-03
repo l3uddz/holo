@@ -719,6 +719,34 @@ fn a_second_folder_of_the_same_project_is_refused() {
 
 #[test]
 #[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn down_refuses_a_second_folder_whose_env_file_is_missing() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+    let (first, second) = (fx.stack_dir("a", "envless"), fx.stack_dir("b", "envless"));
+    Fixture::service(&first, "app", &image, "");
+    // `config` fails on the missing file, but `down` does not.
+    Fixture::service(&second, "app", &image, "    env_file: missing.env\n");
+    fx.add("config.toml", &first);
+    fx.configure("other.toml");
+    fx.add("other.toml", &second);
+    let stack = format!("{}-envless", fx.prefix);
+    fx.up(&stack);
+    let first = container(&stack, "app");
+
+    let out = fx
+        .holo("other.toml")
+        .args(["-v", "docker", "down", &stack])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(!out.status.success(), "{stderr}");
+    expect_line(&stderr, "also use the Compose project");
+    assert!(running(&first), "{stderr}\n{}", state());
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
 fn a_moved_stack_folder_deploys() {
     let fx = Fixture::new();
     fx.publish("app", "1");

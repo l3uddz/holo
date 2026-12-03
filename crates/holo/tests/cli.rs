@@ -117,10 +117,12 @@ esac
 /// `terminate-route-inspection`, it sends SIGTERM before returning that JSON.
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
 /// it lists no containers of the project for the image step, and the
-/// folder listing as [`FAKE_DOCKER`] does.
+/// folder listing as [`FAKE_DOCKER`] does. `--no-env-resolution` prints
+/// `unresolved.json`, or fails without it.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
+  *"config --no-env-resolution --format json"*) cat "$HOLO_TEST_DIR/unresolved.json" || exit 1 ;;
   "context inspect"*) [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   "ps -a -q --no-trunc"*) true ;;
   "ps -a --no-trunc"*)
@@ -1820,7 +1822,36 @@ fn docker_up_and_down_skip_the_folder_check_without_a_project() {
         let log = fx.read("docker.log");
         assert!(!log.contains("ps -a --no-trunc"), "{log}");
         assert!(log.contains(" up -d") && log.contains(" down"), "{log}");
+        assert!(
+            log.contains("config --no-env-resolution --format json"),
+            "{log}"
+        );
     }
+}
+
+#[test]
+fn docker_down_reads_the_project_without_env_files_when_config_fails() {
+    // No `resolved.json`: `config` fails, as with a missing `env_file`.
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("unresolved.json", r#"{"name":"stack","services":{}}"#);
+    fx.other_folder();
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("docker compose -p stack down"));
+    let log = fx.read("docker.log");
+    assert!(log.contains("ps -a --no-trunc"), "{log}");
+    assert!(!log.contains(" down --remove-orphans"), "{log}");
+    assert!(!fx.path("stack/.compose.auto.yml").exists());
+
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("unresolved.json", r#"{"name":"stack","services":{}}"#);
+    let output = fx.holo().args(["docker", "down"]).output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(!stderr.contains("not checking the folders"), "{stderr}");
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
 }
 
 #[test]
