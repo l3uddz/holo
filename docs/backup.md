@@ -639,6 +639,11 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   Later runs finish every folder that still has it. holo
   never deletes an incomplete upload. A later upload of the same local run
   completes it. Otherwise remove it with `rclone purge`.
+- If an upload fails on every try with `md5 differ` or `hashes differ`,
+  the remote run folder holds an archive with the right size and time but
+  other bytes, and rclone does not copy it again. Remove that folder with
+  `rclone purge <backup_remote>/<host>/<run>`, then run
+  `holo backup upload`.
 - If `holo backup schedule` says that holo did not write a unit file,
   another tool owns `holo-backup.service` or `holo-backup.timer`. Move that
   file away. Then set the schedule again.
