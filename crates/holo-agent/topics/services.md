@@ -30,7 +30,8 @@ Follow the next steps that holo prints.
 
 ## Conventions in compose.yml
 
-- Run as the host user: `user: "${HOLO_UID}:${HOLO_GID}"`.
+- Run as the host user:
+  `user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"`.
 - Set the time zone: `TZ=${HOLO_TIMEZONE}`.
 - Keep app data in a bind mount from `${HOLO_DATA_DIR}/<name>`, also for
   helper containers, such as `${HOLO_DATA_DIR}/<name>/db`. Backups cover only

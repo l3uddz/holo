@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
+use crate::scaffold;
+
 /// The host facts the checks compare a service with.
 pub(crate) struct Host {
     pub(crate) data_dir: PathBuf,
@@ -80,8 +82,9 @@ fn user(name: &str, service: &Value) -> Option<String> {
     (!set).then(|| {
         format!(
             "service {name} sets no `user:`, so it runs as the image's user, often root; \
-             add `user: \"${{HOLO_UID}}:${{HOLO_GID}}\"`, or the label \
-             `holo.check.user: \"false\"` when the image must start as root"
+             add `user: \"{}\"`, or the label `holo.check.user: \"false\"` when the \
+             image must start as root",
+            scaffold::USER
         )
     })
 }
@@ -359,6 +362,20 @@ mod tests {
         assert!(
             helper[0].contains("keep the data under `${HOLO_DATA_DIR}/<service folder>`"),
             "{helper:?}"
+        );
+    }
+
+    #[test]
+    fn the_user_advice_fails_without_the_preferences() {
+        let found = warnings(&json!({"services": {"web": {}}}), &json!({}));
+        assert_eq!(
+            found,
+            [
+                "service web sets no `user:`, so it runs as the image's user, often root; \
+                 add `user: \"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run \
+                 holo config set gid <gid>}\"`, or the label `holo.check.user: \"false\"` \
+                 when the image must start as root"
+            ]
         );
     }
 }

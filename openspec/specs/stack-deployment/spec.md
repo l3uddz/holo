@@ -867,7 +867,7 @@ After it reads the resolved configuration, `holo docker config` and `up` SHALL w
 
 - **GIVEN** a service `web` whose Compose file sets no `user:`
 - **WHEN** the user runs `holo docker config`
-- **THEN** holo warns that service web sets no `user:`, names `user: "${HOLO_UID}:${HOLO_GID}"` and the label `holo.check.user: "false"`, and logs `configuration is valid`
+- **THEN** holo warns that service web sets no `user:`, names `user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"`, the form that `holo docker new --image` writes, and the label `holo.check.user: "false"`, and logs `configuration is valid`
 
 #### Scenario: Secret written as a literal
 

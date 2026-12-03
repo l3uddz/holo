@@ -234,6 +234,11 @@ fn is_digest(digest: &str) -> bool {
         .is_some_and(|(algorithm, hex)| !algorithm.is_empty() && !hex.is_empty())
 }
 
+/// The `user:` value that runs a service as the host user. It fails with
+/// the way out when `uid` or `gid` is not set, instead of resolving to `:`.
+pub(crate) const USER: &str =
+    "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}";
+
 /// Every value is quoted, so names such as `123` or `true` stay strings.
 fn render(name: &str, image: &str, ingress: Option<Ingress>) -> String {
     let labels = ingress.map_or_default(ingress_labels);
@@ -256,7 +261,7 @@ services:
     hostname: {hostname}
     restart: unless-stopped
 {labels}    # Runs as the user from `holo config set uid <uid>` and `gid <gid>`.
-    user: "${{HOLO_UID:?run holo config set uid <uid>}}:${{HOLO_GID:?run holo config set gid <gid>}}"
+    user: "{USER}"
     environment:
       - TZ=${{HOLO_TIMEZONE:-UTC}}
     volumes:

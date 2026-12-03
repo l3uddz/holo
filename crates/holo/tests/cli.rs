@@ -6368,6 +6368,10 @@ fn docker_config_warns_about_services_that_break_conventions() {
     assert!(!stderr.contains("tok-s3cret"), "{stderr}");
     assert!(!stderr.contains("pw-s3cret"), "{stderr}");
     assert!(stderr.contains("`holo env set DB_PASSWORD`"), "{stderr}");
+    assert!(
+        stderr.contains("add `user: \"${HOLO_UID:?run holo config set uid <uid>}:"),
+        "{stderr}"
+    );
     assert!(stderr.ends_with("✓ configuration is valid\n"), "{stderr}");
 }
 
