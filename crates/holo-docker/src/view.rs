@@ -1,6 +1,6 @@
 //! The backup planner's projection of registered stacks and resolved Compose services.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -70,6 +70,22 @@ pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
             enabled: service.is_enabled(),
         })
         .collect())
+}
+
+/// The service names of a stack copy that a restore unpacked: those of
+/// [`backup_services`], and entries whose link misses its target in the
+/// copy, such as a `compose.yml` linked to a file outside the stack.
+///
+/// # Errors
+///
+/// Returns an error if the stack copy or its services cannot be read.
+pub fn staged_services(root: &Path) -> Result<BTreeSet<String>> {
+    let mut names: BTreeSet<String> = backup_services(root)?
+        .into_iter()
+        .map(|service| service.name)
+        .collect();
+    names.extend(Stack::open(root)?.linked_services()?);
+    Ok(names)
 }
 
 /// Resolves each registered stack quietly, without changing its generated

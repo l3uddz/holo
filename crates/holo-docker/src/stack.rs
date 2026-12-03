@@ -152,6 +152,35 @@ impl Stack {
         Ok(None)
     }
 
+    /// The names of visible root entries that are, or whose `compose.yml`
+    /// is, a link to a missing target. In a copy of a stack, such as one a
+    /// restore unpacked, a relative link that points outside the stack
+    /// misses its target although the stack has that service.
+    pub(crate) fn linked_services(&self) -> Result<Vec<String>> {
+        let read_error = || format!("failed to read {}", self.root.display());
+        let mut names = Vec::new();
+        for entry in fs::read_dir(&self.root).with_context(read_error)? {
+            let entry = entry.with_context(read_error)?;
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if is_skipped(&name) {
+                continue;
+            }
+            let path = entry.path();
+            let kind = entry
+                .file_type()
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if (kind.is_symlink() && !Lookup::Strict.exists(&path)?)
+                || is_dangling_link(&path.join(SERVICE_FILE))?
+            {
+                names.push(name);
+            }
+        }
+        names.sort();
+        Ok(names)
+    }
+
     fn services_with(&self, lookup: Lookup) -> Result<Vec<Service>> {
         let read_error = || format!("failed to read {}", self.root.display());
         let mut services = Vec::new();
@@ -363,6 +392,24 @@ fn set_marker(marker: &Path, enabled: bool) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_services_are_entries_whose_link_misses_its_target() {
+        let root = TempDir::new().unwrap();
+        let dir = root.path();
+        fs::create_dir(dir.join("beta")).unwrap();
+        std::os::unix::fs::symlink("../../shared/beta.yml", dir.join("beta/compose.yml")).unwrap();
+        std::os::unix::fs::symlink("../missing", dir.join("gamma")).unwrap();
+        fs::create_dir(dir.join("delta")).unwrap();
+        fs::write(dir.join("delta/compose.yml"), "services: {}\n").unwrap();
+        std::os::unix::fs::symlink("missing.yml", dir.join("delta/compose.local.yml")).unwrap();
+        std::os::unix::fs::symlink("missing", dir.join(".hidden")).unwrap();
+        std::os::unix::fs::symlink("delta", dir.join("epsilon")).unwrap();
+        let stack = Stack {
+            root: dir.to_path_buf(),
+        };
+        assert_eq!(stack.linked_services().unwrap(), ["beta", "gamma"]);
+    }
     use tempfile::TempDir;
 
     fn stack(services: &[&str]) -> TempDir {

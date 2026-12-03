@@ -540,11 +540,7 @@ fn plan_stacks(
         let target = stacks
             .get(&stack.name)
             .context("stack destination missing")?;
-        services.extend(
-            holo_docker::view::backup_services(&staged)?
-                .into_iter()
-                .map(|service| service.name),
-        );
+        services.extend(holo_docker::view::staged_services(&staged)?);
         let target_real = target.canonicalize().unwrap_or_else(|_| target.clone());
         let skipped = input
             .skipped
