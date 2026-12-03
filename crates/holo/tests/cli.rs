@@ -584,6 +584,22 @@ fn help_lists_tui() {
 }
 
 #[test]
+fn stack_enable_and_disable_refuse_a_folder_that_is_no_stack() {
+    let fx = Fixture::unregistered();
+    fs::create_dir_all(fx.path("media")).unwrap();
+    fx.register("media");
+    for command in ["disable", "enable"] {
+        fx.holo()
+            .args(["stack", command, "media"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("is not a stack"))
+            .stderr(predicate::str::contains("holo stack rm media"));
+    }
+    assert!(!fx.path("media/.disabled").exists());
+}
+
+#[test]
 fn stack_disable_long_help_names_the_infra_effect() {
     let fx = Fixture::new();
     let note = "Disabling `infra` also keeps `holo docker up` from starting or";

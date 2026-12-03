@@ -221,6 +221,10 @@ If the stack still has `core/` or `app/` folders from an older holo, see
 
 - If `holo docker up <name>` says that the stack is disabled, run
   `holo stack enable <name>` first.
+- If `holo stack enable` or `disable` says that a stack `is not a stack`,
+  its folder has no service, no `compose.yml` and no `.holo-stack`. If the
+  stack is on another filesystem, mount it. Otherwise run
+  `holo stack rm <name>`.
 - If holo refuses a stack with a `core` or `app` folder, the stack uses the
   layout of an older holo. See
   [Upgrade notes](upgrade-notes.md#move-to-the-flat-layout-and-the-infra-stack).
