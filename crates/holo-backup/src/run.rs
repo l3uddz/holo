@@ -441,7 +441,10 @@ impl Backup<'_> {
                         .interrupt
                         .check()
                         .and_then(|()| job.archive(helper, &self.run.partial, workers(1)));
-                    guard.start()?;
+                    if let Err(err) = guard.start() {
+                        manifest.archives.push(restart_failed(job, &err));
+                        return Err(err);
+                    }
                     let archive = result?;
                     job.report(&archive);
                     archive
@@ -449,6 +452,7 @@ impl Backup<'_> {
                 // The guard restarted what it stopped. If that failed, its
                 // journal remains, and the run must end as it does above.
                 Err(err) if stops::pending(self.config) => {
+                    manifest.archives.push(restart_failed(job, &err));
                     return Err(err)
                         .context("containers stopped for this app could not all be started again");
                 }
@@ -941,6 +945,16 @@ fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error
     }
     record_failure(name, archive, &err);
     Ok(())
+}
+
+/// The record of an app whose containers could not all be started again.
+/// It lives only in memory, for the notification: the run ends unpublished.
+fn restart_failed(job: &Job<'_>, err: &anyhow::Error) -> Archive {
+    let mut archive = job.record();
+    archive.status = Status::Failed;
+    archive.error = Some(format!("{err:#}"));
+    archive.failure_stage = Some("restart");
+    archive
 }
 
 fn record_failure(name: &str, archive: &mut Archive, err: &anyhow::Error) {

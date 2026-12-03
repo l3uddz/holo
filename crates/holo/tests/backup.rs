@@ -5957,6 +5957,27 @@ mod notifications {
     }
 
     #[test]
+    fn scheduled_backup_names_the_app_whose_containers_could_not_start_again() {
+        for (stop_fail, start_fail) in [("", "aa"), ("aa", "bb")] {
+            let fx = stop_fixture();
+            credentials(&fx);
+            let server = Server::accepting();
+            scheduled(&mut fx.create(), &server)
+                .env("FAKE_STOP_FAIL", stop_fail)
+                .env("FAKE_START_FAIL", start_fail)
+                .assert()
+                .code(1);
+            let end = backup_result(&server.received(2), "failed", "1");
+            let named = end.contains("\n<b>Failed</b> alpha (restart)")
+                && !end.contains("• alpha")
+                && !end.contains("test start failure");
+            assert!(named, "{end}");
+            let journal = fs::read_to_string(fx.path("config/backup-stopped")).unwrap();
+            assert!(journal.contains(&format!("\"{start_fail}\"")), "{journal}");
+        }
+    }
+
+    #[test]
     fn scheduled_backup_sends_one_skip_with_the_space_margin() {
         let fx = stop_fixture();
         credentials(&fx);
