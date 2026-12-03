@@ -349,11 +349,24 @@ Like other `holo env` variables, the credentials sit in `env.toml`, go into
 the configuration archive, and reach stacks and plugins. Manual backups
 send no messages.
 
-The start message names the host, the run, and the apps. The end message
-shows the result, duration, archive sizes, and any app failures. It also
-reports this run's upload, older runs still waiting for upload, the number
-of runs removed, and the free space in `backup_dir`. An interrupted run
-reports whether holo saved it. If `backup_min_free` skips a scheduled run,
+The start message names the host, the run time, and the apps. The end
+message gives one fact per line, each with a bold label:
+
+```text
+Run 2026-12-03 06:00 UTC, took 21s
+Apps 2, 77.0 MiB
+• app1 77.0 MiB
+• app2 3.0 KiB
+Remote uploaded
+Cleanup removed 1 local run
+Free in backup_dir 59.2 GiB
+```
+
+The title shows the result, such as `Backup finished on <host>`. The apps
+come largest first. A `Failed` line lists any app failures. The `Remote`
+line also counts older runs still waiting for upload. The `Cleanup` line
+appears only when holo removed runs. An interrupted run reports whether
+holo saved it. If `backup_min_free` skips a scheduled run,
 Pushover shows `skipped` and lists the free space and the minimum. When
 holo has an estimate, it also lists the estimated run size and the space
 left after the run. `holo backup schedule show` reports the run as `failed`.
