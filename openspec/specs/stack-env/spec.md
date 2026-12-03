@@ -75,6 +75,11 @@ A name SHALL start with an uppercase letter or `_` and hold only uppercase lette
 - **WHEN** the user runs `holo env set TUNNEL_TOKEN abc 123xyz`
 - **THEN** holo fails with an error that says to quote a value that holds spaces, shows neither word, and stores nothing
 
+#### Scenario: Value that looks like an option with a value
+
+- **WHEN** the user runs `holo env set TUNNEL_TOKEN --verbose=abc123xyz`
+- **THEN** holo fails with exit code 2 and an error that says to put such a value after `--`, shows no `abc123xyz`, and stores nothing
+
 ### Requirement: Read and remove a variable
 
 `holo env get NAME` SHALL print the effective value in full on stdout. It SHALL fail when the variable has no value. `holo env unset NAME` SHALL remove a stored variable and log it, and SHALL log that the variable was not stored when it was missing.
