@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use holo_config::{Config, dangling_link_error};
 use serde_json::Value;
 
@@ -56,12 +56,7 @@ pub struct Bind {
 ///
 /// Returns an error if the stack or its services cannot be read.
 pub fn backup_services(root: &Path) -> Result<Vec<ServiceView>> {
-    let services = Stack::open(root)?.services_strictly().with_context(|| {
-        format!(
-            "cannot check the services of stack folder {}; make every folder in it readable for holo, or move the folder out of the stack",
-            root.display()
-        )
-    })?;
+    let services = Stack::open(root)?.services_checked()?;
     Ok(services
         .iter()
         .map(|service| ServiceView {

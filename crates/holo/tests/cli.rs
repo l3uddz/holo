@@ -1896,6 +1896,50 @@ fn docker_up_keeps_the_stacks_own_gone_and_unlabelled_containers() {
     assert_eq!(fx.read("docker.log").matches(PROJECT_PS).count(), 2);
 }
 
+/// Checks that a command failed because holo cannot check a folder of the
+/// stack in `root`.
+fn assert_cannot_check(output: &std::process::Output, root: &Path) {
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let message = format!(
+        "cannot check the services of stack folder {}; make every folder in it \
+         readable for holo, or move the folder out of the stack",
+        root.display()
+    );
+    assert!(stderr.contains(&message), "{stderr}");
+    assert!(stderr.contains("cannot read"), "{stderr}");
+}
+
+#[test]
+fn docker_up_and_config_refuse_a_service_folder_holo_cannot_enter() {
+    let fx = Fixture::new();
+    fx.holo().args(["docker", "up"]).assert().success();
+    let auto = fx.read("stack/.compose.auto.yml");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    let redis = fx.path("stack/redis");
+    fs::set_permissions(&redis, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::read_dir(&redis).is_ok() {
+        // Root enters every folder.
+        fs::set_permissions(&redis, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let outputs =
+        ["config", "up"].map(|command| fx.holo().args(["docker", command]).output().unwrap());
+    let auto_after = fx.read("stack/.compose.auto.yml");
+    let log = fs::read_to_string(fx.path("docker.log")).unwrap_or_default();
+    let down = fx.holo().args(["docker", "down"]).output().unwrap();
+    fs::set_permissions(&redis, fs::Permissions::from_mode(0o755)).unwrap();
+    for output in outputs {
+        assert_cannot_check(&output, &fx.path("stack"));
+    }
+    // Only the read-only context lookup runs, no Compose command.
+    assert!(!log.contains("compose"), "{log}");
+    assert_eq!(auto_after, auto);
+    assert!(!fx.path("stack/.compose.auto.next.yml").exists());
+    assert!(down.status.success());
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
+}
+
 #[test]
 fn docker_up_and_down_fail_when_the_folder_listing_fails() {
     let fx = Fixture::new();

@@ -47,7 +47,9 @@ Without flags, `holo docker override <service>` opens it in `$VISUAL` or
 `$EDITOR`, which an agent cannot use.
 
 - `!reset` removes a field: `labels: !reset {}`, `ports: !reset []`.
-- `!override` replaces a field instead of merging it.
+- `!override` replaces a field instead of merging it. It needs Docker
+  Compose v2.24.4 or later; an older Compose merges the field without an
+  error. Check with `docker compose version`.
 - Then run `holo docker config <stack>` and fix every warning.
 
 holo refuses flag edits on files with list-style labels, `!reset`, `<<:`
