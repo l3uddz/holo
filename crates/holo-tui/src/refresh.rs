@@ -32,7 +32,9 @@ pub(crate) struct BackupFacts {
 
 impl Refresh {
     pub(crate) fn start() -> Result<Self> {
-        let (send, views) = mpsc::channel();
+        // One pending snapshot at most: while the terminal belongs to
+        // another command, the loop reads none, and the worker waits.
+        let (send, views) = mpsc::sync_channel(1);
         let (request, wake) = mpsc::sync_channel(1);
         let show_backups = Arc::new(AtomicBool::new(false));
         let watching_backups = Arc::clone(&show_backups);
@@ -40,14 +42,9 @@ impl Refresh {
             .name("holo-tui-refresh".into())
             .spawn(move || {
                 let _quiet = set_default(NoSubscriber::default());
-                loop {
-                    let view = snapshot(&watching_backups).map_err(|err| format!("{err:#}"));
-                    if send.send(view).is_err()
-                        || wake.recv_timeout(INTERVAL) == Err(RecvTimeoutError::Disconnected)
-                    {
-                        break;
-                    }
-                }
+                poll(&send, &wake, INTERVAL, || {
+                    snapshot(&watching_backups).map_err(|err| format!("{err:#}"))
+                });
             })
             .context("failed to start the stack refresh thread")?;
         Ok(Self {
@@ -68,6 +65,23 @@ impl Refresh {
     }
 }
 
+/// Sends `make()` every `interval`, or sooner on a `wake`, until either
+/// channel closes. A full `send` blocks, so nothing piles up.
+fn poll<T>(
+    send: &SyncSender<T>,
+    wake: &Receiver<()>,
+    interval: Duration,
+    mut make: impl FnMut() -> T,
+) {
+    loop {
+        if send.send(make()).is_err()
+            || wake.recv_timeout(interval) == Err(RecvTimeoutError::Disconnected)
+        {
+            break;
+        }
+    }
+}
+
 fn snapshot(show_backups: &AtomicBool) -> Result<Snapshot> {
     let config = Config::load()?;
     let stacks = overview(&config);
@@ -77,4 +91,33 @@ fn snapshot(show_backups: &AtomicBool) -> Result<Snapshot> {
         schedule: schedule().map_err(|err| format!("{err:#}")),
     });
     Ok(Snapshot { stacks, backups })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use super::*;
+
+    #[test]
+    fn polling_waits_while_nothing_reads_and_stops_when_the_reader_goes() {
+        let (send, views) = mpsc::sync_channel(1);
+        let (_request, wake) = mpsc::sync_channel::<()>(1);
+        let made = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&made);
+        let worker = thread::spawn(move || {
+            poll(&send, &wake, Duration::from_millis(1), || {
+                counter.fetch_add(1, Ordering::Relaxed)
+            });
+        });
+        thread::sleep(Duration::from_millis(50));
+        // One snapshot waits in the channel and one blocks in `send`.
+        assert!(made.load(Ordering::Relaxed) <= 2);
+        views.recv().unwrap();
+        views.recv().unwrap();
+        views.recv().unwrap();
+        assert!(made.load(Ordering::Relaxed) >= 3);
+        drop(views);
+        worker.join().unwrap();
+    }
 }
