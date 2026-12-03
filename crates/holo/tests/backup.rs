@@ -5588,24 +5588,39 @@ fn whole_restore_after_data_loss_keeps_matching_host_files() {
 
 #[test]
 fn whole_restore_keeps_a_compose_link_to_a_file_outside_the_stack() {
-    let fx = Fixture::new();
-    fx.app("alpha");
-    fx.write("shared/beta.yml", "services: {}\n");
-    fs::create_dir(fx.path("stack/beta")).unwrap();
-    let link = fx.path("stack/beta/compose.yml");
-    let target = Path::new("../../shared/beta.yml");
-    std::os::unix::fs::symlink(target, &link).unwrap();
-    fx.create().assert().success();
-    fs::remove_dir_all(fx.path("stack")).unwrap();
-    fs::remove_dir_all(fx.path("data")).unwrap();
+    // On the same host the link's target stays; on a new host it is gone.
+    for lost_host in [false, true] {
+        let fx = Fixture::new();
+        fx.app("alpha");
+        fx.app("beta");
+        fx.write("shared/beta.yml", "services: {}\n");
+        let link = fx.path("stack/beta/compose.yml");
+        fs::remove_file(&link).unwrap();
+        let target = Path::new("../../shared/beta.yml");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        fx.create().assert().success();
+        fs::remove_dir_all(fx.path("stack")).unwrap();
+        fs::remove_dir_all(fx.path("data")).unwrap();
+        if lost_host {
+            fs::remove_dir_all(fx.path("shared")).unwrap();
+        }
 
-    restore(&fx).assert().success();
+        fx.holo()
+            .args(["restore", "latest", "--dry-run"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("beta"));
+        restore(&fx).assert().success();
 
-    assert_eq!(fs::read_link(&link).unwrap(), target);
-    assert_eq!(
-        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
-        "app data\n"
-    );
+        assert_eq!(fs::read_link(&link).unwrap(), target);
+        for app in ["alpha", "beta"] {
+            assert_eq!(
+                fs::read_to_string(fx.path(&format!("data/{app}/data"))).unwrap(),
+                "app data\n",
+                "{app}, lost host: {lost_host}"
+            );
+        }
+    }
 }
 
 #[test]

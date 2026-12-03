@@ -85,6 +85,12 @@ Before applying a plan, holo SHALL check hashes and free space. Selected apps SH
 - **WHEN** the user runs `holo restore latest nope`
 - **THEN** holo fails, names `nope`, and changes nothing
 
+#### Scenario: Service whose compose.yml links outside the stack
+
+- **GIVEN** the run holds the stack folder `beta` whose `compose.yml` is the relative link `../../shared/beta.yml`, and app data for `beta`
+- **WHEN** the user runs `holo restore latest` on a new host without `shared/`
+- **THEN** holo restores the link and the app data of `beta`
+
 ### Requirement: App destinations and registered stacks
 
 When planning a restore, holo SHALL compare the real path of each selected app destination with the real paths of the stacks in the current and the restored configuration. It SHALL refuse a destination that equals, is inside, or contains a stack folder, even in a dry run. On overlap, holo SHALL name the app, the stack, and both paths, and tell the user to set `data_dir` outside the stacks and move the app data there. It SHALL exit with 1 before it stops a container or changes any file.
