@@ -18,6 +18,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 clap-verbosity-flag.workspace = true
+holo-agent.workspace = true
 holo-backup.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true

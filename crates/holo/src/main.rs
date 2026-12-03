@@ -33,6 +33,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Print instructions for coding agents that work with holo
+    Agent(holo_agent::AgentArgs),
+
     /// Back up host preferences, stacks and app data
     Backup(holo_backup::BackupArgs),
 
@@ -136,6 +139,9 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
     let config = Config::load()?;
     let success = |()| ExitCode::SUCCESS;
     match command {
+        Command::Agent(args) => {
+            holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")).map(success)
+        }
         Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::Helper(_) => Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config).map(success),
@@ -171,6 +177,63 @@ fn builtins() -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use clap::Parser as _;
+
+    /// The inline code spans outside fenced blocks of a Markdown text.
+    fn code_spans(text: &str) -> Vec<&str> {
+        let mut fenced = false;
+        let mut spans = Vec::new();
+        for line in text.lines() {
+            if line.trim_start().starts_with("```") {
+                fenced = !fenced;
+            } else if !fenced {
+                spans.extend(line.split('`').skip(1).step_by(2));
+            }
+        }
+        spans
+    }
+
+    /// Fills each `<placeholder>` of a command with a value the CLI takes.
+    fn fill(word: &str) -> String {
+        let mut filled = String::new();
+        let mut rest = word;
+        while let Some((before, after)) = rest.split_once('<') {
+            let (name, tail) = after.split_once('>').unwrap();
+            filled.push_str(before);
+            filled.push_str(match name {
+                "key" => "data_dir",
+                "topic" => "services",
+                "template" => "caddy",
+                other => other,
+            });
+            rest = tail;
+        }
+        filled.push_str(rest);
+        filled
+    }
+
+    #[test]
+    fn every_holo_command_in_the_agent_texts_parses() {
+        let commands = holo_agent::texts()
+            .flat_map(code_spans)
+            .filter(|span| span.starts_with("holo "))
+            .collect::<Vec<_>>();
+        assert!(commands.len() > 20, "{commands:?}");
+        for command in commands {
+            let args = command.split_whitespace().map(fill);
+            match super::Cli::try_parse_from(args) {
+                Ok(cli) => assert!(
+                    !matches!(cli.command, super::Command::External(_)),
+                    "`{command}` names no built-in command"
+                ),
+                Err(err) => assert!(
+                    matches!(err.kind(), clap::error::ErrorKind::DisplayHelp),
+                    "`{command}` does not parse: {err}"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn palette_covers_the_cli() {
         let errors = holo_tui::check(&super::command_tree());

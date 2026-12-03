@@ -597,6 +597,7 @@ dependencies = [
  "clap",
  "clap-verbosity-flag",
  "flate2",
+ "holo-agent",
  "holo-backup",
  "holo-config",
  "holo-docker",
@@ -612,6 +613,17 @@ dependencies = [
  "tempfile",
  "tracing",
  "zstd",
+]
+
+[[package]]
+name = "holo-agent"
+version = "0.18.16"
+dependencies = [
+ "anyhow",
+ "clap",
+ "holo-config",
+ "holo-docker",
+ "tempfile",
 ]
 
 [[package]]

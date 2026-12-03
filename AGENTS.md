@@ -74,6 +74,10 @@ Cargo workspace; run commands from the repository root.
   `table.rs` adds the age after each run name and aligns the run lists.
   `schedule.rs` writes, removes and shows the systemd user timer.
   `notify.rs` sends scheduled backup summaries and test messages to Pushover.
+- `crates/holo-agent`: `holo agent`, the instructions for coding agents.
+  `topics/` holds the overview and each topic as Markdown, built into the
+  binary. A test in `crates/holo/src/main.rs` parses every `holo …` command
+  in them. Update a topic in the same branch as the behaviour it describes.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros. `progress.rs` draws the progress line for long steps and writes
@@ -114,7 +118,8 @@ Cargo workspace; run commands from the repository root.
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
-  `backup-schedule`, `restore`, `terminal-ui` and `btrfs-status`.
+  `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status` and
+  `agent-guide`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
