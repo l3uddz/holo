@@ -4994,8 +4994,19 @@ fn env_list_marks_a_variable_the_environment_overrides() {
 #[test]
 fn env_rejects_invalid_names_and_values_without_echoing_them() {
     let fx = Fixture::new();
-    let cases: [(&[&str], &str); 4] = [
+    let cases: [(&[&str], &str); 7] = [
         (&["env", "set", "tunnel_token", "x"], "uppercase letter"),
+        // A second value, as from an unquoted value with a space.
+        (
+            &["env", "set", "TUNNEL_TOKEN", "first", "s3cr3t-word"],
+            "takes one value",
+        ),
+        (
+            &["env", "set", "TUNNEL_TOKEN", "x", "--s3cr3t-word"],
+            "takes one value",
+        ),
+        // A misplaced value that looks like an option lands in the name.
+        (&["env", "set", "--s3cr3t-value"], "uppercase letter"),
         (
             &["env", "set", "HOLO_DATA_DIR", "/srv"],
             "use `holo config`",
@@ -5026,6 +5037,23 @@ fn env_rejects_invalid_names_and_values_without_echoing_them() {
         .stderr(predicate::str::contains("NUL"))
         .stderr(predicate::str::contains("s3cr3t").not());
     assert!(!fx.path("env.toml").exists());
+}
+
+#[test]
+fn env_set_stores_a_value_that_starts_with_a_dash() {
+    let fx = Fixture::new();
+    for value in ["--example-value", "-abc"] {
+        fx.holo()
+            .args(["env", "set", "TUNNEL_TOKEN", value])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(value).not());
+        fx.holo()
+            .args(["env", "get", "TUNNEL_TOKEN"])
+            .assert()
+            .success()
+            .stdout(format!("{value}\n"));
+    }
 }
 
 #[test]

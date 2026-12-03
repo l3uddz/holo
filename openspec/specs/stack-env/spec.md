@@ -52,7 +52,7 @@ A name SHALL start with an uppercase letter or `_` and hold only uppercase lette
 
 ### Requirement: Store a variable
 
-`holo env set NAME VALUE` SHALL store the value. Without `VALUE`, holo SHALL ask for it without echoing when stdin is a terminal, and fail with a hint to use stdin when it cannot; otherwise it SHALL read all of stdin and drop one trailing line break. holo SHALL refuse an empty value or one with a NUL character. It SHALL log `stored NAME in <path>` and never the value.
+`holo env set NAME VALUE` SHALL store the value. Without `VALUE`, holo SHALL ask for it without echoing when stdin is a terminal, and fail with a hint to use stdin when it cannot; otherwise it SHALL read all of stdin and drop one trailing line break. holo SHALL refuse an empty value, one with a NUL character, or a second value, and no error SHALL repeat an argument. It SHALL log `stored NAME in <path>` and never the value.
 
 #### Scenario: Value from stdin
 
@@ -64,6 +64,16 @@ A name SHALL start with an uppercase letter or `_` and hold only uppercase lette
 
 - **WHEN** the user runs `holo env set TUNNEL_TOKEN ""`
 - **THEN** holo fails with an error that says to use `holo env unset` instead
+
+#### Scenario: Value that starts with a dash
+
+- **WHEN** the user runs `holo env set TUNNEL_TOKEN --abc123xyz`
+- **THEN** `holo env get TUNNEL_TOKEN` prints `--abc123xyz`
+
+#### Scenario: Second value
+
+- **WHEN** the user runs `holo env set TUNNEL_TOKEN abc 123xyz`
+- **THEN** holo fails with an error that says to quote a value that holds spaces, shows neither word, and stores nothing
 
 ### Requirement: Read and remove a variable
 
