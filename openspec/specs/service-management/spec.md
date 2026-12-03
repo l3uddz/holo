@@ -732,6 +732,12 @@ An edit flag SHALL refuse a file it cannot edit line by line, and write nothing.
 - **WHEN** the user runs `holo docker override web --unset-label a`
 - **THEN** holo fails the same way, and the file is unchanged
 
+#### Scenario: Scalar after a block scalar in a list item
+
+- **GIVEN** another service in `compose.local.yml` holds a list item `- command: |-`, then the item's `environment` with `TOKEN: |` and the indented line `demo` at the end of the file, with no line end after it
+- **WHEN** the user runs `holo docker override web --label b=2`
+- **THEN** holo fails with an error that names the file and the last line, never shows `demo`, and the file is unchanged
+
 ### Requirement: Check after an edit flag
 
 After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `.compose.auto*.yml` match the file as it is, and fail.

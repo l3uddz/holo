@@ -202,8 +202,8 @@ impl<'a> Doc<'a> {
             return Err(refuse(0, "a byte order mark"));
         }
         let lines: Vec<Line<'a>> = text.split_inclusive('\n').map(split_end).collect();
-        // The indentation, line and chomping of the line that opened the
-        // block scalar whose body the scan is in. Its body is text, so it
+        // The column of the key or item that opened the block scalar whose
+        // body the scan is in, with that line and the chomping. Its body is text, so it
         // is not checked.
         let mut scalar: Option<(usize, usize, Chomp)> = None;
         let mut scalar_ends = Vec::new();
@@ -232,7 +232,7 @@ impl<'a> Doc<'a> {
                         "a block scalar that keeps its trailing lines",
                     ));
                 }
-                Some(chomp) => scalar = Some((indent, index, chomp)),
+                Some(chomp) => scalar = Some((indent + scalar_parent(body), index, chomp)),
                 None => {}
             }
         }
@@ -653,6 +653,23 @@ fn block_scalar(body: &str) -> Option<Chomp> {
             Chomp::Clip
         }
     })
+}
+
+/// Where, in a line without its indentation, the node that holds a block
+/// scalar starts: the key after any sequence items, else the last item's
+/// `-`. The scalar's body is the lines deeper than that column, so the next
+/// key of a list item ends it.
+fn scalar_parent(body: &str) -> usize {
+    let mut value = body;
+    let mut parent = 0;
+    while is_item(value) {
+        parent = body.len() - value.len();
+        value = value[1..].trim_start_matches(BLANK);
+    }
+    if split_key(value).is_some() {
+        parent = body.len() - value.len();
+    }
+    parent
 }
 
 /// A problem of a content line in a service's block.
@@ -1395,6 +1412,50 @@ mod tests {
             refused(after_comment),
             refuse(1, "an indented top-level key")
         );
+    }
+
+    #[test]
+    fn ends_a_list_item_scalar_at_its_key() {
+        for (body, parent) in [
+            ("key: |", 0),
+            ("- |", 0),
+            ("- - |", 2),
+            ("- key: |", 2),
+            ("- - key: |", 4),
+        ] {
+            assert_eq!(scalar_parent(body), parent, "{body}");
+        }
+        let hook = "services:\n  db:\n    post_start:\n      - command: |-\n          echo hi\n        environment:\n          TOKEN: |\n            demo";
+        assert_eq!(
+            apply(hook, "web", &[label("a", "b")]).unwrap_err(),
+            refuse(7, OPEN_END)
+        );
+        assert!(apply(&format!("{hook}\n"), "web", &[label("a", "b")]).is_ok());
+        let keep = "services:\n  db:\n    post_start:\n      - command: |-\n          echo hi\n        user: |+\n          x\n  web:\n    image: \"x\"\n";
+        assert_eq!(
+            refused(keep),
+            refuse(5, "a block scalar that keeps its trailing lines")
+        );
+        let quote = "services:\n  db:\n    post_start:\n      - command: |-\n          echo hi\n        user: 'x\n          y'\n  web:\n    image: \"x\"\n";
+        assert_eq!(refused(quote), refuse(5, OPEN_QUOTE));
+        // Scalars of nested items and their bodies stay text.
+        let items =
+            "services:\n  db:\n    command:\n      - - |\n          'x\n  web:\n    image: \"x\"\n";
+        assert!(apply(items, "web", &[label("a", "b")]).is_ok());
+    }
+
+    #[test]
+    fn a_comment_joins_a_list_item_scalar_only_deeper_than_its_key() {
+        // A comment deeper than the item's key would join the scalar; one
+        // between the `-` and the key would not.
+        let unset = |comment: &str| {
+            let text = format!(
+                "services:\n  web:\n    post_start:\n      - command: |-\n          echo hi\n    labels:\n{comment}\n      a: \"1\"\n"
+            );
+            apply(&text, "web", &[unset_label("a")]).map(|_| ())
+        };
+        assert_eq!(unset("         # deeper"), Err(refuse(6, EXPOSED)));
+        assert_eq!(unset("       # between"), Ok(()));
     }
 
     #[test]
