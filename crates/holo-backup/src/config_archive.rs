@@ -740,13 +740,14 @@ fn same_content(
 ) -> Result<bool> {
     if source.is_dir() && (meta.is_dir() || (meta.is_symlink() && target.is_dir())) {
         let mut skipped = skipped.clone();
-        let target = fingerprint(&target.canonicalize()?, &mut skipped)?;
-        let source = fingerprint(source, &mut skipped)?;
-        let compare = |path: &Path| !is_skipped(path, &skipped);
+        let source = fingerprint(source, &mut skipped, None)?;
+        let target = fingerprint(&target.canonicalize()?, &mut skipped, Some(&source))?;
         return Ok(source
             .iter()
-            .filter(|(path, _)| compare(path))
-            .eq(target.iter().filter(|(path, _)| compare(path))));
+            .filter(|(path, _)| !is_skipped(path, &skipped, None))
+            .eq(target
+                .iter()
+                .filter(|(path, _)| !is_skipped(path, &skipped, Some(&source)))));
     }
     if source.is_file() && meta.is_file() {
         return Ok(hash(source)? == hash(target)?);
@@ -755,11 +756,20 @@ fn same_content(
 }
 
 /// Whether `path` or a folder above it was skipped. The manifest spells a
-/// name that is not UTF-8 with U+FFFD, so the lossy spelling counts too.
-fn is_skipped(path: &Path, skipped: &BTreeSet<PathBuf>) -> bool {
+/// name that is not UTF-8 with U+FFFD, so for a live path the lossy
+/// spelling counts too, but only where the archive, `archived`, holds no
+/// member of those exact bytes: a skipped name never hides an archived one.
+fn is_skipped(
+    path: &Path,
+    skipped: &BTreeSet<PathBuf>,
+    archived: Option<&BTreeMap<PathBuf, Member>>,
+) -> bool {
     path.ancestors().any(|ancestor| {
         skipped.contains(ancestor)
-            || skipped.contains(Path::new(ancestor.to_string_lossy().as_ref()))
+            || archived.is_some_and(|archived| {
+                !archived.contains_key(ancestor)
+                    && skipped.contains(Path::new(ancestor.to_string_lossy().as_ref()))
+            })
     })
 }
 
@@ -771,7 +781,13 @@ enum Member {
     Special,
 }
 
-fn fingerprint(root: &Path, skipped: &mut BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, Member>> {
+/// The members below `root`. `archived` is the archive's fingerprint when
+/// `root` is the live copy; see [`is_skipped`].
+fn fingerprint(
+    root: &Path,
+    skipped: &mut BTreeSet<PathBuf>,
+    archived: Option<&BTreeMap<PathBuf, Member>>,
+) -> Result<BTreeMap<PathBuf, Member>> {
     let mut result = BTreeMap::new();
     for entry in stack_walk(root) {
         let entry = match entry {
@@ -783,7 +799,7 @@ fn fingerprint(root: &Path, skipped: &mut BTreeSet<PathBuf>) -> Result<BTreeMap<
         };
         let path = entry.path();
         let relative = path.strip_prefix(root)?;
-        if is_skipped(relative, skipped) {
+        if is_skipped(relative, skipped, archived) {
             continue;
         }
         match fingerprint_member(&entry) {

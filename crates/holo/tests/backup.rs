@@ -1023,6 +1023,42 @@ fn a_skipped_socket_whose_name_is_not_utf8_keeps_the_stack_identical() {
 }
 
 #[test]
+fn a_skipped_non_utf8_name_never_hides_an_archived_sibling() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Fixture::new();
+    let stack = fx.path("stack");
+    let socket = stack.join(std::ffi::OsStr::from_bytes(b"sock\xe8"));
+    let file = stack.join(std::ffi::OsStr::from_bytes(b"sock\xe9"));
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    fs::write(&file, "archived").unwrap();
+    fx.create().assert().success();
+    let identical = format!("skip identical {}", stack.display());
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(identical.as_str()));
+    fs::write(&file, "changed").unwrap();
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--overwrite-config"));
+    fs::remove_file(&file).unwrap();
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("--overwrite-config"));
+    restore(&fx)
+        .args(["--config", "--overwrite-config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(identical.as_str()).not());
+    assert_eq!(fs::read_to_string(&file).unwrap(), "archived");
+}
+
+#[test]
 fn backup_is_built_in_and_the_helper_is_hidden() {
     let fx = Fixture::new();
     let help = fx.holo().arg("--help").output().unwrap();
