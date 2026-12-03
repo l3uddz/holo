@@ -52,7 +52,8 @@ pub(crate) struct Request<'a> {
 /// Checks the arguments of `holo docker override`, before holo selects a
 /// stack or reads any of its files. Fails for a stray argument, a malformed
 /// one, an invalid key, or a key given twice, and never shows a value.
-pub(crate) fn check(request: &Request<'_>) -> Result<()> {
+/// Returns the edits the flags ask for.
+pub(crate) fn check<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
     // clap would show a stray argument, which may be a value.
     ensure!(
         request.extra == 0,
@@ -70,14 +71,18 @@ pub(crate) fn check(request: &Request<'_>) -> Result<()> {
              then use letters, digits, '_', '.' and '-'"
         );
     }
-    Ok(())
+    Ok(edits)
 }
 
 /// Runs `holo docker override` on the service that `request` names,
-/// `found` in a registered stack.
-pub(crate) fn run(found: &Found, config: &Config, request: &Request<'_>) -> Result<()> {
-    check(request)?;
-    let edits = edits(request)?;
+/// `found` in a registered stack, with the `edits` that [`check`] returned
+/// for it.
+pub(crate) fn run(
+    found: &Found,
+    config: &Config,
+    request: &Request<'_>,
+    edits: &[Edit<'_>],
+) -> Result<()> {
     let target = Override {
         stack: &found.stack,
         config,
@@ -89,7 +94,7 @@ pub(crate) fn run(found: &Found, config: &Config, request: &Request<'_>) -> Resu
     if edits.is_empty() {
         target.edit_in_editor()
     } else {
-        target.apply_flags(&edits)
+        target.apply_flags(edits)
     }
 }
 
