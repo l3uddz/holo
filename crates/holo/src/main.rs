@@ -71,7 +71,10 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
+    let cli = match Cli::try_parse() {
+        Ok(cli) => cli,
+        Err(err) => return parse_error(&err),
+    };
     let level = cli.verbosity.tracing_level_filter();
     holo_log::init(level);
     run(cli.command, level).unwrap_or_else(|err| {
@@ -89,6 +92,29 @@ fn main() -> ExitCode {
         error!("{err:#}");
         ExitCode::FAILURE
     })
+}
+
+/// Prints clap's error and returns its exit code, except for `holo env
+/// set`, whose arguments may be secrets: clap's text can repeat one, so a
+/// fixed message replaces it.
+fn parse_error(err: &clap::Error) -> ExitCode {
+    if err.use_stderr() && is_env_set(std::env::args_os().skip(1)) {
+        eprintln!(
+            "error: holo env set could not read its arguments; put a value that starts \
+             with `-` after `--`, as in `holo env set NAME -- VALUE`, or leave the value \
+             out to give it on stdin"
+        );
+        return ExitCode::from(2);
+    }
+    let _ = err.print();
+    ExitCode::from(u8::try_from(err.exit_code()).unwrap_or(2))
+}
+
+/// Whether the first two arguments that are not options are `env` and
+/// `set`.
+fn is_env_set(args: impl Iterator<Item = OsString>) -> bool {
+    let mut words = args.filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
+    words.next().is_some_and(|word| word == "env") && words.next().is_some_and(|word| word == "set")
 }
 
 fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {

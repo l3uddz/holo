@@ -5057,6 +5057,41 @@ fn env_set_stores_a_value_that_starts_with_a_dash() {
 }
 
 #[test]
+fn env_set_parse_errors_never_show_an_argument() {
+    let fx = Fixture::new();
+    for args in [
+        &["env", "set", "TUNNEL_TOKEN", "--help=s3cr3t"][..],
+        &["env", "set", "TUNNEL_TOKEN", "--verbose=s3cr3t"],
+        &["env", "set", "TUNNEL_TOKEN", "x", "--quiet=s3cr3t"],
+        &["-v", "env", "set", "TUNNEL_TOKEN", "--quiet=s3cr3t"],
+    ] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("holo env set NAME -- VALUE"))
+            .stderr(predicate::str::contains("s3cr3t").not());
+    }
+    assert!(!fx.path("env.toml").exists());
+
+    fx.holo()
+        .args(["env", "set", "--help"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Store a variable"));
+    fx.holo()
+        .args(["env", "set", "TUNNEL_TOKEN", "--", "--help=x"])
+        .assert()
+        .success();
+    // Other commands keep clap's own error.
+    fx.holo()
+        .args(["config", "get", "--bogus-flag"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--bogus-flag"));
+}
+
+#[test]
 fn a_broken_env_file_stops_every_command_without_showing_it() {
     let fx = Fixture::new();
     fx.write("env.toml", "A = \"ok\"\nB = s3cr3t\n");
