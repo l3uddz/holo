@@ -5594,7 +5594,13 @@ fn override_refuses_files_the_line_editor_misreads() {
     let quoted =
         "services:\n  redis:\n    environment:\n      TEXT: 'first-s3cret\n    #second-s3cret'\n";
     let bom = "\u{feff}services:\n  redis:\n    labels:\n      a: \"1\"\n";
+    let own_line = "services:\n  cloudflared:\n    environment:\n      TOKEN:\n        |\n        s3cret-value";
     for (text, args, message) in [
+        (
+            own_line,
+            ["--label", "a=1"],
+            "line 5: a block scalar that starts on its own line",
+        ),
         (
             quoted,
             ["--label", "a=1"],

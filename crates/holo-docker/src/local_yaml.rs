@@ -147,6 +147,7 @@ enum Chomp {
 const OPEN_END: &str = "a block scalar without a line end at the end of the file";
 const EXPOSED: &str = "a comment or spaces that would join a block scalar";
 const OPEN_QUOTE: &str = "a quoted value over several lines";
+const OWN_LINE: &str = "a block scalar that starts on its own line";
 
 /// A key line and the lines under it, up to `end`.
 #[derive(Clone, Copy)]
@@ -232,7 +233,10 @@ impl<'a> Doc<'a> {
                         "a block scalar that keeps its trailing lines",
                     ));
                 }
-                Some(chomp) => scalar = Some((indent + scalar_parent(body), index, chomp)),
+                Some(chomp) => {
+                    let parent = scalar_parent(body).ok_or(refuse(index, OWN_LINE))?;
+                    scalar = Some((indent + parent, index, chomp));
+                }
                 None => {}
             }
         }
@@ -658,16 +662,17 @@ fn block_scalar(body: &str) -> Option<Chomp> {
 /// Where, in a line without its indentation, the node that holds a block
 /// scalar starts: the key after any sequence items, else the last item's
 /// `-`. The scalar's body is the lines deeper than that column, so the next
-/// key of a list item ends it.
-fn scalar_parent(body: &str) -> usize {
+/// key of a list item ends it. `None` for a header alone on its line, whose
+/// body may start at the header's own column.
+fn scalar_parent(body: &str) -> Option<usize> {
     let mut value = body;
-    let mut parent = 0;
+    let mut parent = None;
     while is_item(value) {
-        parent = body.len() - value.len();
+        parent = Some(body.len() - value.len());
         value = value[1..].trim_start_matches(BLANK);
     }
     if split_key(value).is_some() {
-        parent = body.len() - value.len();
+        parent = Some(body.len() - value.len());
     }
     parent
 }
@@ -1417,11 +1422,15 @@ mod tests {
     #[test]
     fn ends_a_list_item_scalar_at_its_key() {
         for (body, parent) in [
-            ("key: |", 0),
-            ("- |", 0),
-            ("- - |", 2),
-            ("- key: |", 2),
-            ("- - key: |", 4),
+            ("key: |", Some(0)),
+            ("- |", Some(0)),
+            ("- - |", Some(2)),
+            ("- key: |", Some(2)),
+            ("- - key: |", Some(4)),
+            ("|", None),
+            (">-", None),
+            ("!!str |", None),
+            ("&a |", None),
         ] {
             assert_eq!(scalar_parent(body), parent, "{body}");
         }
@@ -1442,6 +1451,16 @@ mod tests {
         let items =
             "services:\n  db:\n    command:\n      - - |\n          'x\n  web:\n    image: \"x\"\n";
         assert!(apply(items, "web", &[label("a", "b")]).is_ok());
+    }
+
+    #[test]
+    fn refuses_a_block_scalar_header_on_its_own_line() {
+        let own = "services:\n  db:\n    environment:\n      TOKEN:\n        |\n        demo";
+        for text in [own.to_owned(), format!("{own}\n")] {
+            assert_eq!(refused(&text), refuse(4, OWN_LINE), "{text}");
+        }
+        let key = "services:\n  db:\n    environment:\n      TOKEN: |\n        demo";
+        assert_eq!(refused(key), refuse(4, OPEN_END));
     }
 
     #[test]
