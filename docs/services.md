@@ -119,7 +119,8 @@ several hosts share.
   `- path: [./web/compose.yml, ./web/compose.local.yml]`. Compose merges
   the two files with its usual rules for more than one file.
 - `!reset` removes a field, as in `labels: !reset {}`. `!override` replaces
-  one.
+  one. It needs Docker Compose v2.24.4 or later; an older Compose merges the
+  field without an error.
 - Relative paths in it start from the service folder.
 - holo does not load `compose.override.yml` for services.
 - If several hosts deploy the stack from one repository, add
