@@ -325,9 +325,7 @@ fn new_service(config: &mut Config, text: &str, source: Source<'_>) -> Result<()
     let stack_name = new_stack_name(config, &address, source)?;
     let domain = check_new(config, &stack_name, name, source)?;
     let stack = match config.stacks().get(&stack_name) {
-        Some(path) => {
-            Stack::open(path).with_context(|| format!("registered stack `{stack_name}`"))?
-        }
+        Some(path) => Stack::open_registered(&stack_name, path)?,
         None => infra::ensure(config)?,
     };
     let template = match source {

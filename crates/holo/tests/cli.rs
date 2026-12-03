@@ -4550,6 +4550,40 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 }
 
 #[test]
+fn docker_new_refuses_a_registered_folder_that_is_no_stack() {
+    let fx = Fixture::unregistered();
+    fs::create_dir_all(fx.path("media")).unwrap();
+    fx.register("media");
+    fs::create_dir_all(fx.path("infra")).unwrap();
+    fx.register("infra");
+    for (args, stack) in [
+        (&["media/redis", "--image", "redis:7"][..], "media"),
+        (&["autoheal", "--template", "autoheal"], "infra"),
+    ] {
+        fx.holo()
+            .args(["docker", "new"])
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "stack {stack} at {} is not a stack",
+                fx.path(stack).display()
+            )))
+            .stderr(predicate::str::contains(format!("holo stack rm {stack}")));
+    }
+    assert!(!fx.path("media/redis").exists());
+    assert!(!fx.path("infra/autoheal").exists());
+
+    // A stack that holo created, with only its marker, gets the service.
+    fx.write("media/.holo-stack", "");
+    fx.holo()
+        .args(["docker", "new", "media/redis", "--image", "redis:7"])
+        .assert()
+        .success();
+    assert!(fx.path("media/redis/compose.yml").is_file());
+}
+
+#[test]
 fn docker_new_refuses_a_name_that_a_template_service_defines() {
     let fx = Fixture::new();
     let new = |args: &[&str]| {
