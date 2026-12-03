@@ -1027,7 +1027,7 @@ Each socket proxy of the built-in templates SHALL run with `-allowhealthcheck`, 
 
 - **GIVEN** a socket proxy of a template that cannot open the Docker socket
 - **WHEN** its healthcheck runs
-- **THEN** the check fails, and the proxy becomes `unhealthy` after 3 failures
+- **THEN** the check fails, and the proxy becomes `unhealthy` after 5 failures
 
 ### Requirement: Healthcheck timing
 
@@ -1057,7 +1057,7 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 ### Requirement: Create a service from an image
 
-`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label other than `core` and `app`. holo SHALL refuse a name that a directory in any registered stack already has, and never overwrite a file.
+`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label other than `core` and `app`. holo SHALL refuse a name that a directory of that stack, or a service of another registered stack, already has, and never overwrite a file.
 
 #### Scenario: New app service
 

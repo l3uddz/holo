@@ -40,7 +40,10 @@ so `<name>.internal` is a valid hostname. holo refuses the names `core` and
 `app`, because older holo versions used folders with those names. holo never
 overwrites a service that already exists. A template service also defines
 helper services, such as `autoheal-socket-proxy` beside `autoheal`. holo
-refuses a new name that one of them already uses in the same stack.
+refuses a new name that one of them already uses in the same stack. holo
+does not read the Compose service names in the files you write. Keep them
+unique within a stack: Compose merges two services of one name without a
+warning.
 
 ### Which stack
 
