@@ -4604,6 +4604,36 @@ fn docker_new_refuses_a_name_that_a_template_service_defines() {
 }
 
 #[test]
+fn docker_new_reserves_the_recorded_names_of_a_renamed_template_service() {
+    let fx = Fixture::new();
+    let new = |args: &[&str]| {
+        let mut cmd = holo_at_home(&fx);
+        cmd.args(["docker", "new"]).args(args);
+        cmd
+    };
+    new(&["watch", "--template", "autoheal"]).assert().success();
+    fs::rename(
+        fx.path("home/holo/infra/watch"),
+        fx.path("home/holo/infra/watchdog"),
+    )
+    .unwrap();
+    for name in ["watch-socket-proxy", "watch", "watchdog-socket-proxy"] {
+        new(&[&format!("infra/{name}"), "--image", "redis:7"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(format!(
+                "service name {name} is taken in the stack infra: the autoheal service watchdog"
+            )));
+        assert!(!fx.path(&format!("home/holo/infra/{name}")).exists());
+    }
+    new(&["watch", "--template", "caddy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("the autoheal service watchdog"));
+    assert!(!fx.path("home/holo/infra/watch").exists());
+}
+
+#[test]
 fn docker_new_creates_a_service_from_the_dockflare_template() {
     let fx = Fixture::new();
     let new = || {

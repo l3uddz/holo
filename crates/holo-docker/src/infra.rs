@@ -35,13 +35,54 @@ pub(crate) fn target(address: &Address<'_>, template: Template) -> Result<&'stat
 /// file without the header, with an unknown template, or that holo cannot
 /// inspect, such as a broken header, counts as none, with a debug line.
 fn template_of(service: &Service) -> Option<Template> {
+    managed_of(service).map(|(template, _)| template)
+}
+
+/// The template that `service` comes from, as [`template_of`] finds it,
+/// with the service name its header records, which names the Compose
+/// services of the file even after the folder is renamed.
+fn managed_of(service: &Service) -> Option<(Template, String)> {
     match managed::inspect(service.dir()) {
-        Ok(found) => found.and_then(|found| Template::from_name(&found.header.template)),
+        Ok(found) => found.and_then(|found| {
+            Template::from_name(&found.header.template).map(|t| (t, found.header.service))
+        }),
         Err(err) => {
             debug!("not reading the template of {}: {err:#}", service.name());
             None
         }
     }
+}
+
+/// A Compose service name that a template service defines, with the folder
+/// of that service and its template.
+type Defined = (String, String, Template);
+
+/// The Compose service names of `stack` that holo knows: each folder, and
+/// for a template service the names its file defines. Those follow both
+/// the folder and the name the header records, which differ after a rename
+/// by hand. Returns the names that template services define, and every
+/// name in use.
+fn compose_names(stack: &Stack) -> Result<(Vec<Defined>, Vec<String>)> {
+    let mut defined = Vec::new();
+    let mut taken = Vec::new();
+    for service in stack.services()? {
+        let owner = service.name().to_owned();
+        if let Some((template, recorded)) = managed_of(&service) {
+            let mut bases = vec![owner.clone()];
+            if recorded != owner {
+                defined.push((recorded.clone(), owner.clone(), template));
+                taken.push(recorded.clone());
+                bases.push(recorded);
+            }
+            for base in bases {
+                for suffix in template.helpers() {
+                    defined.push((format!("{base}{suffix}"), owner.clone(), template));
+                }
+            }
+        }
+        taken.push(owner);
+    }
+    Ok((defined, taken))
 }
 
 /// Refuses a new service `name` of `stack`, registered as `stack_name`,
@@ -56,17 +97,7 @@ pub(crate) fn check_compose_names(
     name: &str,
     template: Option<Template>,
 ) -> Result<()> {
-    let mut helpers = Vec::new();
-    let mut taken = Vec::new();
-    for service in stack.services()? {
-        let owner = service.name().to_owned();
-        if let Some(owner_template) = template_of(&service) {
-            for suffix in owner_template.helpers() {
-                helpers.push((format!("{owner}{suffix}"), owner.clone(), owner_template));
-            }
-        }
-        taken.push(owner);
-    }
+    let (helpers, taken) = compose_names(stack)?;
     if let Some((_, owner, owner_template)) = helpers.iter().find(|(helper, ..)| helper == name) {
         bail!(
             "service name {name} is taken in the stack {stack_name}: the {t} service {owner} \
