@@ -260,7 +260,9 @@ holo never prints the output of `docker compose config`. It discards the
 diagnostics of Compose while it reads the bind mounts, and it never shows a
 line of `.env` that it cannot parse. `holo docker config` shows the Compose
 error messages, so that you can fix them. Like `docker compose` itself,
-those messages can quote values.
+those messages can quote values. holo hides the value in two of them: an
+env file that Compose cannot read, and a value with a broken `${`. It
+shows the file or the field, and drops the rest of the message.
 
 ## If something goes wrong
 

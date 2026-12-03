@@ -129,7 +129,9 @@ holo docker override web --env TZ=UTC --unset-label holo.port
   service from the file. If nothing else is left, holo deletes the file. A
   comment keeps the file.
 - holo writes a value exactly as you give it, in double quotes. Compose
-  still reads `${NAME}` in it. Write `$$` for a literal `$`.
+  still reads `${NAME}` in it. Write `$$` for a literal `$`. If a `$` starts
+  a broken `${`, the check fails with `invalid interpolation format for` and
+  the field, and holo hides the value.
 - holo rewrites a plain value such as `A: 001` as the string `"001"`, even
   when its text stays the same. Compose can read the plain value as another
   type.
