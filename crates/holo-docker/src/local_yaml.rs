@@ -107,10 +107,10 @@ pub(crate) fn apply(
 fn apply_one(text: &str, service: &str, edit: Edit<'_>) -> Result<(String, Applied), Refused> {
     let doc = Doc::parse(text)?;
     let found = doc.locate(service, edit.map())?;
-    Ok(match edit {
+    match edit {
         Edit::Set { map, key, value } => set(&doc, &found, service, (map, key, value)),
-        Edit::Unset { key, .. } => unset(&doc, &found, key),
-    })
+        Edit::Unset { key, .. } => Ok(unset(&doc, &found, key)),
+    }
 }
 
 /// A line without its line end, and its line end.
@@ -123,7 +123,25 @@ struct Doc<'a> {
     lines: Vec<Line<'a>>,
     /// The line end of new lines: the file's first one, or LF.
     newline: &'a str,
+    /// The last line, when it is text of a block scalar that keeps one
+    /// line end and the file has no line end after it: a line holo adds
+    /// at the end would add a line end to that value.
+    open_end: Option<usize>,
 }
+
+/// How a block scalar treats the line ends at its end: its header's
+/// chomping indicator.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Chomp {
+    /// `+`: keeps them all.
+    Keep,
+    /// No indicator: keeps one.
+    Clip,
+    /// `-`: keeps none.
+    Strip,
+}
+
+const OPEN_END: &str = "a block scalar without a line end at the end of the file";
 
 /// A key line and the lines under it, up to `end`.
 #[derive(Clone, Copy)]
@@ -176,13 +194,14 @@ fn refuse(index: usize, reason: &'static str) -> Refused {
 impl<'a> Doc<'a> {
     fn parse(text: &'a str) -> Result<Self, Refused> {
         let lines: Vec<Line<'a>> = text.split_inclusive('\n').map(split_end).collect();
-        // The indentation of the line that opened the block scalar whose
-        // body the scan is in. Its body is text, so it is not checked.
-        let mut scalar: Option<usize> = None;
+        // The indentation, line and chomping of the line that opened the
+        // block scalar whose body the scan is in. Its body is text, so it
+        // is not checked.
+        let mut scalar: Option<(usize, usize, Chomp)> = None;
         for (index, line) in lines.iter().enumerate() {
             let body = line.text.trim_start_matches(' ');
             let indent = line.text.len() - body.len();
-            if let Some(parent) = scalar {
+            if let Some((parent, ..)) = scalar {
                 if body.trim_start_matches(BLANK).is_empty() || indent > parent {
                     continue;
                 }
@@ -192,13 +211,13 @@ impl<'a> Doc<'a> {
                 return Err(refuse(index, reason));
             }
             match block_scalar(body) {
-                Some(true) => {
+                Some(Chomp::Keep) => {
                     return Err(refuse(
                         index,
                         "a block scalar that keeps its trailing lines",
                     ));
                 }
-                Some(false) => scalar = Some(indent),
+                Some(chomp) => scalar = Some((indent, index, chomp)),
                 None => {}
             }
         }
@@ -206,7 +225,12 @@ impl<'a> Doc<'a> {
             Some(line) if line.end == "\r\n" => "\r\n",
             _ => "\n",
         };
-        Ok(Self { lines, newline })
+        let open_end = open_end(&lines, scalar);
+        Ok(Self {
+            lines,
+            newline,
+            open_end,
+        })
     }
 
     /// Whether every line under the header of `block` is blank or among
@@ -446,6 +470,19 @@ impl<'a> Doc<'a> {
     }
 }
 
+/// The last line, when it is a text line of a block scalar that clips and
+/// it has no line end. `scalar` is the scalar the scan ended in.
+fn open_end(lines: &[Line<'_>], scalar: Option<(usize, usize, Chomp)>) -> Option<usize> {
+    let (_, header, chomp) = scalar?;
+    let last = lines.len().checked_sub(1)?;
+    let line = &lines[last];
+    (chomp == Chomp::Clip
+        && last > header
+        && line.end.is_empty()
+        && !line.text.trim_start_matches(BLANK).is_empty())
+    .then_some(last)
+}
+
 fn split_end(line: &str) -> Line<'_> {
     let text = line.strip_suffix('\n').unwrap_or(line);
     let text = text.strip_suffix('\r').unwrap_or(text);
@@ -490,10 +527,10 @@ fn line_problem(text: &str) -> Option<&'static str> {
 }
 
 /// Whether a line, without its indentation, opens a block scalar, and if so
-/// whether its header has the keep indicator `+`, whose value would change
-/// when holo adds a line after it. A tag or an anchor may come before the
+/// its chomping. A scalar that keeps its line ends (`+`) would change when
+/// holo adds a line after it. A tag or an anchor may come before the
 /// header.
-fn block_scalar(body: &str) -> Option<bool> {
+fn block_scalar(body: &str) -> Option<Chomp> {
     if body.starts_with('#') {
         return None;
     }
@@ -509,7 +546,15 @@ fn block_scalar(body: &str) -> Option<bool> {
         value = value[end..].trim_start_matches(BLANK);
     }
     let head = value.split(BLANK).next()?;
-    head.starts_with(['|', '>']).then(|| head.contains('+'))
+    head.starts_with(['|', '>']).then(|| {
+        if head.contains('+') {
+            Chomp::Keep
+        } else if head.contains('-') {
+            Chomp::Strip
+        } else {
+            Chomp::Clip
+        }
+    })
 }
 
 /// A problem of a content line in a service's block.
@@ -684,7 +729,12 @@ fn entry_line(indent: usize, key: &str, value: &str) -> String {
     format!("{}{}: {}", " ".repeat(indent), quote(key), quote(value))
 }
 
-fn set(doc: &Doc<'_>, found: &Found, service: &str, edit: (Map, &str, &str)) -> (String, Applied) {
+fn set(
+    doc: &Doc<'_>,
+    found: &Found,
+    service: &str,
+    edit: (Map, &str, &str),
+) -> Result<(String, Applied), Refused> {
     let (map, key, value) = edit;
     let [service_indent, map_indent, entry_indent] = found.indents;
     let entry = entry_line(entry_indent, key, value);
@@ -709,7 +759,7 @@ fn set(doc: &Doc<'_>, found: &Found, service: &str, edit: (Map, &str, &str)) -> 
         }
         (_, _, Some(map)) => match map.entries.iter().find(|entry| entry.key == key) {
             Some(old) if old.value.as_deref() == Some(value) => {
-                return (render_same(doc), Applied::Same);
+                return Ok((render_same(doc), Applied::Same));
             }
             Some(old) => {
                 let suffix = &doc.lines[old.index].text[old.suffix..];
@@ -718,7 +768,19 @@ fn set(doc: &Doc<'_>, found: &Found, service: &str, edit: (Map, &str, &str)) -> 
             None => Change::Insert(doc.after_last(map.block, entry_indent), vec![entry]),
         },
     };
-    (doc.render(&change), Applied::Set)
+    check_open_end(doc, &change)?;
+    Ok((doc.render(&change), Applied::Set))
+}
+
+/// Refuses lines added at the end of the file after a scalar that would
+/// take the line end holo adds before them.
+fn check_open_end(doc: &Doc<'_>, change: &Change) -> Result<(), Refused> {
+    match (change, doc.open_end) {
+        (Change::Insert(at, _), Some(last)) if *at == doc.lines.len() => {
+            Err(refuse(last, OPEN_END))
+        }
+        _ => Ok(()),
+    }
 }
 
 fn unset(doc: &Doc<'_>, found: &Found, key: &str) -> (String, Applied) {
@@ -805,6 +867,25 @@ mod tests {
 
     fn refused(text: &str) -> Refused {
         apply(text, "web", &[label("b", "2")]).unwrap_err()
+    }
+
+    #[test]
+    fn refuses_to_add_lines_after_a_scalar_without_a_line_end() {
+        let open = |header: &str| {
+            format!("services:\n  db:\n    environment:\n      TOKEN: {header}\n        demo")
+        };
+        for header in ["|", ">"] {
+            let refused = refused(&open(header));
+            assert_eq!((refused.line, refused.reason), (5, OPEN_END));
+        }
+
+        // A scalar that strips its line ends, a file with its last line
+        // end, and a change before the end keep the value.
+        assert!(edit(&open("|-"), &[label("b", "2")]).contains("TOKEN: |-\n        demo\n"));
+        assert!(edit(&format!("{}\n", open("|")), &[label("b", "2")]).ends_with(": \"2\"\n"));
+        let earlier = "services:\n  web:\n    labels:\n      a: \"1\"\n    environment:\n      TOKEN: |\n        demo";
+        let changed = edit(earlier, &[label("a", "2")]);
+        assert!(changed.ends_with("TOKEN: |\n        demo"), "{changed}");
     }
 
     #[test]
