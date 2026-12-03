@@ -1057,7 +1057,7 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 ### Requirement: Create a service from an image
 
-`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label of 2 or more characters but not `core` or `app`. holo SHALL refuse a name that a directory of that stack, or a service of another stack, already has, and never overwrite a file.
+`holo docker new [<stack>/]<name> --image <image>` SHALL create `<name>/compose.yml` in that registered stack from holo's template, and log its path. Without `<stack>/`, holo SHALL use the only registered stack other than `infra`, and fail otherwise with the stacks to choose from. The name SHALL be a lowercase DNS label of 2 to 55 characters but not `core` or `app`. holo SHALL refuse a name that a directory of that stack, or a service of another stack, already has, and never overwrite a file.
 
 #### Scenario: New app service
 
@@ -1128,7 +1128,13 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 - **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new x --image redis:7`
-- **THEN** holo fails with an error that the name needs 2 to 63 characters, and creates nothing
+- **THEN** holo fails with an error that the name needs 2 to 55 characters, and creates nothing
+
+#### Scenario: Name too long for its hostname
+
+- **GIVEN** one stack is registered
+- **WHEN** the user runs `holo docker new` with a name of 56 characters and `--image redis:7`
+- **THEN** holo fails with an error that the name needs 2 to 55 characters, because Docker refuses the hostname `<name>.internal` over 64 bytes, and creates nothing
 
 #### Scenario: Name of an old group folder
 

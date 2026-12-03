@@ -118,15 +118,22 @@ pub(crate) struct Ingress {
     pub(crate) port: u16,
 }
 
+/// The suffix of the hostname that holo's image template gives a service.
+const HOSTNAME_SUFFIX: &str = ".internal";
+
+/// The longest service name: Docker refuses a hostname over 64 bytes, and
+/// the image template's hostname is the name and [`HOSTNAME_SUFFIX`].
+const MAX_NAME: usize = 64 - HOSTNAME_SUFFIX.len();
+
 /// Refuses a service name that is no lowercase DNS label, or that is the
 /// name of a folder of the old layout.
 pub(crate) fn check_name(name: &str) -> Result<()> {
     // Compose needs at least two characters in `container_name`, which
     // every template sets to the name.
     ensure!(
-        is_dns_label(name) && name.len() >= 2,
-        "service name `{name}` must be a lowercase DNS label: 2 to 63 lowercase letters, \
-         digits and '-', starting and ending with a letter or digit"
+        is_dns_label(name) && (2..=MAX_NAME).contains(&name.len()),
+        "service name `{name}` must be a lowercase DNS label: 2 to {MAX_NAME} lowercase \
+         letters, digits and '-', starting and ending with a letter or digit"
     );
     ensure!(
         !OLD_GROUPS.contains(&name),
@@ -204,7 +211,7 @@ fn is_digest(digest: &str) -> bool {
 fn render(name: &str, image: &str, ingress: Option<Ingress>) -> String {
     let labels = ingress.map_or_default(ingress_labels);
     let service = yaml_string(name);
-    let hostname = yaml_string(&format!("{name}.internal"));
+    let hostname = yaml_string(&format!("{name}{HOSTNAME_SUFFIX}"));
     let image = yaml_string(image);
     format!(
         r#"# {name}: created by `holo docker new`. Edit freely.
@@ -834,6 +841,8 @@ mod tests {
             );
         }
         assert!(create(&stack, "ab", image("nginx", None)).is_ok());
+        assert!(create(&stack, &"a".repeat(55), image("nginx", None)).is_ok());
+        assert!(create(&stack, &"b".repeat(56), image("nginx", None)).is_err());
         assert!(create(&stack, "web", image("", None)).is_err());
         assert!(create(&stack, "web", image("nginx latest", None)).is_err());
     }
