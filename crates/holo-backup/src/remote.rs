@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -10,7 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{Progress, Total, detail, done, note, step};
 use serde::Deserialize;
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::manifest::{self, MANIFEST_FILE, Manifest, Run, Status, is_timestamp};
 use crate::notify::Summary;
@@ -52,6 +53,9 @@ struct Remote<'a> {
     root: String,
     host: &'a str,
     interrupt: &'a Interrupt,
+    /// The rclone command that compares an upload with the local run,
+    /// chosen at the first upload.
+    check: Cell<Option<&'static str>>,
 }
 
 impl<'a> Remote<'a> {
@@ -65,6 +69,7 @@ impl<'a> Remote<'a> {
             root,
             host,
             interrupt,
+            check: Cell::new(None),
         })
     }
 
@@ -238,7 +243,7 @@ impl<'a> Remote<'a> {
         check_sizes(local, &remote)?;
         rclone::run(
             self.interrupt,
-            "check",
+            self.check_command(&path)?,
             [OsStr::new("--one-way")].into_iter().chain(args),
         )?;
         rclone::run(
@@ -254,6 +259,64 @@ impl<'a> Remote<'a> {
             "remote {MANIFEST_FILE} is missing or has the wrong size"
         );
         Ok(())
+    }
+
+    /// `check` when the remote has a hash, `cryptcheck` on a crypt remote
+    /// whose base has one, and else `check` with a warning, because rclone
+    /// then compares only sizes. `path` is a run folder on the remote.
+    fn check_command(&self, path: &str) -> Result<&'static str> {
+        if let Some(command) = self.check.get() {
+            return Ok(command);
+        }
+        let command = if self.has_hashes(path)? {
+            "check"
+        } else if self.is_crypt(path)? {
+            "cryptcheck"
+        } else {
+            warn!(
+                "the backup remote has no hash that rclone can compare, so the upload check compares only file sizes"
+            );
+            "check"
+        };
+        debug!("uploads are checked with rclone {command}");
+        self.check.set(Some(command));
+        Ok(command)
+    }
+
+    fn has_hashes(&self, path: &str) -> Result<bool> {
+        match rclone::run(self.interrupt, "backend", ["features", path]) {
+            Ok(features) => Ok(
+                serde_json::from_str::<serde_json::Value>(&features).is_ok_and(|features| {
+                    features["Hashes"]
+                        .as_array()
+                        .is_some_and(|hashes| !hashes.is_empty())
+                }),
+            ),
+            Err(err) => {
+                self.interrupt.check()?;
+                debug!("cannot read the remote's features: {err:#}");
+                Ok(false)
+            }
+        }
+    }
+
+    /// Whether `rclone cryptcheck` works on `path`: it fails on a remote
+    /// that is not crypt and on a crypt remote whose base has no hash.
+    fn is_crypt(&self, path: &str) -> Result<bool> {
+        let empty = tempfile::tempdir().context("create an empty folder")?;
+        let probe = [empty.path().as_os_str(), OsStr::new(path)];
+        match rclone::run(
+            self.interrupt,
+            "cryptcheck",
+            [OsStr::new("--one-way")].into_iter().chain(probe),
+        ) {
+            Ok(_) => Ok(true),
+            Err(err) => {
+                self.interrupt.check()?;
+                debug!("rclone cryptcheck does not work on the remote: {err:#}");
+                Ok(false)
+            }
+        }
     }
 
     fn copy(&self, name: &str, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<()> {

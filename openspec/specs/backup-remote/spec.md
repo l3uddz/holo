@@ -159,7 +159,7 @@ Before it uploads a run, holo SHALL check that every archive that the manifest m
 
 ### Requirement: Upload a run
 
-holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exclude /manifest.toml`. It SHALL then list the remote run folder and check that every file of the local run except `manifest.toml` is there with the same size, and run `rclone check --one-way <run folder> <remote run folder> --exclude /manifest.toml`. Only when both pass SHALL it run `rclone copyto <run folder>/manifest.toml <remote run folder>/manifest.toml`.
+holo SHALL upload a run with `rclone copy <run folder> <remote run folder> --exclude /manifest.toml`. It SHALL then list the remote run folder and check that every file of the local run except `manifest.toml` is there with the same size, and run `rclone <check> --one-way <run folder> <remote run folder> --exclude /manifest.toml`, with the command of "Content check of an upload". Only when both pass SHALL it run `rclone copyto <run folder>/manifest.toml <remote run folder>/manifest.toml`.
 
 #### Scenario: Run uploaded
 
@@ -404,3 +404,19 @@ After it lists the remote and before its uploads, each upload or backup SHALL re
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo removes the folder and logs `· finished removing run <name> from the remote`
 - **AND** a folder without `manifest.toml` and without `holo-expiring` stays in place
+
+### Requirement: Content check of an upload
+
+At its first upload, a command SHALL run `rclone backend features <remote run folder>`. When it lists a hash, holo SHALL check uploads with `rclone check`. Otherwise, when `rclone cryptcheck --one-way <empty folder> <remote run folder>` succeeds, holo SHALL use `rclone cryptcheck`. Otherwise holo SHALL use `rclone check` and warn once that the check compares only file sizes.
+
+#### Scenario: Crypt remote
+
+- **GIVEN** `backup_remote` is an rclone `crypt` remote over a remote with hashes, and an archive on the remote has the right size but other bytes
+- **WHEN** holo uploads the run
+- **THEN** `rclone cryptcheck` fails and names the archive, holo copies no `manifest.toml`, and exits 1
+
+#### Scenario: Remote without a hash
+
+- **GIVEN** `backup_remote` has no hash and is not a crypt remote over one
+- **WHEN** the user runs `holo backup upload` for two runs
+- **THEN** holo warns once that the upload check compares only file sizes, and uploads both runs

@@ -207,6 +207,12 @@ If you want to encrypt the copies, set `backup_remote` to an rclone
 `crypt` remote. rclone encrypts files before it sends them. See
 [rclone crypt](https://rclone.org/crypt/).
 
+After each upload, holo compares the remote copy with the local run. On a
+remote with hashes, such as Google Drive, it uses `rclone check`. On a
+`crypt` remote it uses `rclone cryptcheck`, which needs a remote with
+hashes under the `crypt` remote. If rclone can compare only sizes, holo
+warns once.
+
 holo keeps the newest 14 healthy runs and all newer runs on the remote by
 default. Use `holo config set backup_keep_remote <count>` to change the
 count. When an upload fails, holo keeps the local runs that still belong

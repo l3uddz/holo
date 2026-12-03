@@ -207,7 +207,10 @@ transfer_files() {
                 cp --sparse=always -- "$source/$relative" "$output"
                 ;;
             check)
-                if ! cmp -s -- "$source/$relative" "$target/$relative"; then
+                if [ "${FAKE_RCLONE_HASHES-}" = none ]; then
+                    # Without a hash, rclone compares sizes only.
+                    [ "$(stat -c %s -- "$source/$relative")" = "$(stat -c %s -- "$target/$relative")" ]
+                elif ! cmp -s -- "$source/$relative" "$target/$relative"; then
                     printf '{"level":"error","msg":"md5 differ","object":"%s"}\n' "$relative" >&2
                     exit 1
                 fi
@@ -283,6 +286,27 @@ print(json.dumps([
         exclusion=$4
         transfer_files
         echo '{"level":"notice","msg":"2 matching files"}' >&2
+        ;;
+    backend)
+        [ "$1" = features ]
+        if [ "${FAKE_RCLONE_HASHES-}" = none ]; then
+            echo '{"Name":"fake","Hashes":[]}'
+        else
+            echo '{"Name":"fake","Hashes":["md5"]}'
+        fi
+        ;;
+    cryptcheck)
+        if [ "${FAKE_RCLONE_CRYPT-}" != 1 ]; then
+            echo '{"level":"error","msg":"fake: not a crypt remote"}' >&2
+            exit 1
+        fi
+        [ "$1" = --one-way ]
+        source=$(path "$2")
+        target=$(path "$3")
+        exclusion=${4-}
+        operation=check
+        FAKE_RCLONE_HASHES=
+        transfer_files
         ;;
     copyto)
         source=$(path "$1")
@@ -2185,7 +2209,7 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
     assert_eq!(
         operations,
         [
-            "lsjson", "lsjson", "copy", "lsjson", "check", "copyto", "lsjson"
+            "lsjson", "lsjson", "copy", "lsjson", "backend", "check", "copyto", "lsjson"
         ]
     );
     assert!(log.starts_with(
@@ -2438,6 +2462,55 @@ fn mismatching_remote_archives_never_get_a_manifest() {
         assert!(!run.join("manifest.toml").exists());
         assert!(!fx.rclone_log().contains("copyto "));
     }
+}
+
+#[test]
+fn crypt_remotes_check_uploads_with_cryptcheck() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .env("FAKE_RCLONE_HASHES", "none")
+        .env("FAKE_RCLONE_CRYPT", "1")
+        .env("FAKE_RCLONE_DAMAGE", "hash")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "rclone cryptcheck failed (exit status: 1): holo.tar.zst: md5 differ",
+        ));
+    let run = fx.remote_host("host").join(fx.run().file_name().unwrap());
+    assert!(!run.join("manifest.toml").exists());
+
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .env("FAKE_RCLONE_HASHES", "none")
+        .env("FAKE_RCLONE_CRYPT", "1")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("compares only file sizes").not());
+    let log = fx.rclone_log();
+    assert!(log.contains("\ncryptcheck --log-level NOTICE --use-json-log --one-way "));
+    assert!(!log.contains("\ncheck "));
+}
+
+#[test]
+fn a_remote_without_a_hash_checks_sizes_and_warns() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.seed_run(SECOND_RUN);
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("FAKE_RCLONE_HASHES", "none")
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains(
+                "the backup remote has no hash that rclone can compare, so the upload check compares only file sizes",
+            )
+            .count(1),
+        );
+    assert!(
+        fx.rclone_log()
+            .contains("\ncheck --log-level NOTICE --use-json-log --one-way ")
+    );
 }
 
 #[test]
