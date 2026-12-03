@@ -364,7 +364,7 @@ fn check_new(
              first: `holo config set public_domain <domain>`"
         );
     }
-    scaffold::check_name(name)?;
+    scaffold::check_name(name, source)?;
     let here = config.stacks().get(stack_name).map(PathBuf::as_path);
     if let Some(other) = stacks::services_elsewhere(config, here).get(name) {
         bail!(

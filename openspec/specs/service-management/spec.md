@@ -161,7 +161,7 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 
 ### Requirement: Template option
 
-`holo docker new [<stack>/]<name> --template <template>` SHALL create `<name>/compose.yml` from that built-in template, with the stack choice and name checks of `--image`; an infra template goes to `infra`. The templates are `dockflare`, `caddy` and `autoheal`. holo SHALL need exactly one of `--image` and `--template`, and refuse `--template` with `--image` or a route option, and an unknown template with an error that lists the known ones. Each refusal SHALL create nothing.
+`holo docker new [<stack>/]<name> --template <template>` SHALL create `<name>/compose.yml` from that built-in template, with the stack and name checks of `--image` but at most 50 characters; an infra template goes to `infra`. The templates are `dockflare`, `caddy` and `autoheal`. holo SHALL need exactly one of `--image` and `--template`, and refuse `--template` with `--image` or a route option, and an unknown template with an error that lists the known ones. Each refusal SHALL create nothing.
 
 #### Scenario: New service from a built-in template
 
@@ -193,6 +193,11 @@ The template SHALL stop Compose with the hint `run holo config set uid <uid>` or
 - **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new proxy --template traefik`
 - **THEN** holo fails with an error that names `dockflare`, `caddy` and `autoheal` as the possible values, and creates nothing
+
+#### Scenario: Template name too long for its helper names
+
+- **WHEN** the user runs `holo docker new` with a name of 51 characters and `--template caddy`
+- **THEN** holo fails with an error that the name needs 2 to 50 characters, because the template's helper names, such as `<name>-socket-proxy`, add a suffix to it, and creates nothing
 
 ### Requirement: Dockflare template services
 

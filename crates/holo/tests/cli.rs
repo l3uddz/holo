@@ -4273,6 +4273,13 @@ fn docker_new_makes_no_infra_when_a_check_fails() {
     new("Caddy")
         .failure()
         .stderr(predicate::str::contains("lowercase DNS label"));
+    // `<name>-socket-proxy` must stay one DNS label of 63 characters.
+    new(&"c".repeat(51))
+        .failure()
+        .stderr(predicate::str::contains("2 to 50 lowercase letters"))
+        .stderr(predicate::str::contains(
+            "the template's helper names add a suffix",
+        ));
     new("redis").failure().stderr(predicate::str::contains(
         "already exists in the registered stack stack",
     ));
