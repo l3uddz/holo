@@ -83,10 +83,10 @@ holo docker up media
 
 `holo docker disable` creates an empty `.disabled` file in the service
 folder. `holo docker enable` removes it. Neither command runs `docker`. The
-next `holo docker up` of the stack applies the change. If you disable the
-last enabled service of a stack that has no base `compose.yml`, run
-`holo docker down <stack>` instead: `up` has no service to start. To park a
-whole stack, see [Park a stack](stacks.md#park-a-stack-holo-stack-disable).
+next `holo docker up` of the stack applies the change. If `up` then fails
+with `no service selected`, no service is left in the stack: run
+`holo docker down <stack>` instead. To park a whole stack, see
+[Park a stack](stacks.md#park-a-stack-holo-stack-disable).
 
 ## What `holo docker up` does
 
