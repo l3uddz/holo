@@ -6301,6 +6301,7 @@ fn docker_config_warns_about_services_that_break_conventions() {
     fx.write(
         "resolved.json",
         r#"{"name":"stack","services":{
+            "cache":{"user":"1000:1000"},
             "web":{"environment":{"API_TOKEN":"tok-s3cret"},
                    "volumes":[{"type":"bind","source":"/srv/elsewhere","target":"/data"}]},
             "worker":{"user":"1000:1000","labels":{"holo.check.literals":"false"},
@@ -6309,6 +6310,7 @@ fn docker_config_warns_about_services_that_break_conventions() {
     fx.write(
         "raw.json",
         r#"{"name":"stack","services":{
+            "cache":{"environment":["db_password=pw-s3cret","TZ=Europe/London"]},
             "web":{"environment":{"API_TOKEN":"tok-s3cret","TZ":"Europe/London"}},
             "worker":{"user":"1000:1000","environment":{"TZ":"Europe/London"}}}}"#,
     );
@@ -6323,6 +6325,8 @@ fn docker_config_warns_about_services_that_break_conventions() {
     assert_eq!(
         warnings,
         [
+            "! service cache sets db_password to a literal value, which looks like a secret",
+            "! service cache writes the host's TZ as a literal",
             "! service web sets no `user:`, so it runs as the image's user, often root",
             "! service web mounts /srv/elsewhere outside data_dir and the stack, so `holo backup` does not cover it",
             "! service web sets API_TOKEN to a literal value, which looks like a secret",
@@ -6331,6 +6335,8 @@ fn docker_config_warns_about_services_that_break_conventions() {
         "{stderr}"
     );
     assert!(!stderr.contains("tok-s3cret"), "{stderr}");
+    assert!(!stderr.contains("pw-s3cret"), "{stderr}");
+    assert!(stderr.contains("`holo env set DB_PASSWORD`"), "{stderr}");
     assert!(stderr.ends_with("✓ configuration is valid\n"), "{stderr}");
 }
 

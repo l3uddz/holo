@@ -32,6 +32,13 @@ pub use crate::file::{dangling_link_error, read_or_empty};
 pub use crate::key::Key;
 pub use crate::lock::{BackupLock, BackupLockHeld};
 
+/// Whether `holo env set` accepts `name`: the name rule and no reserved
+/// name.
+#[must_use]
+pub fn is_variable_name(name: &str) -> bool {
+    env::check_name(name).is_ok()
+}
+
 /// Whether a name can identify a stack in the registry.
 #[must_use]
 pub fn is_stack_name(name: &str) -> bool {

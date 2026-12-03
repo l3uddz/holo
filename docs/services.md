@@ -93,8 +93,8 @@ never stops the command, and it never shows a value.
 | Check | The service should |
 | --- | --- |
 | `user` | Set `user:`, such as `"${HOLO_UID}:${HOLO_GID}"`, so it does not run as root |
-| `mounts` | Keep writable bind mounts under `data_dir` or the stack folder, so `holo backup` covers them |
-| `secrets` | Read a secret as `${NAME}` from [`holo env`](configuration.md), not as a literal value. holo checks `environment` keys with `TOKEN`, `PASSWORD`, `PASSWD`, `SECRET`, `KEY` or `APIKEY` as a word, apart from keys that end in `_FILE` |
+| `mounts` | Keep writable bind mounts under `data_dir/<service folder>` or the stack folder, so `holo backup` covers them. A helper container, such as `web-db`, keeps its data in the folder of its service, such as `data_dir/web/db` |
+| `secrets` | Read a secret as `${NAME}` from [`holo env`](configuration.md), not as a literal value. holo checks `environment` keys, in a map or a `KEY=value` list, with `TOKEN`, `PASSWORD`, `PASSWD`, `SECRET`, `KEY` or `APIKEY` as a word, apart from keys that end in `_FILE` |
 | `literals` | Write `${HOLO_TIMEZONE}` and `${HOLO_UID}:${HOLO_GID}` instead of the same values as text, so they follow the preferences |
 
 If a service needs an exception, such as an image that must start as root,
