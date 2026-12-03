@@ -645,9 +645,15 @@ Before `up` and `down` change Docker, holo SHALL list the project's containers a
 - **WHEN** `docker ps` fails during the check of `up` or `down`
 - **THEN** holo fails, and runs no `docker compose … up -d` or `docker compose … down`
 
+#### Scenario: Missing env file on down
+
+- **GIVEN** a service of the stack names an `env_file` that does not exist, so `docker compose … config --format json` fails
+- **WHEN** the user runs `holo docker down`
+- **THEN** holo reads the project name with `docker compose … config --no-env-resolution --format json` and checks the project's folders as above
+
 #### Scenario: Configuration cannot be read on down
 
-- **WHEN** `docker compose … config --format json` fails during `down`
+- **WHEN** `docker compose … config --format json` and `docker compose … config --no-env-resolution --format json` both fail during `down`
 - **THEN** holo warns that it can't check the project's folders, runs no `docker ps`, and still runs `docker compose … down --remove-orphans`
 
 #### Scenario: Project named by hand
