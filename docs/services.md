@@ -35,8 +35,8 @@ one host only, use a [local override](#local-overrides).
 ### Names
 
 A service name must be a lowercase DNS label: lowercase letters, digits,
-and `-`, 2 to 63 characters. It must start and end with a letter or digit,
-so `<name>.internal` is a valid hostname. holo refuses the names `core` and
+and `-`, 2 to 55 characters. It must start and end with a letter or digit,
+so `<name>.internal` is a valid hostname that Docker accepts. holo refuses the names `core` and
 `app`, because older holo versions used folders with those names. holo never
 overwrites a service that already exists. A template service also defines
 helper services, such as `autoheal-socket-proxy` beside `autoheal`. holo

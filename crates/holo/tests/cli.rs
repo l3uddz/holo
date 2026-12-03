@@ -4550,6 +4550,22 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 }
 
 #[test]
+fn docker_new_refuses_a_name_too_long_for_its_hostname() {
+    let fx = Fixture::new();
+    let long = "a".repeat(56);
+    fx.holo()
+        .args(["docker", "new", &long, "--image", "redis:7"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("2 to 55 lowercase letters"));
+    assert!(!fx.path(&format!("stack/{long}")).exists());
+    fx.holo()
+        .args(["docker", "new", &long[1..], "--image", "redis:7"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn docker_new_refuses_a_registered_folder_that_is_no_stack() {
     let fx = Fixture::unregistered();
     fs::create_dir_all(fx.path("media")).unwrap();
