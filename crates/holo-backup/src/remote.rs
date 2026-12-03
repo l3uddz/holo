@@ -6,7 +6,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{Progress, Total, detail, done, note, step};
 use serde::Deserialize;
@@ -127,7 +127,7 @@ impl<'a> Remote<'a> {
         let Some(runs) = self.checked_listing(self.runs())? else {
             return Ok(ExitCode::FAILURE);
         };
-        let name = download_name(&runs, requested)?;
+        let name = self.download_name(&runs, requested)?;
         self.interrupt.check()?;
         manifest::create_backup_dir(base)?;
         let run = Run::start_download(base, name)?;
@@ -167,6 +167,28 @@ impl<'a> Remote<'a> {
             }
         }
         Ok(uploaded)
+    }
+
+    /// The run to download: for `latest`, the newest uploaded run whose
+    /// manifest holo can read, with a warning for each newer one it skips.
+    /// A named run must have a readable manifest too.
+    fn download_name<'r>(&self, runs: &'r Runs, requested: &str) -> Result<&'r str> {
+        if requested == "latest" {
+            for (name, _) in runs.iter().rev().filter(|(_, run)| run.uploaded()) {
+                if self.remote_health(name)?.is_some() {
+                    return Ok(name);
+                }
+            }
+            bail!("there are no uploaded backup runs with a readable manifest for this host");
+        }
+        let name = runs
+            .get_key_value(requested)
+            .filter(|(_, run)| run.uploaded())
+            .map(|(name, _)| name.as_str())
+            .with_context(|| format!("backup run {requested} is not uploaded"))?;
+        self.read_health(name)
+            .with_context(|| format!("backup run {name} has no readable manifest on the remote"))?;
+        Ok(name)
     }
 
     fn remote_health(&self, name: &str) -> Result<Option<bool>> {
@@ -651,20 +673,6 @@ fn check_sizes(local: &Files, remote: &Files) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn download_name<'a>(runs: &'a Runs, requested: &str) -> Result<&'a str> {
-    if requested == "latest" {
-        return runs
-            .iter()
-            .rev()
-            .find_map(|(name, run)| run.uploaded().then_some(name.as_str()))
-            .context("there are no uploaded backup runs for this host");
-    }
-    runs.get_key_value(requested)
-        .filter(|(_, run)| run.uploaded())
-        .map(|(name, _)| name.as_str())
-        .with_context(|| format!("backup run {requested} is not uploaded"))
 }
 
 fn protect_download(dir: &Path) -> Result<()> {
