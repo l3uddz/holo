@@ -52,13 +52,17 @@ Follow the next steps that holo prints.
 
 - `holo docker disable <service>` writes `.disabled`. The next
   `holo docker up <stack>` stops its containers.
+- If it was the stack's last enabled service and the stack has no base
+  `compose.yml`, `up` fails with `no service selected` and the container
+  keeps running. Run `holo docker down <stack>` instead.
 - `holo docker enable <service>` removes it.
 
 ## Remove a service
 
 1. Ask the user first.
-2. Run `holo docker disable <service>`, then `holo docker up <stack>`.
-3. Delete the service folder.
+2. Run `holo docker disable <service>`, then `holo docker up <stack>`, or
+   `holo docker down <stack>` for the stack's last enabled service.
+3. Delete the service folder once that command succeeded.
 4. App data stays in `${HOLO_DATA_DIR}/<name>`. Delete it only when the user
    asks.
 
