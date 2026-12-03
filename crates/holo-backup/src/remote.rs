@@ -56,6 +56,8 @@ struct Remote<'a> {
     /// The rclone command that compares an upload with the local run,
     /// chosen at the first upload.
     check: Cell<Option<&'static str>>,
+    /// Whether holo already warned that an upload check compared sizes only.
+    warned_sizes: Cell<bool>,
 }
 
 impl<'a> Remote<'a> {
@@ -70,6 +72,7 @@ impl<'a> Remote<'a> {
             host,
             interrupt,
             check: Cell::new(None),
+            warned_sizes: Cell::new(false),
         })
     }
 
@@ -241,11 +244,13 @@ impl<'a> Remote<'a> {
         let remote = run_files(self.interrupt, &path)?;
         check_remote_files(local, &remote)?;
         check_sizes(local, &remote)?;
-        rclone::run(
+        if rclone::check(
             self.interrupt,
             self.check_command(&path)?,
             [OsStr::new("--one-way")].into_iter().chain(args),
-        )?;
+        )? {
+            self.warn_sizes_only();
+        }
         rclone::run(
             self.interrupt,
             "copyto",
@@ -273,14 +278,21 @@ impl<'a> Remote<'a> {
         } else if self.is_crypt(path)? {
             "cryptcheck"
         } else {
-            warn!(
-                "the backup remote has no hash that rclone can compare, so the upload check compares only file sizes"
-            );
+            self.warn_sizes_only();
             "check"
         };
         debug!("uploads are checked with rclone {command}");
         self.check.set(Some(command));
         Ok(command)
+    }
+
+    /// Warns once per command that an upload check compared only sizes.
+    fn warn_sizes_only(&self) {
+        if !self.warned_sizes.replace(true) {
+            warn!(
+                "rclone could not compare the hash of every uploaded file, so the upload check compares only the sizes of those files"
+            );
+        }
     }
 
     fn has_hashes(&self, path: &str) -> Result<bool> {

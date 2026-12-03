@@ -182,6 +182,12 @@ stats_if_requested() {
     fi
 }
 
+unchecked_if_requested() {
+    if [ "${FAKE_RCLONE_UNCHECKED-}" = 1 ]; then
+        echo '{"level":"notice","msg":"2 hashes could not be checked"}' >&2
+    fi
+}
+
 path() {
     case "$1" in
         copy:*) printf '%s/%s\n' "$FAKE_ROOT/remote" "${1#copy:}" ;;
@@ -285,6 +291,7 @@ print(json.dumps([
         target=$(path "$3")
         exclusion=$4
         transfer_files
+        unchecked_if_requested
         echo '{"level":"notice","msg":"2 matching files"}' >&2
         ;;
     backend)
@@ -307,6 +314,7 @@ print(json.dumps([
         operation=check
         FAKE_RCLONE_HASHES=
         transfer_files
+        unchecked_if_requested
         ;;
     copyto)
         source=$(path "$1")
@@ -2485,10 +2493,40 @@ fn crypt_remotes_check_uploads_with_cryptcheck() {
         .env("FAKE_RCLONE_CRYPT", "1")
         .assert()
         .success()
-        .stderr(predicate::str::contains("compares only file sizes").not());
+        .stderr(predicate::str::contains("compares only the sizes").not());
     let log = fx.rclone_log();
     assert!(log.contains("\ncryptcheck --log-level NOTICE --use-json-log --one-way "));
     assert!(!log.contains("\ncheck "));
+}
+
+#[test]
+fn a_check_that_could_not_compare_hashes_warns_once_and_uploads() {
+    for crypt in [false, true] {
+        let fx = Fixture::with_rclone();
+        fx.seed_run(FIRST_RUN);
+        fx.seed_run(SECOND_RUN);
+        let mut command = fx.remote();
+        command
+            .args(["backup", "upload"])
+            .env("FAKE_RCLONE_UNCHECKED", "1");
+        if crypt {
+            command
+                .env("FAKE_RCLONE_HASHES", "none")
+                .env("FAKE_RCLONE_CRYPT", "1");
+        }
+        command
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("the upload check compares only the sizes").count(1));
+        for run in [FIRST_RUN, SECOND_RUN] {
+            assert!(
+                fx.remote_host("host")
+                    .join(run)
+                    .join("manifest.toml")
+                    .is_file()
+            );
+        }
+    }
 }
 
 #[test]
@@ -2499,11 +2537,12 @@ fn a_remote_without_a_hash_checks_sizes_and_warns() {
     fx.remote()
         .args(["backup", "upload"])
         .env("FAKE_RCLONE_HASHES", "none")
+        .env("FAKE_RCLONE_UNCHECKED", "1")
         .assert()
         .success()
         .stderr(
             predicate::str::contains(
-                "the backup remote has no hash that rclone can compare, so the upload check compares only file sizes",
+                "rclone could not compare the hash of every uploaded file, so the upload check compares only the sizes of those files",
             )
             .count(1),
         );

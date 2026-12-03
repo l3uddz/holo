@@ -90,6 +90,20 @@ pub(crate) fn run(
     read_stdout(operation, output(Some(interrupt), operation, args, None)?)
 }
 
+/// Runs `rclone check` or `cryptcheck` like [`run`], and returns whether
+/// it passed although it could not compare the hash of some files, so it
+/// compared only their sizes.
+pub(crate) fn check(
+    interrupt: &Interrupt,
+    operation: &str,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+) -> Result<bool> {
+    let output = output(Some(interrupt), operation, args, None)?;
+    let unchecked = output.diagnostics.unchecked_hashes;
+    read_stdout(operation, output)?;
+    Ok(unchecked)
+}
+
 pub(crate) fn copy(
     interrupt: &Interrupt,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
@@ -218,6 +232,8 @@ struct Diagnostics {
     // error from an error on another file.
     first_cause: Option<(String, String)>,
     more_errors: bool,
+    /// A check logged that it could not compare some hashes.
+    unchecked_hashes: bool,
 }
 
 impl Diagnostics {
@@ -286,6 +302,7 @@ fn read_diagnostics(
         if !line.is_empty()
             && let Some(message) = diagnostics.message(line, progress)
         {
+            diagnostics.unchecked_hashes |= message.ends_with("hashes could not be checked");
             show_message(&message);
             diagnostics.last = Some(message);
         }
@@ -349,6 +366,19 @@ mod tests {
         assert_eq!(drive_upload_limit(None), Some("true"));
         assert_eq!(drive_upload_limit(Some(OsStr::new("false"))), None);
         assert_eq!(drive_upload_limit(Some(OsStr::new("true"))), None);
+    }
+
+    #[test]
+    fn a_check_notes_hashes_it_could_not_compare() {
+        let unchecked = br#"{"level":"notice","msg":"2 hashes could not be checked"}
+{"level":"notice","msg":"2 matching files"}
+"#;
+        let diagnostics = read_diagnostics(unchecked.as_slice(), None, |_| {}).unwrap();
+        assert!(diagnostics.unchecked_hashes);
+        let matching = br#"{"level":"notice","msg":"2 matching files"}
+"#;
+        let diagnostics = read_diagnostics(matching.as_slice(), None, |_| {}).unwrap();
+        assert!(!diagnostics.unchecked_hashes);
     }
 
     #[test]
