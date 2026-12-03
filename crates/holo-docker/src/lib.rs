@@ -18,6 +18,7 @@ mod dotenv;
 mod exec;
 mod files;
 mod ghcr;
+mod git;
 mod images;
 mod infra;
 mod ingress;
@@ -170,17 +171,7 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
-    if matches!(
-        args.command,
-        DockerCommand::Up { .. } | DockerCommand::Down { .. } | DockerCommand::Config { .. }
-    ) {
-        interrupt::run(|| run_command(args, config))
-    } else {
-        run_command(args, config)
-    }
-}
-
-fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
+    let mut config = config;
     match &args.command {
         DockerCommand::Enable { service } => set_enabled(&config, service, true),
         DockerCommand::Disable { service } => set_enabled(&config, service, false),
@@ -209,20 +200,9 @@ fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
             };
             new_service(&mut config, target, source)
         }
-        DockerCommand::Up { stacks } => {
-            let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Refuse);
-            each(&config, stacks, Order::InfraFirst, rule, |name, stack| {
-                up(name, stack, &config)
-            })
-        }
-        DockerCommand::Down { stacks } => each(
-            &config,
-            stacks,
-            Order::InfraLast,
-            Disabled::Run,
-            |name, stack| Deployment::new(name, stack, &config).with_dns().down(),
-        ),
-        DockerCommand::Config { stacks } => {
+        DockerCommand::Up { stacks } => deploy_and_offer(&config, stacks, git::Action::Up),
+        DockerCommand::Down { stacks } => deploy_and_offer(&config, stacks, git::Action::Down),
+        DockerCommand::Config { stacks } => interrupt::run(|| {
             let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Note);
             each(&config, stacks, Order::InfraFirst, rule, |name, stack| {
                 // `config` still validates, so the user can see the stack
@@ -232,9 +212,32 @@ fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
                 }
                 Deployment::new(name, stack, &config).config()
             })
-        }
+        }),
         DockerCommand::Ls { stacks } => list(&target::select(&config, stacks, Order::InfraFirst)?),
     }
+}
+
+fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> Result<()> {
+    let (order, disabled) = match action {
+        git::Action::Up => (
+            Order::InfraFirst,
+            Disabled::for_names(stacks, Disabled::Skip, Disabled::Refuse),
+        ),
+        git::Action::Down => (Order::InfraLast, Disabled::Run),
+    };
+    let mut acted_on = Vec::new();
+    interrupt::run(|| {
+        each(config, stacks, order, disabled, |name, stack| {
+            match action {
+                git::Action::Up => up(name, stack, config)?,
+                git::Action::Down => Deployment::new(name, stack, config).with_dns().down()?,
+            }
+            acted_on.push((name.to_owned(), stack.root().to_owned()));
+            Ok(())
+        })
+    })?;
+    git::offer(&acted_on, action);
+    Ok(())
 }
 
 /// The request of `holo docker override`, or `None` for another command.
@@ -503,7 +506,7 @@ fn each(
     names: &[String],
     order: Order,
     disabled: Disabled,
-    step: impl Fn(&str, &Stack) -> Result<()>,
+    mut step: impl FnMut(&str, &Stack) -> Result<()>,
 ) -> Result<()> {
     let selected = target::select(config, names, order)?;
     if disabled == Disabled::Refuse

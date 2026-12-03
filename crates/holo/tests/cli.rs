@@ -1364,7 +1364,11 @@ fn quiet_still_shows_docker_output_indented() {
 #[test]
 fn docker_down_removes_orphans() {
     let fx = Fixture::new();
-    fx.holo().args(["docker", "down"]).assert().success();
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("git -C").not());
     assert_eq!(
         fx.read("docker.log"),
         "context inspect --format {{.Endpoints.docker.Host}}\n\
@@ -1373,6 +1377,118 @@ fn docker_down_removes_orphans() {
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n"
     );
+}
+
+const GIT_TEST_ENV: [(&str, &str); 2] = [
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+];
+
+fn stack_git(fx: &Fixture) -> std::process::Command {
+    let mut git = std::process::Command::new("git");
+    git.env_clear()
+        .env("PATH", path_with(&bins().join(fx.bin)))
+        .envs(GIT_TEST_ENV)
+        .current_dir(fx.path("stack"))
+        .stdin(Stdio::null());
+    git
+}
+
+fn git_output(fx: &Fixture, args: &[&str]) -> Vec<u8> {
+    let output = stack_git(fx).args(args).output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+fn init_stack_git(fx: &Fixture) -> bool {
+    match stack_git(fx).arg("--version").output() {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        output => assert!(output.unwrap().status.success()),
+    }
+    git_output(fx, &["init", "-q"]);
+    git_output(fx, &["config", "user.name", "Example"]);
+    git_output(fx, &["config", "user.email", "git@example.com"]);
+    fx.write("stack/.holo-stack", "");
+    git_output(fx, &["add", "-A"]);
+    git_output(fx, &["commit", "-qm", "Initial stack"]);
+    true
+}
+
+#[test]
+fn docker_up_and_down_print_git_commands_without_staging_or_committing() {
+    let fx = Fixture::new();
+    if !init_stack_git(&fx) {
+        return;
+    }
+    fx.write("stack/redis/compose.yml", "services: {}\n# hand edit\n");
+    let head = git_output(&fx, &["rev-parse", "HEAD"]);
+
+    for action in ["up", "down"] {
+        let top = fx.path("stack");
+        fx.holo()
+            .envs(GIT_TEST_ENV)
+            .args(["docker", action])
+            .assert()
+            .success()
+            .stdout("")
+            .stderr(predicate::str::contains(format!(
+                "1 changed files in {}",
+                top.display()
+            )))
+            .stderr(predicate::str::contains(format!(
+                "git -C {} status",
+                top.display()
+            )))
+            .stderr(predicate::str::contains(format!(
+                "git -C {} commit",
+                top.display()
+            )))
+            .stderr(predicate::str::contains(format!(
+                "git -C {} push",
+                top.display()
+            )))
+            .stderr(predicate::str::contains("[y/N]").not());
+        assert_eq!(git_output(&fx, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git_output(&fx, &["diff", "--cached", "--name-only"]), b"");
+    }
+}
+
+#[test]
+fn docker_up_is_silent_about_git_when_only_generated_files_change() {
+    let fx = Fixture::new();
+    if !init_stack_git(&fx) {
+        return;
+    }
+
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("git -C").not())
+        .stderr(predicate::str::contains("changed files").not());
+    assert!(fx.path("stack/.compose.auto.yml").exists());
+}
+
+#[test]
+fn docker_up_failure_skips_the_git_offer() {
+    let fx = Fixture::new().with_bin("failing-pull");
+    if !init_stack_git(&fx) {
+        return;
+    }
+    fx.write("stack/redis/compose.yml", "services: {}\n# hand edit\n");
+
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("git -C").not())
+        .stderr(predicate::str::contains("changed files").not());
 }
 
 /// The folder listing of the project `stack`, as holo runs it.

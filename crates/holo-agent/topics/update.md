@@ -27,12 +27,11 @@ Update only when the user asks.
 2. holo never deploys by itself. For each rewritten file it names the stack.
    Run `holo docker config <stack>`, then `holo docker up <stack>` when the
    user asks.
-3. If the stack folders are in a git repository, tell the user that holo
-   rewrote tracked files and does not commit them. Commit the rewritten
-   `compose.yml` files, as the repository's own rules say. Until then, a
-   `git reset --hard`, `git checkout` or `git stash` puts the old template
-   versions back, and the next `holo docker up` deploys them and recreates
-   those containers.
+3. If the stack folders are in a git repository, tell the user that
+   `holo update` rewrote tracked files. Commit the rewritten `compose.yml`
+   files with git only when the user asks. Until then, a `git reset --hard`,
+   `git checkout` or `git stash` puts the old template versions back.
+   The next `holo docker up` then deploys them and recreates those containers.
 
 ## Template files
 

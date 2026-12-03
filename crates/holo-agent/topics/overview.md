@@ -42,6 +42,10 @@ DNS records, preferences, key settings, backups and restores.
 - If the stack folders are in a git repository, never discard local changes
   to managed template files with `git reset --hard`, `git checkout` or
   `git stash`: they may be a `holo update` that is not committed yet.
+- Agents run holo without a terminal. When `holo docker up` or
+  `holo docker down` succeeds and the repository has changes to offer,
+  holo prints the git commands without asking. Commit with git only
+  when the user asks. Review the paths before you stage files.
 
 ## Find things
 
