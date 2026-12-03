@@ -12,7 +12,7 @@ use tracing::warn;
 use crate::proc;
 use crate::signals::Interrupt;
 
-const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .HostConfig.NetworkMode}} {{json (index .Config.Labels \"holo.backup.stop\")}} {{json .HostConfig.AutoRemove}}";
+const INSPECT: &str = "{{json .Id}} {{json .Name}} {{json .Mounts}} {{json .HostConfig.NetworkMode}} {{json (index .Config.Labels \"holo.backup.stop\")}} {{json .HostConfig.AutoRemove}} {{json .State.Paused}}";
 
 pub(crate) struct Containers(Vec<Container>);
 
@@ -37,7 +37,15 @@ enum Choice {
 }
 
 #[derive(Deserialize)]
-struct Container(String, String, Vec<Mount>, String, Option<String>, bool);
+struct Container(
+    String,
+    String,
+    Vec<Mount>,
+    String,
+    Option<String>,
+    bool,
+    bool,
+);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -112,16 +120,8 @@ impl Containers {
         }
         let providers = self.providers();
         add_dependents(&providers, &mut chosen);
-        if let Some(container) = chosen
-            .iter()
-            .map(|&i| &self.0[i])
-            .find(|container| container.5)
-        {
-            anyhow::bail!(
-                "container {} is removed when it stops (--rm), so holo cannot start it again; \
-                 wait until it ends or stop it, then run again",
-                container.name()
-            );
+        for container in chosen.iter().map(|&i| &self.0[i]) {
+            container.check_restorable()?;
         }
         Ok(Selection {
             stop: ordered(&self.0, &providers, &chosen)?,
@@ -152,6 +152,25 @@ impl Containers {
 impl Container {
     fn name(&self) -> &str {
         self.1.trim_start_matches('/')
+    }
+
+    /// Refuses a container that holo cannot bring back as it was after it
+    /// stops it: one that Docker removes when it stops, or a paused one,
+    /// which Docker resumes to stop it.
+    fn check_restorable(&self) -> Result<()> {
+        ensure!(
+            !self.5,
+            "container {} is removed when it stops (--rm), so holo cannot start it again; \
+             wait until it ends or stop it, then run again",
+            self.name()
+        );
+        ensure!(
+            !self.6,
+            "container {} is paused, and Docker resumes a paused container to stop it; \
+             unpause or stop it, then run again",
+            self.name()
+        );
+        Ok(())
     }
 
     fn matches(&self, id: &str) -> bool {
@@ -478,6 +497,7 @@ mod tests {
             "bridge".to_owned(),
             None,
             false,
+            false,
         );
 
         let choice = writer
@@ -502,6 +522,7 @@ mod tests {
                 [{"Type": "bind", "Source": data.join("alias/private/writer"), "RW": true}],
                 "bridge",
                 null,
+                false,
                 false
             ]]))
             .unwrap(),
@@ -522,18 +543,28 @@ mod tests {
 
     #[test]
     fn refuses_an_auto_remove_writer_or_namespace_dependent() {
+        refuses_a_flagged_writer_or_dependent(5, "is removed when it stops (--rm)");
+    }
+
+    #[test]
+    fn refuses_a_paused_writer_or_namespace_dependent() {
+        refuses_a_flagged_writer_or_dependent(6, "is paused, and Docker resumes");
+    }
+
+    /// Sets field `field` of the writer, then of its namespace dependent,
+    /// and expects `select` to refuse that container with `message`.
+    fn refuses_a_flagged_writer_or_dependent(field: usize, message: &str) {
         let dir = tempfile::tempdir().unwrap();
         let data = dir.path().canonicalize().unwrap();
         let app = data.join("db");
         fs::create_dir(&app).unwrap();
-        for (writer, dependent, name) in [(true, false, "writer"), (false, true, "dependent")] {
-            let containers = Containers(
-                serde_json::from_value(serde_json::json!([
-                    ["aa", "/writer", [{"Type": "bind", "Source": &app, "RW": true}], "bridge", null, writer],
-                    ["bb", "/dependent", [], "container:aa", null, dependent]
-                ]))
-                .unwrap(),
-            );
+        for (flagged, name) in [(0, "writer"), (1, "dependent")] {
+            let mut rows = serde_json::json!([
+                ["aa", "/writer", [{"Type": "bind", "Source": &app, "RW": true}], "bridge", null, false, false],
+                ["bb", "/dependent", [], "container:aa", null, false, false]
+            ]);
+            rows[flagged][field] = true.into();
+            let containers = Containers(serde_json::from_value(rows).unwrap());
 
             let error = containers
                 .select(&app, &data, false, &mut BTreeSet::new())
@@ -542,7 +573,7 @@ mod tests {
             assert!(
                 error
                     .to_string()
-                    .starts_with(&format!("container {name} is removed when it stops (--rm)")),
+                    .starts_with(&format!("container {name} {message}")),
                 "{error}"
             );
         }

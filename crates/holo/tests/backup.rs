@@ -1246,7 +1246,7 @@ fn container_line(
     auto_remove: bool,
 ) -> String {
     format!(
-        "\"{id}\" \"/{name}\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"{network}\" {stop} {auto_remove}\n",
+        "\"{id}\" \"/{name}\" [{{\"Type\":\"bind\",\"Source\":\"{}\",\"RW\":true}}] \"{network}\" {stop} {auto_remove} false\n",
         fx.path(folder).display(),
     )
 }
@@ -1283,6 +1283,17 @@ fn stop_fixture() -> Fixture {
 
 const AUTO_REMOVE_ERROR: &str = "container job is removed when it stops (--rm), so holo cannot start it again; \
                                 wait until it ends or stop it, then run again";
+
+const PAUSED_ERROR: &str = "container job is paused, and Docker resumes a paused container to stop it; \
+                            unpause or stop it, then run again";
+
+/// Adds the paused container `job`, which writes into the app `alpha`.
+fn add_paused_writer(fx: &Fixture) {
+    let job = container_line(fx, "ee", "job", "data/alpha", "bridge", "null", false)
+        .replace(" false false\n", " false true\n");
+    let inspected = fs::read_to_string(fx.path("inspected")).unwrap();
+    fx.write("inspected", &(inspected + &job));
+}
 
 fn add_auto_remove_writer(fx: &Fixture) {
     let job = container_line(fx, "ee", "job", "data/alpha", "bridge", "null", true);
@@ -1349,13 +1360,13 @@ fn writable_app_binds_take_priority_over_broad_binds() {
         "inspected",
         &format!(
             concat!(
-                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null false"#,
+                r#""aa" "/reader" [{{"Type":"bind","Source":"/","RW":false}}] "bridge" null false false"#,
                 "\n",
                 r#""bb" "/reader-writer" [{{"Type":"bind","Source":"/","RW":false}},"#,
-                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null false"#,
+                r#"{{"Type":"bind","Source":"{app}","RW":true}}] "bridge" null false false"#,
                 "\n",
                 r#""cc" "/broad-writer" [{{"Type":"bind","Source":"{app}","RW":true}},"#,
-                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null false"#,
+                r#"{{"Type":"bind","Source":"{data}","RW":true}}] "bridge" null false false"#,
                 "\n",
             ),
             app = fx.path("data/alpha").display(),
@@ -4002,6 +4013,20 @@ fn restore_exchanges_app_data_and_restarts_even_opted_out_containers() {
 }
 
 #[test]
+fn restore_refuses_to_stop_a_paused_container() {
+    let fx = backed_up();
+    add_paused_writer(&fx);
+    restore(&fx)
+        .arg("alpha")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(PAUSED_ERROR));
+    let log = fx.log();
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
+    assert!(!log.contains("__helper exchange"));
+}
+
+#[test]
 fn restore_refuses_to_stop_an_auto_remove_container() {
     let fx = backed_up();
     fx.write("data/alpha/data", "changed after backup");
@@ -4695,6 +4720,23 @@ fn a_stop_failure_marks_one_app_failed_and_restores_attempted_ids() {
         .stderr(predicate::str::contains("finished with failures"));
     assert!(fx.log().contains("start aa\nstart bb\n"));
     assert!(!fx.path("config/backup-stopped").exists());
+    assert!(!fx.run().join("apps/alpha.tar.zst").exists());
+    assert!(fx.run().join("apps/beta.tar.zst").is_file());
+}
+
+#[test]
+fn backup_fails_only_the_app_that_would_stop_a_paused_container() {
+    let fx = stop_fixture();
+    fx.app("beta");
+    add_paused_writer(&fx);
+    fx.create()
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app alpha failed"))
+        .stderr(predicate::str::contains(PAUSED_ERROR));
+    let log = fx.log();
+    assert!(log.contains("{{json .State.Paused}}"));
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
     assert!(!fx.run().join("apps/alpha.tar.zst").exists());
     assert!(fx.run().join("apps/beta.tar.zst").is_file());
 }
