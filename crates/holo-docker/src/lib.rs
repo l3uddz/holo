@@ -10,6 +10,7 @@
 
 mod address;
 mod compose;
+mod conventions;
 mod deploy;
 mod dns;
 mod dns_plan;

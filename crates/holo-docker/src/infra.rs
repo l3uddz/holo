@@ -2,6 +2,8 @@
 //! of the infra templates, the host-wide controllers that run once per host
 //! and serve every stack.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
 use holo_log::done;
@@ -83,6 +85,22 @@ fn compose_names(stack: &Stack) -> Result<(Vec<Defined>, Vec<String>)> {
         taken.push(owner);
     }
     Ok((defined, taken))
+}
+
+/// The Compose service names that the managed template files of `stack`
+/// define: each template service and its helpers.
+pub(crate) fn managed_names(stack: &Stack) -> Result<BTreeSet<String>> {
+    let mut names = compose_names(stack)?
+        .0
+        .into_iter()
+        .map(|(name, _, _)| name)
+        .collect::<BTreeSet<_>>();
+    for service in stack.services()? {
+        if managed_of(&service).is_some() {
+            names.insert(service.name().to_owned());
+        }
+    }
+    Ok(names)
 }
 
 /// Refuses a new service `name` of `stack`, registered as `stack_name`,

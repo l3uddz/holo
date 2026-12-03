@@ -169,7 +169,13 @@ impl Fixture {
         self.write(&format!("{name}/app/compose.yml"), "services: {}\n");
     }
 
+    /// Writes the resolved configuration of `stack`. Each service runs as a
+    /// user, so the image step's output shows no convention warning.
     fn resolve(&self, stack: &str, project: &str, services: &str) {
+        let mut services: serde_json::Value = serde_json::from_str(services).unwrap();
+        for service in services.as_object_mut().unwrap().values_mut() {
+            service["user"] = "1000:1000".into();
+        }
         self.write(
             &format!("{stack}/.test-resolved.json"),
             &format!("{{\"name\":\"{project}\",\"services\":{services}}}"),

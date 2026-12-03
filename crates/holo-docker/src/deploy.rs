@@ -11,6 +11,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::compose::{self, IngressFile};
+use crate::conventions;
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
@@ -18,6 +19,7 @@ use crate::exec::{self, Cmd};
 use crate::files::{self, Snapshot};
 use crate::ghcr::{self, Credentials};
 use crate::images;
+use crate::infra;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::interrupt::{self, Interrupted};
 use crate::labels;
@@ -448,6 +450,7 @@ impl<'a> Deployment<'a> {
                     Ok(resolved)
                 }),
         )?;
+        self.check_conventions(&resolved)?;
         if !self.wire_ingress(&resolved)?.is_empty() {
             step!("validating configuration with routes");
             self.compose(["config", "--quiet"], IngressFile::Include)?;
@@ -665,6 +668,7 @@ impl<'a> Deployment<'a> {
                 .collect(),
         };
 
+        self.check_conventions(&config)?;
         self.bind_mounts(&config)?;
         Ok(Prepared {
             wired,
@@ -863,6 +867,48 @@ impl<'a> Deployment<'a> {
             }
             Err(err)
         })
+    }
+
+    /// Warns about each service that breaks one of holo's conventions. It
+    /// reads the configuration once more without interpolation, to tell a
+    /// literal from a `${NAME}`; without it, holo skips those checks.
+    fn check_conventions(&self, resolved: &Value) -> Result<()> {
+        if self.quiet {
+            return Ok(());
+        }
+        let raw = compose::command(
+            self.stack,
+            ["config", "--no-interpolate", "--format", "json"],
+            IngressFile::Omit,
+        )
+        .envs(&self.env)
+        .output(self.stack.root())
+        .and_then(|json| compose::parse_config(&json));
+        let raw = match raw {
+            Ok(raw) => Some(raw),
+            Err(err) => {
+                debug!(
+                    "not checking literal values: {:#}",
+                    interrupt::before_recovery(err)?
+                );
+                None
+            }
+        };
+        let skip = infra::managed_names(self.stack).unwrap_or_else(|err| {
+            debug!("not reading the managed template files: {err:#}");
+            BTreeSet::new()
+        });
+        let ids = self.config.get(Key::Uid).zip(self.config.get(Key::Gid));
+        let host = conventions::Host {
+            data_dir: self.data_dir.clone(),
+            root: self.stack.root().to_owned(),
+            timezone: self.config.get(Key::Timezone).map(str::to_owned),
+            ids: ids.map(|(uid, gid)| format!("{uid}:{gid}")),
+        };
+        for warning in conventions::check(resolved, raw.as_ref(), &skip, &host) {
+            warn!("{warning}");
+        }
+        Ok(())
     }
 
     /// The resolved configuration. It may contain secrets, so it is never

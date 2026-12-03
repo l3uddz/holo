@@ -23,7 +23,7 @@ use tempfile::TempDir;
 /// lists no containers of the project, and answers
 /// `compose config --format json` with the project `stack`, a resolved
 /// secret, a diagnostic quoting it, and one bind mount inside and one
-/// outside the data directory. Its service's image is the test's `image`,
+/// outside the data directory, whose convention warning a label turns off. Its service's image is the test's `image`,
 /// or `ghcr.io/owner/app:v1`. The project's folder listing prints the
 /// test's `project-containers`, or fails when `project-ps-fails` exists.
 /// For service listing, it records the directory and uses `service-list` if
@@ -94,7 +94,7 @@ case "$*" in
     fi ;;
   *"config --format json"*)
     image=$(cat "$HOLO_TEST_DIR/image" 2>/dev/null || echo ghcr.io/owner/app:v1)
-    printf '{"name":"stack","services":{"a":{"image":"%s","environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$image" "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
+    printf '{"name":"stack","services":{"a":{"image":"%s","user":"1000:1000","labels":{"holo.check.mounts":"false"},"environment":{"TOKEN":"json-s3cret"},"volumes":[{"type":"bind","source":"%s/a"},{"type":"bind","source":"%s/outside"}]}}}' "$image" "$HOLO_DATA_DIR" "$HOLO_TEST_DIR"
     echo "diagnostic json-s3cret" >&2 ;;
 esac
 "#;
@@ -110,7 +110,8 @@ esac
 "#;
 
 /// Fake `docker` like [`FAKE_DOCKER`], but `compose config --format json`
-/// prints the test's `resolved.json`, so tests choose the services' labels.
+/// prints the test's `resolved.json`, so tests choose the services' labels,
+/// and `--no-interpolate` prints its `raw.json`.
 /// If the command includes the labels file, it uses
 /// `resolved-with-labels.json` when that fixture exists. With
 /// `terminate-route-inspection`, it sends SIGTERM before returning that JSON.
@@ -129,6 +130,7 @@ case "$*" in
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
+  *"config --no-interpolate --format json"*) cat "$HOLO_TEST_DIR/raw.json" 2>/dev/null || true ;;
   *" -f .compose.auto.labels.yml "*"config --format json"*)
     if [ -e "$HOLO_TEST_DIR/terminate-route-inspection" ]; then
       kill -s TERM "$PPID"
@@ -1100,7 +1102,8 @@ fn docker_config_generates_includes_and_validates() {
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n"
     );
 }
 
@@ -1166,6 +1169,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml pull\n\
@@ -3700,6 +3704,7 @@ fn docker_config_writes_tunnel_routes_and_validates_them() {
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml config --quiet\n";
     assert_eq!(fx.read("docker.log"), commands);
 
@@ -3800,6 +3805,7 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_tunnel\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
@@ -3902,6 +3908,7 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
          network create --label holo.managed=true holo_direct\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
@@ -4820,7 +4827,8 @@ fn service_names_must_be_unique_across_registered_stacks() {
         "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --quiet\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n"
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n"
     );
 
     fx.holo()
@@ -6284,4 +6292,44 @@ fn override_keeps_an_invalid_editor_save() {
             "with `holo docker override stack/redis`, or remove it",
         ));
     assert!(fx.read(REDIS_LOCAL).ends_with("    image: [\n"));
+}
+
+#[test]
+fn docker_config_warns_about_services_that_break_conventions() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.set("timezone", "Europe/London");
+    fx.write(
+        "resolved.json",
+        r#"{"name":"stack","services":{
+            "web":{"environment":{"API_TOKEN":"tok-s3cret"},
+                   "volumes":[{"type":"bind","source":"/srv/elsewhere","target":"/data"}]},
+            "worker":{"user":"1000:1000","labels":{"holo.check.literals":"false"},
+                      "environment":{"TZ":"Europe/London"}}}}"#,
+    );
+    fx.write(
+        "raw.json",
+        r#"{"name":"stack","services":{
+            "web":{"environment":{"API_TOKEN":"tok-s3cret","TZ":"Europe/London"}},
+            "worker":{"user":"1000:1000","environment":{"TZ":"Europe/London"}}}}"#,
+    );
+    let output = fx.holo().args(["docker", "config"]).output().unwrap();
+    assert!(output.status.success());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    let warnings = stderr
+        .lines()
+        .filter(|line| line.starts_with("! service "))
+        .map(|line| line.split(';').next().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        warnings,
+        [
+            "! service web sets no `user:`, so it runs as the image's user, often root",
+            "! service web mounts /srv/elsewhere outside data_dir and the stack, so `holo backup` does not cover it",
+            "! service web sets API_TOKEN to a literal value, which looks like a secret",
+            "! service web writes the host's TZ as a literal",
+        ],
+        "{stderr}"
+    );
+    assert!(!stderr.contains("tok-s3cret"), "{stderr}");
+    assert!(stderr.ends_with("✓ configuration is valid\n"), "{stderr}");
 }

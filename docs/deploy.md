@@ -60,7 +60,8 @@ holo docker config media
 `config` writes the generated files and asks Compose to read the stack. It
 starts nothing. It logs `configuration is valid` when every check passes. If
 Compose finds a problem, holo shows the Compose error message, so that you
-can fix it.
+can fix it. It also warns about services that break holo's
+[conventions](services.md#conventions-that-holo-checks), and so does `up`.
 
 ## List services
 
