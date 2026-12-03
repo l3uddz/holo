@@ -923,7 +923,7 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 
 #### Scenario: Untracked env file
 
-- **GIVEN** an untracked `media/plex/.env` and a changed `media/plex/compose.yml`
+- **GIVEN** an untracked `media/plex/.env`, `.env.<name>`, `<name>.env` or `env.toml`, and a changed `media/plex/compose.yml`
 - **WHEN** the user runs `holo docker up media` on a terminal and answers no to the question about `.env` files, then yes to the commit
 - **THEN** holo commits only `media/plex/compose.yml`
 
@@ -956,6 +956,24 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 - **GIVEN** a commit hook that rejects the commit
 - **WHEN** the user answers yes to the commit question
 - **THEN** holo warns with git's message and exits 0
+
+#### Scenario: Unmerged files
+
+- **GIVEN** a repository with an unmerged file after a `git stash pop` with a conflict
+- **WHEN** the user runs `holo docker up` on a terminal
+- **THEN** holo notes that it skips the git offer because the repository has unmerged files, asks nothing, and leaves the index as it was
+
+#### Scenario: Quiet run
+
+- **GIVEN** a changed file in the repository of the stack and a terminal
+- **WHEN** the user runs `holo -q docker up`
+- **THEN** holo makes no git offer and runs no git command
+
+#### Scenario: Inherited repository variables
+
+- **GIVEN** `GIT_DIR` and `GIT_WORK_TREE` that name another repository
+- **WHEN** the user runs `holo docker up` for a stack with changes
+- **THEN** holo checks and names the repository that holds the stack folder
 
 ### Requirement: Service folders holo cannot check
 

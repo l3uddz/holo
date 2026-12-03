@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_log::{detail, done, note, step};
+use tracing::level_filters::LevelFilter;
 use tracing::{debug, warn};
 
 #[derive(Clone, Copy)]
@@ -28,8 +29,17 @@ impl Action {
 }
 
 pub(crate) fn offer(stacks: &[(String, PathBuf)], action: Action) {
+    if !offers_at(LevelFilter::current()) {
+        return;
+    }
     let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
     offer_with(stacks, action, terminal.then_some(ask));
+}
+
+/// Whether holo offers at the log `level`. With `-q` it shows only
+/// warnings and errors, so it could not show the files it asks about.
+fn offers_at(level: LevelFilter) -> bool {
+    level >= LevelFilter::INFO
 }
 
 fn offer_with(
@@ -85,6 +95,13 @@ impl Repository<'_> {
                 "--no-renames",
             ],
         )?;
+        if has_unmerged(&status) {
+            note!(
+                "skipping the git offer in {}: it has unmerged files",
+                self.top.display()
+            );
+            return Ok(());
+        }
         let mut changes = changes(&status);
         if changes.is_empty() {
             return Ok(());
@@ -209,6 +226,28 @@ enum Change {
     UntrackedEnv,
 }
 
+/// Whether a `git status --porcelain -z` listing holds an unmerged path,
+/// which `git add` would mark as resolved.
+fn has_unmerged(status: &[u8]) -> bool {
+    status
+        .split(|byte| *byte == 0)
+        .any(|record| record.get(..2).is_some_and(is_unmerged))
+}
+
+fn is_unmerged(code: &[u8]) -> bool {
+    matches!(code, b"DD" | b"AU" | b"UD" | b"UA" | b"DU" | b"AA" | b"UU")
+}
+
+/// Whether an untracked file with this name may hold secrets, so it gets
+/// its own question: `.env`, `.env.<name>`, `<name>.env`, and the store of
+/// `holo env`.
+fn is_secret_name(name: &[u8]) -> bool {
+    name == b".env"
+        || name.starts_with(b".env.")
+        || name.ends_with(b".env")
+        || name == holo_config::ENV_FILE_NAME.as_bytes()
+}
+
 fn changes(status: &[u8]) -> BTreeMap<&Path, Change> {
     // Rename detection is off, so every record names exactly one path.
     status
@@ -221,7 +260,7 @@ fn changes(status: &[u8]) -> BTreeMap<&Path, Change> {
                 return None;
             }
             let change = match code {
-                b"?? " if name == b".env" => Change::UntrackedEnv,
+                b"?? " if is_secret_name(name) => Change::UntrackedEnv,
                 b"D  " => Change::StagedDeletion,
                 b"AD " => return None, // An addition already removed from the work tree.
                 [_, b'D', b' '] => Change::Deleted,
@@ -266,7 +305,7 @@ fn confirm_env_files(changes: &mut BTreeMap<&Path, Change>, ask: &mut impl FnMut
         .count();
     if count > 0
         && !ask(&format!(
-            "{count} untracked .env file(s) may hold secrets. Commit them too? Say yes only for a private repository. [y/N]"
+            "{count} untracked env file(s), such as .env or env.toml, may hold secrets. Commit them too? Say yes only for a private repository. [y/N]"
         ))
     {
         changes.retain(|_, change| *change != Change::UntrackedEnv);
@@ -304,9 +343,25 @@ fn shell_path(path: &Path) -> String {
     }
 }
 
+/// Variables that make git use another repository than the one that holds
+/// `root`, from `git rev-parse --local-env-vars`.
+const REPOSITORY_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
 fn git(root: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(root);
+    for variable in REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
     #[cfg(test)]
     command
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -482,9 +537,68 @@ mod tests {
             repo.write("media/compose.yml", "services: {}\n# hand edit\n");
 
             let questions = repo.offer(&[answer, "y"]);
-            assert!(questions[0].starts_with("1 untracked .env file(s) may hold secrets"));
+            assert!(questions[0].starts_with("1 untracked env file(s), such as .env or env.toml"));
             assert_eq!(repo.committed_paths(), expected);
         }
+    }
+
+    #[test]
+    fn secret_names_and_the_env_store_get_their_own_question() {
+        for (name, secret) in [
+            (".env", true),
+            (".env.local", true),
+            ("prod.env", true),
+            ("env.toml", true),
+            ("compose.yml", false),
+            ("environment.md", false),
+            (".envrc", false),
+        ] {
+            assert_eq!(is_secret_name(name.as_bytes()), secret, "{name}");
+        }
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("env.toml", "TOKEN = \"example\"\n");
+        repo.write("media/.env.local", "SETTING=example\n");
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+        let questions = repo.offer(&["n", "y"]);
+        assert!(
+            questions[0].starts_with("2 untracked env file(s)"),
+            "{questions:?}"
+        );
+        assert_eq!(repo.committed_paths(), "media/compose.yml\n");
+    }
+
+    #[test]
+    fn unmerged_files_get_no_offer() {
+        for code in ["DD", "AU", "UD", "UA", "DU", "AA", "UU"] {
+            assert!(is_unmerged(code.as_bytes()), "{code}");
+        }
+        for code in [" D", "D ", "AD", " M", "??"] {
+            assert!(!is_unmerged(code.as_bytes()), "{code}");
+        }
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/compose.yml", "services: {}\n# stashed\n");
+        repo.run(&["stash", "-q"]);
+        repo.write("media/compose.yml", "services: {}\n# committed\n");
+        repo.run(&["commit", "-qam", "Change compose"]);
+        assert!(
+            git(repo.path())
+                .args(["stash", "pop", "-q"])
+                .stdin(Stdio::null())
+                .output()
+                .is_ok()
+        );
+        let head = repo.head();
+        assert_eq!(repo.offer(&[]), Vec::<String>::new());
+        assert_eq!(repo.head(), head);
+        assert!(repo.run(&["status", "--porcelain"]).starts_with("UU "));
+    }
+
+    #[test]
+    fn quiet_runs_get_no_offer() {
+        assert!(!offers_at(LevelFilter::WARN));
+        assert!(!offers_at(LevelFilter::ERROR));
+        assert!(offers_at(LevelFilter::INFO));
+        assert!(offers_at(LevelFilter::DEBUG));
     }
 
     #[test]

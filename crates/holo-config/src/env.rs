@@ -17,7 +17,7 @@ use crate::file::read_or_empty;
 use crate::save;
 
 /// File name of the store, in the config file's directory.
-pub(crate) const FILE_NAME: &str = "env.toml";
+pub const FILE_NAME: &str = "env.toml";
 
 /// Prefixes a stored name may not start with: they belong to holo's own
 /// preferences, to Compose and Docker, or change how processes start.

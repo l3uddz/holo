@@ -1458,6 +1458,34 @@ fn docker_up_and_down_print_git_commands_without_staging_or_committing() {
 }
 
 #[test]
+fn docker_up_ignores_an_inherited_git_dir() {
+    let fx = Fixture::new();
+    if !init_stack_git(&fx) {
+        return;
+    }
+    let other = fx.path("other-repository");
+    fs::create_dir_all(&other).unwrap();
+    let init = stack_git(&fx)
+        .current_dir(&other)
+        .args(["init", "-q"])
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    fx.write("stack/redis/compose.yml", "services: {}\n# hand edit\n");
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .env("GIT_DIR", other.join(".git"))
+        .env("GIT_WORK_TREE", &other)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "1 changed files in {}",
+            fx.path("stack").display()
+        )));
+}
+
+#[test]
 fn docker_up_is_silent_about_git_when_only_generated_files_change() {
     let fx = Fixture::new();
     if !init_stack_git(&fx) {
