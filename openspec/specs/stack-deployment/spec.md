@@ -139,6 +139,12 @@ holo SHALL never print, log or put in errors the output of `docker compose confi
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo shows the file of Compose's `failed to read` line, and neither line of the value
 
+#### Scenario: Value with a broken interpolation
+
+- **GIVEN** a label of a service holds `s3cret-${`
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo shows Compose's `invalid interpolation format for` line with the label's field, hides the rest and drops the later lines, so no line of the value shows, and exits 1
+
 ### Requirement: Validate the ingress file
 
 When `holo docker config` writes `.compose.auto.ingress.yml` from the resolved configuration, it SHALL run `docker compose … config --quiet` once more with that file, before it logs `configuration is valid`.

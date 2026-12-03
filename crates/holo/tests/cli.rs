@@ -147,7 +147,9 @@ esac
 /// the test asks: always with `fail-config`, on the runs whose numbers
 /// `fail-quiet` lists (counted in `quiet-count`), and after rewriting the
 /// file named in `rewrite-local`. With `terminate-validation`, it sends
-/// SIGTERM to holo during validation.
+/// SIGTERM to holo during validation. When `redis/compose.local.yml` holds
+/// a broken `${`, it fails with Compose's interpolation error, which quotes
+/// the value.
 const OVERRIDE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -162,6 +164,10 @@ case "$*" in
     fi
     if [ -e "$HOLO_TEST_DIR/rewrite-local" ]; then
       printf 'theirs\n' > "$(cat "$HOLO_TEST_DIR/rewrite-local")"
+      exit 1
+    fi
+    if grep -q 's3cr3t-\${' redis/compose.local.yml 2>/dev/null; then
+      printf 'invalid interpolation format for services.redis.environment.TOKEN.\nYou may need to escape any $ with another $.\ns3cr3t-${\n' >&2
       exit 1
     fi
     n=$(( $(cat "$HOLO_TEST_DIR/quiet-count" 2>/dev/null || echo 0) + 1 ))
@@ -5602,6 +5608,31 @@ fn override_keeps_a_private_mode() {
 fn fail_quiet(fx: &Fixture, runs: &str) {
     let _ = fs::remove_file(fx.path("quiet-count"));
     fx.write("fail-quiet", runs);
+}
+
+#[test]
+fn override_hides_the_value_of_an_interpolation_error() {
+    let fx = override_fixture();
+    fx.holo()
+        .args([
+            "-vv",
+            "docker",
+            "override",
+            "redis",
+            "--env",
+            "TOKEN=s3cr3t-${",
+        ])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "invalid interpolation format for services.redis.environment.TOKEN. \
+             (holo hides the rest: it can quote the value; write $$ for a literal $)",
+        ))
+        .stderr(predicate::str::contains(
+            "checking the stack again without the change",
+        ))
+        .stderr(predicate::str::contains("s3cr3t").not());
+    assert!(!fx.path(REDIS_LOCAL).exists());
 }
 
 #[test]

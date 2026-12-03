@@ -196,7 +196,8 @@ const INDENT: &[u8] = b"    ";
 /// make it print a flag error and its usage text, which reads as if holo
 /// passed a wrong flag. Once `stopping` says that holo forwarded a signal,
 /// that error and every line after it are dropped. After a line that starts
-/// with Compose's env file error, every later line is dropped too.
+/// with Compose's env file error, or holds its interpolation error, every
+/// later line is dropped too.
 fn copy_indented(
     mut input: impl BufRead,
     mut output: impl Write,
@@ -221,11 +222,11 @@ fn copy_indented(
             dropping = true;
         }
         if writable && !dropping && !hidden(&line) {
-            writable = write_indented(&mut output, &without_env_value(&line)).is_ok();
+            writable = write_indented(&mut output, &without_value(&line)).is_ok();
         }
-        // The rest of the message can continue a quoted value on the next
-        // lines, and the error ends Compose's output anyway.
-        dropping |= line.starts_with(ENV_ERROR);
+        // The rest of the message can quote a value on the next lines, and
+        // the error ends Compose's output anyway.
+        dropping |= line.starts_with(ENV_ERROR) || find(&line, INTERPOLATION_ERROR).is_some();
     }
 }
 
@@ -244,6 +245,23 @@ pub(crate) fn is_layer_progress(line: &[u8]) -> bool {
 
 /// How Compose's error for an env file it cannot load starts.
 const ENV_ERROR: &[u8] = b"failed to read ";
+
+/// How Compose's error for a value with a broken `${…}` starts. The lines
+/// after it hold the whole value.
+const INTERPOLATION_ERROR: &[u8] = b"invalid interpolation format for ";
+
+/// A line of Compose's output without the value that an env file error or
+/// an interpolation error can quote.
+fn without_value(line: &[u8]) -> Cow<'_, [u8]> {
+    if find(line, INTERPOLATION_ERROR).is_none() {
+        return without_env_value(line);
+    }
+    let mut shown = line.trim_ascii_end().to_vec();
+    shown.extend_from_slice(
+        b" (holo hides the rest: it can quote the value; write $$ for a literal $)",
+    );
+    Cow::Owned(shown)
+}
 
 /// Compose's error for a malformed env file, such as `failed to read
 /// /srv/app/.env: line 2: unterminated quoted value <value>`, can quote a
@@ -330,6 +348,26 @@ mod tests {
         Usage:  docker [OPTIONS] COMMAND [ARG...]\n\
         \n\
         Run 'docker --help' for more information\n";
+
+    #[test]
+    fn interpolation_errors_keep_the_field_but_not_the_value() {
+        let hint = " (holo hides the rest: it can quote the value; write $$ for a literal $)";
+        for value in ["s3cret-${", "line1\nline2 ${s3cret"] {
+            let input = format!(
+                "Container web Created\n\
+                 invalid interpolation format for services.web.environment.TOKEN.\n\
+                 You may need to escape any $ with another $.\n{value}\n"
+            );
+            let out = String::from_utf8(indented(input.as_bytes())).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    "    Container web Created\n    \
+                     invalid interpolation format for services.web.environment.TOKEN.{hint}\n"
+                )
+            );
+        }
+    }
 
     #[test]
     fn env_file_errors_keep_the_file_and_line_but_not_the_value() {
