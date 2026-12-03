@@ -206,7 +206,12 @@ transfer_files() {
                 mkdir -p "$(dirname "$output")"
                 cp --sparse=always -- "$source/$relative" "$output"
                 ;;
-            check) cmp -s -- "$source/$relative" "$target/$relative" ;;
+            check)
+                if ! cmp -s -- "$source/$relative" "$target/$relative"; then
+                    printf '{"level":"error","msg":"md5 differ","object":"%s"}\n' "$relative" >&2
+                    exit 1
+                fi
+                ;;
         esac
     done
 }
@@ -2417,7 +2422,10 @@ fn failed_uploads_count_all_pending_runs_in_the_window() {
 fn mismatching_remote_archives_never_get_a_manifest() {
     for (mode, error) in [
         ("size", "remote file holo.tar.zst"),
-        ("hash", "rclone check failed"),
+        (
+            "hash",
+            "rclone check failed (exit status: 1): holo.tar.zst: md5 differ",
+        ),
     ] {
         let fx = Fixture::with_rclone();
         fx.remote_create()
