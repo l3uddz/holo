@@ -5,6 +5,15 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## `up` and `config` refuse a folder holo cannot enter
+
+`holo docker up` and `holo docker config` now fail when holo cannot enter a
+folder in the stack folder to look for its `compose.yml`. Before, holo left
+that folder out, so `up` removed the containers of a service it could not
+read. If a stack has such a folder, make it readable for holo, or move it
+out of the stack folder, for example below `data_dir`. `holo docker down`
+works as before.
+
 ## More time before autoheal restarts a template service
 
 `holo update` raises the Dockflare template to version 9, Caddy to 6, and
