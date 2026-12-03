@@ -972,6 +972,35 @@ fn unreadable_stack_files_are_skipped() {
 }
 
 #[test]
+fn a_skipped_stack_file_whose_name_is_not_utf8_still_finishes_the_run() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let fx = Fixture::new();
+    let path = fx
+        .path("stack")
+        .join(std::ffi::OsStr::from_bytes(b"name\xe9"));
+    fs::write(&path, "").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::File::open(&path).is_ok() {
+        return;
+    }
+    fx.create()
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack/name\u{FFFD}"));
+    let run = fx.run();
+    let manifest = fs::read_to_string(run.join("manifest.toml")).unwrap();
+    assert!(manifest.contains("stack/name\u{FFFD}"), "{manifest}");
+    restore(&fx)
+        .arg("--config")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "skip identical {}",
+            fx.path("stack").display()
+        )));
+}
+
+#[test]
 fn backup_is_built_in_and_the_helper_is_hidden() {
     let fx = Fixture::new();
     let help = fx.holo().arg("--help").output().unwrap();

@@ -237,6 +237,12 @@ holo SHALL refuse if all selected app folders are missing and this host's newest
 - **WHEN** holo finishes the config archive
 - **THEN** it logs `✓ archived the config and stacks (<size>)` with the size in the units of `holo backup ls`
 
+#### Scenario: Unreadable stack file with a name that is not UTF-8
+
+- **GIVEN** a file whose name holds the byte `0xE9`, in a stack folder, that the user can't read
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo warns and names the file with U+FFFD in place of that byte, lists it in the manifest the same way, and finishes the run
+
 ### Requirement: Snapshot
 
 When `data_dir` is the root of a btrfs subvolume that the user owns, `btrfs` is on `PATH`, and the filesystem is mounted with `user_subvol_rm_allowed`, holo SHALL run `btrfs subvolume snapshot -r <data_dir> <data_dir>/.holo-snapshot-<time>` as the user and read every app from it. When a condition fails or the snapshot command fails, holo SHALL note why and stop per app instead.
