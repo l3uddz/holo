@@ -95,7 +95,8 @@ folder of the configuration file.
   and every registered stack. It includes the local Compose overrides, and
   leaves out the generated `.compose.auto*.yml` files and their former names
   in the stack root.
-  holo reports stack files that it cannot read in the manifest.
+  holo reports stack files that it cannot read in the manifest. A name
+  that is not UTF-8 shows `�` there in place of each invalid byte.
 - Each run holds a full copy of the apps that it covers.
 
 Run folders use mode 0700, and their files use mode 0600. Keep copies

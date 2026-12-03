@@ -131,7 +131,10 @@ fn skipped(path: &Path, info: &mut Archive) {
         "skip unreadable or unsupported stack member {}",
         path.display()
     );
-    info.skipped.push(path.to_path_buf());
+    // The manifest is TOML, which holds only UTF-8: a name that is not
+    // UTF-8 goes in with U+FFFD, as the warning shows it.
+    info.skipped
+        .push(PathBuf::from(path.to_string_lossy().into_owned()));
     info.warnings += 1;
 }
 
