@@ -277,16 +277,24 @@ the offer.
 
 If you run the command in a terminal, holo lists the changed files and
 asks whether to commit them. Press Enter to leave them as they are.
-If holo finds untracked `.env` files, it asks about them separately.
-These files can hold secrets. If an `.env` file is already tracked, holo
-lists it with the other changes. After a commit, holo asks whether to
-push if the branch has an upstream, the branch it tracks.
+If holo finds untracked env files, it asks about them separately. These
+are files named `.env`, `.env.<name>` or `<name>.env`, and `env.toml`,
+where `holo env` keeps its values. They can hold secrets. If such a file
+is already tracked, holo lists it with the other changes. After a commit,
+holo asks whether to push if the branch has an upstream, the branch it
+tracks.
+
+holo makes no offer when the repository has unmerged files, such as after
+a `git stash pop` with a conflict, because adding them would mark the
+conflict as resolved. Resolve them first. holo also makes no offer with
+`-q`, which shows only warnings and errors. holo always uses the
+repository that holds the stack folder, even when `GIT_DIR` is set.
 
 If standard input or standard error is not connected to a terminal, holo
 asks nothing. It shows the change count and the git commands to review,
 add, commit and push the files. Review the changes with `git status` first,
-and add only the files you want to keep. Never add a `.env` file to a
-repository that others can read.
+and add only the files you want to keep. Never add an env file or holo's
+`env.toml` to a repository that others can read.
 
 ## If something goes wrong
 

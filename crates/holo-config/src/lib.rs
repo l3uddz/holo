@@ -25,7 +25,7 @@ use anyhow::{Context as _, Result};
 use tracing::debug;
 
 pub use crate::cli::{ConfigArgs, run, write_preferences};
-pub use crate::env::{mask, shown};
+pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
 use crate::file::default_path;
 pub use crate::file::{dangling_link_error, read_or_empty};
