@@ -553,9 +553,6 @@ mod tests {
         )));
     }
 
-    /// Fails whenever a template's text changes: then raise its version in
-    /// `Template::version`, so `holo update` rewrites older files, and put
-    /// the new version and hash here.
     #[test]
     fn helpers_list_the_compose_services_of_each_template() {
         for template in Template::ALL {
@@ -565,7 +562,10 @@ mod tests {
                 .skip_while(|line| *line != "services:")
                 .skip(1)
                 .take_while(|line| line.is_empty() || line.starts_with(' '))
-                .filter_map(|line| line.strip_prefix("  \"")?.strip_suffix("\":"))
+                .filter_map(|line| {
+                    let key = line.strip_prefix("  ")?.strip_suffix(':')?;
+                    (!key.starts_with([' ', '#'])).then(|| key.trim_matches('"'))
+                })
                 .collect();
             let mut expected = vec!["svc".to_owned()];
             expected.extend(
@@ -578,6 +578,9 @@ mod tests {
         }
     }
 
+    /// Fails whenever a template's text changes: then raise its version in
+    /// `Template::version`, so `holo update` rewrites older files, and put
+    /// the new version and hash here.
     #[test]
     fn template_versions_match_their_text() {
         assert_eq!(
