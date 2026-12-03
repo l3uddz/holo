@@ -330,6 +330,11 @@ fn new_service(config: &mut Config, text: &str, source: Source<'_>) -> Result<()
         }
         None => infra::ensure(config)?,
     };
+    let template = match source {
+        Source::Template(template) => Some(template),
+        Source::Image { .. } => None,
+    };
+    infra::check_compose_names(&stack, &stack_name, name, template)?;
     let path = scaffold::create(&stack, name, source)?;
     done!(
         "created {}; review it, then run `holo docker up {stack_name}`",

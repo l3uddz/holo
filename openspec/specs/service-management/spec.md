@@ -1130,6 +1130,18 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 - **WHEN** the user runs `holo docker new app --image nginx:1.27`, or uses the name `core`
 - **THEN** holo fails with an error that the name is reserved because older holo versions used these folders, and creates nothing
 
+#### Scenario: Name of a template's helper service
+
+- **GIVEN** `infra` holds the service `autoheal` from the `autoheal` template, enabled or disabled
+- **WHEN** the user runs `holo docker new infra/autoheal-socket-proxy --image redis:7`
+- **THEN** holo fails with an error that the `autoheal` service defines a Compose service of that name, and creates nothing
+
+#### Scenario: Template whose helper name is in use
+
+- **GIVEN** `infra` holds the service `caddy-socket-proxy`
+- **WHEN** the user runs `holo docker new caddy --template caddy`
+- **THEN** holo fails with an error that the `caddy` template defines the Compose service `caddy-socket-proxy`, which the stack already uses, and creates nothing
+
 ### Requirement: Fixed names of template networks
 
 Every network that a built-in template declares SHALL have the Docker name `holo_` followed by its key, such as `holo_dockflare_internal` for the key `dockflare_internal`, whatever the stack's folder or Compose project is called. The keys SHALL stay `<name>_internal` and `<name>_egress`, so overrides and the networks of services keep working. The shared networks SHALL keep the names of their preferences.

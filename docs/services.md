@@ -38,7 +38,9 @@ A service name must be a lowercase DNS label: lowercase letters, digits,
 and `-`, up to 63 characters. It must start and end with a letter or digit,
 so `<name>.internal` is a valid hostname. holo refuses the names `core` and
 `app`, because older holo versions used folders with those names. holo never
-overwrites a service that already exists.
+overwrites a service that already exists. A template service also defines
+helper services, such as `autoheal-socket-proxy` beside `autoheal`. holo
+refuses a new name that one of them already uses in the same stack.
 
 ### Which stack
 
@@ -215,4 +217,5 @@ this kind. To make it managed, see
 - If Compose stops with `run holo config set uid <uid>` or `gid <gid>`, set
   those preferences.
 - If `holo docker new` refuses a name, the name breaks the name rules above,
-  another registered stack uses it, or the service already exists.
+  another registered stack uses it, the service already exists, or a
+  template service in the same stack uses it for a helper.

@@ -4550,6 +4550,60 @@ fn docker_new_writes_ingress_labels_and_checks_the_options() {
 }
 
 #[test]
+fn docker_new_refuses_a_name_that_a_template_service_defines() {
+    let fx = Fixture::new();
+    let new = |args: &[&str]| {
+        let mut cmd = holo_at_home(&fx);
+        cmd.args(["docker", "new"]).args(args);
+        cmd
+    };
+    new(&["autoheal", "--template", "autoheal"])
+        .assert()
+        .success();
+    new(&["infra/autoheal-socket-proxy", "--image", "redis:7"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "service name autoheal-socket-proxy is taken in the stack infra: the autoheal service \
+             autoheal defines a Compose service of that name",
+        ));
+    assert!(!fx.path("home/holo/infra/autoheal-socket-proxy").exists());
+
+    // A disabled template service still defines its helpers.
+    fs::write(fx.path("home/holo/infra/autoheal/.disabled"), "").unwrap();
+    new(&["infra/autoheal-socket-proxy", "--image", "redis:7"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is taken in the stack infra"));
+
+    fx.set("public_domain", "example.com");
+    new(&["dockflare", "--template", "dockflare"])
+        .assert()
+        .success();
+    for helper in ["dockflare-redis", "dockflare-cloudflared"] {
+        new(&[&format!("infra/{helper}"), "--image", "redis:7"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "the dockflare service dockflare defines a Compose service of that name",
+            ));
+    }
+
+    // A template whose helper name a service already uses.
+    new(&["infra/caddy-socket-proxy", "--image", "redis:7"])
+        .assert()
+        .success();
+    new(&["caddy", "--template", "caddy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "the caddy template defines the Compose service caddy-socket-proxy, which the stack \
+             infra already uses",
+        ));
+    assert!(!fx.path("home/holo/infra/caddy").exists());
+}
+
+#[test]
 fn docker_new_creates_a_service_from_the_dockflare_template() {
     let fx = Fixture::new();
     let new = || {

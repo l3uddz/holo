@@ -44,6 +44,52 @@ fn template_of(service: &Service) -> Option<Template> {
     }
 }
 
+/// Refuses a new service `name` of `stack`, registered as `stack_name`,
+/// whose Compose service names clash with the ones a template service of
+/// that stack defines: the new name against a template's helper, or a new
+/// template's helper against a name in use. `template` is the new service's
+/// template, if it has one. Compose would merge the two definitions without
+/// a word.
+pub(crate) fn check_compose_names(
+    stack: &Stack,
+    stack_name: &str,
+    name: &str,
+    template: Option<Template>,
+) -> Result<()> {
+    let mut helpers = Vec::new();
+    let mut taken = Vec::new();
+    for service in stack.services()? {
+        let owner = service.name().to_owned();
+        if let Some(owner_template) = template_of(&service) {
+            for suffix in owner_template.helpers() {
+                helpers.push((format!("{owner}{suffix}"), owner.clone(), owner_template));
+            }
+        }
+        taken.push(owner);
+    }
+    if let Some((_, owner, owner_template)) = helpers.iter().find(|(helper, ..)| helper == name) {
+        bail!(
+            "service name {name} is taken in the stack {stack_name}: the {t} service {owner} \
+             defines a Compose service of that name; choose another name",
+            t = owner_template.name()
+        );
+    }
+    let Some(template) = template else {
+        return Ok(());
+    };
+    for suffix in template.helpers() {
+        let helper = format!("{name}{suffix}");
+        if taken.contains(&helper) || helpers.iter().any(|(other, ..)| *other == helper) {
+            bail!(
+                "the {t} template defines the Compose service {helper}, which the stack \
+                 {stack_name} already uses; choose another name for the template service",
+                t = template.name()
+            );
+        }
+    }
+    Ok(())
+}
+
 /// The id `<stack>/<name>` of the first service of any registered stack,
 /// enabled or disabled, that comes from `template`. Enabling a disabled
 /// copy would run a second one. A stack that holo cannot read is skipped.

@@ -68,6 +68,15 @@ impl Template {
         }
     }
 
+    /// The suffixes of the helper services that the template defines beside
+    /// the service `name`: each Compose service is `name` and a suffix.
+    pub(crate) const fn helpers(self) -> &'static [&'static str] {
+        match self {
+            Self::Dockflare => &["-redis", "-socket-proxy", "-cloudflared"],
+            Self::Caddy | Self::Autoheal => &["-socket-proxy"],
+        }
+    }
+
     /// The template's text for the service `name`, a DNS label.
     pub(crate) fn render(self, name: &str) -> String {
         match self {
@@ -547,6 +556,28 @@ mod tests {
     /// Fails whenever a template's text changes: then raise its version in
     /// `Template::version`, so `holo update` rewrites older files, and put
     /// the new version and hash here.
+    #[test]
+    fn helpers_list_the_compose_services_of_each_template() {
+        for template in Template::ALL {
+            let text = template.render("svc");
+            let services: Vec<&str> = text
+                .lines()
+                .skip_while(|line| *line != "services:")
+                .skip(1)
+                .take_while(|line| line.is_empty() || line.starts_with(' '))
+                .filter_map(|line| line.strip_prefix("  \"")?.strip_suffix("\":"))
+                .collect();
+            let mut expected = vec!["svc".to_owned()];
+            expected.extend(
+                template
+                    .helpers()
+                    .iter()
+                    .map(|suffix| format!("svc{suffix}")),
+            );
+            assert_eq!(services, expected, "{}", template.name());
+        }
+    }
+
     #[test]
     fn template_versions_match_their_text() {
         assert_eq!(
