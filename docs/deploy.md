@@ -267,6 +267,27 @@ those messages can quote values. holo hides the value in two of them: an
 env file that Compose cannot read, and a value with a broken `${`. It
 shows the file or the field, and drops the rest of the message.
 
+## Keep stacks in git
+
+If a stack folder is in a git repository, run `holo docker up <stack>`
+or `holo docker down <stack>` as usual. After the command succeeds, holo
+looks for changes across the repository. Stacks that share a repository
+get one offer. holo leaves generated `.compose.auto*.yml` files out of
+the offer.
+
+If you run the command in a terminal, holo lists the changed files and
+asks whether to commit them. Press Enter to leave them as they are.
+If holo finds untracked `.env` files, it asks about them separately.
+These files can hold secrets. If an `.env` file is already tracked, holo
+lists it with the other changes. After a commit, holo asks whether to
+push if the branch has an upstream, the branch it tracks.
+
+If standard input or standard error is not connected to a terminal, holo
+shows the change count and prints git commands for you to run. Before you
+stage files yourself, use `git status` to review all changes. The printed
+`git add -A` command stages every change in the repository that git
+does not ignore.
+
 ## If something goes wrong
 
 - If you press Ctrl-C during `holo docker up`, `down` or `config`, holo
@@ -301,3 +322,6 @@ shows the file or the field, and drops the rest of the message.
   [Shared hosts](stacks.md#shared-hosts).
 - If an image stays after `up`, holo kept it for one of the reasons in
   [Replaced images](#replaced-images). Its warning or note says why.
+- If a git command fails, read its message on stderr. The deploy still
+  succeeds. If a commit fails after staging, use `git status` to see
+  which files are staged.

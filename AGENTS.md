@@ -37,6 +37,8 @@ Cargo workspace; run commands from the repository root.
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
   for those three CLI commands and stops their child process groups,
+  `git.rs` offers to commit and push repository changes after a successful
+  `up` or `down`,
   `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
