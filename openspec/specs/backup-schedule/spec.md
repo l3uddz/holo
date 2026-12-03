@@ -216,6 +216,13 @@ The end message SHALL be titled `Backup finished`, `failed`, `skipped` or `inter
 - **THEN** the body is at most 1,024 characters, keeps the `Failed` line with `plex` and the `Remote`, `Cleanup` and `Free in backup_dir` lines, and shows the largest apps that fit as whole lines, followed by `• … <N> more apps`
 - **AND** a failure list that does not fit ends with `… <N> more`
 
+#### Scenario: Restart failure
+
+- **GIVEN** a scheduled stop-mode run in which Docker cannot start a container of `plex` again after its archive
+- **WHEN** the run ends with exit 1
+- **THEN** Pushover receives `Backup failed on <host>`, and the body has `<b>Failed</b> plex (restart)` and no `plex` app row
+- **AND** `backup-stopped` keeps the container for the next backup or restore
+
 ### Requirement: Notification failures
 
 A notification that holo cannot send SHALL only cause a warning that names neither the URL nor the credentials. It SHALL never change the result of the backup. When `backup_notify` is set but a credential variable is missing, holo SHALL warn once, say to set it with `holo env set`, and go on.
