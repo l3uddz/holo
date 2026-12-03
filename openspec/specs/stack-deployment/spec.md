@@ -864,7 +864,7 @@ holo SHALL never put back the staged auto file `.compose.auto.next.yml`. `up` an
 
 ### Requirement: Convention warnings
 
-After it reads the resolved configuration, `holo docker config` and `up` SHALL warn about each service that breaks a convention, and never fail because of one: no `user:`; a writable bind source outside `data_dir` and the stack; a literal `environment` value, map or list, for a key that names a secret; a literal `TZ` or `user:` equal to the preference. A warning SHALL never show a value. The label `holo.check.<check>: "false"` SHALL turn a check off. Managed template services SHALL be skipped.
+After it reads the resolved configuration, `holo docker config` and `up` SHALL warn about each service that breaks a convention, and never fail because of one: no `user:`; a writable non-socket bind source outside `data_dir` and the stack; a literal `environment` value, map or list, for a key that names a secret; a literal `TZ` or `user:` equal to the preference. A warning SHALL never show a value. `holo.check.<check>: "false"` SHALL turn a check off. Managed template services SHALL be skipped.
 
 #### Scenario: Service without user
 
@@ -901,6 +901,18 @@ After it reads the resolved configuration, `holo docker config` and `up` SHALL w
 - **GIVEN** a service `web` with `db_password: pw-s3cret` in its `environment`
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo warns that service web sets db_password to a literal value and names `holo env set DB_PASSWORD` and `${DB_PASSWORD}`
+
+#### Scenario: Socket mount
+
+- **GIVEN** a service `web` with a writable bind mount whose source holo reads as a Unix socket on the host, such as the Docker socket `/var/run/docker.sock`
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo does not warn about the mount, because a socket holds no data to back up
+
+#### Scenario: Socket that holo cannot identify
+
+- **GIVEN** a service `web` with a writable bind mount whose source holo cannot read as a socket, because the path is missing or its metadata cannot be read
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo warns about the mount as for any other source outside `data_dir` and the stack
 
 #### Scenario: Helper container mount
 
