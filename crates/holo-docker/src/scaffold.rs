@@ -125,15 +125,42 @@ const HOSTNAME_SUFFIX: &str = ".internal";
 /// the image template's hostname is the name and [`HOSTNAME_SUFFIX`].
 const MAX_NAME: usize = 64 - HOSTNAME_SUFFIX.len();
 
-/// Refuses a service name that is no lowercase DNS label, or that is the
-/// name of a folder of the old layout.
-pub(crate) fn check_name(name: &str) -> Result<()> {
+/// The longest DNS label, which a template's helper name must stay.
+const MAX_LABEL: usize = 63;
+
+/// The longest name of a service made from `source`. An image service's
+/// hostname is the name and [`HOSTNAME_SUFFIX`]; a template service's
+/// helpers reach each other at the name and their suffix, one DNS label.
+fn max_name(source: Source<'_>) -> usize {
+    match source {
+        Source::Image { .. } => MAX_NAME,
+        Source::Template(template) => {
+            let suffix = template
+                .helpers()
+                .iter()
+                .map(|s| s.len())
+                .max()
+                .unwrap_or(0);
+            MAX_LABEL - suffix
+        }
+    }
+}
+
+/// Refuses a service name that is no lowercase DNS label, that is too long
+/// for the names a service made from `source` derives from it, or that is
+/// the name of a folder of the old layout.
+pub(crate) fn check_name(name: &str, source: Source<'_>) -> Result<()> {
+    let max = max_name(source);
     // Compose needs at least two characters in `container_name`, which
     // every template sets to the name.
     ensure!(
-        is_dns_label(name) && (2..=MAX_NAME).contains(&name.len()),
-        "service name `{name}` must be a lowercase DNS label: 2 to {MAX_NAME} lowercase \
-         letters, digits and '-', starting and ending with a letter or digit"
+        is_dns_label(name) && (2..=max).contains(&name.len()),
+        "service name `{name}` must be a lowercase DNS label: 2 to {max} lowercase \
+         letters, digits and '-', starting and ending with a letter or digit{why}",
+        why = match source {
+            Source::Image { .. } => "",
+            Source::Template(_) => "; the template's helper names add a suffix to it",
+        }
     );
     ensure!(
         !OLD_GROUPS.contains(&name),
@@ -145,7 +172,7 @@ pub(crate) fn check_name(name: &str) -> Result<()> {
 
 /// Creates `<name>/compose.yml` in `stack` and returns its path.
 pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> {
-    check_name(name)?;
+    check_name(name, source)?;
     if let Source::Image { image, .. } = source {
         ensure!(
             is_image_reference(image),
@@ -825,6 +852,23 @@ mod tests {
         }
         for image in ["", "nginx:", "nginx@", "Nginx", "/nginx", "a//b", "x@sha"] {
             assert!(!is_image_reference(image), "{image}");
+        }
+    }
+
+    #[test]
+    fn caps_a_template_name_so_each_helper_name_is_a_label() {
+        for template in Template::ALL {
+            let source = Source::Template(template);
+            let longest = "a".repeat(50);
+            assert!(check_name(&longest, source).is_ok(), "{}", template.name());
+            assert!(
+                check_name(&"a".repeat(51), source).is_err(),
+                "{}",
+                template.name()
+            );
+            for suffix in template.helpers() {
+                assert!(is_dns_label(&format!("{longest}{suffix}")), "{suffix}");
+            }
         }
     }
 
