@@ -141,6 +141,17 @@ impl Stack {
         self.services_with(Lookup::Strict)
     }
 
+    /// Like [`Stack::services_strictly`], with an error that says what to do.
+    pub(crate) fn services_checked(&self) -> Result<Vec<Service>> {
+        self.services_strictly().with_context(|| {
+            format!(
+                "cannot check the services of stack folder {}; make every folder in it \
+                 readable for holo, or move the folder out of the stack",
+                self.root.display()
+            )
+        })
+    }
+
     pub(crate) fn dangling_link(&self) -> Result<Option<PathBuf>> {
         let read_error = || format!("failed to read {}", self.root.display());
         for entry in fs::read_dir(&self.root).with_context(read_error)? {

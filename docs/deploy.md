@@ -293,6 +293,11 @@ shows the file or the field, and drops the rest of the message.
   [What a stack holds](stacks.md#what-a-stack-holds).
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
+- If `up` or `config` says `cannot check the services of stack folder`,
+  holo cannot enter a folder in the stack to look for its `compose.yml`.
+  Make that folder readable for holo, or move it out of the stack folder.
+  holo stops before it changes anything, so it never removes the containers
+  of a service it could not read.
 - If `up` fails with `no service selected`, the stack has no enabled
   service left, and its containers keep running. Run
   `holo docker down <stack>` to stop them.
