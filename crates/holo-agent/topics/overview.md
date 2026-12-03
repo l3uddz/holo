@@ -39,6 +39,9 @@ DNS records, preferences, key settings, backups and restores.
 - Deploy with `holo docker up <stack>` only when the user asks for it.
 - Ask the user before `holo docker down`, before any restore, and before you
   remove app data or a service folder.
+- If the stack folders are in a git repository, never discard local changes
+  to managed template files with `git reset --hard`, `git checkout` or
+  `git stash`: they may be a `holo update` that is not committed yet.
 
 ## Find things
 
