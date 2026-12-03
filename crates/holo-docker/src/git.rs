@@ -239,13 +239,17 @@ fn is_unmerged(code: &[u8]) -> bool {
 }
 
 /// Whether an untracked file with this name may hold secrets, so it gets
-/// its own question: `.env`, `.env.<name>`, `<name>.env`, and the store of
-/// `holo env`.
+/// its own question: `.env`, `.env.<name>`, `<name>.env`, the store of
+/// `holo env`, and `env.toml.<name>`, such as the copy a restore keeps.
 fn is_secret_name(name: &[u8]) -> bool {
+    let store = holo_config::ENV_FILE_NAME.as_bytes();
     name == b".env"
         || name.starts_with(b".env.")
         || name.ends_with(b".env")
-        || name == holo_config::ENV_FILE_NAME.as_bytes()
+        || name == store
+        || name
+            .strip_prefix(store)
+            .is_some_and(|rest| rest.starts_with(b"."))
 }
 
 fn changes(status: &[u8]) -> BTreeMap<&Path, Change> {
@@ -549,6 +553,9 @@ mod tests {
             (".env.local", true),
             ("prod.env", true),
             ("env.toml", true),
+            ("env.toml.replaced-20261203T101010Z", true),
+            ("env.toml.bak", true),
+            ("env.tomlx", false),
             ("compose.yml", false),
             ("environment.md", false),
             (".envrc", false),
@@ -557,11 +564,15 @@ mod tests {
         }
         let Some(repo) = TestRepo::new() else { return };
         repo.write("env.toml", "TOKEN = \"example\"\n");
+        repo.write(
+            "env.toml.replaced-20261203T101010Z",
+            "TOKEN = \"example\"\n",
+        );
         repo.write("media/.env.local", "SETTING=example\n");
         repo.write("media/compose.yml", "services: {}\n# hand edit\n");
         let questions = repo.offer(&["n", "y"]);
         assert!(
-            questions[0].starts_with("2 untracked env file(s)"),
+            questions[0].starts_with("3 untracked env file(s)"),
             "{questions:?}"
         );
         assert_eq!(repo.committed_paths(), "media/compose.yml\n");
