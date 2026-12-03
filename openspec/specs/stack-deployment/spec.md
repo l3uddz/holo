@@ -904,9 +904,15 @@ After it reads the resolved configuration, `holo docker config` and `up` SHALL w
 
 #### Scenario: Socket mount
 
-- **GIVEN** a service `web` with a writable bind mount whose source is a Unix socket on the host, such as the Docker socket `/var/run/docker.sock`
+- **GIVEN** a service `web` with a writable bind mount whose source holo reads as a Unix socket on the host, such as the Docker socket `/var/run/docker.sock`
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo does not warn about the mount, because a socket holds no data to back up
+
+#### Scenario: Socket that holo cannot identify
+
+- **GIVEN** a service `web` with a writable bind mount whose source holo cannot read as a socket, because the path is missing or its metadata cannot be read
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo warns about the mount as for any other source outside `data_dir` and the stack
 
 #### Scenario: Helper container mount
 
