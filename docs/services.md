@@ -93,7 +93,7 @@ never stops the command, and it never shows a value.
 | Check | The service should |
 | --- | --- |
 | `user` | Set `user:`, such as `"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"`, so it does not run as root. This form stops with the way out when `uid` or `gid` is not set |
-| `mounts` | Keep writable bind mounts under `data_dir/<service folder>` or the stack folder, so `holo backup` covers them. A helper container, such as `web-db`, keeps its data in the folder of its service, such as `data_dir/web/db`. holo does not check a Unix socket, such as the Docker socket, because it holds no data |
+| `mounts` | Keep writable bind mounts under `data_dir/<service folder>` or the stack folder, so `holo backup` covers them. A helper container, such as `web-db`, keeps its data in the folder of its service, such as `data_dir/web/db`. holo does not check a Unix socket that exists on the host, such as the Docker socket, because it holds no data |
 | `secrets` | Read a secret as `${NAME}` from [`holo env`](configuration.md), not as a literal value. holo checks `environment` keys, in a map or a `KEY=value` list, with `TOKEN`, `PASSWORD`, `PASSWD`, `SECRET`, `KEY` or `APIKEY` as a word, apart from keys that end in `_FILE` |
 | `literals` | Write `${HOLO_TIMEZONE}` and `${HOLO_UID}:${HOLO_GID}` instead of the same values as text, so they follow the preferences |
 
