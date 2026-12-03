@@ -60,7 +60,7 @@ When checking or installing one plugin fails, `holo update` SHALL log an error t
 
 ### Requirement: Release format
 
-holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/releases/latest`. It SHALL download the assets `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS`, where `<binary>` is `holo` or `holo-<name>`. A missing asset SHALL be an error that names it. A build of holo for another target SHALL refuse to install, with an error that names the supported target.
+holo SHALL read a repository's latest release from `GET /repos/<owner>/<repo>/releases/latest`. It SHALL download the assets `<binary>-x86_64-unknown-linux-musl.tar.gz` and `SHA256SUMS`, where `<binary>` is `holo` or `holo-<name>`. A missing asset SHALL be an error that names it. A build of holo that is not for x86_64 Linux SHALL refuse to install, with an error that names the release target `x86_64-unknown-linux-musl`. Any x86_64 Linux build SHALL install that asset.
 
 #### Scenario: Missing asset
 

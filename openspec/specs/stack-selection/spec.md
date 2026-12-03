@@ -323,7 +323,7 @@ With no stack name, `holo docker up`, `config` and `ls` SHALL act on the registe
 
 ### Requirement: Old layout refused
 
-holo SHALL refuse a stack whose root has a `core` or `app` folder without its own `compose.yml`, the layout of older holo versions, wherever it opens the stack. The error SHALL name the stack's path and say to move each service folder in `core/` and `app/` up one level into the stack root, then remove `core/` and `app/`. holo SHALL change nothing in that stack.
+holo SHALL refuse a stack whose root has a `core` or `app` folder without its own `compose.yml`, the layout of older holo versions, wherever it opens the stack. A `compose.yml` that is a link SHALL count as the folder's own, also when its target is missing. The error SHALL name the stack's path and say to move each service folder in `core/` and `app/` up one level into the stack root, then remove `core/` and `app/`. holo SHALL change nothing in that stack.
 
 #### Scenario: Up of an old stack
 

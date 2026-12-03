@@ -220,7 +220,10 @@ fn is_dangling_link(path: &Path) -> Result<bool> {
 fn check_layout(root: &Path) -> Result<()> {
     let old = OLD_GROUPS.iter().any(|group| {
         let dir = root.join(group);
-        dir.is_dir() && !dir.join(SERVICE_FILE).exists()
+        // A `compose.yml` link is the folder's own also when its target is
+        // missing, as in a stack copy that a restore unpacked.
+        let file = dir.join(SERVICE_FILE);
+        dir.is_dir() && !file.exists() && !file.is_symlink()
     });
     if old {
         bail!(
@@ -548,6 +551,21 @@ mod tests {
         let tmp = stack(&["app"]);
         let stack = Stack::open(tmp.path()).unwrap();
         assert_eq!(ids(&stack), ["app"]);
+    }
+
+    #[test]
+    fn a_linked_service_named_app_or_core_is_no_old_layout() {
+        for name in ["app", "core"] {
+            let tmp = TempDir::new().unwrap();
+            fs::create_dir(tmp.path().join(name)).unwrap();
+            std::os::unix::fs::symlink(
+                "../../shared/x.yml",
+                tmp.path().join(name).join(SERVICE_FILE),
+            )
+            .unwrap();
+            let stack = Stack::open(tmp.path()).unwrap();
+            assert_eq!(stack.linked_services().unwrap(), [name]);
+        }
     }
 
     #[test]
