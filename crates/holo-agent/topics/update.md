@@ -14,6 +14,10 @@ each plugin and each template file (`<stack>/<service>`), ending in:
 - `failed`, `broken`, `invalid tag` or `unknown template`: report it to the
   user.
 
+`--check` compares template files with the templates of the installed holo.
+So when the holo line shows `-> <version>`, `holo update` can still rewrite
+a template file shown as `up to date`.
+
 ## Update
 
 Update only when the user asks.
