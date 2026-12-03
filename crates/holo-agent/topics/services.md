@@ -32,8 +32,10 @@ Follow the next steps that holo prints.
 
 - Run as the host user: `user: "${HOLO_UID}:${HOLO_GID}"`.
 - Set the time zone: `TZ=${HOLO_TIMEZONE}`.
-- Keep app data in a bind mount from `${HOLO_DATA_DIR}/<name>`. holo creates
-  missing bind-mount paths under `data_dir` on `holo docker up`.
+- Keep app data in a bind mount from `${HOLO_DATA_DIR}/<name>`, also for
+  helper containers, such as `${HOLO_DATA_DIR}/<name>/db`. Backups cover only
+  these folders. holo creates missing bind-mount paths under `data_dir` on
+  `holo docker up`.
 - Keep the Compose service name equal to the folder name. Give helper
   containers names such as `<name>-db`, unique within the stack.
 - Read secrets as `${NAME}` from `holo env`, never as literal values.

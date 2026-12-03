@@ -904,6 +904,10 @@ impl<'a> Deployment<'a> {
             root: self.stack.root().to_owned(),
             timezone: self.config.get(Key::Timezone).map(str::to_owned),
             ids: ids.map(|(uid, gid)| format!("{uid}:{gid}")),
+            folders: self
+                .stack
+                .services()
+                .map_or_default(|services| services.iter().map(|s| s.name().to_owned()).collect()),
         };
         for warning in conventions::check(resolved, raw.as_ref(), &skip, &host) {
             warn!("{warning}");
