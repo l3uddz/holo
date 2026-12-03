@@ -185,9 +185,9 @@ fn run_command(args: &DockerArgs, mut config: Config) -> Result<()> {
         DockerCommand::Disable { service } => set_enabled(&config, service, false),
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
-            overrides::check(&request)?;
+            let edits = overrides::check(&request)?;
             let found = address::find(&config, &Address::parse(request.service)?)?;
-            overrides::run(&found, &config, &request)
+            overrides::run(&found, &config, &request, &edits)
         }
         DockerCommand::New {
             target,
