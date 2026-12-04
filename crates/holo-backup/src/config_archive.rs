@@ -84,11 +84,9 @@ fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
     if entry.depth() != 1 || entry.file_type().is_some_and(|kind| kind.is_dir()) {
         return true;
     }
-    !entry.file_name().to_str().is_some_and(|name| {
-        let name = name.strip_prefix('.').unwrap_or(name);
-        name.starts_with("compose.auto")
-            && Path::new(name).extension().is_some_and(|ext| ext == "yml")
-    })
+    let name = entry.file_name();
+    !(holo_docker::is_generated_compose_file(name)
+        || holo_docker::is_legacy_generated_compose_file(name))
 }
 
 fn skip_walk_entry(err: &ignore::Error, info: &mut Archive) -> Result<()> {

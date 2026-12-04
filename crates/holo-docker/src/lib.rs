@@ -47,6 +47,7 @@ use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::{debug, warn};
 
+pub use crate::compose::{is_generated_compose_file, is_legacy_generated_compose_file};
 pub use crate::interrupt::Interrupted;
 pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack, write_stacks};
