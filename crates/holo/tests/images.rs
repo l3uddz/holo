@@ -5,13 +5,14 @@
 // Test helpers outside #[test] functions also unwrap.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use assert_cmd::Command;
-use tempfile::TempDir;
+use common::Sandbox;
 
 /// Fake `docker`. It logs each call as `<stack>: <args>`, and the values of
 /// `EXAMPLE_ENDPOINT` and `HOLO_DATA_DIR` for each call in `docker-env.log`.
@@ -87,15 +88,7 @@ esac
 
 fn bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("holo-images-bins-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let docker = dir.join("docker");
-        fs::write(&docker, DOCKER).unwrap();
-        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-        dir
-    })
+    DIR.get_or_init(|| common::bin_dir("holo-images-bins", &[("docker", DOCKER)]))
 }
 
 /// One `<a> <b>` line for each pair.
@@ -125,7 +118,7 @@ fn row(container: &str, image: &str, oneoff: bool, reference: &str) -> String {
 }
 
 struct Fixture {
-    tmp: TempDir,
+    sandbox: Sandbox,
 }
 
 impl Fixture {
@@ -134,7 +127,7 @@ impl Fixture {
     /// registered as `stack`.
     fn new() -> Self {
         let fx = Self {
-            tmp: TempDir::new().unwrap(),
+            sandbox: Sandbox::new(),
         };
         fx.stack("stack");
         fx.resolve("stack", "stack", r#"{"app":{"image":"example/app:2"}}"#);
@@ -152,17 +145,15 @@ impl Fixture {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        self.tmp.path().join(relative)
+        self.sandbox.path(relative)
     }
 
     fn write(&self, relative: &str, contents: &str) {
-        let path = self.path(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
+        self.sandbox.write(relative, contents);
     }
 
     fn read(&self, relative: &str) -> String {
-        fs::read_to_string(self.path(relative)).unwrap_or_default()
+        self.sandbox.read_or_empty(relative)
     }
 
     fn stack(&self, name: &str) {
@@ -207,13 +198,9 @@ impl Fixture {
 
     /// `holo` run outside every stack.
     fn holo(&self) -> Command {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.tmp.path())
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
-            .env("HOLO_TEST_DIR", self.tmp.path())
-            .env("HOLO_CONFIG", self.path("config.toml"))
-            .env("XDG_DATA_HOME", self.path("data"));
+        let mut cmd = self.sandbox.holo(&[bins()]);
+        cmd.current_dir(self.sandbox.root())
+            .env("HOLO_TEST_DIR", self.sandbox.root());
         cmd
     }
 

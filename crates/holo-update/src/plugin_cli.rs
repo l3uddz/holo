@@ -15,7 +15,7 @@ use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
 use crate::plugins::{self, Installed, State};
 use crate::release::{self, Version};
-use crate::{table, update};
+use crate::update;
 
 /// Installs the latest release of `holo-<name>` from `repo`.
 pub(crate) fn add(
@@ -85,7 +85,7 @@ fn place(dir: &Path, name: &str, binary: &[u8], installed: &Installed) -> Result
     rename_into_place(staging.path(), &dir.join(name), name)?;
     // The rename moved the staging directory, so there is nothing to delete.
     let _ = staging.keep();
-    install::sync_dir(dir)
+    holo_config::sync_dir(dir)
 }
 
 fn rename_into_place(staging: &Path, target: &Path, name: &str) -> Result<()> {
@@ -114,7 +114,7 @@ pub(crate) fn ls() -> Result<()> {
             State::Broken(_) => vec![name, "broken".to_owned()],
         })
         .collect();
-    table::print(&rows)
+    crate::print_table(&rows)
 }
 
 /// Removes plugin `name`, installed or broken, in one rename.
@@ -141,7 +141,7 @@ pub(crate) fn rm(config: &Config, name: &str) -> Result<()> {
         fs::remove_file(&target)
             .with_context(|| format!("failed to remove {}", target.display()))?;
     }
-    install::sync_dir(&dir)?;
+    holo_config::sync_dir(&dir)?;
     done!("removed plugin `{name}`");
     Ok(())
 }

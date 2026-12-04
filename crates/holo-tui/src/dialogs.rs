@@ -10,20 +10,19 @@ use crate::form::{Field, FieldValue, Form};
 use crate::menu::{Command, Item, Menu};
 use crate::palette::Catalog;
 use crate::screen::fit_cell;
-use crate::state::{App, Palette};
+use crate::state::{App, Overlay, Palette};
 use crate::theme::Theme;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
-    if app.help {
-        draw_help(frame, area, theme, &app.catalog.version);
-    } else if let Some(action) = &app.pending {
-        draw_confirmation(frame, theme, action, app.confirmation_scroll);
-    } else if let Some(form) = &mut app.form {
-        draw_form(frame, theme, &app.catalog, form);
-    } else if let Some(palette) = &mut app.palette {
-        draw_palette(frame, theme, &app.catalog, palette);
-    } else if let Some(menu) = &mut app.menu {
-        draw_menu(frame, area, theme, menu);
+    match &mut app.overlay {
+        Some(Overlay::Help) => draw_help(frame, area, theme, &app.catalog.version),
+        Some(Overlay::Confirm { action, scroll, .. }) => {
+            draw_confirmation(frame, theme, action, *scroll);
+        }
+        Some(Overlay::Form { form, .. }) => draw_form(frame, theme, &app.catalog, form),
+        Some(Overlay::Palette(palette)) => draw_palette(frame, theme, &app.catalog, palette),
+        Some(Overlay::Menu(menu)) => draw_menu(frame, area, theme, menu),
+        None => {}
     }
 }
 

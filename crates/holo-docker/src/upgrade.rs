@@ -43,10 +43,10 @@ pub enum TemplateStatus {
     UpToDate,
     /// `--check`: it would be rewritten at this version.
     Update(u32),
-    /// It was rewritten at this version.
-    Updated(u32),
-    /// It was edited by hand, and this version exists.
-    Edited(u32),
+    /// It was rewritten.
+    Updated,
+    /// It was edited by hand.
+    Edited,
     /// Its template isn't one this holo has.
     Unknown,
     /// It couldn't be checked or rewritten.
@@ -112,9 +112,9 @@ fn update_stack(name: &str, path: &Path, mode: Mode, report: &mut TemplateReport
         let Some(row) = update_service(name, service, mode) else {
             continue;
         };
-        changed |= matches!(row.status, TemplateStatus::Updated(_));
+        changed |= row.status == TemplateStatus::Updated;
         report.failed |= row.status == TemplateStatus::Failed
-            || (!mode.check && matches!(row.status, TemplateStatus::Edited(_)));
+            || (!mode.check && row.status == TemplateStatus::Edited);
         report.services.push(row);
     }
     if changed {
@@ -169,21 +169,16 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
             warn!("template of {id}: this holo has no template `{template}`; leaving it alone");
             TemplateStatus::Unknown
         }
-        Action::Update { to, .. } | Action::Edited { to, .. } if mode.check => {
-            if file.edited {
-                TemplateStatus::Edited(to)
-            } else {
-                TemplateStatus::Update(to)
-            }
-        }
-        Action::Edited { to, .. } if !mode.force => {
+        Action::Update { to, .. } if mode.check => TemplateStatus::Update(to),
+        Action::Edited { .. } if mode.check => TemplateStatus::Edited,
+        Action::Edited { .. } if !mode.force => {
             error!(
                 "template of {id}: {} was changed by hand; copy the changes you want to keep to \
                  {}, then run `holo update --force`, which replaces every edited template file",
                 dir.join(SERVICE_FILE).display(),
                 dir.join(LOCAL_FILE).display(),
             );
-            TemplateStatus::Edited(to)
+            TemplateStatus::Edited
         }
         Action::Update { template, to } | Action::Edited { template, to } => {
             rewrite(id, file, template, to)
@@ -200,7 +195,7 @@ fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateS
                 template.name(),
                 file.header.version
             );
-            TemplateStatus::Updated(to)
+            TemplateStatus::Updated
         }
         Err(err) => {
             error!("template of {id}: {err:#}");

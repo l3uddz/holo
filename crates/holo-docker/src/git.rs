@@ -259,10 +259,11 @@ fn changes(status: &[u8]) -> BTreeMap<&Path, Change> {
         .filter_map(|record| {
             let (code, path) = record.split_at_checked(3)?;
             let path = Path::new(OsStr::from_bytes(path));
-            let name = path.file_name()?.as_bytes();
-            if name.starts_with(b".compose.auto") && name.ends_with(b".yml") {
+            let file_name = path.file_name()?;
+            if crate::compose::is_generated_compose_file(file_name) {
                 return None;
             }
+            let name = file_name.as_bytes();
             let change = match code {
                 b"?? " if is_secret_name(name) => Change::UntrackedEnv,
                 b"D  " => Change::StagedDeletion,

@@ -30,7 +30,7 @@ pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
         })
         .collect();
     let mut stdout = io::stdout().lock();
-    table::write_rows(&mut stdout, &rows)?;
+    holo_log::write_rows(&mut stdout, &rows)?;
     write_total(&mut stdout, rows.len(), total)?;
     Ok(ExitCode::SUCCESS)
 }

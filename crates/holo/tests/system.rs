@@ -3,19 +3,20 @@
 
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use assert_cmd::Command;
+use common::Sandbox;
 use predicates::prelude::*;
-use tempfile::TempDir;
 
 const GIB: u64 = 1024 * 1024 * 1024;
 const UUID: &str = "00000000-0000-4000-8000-000000000001";
 
 /// A host whose `data_dir` is `<tmp>/opt`, mounted from `/dev/loop0`.
 struct Host {
-    tmp: TempDir,
+    sandbox: Sandbox,
 }
 
 impl Host {
@@ -23,7 +24,7 @@ impl Host {
     /// 1 GiB of DUP metadata chunks, with reclaim off.
     fn new() -> Self {
         let host = Self {
-            tmp: TempDir::new().unwrap(),
+            sandbox: Sandbox::new(),
         };
         fs::create_dir_all(host.path("opt/apps")).unwrap();
         let image = host.path("opt.btrfs");
@@ -46,14 +47,13 @@ impl Host {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        self.tmp.path().canonicalize().unwrap().join(relative)
+        self.sandbox.canonical_path(relative)
     }
 
     /// Writes `relative` inside the filesystem's sysfs folder.
     fn write(&self, relative: &str, contents: &str) {
-        let path = self.path("sys/fs/btrfs").join(UUID).join(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
+        self.sandbox
+            .write(&format!("sys/fs/btrfs/{UUID}/{relative}"), contents);
     }
 
     fn space(&self, kind: &str, allocated: u64, used: u64, on_devices: u64) {
@@ -91,8 +91,8 @@ impl Host {
     }
 
     fn status(&self, data_dir: &Path) -> assert_cmd::assert::Assert {
-        Command::new(assert_cmd::cargo::cargo_bin!("holo"))
-            .env_clear()
+        self.sandbox
+            .holo(&[])
             .env("HOLO_CONFIG", self.path("config.toml"))
             .env("HOLO_DATA_DIR", data_dir)
             .env("HOLO_TEST_SYSFS", self.path("sys"))

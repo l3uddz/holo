@@ -97,6 +97,16 @@ pub fn error_line(message: &str) -> String {
     format!("{}{message}\n", Mark::Error.prefix(colour))
 }
 
+/// Strips a leading log icon and its space from a plain log line, returning
+/// `line` unchanged when it does not start with one.
+#[must_use]
+pub fn strip_icon(line: &str) -> &str {
+    Mark::ICONIC
+        .into_iter()
+        .find_map(|mark| line.strip_prefix(mark.icon().0)?.strip_prefix(' '))
+        .unwrap_or(line)
+}
+
 /// Whether to colour: only on a terminal, and only when `NO_COLOR` is unset
 /// or empty (no-color.org).
 #[must_use]
@@ -153,19 +163,22 @@ pub enum Mark {
 }
 
 impl Mark {
+    /// Marks that place an icon at the start of a formatted log line.
+    const ICONIC: [Self; 5] = [
+        Self::Step,
+        Self::Done,
+        Self::Note,
+        Self::Warning,
+        Self::Error,
+    ];
+
     /// Reads the mark from the first character of a plain log line.
     /// A line without an icon has no mark.
     #[must_use]
     pub fn from_line(line: &str) -> Option<Self> {
-        [
-            Self::Step,
-            Self::Done,
-            Self::Note,
-            Self::Warning,
-            Self::Error,
-        ]
-        .into_iter()
-        .find(|mark| line.starts_with(mark.icon().0))
+        Self::ICONIC
+            .into_iter()
+            .find(|mark| line.starts_with(mark.icon().0))
     }
 
     fn of(level: Level, kind: Option<&str>) -> Self {
@@ -234,6 +247,45 @@ impl Visit for Fields {
             }
         }
     }
+}
+
+/// Writes `rows` with every cell except the last of each row padded to the
+/// widest padded cell in its column (measured in Unicode scalar values),
+/// separated by two spaces.
+///
+/// # Errors
+///
+/// Returns any I/O error from `out`.
+pub fn write_rows(out: &mut impl io::Write, rows: &[Vec<String>]) -> io::Result<()> {
+    let widths = column_widths(rows);
+    for row in rows {
+        let Some((last, cells)) = row.split_last() else {
+            continue;
+        };
+        for (cell, width) in cells.iter().zip(&widths) {
+            write!(out, "{cell:<width$}  ")?;
+        }
+        writeln!(out, "{last}")?;
+    }
+    Ok(())
+}
+
+/// Widest non-final cell in each column, in Unicode scalar values.
+fn column_widths(rows: &[Vec<String>]) -> Vec<usize> {
+    let mut widths: Vec<usize> = Vec::new();
+    for row in rows {
+        let Some((_, cells)) = row.split_last() else {
+            continue;
+        };
+        for (column, cell) in cells.iter().enumerate() {
+            let width = cell.chars().count();
+            match widths.get_mut(column) {
+                Some(widest) => *widest = (*widest).max(width),
+                None => widths.push(width),
+            }
+        }
+    }
+    widths
 }
 
 /// Formats a byte count in binary units with one decimal, such as
@@ -334,6 +386,27 @@ mod tests {
     }
 
     #[test]
+    fn strips_icons_from_formatted_lines() {
+        let output = logged(false, every_kind);
+        let stripped: Vec<_> = output.lines().map(strip_icon).collect();
+        assert_eq!(
+            stripped,
+            [
+                "pulling images",
+                "stack is up",
+                "skipping login",
+                "    1. run `holo docker up`",
+                "no kind",
+                "keeping the images",
+                "`docker compose up -d` failed",
+            ]
+        );
+        assert_eq!(strip_icon("!no-space"), "!no-space");
+        assert_eq!(strip_icon("plain"), "plain");
+        assert_eq!(strip_icon(""), "");
+    }
+
+    #[test]
     fn colour_paints_only_the_icon() {
         assert_eq!(
             logged(true, every_kind),
@@ -371,5 +444,25 @@ mod tests {
         assert_eq!(size(41_016_316_723), "38.2 GiB");
         assert_eq!(size(5 << 40), "5.0 TiB");
         assert_eq!(size(u64::MAX), "16777216.0 TiB");
+    }
+
+    #[test]
+    fn writes_aligned_rows_without_widening_for_last_cells() {
+        let row = |cells: &[&str]| cells.iter().map(|cell| (*cell).to_owned()).collect();
+        let rows = [
+            row(&["holo", "0.1.0", "-> 0.1.1"]),
+            row(&["backup", "1.2.0", "up to date"]),
+            row(&["café", "broken-and-very-long"]),
+        ];
+        let mut out = Vec::new();
+        write_rows(&mut out, &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "holo    0.1.0  -> 0.1.1\nbackup  1.2.0  up to date\ncafé    broken-and-very-long\n"
+        );
+
+        let mut empty = Vec::new();
+        write_rows(&mut empty, &[]).unwrap();
+        assert_eq!(empty, b"");
     }
 }

@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -50,6 +51,24 @@ pub(crate) fn replace(path: &Path, text: &str, mode: Mode) -> Result<()> {
 /// the current directory.
 pub(crate) fn parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|dir| !dir.as_os_str().is_empty())
+}
+
+/// The directory of `path`, or `.` for a bare file name, which lives in the
+/// current directory.
+#[must_use]
+pub fn parent_dir(path: &Path) -> &Path {
+    parent(path).unwrap_or(Path::new("."))
+}
+
+/// Syncs `dir`, so a rename in it survives a power loss.
+///
+/// # Errors
+///
+/// Returns an error when `dir` cannot be opened or synced.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("failed to sync {}", dir.display()))
 }
 
 /// `path` with its file name changed to `.<file name><suffix>`.
@@ -102,25 +121,13 @@ fn write_new(mut file: fs::File, tmp: &Path, text: &str, mode: Mode) -> Result<(
         .with_context(|| format!("failed to write {}", tmp.display()))
 }
 
-#[cfg(unix)]
 fn private_mode(options: &mut fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt as _;
     options.mode(0o600);
 }
 
-#[cfg(not(unix))]
-fn private_mode(_options: &mut fs::OpenOptions) {}
-
 /// Sets mode 0600 explicitly, so the umask cannot matter.
-#[cfg(unix)]
 fn restrict(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_file: &fs::File) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
@@ -194,6 +201,8 @@ mod tests {
     fn names_hidden_siblings_of_relative_paths() {
         assert_eq!(parent(Path::new("holo.toml")), None);
         assert_eq!(parent(Path::new("conf/holo.toml")), Some(Path::new("conf")));
+        assert_eq!(parent_dir(Path::new("holo.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("conf/holo.toml")), Path::new("conf"));
         assert_eq!(
             hidden_sibling(Path::new("holo.toml"), ".lock").unwrap(),
             Path::new(".holo.toml.lock")
@@ -203,5 +212,12 @@ mod tests {
             Path::new("/etc/holo/.config.toml.1.2.tmp")
         );
         assert!(hidden_sibling(Path::new("/"), ".lock").is_err());
+    }
+
+    #[test]
+    fn syncs_an_existing_directory() {
+        let tmp = TempDir::new().unwrap();
+        sync_dir(tmp.path()).unwrap();
+        assert!(sync_dir(&tmp.path().join("missing")).is_err());
     }
 }

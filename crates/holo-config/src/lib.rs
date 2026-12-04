@@ -31,6 +31,7 @@ use crate::file::default_path;
 pub use crate::file::{dangling_link_error, read_or_empty};
 pub use crate::key::Key;
 pub use crate::lock::{BackupLock, BackupLockHeld};
+pub use crate::save::{parent_dir, sync_dir};
 
 /// Whether `holo env set` accepts `name`: the name rule and no reserved
 /// name.

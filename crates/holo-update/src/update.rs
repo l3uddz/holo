@@ -16,7 +16,6 @@ use crate::github::{Client, RateLimited};
 use crate::install::{self, EXECUTABLE, Exe, FileId};
 use crate::plugins::{self, Installed, State};
 use crate::release::{self, ARCHIVE_LIMIT, Release, SUMS_LIMIT, Version};
-use crate::table;
 
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
@@ -74,10 +73,10 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
     let mut rows = vec![holo_step(&client, installed, check)?];
     let plugins_failed = update_plugins(&client, check, &mut rows)?;
     let templates = update_templates(config, check, force);
-    rows.extend(template_rows(&templates));
     let failed = plugins_failed || templates.failed;
     if check {
-        table::print(&rows)?;
+        rows.extend(template_rows(&templates));
+        crate::print_table(&rows)?;
     }
     Ok(if failed {
         ExitCode::FAILURE
@@ -188,8 +187,9 @@ fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> +
         let id = service.id.clone();
         let status = match service.status {
             TemplateStatus::UpToDate => "up to date".to_owned(),
-            TemplateStatus::Update(to) | TemplateStatus::Updated(to) => format!("-> {to}"),
-            TemplateStatus::Edited(_) => "edited".to_owned(),
+            TemplateStatus::Update(to) => format!("-> {to}"),
+            TemplateStatus::Updated => "updated".to_owned(),
+            TemplateStatus::Edited => "edited".to_owned(),
             TemplateStatus::Unknown => "unknown template".to_owned(),
             TemplateStatus::Failed => return vec![id, "failed".to_owned()],
         };

@@ -12,16 +12,22 @@ mod install;
 mod plugin_cli;
 mod plugins;
 mod release;
-mod table;
 mod update;
 
+use std::io;
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
 use holo_config::Config;
 
 pub use crate::plugins::{is_plugin_name, plugin_path};
+
+/// Prints aligned columns to stdout.
+pub(crate) fn print_table(rows: &[Vec<String>]) -> Result<()> {
+    let mut out = io::stdout().lock();
+    holo_log::write_rows(&mut out, rows).context("failed to write to stdout")
+}
 
 /// Arguments of `holo update`.
 #[derive(Debug, Args)]

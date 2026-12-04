@@ -1,12 +1,13 @@
 //! Atomic file installs: a new temporary file in the target's directory,
 //! renamed over the target, so the target is always the old or the new file.
 
-use std::fs::{self, File, Permissions};
+use std::fs::{self, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use holo_config::{parent_dir, sync_dir};
 
 /// Mode of an installed binary.
 pub(crate) const EXECUTABLE: u32 = 0o755;
@@ -17,7 +18,7 @@ pub(crate) const RECORD: u32 = 0o644;
 /// Writes `bytes` to `path` with `mode`, through a temporary file in the same
 /// directory and a rename, and then syncs the directory.
 pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
-    let dir = parent(path);
+    let dir = parent_dir(path);
     let mut tmp = tempfile::Builder::new()
         .prefix(".holo-")
         .tempfile_in(dir)
@@ -30,21 +31,6 @@ pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
         .map_err(|err| err.error)
         .with_context(|| format!("failed to replace {}", path.display()))?;
     sync_dir(dir)
-}
-
-/// Syncs `dir`, so a rename in it survives a power loss.
-pub(crate) fn sync_dir(dir: &Path) -> Result<()> {
-    File::open(dir)
-        .and_then(|dir| dir.sync_all())
-        .with_context(|| format!("failed to sync {}", dir.display()))
-}
-
-/// The directory of `path`; `.` for a bare file name.
-pub(crate) fn parent(path: &Path) -> &Path {
-    match path.parent() {
-        Some(dir) if !dir.as_os_str().is_empty() => dir,
-        _ => Path::new("."),
-    }
 }
 
 pub(crate) fn not_writable(dir: &Path) -> String {
@@ -108,6 +94,8 @@ fn check_exe(path: &Path, exists: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
 
     fn entries(dir: &Path) -> Vec<String> {
@@ -185,11 +173,5 @@ mod tests {
     fn finds_the_running_binary() {
         let exe = current_exe().unwrap();
         assert_eq!(file_id(&exe.path).unwrap(), exe.id);
-    }
-
-    #[test]
-    fn a_bare_name_lives_in_the_current_directory() {
-        assert_eq!(parent(Path::new("holo")), Path::new("."));
-        assert_eq!(parent(Path::new("/bin/holo")), Path::new("/bin"));
     }
 }

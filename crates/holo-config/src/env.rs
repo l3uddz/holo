@@ -6,8 +6,8 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-#[cfg(any(unix, test))]
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -263,9 +263,7 @@ fn check_value(name: &str, value: &str) -> Result<()> {
 }
 
 /// Warns when group or other users can read or write `path`.
-#[cfg(unix)]
 fn warn_if_readable(path: &Path) {
-    use std::os::unix::fs::PermissionsExt as _;
     let Ok(meta) = fs::metadata(path) else {
         return;
     };
@@ -277,9 +275,6 @@ fn warn_if_readable(path: &Path) {
         );
     }
 }
-
-#[cfg(not(unix))]
-fn warn_if_readable(_path: &Path) {}
 
 #[cfg(test)]
 mod tests {

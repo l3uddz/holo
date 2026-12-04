@@ -1,12 +1,8 @@
-//! Aligned lines of the run lists of `holo backup ls`.
+//! Run age formatting for `holo backup ls`.
 
-use std::io;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::manifest::run_seconds;
-
-/// Spaces between columns.
-const GUTTER: &str = "  ";
 
 /// Seconds since the Unix epoch now, or 0 if the clock is before it.
 pub(crate) fn now() -> u64 {
@@ -34,31 +30,6 @@ fn ago(seconds: u64) -> String {
     }
 }
 
-/// Writes the rows with every cell but the last of its row padded to the
-/// widest cell of its column.
-pub(crate) fn write_rows(out: &mut impl io::Write, rows: &[Vec<String>]) -> io::Result<()> {
-    let mut widths: Vec<usize> = Vec::new();
-    for row in rows {
-        for (column, cell) in row.iter().enumerate() {
-            let width = cell.chars().count();
-            match widths.get_mut(column) {
-                Some(widest) => *widest = (*widest).max(width),
-                None => widths.push(width),
-            }
-        }
-    }
-    for row in rows {
-        let Some((last, cells)) = row.split_last() else {
-            continue;
-        };
-        for (cell, width) in cells.iter().zip(&widths) {
-            write!(out, "{cell:<width$}{GUTTER}")?;
-        }
-        writeln!(out, "{last}")?;
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,19 +53,5 @@ mod tests {
             "20261202T155647Z.partial (just now)"
         );
         assert_eq!(name_and_age("other", start), "other");
-    }
-
-    #[test]
-    fn rows_are_padded_except_their_last_cell() {
-        let mut out = Vec::new();
-        let rows = [
-            vec!["a".to_owned(), "long".to_owned(), "x".to_owned()],
-            vec!["bbb".to_owned(), "s".to_owned(), "yyyy".to_owned()],
-        ];
-        write_rows(&mut out, &rows).unwrap();
-        assert_eq!(
-            String::from_utf8(out).unwrap(),
-            "a    long  x\nbbb  s     yyyy\n"
-        );
     }
 }

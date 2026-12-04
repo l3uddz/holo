@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
 
@@ -383,10 +383,7 @@ fn start_containers(
 }
 
 fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
+    let parent = holo_config::parent_dir(path);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(toml::to_string(journal)?.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -396,8 +393,7 @@ fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
         tmp.persist_noclobber(path)
     };
     written.with_context(|| format!("write {}", path.display()))?;
-    File::open(parent)?.sync_all()?;
-    Ok(())
+    holo_config::sync_dir(parent)
 }
 
 fn validate_ids(ids: &[String]) -> Result<()> {

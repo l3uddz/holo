@@ -65,7 +65,7 @@ pub(crate) fn write(
             row
         })
         .collect();
-    table::write_rows(out, &rows)?;
+    holo_log::write_rows(out, &rows)?;
     write_total(out, rows.len(), total)
 }
 
