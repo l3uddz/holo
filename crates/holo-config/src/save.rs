@@ -8,6 +8,7 @@
 use std::ffi::OsString;
 use std::fs;
 use std::io::Write as _;
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -102,25 +103,13 @@ fn write_new(mut file: fs::File, tmp: &Path, text: &str, mode: Mode) -> Result<(
         .with_context(|| format!("failed to write {}", tmp.display()))
 }
 
-#[cfg(unix)]
 fn private_mode(options: &mut fs::OpenOptions) {
-    use std::os::unix::fs::OpenOptionsExt as _;
     options.mode(0o600);
 }
 
-#[cfg(not(unix))]
-fn private_mode(_options: &mut fs::OpenOptions) {}
-
 /// Sets mode 0600 explicitly, so the umask cannot matter.
-#[cfg(unix)]
 fn restrict(file: &fs::File) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
     file.set_permissions(fs::Permissions::from_mode(0o600))
-}
-
-#[cfg(not(unix))]
-fn restrict(_file: &fs::File) -> std::io::Result<()> {
-    Ok(())
 }
 
 #[cfg(test)]
