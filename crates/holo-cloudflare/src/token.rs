@@ -11,8 +11,9 @@ pub const TOKEN_VAR: &str = "CLOUDFLARE_API_TOKEN";
 /// The permissions holo needs for the DNS records of direct routes.
 pub const PERMISSIONS: [&str; 2] = ["Zone: Zone: Read", "Zone: DNS: Edit"];
 
-/// The permissions, for an error.
-pub(crate) fn permissions() -> String {
+/// The permissions, formatted for messages.
+#[must_use]
+pub fn permissions() -> String {
     PERMISSIONS.map(|name| format!("`{name}`")).join(", ")
 }
 

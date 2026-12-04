@@ -4374,6 +4374,7 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
             "install -d -o <uid> -g <gid> <data_dir>/caddy",
         ))
         .stderr(predicate::str::contains("public_ip"))
+        .stderr(predicate::str::contains("Zone: Zone: Read"))
         .stderr(predicate::str::contains("Zone: DNS: Edit"))
         .stderr(predicate::str::contains("DNS-only"))
         .stderr(predicate::str::contains("holo docker up"))

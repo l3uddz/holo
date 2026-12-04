@@ -402,9 +402,11 @@ fn caddy_next_steps(name: &str, stack: &str) {
          `install -d -o <uid> -g <gid> <data_dir>/{name}`"
     );
     detail!(
-        "3. set `holo config set public_ip <address>` and give CLOUDFLARE_API_TOKEN \
-         Zone: DNS: Edit, so that `holo docker up` creates the DNS-only (not proxied) record \
-         of each direct service; otherwise create these records by hand"
+        "3. set `holo config set public_ip <address>` and give {} the permissions \
+         {}, so that `holo docker up` creates the DNS-only (not proxied) record \
+         of each direct service; otherwise create these records by hand",
+        holo_cloudflare::TOKEN_VAR,
+        holo_cloudflare::permissions(),
     );
     detail!("4. run `holo docker up {stack}`");
     detail!(

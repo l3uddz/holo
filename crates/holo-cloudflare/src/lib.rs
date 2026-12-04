@@ -15,5 +15,5 @@ mod fake;
 
 pub use crate::client::{ApiError, Client};
 pub use crate::dns::{NewRecord, Record};
-pub use crate::token::{PERMISSIONS, TOKEN_VAR, has_token};
+pub use crate::token::{PERMISSIONS, TOKEN_VAR, has_token, permissions};
 pub use crate::zones::Zone;

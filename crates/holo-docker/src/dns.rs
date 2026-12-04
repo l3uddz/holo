@@ -8,7 +8,7 @@ use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use holo_cloudflare::{ApiError, Client, NewRecord, Record};
+use holo_cloudflare::{ApiError, Client, NewRecord, Record, TOKEN_VAR};
 use holo_config::{Config, Key};
 use holo_log::{done, note};
 use serde_json::Value;
@@ -75,9 +75,9 @@ fn check(config: &Config, stack: &Stack, registered: &str) -> Result<Ready, Line
         .and_then(|ip| ip.parse::<IpAddr>().ok())
         .ok_or_else(|| skip("public_ip is not set"))?;
     if !holo_cloudflare::has_token(config) {
-        return Err(skip(
-            "no CLOUDFLARE_API_TOKEN; store one with `holo env set CLOUDFLARE_API_TOKEN`",
-        ));
+        return Err(skip(&format!(
+            "no {TOKEN_VAR}; store one with `holo env set {TOKEN_VAR}`",
+        )));
     }
     let name = stack
         .name()
