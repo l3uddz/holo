@@ -1,19 +1,15 @@
-//! The zone that serves a hostname, and the token's verification.
+//! The zone that serves a hostname.
 
 use anyhow::{Context as _, Result, bail, ensure};
 use serde_json::Value;
 
-use crate::client::{ApiError, Client};
+use crate::client::Client;
 
-/// A Cloudflare zone and the account that owns it.
+/// A Cloudflare zone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Zone {
     /// Its ID.
     pub id: String,
-    /// Its domain name.
-    pub name: String,
-    /// The ID of the account that owns it.
-    pub account_id: String,
 }
 
 impl Client {
@@ -41,42 +37,6 @@ impl Client {
             "no Cloudflare zone serves {hostname}; the token needs `Zone: Zone: Read` on its zone"
         )
     }
-
-    /// Checks that the token is active, with the account's verification
-    /// endpoint, or else the user's.
-    ///
-    /// # Errors
-    ///
-    /// Fails when neither endpoint accepts the token, or its status is not
-    /// `active`.
-    pub fn verify(&self, account_id: &str) -> Result<()> {
-        let account = self.get(
-            &format!("/accounts/{account_id}/tokens/verify"),
-            "verifying the token as an account token",
-        );
-        let result = match account {
-            Err(err) if is_wrong_kind(&err) => {
-                self.get("/user/tokens/verify", "verifying the token as a user token")?
-            }
-            other => other?,
-        };
-        let status = result
-            .get("status")
-            .and_then(Value::as_str)
-            .unwrap_or("unknown");
-        ensure!(
-            status == "active",
-            "the Cloudflare API token is {status}, not active"
-        );
-        Ok(())
-    }
-}
-
-/// Whether an account verification failed because the token is a user
-/// token.
-fn is_wrong_kind(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<ApiError>()
-        .is_some_and(|err| matches!(err.status, 401 | 403 | 404))
 }
 
 /// `hostname`, then each parent domain with at least two labels.
@@ -114,8 +74,6 @@ fn parse_zone(zone: &Value, hostname: &str) -> Result<Zone> {
     );
     Ok(Zone {
         id: text(zone.get("id")).context("a zone has no ID")?,
-        account_id: text(zone.pointer("/account/id")).context("a zone has no account")?,
-        name,
     })
 }
 
@@ -127,7 +85,7 @@ mod tests {
     use crate::fake::{Fake, Reply};
 
     fn zone(name: &str, status: &str) -> Value {
-        json!([{"id": format!("z-{name}"), "name": name, "status": status, "account": {"id": "acc-1"}}])
+        json!([{"id": format!("z-{name}"), "name": name, "status": status}])
     }
 
     #[test]
@@ -165,8 +123,7 @@ mod tests {
             .client()
             .zone_for("dockflare.apps.example.com")
             .unwrap();
-        assert_eq!(found.name, "apps.example.com");
-        assert_eq!(found.account_id, "acc-1");
+        assert_eq!(found.id, "z-apps.example.com");
         assert_eq!(fake.seen().len(), 2);
     }
 
@@ -192,10 +149,7 @@ mod tests {
             .client()
             .zone_for("dockflare.apps.example.com")
             .unwrap();
-        assert_eq!(
-            (found.id.as_str(), found.name.as_str()),
-            ("z-example.com", "example.com")
-        );
+        assert_eq!(found.id, "z-example.com");
     }
 
     #[test]
@@ -222,49 +176,5 @@ mod tests {
         let err = fake.client().zone_for("dockflare.example.com").unwrap_err();
         assert!(err.to_string().contains("`Zone: Zone: Read`"), "{err}");
         assert!(fake.client().zone_for("a b.example.com").is_err());
-    }
-
-    #[test]
-    fn verifies_a_user_token_after_the_account_endpoint() {
-        let fake = Fake::start();
-        fake.route(
-            "GET",
-            "/client/v4/accounts/acc-1/tokens/verify",
-            Reply::json(401, json!({"success": false})),
-        );
-        fake.route(
-            "GET",
-            "/client/v4/user/tokens/verify",
-            Reply::ok(json!({"status": "active"})),
-        );
-        fake.client().verify("acc-1").unwrap();
-
-        fake.route(
-            "GET",
-            "/client/v4/user/tokens/verify",
-            Reply::ok(json!({"status": "expired"})),
-        );
-        let err = fake.client().verify("acc-1").unwrap_err();
-        assert!(err.to_string().contains("is expired, not active"), "{err}");
-    }
-
-    #[test]
-    fn verifies_an_account_token() {
-        let fake = Fake::start();
-        fake.route(
-            "GET",
-            "/client/v4/accounts/acc-1/tokens/verify",
-            Reply::ok(json!({"status": "active"})),
-        );
-        fake.client().verify("acc-1").unwrap();
-        assert_eq!(fake.seen().len(), 1);
-
-        fake.route(
-            "GET",
-            "/client/v4/accounts/acc-1/tokens/verify",
-            Reply::json(500, json!({"success": false})),
-        );
-        assert!(fake.client().verify("acc-1").is_err());
-        assert_eq!(fake.seen().len(), 2);
     }
 }

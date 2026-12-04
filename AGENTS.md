@@ -89,7 +89,7 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-cloudflare`: the Cloudflare API client for the DNS records
   of direct routes. `token.rs` reads `CLOUDFLARE_API_TOKEN` and lists the
   permissions, `client.rs` sends requests and reads every page of a list,
-  `zones.rs` finds the zone and verifies the token, and `dns.rs` lists,
+  `zones.rs` finds the zone, and `dns.rs` lists,
   reads, creates and deletes DNS records.
 - `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
   releases from the GitHub API and follows redirects itself, `release.rs`
