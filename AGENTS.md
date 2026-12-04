@@ -149,7 +149,9 @@ crate only when a command or a shared concern needs one.
 - SOLID: small modules with one job; commands depend on narrow inputs
   (`&Config`, `&Stack`) rather than global state.
 - Libraries return `anyhow::Result` with context; only the binary prints
-  errors. Never panic in non-test code: `unwrap`, `expect` and `panic` are linted.
+  errors. A command that continues past a failed item logs that item with
+  `error!` and returns a failure at the end. Never panic in non-test code:
+  `unwrap`, `expect` and `panic` are linted.
 - `unsafe` is forbidden.
 
 ## Compatibility
