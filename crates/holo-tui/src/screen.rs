@@ -1232,7 +1232,7 @@ mod tests {
     #[test]
     fn help_lists_commands_at_the_minimum_size() {
         let mut app = example();
-        app.help = true;
+        app.overlay = Some(state::Overlay::Help);
         let text = screen_text(&render(&mut app, 60, 16, Theme::plain()));
         for command in [
             "Help · holo 1.2.3",
@@ -1336,18 +1336,18 @@ mod tests {
         mouse(&mut app, MouseEventKind::Down(MouseButton::Right), 1, 3);
         assert_eq!(app.focus, Pane::Stacks);
         assert_eq!(app.stacks.selected(), Some(1));
-        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1");
+        assert_eq!(app.menu().unwrap().title, "stack-1");
 
         render(&mut app, 80, 24, Theme::plain());
         mouse(&mut app, MouseEventKind::Down(MouseButton::Right), 65, 4);
         assert_eq!(app.focus, Pane::Services);
         assert_eq!(app.services.selected(), Some(1));
-        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1/service-1");
+        assert_eq!(app.menu().unwrap().title, "stack-1/service-1");
 
         send(&mut app, KeyCode::Esc);
         send(&mut app, KeyCode::Enter);
-        assert_eq!(app.menu.as_ref().unwrap().title, "stack-1/service-1");
-        assert_eq!(app.menu.as_ref().unwrap().anchor.y, 4);
+        assert_eq!(app.menu().unwrap().title, "stack-1/service-1");
+        assert_eq!(app.menu().unwrap().anchor.y, 4);
     }
 
     #[test]
@@ -1367,9 +1367,9 @@ mod tests {
 
         send(&mut app, KeyCode::Enter);
         render(&mut app, 80, 24, Theme::plain());
-        let (_, stop) = app.menu.as_ref().unwrap().item_areas[2];
+        let (_, stop) = app.menu().unwrap().item_areas[2];
         mouse(&mut app, MouseEventKind::Moved, stop.x, stop.y);
-        assert_eq!(app.menu.as_ref().unwrap().selection.selected(), Some(2));
+        assert_eq!(app.menu().unwrap().selection.selected(), Some(2));
         send(&mut app, KeyCode::Up);
         click(&mut app, stop.x, stop.y);
         assert_pending(&app, "holo docker down media");
@@ -1378,13 +1378,13 @@ mod tests {
         send(&mut app, KeyCode::Enter);
         send(&mut app, KeyCode::End);
         send(&mut app, KeyCode::Enter);
-        assert!(app.menu.is_none());
-        assert!(app.palette.is_some());
+        assert!(app.menu().is_none());
+        assert!(app.palette().is_some());
     }
 
     fn assert_pending(app: &App, command: &str) {
-        assert!(app.menu.is_none());
-        assert_eq!(app.pending.as_ref().unwrap().to_string(), command);
+        assert!(app.menu().is_none());
+        assert_eq!(app.pending().unwrap().to_string(), command);
     }
 
     #[test]
@@ -1410,7 +1410,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("More commands… (:)"), "{text}");
-        let menu = app.menu.as_ref().unwrap();
+        let menu = app.menu().unwrap();
         assert_eq!(menu.bounds.right(), 60);
         assert_eq!(menu.bounds.bottom(), 16);
         let (_, edit) = menu.item_areas[1];
@@ -1425,7 +1425,7 @@ mod tests {
             action.args,
             ["docker", "override", &format!("stack-0/{name}")]
         );
-        assert!(app.menu.is_none());
+        assert!(app.menu().is_none());
     }
 
     #[test]
@@ -1437,14 +1437,14 @@ mod tests {
             KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         ] {
             send(&mut app, KeyCode::Enter);
-            assert!(app.menu.is_some());
+            assert!(app.menu().is_some());
             assert_eq!(state::key(&mut app, dismiss), Effect::None);
-            assert!(app.menu.is_none());
+            assert!(app.menu().is_none());
         }
         send(&mut app, KeyCode::Enter);
         render(&mut app, 80, 24, Theme::plain());
         click(&mut app, 1, 16);
-        assert!(app.menu.is_none());
+        assert!(app.menu().is_none());
         assert_eq!(app.focus, Pane::Services);
     }
 
@@ -1454,11 +1454,11 @@ mod tests {
         render(&mut app, 80, 24, Theme::plain());
         for (x, y) in [(20, 2), (1, 5), (1, 16)] {
             mouse(&mut app, MouseEventKind::Down(MouseButton::Right), x, y);
-            assert!(app.menu.is_none());
+            assert!(app.menu().is_none());
         }
         send(&mut app, KeyCode::Char('?'));
         assert_no_menu(&mut app);
-        assert!(app.help);
+        assert!(app.is_help());
         send(&mut app, KeyCode::Esc);
 
         render(&mut app, 59, 24, Theme::plain());
@@ -1478,9 +1478,9 @@ mod tests {
 
     fn assert_no_menu(app: &mut App) {
         send(app, KeyCode::Enter);
-        assert!(app.menu.is_none());
+        assert!(app.menu().is_none());
         mouse(app, MouseEventKind::Down(MouseButton::Right), 1, 2);
-        assert!(app.menu.is_none());
+        assert!(app.menu().is_none());
     }
 
     #[test]
@@ -1489,7 +1489,7 @@ mod tests {
         send(&mut app, KeyCode::Char(':'));
         render(&mut app, 80, 24, Theme::plain());
         mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
-        assert_eq!(app.palette.as_ref().unwrap().selection.selected(), Some(1));
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
         mouse(&mut app, MouseEventKind::ScrollUp, 1, 2);
         for ch in "restore".chars() {
             send(&mut app, KeyCode::Char(ch));
@@ -1497,22 +1497,22 @@ mod tests {
         send(&mut app, KeyCode::Enter);
         render(&mut app, 80, 24, Theme::plain());
         mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
-        assert_eq!(app.form.as_ref().unwrap().selection.selected(), Some(1));
+        assert_eq!(app.form().unwrap().selection.selected(), Some(1));
         send(&mut app, KeyCode::Esc);
         send(&mut app, KeyCode::Esc);
 
         send(&mut app, KeyCode::Char('u'));
         render(&mut app, 80, 24, Theme::plain());
         mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
-        assert_eq!(app.confirmation_scroll, 1);
+        assert_eq!(app.confirmation_scroll(), Some(1));
         click(&mut app, 1, 3);
-        assert!(app.pending.is_some());
+        assert!(app.pending().is_some());
         send(&mut app, KeyCode::Esc);
 
         send(&mut app, KeyCode::Char('?'));
         render(&mut app, 80, 24, Theme::plain());
         mouse(&mut app, MouseEventKind::ScrollDown, 1, 2);
-        assert!(app.help);
+        assert!(app.is_help());
         assert_eq!(app.focus, Pane::Services);
         assert_eq!(app.stacks.selected(), Some(0));
     }
@@ -1606,7 +1606,7 @@ mod tests {
     fn form_cursor_marks_the_input_in_a_scrolled_form_with_a_wrapped_preview() {
         let mut app = example();
         open_restore_form(&mut app);
-        let form = app.form.as_mut().unwrap();
+        let form = app.form_mut().unwrap();
         form.fields[0].default = "latest".into();
         // Put the second text field below the initial viewport.
         let addresses = form.fields.remove(1);
@@ -1646,7 +1646,7 @@ mod tests {
         open_restore_form(&mut app);
 
         // Use the restore form's toggle and counts and add a choice control.
-        let form = app.form.as_mut().unwrap();
+        let form = app.form_mut().unwrap();
         form.fields[1].value = crate::form::FieldValue::Choice {
             choices: vec!["example".into()],
             index: 1,
@@ -1704,13 +1704,17 @@ mod tests {
     #[test]
     fn long_confirmation_keeps_the_keys_visible_and_can_scroll_to_the_end() {
         let mut app = App {
-            pending: Some(crate::action::Action::builtin(
-                "docker up",
-                vec![],
-                std::iter::repeat_n("example-stack-name".into(), 24)
-                    .chain(["last-stack".into()])
-                    .collect(),
-            )),
+            overlay: Some(state::Overlay::Confirm {
+                action: crate::action::Action::builtin(
+                    "docker up",
+                    vec![],
+                    std::iter::repeat_n("example-stack-name".into(), 24)
+                        .chain(["last-stack".into()])
+                        .collect(),
+                ),
+                scroll: 0,
+                return_to: None,
+            }),
             ..example()
         };
         let before = screen_text(&render(&mut app, 60, 16, Theme::plain()));

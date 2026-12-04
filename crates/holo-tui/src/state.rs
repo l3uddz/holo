@@ -53,6 +53,21 @@ pub(crate) struct Palette {
     pub(crate) selection: ListState,
 }
 
+pub(crate) enum Overlay {
+    Help,
+    Menu(Menu),
+    Palette(Palette),
+    Form {
+        form: Form,
+        palette: Palette,
+    },
+    Confirm {
+        action: Action,
+        scroll: u16,
+        return_to: Option<Box<(Form, Palette)>>,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct PaneArea {
     pub(crate) bounds: Rect,
@@ -110,9 +125,7 @@ impl PaneAreas {
 #[derive(Default)]
 pub(crate) struct App {
     pub(crate) catalog: Catalog,
-    pub(crate) palette: Option<Palette>,
-    pub(crate) form: Option<Form>,
-    pub(crate) menu: Option<Menu>,
+    pub(crate) overlay: Option<Overlay>,
     pub(crate) view: Option<Overview>,
     pub(crate) backups: Backups,
     pub(crate) show_backups: bool,
@@ -122,9 +135,6 @@ pub(crate) struct App {
     pub(crate) stacks: ListState,
     pub(crate) services: TableState,
     pub(crate) output: Output,
-    pub(crate) pending: Option<Action>,
-    pub(crate) confirmation_scroll: u16,
-    pub(crate) help: bool,
     pub(crate) too_small: bool,
     pub(crate) hint: Option<String>,
 }
@@ -248,12 +258,61 @@ impl App {
         }
     }
 
-    fn dialog_open(&self) -> bool {
-        self.help
-            || self.pending.is_some()
-            || self.form.is_some()
-            || self.palette.is_some()
-            || self.menu.is_some()
+    const fn dialog_open(&self) -> bool {
+        self.overlay.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn is_help(&self) -> bool {
+        matches!(self.overlay, Some(Overlay::Help))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn menu(&self) -> Option<&Menu> {
+        match &self.overlay {
+            Some(Overlay::Menu(menu)) => Some(menu),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn palette(&self) -> Option<&Palette> {
+        match &self.overlay {
+            Some(Overlay::Palette(palette)) => Some(palette),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn form(&self) -> Option<&Form> {
+        match &self.overlay {
+            Some(Overlay::Form { form, .. }) => Some(form),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn form_mut(&mut self) -> Option<&mut Form> {
+        match &mut self.overlay {
+            Some(Overlay::Form { form, .. }) => Some(form),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn pending(&self) -> Option<&Action> {
+        match &self.overlay {
+            Some(Overlay::Confirm { action, .. }) => Some(action),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn confirmation_scroll(&self) -> Option<u16> {
+        match &self.overlay {
+            Some(Overlay::Confirm { scroll, .. }) => Some(*scroll),
+            _ => None,
+        }
     }
 
     fn select_stack(&mut self, next: Option<usize>) {
@@ -356,7 +415,9 @@ pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
     if app.too_small {
         return Effect::None;
     }
-    if app.menu.is_some() && matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Moved) {
+    if matches!(app.overlay, Some(Overlay::Menu(_)))
+        && matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Moved)
+    {
         return menu_mouse(app, event);
     }
     match mouse_effect(app, event) {
@@ -382,13 +443,13 @@ pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
 }
 
 fn menu_mouse(app: &mut App, event: MouseEvent) -> Effect {
-    let Some(menu) = &mut app.menu else {
+    let Some(Overlay::Menu(menu)) = &mut app.overlay else {
         return Effect::None;
     };
     let position = Position::new(event.column, event.row);
     match event.kind {
         MouseEventKind::Down(button) if !menu.bounds.contains(position) => {
-            app.menu = None;
+            app.overlay = None;
             if button == MouseButton::Right {
                 return open_menu_at(app, position);
             }
@@ -447,12 +508,13 @@ fn open_menu(app: &mut App, anchor: Position) {
     if action_running(app) {
         return;
     }
-    app.menu = match app.focus {
+    let menu = match app.focus {
         Pane::Backups => app.backups.selected().map(|row| Menu::for_run(row, anchor)),
         Pane::Stacks | Pane::Services => stack_menu(app, anchor),
         Pane::Output => None,
     };
-    if app.menu.is_some() {
+    if let Some(menu) = menu {
+        app.overlay = Some(Overlay::Menu(menu));
         app.hint = None;
     }
 }
@@ -501,8 +563,12 @@ fn ctrl_c(app: &mut App, kind: KeyEventKind) -> Effect {
     }
 }
 
-fn editing(app: &App) -> bool {
-    !app.too_small && app.pending.is_none() && app.palette.is_some()
+const fn editing(app: &App) -> bool {
+    !app.too_small
+        && matches!(
+            app.overlay,
+            Some(Overlay::Palette(_) | Overlay::Form { .. })
+        )
 }
 
 fn accepts_key(app: &App, key: KeyEvent) -> bool {
@@ -510,34 +576,27 @@ fn accepts_key(app: &App, key: KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         || (key.code == KeyCode::Char('u')
             && key.modifiers == KeyModifiers::CONTROL
-            && editing(app)
-            && app.form.is_some())
+            && !app.too_small
+            && matches!(app.overlay, Some(Overlay::Form { .. })))
 }
 
 fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
-    if app.menu.is_some() {
-        return Some(menu_key(app, key));
-    }
-    if app.help {
-        if key.code == KeyCode::Esc {
-            app.help = false;
+    match app.overlay.as_ref()? {
+        Overlay::Menu(_) => Some(menu_key(app, key)),
+        Overlay::Help => {
+            if key.code == KeyCode::Esc {
+                app.overlay = None;
+            }
+            Some(Effect::None)
         }
-        return Some(Effect::None);
+        Overlay::Confirm { .. } => Some(confirm(app, key)),
+        Overlay::Form { .. } => Some(form_key(app, key)),
+        Overlay::Palette(_) => Some(palette_key(app, key)),
     }
-    if app.pending.is_some() {
-        return Some(confirm(app, key));
-    }
-    if app.form.is_some() {
-        return Some(form_key(app, key));
-    }
-    if app.palette.is_some() {
-        return Some(palette_key(app, key));
-    }
-    None
 }
 
 fn menu_key(app: &mut App, key: KeyEvent) -> Effect {
-    let Some(menu) = &mut app.menu else {
+    let Some(Overlay::Menu(menu)) = &mut app.overlay else {
         return Effect::None;
     };
     let selected = menu.selection.selected();
@@ -547,7 +606,7 @@ fn menu_key(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::Home => Move::First,
         KeyCode::End => Move::Last,
         KeyCode::Esc if key.kind == KeyEventKind::Press => {
-            app.menu = None;
+            app.overlay = None;
             return Effect::None;
         }
         KeyCode::Enter if key.kind == KeyEventKind::Press => {
@@ -561,10 +620,13 @@ fn menu_key(app: &mut App, key: KeyEvent) -> Effect {
 }
 
 fn run_menu_item(app: &mut App, index: usize) -> Effect {
-    let item = app
-        .menu
-        .take()
-        .and_then(|menu| menu.items.into_iter().nth(index));
+    let item = match app.overlay.take() {
+        Some(Overlay::Menu(menu)) => menu.items.into_iter().nth(index),
+        other => {
+            app.overlay = other;
+            None
+        }
+    };
     match item.map(|item| item.command) {
         Some(menu::Command::Run(action)) => request(app, action),
         Some(menu::Command::OpenPalette) => request_shortcut(app, ':'),
@@ -574,10 +636,12 @@ fn run_menu_item(app: &mut App, index: usize) -> Effect {
 
 fn form_key(app: &mut App, key: KeyEvent) -> Effect {
     if key.code == KeyCode::Esc {
-        app.form = None;
+        if let Some(Overlay::Form { palette, .. }) = app.overlay.take() {
+            app.overlay = Some(Overlay::Palette(palette));
+        }
         return Effect::None;
     }
-    let Some(form) = &mut app.form else {
+    let Some(Overlay::Form { form, .. }) = &mut app.overlay else {
         return Effect::None;
     };
     if key.code != KeyCode::Enter || key.kind != KeyEventKind::Press {
@@ -595,10 +659,10 @@ fn form_key(app: &mut App, key: KeyEvent) -> Effect {
 
 fn palette_key(app: &mut App, key: KeyEvent) -> Effect {
     if key.code == KeyCode::Esc {
-        app.palette = None;
+        app.overlay = None;
         return Effect::None;
     }
-    let Some(palette) = &mut app.palette else {
+    let Some(Overlay::Palette(palette)) = &mut app.overlay else {
         return Effect::None;
     };
     let matching = app.catalog.matching(&palette.query);
@@ -612,7 +676,11 @@ fn palette_key(app: &mut App, key: KeyEvent) -> Effect {
             .select(Move::Down.index(index, matching.count())),
         KeyCode::Enter if key.kind == KeyEventKind::Press => {
             let entry = matching.map(|(index, _)| index).nth(index.unwrap_or(0));
-            app.form = entry.and_then(|index| app.make_form(index));
+            if let Some(form) = entry.and_then(|index| app.make_form(index))
+                && let Some(Overlay::Palette(palette)) = app.overlay.take()
+            {
+                app.overlay = Some(Overlay::Form { form, palette });
+            }
         }
         _ => {
             edit_text(&mut palette.query, key);
@@ -633,13 +701,25 @@ fn quit(app: &mut App) -> Effect {
 }
 
 fn confirm(app: &mut App, key: KeyEvent) -> Effect {
+    let Some(Overlay::Confirm { scroll, .. }) = &mut app.overlay else {
+        return Effect::None;
+    };
     match key.code {
-        KeyCode::Up => app.confirmation_scroll = app.confirmation_scroll.saturating_sub(1),
-        KeyCode::Down => app.confirmation_scroll = app.confirmation_scroll.saturating_add(1),
-        KeyCode::Home => app.confirmation_scroll = 0,
-        KeyCode::Char('n') | KeyCode::Esc if key.kind == KeyEventKind::Press => app.pending = None,
+        KeyCode::Up => *scroll = scroll.saturating_sub(1),
+        KeyCode::Down => *scroll = scroll.saturating_add(1),
+        KeyCode::Home => *scroll = 0,
+        KeyCode::Char('n') | KeyCode::Esc if key.kind == KeyEventKind::Press => {
+            if let Some(Overlay::Confirm {
+                return_to: Some(previous),
+                ..
+            }) = app.overlay.take()
+            {
+                let (form, palette) = *previous;
+                app.overlay = Some(Overlay::Form { form, palette });
+            }
+        }
         KeyCode::Char('y') if key.kind == KeyEventKind::Press => {
-            if let Some(action) = app.pending.take() {
+            if let Some(Overlay::Confirm { action, .. }) = app.overlay.take() {
                 return dispatch(app, action);
             }
         }
@@ -652,7 +732,7 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
     match key.code {
         KeyCode::Char('r') => return app.refresh_now(),
         KeyCode::Char('b') if key.kind == KeyEventKind::Press => return app.toggle_backups(),
-        KeyCode::Char('?') if key.kind == KeyEventKind::Press => app.help = true,
+        KeyCode::Char('?') if key.kind == KeyEventKind::Press => app.overlay = Some(Overlay::Help),
         KeyCode::Left | KeyCode::Char('h') if !app.show_backups => app.focus = Pane::Stacks,
         KeyCode::Right | KeyCode::Char('l') if !app.show_backups => app.focus = Pane::Services,
         KeyCode::Tab => app.cycle_focus(key.modifiers.contains(KeyModifiers::SHIFT)),
@@ -688,10 +768,10 @@ fn request_shortcut(app: &mut App, code: char) -> Effect {
         return Effect::None;
     }
     if code == ':' {
-        app.palette = Some(Palette {
+        app.overlay = Some(Overlay::Palette(Palette {
             selection: ListState::default().with_selected(Some(0)),
             ..Palette::default()
-        });
+        }));
         app.hint = None;
         return Effect::None;
     }
@@ -712,8 +792,15 @@ fn request_shortcut(app: &mut App, code: char) -> Effect {
 fn request(app: &mut App, action: Action) -> Effect {
     app.hint = None;
     if action.confirm {
-        app.confirmation_scroll = 0;
-        app.pending = Some(action);
+        let return_to = match app.overlay.take() {
+            Some(Overlay::Form { form, palette }) => Some(Box::new((form, palette))),
+            _ => None,
+        };
+        app.overlay = Some(Overlay::Confirm {
+            action,
+            scroll: 0,
+            return_to,
+        });
         Effect::None
     } else {
         dispatch(app, action)
@@ -721,8 +808,7 @@ fn request(app: &mut App, action: Action) -> Effect {
 }
 
 fn dispatch(app: &mut App, action: Action) -> Effect {
-    app.form = None;
-    app.palette = None;
+    app.overlay = None;
     match action.destination {
         Destination::Pane => Effect::Run(action),
         Destination::Terminal | Destination::Restart => Effect::Handoff(action),
@@ -830,12 +916,12 @@ mod tests {
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('u'));
         assert_eq!(
-            app.pending.as_ref().map(Action::to_string).as_deref(),
+            app.pending().map(Action::to_string).as_deref(),
             Some("holo docker up media")
         );
         send(&mut app, KeyCode::Enter);
         send(&mut app, KeyCode::Char('n'));
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
 
         send(&mut app, KeyCode::Right);
         send(&mut app, KeyCode::Char('d'));
@@ -847,10 +933,10 @@ mod tests {
             effect,
             Effect::Run(Action::builtin("docker down", vec![], vec!["media".into()]))
         );
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
         send(&mut app, KeyCode::Char('u'));
         send(&mut app, KeyCode::Esc);
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
     }
 
     #[test]
@@ -969,7 +1055,9 @@ mod tests {
 
     fn assert_open_menu(app: &mut App, title: &str, mut expected: Vec<MenuItem<'_>>) {
         expected.push(("More commands…", Some(":"), ""));
-        let menu = app.menu.take().unwrap();
+        let Some(Overlay::Menu(menu)) = app.overlay.take() else {
+            panic!("expected menu overlay");
+        };
         assert_eq!(menu.title, title);
         let items: Vec<_> = menu
             .items
@@ -1080,8 +1168,8 @@ mod tests {
             for (code, command) in [('c', "create"), ('u', "upload")] {
                 send(&mut app, KeyCode::Char(code));
                 assert_eq!(
-                    app.pending,
-                    Some(expected_action(
+                    app.pending(),
+                    Some(&expected_action(
                         &["backup", command],
                         Destination::Terminal,
                         true
@@ -1150,7 +1238,7 @@ mod tests {
             select_run(&mut app, name);
             send(&mut app, KeyCode::Char(code));
             assert_eq!(app.hint.as_deref(), Some(hint), "{name} {code}");
-            assert!(app.pending.is_none());
+            assert!(app.pending().is_none());
         }
     }
 
@@ -1207,8 +1295,8 @@ mod tests {
         send(&mut app, KeyCode::Down);
         send(&mut app, KeyCode::Enter);
         assert_eq!(
-            app.pending,
-            Some(expected_action(
+            app.pending(),
+            Some(&expected_action(
                 &["restore", LOCAL],
                 Destination::Terminal,
                 true
@@ -1237,7 +1325,7 @@ mod tests {
         send(&mut app, KeyCode::Char('q'));
         assert!(app.hint.as_deref().unwrap().contains("Ctrl-C"));
         send(&mut app, KeyCode::Char(':'));
-        assert!(app.palette.is_none());
+        assert!(app.palette().is_none());
         assert!(app.hint.as_deref().unwrap().contains("Wait"));
         assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
         assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
@@ -1249,11 +1337,11 @@ mod tests {
         open_command(&mut app, "env set");
 
         assert_eq!(key(&mut app, CTRL_C), Effect::None);
-        assert!(app.form.is_none());
-        assert_eq!(app.palette.as_ref().unwrap().query, "env set");
+        assert!(app.form().is_none());
+        assert_eq!(app.palette().unwrap().query, "env set");
 
         assert_eq!(key(&mut app, CTRL_C), Effect::None);
-        assert!(app.palette.is_none());
+        assert!(app.palette().is_none());
     }
 
     #[test]
@@ -1261,10 +1349,10 @@ mod tests {
         let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('u'));
-        assert!(app.pending.is_some());
+        assert!(app.pending().is_some());
 
         assert_eq!(key(&mut app, CTRL_C), Effect::None);
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
     }
 
     #[test]
@@ -1273,10 +1361,10 @@ mod tests {
         app.output
             .start(Action::builtin("update", vec!["--check".into()], vec![]));
         send(&mut app, KeyCode::Char('?'));
-        assert!(app.help);
+        assert!(app.is_help());
 
         assert_eq!(key(&mut app, CTRL_C), Effect::None);
-        assert!(!app.help);
+        assert!(!app.is_help());
         assert_eq!(key(&mut app, CTRL_C), Effect::Interrupt);
     }
 
@@ -1288,7 +1376,7 @@ mod tests {
             assert_eq!(key(&mut app, event), Effect::None);
             send(&mut app, KeyCode::Char(':'));
             assert_eq!(key(&mut app, event), Effect::None);
-            assert!(app.palette.is_some());
+            assert!(app.palette().is_some());
             send(&mut app, KeyCode::Esc);
         }
     }
@@ -1298,13 +1386,13 @@ mod tests {
         let mut app = example();
         app.refresh(Ok(view(&["media"])));
         send(&mut app, KeyCode::Char('?'));
-        assert!(app.help);
+        assert!(app.is_help());
         send(&mut app, KeyCode::Char('u'));
-        assert!(app.pending.is_none());
+        assert!(app.pending().is_none());
         send(&mut app, KeyCode::Esc);
-        assert!(!app.help);
+        assert!(!app.is_help());
         send(&mut app, KeyCode::Char('u'));
-        assert!(app.pending.is_some());
+        assert!(app.pending().is_some());
     }
 
     #[test]
@@ -1314,7 +1402,7 @@ mod tests {
         send(&mut app, KeyCode::Char('u'));
         app.too_small = true;
         send(&mut app, KeyCode::Char('y'));
-        assert!(app.pending.is_some());
+        assert!(app.pending().is_some());
         assert_eq!(
             key(
                 &mut app,
@@ -1330,11 +1418,11 @@ mod tests {
             let mut app = example();
             app.refresh(Ok(view(&["media"])));
             send(&mut app, KeyCode::Char('u'));
-            assert!(app.pending.is_some());
+            assert!(app.pending().is_some());
             app.too_small = true;
 
             assert_eq!(key(&mut app, dismiss), Effect::None);
-            assert!(app.pending.is_none());
+            assert!(app.pending().is_none());
         }
     }
 
@@ -1344,21 +1432,18 @@ mod tests {
         open_command(&mut app, "RESTORE");
         send(&mut app, KeyCode::Enter);
         assert_eq!(
-            app.form.as_ref().unwrap().hint.as_deref(),
+            app.form().unwrap().hint.as_deref(),
             Some("Enter a value for run.")
         );
         for ch in "qr?".chars() {
             send(&mut app, KeyCode::Char(ch));
         }
         send(&mut app, KeyCode::Enter);
-        assert_eq!(
-            app.pending.as_ref().unwrap().to_string(),
-            "holo restore qr?"
-        );
+        assert_eq!(app.pending().unwrap().to_string(), "holo restore qr?");
         send(&mut app, KeyCode::Enter);
         send(&mut app, KeyCode::Esc);
-        assert!(app.pending.is_none());
-        assert!(app.form.is_some());
+        assert!(app.pending().is_none());
+        assert!(app.form().is_some());
         send(&mut app, KeyCode::Enter);
         let effect = key(
             &mut app,
@@ -1368,7 +1453,7 @@ mod tests {
             panic!("expected terminal hand-off");
         };
         assert_eq!(action.args, ["restore", "qr?"]);
-        assert!(app.palette.is_none());
+        assert!(app.palette().is_none());
     }
 
     #[test]
@@ -1378,14 +1463,14 @@ mod tests {
         for ch in "qr?".chars() {
             send(&mut app, KeyCode::Char(ch));
         }
-        assert_eq!(app.palette.as_ref().unwrap().query, "qr?");
+        assert_eq!(app.palette().unwrap().query, "qr?");
         send(&mut app, KeyCode::Esc);
         open_command(&mut app, "upd");
         send(&mut app, KeyCode::Esc);
-        assert_eq!(app.palette.as_ref().unwrap().query, "upd");
-        assert!(app.form.is_none());
+        assert_eq!(app.palette().unwrap().query, "upd");
+        assert!(app.form().is_none());
         send(&mut app, KeyCode::Esc);
-        assert!(app.palette.is_none());
+        assert!(app.palette().is_none());
     }
 
     #[test]
@@ -1412,7 +1497,7 @@ mod tests {
         ] {
             app.focus = focus;
             open_command(&mut app, path);
-            let form = app.form.as_ref().unwrap();
+            let form = app.form().unwrap();
             assert_eq!(form.preview(&app.catalog).to_string(), expected);
             send(&mut app, KeyCode::Esc);
             send(&mut app, KeyCode::Esc);
@@ -1432,7 +1517,7 @@ mod tests {
             send(app, KeyCode::Char(ch));
         }
         send(app, KeyCode::Enter);
-        assert!(app.form.is_some(), "{query}");
+        assert!(app.form().is_some(), "{query}");
     }
 
     fn send(app: &mut App, code: KeyCode) {
