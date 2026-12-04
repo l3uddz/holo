@@ -53,6 +53,24 @@ pub(crate) fn parent(path: &Path) -> Option<&Path> {
     path.parent().filter(|dir| !dir.as_os_str().is_empty())
 }
 
+/// The directory of `path`, or `.` for a bare file name, which lives in the
+/// current directory.
+#[must_use]
+pub fn parent_dir(path: &Path) -> &Path {
+    parent(path).unwrap_or(Path::new("."))
+}
+
+/// Syncs `dir`, so a rename in it survives a power loss.
+///
+/// # Errors
+///
+/// Returns an error when `dir` cannot be opened or synced.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    fs::File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("failed to sync {}", dir.display()))
+}
+
 /// `path` with its file name changed to `.<file name><suffix>`.
 ///
 /// # Errors
@@ -183,6 +201,8 @@ mod tests {
     fn names_hidden_siblings_of_relative_paths() {
         assert_eq!(parent(Path::new("holo.toml")), None);
         assert_eq!(parent(Path::new("conf/holo.toml")), Some(Path::new("conf")));
+        assert_eq!(parent_dir(Path::new("holo.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("conf/holo.toml")), Path::new("conf"));
         assert_eq!(
             hidden_sibling(Path::new("holo.toml"), ".lock").unwrap(),
             Path::new(".holo.toml.lock")
@@ -192,5 +212,12 @@ mod tests {
             Path::new("/etc/holo/.config.toml.1.2.tmp")
         );
         assert!(hidden_sibling(Path::new("/"), ".lock").is_err());
+    }
+
+    #[test]
+    fn syncs_an_existing_directory() {
+        let tmp = TempDir::new().unwrap();
+        sync_dir(tmp.path()).unwrap();
+        assert!(sync_dir(&tmp.path().join("missing")).is_err());
     }
 }
