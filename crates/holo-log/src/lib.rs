@@ -97,6 +97,16 @@ pub fn error_line(message: &str) -> String {
     format!("{}{message}\n", Mark::Error.prefix(colour))
 }
 
+/// Strips a leading log icon and its space from a plain log line, returning
+/// `line` unchanged when it does not start with one.
+#[must_use]
+pub fn strip_icon(line: &str) -> &str {
+    Mark::ICONIC
+        .into_iter()
+        .find_map(|mark| line.strip_prefix(mark.icon().0)?.strip_prefix(' '))
+        .unwrap_or(line)
+}
+
 /// Whether to colour: only on a terminal, and only when `NO_COLOR` is unset
 /// or empty (no-color.org).
 #[must_use]
@@ -153,19 +163,22 @@ pub enum Mark {
 }
 
 impl Mark {
+    /// Marks that place an icon at the start of a formatted log line.
+    const ICONIC: [Self; 5] = [
+        Self::Step,
+        Self::Done,
+        Self::Note,
+        Self::Warning,
+        Self::Error,
+    ];
+
     /// Reads the mark from the first character of a plain log line.
     /// A line without an icon has no mark.
     #[must_use]
     pub fn from_line(line: &str) -> Option<Self> {
-        [
-            Self::Step,
-            Self::Done,
-            Self::Note,
-            Self::Warning,
-            Self::Error,
-        ]
-        .into_iter()
-        .find(|mark| line.starts_with(mark.icon().0))
+        Self::ICONIC
+            .into_iter()
+            .find(|mark| line.starts_with(mark.icon().0))
     }
 
     fn of(level: Level, kind: Option<&str>) -> Self {
@@ -331,6 +344,27 @@ mod tests {
                 Some(Mark::Error),
             ]
         );
+    }
+
+    #[test]
+    fn strips_icons_from_formatted_lines() {
+        let output = logged(false, every_kind);
+        let stripped: Vec<_> = output.lines().map(strip_icon).collect();
+        assert_eq!(
+            stripped,
+            [
+                "pulling images",
+                "stack is up",
+                "skipping login",
+                "    1. run `holo docker up`",
+                "no kind",
+                "keeping the images",
+                "`docker compose up -d` failed",
+            ]
+        );
+        assert_eq!(strip_icon("!no-space"), "!no-space");
+        assert_eq!(strip_icon("plain"), "plain");
+        assert_eq!(strip_icon(""), "");
     }
 
     #[test]
