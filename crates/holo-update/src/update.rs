@@ -16,7 +16,6 @@ use crate::github::{Client, RateLimited};
 use crate::install::{self, EXECUTABLE, Exe, FileId};
 use crate::plugins::{self, Installed, State};
 use crate::release::{self, ARCHIVE_LIMIT, Release, SUMS_LIMIT, Version};
-use crate::table;
 
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
@@ -77,7 +76,7 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
     let failed = plugins_failed || templates.failed;
     if check {
         rows.extend(template_rows(&templates));
-        table::print(&rows)?;
+        crate::print_table(&rows)?;
     }
     Ok(if failed {
         ExitCode::FAILURE

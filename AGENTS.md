@@ -73,7 +73,7 @@ Cargo workspace; run commands from the repository root.
   `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
   uploads, downloads and removes runs on the backup remote. `combined.rs`
   joins the local and remote lists for `holo backup ls --all`.
-  `table.rs` adds the age after each run name and aligns the run lists.
+  `table.rs` adds the age after each run name.
   `schedule.rs` writes, removes and shows the systemd user timer.
   `notify.rs` sends scheduled backup summaries and test messages to Pushover.
 - `crates/holo-agent`: `holo agent`, the instructions for coding agents.
@@ -82,7 +82,7 @@ Cargo workspace; run commands from the repository root.
   in them. Update a topic in the same branch as the behaviour it describes.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
-  macros. `progress.rs` draws the progress line for long steps and writes
+  macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
   the periodic detail lines when stderr goes to a log.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
   `Secret` type that never prints, and the debug-only test origins.
@@ -97,9 +97,8 @@ Cargo workspace; run commands from the repository root.
   files atomically, `plugins.rs` reads the managed plugins directory
   (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
   `update.rs` is `holo update` (holo, then plugins, then templates, with a
-  hand-off to the new binary after a self-update), `plugin_cli.rs` is
-  `holo plugin`, and
-  `table.rs` prints aligned columns.
+  hand-off to the new binary after a self-update), and `plugin_cli.rs` is
+  `holo plugin`.
 - `crates/holo-system`: `holo system`. `btrfs.rs` is `holo system btrfs
   status`, which reads `/sys/fs/btrfs` and the mount table as the user and
   reports the btrfs filesystem that holds `data_dir`. `mountinfo.rs` parses

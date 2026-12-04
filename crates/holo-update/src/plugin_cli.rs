@@ -15,7 +15,7 @@ use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
 use crate::plugins::{self, Installed, State};
 use crate::release::{self, Version};
-use crate::{table, update};
+use crate::update;
 
 /// Installs the latest release of `holo-<name>` from `repo`.
 pub(crate) fn add(
@@ -114,7 +114,7 @@ pub(crate) fn ls() -> Result<()> {
             State::Broken(_) => vec![name, "broken".to_owned()],
         })
         .collect();
-    table::print(&rows)
+    crate::print_table(&rows)
 }
 
 /// Removes plugin `name`, installed or broken, in one rename.

@@ -249,6 +249,45 @@ impl Visit for Fields {
     }
 }
 
+/// Writes `rows` with every cell except the last of each row padded to the
+/// widest padded cell in its column (measured in Unicode scalar values),
+/// separated by two spaces.
+///
+/// # Errors
+///
+/// Returns any I/O error from `out`.
+pub fn write_rows(out: &mut impl io::Write, rows: &[Vec<String>]) -> io::Result<()> {
+    let widths = column_widths(rows);
+    for row in rows {
+        let Some((last, cells)) = row.split_last() else {
+            continue;
+        };
+        for (cell, width) in cells.iter().zip(&widths) {
+            write!(out, "{cell:<width$}  ")?;
+        }
+        writeln!(out, "{last}")?;
+    }
+    Ok(())
+}
+
+/// Widest non-final cell in each column, in Unicode scalar values.
+fn column_widths(rows: &[Vec<String>]) -> Vec<usize> {
+    let mut widths: Vec<usize> = Vec::new();
+    for row in rows {
+        let Some((_, cells)) = row.split_last() else {
+            continue;
+        };
+        for (column, cell) in cells.iter().enumerate() {
+            let width = cell.chars().count();
+            match widths.get_mut(column) {
+                Some(widest) => *widest = (*widest).max(width),
+                None => widths.push(width),
+            }
+        }
+    }
+    widths
+}
+
 /// Formats a byte count in binary units with one decimal, such as
 /// `38.2 GiB`, or in bytes below 1 KiB.
 #[must_use]
@@ -405,5 +444,25 @@ mod tests {
         assert_eq!(size(41_016_316_723), "38.2 GiB");
         assert_eq!(size(5 << 40), "5.0 TiB");
         assert_eq!(size(u64::MAX), "16777216.0 TiB");
+    }
+
+    #[test]
+    fn writes_aligned_rows_without_widening_for_last_cells() {
+        let row = |cells: &[&str]| cells.iter().map(|cell| (*cell).to_owned()).collect();
+        let rows = [
+            row(&["holo", "0.1.0", "-> 0.1.1"]),
+            row(&["backup", "1.2.0", "up to date"]),
+            row(&["café", "broken-and-very-long"]),
+        ];
+        let mut out = Vec::new();
+        write_rows(&mut out, &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "holo    0.1.0  -> 0.1.1\nbackup  1.2.0  up to date\ncafé    broken-and-very-long\n"
+        );
+
+        let mut empty = Vec::new();
+        write_rows(&mut empty, &[]).unwrap();
+        assert_eq!(empty, b"");
     }
 }
