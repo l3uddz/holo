@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use anyhow::{Result, anyhow};
-use holo_config::{Config, Key};
+use holo_config::{Config, Key, Source};
 use holo_log::{done, note, step};
 use serde_json::Value;
 use tracing::{debug, warn};
@@ -54,14 +54,9 @@ pub(crate) struct Deployment<'a> {
     dns: bool,
     quiet: bool,
     env: Vec<(String, String)>,
-    data_dir: PathBuf,
-    network: String,
-    ingress: IngressPrefs,
     /// Service names that another registered stack also uses, each with
     /// the name of that stack.
     elsewhere: BTreeMap<String, String>,
-    /// Names of the variables stored with `holo env`.
-    variables: Vec<String>,
 }
 
 /// What the ingress file wires, as far as `up` needs to know.
@@ -84,38 +79,6 @@ struct Prepared {
     inspected: Option<(Value, Plan)>,
 }
 
-/// The preferences routes depend on.
-struct IngressPrefs {
-    domain: Option<String>,
-    lan_ip: Option<String>,
-    tunnel_network: String,
-    direct_network: String,
-    public_group: String,
-    private_group: String,
-}
-
-impl IngressPrefs {
-    /// The name of `net`, from its preference.
-    fn network(&self, net: Net) -> &str {
-        match net {
-            Net::Tunnel => &self.tunnel_network,
-            Net::Direct => &self.direct_network,
-        }
-    }
-
-    fn new(config: &Config) -> Self {
-        let get = |key| config.get(key).map(str::to_owned);
-        Self {
-            domain: get(Key::PublicDomain),
-            lan_ip: get(Key::LanIp),
-            tunnel_network: get(Key::TunnelNetwork).unwrap_or_default(),
-            direct_network: get(Key::DirectNetwork).unwrap_or_default(),
-            public_group: get(Key::DockflarePublicGroup).unwrap_or_default(),
-            private_group: get(Key::DockflarePrivateGroup).unwrap_or_default(),
-        }
-    }
-}
-
 impl<'a> Deployment<'a> {
     /// The deployment of `stack`, registered as `name`.
     pub(crate) fn new(name: &'a str, stack: &'a Stack, config: &'a Config) -> Self {
@@ -134,11 +97,7 @@ impl<'a> Deployment<'a> {
             dns: false,
             quiet: false,
             env,
-            data_dir: config.data_dir(),
-            network: config.docker_network().to_owned(),
-            ingress: IngressPrefs::new(config),
             elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
-            variables: config.variable_names().map(str::to_owned).collect(),
         }
     }
 
@@ -161,14 +120,13 @@ impl<'a> Deployment<'a> {
     /// naming the source `docker compose` uses. Never logs a value.
     fn warn_about_env_conflicts(&self, dotenv: &HashMap<String, String>) {
         for name in self
-            .variables
-            .iter()
+            .config
+            .variable_names()
             .filter(|name| dotenv.contains_key(*name))
         {
-            let source = if in_environment(name) {
-                "holo's environment"
-            } else {
-                "holo env"
+            let source = match self.config.variable(name) {
+                Some((_, Source::Env)) => "holo's environment",
+                _ => "holo env",
             };
             warn!(
                 "{name} is set by holo env and in {}; docker compose uses the value from {source}",
@@ -180,7 +138,7 @@ impl<'a> Deployment<'a> {
     /// `config` reads `.env` only to compare it with stored variables, so
     /// it skips the file without any, and only warns when it cannot read it.
     fn check_env_file(&self) {
-        if self.variables.is_empty() {
+        if self.config.variable_names().next().is_none() {
             return;
         }
         match dotenv::read(&self.env_file()) {
@@ -432,7 +390,11 @@ impl<'a> Deployment<'a> {
     /// auto file, without the labels and ingress files. It may hold secrets,
     /// so it is never shown.
     pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
-        let (staged, _) = compose::stage_as(self.stack, &self.network, compose::VIEW_AUTO_FILE)?;
+        let (staged, _) = compose::stage_as(
+            self.stack,
+            self.config.docker_network(),
+            compose::VIEW_AUTO_FILE,
+        )?;
         let run = |args: &[&str]| {
             compose::command_for_view(self.stack, args.iter().copied())
                 .own_group(self.quiet)
@@ -492,15 +454,15 @@ impl<'a> Deployment<'a> {
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
         interrupt::check()?;
-        let (auto, included) = compose::stage(self.stack, &self.network)?;
+        let network = self.config.docker_network();
+        let (auto, included) = compose::stage(self.stack, network)?;
         let targets = self.services_to_label()?;
         let before_labels = Snapshot::take([self.stack.root().join(labels::FILE)])?;
         self.publish_generated_files(auto, &targets, &before_labels)?;
         debug!("labelled {} service(s)", targets.len());
         let summary = format!(
-            "generated {} for network {} with {} service(s)",
+            "generated {} for network {network} with {} service(s)",
             compose::AUTO_FILE,
-            self.network,
             included.len()
         );
         for service in included {
@@ -623,9 +585,9 @@ impl<'a> Deployment<'a> {
             .output(self.stack.root())?;
         let existing: BTreeSet<&str> = names.lines().collect();
 
-        let mut wanted = vec![self.network.as_str()];
+        let mut wanted = vec![self.config.docker_network()];
         for net in nets {
-            let name = self.ingress.network(*net);
+            let name = self.ingress_network(*net);
             if !wanted.contains(&name) {
                 wanted.push(name);
             }
@@ -704,13 +666,16 @@ impl<'a> Deployment<'a> {
     /// Creates the missing bind-mount paths inside the data directory,
     /// under a step that lists each path and closes with the counts.
     fn bind_mounts(&self, config: &Value) -> Result<()> {
-        let data_dir = self.data_dir.display();
-        let sources = mounts::bind_sources(config, &self.data_dir);
+        let data_dir = self.config.data_dir();
+        let sources = mounts::bind_sources(config, &data_dir);
         if sources.is_empty() {
-            note!("no bind-mount paths under {data_dir}");
+            note!("no bind-mount paths under {}", data_dir.display());
             return Ok(());
         }
-        step!("ensuring bind-mount paths under {data_dir} exist");
+        step!(
+            "ensuring bind-mount paths under {} exist",
+            data_dir.display()
+        );
         let report = mounts::ensure(&sources)?;
         done!(
             "bind-mount paths ready: {} created, {} existed",
@@ -852,19 +817,33 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
+    /// The configured Docker network name for `net`.
+    fn ingress_network(&self, net: Net) -> &str {
+        let key = match net {
+            Net::Tunnel => Key::TunnelNetwork,
+            Net::Direct => Key::DirectNetwork,
+        };
+        self.config.get(key).unwrap_or_default()
+    }
+
     /// Plans the tunnel routes from the resolved configuration, reports
     /// them, and writes the ingress file when there is anything to add.
     fn wire_ingress(&self, config: &Value) -> Result<Plan> {
-        let prefs = &self.ingress;
         let taken: BTreeSet<String> = self.elsewhere.keys().cloned().collect();
         let settings = Settings {
-            domain: prefs.domain.as_deref(),
-            lan_ip: prefs.lan_ip.as_deref(),
-            docker_network: &self.network,
-            tunnel_network: &prefs.tunnel_network,
-            direct_network: &prefs.direct_network,
-            public_group: &prefs.public_group,
-            private_group: &prefs.private_group,
+            domain: self.config.get(Key::PublicDomain),
+            lan_ip: self.config.get(Key::LanIp),
+            docker_network: self.config.docker_network(),
+            tunnel_network: self.ingress_network(Net::Tunnel),
+            direct_network: self.ingress_network(Net::Direct),
+            public_group: self
+                .config
+                .get(Key::DockflarePublicGroup)
+                .unwrap_or_default(),
+            private_group: self
+                .config
+                .get(Key::DockflarePrivateGroup)
+                .unwrap_or_default(),
             taken: &taken,
         };
         let plan = ingress::plan(config, &settings);
@@ -925,7 +904,7 @@ impl<'a> Deployment<'a> {
         });
         let ids = self.config.get(Key::Uid).zip(self.config.get(Key::Gid));
         let host = conventions::Host {
-            data_dir: self.data_dir.clone(),
+            data_dir: self.config.data_dir(),
             root: self.stack.root().to_owned(),
             timezone: self.config.get(Key::Timezone).map(str::to_owned),
             ids: ids.map(|(uid, gid)| format!("{uid}:{gid}")),
@@ -1014,11 +993,6 @@ fn run_with_profile_fallback(
         before_fallback(err)?;
         run(args)
     })
-}
-
-/// Whether holo's own environment sets `name` to a non-empty value.
-fn in_environment(name: &str) -> bool {
-    std::env::var_os(name).is_some_and(|value| !value.is_empty())
 }
 
 /// Logs each route, each problem, and a missing domain once.
