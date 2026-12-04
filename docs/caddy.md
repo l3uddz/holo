@@ -256,6 +256,9 @@ services, a token without DNS permissions logs only at `debug`.
   [When holo manages records](#when-holo-manages-records).
 - If `up` warns that a permission is missing, add `Zone: DNS: Edit` to the
   token in the Cloudflare dashboard.
+- If `up` warns that no Cloudflare zone serves the name, make sure that
+  `public_domain` is in a zone of your account, and add `Zone: Zone: Read`
+  for that zone to the token.
 - If Caddy gets no certificate, make sure that the name points at the host,
   and that TCP 80 and TCP 443 reach it.
 - If the data folder of Caddy is not owned by `uid`:`gid`, change its
