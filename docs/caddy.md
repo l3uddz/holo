@@ -48,11 +48,10 @@ Caddy carries the label `holo.ingress.controller: direct`. See
 4. Let holo create the DNS records. Run
    `holo config set public_ip <address>`, and give `CLOUDFLARE_API_TOKEN`
    the permissions `Zone: Zone: Read` and `Zone: DNS: Edit`. See
-   [DNS records](#dns-records). If you
-   do not want holo to manage DNS, create the records by hand. For each
-   direct service, create a DNS-only record (grey cloud, not proxied) for
-   `<service>.<public_domain>` that points at the public address of the
-   host.
+   [DNS records](#dns-records). If you do not want holo to manage DNS,
+   create the records by hand. For each direct service, create a DNS-only
+   record (grey cloud, not proxied) for `<service>.<public_domain>` that
+   points at the public address of the host.
 5. Run `holo docker up infra`.
 
 Caddy asks Let's Encrypt for the certificate when it sees the site. It gets
