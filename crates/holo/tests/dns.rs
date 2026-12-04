@@ -9,17 +9,18 @@
 // Test helpers outside #[test] functions also unwrap.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::fs;
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use assert_cmd::Command;
+use common::Sandbox;
 use serde_json::{Value, json};
-use tempfile::TempDir;
 
 const TOKEN: &str = "cf-test-token-s3cret";
 const IP: &str = "203.0.113.7";
@@ -57,15 +58,7 @@ esac
 
 fn bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
-    DIR.get_or_init(|| {
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("holo-dns-bins-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let docker = dir.join("docker");
-        fs::write(&docker, DOCKER).unwrap();
-        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
-        dir
-    })
+    DIR.get_or_init(|| common::bin_dir("holo-dns-bins", &[("docker", DOCKER)]))
 }
 
 // ------------------------------------------------------------ fake Cloudflare
@@ -271,7 +264,7 @@ fn serve(stream: TcpStream, state: &Mutex<Cloudflare>) {
 // ------------------------------------------------------------------ fixture
 
 struct Fixture {
-    tmp: TempDir,
+    sandbox: Sandbox,
     server: Server,
 }
 
@@ -287,9 +280,9 @@ impl Fixture {
 
     /// [`Fixture::new`] without registering `media`.
     fn unregistered() -> Self {
-        let tmp = TempDir::new().unwrap();
-        let server = Server::start(tmp.path());
-        let fx = Self { tmp, server };
+        let sandbox = Sandbox::new();
+        let server = Server::start(sandbox.root());
+        let fx = Self { sandbox, server };
         fx.stack("media", &["plex", "web"]);
         fx.resolve("media", &[("plex", PLEX), ("web", WEB)]);
         fx.set("public_domain", "example.com");
@@ -308,13 +301,11 @@ impl Fixture {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        self.tmp.path().join(relative)
+        self.sandbox.path(relative)
     }
 
     fn write(&self, relative: &str, contents: &str) {
-        let path = self.path(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
+        self.sandbox.write(relative, contents);
     }
 
     fn stack(&self, name: &str, services: &[&str]) {
@@ -352,13 +343,9 @@ impl Fixture {
 
     /// `holo` run outside every stack.
     fn holo(&self) -> Command {
-        let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
-        cmd.current_dir(self.tmp.path())
-            .env_clear()
-            .env("PATH", format!("{}:/usr/bin:/bin", bins().display()))
-            .env("HOLO_TEST_DIR", self.tmp.path())
-            .env("HOLO_CONFIG", self.path("config.toml"))
-            .env("XDG_DATA_HOME", self.path("data"))
+        let mut cmd = self.sandbox.holo(&[bins()]);
+        cmd.current_dir(self.sandbox.root())
+            .env("HOLO_TEST_DIR", self.sandbox.root())
             .env(
                 "HOLO_CLOUDFLARE_API",
                 format!("http://{}", self.server.addr),

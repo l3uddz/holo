@@ -4,6 +4,8 @@
 // Test helpers outside #[test] functions also unwrap.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
@@ -14,8 +16,8 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use assert_cmd::Command;
+use common::{Sandbox, path_with};
 use predicates::prelude::*;
-use tempfile::TempDir;
 
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
 /// `login` stdin, remembers created networks, prints a layer's progress
@@ -290,15 +292,11 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
 fn bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("holo-cli-bins-{}", std::process::id()));
+        let root = common::process_bin_root("holo-cli-bins");
         for (bin, programs) in BINS {
             let dir = root.join(bin);
-            fs::create_dir_all(&dir).unwrap();
             for (name, contents) in *programs {
-                let path = dir.join(name);
-                fs::write(&path, contents).unwrap();
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+                common::write_executable(&dir.join(name), contents);
             }
         }
         write_managed(&root.join("managed"));
@@ -319,10 +317,10 @@ fn write_managed(data: &Path) {
         ("broken", None),
     ] {
         let dir = plugins.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let binary = dir.join(format!("holo-{name}"));
-        fs::write(&binary, "#!/bin/sh\necho \"managed $*\"\n").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(
+            &dir.join(format!("holo-{name}")),
+            "#!/bin/sh\necho \"managed $*\"\n",
+        );
         if let Some(record) = record {
             fs::write(dir.join("release.toml"), record).unwrap();
         }
@@ -330,7 +328,7 @@ fn write_managed(data: &Path) {
 }
 
 struct Fixture {
-    tmp: TempDir,
+    sandbox: Sandbox,
     bin: &'static str,
 }
 
@@ -345,9 +343,8 @@ impl Fixture {
 
     /// [`Fixture::new`] without registering `stack`.
     fn unregistered() -> Self {
-        let tmp = TempDir::new().unwrap();
         let fixture = Self {
-            tmp,
+            sandbox: Sandbox::new(),
             bin: "default",
         };
         fs::create_dir_all(fixture.path("elsewhere")).unwrap();
@@ -362,7 +359,7 @@ impl Fixture {
     /// config file, as `holo stack add` would.
     fn register(&self, name: &str) {
         let path = self.path(name);
-        let mut config = fs::read_to_string(self.path("config.toml")).unwrap_or_default();
+        let mut config = self.sandbox.read_or_empty("config.toml");
         if !config.contains("[stacks]") {
             config.push_str("[stacks]\n");
         }
@@ -377,17 +374,15 @@ impl Fixture {
     }
 
     fn path(&self, relative: &str) -> PathBuf {
-        self.tmp.path().join(relative)
+        self.sandbox.path(relative)
     }
 
     fn write(&self, relative: &str, contents: &str) {
-        let path = self.path(relative);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
+        self.sandbox.write(relative, contents);
     }
 
     fn read(&self, relative: &str) -> String {
-        fs::read_to_string(self.path(relative)).unwrap()
+        self.sandbox.read(relative)
     }
 
     /// `holo` run from an empty folder outside every stack, in a clean
@@ -399,13 +394,9 @@ impl Fixture {
 
     /// [`Fixture::holo`] as a standard command, which can be spawned.
     fn std_holo(&self) -> std::process::Command {
-        let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin!("holo"));
+        let mut cmd = self.sandbox.std_holo(&[&bins().join(self.bin)]);
         cmd.current_dir(self.path("elsewhere"))
-            .env_clear()
-            .env("PATH", path_with(&bins().join(self.bin)))
-            .env("HOLO_TEST_DIR", self.tmp.path())
-            .env("HOLO_CONFIG", self.path("config.toml"))
-            .env("XDG_DATA_HOME", self.path("data"));
+            .env("HOLO_TEST_DIR", self.sandbox.root());
         cmd
     }
 
@@ -562,10 +553,6 @@ fn assert_all_succeeded(results: &[(bool, String)]) {
     }
 }
 
-fn path_with(dir: &Path) -> String {
-    format!("{}:/usr/bin:/bin", dir.display())
-}
-
 #[test]
 fn help_lists_docker_and_plugins() {
     Fixture::new()
@@ -639,9 +626,7 @@ fn tui_help_describes_command_access_without_requiring_a_terminal() {
 #[test]
 fn tui_without_a_terminal_runs_neither_docker_nor_a_plugin() {
     let fx = Fixture::new();
-    let plugin = fx.path("bin/holo-tui");
-    fx.write("bin/holo-tui", "#!/bin/sh\necho 'plugin ran'\n");
-    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    common::write_executable(&fx.path("bin/holo-tui"), "#!/bin/sh\necho 'plugin ran'\n");
     fx.holo()
         .env(
             "PATH",
@@ -965,7 +950,7 @@ fn start_tui_pty_with_stderr(
         .current_dir(holo.get_current_dir().unwrap())
         .env_clear()
         .envs(holo.get_envs().map(|(key, value)| (key, value.unwrap())))
-        .env("HOME", fx.tmp.path())
+        .env("HOME", fx.sandbox.root())
         .env("XDG_CONFIG_HOME", fx.path("settings"))
         .env("TERM", "xterm")
         .stdin(slave.try_clone().unwrap())
@@ -2318,7 +2303,7 @@ fn config_set_never_writes_through_a_link() {
     );
     assert_eq!(fx.read("target.toml"), "timezone = \"UTC\"\n");
     assert_eq!(fx.read("other.toml"), "kept\n");
-    let leftovers: Vec<_> = fs::read_dir(fx.tmp.path())
+    let leftovers: Vec<_> = fs::read_dir(fx.sandbox.root())
         .unwrap()
         .filter_map(|entry| {
             let name = entry.unwrap().file_name().to_string_lossy().into_owned();
@@ -3052,7 +3037,7 @@ fn stack_add_ls_and_rm_manage_the_registry() {
         .stderr(predicate::str::contains("already registered as `stack`"));
     fx.holo()
         .args(["stack", "add"])
-        .arg(fx.tmp.path())
+        .arg(fx.sandbox.root())
         .assert()
         .failure()
         .stderr(predicate::str::contains("is not a stack"));

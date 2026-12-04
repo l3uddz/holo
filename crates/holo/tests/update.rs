@@ -7,6 +7,8 @@
 // Test helpers outside #[test] functions also unwrap.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
@@ -20,6 +22,7 @@ use std::thread;
 use std::time::Duration;
 
 use assert_cmd::Command;
+use common::Sandbox;
 use predicates::prelude::*;
 use sha2::{Digest as _, Sha256};
 use tempfile::TempDir;
@@ -55,8 +58,7 @@ const COPIES: &[&str] = &[
 fn bins() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let root = Path::new(env!("CARGO_TARGET_TMPDIR"))
-            .join(format!("holo-update-bins-{}", std::process::id()));
+        let root = common::process_bin_root("holo-update-bins");
         let holo = assert_cmd::cargo::cargo_bin!("holo");
         for name in COPIES {
             let dir = root.join(name);
@@ -64,14 +66,15 @@ fn bins() -> &'static Path {
             fs::copy(holo, dir.join("holo")).unwrap();
         }
         let path = root.join("path");
-        fs::create_dir_all(&path).unwrap();
-        let fake = path.join("holo-update");
-        fs::write(&fake, "#!/bin/sh\necho fake-holo-update\n").unwrap();
-        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(
+            &path.join("holo-update"),
+            "#!/bin/sh\necho fake-holo-update\n",
+        );
         // Records each call, so a test can show that holo made none.
-        let docker = path.join("docker");
-        fs::write(&docker, "#!/bin/sh\necho \"$@\" >> \"$DOCKER_LOG\"\n").unwrap();
-        fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(
+            &path.join("docker"),
+            "#!/bin/sh\necho \"$@\" >> \"$DOCKER_LOG\"\n",
+        );
         root
     })
 }
@@ -369,20 +372,24 @@ fn hex(bytes: &[u8]) -> String {
 // ---------------------------------------------------------------- fixture
 
 struct Fixture {
-    tmp: TempDir,
+    sandbox: Sandbox,
     github: Github,
 }
 
 impl Fixture {
     fn new() -> Self {
         Self {
-            tmp: TempDir::new().unwrap(),
+            sandbox: Sandbox::new(),
             github: Github::new(),
         }
     }
 
+    fn path(&self, relative: &str) -> PathBuf {
+        self.sandbox.path(relative)
+    }
+
     fn plugins(&self) -> PathBuf {
-        self.tmp.path().join("data/holo/plugins")
+        self.path("data/holo/plugins")
     }
 
     /// The built holo in a clean environment, pointed at the local API.
@@ -392,32 +399,22 @@ impl Fixture {
 
     /// The holo at `program`, as [`Fixture::holo`] runs it.
     fn holo_at(&self, program: &Path) -> Command {
-        let mut cmd = Command::new(program);
-        cmd.env_clear()
-            .env(
-                "PATH",
-                format!("{}:/usr/bin:/bin", bins().join("path").display()),
-            )
-            .env("HOLO_CONFIG", self.tmp.path().join("config.toml"))
-            .env("XDG_DATA_HOME", self.tmp.path().join("data"))
-            .env("HOLO_GITHUB_API", self.github.api.base())
+        let mut cmd = self.sandbox.holo_at(program, &[&bins().join("path")]);
+        cmd.env("HOLO_GITHUB_API", self.github.api.base())
             .env("DOCKER_LOG", self.docker_log());
         cmd
     }
 
     /// The calls the fake `docker` got.
     fn docker_log(&self) -> PathBuf {
-        self.tmp.path().join("docker.log")
+        self.path("docker.log")
     }
 
     /// Writes a managed plugin `name` at `version`, from `repo`. Its binary is
     /// never run, so writing it here can't race an exec.
     fn plugin(&self, name: &str, repo: &str, version: &str) {
         let dir = self.plugins().join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let binary = dir.join(format!("holo-{name}"));
-        fs::write(&binary, "#!/bin/sh\necho old\n").unwrap();
-        fs::set_permissions(&binary, fs::Permissions::from_mode(0o755)).unwrap();
+        common::write_executable(&dir.join(format!("holo-{name}")), "#!/bin/sh\necho old\n");
         fs::write(
             dir.join("release.toml"),
             format!("repo = \"{repo}\"\nversion = \"{version}\"\n"),
@@ -1299,7 +1296,7 @@ impl Fixture {
     /// Registers the stack directory `name` with `holo stack add`, after
     /// writing `files` into it.
     fn stack(&self, name: &str, files: &[(&str, &str)]) -> PathBuf {
-        let root = self.tmp.path().join("stacks").join(name);
+        let root = self.path("stacks").join(name);
         for (path, contents) in files {
             let path = root.join(path);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1504,10 +1501,7 @@ fn check_fails_for_a_malformed_header() {
         .stderr(predicate::str::contains("a$b").not());
     // Without --check, and even with --force, it is an error too.
     fx.holo().args(["update", "--force"]).assert().code(1);
-    assert_eq!(
-        fs::read_to_string(fx.tmp.path().join("stacks/main/dockflare/compose.yml")).unwrap(),
-        broken
-    );
+    assert_eq!(fx.sandbox.read("stacks/main/dockflare/compose.yml"), broken);
 }
 
 #[test]
@@ -1572,7 +1566,7 @@ fn header_of_old(service: &str) -> String {
 fn a_backup_lock_blocks_install_but_allows_update_check() {
     let fx = Fixture::new();
     fx.github.publish_holo(NEWER);
-    let lock = fs::File::create(fx.tmp.path().join("backup.lock")).unwrap();
+    let lock = fs::File::create(fx.path("backup.lock")).unwrap();
     lock.try_lock().unwrap();
     let holo = copy("locked-update");
     fx.holo_at(&holo)
@@ -1595,7 +1589,7 @@ fn a_backup_lock_blocks_install_but_allows_update_check() {
 fn a_backup_lock_blocks_plugin_changes_but_allows_listing() {
     let fx = Fixture::new();
     fx.plugin("beta", "example/holo-beta", "1.0.0");
-    let lock = fs::File::create(fx.tmp.path().join("backup.lock")).unwrap();
+    let lock = fs::File::create(fx.path("backup.lock")).unwrap();
     lock.try_lock().unwrap();
     for args in [
         &["add", "health", "example/holo-health"][..],
@@ -1633,7 +1627,7 @@ fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
         false,
     );
     fx.plugin("health", "example/holo-health", "1.2.3");
-    let lock = fx.tmp.path().join("backup.lock");
+    let lock = fx.path("backup.lock");
     let observed = Arc::new(AtomicBool::new(false));
     let during_resume = Arc::clone(&observed);
     // Only the resumed process reaches the plugin step.
@@ -1664,7 +1658,7 @@ fn a_self_update_reacquires_the_backup_lock_in_the_new_process() {
 #[test]
 fn a_self_update_hands_off_to_the_new_binary() {
     let fx = Fixture::new();
-    let record = fx.tmp.path().join("handoff.txt");
+    let record = fx.path("handoff.txt");
     let script = "#!/bin/sh\necho \"$@\" > \"$RECORD\"\necho \"$HOLO_UPDATE_HANDOFF\" >> \"$RECORD\"\nexit 3\n";
     fx.github.publish(
         "l3uddz/holo",
@@ -1765,7 +1759,7 @@ fn only_managed_files_behind_links_fail() {
 
     let fx = Fixture::new();
     fx.current_holo();
-    let elsewhere = fx.tmp.path().join("elsewhere");
+    let elsewhere = fx.path("elsewhere");
     for (dir, contents) in [
         ("plain", "services: {}\n".to_owned()),
         ("managed", old("managed")),

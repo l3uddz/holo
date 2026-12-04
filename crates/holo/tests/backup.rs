@@ -4,6 +4,8 @@
 // Fixture failures abort the test and point to the failed setup step.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -11,6 +13,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use assert_cmd::assert::OutputAssertExt as _;
+use common::Sandbox;
 use predicates::prelude::*;
 use tempfile::TempDir;
 
@@ -394,28 +397,25 @@ const SECOND_RUN: &str = "20000102T000000Z";
 const THIRD_RUN: &str = "20000103T000000Z";
 
 fn bin() -> &'static Path {
-    static BIN: OnceLock<TempDir> = OnceLock::new();
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
-        let dir = TempDir::new().unwrap();
-        executable(&dir.path().join("docker"), DOCKER);
-        executable(&dir.path().join("btrfs"), BTRFS);
-        executable(&dir.path().join("holo-backup"), "#!/bin/sh\nexit 42\n");
-        dir
+        common::bin_dir(
+            "holo-backup-bins",
+            &[
+                ("docker", DOCKER),
+                ("btrfs", BTRFS),
+                ("holo-backup", "#!/bin/sh\nexit 42\n"),
+            ],
+        )
     })
-    .path()
 }
 
-fn executable(path: &Path, contents: &str) {
-    fs::write(path, contents).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-}
-
-struct Fixture(TempDir);
+struct Fixture(Sandbox);
 
 impl Fixture {
     fn new() -> Self {
-        let fx = Self(TempDir::new().unwrap());
-        let root = fx.0.path().display();
+        let fx = Self(Sandbox::new());
+        let root = fx.0.root().display();
         fx.write("config/config.toml", &format!(
             "data_dir = \"{root}/data\"\nbackup_dir = \"{root}/backups\"\n[stacks]\nmedia = \"{root}/stack\"\n"
         ));
@@ -425,13 +425,11 @@ impl Fixture {
     }
 
     fn path(&self, path: &str) -> PathBuf {
-        self.0.path().join(path)
+        self.0.path(path)
     }
 
     fn write(&self, path: &str, contents: &str) {
-        let path = self.path(path);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(path, contents).unwrap();
+        self.0.write(path, contents);
     }
 
     fn app(&self, name: &str) {
@@ -442,8 +440,7 @@ impl Fixture {
     fn with_rclone() -> Self {
         let fx = Self::new();
         fx.app("alpha");
-        fs::create_dir(fx.path("bin")).unwrap();
-        executable(&fx.path("bin/rclone"), RCLONE);
+        common::write_executable(&fx.path("bin/rclone"), RCLONE);
         fx.holo()
             .args(["config", "set", "hostname", "host"])
             .assert()
@@ -454,32 +451,27 @@ impl Fixture {
     fn with_systemd() -> Self {
         let fx = Self::new();
         let bin = fx.path("bin");
-        fs::create_dir(&bin).unwrap();
         for (name, script) in [
             ("systemctl", SYSTEMCTL),
             ("systemd-analyze", CALENDAR),
             ("loginctl", LOGINCTL),
         ] {
-            executable(&bin.join(name), script);
+            common::write_executable(&bin.join(name), script);
         }
         fx
     }
 
     fn holo(&self) -> Command {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("holo"));
+        let local_bin = self.path("bin");
+        let mut command = self.0.std_command(
+            assert_cmd::cargo::cargo_bin!("holo"),
+            &[&local_bin, bin()],
+            "config/config.toml",
+            "xdg-data",
+        );
         command
-            .env_clear()
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}:/usr/bin:/bin",
-                    self.path("bin").display(),
-                    bin().display()
-                ),
-            )
-            .env("HOLO_CONFIG", self.path("config/config.toml"))
             .env("DOCKER_LOG", self.path("docker.log"))
-            .env("FAKE_ROOT", self.0.path());
+            .env("FAKE_ROOT", self.0.root());
         command
     }
 
@@ -4491,7 +4483,7 @@ fn recover_interrupted_restore(fx: &Fixture) {
 
 fn default_home_backup() -> Fixture {
     let fx = Fixture::new();
-    let root = fx.0.path().display();
+    let root = fx.0.root().display();
     fx.app("alpha");
     let stack = fx.path("source-home/holo/media");
     fs::create_dir_all(stack.parent().unwrap()).unwrap();
@@ -4630,7 +4622,7 @@ fn different_config_is_refused_then_kept_aside_on_request() {
     );
     let old = replaced_path(&fx.path("config"), "config.toml");
     assert_eq!(fs::read_to_string(old).unwrap(), changed);
-    let old_stack = replaced_path(fx.0.path(), "stack");
+    let old_stack = replaced_path(fx.0.root(), "stack");
     assert!(
         fs::read_to_string(old_stack.join("alpha/compose.yml"))
             .unwrap()
@@ -5331,7 +5323,7 @@ fn a_stale_snapshot_requires_the_btrfs_tool_even_for_live_backup() {
     let fx = stop_fixture();
     fx.write("data/.holo-snapshot-20260301T000000Z/old", "");
     let tools = TempDir::new().unwrap();
-    executable(&tools.path().join("docker"), DOCKER);
+    common::write_executable(&tools.path().join("docker"), DOCKER);
     fx.create()
         .arg("--live")
         .env("PATH", tools.path())
