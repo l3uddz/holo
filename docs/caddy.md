@@ -28,6 +28,13 @@ Caddy carries the label `holo.ingress.controller: direct`. See
 
 ## Set up Caddy
 
+Caddy sends to each client with the TCP congestion control of its
+container, which the container takes from the host when it starts. Before
+you start, turn on BBR as
+[Use BBR congestion control](host-setup.md#use-bbr-congestion-control)
+describes. BBR can make TCP streams faster for clients on lossy links,
+such as satellite or mobile connections.
+
 1. Allow TCP 80, TCP 443, and UDP 443 to the host, in its firewall and in
    any port forwarding. Docker opens published ports past `ufw` and
    `firewalld`. These ports are open as soon as Caddy runs, whatever those
@@ -263,3 +270,9 @@ services, a token without DNS permissions logs only at `debug`.
   and that TCP 80 and TCP 443 reach it.
 - If the data folder of Caddy is not owned by `uid`:`gid`, change its
   owner as in step 3 of [Set up Caddy](#set-up-caddy).
+- If a video stream stops and starts, or plays in slow motion, for clients
+  on a satellite or mobile link, their lossy path may slow Caddy down. A
+  slow upstream service can cause the same symptoms. Check that the host
+  and Caddy use BBR, as
+  [Use BBR congestion control](host-setup.md#use-bbr-congestion-control)
+  describes. BBR helps only streams over TCP, not over HTTP/3.
