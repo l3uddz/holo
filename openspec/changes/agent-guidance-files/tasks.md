@@ -14,7 +14,7 @@
 
 ## 3. Refresh in holo update
 
-- [ ] 3.1 Add `guidance::refresh(config, check)` and its report, call it after `update_templates` in `crates/holo-update/src/update.rs`, add the `--check` rows after the template rows, and fail the run when it failed. Verify with tests in `crates/holo/tests/update.rs` for "Older block", "No block", "Older block in a check" and "File without a block in a check". Commit: `feat(update): refresh older agent guidance blocks`
+- [x] 3.1 Add `guidance::refresh(config, check)` and its report, call it after `update_templates` in `crates/holo-update/src/update.rs`, add the `--check` rows after the template rows, and fail the run when it failed. Verify with tests in `crates/holo/tests/update.rs` for "Older block", "No block", "Older block in a check" and "File without a block in a check". Commit: `feat(update): refresh older agent guidance blocks`
 - [ ] 3.2 Update `docs/updating.md` with the guidance rows and the refresh. Verify with `mise run docs`. Commit: `docs(update): describe the agent guidance refresh`
 
 ## 4. Checkout warning

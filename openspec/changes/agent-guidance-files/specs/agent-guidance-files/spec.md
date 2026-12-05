@@ -153,7 +153,7 @@ When holo cannot find, read or save the record of offered folders, it SHALL warn
 
 ### Requirement: Refresh the guidance on update
 
-After the template step, `holo update` SHALL replace each guidance block that is older than the guidance of this holo, as `holo agent init` does, log the change, and say to commit the file. It SHALL never create a file, add a block, or change `CLAUDE.md` or `GEMINI.md`. A malformed block or a link SHALL be an error for that file: holo SHALL continue and exit with 1.
+After the template step, `holo update` SHALL replace each guidance block that is older than the guidance of this holo, as `holo agent init` does, log the change, and say to commit the file. It SHALL never create a file, add a block, or change `CLAUDE.md` or `GEMINI.md`. A malformed block, or an older block in an `AGENTS.md` that is a link, SHALL be an error for that file: holo SHALL continue and exit with 1.
 
 #### Scenario: Older block
 

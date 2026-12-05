@@ -1829,3 +1829,139 @@ fn check_ignores_a_hand_off() {
             .stdout(format!("holo  {VERSION}  -> 99.0.0\n"));
     }
 }
+
+// ---------------------------------------------------------- agent guidance
+
+/// A block of holo's agent guidance at `version`.
+fn guidance_block(version: u32) -> String {
+    format!("<!-- holo-agent-guidance version={version} -->\nold\n<!-- /holo-agent-guidance -->\n")
+}
+
+impl Fixture {
+    /// Registers a stack `main` in a new git repository `stacks`, whose
+    /// `AGENTS.md` is `agents`. Gives the repository folder, or `None`
+    /// without `git`.
+    fn guidance_repo(&self, agents: &str) -> Option<PathBuf> {
+        let repo = self.path("stacks");
+        fs::create_dir_all(&repo).unwrap();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status();
+        match init {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return None,
+            status => assert!(status.unwrap().success()),
+        }
+        fs::write(repo.join("AGENTS.md"), agents).unwrap();
+        self.stack("main", &[("web/compose.yml", "services: {}\n")]);
+        Some(repo.canonicalize().unwrap())
+    }
+}
+
+#[test]
+fn update_refreshes_an_older_guidance_block_and_keeps_the_rest() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let Some(repo) = fx.guidance_repo(&format!("# Mine\n\n{}After\n", guidance_block(0))) else {
+        return;
+    };
+    let agents = repo.join("AGENTS.md");
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "updated holo's agent guidance in {}",
+            agents.display()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "commit the change to {}",
+            agents.display()
+        )));
+    let text = fs::read_to_string(&agents).unwrap();
+    assert!(
+        text.starts_with("# Mine\n\n<!-- holo-agent-guidance version="),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("<!-- /holo-agent-guidance -->\nAfter\n"),
+        "{text}"
+    );
+    assert!(!text.contains("\nold\n"), "{text}");
+    assert!(!repo.join("CLAUDE.md").exists());
+    fx.no_docker_calls();
+
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("is up to date"))
+        .stderr(predicate::str::contains("updated holo's agent guidance").not());
+}
+
+#[test]
+fn update_leaves_agents_md_without_a_block() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let Some(repo) = fx.guidance_repo("# Mine\n") else {
+        return;
+    };
+    fx.holo().arg("update").assert().success();
+    assert_eq!(
+        fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+        "# Mine\n"
+    );
+    assert!(!repo.join("CLAUDE.md").exists());
+}
+
+#[test]
+fn update_fails_for_a_malformed_guidance_block() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let malformed = "<!-- holo-agent-guidance version=0 -->\nno end\n";
+    let Some(repo) = fx.guidance_repo(malformed) else {
+        return;
+    };
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "has a start line without an end line",
+        ));
+    assert_eq!(
+        fs::read_to_string(repo.join("AGENTS.md")).unwrap(),
+        malformed
+    );
+}
+
+#[test]
+fn check_lists_guidance_blocks() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let Some(repo) = fx.guidance_repo(&guidance_block(0)) else {
+        return;
+    };
+    let agents = repo.join("AGENTS.md");
+    let out = fx.holo().args(["update", "--check"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    let row = stdout
+        .lines()
+        .find(|line| line.starts_with(&agents.display().to_string()))
+        .unwrap_or_else(|| panic!("no guidance row: {stdout}"));
+    let cells = row
+        .split("  ")
+        .filter(|cell| !cell.is_empty())
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    assert_eq!(cells[1], "guidance 0", "{row}");
+    assert!(cells[2].starts_with("-> "), "{row}");
+    assert_eq!(fs::read_to_string(&agents).unwrap(), guidance_block(0));
+
+    fs::write(&agents, "# Mine\n").unwrap();
+    let out = fx.holo().args(["update", "--check"]).assert().success();
+    let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
+    assert!(!stdout.contains("AGENTS.md"), "{stdout}");
+}

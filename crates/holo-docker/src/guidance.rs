@@ -131,10 +131,7 @@ fn plan_agents(dir: &Dir) -> Result<Option<Write>> {
     let text = std::str::from_utf8(&old.bytes)
         .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
     let (contents, done) = match find(text) {
-        Found::Malformed(reason) => bail!(
-            "{} has {reason}; fix or remove holo's guidance block",
-            path.display()
-        ),
+        Found::Malformed(reason) => bail!(malformed(&path, reason)),
         Found::Block { version, .. } if version >= VERSION => return Ok(None),
         Found::Block { range, .. } => (
             with_block(text, Some(range)),
@@ -337,6 +334,138 @@ impl Record {
         }
         crate::files::write_atomic(&self.path, bytes)
     }
+}
+
+/// What [`refresh`] found: one row for each `AGENTS.md` with a block, and
+/// for each that failed.
+#[derive(Debug, Default)]
+pub struct GuidanceReport {
+    /// The rows, in folder order.
+    pub files: Vec<GuidanceFile>,
+    /// Whether a file failed.
+    pub failed: bool,
+}
+
+/// One `AGENTS.md` with a block, or one that failed.
+#[derive(Debug)]
+pub struct GuidanceFile {
+    /// The path of the `AGENTS.md`.
+    pub path: PathBuf,
+    /// The version of its block; `None` when it failed.
+    pub version: Option<u32>,
+    /// What holo found or did.
+    pub status: GuidanceStatus,
+}
+
+/// What happened to a guidance block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GuidanceStatus {
+    /// Its version is this holo's, or newer.
+    UpToDate,
+    /// `--check`: it would be replaced at this version.
+    Update(u32),
+    /// It was replaced.
+    Updated,
+    /// It couldn't be checked or replaced.
+    Failed,
+}
+
+/// The guidance step of `holo update`: replaces each block older than this
+/// holo's, unless `check`. It never creates a file or adds a block.
+#[must_use]
+pub fn refresh(config: &Config, check: bool) -> GuidanceReport {
+    let mut report = GuidanceReport::default();
+    let found = folders(config.stacks(), config.stacks_dir().as_deref()).found;
+    for folder in found {
+        let path = folder.join(AGENTS);
+        match refresh_file(&folder, check) {
+            Ok(None) => {}
+            Ok(Some((version, status))) => report.files.push(GuidanceFile {
+                path,
+                version: Some(version),
+                status,
+            }),
+            Err(err) => {
+                error!("agent guidance in {}: {err:#}", path.display());
+                report.failed = true;
+                report.files.push(GuidanceFile {
+                    path,
+                    version: None,
+                    status: GuidanceStatus::Failed,
+                });
+            }
+        }
+    }
+    report
+}
+
+/// Refreshes the block in the `AGENTS.md` of `folder`. `None` when there
+/// is no file or no block.
+fn refresh_file(folder: &Path, check: bool) -> Result<Option<(u32, GuidanceStatus)>> {
+    let dir = Dir::open_following(folder)?;
+    let path = dir.path(AGENTS);
+    if matches!(dir.entry(AGENTS)?, Entry::Link) {
+        return linked_status(&path);
+    }
+    let Some(old) = dir.read(AGENTS)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&old.bytes)
+        .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+    let (version, range) = match find(text) {
+        Found::Absent => return Ok(None),
+        Found::Malformed(reason) => bail!(malformed(&path, reason)),
+        Found::Block { version, range } => (version, range),
+    };
+    if version >= VERSION {
+        if !check {
+            note!(
+                "agent guidance in {}: version {version} is up to date",
+                path.display()
+            );
+        }
+        return Ok(Some((version, GuidanceStatus::UpToDate)));
+    }
+    if check {
+        return Ok(Some((version, GuidanceStatus::Update(VERSION))));
+    }
+    let contents = with_block(text, Some(range));
+    Write {
+        name: AGENTS,
+        old: Some(old),
+        contents,
+        done: "updated holo's agent guidance in",
+    }
+    .apply(&dir)?;
+    note!("commit the change to {} in its repository", path.display());
+    Ok(Some((version, GuidanceStatus::Updated)))
+}
+
+/// The status of an `AGENTS.md` that is a link. holo never writes through
+/// it, so an older or malformed block is an error. A file without a block,
+/// or one it cannot read, is nothing to refresh.
+fn linked_status(path: &Path) -> Result<Option<(u32, GuidanceStatus)>> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Ok(None);
+    };
+    match find(&text) {
+        Found::Absent => Ok(None),
+        Found::Block { version, .. } if version >= VERSION => {
+            Ok(Some((version, GuidanceStatus::UpToDate)))
+        }
+        _ => bail!(
+            "{} is a link, which holo never writes through",
+            path.display()
+        ),
+    }
+}
+
+/// The error for a block holo cannot read.
+fn malformed(path: &Path, reason: &str) -> String {
+    format!(
+        "{} has {reason}; fix or remove holo's guidance block",
+        path.display()
+    )
 }
 
 /// The guidance folders of some stacks, and the stacks that have none.
