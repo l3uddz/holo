@@ -9,7 +9,7 @@ that you have.
 
 | Page | What it helps you do |
 | --- | --- |
-| [Set up a host](host-setup.md) | Prepare a new Debian or Ubuntu server with Docker, a btrfs `/opt` and the tools that holo uses, and check its btrfs space |
+| [Set up a host](host-setup.md) | Prepare a new Debian or Ubuntu server with Docker, a btrfs `/opt`, BBR congestion control and the tools that holo uses, and check its btrfs space |
 | [Getting started](getting-started.md) | Install holo, create a first stack and service, and deploy it |
 | [Configuration](configuration.md) | Set host preferences with `holo config` and key settings with `holo env` |
 | [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |

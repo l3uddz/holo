@@ -299,7 +299,7 @@ EOF
 sudo sysctl --system
 ```
 
-### TCP congestion control for slow or lossy clients
+### Use BBR congestion control
 
 Congestion control decides how fast a TCP connection sends. Linux uses
 cubic by default. Cubic slows down each time a packet is lost or arrives
@@ -311,7 +311,8 @@ data slower than it plays stops and starts, or plays in slow motion.
 BBR is a congestion control that measures the bandwidth and the delay of
 the path instead, so random loss does not slow it down as much. Use it
 with the `fq` queue, which spaces out the packets that BBR sends. Both
-come with the Debian and Ubuntu kernels.
+come with the Debian and Ubuntu kernels. Turn them on for every host,
+before you create any containers.
 
 Load the BBR module now and at each boot, and make BBR and `fq` the
 defaults:
@@ -351,8 +352,8 @@ Caddy's namespace decides how fast it sends to clients. Containers that
 Docker creates or starts after the change use BBR. The templates need no
 setting for it.
 
-Containers that already ran before the change keep cubic until they start
-again. Restart them, or restart the host. For example, restart Caddy:
+On a host that already ran containers before the change, those containers
+keep cubic until they start again. Restart them, or restart the host. For example, restart Caddy:
 
 ```sh
 docker restart caddy
@@ -492,7 +493,7 @@ when you mean to expose them.
   that the kernel has.
 - A container still shows `cubic`: it started before the change. Restart
   it, as
-  [TCP congestion control for slow or lossy clients](#tcp-congestion-control-for-slow-or-lossy-clients)
+  [Use BBR congestion control](#use-bbr-congestion-control)
   describes.
 - The image file stays large after you delete data: wait for the weekly
   trim, or run `sudo fstrim -v /opt`.

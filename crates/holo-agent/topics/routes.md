@@ -80,5 +80,12 @@ https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
 - A private route is public if Dockflare cannot find its Access group.
   Ask the user to open it in a private browser window and confirm the
   Cloudflare Access login.
+- Caddy sends to clients with the TCP congestion control of its container,
+  which it takes from the host when it starts. Both should be BBR:
+  `sysctl -n net.ipv4.tcp_congestion_control` and
+  `docker exec caddy cat /proc/sys/net/ipv4/tcp_congestion_control` show
+  `bbr`. With `cubic`, streams can stutter for clients on lossy links.
+  Tell the user, and never change host settings or restart Caddy yourself.
+  Steps: https://l3uddz.github.io/holo/host-setup.html#use-bbr-congestion-control
 
 Details: https://l3uddz.github.io/holo/routes.html
