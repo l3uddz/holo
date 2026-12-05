@@ -112,6 +112,10 @@ holo agent overrides routes
 - If `holo agent init` says that `AGENTS.md` has a start line without an
   end line, or more than one block, fix or remove the block, then run the
   command again.
+- If holo warns that a folder is another checkout of the repository of a
+  stack, the agent works in a git worktree. holo acts on the folder that the
+  warning names, not on the worktree. Ask the agent to move its change to a
+  branch in that folder. See [Make changes on a branch](#make-changes-on-a-branch).
 - If `holo agent init` says that a stack has no folder for the agent
   guidance, the stack is outside every git repository and outside
   `stacks_dir`. Put it in a git repository, or add the guidance yourself.

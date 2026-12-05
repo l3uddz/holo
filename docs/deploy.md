@@ -325,6 +325,16 @@ change that you want to deploy on a branch in that checkout, not in a git
 worktree or another clone: holo never sees those. After the merge, switch
 back to the default branch and pull.
 
+If you run `holo docker new`, `override`, `config`, `up` or `down` inside a
+git worktree of that repository, holo warns:
+
+```text
+! /home/user/holo-feature is another checkout of the repository of stack `apps`; holo acts only on registered stacks, in /home/user/holo
+```
+
+holo still acts on the folder that the warning names. Move the change to a
+branch in that folder.
+
 ## If something goes wrong
 
 - If you press Ctrl-C during `holo docker up`, `down` or `config`, holo
