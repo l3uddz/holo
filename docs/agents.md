@@ -27,7 +27,8 @@ holds your stacks. If a stack is not in a git repository, holo uses
 You see one line for each file that holo creates or changes. When the
 guidance is already there, holo says that it is up to date.
 
-The block starts with `<!-- holo-agent-guidance version=1 -->` and ends
+The block starts with `<!-- holo-agent-guidance version=<n> -->`, where
+`<n>` is the version of the guidance, and ends
 with `<!-- /holo-agent-guidance -->`. It tells the agent to:
 
 - run `holo agent` before it changes anything;

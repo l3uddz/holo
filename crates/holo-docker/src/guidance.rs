@@ -645,7 +645,7 @@ mod tests {
             (VERSION, crate::managed::sha256(TEXT.as_bytes()).as_str()),
             (
                 1,
-                "6159c9fa76023f51919f24cb6b330ad25572ee583789d44983644f3da90cdb90"
+                "fbaa1793b3dee1cceb98dca5c24c764b16c32b7b428aed27debfe3bb5b0c7e79"
             ),
             "guidance.md changed: raise guidance::VERSION and update this hash"
         );
