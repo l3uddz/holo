@@ -19,6 +19,7 @@ mod exec;
 mod files;
 mod ghcr;
 mod git;
+pub mod guidance;
 mod images;
 mod infra;
 mod ingress;
