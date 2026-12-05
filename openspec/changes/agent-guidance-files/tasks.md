@@ -10,7 +10,7 @@
 ## 2. One-time offer after up and down
 
 - [x] 2.1 Add the record of offered folders (`XDG_STATE_HOME` or `~/.local/state`, `holo/agent-guidance-offered`, atomic save), and `guidance::offer` with an injected ask, the log-level and terminal checks of `git.rs`, the note without a terminal, recording before asking, and warnings that keep the exit code. Call it from `deploy_and_offer` before `git::offer`. Verify with unit tests for accept, decline, no terminal, block present, `-q` and a record that cannot be saved, and end-to-end tests in `cli.rs` for "No terminal" and "Guidance already there", which also check that the second run notes nothing and that the commit-offer note counts the new files. Commit: `feat(docker): offer agent guidance once after up and down`
-- [ ] 2.2 Update `docs/deploy.md` ("Keep stacks in git": the offer, its record, and the branch-not-worktree advice) and the overview topic `crates/holo-agent/topics/overview.md` (branch rule; ask the user before `holo agent init` when holo suggests it). Verify with a unit test in `holo-agent` that the overview names the branch rule, and with `mise run docs` and `mise run links`. Commit: `docs(deploy): describe the guidance offer and live changes on a branch`
+- [x] 2.2 Update `docs/deploy.md` ("Keep stacks in git": the offer, its record, and the branch-not-worktree advice) and the overview topic `crates/holo-agent/topics/overview.md` (branch rule; ask the user before `holo agent init` when holo suggests it). Verify with a unit test in `holo-agent` that the overview names the branch rule, and with `mise run docs` and `mise run links`. Commit: `docs(deploy): describe the guidance offer and live changes on a branch`
 
 ## 3. Refresh in holo update
 

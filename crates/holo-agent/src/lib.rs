@@ -140,3 +140,19 @@ fn write_host(config: &Config, version: &str, out: &mut impl Write) -> Result<()
     )?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_overview_names_the_branch_rule() {
+        for phrase in [
+            "on a branch in the checkout that `holo stack ls` shows",
+            "not\n  in a git worktree",
+            "ask the user before you run it",
+        ] {
+            assert!(OVERVIEW.contains(phrase), "{phrase}");
+        }
+    }
+}
