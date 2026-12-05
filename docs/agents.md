@@ -29,7 +29,8 @@ guidance is already there, holo says that it is up to date.
 
 The block starts with `<!-- holo-agent-guidance version=<n> -->`, where
 `<n>` is the version of the guidance, and ends
-with `<!-- /holo-agent-guidance -->`. It tells the agent to:
+with `<!-- /holo-agent-guidance -->`. It links to this documentation and
+tells the agent to:
 
 - run `holo agent` before it changes anything;
 - work on the stack folders that `holo stack ls` shows, because holo never
