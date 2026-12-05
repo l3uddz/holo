@@ -61,7 +61,7 @@ impl Catalog {
     pub(crate) fn new(command: &Command) -> Self {
         let mut entries = Vec::new();
         visit(command, "", &mut |path, command, leaf| {
-            if leaf {
+            if has_entry(command, leaf) {
                 entries.push(Entry::builtin(path, command));
             }
         });
@@ -246,6 +246,12 @@ fn has_local_arguments(command: &Command) -> bool {
         .any(|arg| !arg.is_global_set() && !help_or_version(arg))
 }
 
+/// Whether a command gets its own palette entry: a leaf, or a group that
+/// also runs with arguments of its own, such as `holo agent [TOPICS]`.
+fn has_entry(command: &Command, leaf: bool) -> bool {
+    leaf || has_local_arguments(command)
+}
+
 fn children(command: &Command) -> impl Iterator<Item = &Command> {
     command
         .get_subcommands()
@@ -275,7 +281,7 @@ pub(crate) fn check(command: &Command) -> Vec<String> {
         ));
     }
     visit(command, "", &mut |path, command, leaf| {
-        if leaf {
+        if has_entry(command, leaf) {
             match catalog
                 .entries
                 .iter()
@@ -284,8 +290,6 @@ pub(crate) fn check(command: &Command) -> Vec<String> {
                 Some(entry) => check_fields(entry, command, &mut errors),
                 None => errors.push(format!("Missing palette entry: {path}")),
             }
-        } else if has_local_arguments(command) {
-            errors.push(format!("Group has its own arguments: {path}"));
         }
     });
     check_tables(command, &catalog, &mut errors);
@@ -595,7 +599,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn drift_check_reports_group_arguments_short_only_options_and_missing_rules() {
+    fn drift_check_reports_short_only_options_and_missing_rules() {
         let mut cli = Command::new("holo").subcommand(
             Command::new("docker")
                 .arg(Arg::new("group").long("group"))
@@ -615,7 +619,6 @@ pub(crate) mod tests {
 
         let errors = check(&cli);
         for message in [
-            "Group has its own arguments: docker",
             "Option needs a long name: docker up up",
             "Option with several values must append: docker up set",
             "Unknown table argument: docker up stacks",
@@ -627,5 +630,12 @@ pub(crate) mod tests {
             assert!(errors.iter().any(|error| error == message), "{message}");
         }
         assert!(!errors.iter().any(|error| error.ends_with("docker up add")));
+        // A group that runs with arguments of its own gets its own entry.
+        assert!(
+            Catalog::new(&cli)
+                .entries
+                .iter()
+                .any(|entry| entry.path == "docker")
+        );
     }
 }

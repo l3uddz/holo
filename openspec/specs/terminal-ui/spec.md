@@ -214,7 +214,7 @@ The screen SHALL use named ANSI colors, with words or symbols for each state. It
 
 ### Requirement: Command palette
 
-The screen SHALL open a command palette with `:` while idle. It SHALL list every visible leaf command except `help` and `tui`, with its full command path and summary, plus a plugin entry.
+The screen SHALL open a command palette with `:` while idle. It SHALL list every visible leaf command except `help` and `tui`, and every group that also runs with arguments of its own, such as `holo agent`, with its full command path and summary, plus a plugin entry.
 
 #### Scenario: Find a command
 
@@ -237,6 +237,11 @@ The screen SHALL open a command palette with `:` while idle. It SHALL list every
 - **THEN** it shows `docker up`
 - **WHEN** the user types `up` in the palette
 - **THEN** it does not show `run a plugin`, whose `u` is inside `run`
+
+#### Scenario: A group with arguments of its own
+
+- **WHEN** the user types `agent` in the palette
+- **THEN** it shows both `agent`, whose form has the topics, and `agent init`
 
 ### Requirement: Argument forms
 

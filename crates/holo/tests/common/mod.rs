@@ -50,9 +50,10 @@ impl Sandbox {
         fs::read_to_string(self.path(relative)).unwrap_or_default()
     }
 
-    /// Builds `program` with `env_clear()`, `HOLO_CONFIG` and `XDG_DATA_HOME`
-    /// inside this sandbox, and `PATH` prefixed with `bin_dirs` before
-    /// `/usr/bin:/bin` when `bin_dirs` is non-empty.
+    /// Builds `program` with `env_clear()`, and `HOLO_CONFIG`,
+    /// `XDG_DATA_HOME` and `XDG_STATE_HOME` inside this sandbox, and `PATH`
+    /// prefixed with `bin_dirs` before `/usr/bin:/bin` when `bin_dirs` is
+    /// non-empty.
     pub(crate) fn std_command(
         &self,
         program: &Path,
@@ -63,7 +64,8 @@ impl Sandbox {
         let mut cmd = std::process::Command::new(program);
         cmd.env_clear()
             .env("HOLO_CONFIG", self.path(config))
-            .env("XDG_DATA_HOME", self.path(xdg_data));
+            .env("XDG_DATA_HOME", self.path(xdg_data))
+            .env("XDG_STATE_HOME", self.path("state"));
         if !bin_dirs.is_empty() {
             cmd.env("PATH", path_with_dirs(bin_dirs));
         }

@@ -11,6 +11,7 @@ DNS records, preferences, key settings, backups and restores.
   project, named after its folder. `holo stack new <name>` creates a stack
   in `stacks_dir`.
 - holo acts only on registered stacks, never on the current folder.
+  `holo stack ls` shows their paths.
 - A service is a folder in a stack that holds a `compose.yml`. Address it as
   `<service>`, or as `<stack>/<service>` when two stacks use that name.
 - The infra stack, named `infra`, holds the host-wide services from the
@@ -46,6 +47,12 @@ DNS records, preferences, key settings, backups and restores.
   `holo docker down` succeeds and the repository has changes to offer,
   holo prints the git commands without asking. Commit with git only
   when the user asks. Review the paths before you stage files.
+- Make changes on a branch in the checkout that `holo stack ls` shows, not
+  in a git worktree or another clone: holo never reads those. After the
+  merge, switch back to the default branch and pull.
+- When holo suggests `holo agent init`, ask the user before you run it. It
+  adds holo's guidance to `AGENTS.md`, `CLAUDE.md` and `GEMINI.md` of the
+  stacks repository.
 
 ## Find things
 

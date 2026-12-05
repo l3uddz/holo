@@ -1,11 +1,13 @@
 # Updating holo
 
-How to update holo, its plugins and the managed template files.
+How to update holo, its plugins, the managed template files and holo's
+guidance block in `AGENTS.md`.
 
 ## See what an update changes
 
 Run `holo update --check`. It changes nothing. It shows one line for holo,
-each plugin and each template file (`<stack>/<service>`), ending in:
+each plugin, each template file (`<stack>/<service>`) and each `AGENTS.md`
+with holo's guidance block (`guidance <version>`), ending in:
 
 - `up to date`: nothing to do.
 - `-> <version>`: `holo update` installs or rewrites it.
@@ -23,13 +25,14 @@ a template file shown as `up to date`.
 Update only when the user asks.
 
 1. Run `holo update`. It updates holo first, then each plugin installed with
-   `holo plugin add <name> <repo>`, then the managed template files.
+   `holo plugin add <name> <repo>`, then the managed template files, then
+   each older guidance block in `AGENTS.md`. It never adds a block.
 2. holo never deploys by itself. For each rewritten file it names the stack.
    Run `holo docker config <stack>`, then `holo docker up <stack>` when the
    user asks.
 3. If the stack folders are in a git repository, tell the user that
    `holo update` rewrote tracked files. Commit the rewritten `compose.yml`
-   files with git only when the user asks. Until then, a `git reset --hard`,
+   and `AGENTS.md` files with git only when the user asks. Until then, a `git reset --hard`,
    `git checkout` or `git stash` puts the old template versions back.
    The next `holo docker up` then deploys them and recreates those containers.
 

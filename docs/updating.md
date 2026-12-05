@@ -1,7 +1,8 @@
 # Updating holo
 
 This page helps you update holo, the plugins that you installed with
-`holo plugin add`, and the managed template files of your services. For
+`holo plugin add`, the managed template files of your services, and holo's
+guidance for coding agents. For
 other terms, see [Words holo uses](README.md#words-holo-uses).
 
 ## Update everything
@@ -15,7 +16,8 @@ holo update --force   # also rewrite template files that were edited by hand
 
 `holo update` updates holo first. Then it updates each plugin that you
 installed with `holo plugin add`, in name order. Then it updates the
-[managed template files](services.md#managed-template-files).
+[managed template files](services.md#managed-template-files), and last
+the [guidance for coding agents](#guidance-for-coding-agents).
 
 If you have no managed plugins, both `holo update` and `holo update --check`
 show `· no plugins are installed` on stderr before the template step.
@@ -26,7 +28,8 @@ Install holo into a folder that your user can write to, such as
 ## See what an update changes: `--check`
 
 `holo update --check` changes nothing. Its table on stdout has one row for
-holo, one for each plugin, and one for each managed template file. stderr
+holo, one for each plugin, one for each managed template file, and one for
+each `AGENTS.md` with holo's guidance block. stderr
 shows only warnings, errors and `· no plugins are installed`, so each status
 appears once.
 
@@ -48,6 +51,10 @@ version, and then one of these:
   names.
 - `failed`: the check of the file failed. A stack that holo cannot scan
   shows as `<stack>  failed`.
+
+The line of a guidance block shows the path of its `AGENTS.md`,
+`guidance` and the version of the block, and then `-> <version>` or
+`up to date`, or only `failed`.
 
 `--check` exits with 1 for a `failed` line. It also exits with 1 when holo
 cannot read its own latest release; then it prints the error and no table.
@@ -114,6 +121,20 @@ those containers.
 
 For what changed in each template version, see
 [Upgrade notes](upgrade-notes.md#template-versions).
+
+## Guidance for coding agents
+
+`holo agent init` writes a block of holo's guidance into `AGENTS.md` of
+your stacks repository. See [Coding agents](agents.md). When the block in
+a file is older than the guidance of this holo, `holo update` replaces the
+block, keeps the rest of the file, and tells you to commit the change. It
+never adds a block to a file that has none, and never changes `CLAUDE.md`
+or `GEMINI.md`.
+
+If the block in `AGENTS.md` has a start line without an end line, or there
+are two blocks, holo leaves the file alone, fails for it and exits with 1.
+Fix or remove the block. holo also fails for an older block in an
+`AGENTS.md` that is a link, because it never writes through a link.
 
 ## The GitHub token
 

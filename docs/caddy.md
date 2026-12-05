@@ -268,6 +268,11 @@ services, a token without DNS permissions logs only at `debug`.
   for that zone to the token.
 - If Caddy gets no certificate, make sure that the name points at the host,
   and that TCP 80 and TCP 443 reach it.
+- If the first certificate fails right after you switch a service from the
+  tunnel to a direct route, Let's Encrypt may still have the tunnel's
+  address cached. The error then names a Cloudflare address. Wait a few
+  minutes: Caddy tries again by itself, and gets the certificate once the
+  old record has expired.
 - If the data folder of Caddy is not owned by `uid`:`gid`, change its
   owner as in step 3 of [Set up Caddy](#set-up-caddy).
 - If a video stream stops and starts, or plays in slow motion, for clients

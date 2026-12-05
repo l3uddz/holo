@@ -298,6 +298,44 @@ add, commit and push the files. Review the changes with `git status` first,
 and add only the files you want to keep. Never add an env file or holo's
 `env.toml` to a repository that others can read.
 
+### Guidance for coding agents
+
+Before the commit offer, holo offers once to add its guidance for coding
+agents to the repository. For a stack outside git, holo uses `stacks_dir`
+when the stack is inside it. It makes this offer only when that folder's
+`AGENTS.md` has no guidance block yet and is not a link. If you run the command in a
+terminal, holo asks:
+
+```text
+Add holo's guidance for coding agents to AGENTS.md, CLAUDE.md and GEMINI.md in /home/user/holo? [y/N]
+```
+
+Answer `y` to write the files, as `holo agent init` does. The commit offer
+that follows then lists them. Press Enter to leave the files as they are.
+Without a terminal, holo asks nothing and notes the command
+`holo agent init` instead. Either way, holo remembers the repository and
+does not offer again. It keeps the list in
+`$XDG_STATE_HOME/holo/agent-guidance-offered` when `XDG_STATE_HOME` is an
+absolute path, and otherwise in `~/.local/state/holo/agent-guidance-offered`. To get the offer again, remove the repository's line
+from that file. See [Coding agents](agents.md) for what holo writes.
+
+### Make live changes on a branch
+
+holo reads and writes the stack folders that `holo stack ls` shows. Make a
+change that you want to deploy on a branch in that checkout, not in a git
+worktree or another clone: holo never sees those. After the merge, switch
+back to the default branch and pull.
+
+If you run `holo docker new`, `override`, `config`, `up` or `down` inside a
+git worktree of that repository, holo warns:
+
+```text
+! /home/user/holo-feature is another checkout of the repository of stack `apps`; holo acts only on registered stacks, in /home/user/holo
+```
+
+holo still acts on the folder that the warning names. Move the change to a
+branch in that folder.
+
 ## If something goes wrong
 
 - If you press Ctrl-C during `holo docker up`, `down` or `config`, holo

@@ -6639,3 +6639,274 @@ fn agent_lists_the_topics_for_an_unknown_one() {
             "stacks, services, overrides, routes, env, backup, update",
         ));
 }
+
+/// A fixture whose stack is a git repository, or `None` without `git`.
+fn guidance_fixture() -> Option<Fixture> {
+    let fx = Fixture::new();
+    init_stack_git(&fx).then_some(fx)
+}
+
+const GUIDANCE_START: &str = "<!-- holo-agent-guidance version=";
+const GUIDANCE_END: &str = "<!-- /holo-agent-guidance -->\n";
+
+#[test]
+fn agent_init_writes_the_guidance_into_the_stack_repository_once() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains(format!(
+            "created {}",
+            fx.path("stack/AGENTS.md").display()
+        )));
+    let agents = fx.read("stack/AGENTS.md");
+    assert!(agents.starts_with(GUIDANCE_START), "{agents}");
+    assert!(agents.ends_with(GUIDANCE_END), "{agents}");
+    assert!(agents.contains("`holo stack ls`"), "{agents}");
+    assert_eq!(fx.read("stack/CLAUDE.md"), "@AGENTS.md\n");
+    assert_eq!(fx.read("stack/GEMINI.md"), "@./AGENTS.md\n");
+
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "agent guidance in {} is up to date",
+            fx.path("stack").display()
+        )));
+    assert_eq!(fx.read("stack/AGENTS.md"), agents);
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn agent_init_appends_to_existing_files_and_keeps_their_text() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.write("stack/AGENTS.md", "# Stacks\n\nAsk before deploys.");
+    fx.write("stack/CLAUDE.md", "# Claude\n  @AGENTS.md\n");
+    fx.write("stack/GEMINI.md", "# Gemini\n");
+    fx.holo().args(["agent", "init"]).assert().success();
+    let agents = fx.read("stack/AGENTS.md");
+    assert!(
+        agents.starts_with(&format!(
+            "# Stacks\n\nAsk before deploys.\n\n{GUIDANCE_START}"
+        )),
+        "{agents}"
+    );
+    assert_eq!(fx.read("stack/CLAUDE.md"), "# Claude\n  @AGENTS.md\n");
+    assert_eq!(fx.read("stack/GEMINI.md"), "# Gemini\n\n@./AGENTS.md\n");
+}
+
+#[test]
+fn agent_init_replaces_an_older_block_only() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.write(
+        "stack/AGENTS.md",
+        "Before\n<!-- holo-agent-guidance version=0 -->\nold\n<!-- /holo-agent-guidance -->\nAfter\n",
+    );
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("updated holo's agent guidance in"));
+    let agents = fx.read("stack/AGENTS.md");
+    assert!(
+        agents.starts_with(&format!("Before\n{GUIDANCE_START}")),
+        "{agents}"
+    );
+    assert!(
+        agents.ends_with(&format!("{GUIDANCE_END}After\n")),
+        "{agents}"
+    );
+    assert!(!agents.contains("\nold\n"), "{agents}");
+
+    let newer = "<!-- holo-agent-guidance version=999 -->\nnewer\n<!-- /holo-agent-guidance -->\n";
+    fx.write("stack/AGENTS.md", newer);
+    fx.holo().args(["agent", "init"]).assert().success();
+    assert_eq!(fx.read("stack/AGENTS.md"), newer);
+}
+
+#[test]
+fn agent_init_leaves_a_linked_claude_md() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    std::os::unix::fs::symlink("AGENTS.md", fx.path("stack/CLAUDE.md")).unwrap();
+    fx.holo().args(["agent", "init"]).assert().success();
+    assert!(
+        fx.path("stack/CLAUDE.md")
+            .symlink_metadata()
+            .unwrap()
+            .is_symlink()
+    );
+    let agents = fx.read("stack/AGENTS.md");
+    assert_eq!(agents.matches(GUIDANCE_START).count(), 1, "{agents}");
+}
+
+#[test]
+fn agent_init_refuses_a_linked_agents_md() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.write("stack/notes.md", "# Notes\n");
+    std::os::unix::fs::symlink("notes.md", fx.path("stack/AGENTS.md")).unwrap();
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "{} is a link, which holo never writes through",
+            fx.path("stack/AGENTS.md").display()
+        )));
+    assert_eq!(fx.read("stack/notes.md"), "# Notes\n");
+    assert!(!fx.path("stack/CLAUDE.md").exists());
+    assert!(!fx.path("stack/GEMINI.md").exists());
+}
+
+#[test]
+fn agent_init_refuses_a_malformed_block() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    let malformed = "<!-- holo-agent-guidance version=1 -->\nno end\n";
+    fx.write("stack/AGENTS.md", malformed);
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "has a start line without an end line; fix or remove holo's guidance block",
+        ));
+    assert_eq!(fx.read("stack/AGENTS.md"), malformed);
+    assert!(!fx.path("stack/CLAUDE.md").exists());
+}
+
+#[test]
+fn agent_init_notes_a_stack_without_a_guidance_folder() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["agent", "init"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "stack `stack` has no folder for the agent guidance",
+        ));
+    assert!(!fx.path("stack/AGENTS.md").exists());
+}
+
+#[test]
+fn docker_up_notes_the_guidance_offer_once_without_a_terminal() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    let note = format!(
+        "run `holo agent init` to add holo's guidance for coding agents to {}",
+        fx.path("stack").display()
+    );
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(&note))
+        .stderr(predicate::str::contains("[y/N]").not());
+    assert!(!fx.path("stack/AGENTS.md").exists());
+    assert_eq!(
+        fx.read("state/holo/agent-guidance-offered"),
+        format!("{}\n", fx.path("stack").display())
+    );
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(&note).not());
+}
+
+#[test]
+fn docker_up_makes_no_guidance_offer_when_quiet() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["-q", "docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo agent init").not());
+    assert!(!fx.path("state/holo/agent-guidance-offered").exists());
+}
+
+#[test]
+fn docker_down_makes_no_guidance_offer_once_agents_md_has_a_block() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.holo().args(["agent", "init"]).assert().success();
+    // The commit offer that follows counts the three new agent files.
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo agent init").not())
+        .stderr(predicate::str::contains(format!(
+            "3 changed files in {}",
+            fx.path("stack").display()
+        )));
+    assert!(!fx.path("state/holo/agent-guidance-offered").exists());
+}
+
+#[test]
+fn docker_commands_warn_in_another_worktree_of_a_stack_repository() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    let feature = fx.path("feature");
+    git_output(&fx, &["worktree", "add", "-q", feature.to_str().unwrap()]);
+    let warning = format!(
+        "{} is another checkout of the repository of stack `stack`; holo acts only on registered stacks, in {}",
+        feature.canonicalize().unwrap().display(),
+        fx.path("stack").canonicalize().unwrap().display()
+    );
+    for args in [
+        &["docker", "config"][..],
+        &["docker", "up"],
+        &["docker", "down"],
+    ] {
+        fx.holo()
+            .envs(GIT_TEST_ENV)
+            .current_dir(&feature)
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(&warning));
+    }
+
+    let unrelated = fx.path("unrelated");
+    fs::create_dir_all(&unrelated).unwrap();
+    git_output(&fx, &["init", "-q", unrelated.to_str().unwrap()]);
+    for dir in [fx.path("stack"), unrelated, fx.path("elsewhere")] {
+        fx.holo()
+            .envs(GIT_TEST_ENV)
+            .current_dir(&dir)
+            .args(["docker", "config"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("another checkout").not());
+    }
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .current_dir(&feature)
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("another checkout").not());
+}

@@ -1,5 +1,5 @@
 //! `holo update`: holo first, then every managed plugin in name order, then
-//! the managed template files.
+//! the managed template files, then holo's guidance blocks in `AGENTS.md`.
 
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{BackupLock, Config};
+use holo_docker::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
 use tracing::{debug, error, warn};
@@ -59,8 +60,8 @@ fn decide(release: &Release, installed: Version) -> Outcome {
 }
 
 /// Runs `holo update`, or `holo update --check` when `check`. `force`
-/// rewrites edited template files. Returns 1 when any plugin or template
-/// file failed.
+/// rewrites edited template files. Returns 1 when any plugin, template
+/// file or agent guidance file failed.
 pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> Result<ExitCode> {
     // The lock closes on exec. The new binary takes it again before resuming.
     let _lock = (!check)
@@ -73,9 +74,11 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
     let mut rows = vec![holo_step(&client, installed, check)?];
     let plugins_failed = update_plugins(&client, check, &mut rows)?;
     let templates = update_templates(config, check, force);
-    let failed = plugins_failed || templates.failed;
+    let guidance = guidance::refresh(config, check);
+    let failed = plugins_failed || templates.failed || guidance.failed;
     if check {
         rows.extend(template_rows(&templates));
+        rows.extend(guidance_rows(&guidance));
         crate::print_table(&rows)?;
     }
     Ok(if failed {
@@ -196,6 +199,22 @@ fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> +
         match &service.current {
             Some((template, version)) => vec![id, format!("{template} {version}"), status],
             None => vec![id, "failed".to_owned()],
+        }
+    })
+}
+
+/// The `--check` rows of the guidance blocks.
+fn guidance_rows(report: &GuidanceReport) -> impl Iterator<Item = Vec<String>> + '_ {
+    report.files.iter().map(|file| {
+        let path = file.path.display().to_string();
+        let status = match file.status {
+            GuidanceStatus::UpToDate | GuidanceStatus::Updated => "up to date".to_owned(),
+            GuidanceStatus::Update(to) => format!("-> {to}"),
+            GuidanceStatus::Failed => return vec![path, "failed".to_owned()],
+        };
+        match file.version {
+            Some(version) => vec![path, format!("guidance {version}"), status],
+            None => vec![path, "failed".to_owned()],
         }
     })
 }

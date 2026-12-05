@@ -38,7 +38,12 @@ Cargo workspace; run commands from the repository root.
   runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
   for those three CLI commands and stops their child process groups,
   `git.rs` offers to commit and push repository changes after a successful
-  `up` or `down`,
+  `up` or `down`, `guidance.rs` writes holo's guidance for coding agents
+  (the versioned block of `guidance.md` in `AGENTS.md`, and the import
+  lines in `CLAUDE.md` and `GEMINI.md`) for `holo agent init`, offers it
+  once after `up` or `down`, and refreshes it for `holo update`,
+  `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
+  runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
@@ -79,7 +84,9 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-agent`: `holo agent`, the instructions for coding agents.
   `topics/` holds the overview and each topic as Markdown, built into the
   binary. A test in `crates/holo/src/main.rs` parses every `holo …` command
-  in them. Update a topic in the same branch as the behaviour it describes.
+  in them and in the guidance block. Update a topic in the same branch as
+  the behaviour it describes. `holo agent init` calls `holo-docker`'s
+  `guidance.rs`.
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
@@ -119,8 +126,8 @@ Cargo workspace; run commands from the repository root.
   `compose-generation`, `stack-deployment`, `service-management`,
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
-  `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status` and
-  `agent-guide`.
+  `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`,
+  `agent-guide` and `agent-guidance-files`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.
@@ -182,6 +189,10 @@ file in `crates/holo-docker/src/templates/` must raise that template's
 `template_versions_match_their_text`, or existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
+In the same way, any change to `crates/holo-docker/src/guidance.md` must
+raise `guidance::VERSION` and update the hash pinned in
+`guidance_version_matches_its_text`, or `holo update` never refreshes the
+block in existing repositories.
 A change of the Dockflare template's image must also recheck, against that
 version's source, how Dockflare creates, overwrites and deletes its `CNAME` and when it
 reconciles, which `dns.rs` relies on for a switch between Caddy and the
