@@ -6863,3 +6863,50 @@ fn docker_down_makes_no_guidance_offer_once_agents_md_has_a_block() {
         )));
     assert!(!fx.path("state/holo/agent-guidance-offered").exists());
 }
+
+#[test]
+fn docker_commands_warn_in_another_worktree_of_a_stack_repository() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    let feature = fx.path("feature");
+    git_output(&fx, &["worktree", "add", "-q", feature.to_str().unwrap()]);
+    let warning = format!(
+        "{} is another checkout of the repository of stack `stack`; holo acts only on registered stacks, in {}",
+        feature.canonicalize().unwrap().display(),
+        fx.path("stack").canonicalize().unwrap().display()
+    );
+    for args in [
+        &["docker", "config"][..],
+        &["docker", "up"],
+        &["docker", "down"],
+    ] {
+        fx.holo()
+            .envs(GIT_TEST_ENV)
+            .current_dir(&feature)
+            .args(args)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(&warning));
+    }
+
+    let unrelated = fx.path("unrelated");
+    fs::create_dir_all(&unrelated).unwrap();
+    git_output(&fx, &["init", "-q", unrelated.to_str().unwrap()]);
+    for dir in [fx.path("stack"), unrelated, fx.path("elsewhere")] {
+        fx.holo()
+            .envs(GIT_TEST_ENV)
+            .current_dir(&dir)
+            .args(["docker", "config"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("another checkout").not());
+    }
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .current_dir(&feature)
+        .args(["docker", "ls"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("another checkout").not());
+}

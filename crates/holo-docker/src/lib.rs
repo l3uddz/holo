@@ -9,6 +9,7 @@
 //! on the command line, or on every one; they never read the current folder.
 
 mod address;
+mod checkout;
 mod compose;
 mod conventions;
 mod deploy;
@@ -174,6 +175,9 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 /// `docker` command fails.
 pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
     let mut config = config;
+    if acts_on_stack_files(&args.command) {
+        checkout::warn_if_other_checkout(config.stacks());
+    }
     match &args.command {
         DockerCommand::Enable { service } => set_enabled(&config, service, true),
         DockerCommand::Disable { service } => set_enabled(&config, service, false),
@@ -217,6 +221,19 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
         }),
         DockerCommand::Ls { stacks } => list(&target::select(&config, stacks, Order::InfraFirst)?),
     }
+}
+
+/// Whether a command reads or writes stack files, so a run from another
+/// checkout of their repository gets a warning.
+const fn acts_on_stack_files(command: &DockerCommand) -> bool {
+    matches!(
+        command,
+        DockerCommand::New { .. }
+            | DockerCommand::Override { .. }
+            | DockerCommand::Config { .. }
+            | DockerCommand::Up { .. }
+            | DockerCommand::Down { .. }
+    )
 }
 
 fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> Result<()> {

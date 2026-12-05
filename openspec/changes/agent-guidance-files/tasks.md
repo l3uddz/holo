@@ -19,7 +19,7 @@
 
 ## 4. Checkout warning
 
-- [ ] 4.1 Add `crates/holo-docker/src/checkout.rs` and call it for `holo docker new`, `override`, `config`, `up` and `down`. Verify with end-to-end tests in `cli.rs` that make a repository with a registered stack and a `git worktree add` checkout: a warning from the worktree, none from the registered checkout, none from an unrelated repository or outside git. Update the AGENTS.md crate map. Commit: `feat(docker): warn when holo runs in another checkout of a stack`
+- [x] 4.1 Add `crates/holo-docker/src/checkout.rs` and call it for `holo docker new`, `override`, `config`, `up` and `down`. Verify with end-to-end tests in `cli.rs` that make a repository with a registered stack and a `git worktree add` checkout: a warning from the worktree, none from the registered checkout, none from an unrelated repository or outside git. Update the AGENTS.md crate map. Commit: `feat(docker): warn when holo runs in another checkout of a stack`
 - [ ] 4.2 Note the warning in `docs/deploy.md` and in "If something goes wrong" of `docs/agents.md`. Verify with `mise run links`. Commit: `docs(deploy): explain the other-checkout warning`
 
 ## 5. Caddy certificate note

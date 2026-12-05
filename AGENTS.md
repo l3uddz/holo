@@ -42,6 +42,8 @@ Cargo workspace; run commands from the repository root.
   (the versioned block of `guidance.md` in `AGENTS.md`, and the import
   lines in `CLAUDE.md` and `GEMINI.md`) for `holo agent init`, offers it
   once after `up` or `down`, and refreshes it for `holo update`,
+  `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
+  runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
   atomically and safely replaces the user's files in a service directory
   (no links followed, owner, mode and ACL kept), `overrides.rs` is
