@@ -301,8 +301,9 @@ and add only the files you want to keep. Never add an env file or holo's
 ### Guidance for coding agents
 
 Before the commit offer, holo offers once to add its guidance for coding
-agents to the repository. It makes this offer only when the repository's
-`AGENTS.md` has no guidance block yet. If you run the command in a
+agents to the repository. For a stack outside git, holo uses `stacks_dir`
+when the stack is inside it. It makes this offer only when that folder's
+`AGENTS.md` has no guidance block yet and is not a link. If you run the command in a
 terminal, holo asks:
 
 ```text

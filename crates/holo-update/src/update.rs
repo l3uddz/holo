@@ -1,5 +1,5 @@
 //! `holo update`: holo first, then every managed plugin in name order, then
-//! the managed template files.
+//! the managed template files, then holo's guidance blocks in `AGENTS.md`.
 
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
