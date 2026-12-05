@@ -286,7 +286,7 @@ After `holo update` replaces holo's own binary, it SHALL replace its process wit
 
 ### Requirement: Check guidance blocks
 
-In `holo update --check`, after the template rows, each `AGENTS.md` of a guidance folder that has a guidance block SHALL have a row: the path of the file, `guidance <version>`, and then `-> <version>` or `up to date`. A file that holo could not check SHALL be `<path>  failed`, and `--check` SHALL then exit with 1. `--check` SHALL change no file.
+In `holo update --check`, after the template rows, each `AGENTS.md` of a guidance folder that has a guidance block SHALL have a row: the path of the file, `guidance <version>`, and then `-> <version>` or `up to date`. A file that holo could not check SHALL be `<path>  failed`, and `--check` SHALL then exit with 1. An `AGENTS.md` link whose target is missing, is not a regular file or cannot be read SHALL have no row, as it has nothing to refresh. `--check` SHALL change no file.
 
 #### Scenario: Older block in a check
 

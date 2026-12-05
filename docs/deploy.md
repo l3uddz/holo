@@ -315,8 +315,8 @@ that follows then lists them. Press Enter to leave the files as they are.
 Without a terminal, holo asks nothing and notes the command
 `holo agent init` instead. Either way, holo remembers the repository and
 does not offer again. It keeps the list in
-`~/.local/state/holo/agent-guidance-offered`, or under `XDG_STATE_HOME`
-when that is set. To get the offer again, remove the repository's line
+`$XDG_STATE_HOME/holo/agent-guidance-offered` when `XDG_STATE_HOME` is an
+absolute path, and otherwise in `~/.local/state/holo/agent-guidance-offered`. To get the offer again, remove the repository's line
 from that file. See [Coding agents](agents.md) for what holo writes.
 
 ### Make live changes on a branch
