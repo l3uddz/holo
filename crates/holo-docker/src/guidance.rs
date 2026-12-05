@@ -652,20 +652,13 @@ fn with_block(text: &str, range: Option<Range<usize>>) -> String {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
 
     use tempfile::TempDir;
 
     use super::*;
 
     fn git_init(dir: &Path) {
-        let status = Command::new("git")
-            .args(["init", "-q"])
-            .arg(dir)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .status()
-            .unwrap();
+        let status = crate::git::git(dir).args(["init", "-q"]).status().unwrap();
         assert!(status.success());
     }
 

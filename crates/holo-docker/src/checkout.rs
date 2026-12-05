@@ -57,19 +57,14 @@ fn work_tree(dir: &Path) -> Option<WorkTree> {
 #[cfg(test)]
 mod tests {
     use std::fs;
-    use std::process::Command;
 
     use tempfile::TempDir;
 
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) {
-        let status = Command::new("git")
-            .arg("-C")
-            .arg(dir)
+        let status = crate::git::git(dir)
             .args(args)
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_AUTHOR_NAME", "Example")
             .env("GIT_AUTHOR_EMAIL", "git@example.com")
             .env("GIT_COMMITTER_NAME", "Example")
