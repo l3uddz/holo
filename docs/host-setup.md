@@ -314,6 +314,10 @@ with the `fq` queue, which spaces out the packets that BBR sends. Both
 come with the Debian and Ubuntu kernels. Turn them on for every host,
 before you create any containers.
 
+BBR applies to TCP. A client that uses HTTP/3 talks to Caddy over QUIC,
+which runs over UDP and has its own congestion control in Caddy, so this
+setting does not change it.
+
 Load the BBR module now and at each boot, and make BBR and `fq` the
 defaults:
 
@@ -328,11 +332,23 @@ sudo sysctl --system
 ```
 
 `net.core.default_qdisc` applies only to network interfaces that start
-after it is set. At the next boot, the host's interfaces get `fq`. To give
-the interface of the default route `fq` now, without a restart:
+after it is set. At the next boot, the host's network cards get `fq`.
+Virtual interfaces, such as the ones that Docker makes for containers,
+keep `noqueue`. On those, TCP spaces out BBR's packets itself.
+
+To give the interface of the default route `fq` now, without a restart,
+first show its queue:
 
 ```sh
 iface=$(ip -o route show default | awk '{print $5; exit}')
+tc qdisc show dev "$iface"
+```
+
+If it shows a queue that you set up yourself, such as `htb`, skip the next
+command and keep your setup: replacing the queue removes its classes and
+filters. Otherwise, replace it:
+
+```sh
 sudo tc qdisc replace dev "$iface" root fq
 ```
 
@@ -350,19 +366,22 @@ starts the container, and the new namespace takes the host's setting.
 Caddy accepts direct-route connections inside its own container, so
 Caddy's namespace decides how fast it sends to clients. Containers that
 Docker creates or starts after the change use BBR. The templates need no
-setting for it.
+setting for it. A container with `network_mode: host` shares the host's
+namespace, so its new connections use BBR at once.
 
 On a host that already ran containers before the change, those containers
-keep cubic until they start again. Restart them, or restart the host. For example, restart Caddy:
+keep cubic until they start again. Restart them, or restart the host. For
+example, restart Caddy:
 
 ```sh
 docker restart caddy
 ```
 
-Then check the setting inside it:
+Then check the setting in Caddy's namespace. The Caddy image holds only
+the `caddy` program, so read it from the host:
 
 ```sh
-docker exec caddy cat /proc/sys/net/ipv4/tcp_congestion_control
+sudo nsenter -t "$(docker inspect -f '{{.State.Pid}}' caddy)" -n cat /proc/sys/net/ipv4/tcp_congestion_control
 ```
 
 It shows `bbr`. A restart closes the open connections of that container,

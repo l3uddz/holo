@@ -32,7 +32,7 @@ Caddy sends to each client with the host's TCP congestion control. Before
 you start, turn on BBR as
 [Use BBR congestion control](host-setup.md#use-bbr-congestion-control)
 describes. Then clients on lossy links, such as satellite or mobile
-connections, still get streams at full speed.
+connections, get TCP streams faster.
 
 1. Allow TCP 80, TCP 443, and UDP 443 to the host, in its firewall and in
    any port forwarding. Docker opens published ports past `ufw` and
@@ -273,4 +273,4 @@ services, a token without DNS permissions logs only at `debug`.
   on a satellite or mobile link, Caddy sends too slowly on their lossy
   path. Check that the host and Caddy use BBR, as
   [Use BBR congestion control](host-setup.md#use-bbr-congestion-control)
-  describes.
+  describes. BBR helps only streams over TCP, not over HTTP/3.
