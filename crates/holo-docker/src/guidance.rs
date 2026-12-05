@@ -21,7 +21,7 @@ use crate::files::{Dir, Entry, Version};
 /// The text inside the block. A change raises [`VERSION`].
 const TEXT: &str = include_str!("guidance.md");
 
-/// The version of [`TEXT`]. `holo update` replaces an older block.
+/// The version of the guidance text. `holo update` replaces an older block.
 pub const VERSION: u32 = 1;
 
 /// The file that holds the block.

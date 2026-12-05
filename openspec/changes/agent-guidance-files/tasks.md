@@ -28,7 +28,7 @@
 
 ## 6. Integration
 
-- [ ] 6.1 Run `mise run ci` and fix every finding. Verify it exits with 0.
+- [x] 6.1 Run `mise run ci` and fix every finding. Verify it exits with 0.
 
 ## Workflow follow-up
 
