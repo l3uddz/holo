@@ -2,7 +2,9 @@
 //! repository: a versioned block in `AGENTS.md` that `holo agent init`
 //! writes and `holo update` refreshes.
 
+use std::collections::BTreeSet;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 /// The text inside the block. A change raises [`VERSION`].
 const TEXT: &str = include_str!("guidance.md");
@@ -20,6 +22,37 @@ const END: &str = "<!-- /holo-agent-guidance -->";
 #[must_use]
 pub fn text() -> &'static str {
     TEXT
+}
+
+/// The guidance folders of some stacks, and the stacks that have none.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Folders {
+    found: BTreeSet<PathBuf>,
+    without: Vec<String>,
+}
+
+/// The guidance folder of each stack: the top of the git work tree that
+/// holds it, else `stacks_dir` when the stack is inside it. Never the
+/// current folder.
+fn folders<'a>(
+    stacks: impl IntoIterator<Item = (&'a String, &'a PathBuf)>,
+    stacks_dir: Option<&Path>,
+) -> Folders {
+    let mut folders = Folders::default();
+    for (name, root) in stacks {
+        let folder = crate::git::top(root).or_else(|| {
+            stacks_dir
+                .filter(|dir| root.starts_with(dir))
+                .map(Path::to_owned)
+        });
+        match folder {
+            Some(folder) => {
+                folders.found.insert(folder);
+            }
+            None => folders.without.push(name.clone()),
+        }
+    }
+    folders
 }
 
 /// What [`find`] found in the text of an `AGENTS.md`.
@@ -110,7 +143,57 @@ fn with_block(text: &str, range: Option<Range<usize>>) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
     use super::*;
+
+    fn git_init(dir: &Path) {
+        let status = Command::new("git")
+            .args(["init", "-q"])
+            .arg(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    fn stacks(roots: &[(&str, PathBuf)]) -> Vec<(String, PathBuf)> {
+        roots
+            .iter()
+            .map(|(name, root)| ((*name).to_owned(), root.clone()))
+            .collect()
+    }
+
+    #[test]
+    fn stacks_in_one_repository_share_its_top() {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path().canonicalize().unwrap().join("stacks");
+        for stack in ["apps", "media"] {
+            fs::create_dir_all(repo.join(stack)).unwrap();
+        }
+        git_init(&repo);
+        let stacks = stacks(&[("apps", repo.join("apps")), ("media", repo.join("media"))]);
+        let found = folders(stacks.iter().map(|(n, r)| (n, r)), None);
+        assert_eq!(found.found, BTreeSet::from([repo]));
+        assert!(found.without.is_empty());
+    }
+
+    #[test]
+    fn a_stack_outside_git_uses_stacks_dir_only_when_inside_it() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = home.join("holo");
+        fs::create_dir_all(dir.join("web")).unwrap();
+        fs::create_dir_all(home.join("other/api")).unwrap();
+        let stacks = stacks(&[("web", dir.join("web")), ("api", home.join("other/api"))]);
+        let found = folders(stacks.iter().map(|(n, r)| (n, r)), Some(&dir));
+        assert_eq!(found.found, BTreeSet::from([dir]));
+        assert_eq!(found.without, ["api"]);
+    }
 
     #[test]
     fn guidance_version_matches_its_text() {

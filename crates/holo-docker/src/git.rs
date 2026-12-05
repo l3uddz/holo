@@ -38,7 +38,7 @@ pub(crate) fn offer(stacks: &[(String, PathBuf)], action: Action) {
 
 /// Whether holo offers at the log `level`. With `-q` it shows only
 /// warnings and errors, so it could not show the files it asks about.
-fn offers_at(level: LevelFilter) -> bool {
+pub(crate) fn offers_at(level: LevelFilter) -> bool {
     level >= LevelFilter::INFO
 }
 
@@ -62,24 +62,28 @@ struct Repository<'a> {
 fn repositories(stacks: &[(String, PathBuf)]) -> Vec<Repository<'_>> {
     let mut repos: Vec<Repository<'_>> = Vec::new();
     for (name, root) in stacks {
-        let Ok(top) = read_git(root, &["rev-parse", "--show-toplevel"]) else {
+        let Some(top) = top(root) else {
             debug!(
                 "skipping git in {}: git or a work tree is unavailable",
                 root.display()
             );
             continue;
         };
-        let top = Path::new(OsStr::from_bytes(without_newline(&top)));
         if let Some(repo) = repos.iter_mut().find(|repo| repo.top == top) {
             repo.scope = "stacks";
         } else {
-            repos.push(Repository {
-                top: top.to_owned(),
-                scope: name,
-            });
+            repos.push(Repository { top, scope: name });
         }
     }
     repos
+}
+
+/// The top folder of the git work tree that holds `root`, or `None` when
+/// git or a work tree is unavailable. Variables such as `GIT_DIR` that name
+/// another repository are ignored.
+pub(crate) fn top(root: &Path) -> Option<PathBuf> {
+    let top = read_git(root, &["rev-parse", "--show-toplevel"]).ok()?;
+    Some(PathBuf::from(OsStr::from_bytes(without_newline(&top))))
 }
 
 impl Repository<'_> {
@@ -317,7 +321,7 @@ fn confirm_env_files(changes: &mut BTreeMap<&Path, Change>, ask: &mut impl FnMut
     }
 }
 
-fn ask(question: &str) -> bool {
+pub(crate) fn ask(question: &str) -> bool {
     {
         let mut stderr = io::stderr().lock();
         if write!(stderr, "{question} ")
@@ -336,7 +340,7 @@ fn is_yes(answer: &str) -> bool {
     answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
 
-fn shell_path(path: &Path) -> String {
+pub(crate) fn shell_path(path: &Path) -> String {
     let path = path.to_string_lossy();
     if path
         .bytes()
@@ -361,7 +365,7 @@ const REPOSITORY_VARIABLES: [&str; 8] = [
     "GIT_PREFIX",
 ];
 
-fn git(root: &Path) -> Command {
+pub(crate) fn git(root: &Path) -> Command {
     let mut command = Command::new("git");
     command.arg("-C").arg(root);
     for variable in REPOSITORY_VARIABLES {
@@ -374,7 +378,7 @@ fn git(root: &Path) -> Command {
     command
 }
 
-fn read_git(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
+pub(crate) fn read_git(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
     let output = git(root)
         .args(args)
         .stdin(Stdio::null())
@@ -388,7 +392,7 @@ fn read_git(root: &Path, args: &[impl AsRef<OsStr>]) -> Result<Vec<u8>> {
     Ok(output.stdout)
 }
 
-fn without_newline(bytes: &[u8]) -> &[u8] {
+pub(crate) fn without_newline(bytes: &[u8]) -> &[u8] {
     bytes.strip_suffix(b"\n").unwrap_or(bytes)
 }
 
