@@ -5,18 +5,18 @@
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, IsTerminal as _};
+use std::io::{self, IsTerminal as _, Write as _};
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, warn};
 
-use crate::files::{Dir, Entry, Version};
+use crate::files::{Dir, Entry, FILE_LIMIT, Version};
 
 /// The text inside the block. A change raises [`VERSION`].
 const TEXT: &str = include_str!("guidance.md");
@@ -260,11 +260,18 @@ fn offer_folder(folder: &Path, ask: Option<&mut impl FnMut(&str) -> bool>) {
     }
 }
 
-/// Whether the `AGENTS.md` of `folder` is missing or has no block. A file
-/// holo cannot read counts as having one, so holo makes no offer for it.
+/// Whether the `AGENTS.md` of `folder` is missing or has no block. A link,
+/// which `holo agent init` refuses, and a file holo cannot read count as
+/// having one, so holo makes no offer for them.
 fn lacks_block(folder: &Path) -> bool {
-    match fs::read(folder.join(AGENTS)) {
-        Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(|text| find(text) == Found::Absent),
+    let path = folder.join(AGENTS);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() && meta.len() <= FILE_LIMIT => {
+            fs::read(&path).is_ok_and(|bytes| {
+                std::str::from_utf8(&bytes).is_ok_and(|text| find(text) == Found::Absent)
+            })
+        }
+        Ok(_) => false,
         Err(err) => err.kind() == io::ErrorKind::NotFound,
     }
 }
@@ -328,11 +335,29 @@ impl Record {
         })
     }
 
+    /// Writes `bytes` to a new temporary file beside the record and renames
+    /// it over the record. The temporary file is created new, so it never
+    /// follows a link, and it is removed when the save fails.
     fn save(&self, bytes: &[u8]) -> Result<()> {
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
+        let dir = self.path.parent().context("the record has no folder")?;
+        fs::create_dir_all(dir)?;
+        let tmp = dir.join(format!(
+            ".agent-guidance-offered.{}.tmp",
+            std::process::id()
+        ));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .with_context(|| format!("failed to create {}", tmp.display()))?;
+        let saved = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| fs::rename(&tmp, &self.path));
+        if saved.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        crate::files::write_atomic(&self.path, bytes)
+        saved.with_context(|| format!("failed to replace {}", self.path.display()))
     }
 }
 
@@ -402,29 +427,36 @@ pub fn refresh(config: &Config, check: bool) -> GuidanceReport {
 /// Refreshes the block in the `AGENTS.md` of `folder`. `None` when there
 /// is no file or no block.
 fn refresh_file(folder: &Path, check: bool) -> Result<Option<(u32, GuidanceStatus)>> {
+    if !folder.exists() {
+        debug!(
+            "{} does not exist; no agent guidance to refresh",
+            folder.display()
+        );
+        return Ok(None);
+    }
     let dir = Dir::open_following(folder)?;
     let path = dir.path(AGENTS);
     if matches!(dir.entry(AGENTS)?, Entry::Link) {
-        return linked_status(&path);
+        return linked_status(&path, check);
     }
     let Some(old) = dir.read(AGENTS)? else {
         return Ok(None);
     };
-    let text = std::str::from_utf8(&old.bytes)
-        .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
+    let Ok(text) = std::str::from_utf8(&old.bytes) else {
+        ensure!(
+            !has_marker(&old.bytes),
+            "{} is not UTF-8 text",
+            path.display()
+        );
+        return Ok(None);
+    };
     let (version, range) = match find(text) {
         Found::Absent => return Ok(None),
         Found::Malformed(reason) => bail!(malformed(&path, reason)),
         Found::Block { version, range } => (version, range),
     };
     if version >= VERSION {
-        if !check {
-            note!(
-                "agent guidance in {}: version {version} is up to date",
-                path.display()
-            );
-        }
-        return Ok(Some((version, GuidanceStatus::UpToDate)));
+        return Ok(Some(up_to_date(&path, version, check)));
     }
     if check {
         return Ok(Some((version, GuidanceStatus::Update(VERSION))));
@@ -441,17 +473,41 @@ fn refresh_file(folder: &Path, check: bool) -> Result<Option<(u32, GuidanceStatu
     Ok(Some((version, GuidanceStatus::Updated)))
 }
 
+/// The status of a block at this holo's version or newer, with a note
+/// unless `check`.
+fn up_to_date(path: &Path, version: u32, check: bool) -> (u32, GuidanceStatus) {
+    if !check {
+        note!(
+            "agent guidance in {}: version {version} is up to date",
+            path.display()
+        );
+    }
+    (version, GuidanceStatus::UpToDate)
+}
+
+/// Whether `bytes` holds a marker of the block.
+fn has_marker(bytes: &[u8]) -> bool {
+    bytes
+        .windows(START.len())
+        .any(|window| window == START.as_bytes())
+        || bytes
+            .windows(END.len())
+            .any(|window| window == END.as_bytes())
+}
+
 /// The status of an `AGENTS.md` that is a link. holo never writes through
-/// it, so an older or malformed block is an error. A file without a block,
-/// or one it cannot read, is nothing to refresh.
-fn linked_status(path: &Path) -> Result<Option<(u32, GuidanceStatus)>> {
-    let Ok(text) = fs::read_to_string(path) else {
+/// it, so an older or malformed block is an error. A target that is not a
+/// regular file, is larger than holo reads, or has no block is nothing to
+/// refresh.
+fn linked_status(path: &Path, check: bool) -> Result<Option<(u32, GuidanceStatus)>> {
+    let readable = fs::metadata(path).is_ok_and(|meta| meta.is_file() && meta.len() <= FILE_LIMIT);
+    let Some(text) = readable.then(|| fs::read_to_string(path).ok()).flatten() else {
         return Ok(None);
     };
     match find(&text) {
         Found::Absent => Ok(None),
         Found::Block { version, .. } if version >= VERSION => {
-            Ok(Some((version, GuidanceStatus::UpToDate)))
+            Ok(Some(up_to_date(path, version, check)))
         }
         _ => bail!(
             "{} is a link, which holo never writes through",
@@ -535,7 +591,7 @@ impl Scan {
         if line == END {
             let (version, start) = self.open.take().ok_or("an end line without a start line")?;
             self.found = Some((version, start..bytes.end));
-        } else if line.starts_with(START) {
+        } else if is_start(line) {
             let version = start_version(line).ok_or("a start line holo cannot read")?;
             if self.open.is_some() || self.found.is_some() {
                 return Err("more than one block");
@@ -552,6 +608,14 @@ impl Scan {
             (None, None) => Found::Absent,
         }
     }
+}
+
+/// Whether `line` is meant as a start line: [`START`] followed by a space
+/// or the end of the line. Another comment that only shares the prefix,
+/// such as `<!-- holo-agent-guidance-notes -->`, is not one.
+fn is_start(line: &str) -> bool {
+    line.strip_prefix(START)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// The version of a start line `<!-- holo-agent-guidance version=<n> -->`.
@@ -701,6 +765,39 @@ mod tests {
     }
 
     #[test]
+    fn ignores_comments_that_only_share_the_prefix() {
+        let text = "<!-- holo-agent-guidance-notes -->\nNotes\n";
+        assert_eq!(find(text), Found::Absent);
+        let with = format!("{text}{}", block());
+        assert!(matches!(
+            find(&with),
+            Found::Block {
+                version: VERSION,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn finds_a_block_with_crlf_line_endings() {
+        let text = "Before\r\n<!-- holo-agent-guidance version=0 -->\r\nold\r\n<!-- /holo-agent-guidance -->\r\nAfter\r\n";
+        let Found::Block { version: 0, range } = find(text) else {
+            panic!("no block in {text:?}");
+        };
+        assert_eq!(
+            with_block(text, Some(range)),
+            format!("Before\r\n{}After\r\n", block())
+        );
+    }
+
+    #[test]
+    fn finds_markers_in_bytes() {
+        assert!(has_marker(b"\xff<!-- holo-agent-guidance version=1 -->"));
+        assert!(has_marker(b"\xff<!-- /holo-agent-guidance -->"));
+        assert!(!has_marker(b"\xff plain notes"));
+    }
+
+    #[test]
     fn appends_the_block_after_a_blank_line() {
         assert_eq!(with_block("", None), block());
         assert_eq!(
@@ -788,6 +885,20 @@ mod tests {
             self.tmp.path().join("state").join(RECORD)
         }
 
+        /// A file that the record must never write through, and the path
+        /// of the record's temporary file.
+        fn plant_victim(&self) -> (PathBuf, PathBuf) {
+            let state = self.record().parent().unwrap().to_owned();
+            fs::create_dir_all(&state).unwrap();
+            let victim = self.tmp.path().join("victim");
+            fs::write(&victim, "keep\n").unwrap();
+            let tmp = state.join(format!(
+                ".agent-guidance-offered.{}.tmp",
+                std::process::id()
+            ));
+            (victim, tmp)
+        }
+
         fn offer(&self, answer: Option<bool>) -> Vec<String> {
             let mut questions = Vec::new();
             let stacks = [("media".to_owned(), self.repo.join("media"))];
@@ -852,6 +963,42 @@ mod tests {
         fs::write(fx.repo.join(AGENTS), block()).unwrap();
         assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
         assert!(!fx.record().exists());
+    }
+
+    #[test]
+    fn no_offer_when_agents_md_is_a_link() {
+        let fx = OfferFixture::new();
+        fs::write(fx.repo.join("notes.md"), "# Notes\n").unwrap();
+        std::os::unix::fs::symlink("notes.md", fx.repo.join(AGENTS)).unwrap();
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert!(!fx.record().exists());
+        std::fs::remove_file(fx.repo.join(AGENTS)).unwrap();
+        std::os::unix::fs::symlink("missing.md", fx.repo.join(AGENTS)).unwrap();
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert!(!fx.record().exists());
+    }
+
+    #[test]
+    fn the_record_is_saved_without_following_a_link() {
+        let fx = OfferFixture::new();
+        let (victim, tmp) = fx.plant_victim();
+        std::os::unix::fs::symlink(&victim, &tmp).unwrap();
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(tmp.is_symlink());
+        assert!(!fx.record().exists());
+        assert!(!fx.repo.join(AGENTS).exists());
+    }
+
+    #[test]
+    fn the_record_replaces_a_link_instead_of_writing_through_it() {
+        let fx = OfferFixture::new();
+        let (victim, tmp) = fx.plant_victim();
+        std::os::unix::fs::symlink(&victim, fx.record()).unwrap();
+        assert_eq!(fx.offer(None), Vec::<String>::new());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(!fx.record().is_symlink());
+        assert!(!tmp.exists());
     }
 
     #[test]

@@ -1965,3 +1965,71 @@ fn check_lists_guidance_blocks() {
     let stdout = String::from_utf8(out.get_output().stdout.clone()).unwrap();
     assert!(!stdout.contains("AGENTS.md"), "{stdout}");
 }
+
+#[test]
+fn update_skips_a_missing_stacks_dir_outside_git() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let srv = fx.path("srv");
+    fs::create_dir_all(srv.join("media/web")).unwrap();
+    fs::write(srv.join("media/web/compose.yml"), "services: {}\n").unwrap();
+    fx.holo()
+        .args(["config", "set", "stacks_dir"])
+        .arg(&srv)
+        .assert()
+        .success();
+    fx.holo()
+        .args(["stack", "add"])
+        .arg(srv.join("media"))
+        .assert()
+        .success();
+    fs::remove_dir_all(&srv).unwrap();
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("agent guidance").not());
+    fx.holo().args(["update", "--check"]).assert().success();
+}
+
+#[test]
+fn update_leaves_a_non_utf8_agents_md_without_markers() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let Some(repo) = fx.guidance_repo("") else {
+        return;
+    };
+    let agents = repo.join("AGENTS.md");
+    fs::write(&agents, b"# Notes \xe9t\xe9\n").unwrap();
+    fx.holo().arg("update").assert().success();
+    fx.holo().args(["update", "--check"]).assert().success();
+    assert_eq!(fs::read(&agents).unwrap(), b"# Notes \xe9t\xe9\n");
+}
+
+#[test]
+fn update_never_writes_through_a_linked_agents_md() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let Some(repo) = fx.guidance_repo("") else {
+        return;
+    };
+    let agents = repo.join("AGENTS.md");
+    fs::remove_file(&agents).unwrap();
+    fs::write(repo.join("notes.md"), "# Mine\n").unwrap();
+    std::os::unix::fs::symlink("notes.md", &agents).unwrap();
+    fx.holo().arg("update").assert().success();
+
+    fs::write(repo.join("notes.md"), guidance_block(0)).unwrap();
+    fx.holo()
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "is a link, which holo never writes through",
+        ));
+    assert_eq!(
+        fs::read_to_string(repo.join("notes.md")).unwrap(),
+        guidance_block(0)
+    );
+    assert!(agents.is_symlink());
+}

@@ -32,6 +32,16 @@ holo SHALL write its guidance into `AGENTS.md` between a first line `<!-- holo-a
 - **WHEN** the user runs `holo agent init`
 - **THEN** `AGENTS.md` holds only the block, starting with `<!-- holo-agent-guidance version=` and ending with `<!-- /holo-agent-guidance -->`
 
+### Requirement: Guidance start line
+
+holo SHALL treat a line as a start line only when it is `<!-- holo-agent-guidance` followed by a space or the end of the line, so another comment that shares the prefix is not a marker.
+
+#### Scenario: Comment that shares the prefix
+
+- **GIVEN** an `AGENTS.md` with the line `<!-- holo-agent-guidance-notes -->` and no block
+- **WHEN** the user runs `holo agent init`
+- **THEN** holo keeps that line and appends the block
+
 ### Requirement: Guidance block content
 
 The block SHALL tell an agent to run `holo agent` before any change; that holo acts on the registered stack folders that `holo stack ls` shows, never on the current folder; to make changes on a branch in that checkout, not in a git worktree; to switch back to the default branch and pull after the merge; and to deploy only when the user asks.
@@ -97,13 +107,23 @@ holo SHALL write each agent file through a new temporary file in the same folder
 
 ### Requirement: One-time guidance offer
 
-After `holo docker up` or `holo docker down` succeeds, and before the offer to commit stack changes, holo SHALL check the guidance folder of each stack the command acted on, once per folder. It SHALL offer `holo agent init` for a folder only when the folder's `AGENTS.md` has no block and the folder is not in the record of offered folders. It SHALL then add the folder to the record, so it never offers twice. With `-q` it SHALL make no offer and record nothing.
+After `holo docker up` or `holo docker down` succeeds, and before the offer to commit stack changes, holo SHALL check the guidance folder of each stack the command acted on, once per folder. It SHALL offer `holo agent init` for a folder only when the folder's `AGENTS.md` is missing or is a regular file without a block, and the folder is not in the record of offered folders. It SHALL then add the folder to the record, so it never offers twice. With `-q` it SHALL make no offer and record nothing.
 
 #### Scenario: Guidance already there
 
 - **GIVEN** a guidance folder whose `AGENTS.md` has a block of any version
 - **WHEN** the user runs `holo docker down`
 - **THEN** holo makes no guidance offer
+
+### Requirement: No guidance offer for a link
+
+holo SHALL make no guidance offer, and record nothing, for a folder whose `AGENTS.md` is a link, is not a regular file, or cannot be read, because `holo agent init` refuses such a file.
+
+#### Scenario: AGENTS.md is a link at the offer
+
+- **GIVEN** a guidance folder whose `AGENTS.md` is a link
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo makes no guidance offer and records nothing
 
 #### Scenario: Decline once
 
@@ -133,7 +153,7 @@ Without a terminal, holo SHALL ask nothing, write no agent file, and note that `
 
 ### Requirement: Record of offered folders
 
-holo SHALL keep the offered folders, one absolute path per line, in `$XDG_STATE_HOME/holo/agent-guidance-offered`, or in `~/.local/state/holo/agent-guidance-offered` when `XDG_STATE_HOME` is unset, empty or not absolute. It SHALL create the folder when needed and save the file through a new temporary file. `holo agent init` SHALL neither read nor change the record.
+holo SHALL keep the offered folders, one absolute path per line, in `$XDG_STATE_HOME/holo/agent-guidance-offered`, or in `~/.local/state/holo/agent-guidance-offered` when `XDG_STATE_HOME` is unset, empty or not absolute. It SHALL create the folder when needed and save the file through a new temporary file that it creates, never through a link, and remove that file when the save fails. `holo agent init` SHALL neither read nor change the record.
 
 #### Scenario: Record in the state folder
 
@@ -166,3 +186,19 @@ After the template step, `holo update` SHALL replace each guidance block that is
 - **GIVEN** a guidance folder whose `AGENTS.md` has no block
 - **WHEN** the user runs `holo update`
 - **THEN** `AGENTS.md` is unchanged
+
+### Requirement: Nothing to refresh
+
+For `holo update`, a guidance folder that does not exist, an `AGENTS.md` that is not UTF-8 and holds no marker, and an `AGENTS.md` link whose target is not a regular file SHALL be nothing to refresh: holo SHALL change nothing and report no error for them.
+
+#### Scenario: Missing stacks_dir
+
+- **GIVEN** a stack outside git inside `stacks_dir`, and `stacks_dir` does not exist
+- **WHEN** the user runs `holo update`
+- **THEN** the guidance step changes nothing and does not make holo exit with 1
+
+#### Scenario: AGENTS.md that is not UTF-8
+
+- **GIVEN** a guidance folder whose `AGENTS.md` is not UTF-8 and holds no marker
+- **WHEN** the user runs `holo update`
+- **THEN** `AGENTS.md` is unchanged and the guidance step does not make holo exit with 1
