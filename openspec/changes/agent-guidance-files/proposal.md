@@ -78,6 +78,8 @@ note is needed.
   offer after `up` and `down` belongs to `agent-guidance-files`.)
 - `updates`: `holo update` refreshes older guidance blocks, and `--check`
   lists them.
+- `terminal-ui`: the command palette also lists a group that runs with
+  arguments of its own, so it shows both `agent` and `agent init`.
 
 ## Impact
 

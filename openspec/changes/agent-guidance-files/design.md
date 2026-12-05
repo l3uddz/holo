@@ -113,6 +113,12 @@ optional subcommand `Init`. `holo agent`, `holo agent <topic>...` and
 registered stack, because the guidance belongs to the repository, not to
 one stack. It returns exit code 1 when any folder failed.
 
+The TUI palette refused a command group with arguments of its own, which
+`holo agent` becomes. The palette now gives such a group its own entry next
+to its subcommands, so it shows `agent` with the topics and `agent init`.
+Alternative: a flag `holo agent --init`. Rejected: the subcommand reads
+better, and the palette change is a few lines.
+
 ### Refresh in `holo update`
 
 `guidance::refresh(config, check) -> GuidanceReport` runs after

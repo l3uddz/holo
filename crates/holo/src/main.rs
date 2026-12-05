@@ -139,9 +139,7 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
     let config = Config::load()?;
     let success = |()| ExitCode::SUCCESS;
     match command {
-        Command::Agent(args) => {
-            holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")).map(success)
-        }
+        Command::Agent(args) => holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::Helper(_) => Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config).map(success),

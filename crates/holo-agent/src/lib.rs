@@ -5,20 +5,32 @@
 //! secret: only the names of `holo env` variables.
 
 use std::io::{self, Write};
+use std::process::ExitCode;
 
 use anyhow::Result;
-use clap::{Args, ValueEnum};
+use clap::{Args, Subcommand, ValueEnum};
 use holo_config::Config;
 
 const OVERVIEW: &str = include_str!("../topics/overview.md");
 
 /// Arguments for `holo agent`.
 #[derive(Debug, Args)]
+#[command(args_conflicts_with_subcommands = true, disable_help_subcommand = true)]
 pub struct AgentArgs {
+    #[command(subcommand)]
+    command: Option<AgentCommand>,
     /// Topics to print; without one, print the overview, the rules and the
     /// facts of this host
     #[arg(value_enum)]
     topics: Vec<Topic>,
+}
+
+/// What `holo agent` does instead of printing.
+#[derive(Debug, Subcommand)]
+enum AgentCommand {
+    /// Write holo's guidance for coding agents into AGENTS.md, CLAUDE.md
+    /// and GEMINI.md of each stacks repository
+    Init,
 }
 
 /// A part of the instructions.
@@ -58,17 +70,28 @@ impl Topic {
 /// commands with the CLI of the binary.
 #[doc(hidden)]
 pub fn texts() -> impl Iterator<Item = &'static str> {
-    std::iter::once(OVERVIEW).chain(Topic::value_variants().iter().map(|topic| topic.text()))
+    [OVERVIEW, holo_docker::guidance::text()]
+        .into_iter()
+        .chain(Topic::value_variants().iter().map(|topic| topic.text()))
 }
 
 /// Runs `holo agent`: prints the overview and the facts of this host, or
-/// the topics given, on stdout.
+/// the topics given, on stdout. `holo agent init` writes the guidance for
+/// coding agents, and returns 1 when a folder failed.
 ///
 /// # Errors
 ///
 /// Fails when stdout cannot be written.
-pub fn run(args: &AgentArgs, config: &Config, version: &str) -> Result<()> {
-    write(args, config, version, &mut io::stdout().lock())
+pub fn run(args: &AgentArgs, config: &Config, version: &str) -> Result<ExitCode> {
+    if let Some(AgentCommand::Init) = args.command {
+        return Ok(if holo_docker::guidance::init(config) {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    write(args, config, version, &mut io::stdout().lock())?;
+    Ok(ExitCode::SUCCESS)
 }
 
 fn write(args: &AgentArgs, config: &Config, version: &str, out: &mut impl Write) -> Result<()> {
