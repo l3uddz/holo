@@ -24,7 +24,7 @@
 
 ## 5. Caddy certificate note
 
-- [ ] 5.1 Add to "If something goes wrong" in `docs/caddy.md`: right after a switch from the tunnel, the first certificate can fail for a few minutes while Let's Encrypt still has the tunnel's address cached; Caddy retries on its own. Verify with `mise run docs`. Commit: `docs(caddy): note the first certificate after a switch from the tunnel`
+- [x] 5.1 Add to "If something goes wrong" in `docs/caddy.md`: right after a switch from the tunnel, the first certificate can fail for a few minutes while Let's Encrypt still has the tunnel's address cached; Caddy retries on its own. Verify with `mise run docs`. Commit: `docs(caddy): note the first certificate after a switch from the tunnel`
 
 ## 6. Integration
 
