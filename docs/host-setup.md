@@ -332,12 +332,14 @@ sudo sysctl --system
 ```
 
 `net.core.default_qdisc` applies only to network interfaces that start
-after it is set. At the next boot, the host's network cards get `fq`.
-Virtual interfaces, such as the ones that Docker makes for containers,
-keep `noqueue`. On those, TCP spaces out BBR's packets itself.
+after it is set. A network card that starts before the setting, such as
+one that the initramfs starts, keeps its earlier queue. After the next
+boot, check the queue with the commands below. Virtual interfaces, such
+as the ones that Docker makes for containers, keep `noqueue`. On those,
+TCP spaces out BBR's packets itself.
 
-To give the interface of the default route `fq` now, without a restart,
-first show its queue:
+To give the interface of the default route `fq` now, or after a boot that
+left it without `fq`, first show its queue:
 
 ```sh
 iface=$(ip -o route show default | awk '{print $5; exit}')
@@ -351,6 +353,8 @@ filters. Otherwise, replace it:
 ```sh
 sudo tc qdisc replace dev "$iface" root fq
 ```
+
+This change lasts until the host restarts.
 
 Check the setting of the host:
 
