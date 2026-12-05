@@ -6800,3 +6800,66 @@ fn agent_init_notes_a_stack_without_a_guidance_folder() {
         ));
     assert!(!fx.path("stack/AGENTS.md").exists());
 }
+
+#[test]
+fn docker_up_notes_the_guidance_offer_once_without_a_terminal() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    let note = format!(
+        "run `holo agent init` to add holo's guidance for coding agents to {}",
+        fx.path("stack").display()
+    );
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(&note))
+        .stderr(predicate::str::contains("[y/N]").not());
+    assert!(!fx.path("stack/AGENTS.md").exists());
+    assert_eq!(
+        fx.read("state/holo/agent-guidance-offered"),
+        format!("{}\n", fx.path("stack").display())
+    );
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(&note).not());
+}
+
+#[test]
+fn docker_up_makes_no_guidance_offer_when_quiet() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["-q", "docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo agent init").not());
+    assert!(!fx.path("state/holo/agent-guidance-offered").exists());
+}
+
+#[test]
+fn docker_down_makes_no_guidance_offer_once_agents_md_has_a_block() {
+    let Some(fx) = guidance_fixture() else {
+        return;
+    };
+    fx.holo().args(["agent", "init"]).assert().success();
+    // The commit offer that follows counts the three new agent files.
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo agent init").not())
+        .stderr(predicate::str::contains(format!(
+            "3 changed files in {}",
+            fx.path("stack").display()
+        )));
+    assert!(!fx.path("state/holo/agent-guidance-offered").exists());
+}

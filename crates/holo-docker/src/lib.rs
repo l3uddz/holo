@@ -238,6 +238,7 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
             Ok(())
         })
     })?;
+    guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);
     Ok(())
 }

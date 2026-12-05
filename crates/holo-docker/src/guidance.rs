@@ -3,12 +3,17 @@
 //! writes and `holo update` refreshes.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::fs;
+use std::io::{self, IsTerminal as _};
 use std::ops::Range;
+use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
 use holo_log::{done, note};
+use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, warn};
 
 use crate::files::{Dir, Entry, Version};
@@ -23,6 +28,9 @@ pub const VERSION: u32 = 1;
 const AGENTS: &str = "AGENTS.md";
 /// The files that import [`AGENTS`], with the line that imports it.
 const IMPORTS: [(&str, &str); 2] = [("CLAUDE.md", "@AGENTS.md"), ("GEMINI.md", "@./AGENTS.md")];
+
+/// The record of offered folders, under the state folder.
+const RECORD: &str = "holo/agent-guidance-offered";
 
 /// The start of the block's first line, before the version.
 const START: &str = "<!-- holo-agent-guidance";
@@ -185,6 +193,150 @@ fn appended(text: &str, line: &str) -> String {
     }
     let newline = if text.ends_with('\n') { "" } else { "\n" };
     format!("{text}{newline}\n{line}\n")
+}
+
+/// Offers `holo agent init` once for each guidance folder of `stacks`
+/// whose `AGENTS.md` has no block, after `holo docker up` or `down`. It
+/// asks on a terminal and notes the command otherwise, and records the
+/// folder either way. Problems are warnings.
+pub(crate) fn offer(config: &Config, stacks: &[(String, PathBuf)]) {
+    if !crate::git::offers_at(LevelFilter::current()) {
+        return;
+    }
+    let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
+    let record = record_path(|name| std::env::var_os(name));
+    offer_with(config, stacks, record, terminal.then_some(crate::git::ask));
+}
+
+fn offer_with(
+    config: &Config,
+    stacks: &[(String, PathBuf)],
+    record: Option<PathBuf>,
+    mut ask: Option<impl FnMut(&str) -> bool>,
+) {
+    let pending = folders(
+        stacks.iter().map(|(name, root)| (name, root)),
+        config.stacks_dir().as_deref(),
+    )
+    .found
+    .into_iter()
+    .filter(|folder| lacks_block(folder))
+    .collect::<Vec<_>>();
+    if pending.is_empty() {
+        return;
+    }
+    let Some(path) = record else {
+        warn!("cannot find the record of offered agent guidance: set XDG_STATE_HOME or HOME");
+        return;
+    };
+    let mut record = match Record::load(path) {
+        Ok(record) => record,
+        Err(err) => return warn!("{err:#}"),
+    };
+    for folder in pending {
+        if record.folders.contains(&folder) {
+            continue;
+        }
+        if let Err(err) = record.add(&folder) {
+            return warn!("{err:#}");
+        }
+        offer_folder(&folder, ask.as_mut());
+    }
+}
+
+fn offer_folder(folder: &Path, ask: Option<&mut impl FnMut(&str) -> bool>) {
+    let Some(ask) = ask else {
+        note!(
+            "run `holo agent init` to add holo's guidance for coding agents to {}",
+            folder.display()
+        );
+        return;
+    };
+    let question = format!(
+        "Add holo's guidance for coding agents to AGENTS.md, CLAUDE.md and GEMINI.md in {}? [y/N]",
+        folder.to_string_lossy().escape_debug()
+    );
+    if ask(&question)
+        && let Err(err) = write_folder(folder)
+    {
+        warn!("agent guidance in {}: {err:#}", folder.display());
+    }
+}
+
+/// Whether the `AGENTS.md` of `folder` is missing or has no block. A file
+/// holo cannot read counts as having one, so holo makes no offer for it.
+fn lacks_block(folder: &Path) -> bool {
+    match fs::read(folder.join(AGENTS)) {
+        Ok(bytes) => std::str::from_utf8(&bytes).is_ok_and(|text| find(text) == Found::Absent),
+        Err(err) => err.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Where the record lives: `$XDG_STATE_HOME/holo/agent-guidance-offered`,
+/// or `$HOME/.local/state/holo/agent-guidance-offered`. `None` when
+/// neither is set to an absolute path.
+fn record_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let absolute = |name: &str| {
+        env(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    let state = absolute("XDG_STATE_HOME")
+        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))?;
+    Some(state.join(RECORD))
+}
+
+/// The folders that holo already offered the guidance for, one absolute
+/// path per line.
+struct Record {
+    path: PathBuf,
+    folders: BTreeSet<PathBuf>,
+}
+
+impl Record {
+    fn load(path: PathBuf) -> Result<Self> {
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "cannot read the record of offered agent guidance {}",
+                        path.display()
+                    )
+                });
+            }
+        };
+        let folders = bytes
+            .split(|byte| *byte == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| PathBuf::from(OsString::from_vec(line.to_vec())))
+            .collect();
+        Ok(Self { path, folders })
+    }
+
+    /// Adds `folder` and saves the record.
+    fn add(&mut self, folder: &Path) -> Result<()> {
+        self.folders.insert(folder.to_owned());
+        let mut bytes = Vec::new();
+        for folder in &self.folders {
+            bytes.extend_from_slice(folder.as_os_str().as_bytes());
+            bytes.push(b'\n');
+        }
+        self.save(&bytes).with_context(|| {
+            format!(
+                "cannot save the record of offered agent guidance {}",
+                self.path.display()
+            )
+        })
+    }
+
+    fn save(&self, bytes: &[u8]) -> Result<()> {
+        if let Some(dir) = self.path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        crate::files::write_atomic(&self.path, bytes)
+    }
 }
 
 /// The guidance folders of some stacks, and the stacks that have none.
@@ -463,6 +615,122 @@ mod tests {
             appended("# Claude\n", "@AGENTS.md"),
             "# Claude\n\n@AGENTS.md\n"
         );
+    }
+
+    #[test]
+    fn the_record_lives_in_the_state_folder() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| OsString::from(value))
+            }
+        };
+        assert_eq!(
+            record_path(env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])),
+            Some(PathBuf::from("/s/holo/agent-guidance-offered"))
+        );
+        assert_eq!(
+            record_path(env(&[("XDG_STATE_HOME", "s"), ("HOME", "/h")])),
+            Some(PathBuf::from("/h/.local/state/holo/agent-guidance-offered"))
+        );
+        assert_eq!(record_path(env(&[("XDG_STATE_HOME", "")])), None);
+    }
+
+    /// A stack `media` in a git repository, a config, and a record path.
+    struct OfferFixture {
+        tmp: TempDir,
+        repo: PathBuf,
+        config: Config,
+    }
+
+    impl OfferFixture {
+        fn new() -> Self {
+            let tmp = TempDir::new().unwrap();
+            let repo = tmp.path().canonicalize().unwrap().join("stacks");
+            fs::create_dir_all(repo.join("media")).unwrap();
+            git_init(&repo);
+            let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+            Self { tmp, repo, config }
+        }
+
+        fn record(&self) -> PathBuf {
+            self.tmp.path().join("state").join(RECORD)
+        }
+
+        fn offer(&self, answer: Option<bool>) -> Vec<String> {
+            let mut questions = Vec::new();
+            let stacks = [("media".to_owned(), self.repo.join("media"))];
+            let ask = |question: &str| {
+                questions.push(question.to_owned());
+                answer.unwrap_or(false)
+            };
+            offer_with(
+                &self.config,
+                &stacks,
+                Some(self.record()),
+                answer.is_some().then_some(ask),
+            );
+            questions
+        }
+    }
+
+    #[test]
+    fn an_accepted_offer_writes_the_guidance() {
+        let fx = OfferFixture::new();
+        let questions = fx.offer(Some(true));
+        assert_eq!(questions.len(), 1, "{questions:?}");
+        assert!(questions[0].starts_with("Add holo's guidance for coding agents"));
+        assert!(
+            fs::read_to_string(fx.repo.join(AGENTS))
+                .unwrap()
+                .contains(END)
+        );
+        assert_eq!(
+            fs::read_to_string(fx.repo.join("CLAUDE.md")).unwrap(),
+            "@AGENTS.md\n"
+        );
+        assert_eq!(
+            fs::read_to_string(fx.record()).unwrap(),
+            format!("{}\n", fx.repo.display())
+        );
+    }
+
+    #[test]
+    fn a_declined_offer_is_not_made_again() {
+        let fx = OfferFixture::new();
+        assert_eq!(fx.offer(Some(false)).len(), 1);
+        assert!(!fx.repo.join(AGENTS).exists());
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert!(!fx.repo.join(AGENTS).exists());
+    }
+
+    #[test]
+    fn without_a_terminal_the_offer_asks_nothing_and_is_recorded() {
+        let fx = OfferFixture::new();
+        assert_eq!(fx.offer(None), Vec::<String>::new());
+        assert!(!fx.repo.join(AGENTS).exists());
+        assert_eq!(
+            fs::read_to_string(fx.record()).unwrap(),
+            format!("{}\n", fx.repo.display())
+        );
+    }
+
+    #[test]
+    fn no_offer_when_agents_md_has_a_block() {
+        let fx = OfferFixture::new();
+        fs::write(fx.repo.join(AGENTS), block()).unwrap();
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert!(!fx.record().exists());
+    }
+
+    #[test]
+    fn no_offer_when_the_record_cannot_be_saved() {
+        let fx = OfferFixture::new();
+        fs::write(fx.tmp.path().join("state"), "a file, not a folder").unwrap();
+        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert!(!fx.repo.join(AGENTS).exists());
     }
 
     #[test]
