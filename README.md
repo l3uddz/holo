@@ -42,7 +42,7 @@ To install from source, run `cargo install --git https://github.com/l3uddz/holo 
 The [documentation site](https://l3uddz.github.io/holo/) explains each task
 in plain English and lists the words holo uses.
 
-- [Set up a host](docs/host-setup.md): prepare a new Debian or Ubuntu server for holo, with a btrfs `/opt`.
+- [Set up a host](docs/host-setup.md): prepare a new Debian or Ubuntu server for holo, with a btrfs `/opt` and network tuning.
 - [Getting started](docs/getting-started.md): install holo, create a first stack and service, and deploy it.
 - [Configuration](docs/configuration.md): set host preferences with `holo config`, and store key settings with `holo env`.
 - [Stacks](docs/stacks.md): create, register, enable, and disable stacks, and use the infra stack.

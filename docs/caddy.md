@@ -263,3 +263,8 @@ services, a token without DNS permissions logs only at `debug`.
   and that TCP 80 and TCP 443 reach it.
 - If the data folder of Caddy is not owned by `uid`:`gid`, change its
   owner as in step 3 of [Set up Caddy](#set-up-caddy).
+- If a video stream stops and starts, or plays in slow motion, for clients
+  on a satellite or mobile link, Caddy may send too slowly on their lossy
+  path. Switch the host to BBR, as
+  [TCP congestion control for slow or lossy clients](host-setup.md#tcp-congestion-control-for-slow-or-lossy-clients)
+  describes.

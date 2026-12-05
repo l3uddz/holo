@@ -299,6 +299,74 @@ EOF
 sudo sysctl --system
 ```
 
+### TCP congestion control for slow or lossy clients
+
+Congestion control decides how fast a TCP connection sends. Linux uses
+cubic by default. Cubic slows down each time a packet is lost or arrives
+out of order. On a link that loses packets often, such as a satellite or
+mobile connection, one connection can then send less than a video stream
+needs, even when both ends have spare bandwidth. A player that gets its
+data slower than it plays stops and starts, or plays in slow motion.
+
+BBR is a congestion control that measures the bandwidth and the delay of
+the path instead, so random loss does not slow it down as much. Use it
+with the `fq` queue, which spaces out the packets that BBR sends. Both
+come with the Debian and Ubuntu kernels.
+
+Load the BBR module now and at each boot, and make BBR and `fq` the
+defaults:
+
+```sh
+echo tcp_bbr | sudo tee /etc/modules-load.d/bbr.conf > /dev/null
+sudo modprobe tcp_bbr
+sudo tee /etc/sysctl.d/90-tcp-bbr.conf > /dev/null <<'EOF'
+net.core.default_qdisc = fq
+net.ipv4.tcp_congestion_control = bbr
+EOF
+sudo sysctl --system
+```
+
+`net.core.default_qdisc` applies only to network interfaces that start
+after it is set. At the next boot, the host's interfaces get `fq`. To give
+the interface of the default route `fq` now, without a restart:
+
+```sh
+iface=$(ip -o route show default | awk '{print $5; exit}')
+sudo tc qdisc replace dev "$iface" root fq
+```
+
+Check the setting of the host:
+
+```sh
+sysctl net.ipv4.tcp_congestion_control
+```
+
+It shows `net.ipv4.tcp_congestion_control = bbr`.
+
+Each container has its own network namespace, a separate copy of the
+network settings. Docker gives a container a new namespace each time it
+starts the container, and the new namespace takes the host's setting.
+Caddy accepts direct-route connections inside its own container, so
+Caddy's namespace decides how fast it sends to clients. Containers that
+Docker creates or starts after the change use BBR. The templates need no
+setting for it.
+
+Containers that already ran before the change keep cubic until they start
+again. Restart them, or restart the host. For example, restart Caddy:
+
+```sh
+docker restart caddy
+```
+
+Then check the setting inside it:
+
+```sh
+docker exec caddy cat /proc/sys/net/ipv4/tcp_congestion_control
+```
+
+It shows `bbr`. A restart closes the open connections of that container,
+so clients reconnect.
+
 ### Keep your services running after you log out
 
 holo runs scheduled backups as a systemd user timer. Lingering keeps your
@@ -418,6 +486,14 @@ when you mean to expose them.
   the file again with the current UUID.
 - `reclaim not supported by this kernel`: the kernel has no automatic
   reclaim. Run a balance after you delete a lot of data.
+- `sysctl: setting key "net.ipv4.tcp_congestion_control": No such file or
+  directory`: the kernel has no BBR module.
+  `sysctl net.ipv4.tcp_available_congestion_control` lists the choices
+  that the kernel has.
+- A container still shows `cubic`: it started before the change. Restart
+  it, as
+  [TCP congestion control for slow or lossy clients](#tcp-congestion-control-for-slow-or-lossy-clients)
+  describes.
 - The image file stays large after you delete data: wait for the weekly
   trim, or run `sudo fstrim -v /opt`.
 - `verdict` says that unallocated space is low: run the balance from
