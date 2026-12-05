@@ -1,6 +1,7 @@
 ## holo
 
-holo manages the Docker Compose stacks in this repository.
+holo manages the Docker Compose stacks in this repository. Its
+documentation is at https://l3uddz.github.io/holo/.
 
 - Run `holo agent` before you change anything, and `holo agent <topic>` for
   the task.

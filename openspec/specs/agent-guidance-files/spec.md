@@ -44,12 +44,17 @@ holo SHALL treat a line as a start line only when it is `<!-- holo-agent-guidanc
 
 ### Requirement: Guidance block content
 
-The block SHALL tell an agent to run `holo agent` before any change; that holo acts on the registered stack folders that `holo stack ls` shows, never on the current folder; to make changes on a branch in that checkout, not in a git worktree; to switch back to the default branch and pull after the merge; and to deploy only when the user asks.
+The block SHALL link to holo's documentation site, and tell an agent to run `holo agent` before any change; that holo acts on the registered stack folders that `holo stack ls` shows, never on the current folder; to make changes on a branch in that checkout, not in a git worktree; to switch back to the default branch and pull after the merge; and to deploy only when the user asks.
 
 #### Scenario: Branch rule in the block
 
 - **WHEN** the user runs `holo agent init` in a new guidance folder
 - **THEN** the block in `AGENTS.md` names `holo agent`, `holo stack ls`, a branch in the registered checkout, and git worktrees
+
+#### Scenario: Documentation link in the block
+
+- **WHEN** the user runs `holo agent init` in a new guidance folder
+- **THEN** the block in `AGENTS.md` links to `https://l3uddz.github.io/holo/`
 
 ### Requirement: Write AGENTS.md
 

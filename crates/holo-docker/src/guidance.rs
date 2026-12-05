@@ -22,7 +22,7 @@ use crate::files::{Dir, Entry, FILE_LIMIT, Version};
 const TEXT: &str = include_str!("guidance.md");
 
 /// The version of the guidance text. `holo update` replaces an older block.
-pub const VERSION: u32 = 1;
+pub const VERSION: u32 = 2;
 
 /// The file that holds the block.
 const AGENTS: &str = "AGENTS.md";
@@ -701,8 +701,8 @@ mod tests {
         assert_eq!(
             (VERSION, crate::managed::sha256(TEXT.as_bytes()).as_str()),
             (
-                1,
-                "fbaa1793b3dee1cceb98dca5c24c764b16c32b7b428aed27debfe3bb5b0c7e79"
+                2,
+                "e3ef23287a5983d587974c6721cb86d396889aff607fafb1fd50cce10124cff9"
             ),
             "guidance.md changed: raise guidance::VERSION and update this hash"
         );
@@ -1005,6 +1005,7 @@ mod tests {
     #[test]
     fn the_block_names_the_rules() {
         for phrase in [
+            "https://l3uddz.github.io/holo/",
             "`holo agent`",
             "`holo stack ls`",
             "on a branch in that checkout",
