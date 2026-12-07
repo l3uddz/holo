@@ -165,7 +165,7 @@ For each kind `<kind>`, `holo docker up` SHALL attach controllers to this stack'
 
 ### Requirement: Detach controllers from unregistered stacks
 
-When the stack declares a `<kind>` controller without `network_mode`, `holo docker up` SHALL, before `docker compose up -d`, run `docker network disconnect <network> <id>` for each listed controller on a network of that listing whose `holo.stack` label names a stack that is not registered. It SHALL never detach a controller from any other network. A failed disconnect SHALL warn and not fail `up`.
+When the stack declares a `<kind>` controller without `network_mode`, `holo docker up` SHALL, before `docker compose up -d`, run `docker network disconnect <network> <id>` for each listed controller on a network of that listing whose `holo.stack` label names a stack that is not registered, unless that network is also one of its attach targets. It SHALL never detach a controller from any other network. A failed disconnect SHALL warn and not fail `up`.
 
 #### Scenario: Removed stack's network
 
