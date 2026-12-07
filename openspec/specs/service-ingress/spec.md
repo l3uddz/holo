@@ -195,6 +195,14 @@ When a service that asks for `public` or `private` already has any label that st
 - **WHEN** holo writes the ingress file
 - **THEN** `feed` gets the tunnel network and no labels from holo
 
+#### Scenario: Own route without an intent
+
+- **GIVEN** the service `web` in stack `apps` with `dockflare.enable: "true"` and its own `dockflare.hostname` and `dockflare.service` labels, no `holo.ingress` label and no `network_mode`
+- **AND** no tunnel controller of `apps` shares a network with `web`
+- **WHEN** the user runs `holo docker up` or `holo docker config`
+- **THEN** holo warns that `web` sets `dockflare.enable` without `holo.ingress`, so cloudflared cannot reach it, and joins `web` to no tunnel network
+- **AND** holo logs no such warning for the managed Dockflare UI, which shares `<name>_egress` with cloudflared
+
 ### Requirement: Routes that cannot be wired
 
 holo SHALL deploy a service without a route, and SHALL never fail the command, when its route cannot be wired. It SHALL warn, naming the service but no label values, for:

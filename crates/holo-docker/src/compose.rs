@@ -177,7 +177,7 @@ pub(crate) fn parse_config(json: &str) -> Result<Value> {
 }
 
 /// Fails when a base file adds settings to `networks.default`: holo makes it
-/// the external `docker_network`, and Compose would silently keep settings
+/// the stack's external `<docker_network>_<stack>` network, and Compose would silently keep settings
 /// such as `driver` or `ipam` that then have no effect. Only setting names
 /// are reported, never values.
 pub(crate) fn check_default_network(config: &Value) -> Result<()> {
@@ -193,7 +193,7 @@ pub(crate) fn check_default_network(config: &Value) -> Result<()> {
     ensure!(
         extras.is_empty(),
         "{BASE_FILE} sets networks.default.{{{}}}, but holo manages the default network as the \
-         external `docker_network`; remove those settings from {BASE_FILE}",
+         stack's external network; remove those settings from {BASE_FILE}",
         extras.join(",")
     );
     Ok(())

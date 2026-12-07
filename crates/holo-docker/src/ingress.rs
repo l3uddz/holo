@@ -360,6 +360,11 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
         }
         apply_service(&mut plan, name, service, settings);
     }
+    for (name, service) in services.into_iter().flatten() {
+        if let Some(warning) = unreached_dockflare_route(name, service, &controllers) {
+            plan.warnings.push(warning);
+        }
+    }
     wire_controllers(&mut plan, &controllers, settings);
     plan.wirings.sort_by(|a, b| a.service.cmp(&b.service));
     plan
@@ -382,6 +387,44 @@ fn apply_service(plan: &mut Plan, name: &str, service: &Value, settings: &Settin
         Err(Skip::Warn(message)) => plan.warnings.push(message),
         Err(Skip::NoDomain) => plan.needs_domain = true,
     }
+}
+
+/// A warning for a service that enables its own Dockflare route without
+/// `holo.ingress`: holo then joins it to no tunnel network, so cloudflared
+/// reaches it only over a network of this stack that a tunnel controller
+/// shares, such as the managed Dockflare UI over `<name>_egress`.
+fn unreached_dockflare_route(
+    name: &str,
+    service: &Value,
+    controllers: &[(&str, &Value, Net)],
+) -> Option<String> {
+    let labels = service.get("labels").and_then(Value::as_object);
+    if label(labels, INTENT).is_some()
+        || label(labels, "dockflare.enable") != Some("true")
+        || controller_kind(service).is_some()
+        || service.get("network_mode").is_some()
+    {
+        return None;
+    }
+    let keys = network_keys(service);
+    let reached = controllers.iter().any(|(_, controller, net)| {
+        *net == Net::Tunnel
+            && network_keys(controller).any(|key| keys.clone().any(|own| own == key))
+    });
+    (!reached).then(|| {
+        format!(
+            "{name}: dockflare.enable is set without {INTENT}, so cloudflared cannot reach \
+             it; set {INTENT} to public or private"
+        )
+    })
+}
+
+fn network_keys(service: &Value) -> impl Iterator<Item = &str> + Clone {
+    service
+        .get("networks")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|networks| networks.keys().map(String::as_str))
 }
 
 /// Declares networks for `plan` and adds controller wirings, deduplicating
@@ -1156,6 +1199,7 @@ mod tests {
         let fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
         let plan = fx.plan(&services);
         assert_eq!(plan.routes().count(), 0);
+        assert_eq!(plan.warnings, Vec::<String>::new());
         assert_eq!(
             fx.render(&services),
             format!(
@@ -1164,6 +1208,35 @@ mod tests {
                  holo_tunnel_apps: {{}}\n"
             )
         );
+    }
+
+    /// cloudflared shares no network with a service that sets its own
+    /// Dockflare route without `holo.ingress`, so holo warns.
+    #[test]
+    fn own_route_labels_that_no_controller_reaches_warn() {
+        let fx = Fixture::new();
+        let own = |extra: &[(&str, &str)]| {
+            let mut labels = json!({
+                "dockflare.enable": "true",
+                "dockflare.hostname": "web.example.com",
+                "dockflare.service": "http://web:80"
+            });
+            for (key, value) in extra {
+                labels[*key] = json!(value);
+            }
+            json!({"web": {"labels": labels, "networks": {"default": null}}})
+        };
+        let plan = fx.plan(&own(&[]));
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].starts_with("web: dockflare.enable is set without holo.ingress"));
+        assert_eq!(plan.routes().count(), 0);
+        for quiet in [[("holo.ingress", "none")], [("dockflare.enable", "false")]] {
+            assert_eq!(
+                fx.plan(&own(&quiet)).warnings,
+                Vec::<String>::new(),
+                "{quiet:?}"
+            );
+        }
     }
 
     #[test]

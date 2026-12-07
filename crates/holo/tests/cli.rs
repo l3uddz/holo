@@ -4370,7 +4370,7 @@ fn docker_up_live_attaches_controllers_and_skips_attached_and_host_mode() {
          already333\tholo_dockflare_egress,holo_tunnel_stack\n\
          host444\thost\n\
          none555\tnone\n\
-         shared666\tcontainer:abc123\n",
+         shared666\t\n",
     );
     fx.write("controllers", "run111\n");
     fx.holo().args(["docker", "up"]).assert().success();

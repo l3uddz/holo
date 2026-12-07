@@ -237,7 +237,8 @@ impl<'a> Deployment<'a> {
     }
 
     /// Generates the Compose file and removes the stack's containers. The
-    /// network is kept, since other stacks may use it. The files only let
+    /// stack's networks are kept: a controller may still be attached to its
+    /// ingress networks, and another stack may share a link network. The files only let
     /// Compose find the stack's containers, so the generate line is a debug
     /// line here.
     pub(crate) fn down(&self) -> Result<()> {
@@ -1238,8 +1239,10 @@ fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> 
     ids
 }
 
+/// Host and none mode list only that network, and a container that shares
+/// another one's namespace (`container:` or `service:` mode) lists none.
 fn is_unattachable_mode(nets: &str) -> bool {
-    nets == "host" || nets == "none" || nets.starts_with("container:")
+    nets.is_empty() || nets == "host" || nets == "none"
 }
 
 fn run_with_profile_fallback(

@@ -168,8 +168,7 @@ crate only when a command or a shared concern needs one.
 ## Compatibility
 
 Existing stacks in the flat layout (`<stack>/<service>/compose.yml`) must
-keep deploying the same way once their preferences match (for example
-`docker_network` set to the network they already use). Keep these stable, and
+keep deploying the same way once their preferences match. Keep these stable, and
 change them only with a migration note in `docs/upgrade-notes.md`:
 
 - the stack layout, the `.holo-stack` marker, the `.disabled` marker of a

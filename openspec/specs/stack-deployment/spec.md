@@ -52,7 +52,7 @@ When `up` cannot read the resolved configuration, or it names no project, holo S
 
 ### Requirement: Stop with down
 
-`holo docker down` SHALL generate the Compose files, read the resolved configuration with `docker compose … config --format json` for the project folder check, then run `docker compose … down --remove-orphans`. When it manages DNS records, it SHALL first run `docker compose … --profile * config --format json`, and write no ingress file. It SHALL keep the `docker_network` network, because other stacks and containers may use it.
+`holo docker down` SHALL generate the Compose files, read the resolved configuration with `docker compose … config --format json` for the project folder check, then run `docker compose … down --remove-orphans`. When it manages DNS records, it SHALL first run `docker compose … --profile * config --format json`, and write no ingress file. It SHALL keep the stack's networks, because a controller may still be attached to its ingress networks and another stack may share a link network.
 
 #### Scenario: Down keeps the network
 
