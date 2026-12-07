@@ -121,11 +121,13 @@ every registered stack, one after another. They stop at the first failure.
 They run `infra` first (last for `down`), then the other stacks in name
 order. With several stacks, `ls` shows each service as `<stack>/<name>`.
 
-Stacks share `docker_network`, `tunnel_network`, `direct_network`, and
-`data_dir`. A service name must be unique across all registered stacks.
-On a shared network, the same name leads to both containers.
-`holo docker new` refuses a name that another registered stack uses.
-`holo docker up` and `config` warn about duplicate names in existing stacks.
+Stacks share `data_dir`, while each stack gets its own Docker networks
+(`holo_<stack>`, `holo_tunnel_<stack>`, `holo_direct_<stack>`). To connect
+specific services across stacks, see [Networks](networks.md). A service name
+must still be unique across all registered stacks, for addresses, routes, and
+link networks. `holo docker new` refuses a name that another registered stack
+uses. `holo docker up` and `config` warn about duplicate names in existing
+stacks.
 
 ## Shared hosts
 
@@ -194,9 +196,9 @@ mean it.
 ## Adopt a stack that you already have
 
 A stack that already uses this layout needs no changes, other than
-preferences that match it. For example, if its containers already share a
-network named `edge`, run `holo config set docker_network edge`. holo then
-uses that network instead of `holo`.
+preferences that match it. For example, if you want stack networks named
+`edge_<stack>` instead of `holo_<stack>`, run
+`holo config set docker_network edge`.
 
 - The Compose project name still comes from the stack folder.
 - The variables in `.env` keep working, because holo only adds `HOLO_*`

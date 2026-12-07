@@ -40,7 +40,7 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `backup_keep_remote` | `HOLO_BACKUP_KEEP_REMOTE` | `14` | Number of healthy runs to keep on the remote (1 to 1000) |
 | `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | | Free space to leave after a backup. Use a whole number of bytes or add `K`, `M`, `G` or `T` (with optional `iB`) for binary units. Use `0` for no minimum. |
 | `backup_notify` | `HOLO_BACKUP_NOTIFY` | | Notification service for scheduled backups. Use `pushover` to turn it on. |
-| `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Docker network that stack containers join |
+| `docker_network` | `HOLO_DOCKER_NETWORK` | `holo` | Prefix for per-stack default (`<prefix>_<stack>`) and link (`<prefix>_link_<name>`) Docker networks |
 | `public_domain` | `HOLO_PUBLIC_DOMAIN` | | Public DNS domain in lower case, such as `example.com` |
 | `public_ip` | `HOLO_PUBLIC_IP` | | Public IP address of this host |
 | `lan_ip` | `HOLO_LAN_IP` | | LAN or private-network IP address |
@@ -50,8 +50,8 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `uid` | `HOLO_UID` | | User ID (UID) that containers run as |
 | `gid` | `HOLO_GID` | | Group ID (GID) that containers run as |
 | `docker_gid` | `HOLO_DOCKER_GID` | detected | Group ID (GID) of the Docker socket, for containers that use it |
-| `tunnel_network` | `HOLO_TUNNEL_NETWORK` | `holo_tunnel` | Docker network that tunnel services and cloudflared share |
-| `direct_network` | `HOLO_DIRECT_NETWORK` | `holo_direct` | Docker network that direct services and Caddy share |
+| `tunnel_network` | `HOLO_TUNNEL_NETWORK` | `holo_tunnel` | Prefix for per-stack `--internal` tunnel networks (`<prefix>_<stack>`) |
+| `direct_network` | `HOLO_DIRECT_NETWORK` | `holo_direct` | Prefix for per-stack `--internal` direct networks (`<prefix>_<stack>`) |
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
 | `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](autoheal.md) |
@@ -62,6 +62,9 @@ must be in the range `0` to `4294967294`. On Linux, `4294967295` means
 
 The `autoheal_label` cannot start with `holo.` because holo reserves that
 prefix for its own labels.
+
+`docker_network`, `tunnel_network`, and `direct_network` must all be distinct.
+See [Networks](networks.md).
 
 ## Use a preference in a stack
 

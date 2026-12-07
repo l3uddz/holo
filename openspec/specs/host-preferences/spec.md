@@ -194,7 +194,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 ### Requirement: Ingress preferences
 
-`tunnel_network` SHALL name the Docker network that tunnel services and cloudflared share, and SHALL default to `holo_tunnel`. `dockflare_public_group` SHALL name the Dockflare Access group for public routes and SHALL default to `public-default-bypass`. `dockflare_private_group` SHALL name the group for private routes and SHALL default to `authenticated-default`. The group defaults are Dockflare's built-in policies.
+`tunnel_network` SHALL set the prefix for per-stack tunnel networks (`<tunnel_network>_<stack>`) and SHALL default to `holo_tunnel`. `dockflare_public_group` SHALL name the Dockflare Access group for public routes and SHALL default to `public-default-bypass`. `dockflare_private_group` SHALL name the group for private routes and SHALL default to `authenticated-default`. The group defaults are Dockflare's built-in policies.
 
 #### Scenario: Custom private group
 
@@ -209,7 +209,7 @@ holo SHALL pass every key that has an effective value, as its `HOLO_*` variable,
 
 ### Requirement: Direct network preference
 
-`direct_network` SHALL name the Docker network that direct services and Caddy share, and SHALL default to `holo_direct`.
+`direct_network` SHALL set the prefix for per-stack direct networks (`<direct_network>_<stack>`) and SHALL default to `holo_direct`.
 
 #### Scenario: Direct network default
 

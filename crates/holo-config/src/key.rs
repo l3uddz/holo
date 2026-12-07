@@ -27,7 +27,7 @@ pub enum Key {
     BackupMinFree,
     /// Notification service for scheduled backups.
     BackupNotify,
-    /// Docker network that stack containers join.
+    /// Prefix for each stack's default Docker network (`<prefix>_<stack>`).
     DockerNetwork,
     /// Public DNS domain for service hostnames.
     PublicDomain,
@@ -47,9 +47,9 @@ pub enum Key {
     Gid,
     /// GID of the Docker socket, for containers that use it.
     DockerGid,
-    /// Docker network that tunnel services and cloudflared share.
+    /// Prefix for each stack's tunnel ingress network (`<prefix>_<stack>`).
     TunnelNetwork,
-    /// Docker network that direct services and Caddy share.
+    /// Prefix for each stack's direct ingress network (`<prefix>_<stack>`).
     DirectNetwork,
     /// Dockflare Access group for public tunnel routes.
     DockflarePublicGroup,
@@ -127,7 +127,7 @@ impl Key {
             Self::BackupKeepRemote => "Number of healthy backup runs to keep on the remote",
             Self::BackupMinFree => "Minimum free space to leave after a backup",
             Self::BackupNotify => "Notification service for scheduled backups",
-            Self::DockerNetwork => "Docker network that stack containers join",
+            Self::DockerNetwork => "Prefix for each stack's default Docker network",
             Self::PublicDomain => "Public DNS domain for service hostnames",
             Self::PublicIp => "Public IP address of this host",
             Self::LanIp => "LAN or private-network IP address of this host",
@@ -137,8 +137,8 @@ impl Key {
             Self::Uid => "UID that containers run as",
             Self::Gid => "GID that containers run as",
             Self::DockerGid => "GID of the Docker socket, for containers that use it",
-            Self::TunnelNetwork => "Docker network that tunnel services and cloudflared share",
-            Self::DirectNetwork => "Docker network that direct services and Caddy share",
+            Self::TunnelNetwork => "Prefix for each stack's tunnel ingress network",
+            Self::DirectNetwork => "Prefix for each stack's direct ingress network",
             Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
             Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
             Self::AutohealLabel => "Label that holo adds to each service for autoheal",

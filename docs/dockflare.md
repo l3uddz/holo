@@ -30,9 +30,11 @@ four containers. holo puts it in the [infra stack](stacks.md#the-infra-stack).
 - cloudflared, which runs the tunnel. It carries the
   [controller label](routes.md#tunnel-controllers).
 
-Redis and the proxy are on a network that has no route out of the host.
-Dockflare shares no network with the services on `docker_network` or
-`tunnel_network`. Only these can reach the Dockflare UI:
+Redis and the proxy are on an internal network that has no route out of the
+host. Dockflare shares no network with any stack default network or per-stack
+tunnel network, and cloudflared joins only `holo_<name>_egress` plus each
+routed stack's `--internal` tunnel network. Only these can reach the Dockflare
+UI:
 
 - cloudflared, for the [UI route](#reach-the-ui-through-the-tunnel).
 - Redis and the socket proxy, on their internal network.
@@ -143,7 +145,7 @@ do anything else.
 
 holo plans no route for the UI, because Dockflare reads the labels on its
 own container. So holo logs no route for it, adds no `holo.ingress.hostname`
-label, and never puts Dockflare on `tunnel_network`. Do not add
+label, and never puts Dockflare on any tunnel network. Do not add
 `holo.ingress` to the Dockflare service.
 
 ## Protect the UI

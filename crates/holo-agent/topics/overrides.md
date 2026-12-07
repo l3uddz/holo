@@ -9,7 +9,9 @@ How to change a service on this host with `compose.local.yml`.
   usual rules.
 - holo never rewrites it, also not during `holo update`.
 - Use it for every change to a managed template file, and for host-only
-  changes to a service from a shared stack repository.
+  changes to a service from a shared stack repository (such as turning off a
+  route with `holo.ingress=none` or a cross-stack link with
+  `holo.networks=none`).
 - Relative paths in it start from the service folder.
 - holo does not load `compose.override.yml` for services.
 

@@ -22,8 +22,9 @@ DNS records, preferences, key settings, backups and restores.
   `# holo-template:`. `holo update` rewrites it.
 - `compose.local.yml` next to a `compose.yml` is the local override. It
   changes the service on this host only. holo never rewrites it.
-- holo writes `.compose.auto.yml`, `.compose.auto.labels.yml` and
-  `.compose.auto.ingress.yml` in the stack folder on every deploy and check.
+- holo writes `.compose.auto.yml`, `.compose.auto.labels.yml`,
+  `.compose.auto.networks.yml` and `.compose.auto.ingress.yml` in the stack
+  folder on every deploy and check.
 
 ## Rules
 
@@ -67,6 +68,7 @@ Run `holo agent <topic>` for the details. You can give several topics at once.
 
 - `stacks`: create, register, enable, disable and remove stacks; the infra stack.
 - `services`: add a service from an image or a template, check it, disable it.
+- `networks`: per-stack network isolation, `holo.networks` links, and when to ask.
 - `overrides`: change a service on this host with `compose.local.yml`.
 - `routes`: reach a service from the internet through the tunnel or Caddy.
 - `env`: preferences with `holo config`, secrets with `holo env`.

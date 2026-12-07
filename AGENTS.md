@@ -30,10 +30,14 @@ Cargo workspace; run commands from the repository root.
   bind-mount paths, `project.rs` refuses a Compose project whose containers
   come from another folder, `images.rs` removes the images that `up` replaced,
   `ghcr.rs` handles GHCR login, `labels.rs` writes `.compose.auto.labels.yml`
-  with the `holo.*` and autoheal labels, `ingress.rs` plans tunnel routes (Dockflare
-  labels) and direct routes (`holo.caddy` labels), attaches containers
-  labelled `holo.ingress.controller: tunnel` or `direct` to the tunnel or
-  direct network, and writes `.compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  with the `holo.*` and autoheal labels, `networks.rs` derives per-stack
+  default, ingress, and link network names, checks distinct prefixes and
+  collisions, and writes `.compose.auto.networks.yml` for `holo.networks`,
+  `ingress.rs` plans tunnel routes (Dockflare
+  labels) and direct routes (`holo.caddy` and `caddy_ingress_network` labels),
+  attaches containers labelled `holo.ingress.controller: tunnel` or `direct`
+  to discovered per-stack ingress networks, and writes
+  `.compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
   for those three CLI commands and stops their child process groups,
@@ -164,8 +168,7 @@ crate only when a command or a shared concern needs one.
 ## Compatibility
 
 Existing stacks in the flat layout (`<stack>/<service>/compose.yml`) must
-keep deploying the same way once their preferences match (for example
-`docker_network` set to the network they already use). Keep these stable, and
+keep deploying the same way once their preferences match. Keep these stable, and
 change them only with a migration note in `docs/upgrade-notes.md`:
 
 - the stack layout, the `.holo-stack` marker, the `.disabled` marker of a

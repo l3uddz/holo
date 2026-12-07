@@ -16,8 +16,8 @@ use crate::{infra, target};
 
 /// Service directory names of every registered stack other than the one at
 /// `here`, each mapped to the registered name of the stack that has it.
-/// Stacks share `docker_network` and `tunnel_network`, so a service name
-/// must be unique across them. A registered stack that cannot be read is
+/// Service names must be unique across registered stacks (for addresses,
+/// routes, and link networks). A registered stack that cannot be read is
 /// skipped. Without `here`, such as for a stack not created yet, every
 /// registered stack counts.
 pub(crate) fn services_elsewhere(config: &Config, here: Option<&Path>) -> BTreeMap<String, String> {

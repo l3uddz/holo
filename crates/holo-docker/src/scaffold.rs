@@ -62,8 +62,8 @@ impl Template {
     /// `holo update` rewrites the files made from an older one.
     pub(crate) const fn version(self) -> u32 {
         match self {
-            Self::Dockflare => 9,
-            Self::Caddy => 6,
+            Self::Dockflare => 10,
+            Self::Caddy => 7,
             Self::Autoheal => 5,
         }
     }
@@ -249,7 +249,7 @@ fn render(name: &str, image: &str, ingress: Option<Ingress>) -> String {
         r#"# {name}: created by `holo docker new`. Edit freely.
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, puts the
-# service on the stack's network (`holo config get docker_network`), and
+# service on the stack's network (<docker_network>_<stack>), and
 # creates missing bind-mount paths under ${{HOLO_DATA_DIR}}. To change this
 # service on one host only, put the changes in compose.local.yml next to this
 # file; holo merges it over this one.
@@ -438,13 +438,17 @@ mod tests {
             format!("\n  \"{name}-socket-proxy\":\n"),
             format!("    container_name: \"{name}-socket-proxy\"\n"),
             format!("      DOCKER_HOST: \"tcp://{name}-socket-proxy:2375\"\n"),
-            // Caddy declares only its internal network; holo adds the direct one.
-            format!("    networks:\n      \"{name}_internal\": {{}}\n    depends_on:\n"),
+            // Caddy declares its internal and egress networks; holo adds each
+            // routed stack's direct network.
+            format!(
+                "    networks:\n      \"{name}_internal\": {{}}\n      \"{name}_egress\": {{}}\n    depends_on:\n"
+            ),
             format!("        source: \"${{HOLO_DATA_DIR}}/{name}\"\n        target: \"/data\"\n"),
             format!("      - \"-allowfrom={name}\"\n"),
             format!(
                 "\n  \"{name}_internal\":\n    internal: true\n    # holo_ and the service name, whatever the stack is called.\n    name: \"holo_{name}_internal\"\n"
             ),
+            format!("\n  \"{name}_egress\":\n    name: \"holo_{name}_egress\"\n"),
         ]
     }
 
@@ -630,8 +634,8 @@ mod tests {
                 managed::sha256(DOCKFLARE.as_bytes()).as_str()
             ),
             (
-                9,
-                "aebdec94ef7b03889b73771d2d1ab7d7312c0cb64d7c7441b31ea6d10e8f0b13"
+                10,
+                "74cae2f69d6606bc82c034431eb9f849924a236aaa1d53c4cef73c2864fa7ade"
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
@@ -641,8 +645,8 @@ mod tests {
                 managed::sha256(CADDY.as_bytes()).as_str()
             ),
             (
-                6,
-                "59397643fd16368251b71966901739d1f7a20b7bb07b2a856bc48dd4183699de"
+                7,
+                "d250e818b54fa6d966282aca05449f3ee5cc2a0079c42b678f2c99e1d721b250"
             ),
             "caddy.yml changed: raise Template::Caddy's version and update this hash"
         );
@@ -783,7 +787,7 @@ mod tests {
         }
         assert_eq!(
             networks("dockflare-cloudflared"),
-            ["default: {}", "\"dockflare_egress\": {}"]
+            ["\"dockflare_egress\": {}"]
         );
         assert!(text.contains("\n  \"dockflare_egress\":\n    name: \"holo_dockflare_egress\"\n"));
         assert_eq!(text.matches("\n    networks:\n").count(), 4, "{text}");

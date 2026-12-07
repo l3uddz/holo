@@ -53,6 +53,8 @@ and `holo docker ls` act on every registered stack: `infra` first (last for
 - Never create a stack folder by hand and skip registering it. holo ignores
   folders that are not registered.
 - Never reuse a service name across stacks. Names must be unique on the host.
+- Each stack gets its own Docker network (`<docker_network>_<stack>`). Run
+  `holo agent networks` before linking services across stacks.
 - Never run `holo stack rm <name>` or `holo stack disable <name>` unless the
   user asks.
 

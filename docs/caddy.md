@@ -64,8 +64,10 @@ such as satellite or mobile connections.
 Caddy asks Let's Encrypt for the certificate when it sees the site. It gets
 the certificate once the name points at the host.
 
-`direct_network` must stay a normal bridge network, which holo creates by
-default. Caddy also uses it to reach Let's Encrypt.
+Each routed stack gets its own `--internal` direct network
+(`<direct_network>_<stack>`). Caddy reaches Let's Encrypt over its own egress
+network (`holo_<name>_egress`), which the template creates for it. See
+[Networks](networks.md).
 
 ## DNS records
 
@@ -234,17 +236,18 @@ still serves that hostname, but holo deletes the marked record.
   of the host, which a tunnel route keeps hidden. Anyone can look it up, and
   reach the other open ports of the host too.
 - Labels from any image. Caddy reads `holo.caddy` labels from every
-  container on the host, even outside `direct_network`. Docker copies image
-  labels onto containers. Any container or image on the host can add or
+  container on the host, even outside a stack's direct network. Docker copies
+  image labels onto containers. Any container or image on the host can add or
   change any site, including another service route. With the access of
   Caddy, it can also set global Caddy configuration, such as the admin API
   or ACME account. It can also publish the Caddy data folder (with
   certificate keys) or the Docker socket proxy. Run only trusted images on
   a host with Caddy, and never put a secret in its environment (Dockflare
   labels carry the same trust).
-- Shared networks. If `direct_network` is the same as `tunnel_network` or
-  `docker_network`, Caddy shares that network with its services, and can
-  reach all of them. Keep the default to keep them apart.
+- Per-stack isolation. Each stack with direct routes gets its own `--internal`
+  direct network (`<direct_network>_<stack>`), so routed services in different
+  stacks cannot reach each other even though Caddy connects to each of them.
+  See [Networks](networks.md).
 
 ## If something goes wrong
 

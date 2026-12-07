@@ -32,8 +32,8 @@
 # the labels of the __NAME__ service below.
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, attaches
-# cloudflared to the tunnel network (`holo config get tunnel_network`), and
-# creates missing bind-mount paths under ${HOLO_DATA_DIR}. To change this
+# cloudflared to each routed stack's tunnel network (<tunnel_network>_<stack>),
+# and creates missing bind-mount paths under ${HOLO_DATA_DIR}. To change this
 # service, put the changes in compose.local.yml next to this file; holo merges
 # it over this one and never changes it.
 services:
@@ -168,14 +168,13 @@ services:
       # cloudflared reads the token from here, never from its command line.
       TUNNEL_TOKEN: "${TUNNEL_TOKEN:?run holo env set TUNNEL_TOKEN}"
     labels:
-      # holo attaches containers with this label to the tunnel network, and
-      # `holo docker up` warns when none of them runs.
+      # holo attaches containers with this label to each routed stack's tunnel
+      # network, and `holo docker up` warns when none of them runs.
       holo.ingress.controller: "tunnel"
     networks:
-      # The stack's network, for the way out to Cloudflare. It must be listed,
-      # or Compose leaves it out.
-      default: {}
-      # The way to Dockflare's UI, for the route in its labels.
+      # Reaches Cloudflare and Dockflare's UI without joining any stack's
+      # default network; holo attaches each routed stack's --internal tunnel
+      # network on deploy.
       "__NAME___egress": {}
 
 networks:
@@ -184,7 +183,7 @@ networks:
     internal: true
     # holo_ and the service name, whatever the stack is called.
     name: "holo___NAME___internal"
-  # Dockflare's way to the Cloudflare API, shared only with cloudflared so
-  # that it reaches the UI.
+  # Dockflare's and cloudflared's way out to Cloudflare, also shared so
+  # cloudflared reaches Dockflare's UI.
   "__NAME___egress":
     name: "holo___NAME___egress"

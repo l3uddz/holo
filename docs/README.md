@@ -15,6 +15,7 @@ that you have.
 | [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |
 | [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
+| [Networks](networks.md) | Understand per-stack network isolation and connect services across stacks with `holo.networks` |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
 | [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and keep that UI safe |
 | [Caddy](caddy.md) | Set up direct routes, manage their DNS records, and learn what they expose |
@@ -65,6 +66,10 @@ These words have one meaning on every page.
   tunnel. A direct route goes through Caddy on ports 80 and 443 of the host.
 - Controller: the container that serves routes: cloudflared for tunnel
   routes, Caddy for direct routes.
+- Link network: an `--internal` Docker bridge network named
+  `<docker_network>_link_<name>` (default `holo_link_<name>`) that connects
+  only the services carrying `holo.networks: "<name>"` across stacks. See
+  [Networks](networks.md).
 - Disabled: a service or a stack with an empty `.disabled` file in its
   folder. `holo docker up` leaves out a disabled service, and skips a
   disabled stack when you name no stack.

@@ -29,6 +29,7 @@ mod labels;
 mod local_yaml;
 mod managed;
 mod mounts;
+mod networks;
 mod overrides;
 pub mod overview;
 mod project;
@@ -392,8 +393,8 @@ fn check_new(
     let here = config.stacks().get(stack_name).map(PathBuf::as_path);
     if let Some(other) = stacks::services_elsewhere(config, here).get(name) {
         bail!(
-            "service {name} already exists in the registered stack {other}; stacks share their \
-             networks, so service names must be unique"
+            "service {name} already exists in the registered stack {other}; service names must be \
+             unique across registered stacks"
         );
     }
     Ok(domain)

@@ -40,6 +40,8 @@ enum Topic {
     Stacks,
     /// Add, check, deploy and remove services
     Services,
+    /// Per-stack network isolation and cross-stack links
+    Networks,
     /// Change a service on this host with compose.local.yml
     Overrides,
     /// Make a service reachable through the tunnel or Caddy
@@ -57,6 +59,7 @@ impl Topic {
         match self {
             Self::Stacks => include_str!("../topics/stacks.md"),
             Self::Services => include_str!("../topics/services.md"),
+            Self::Networks => include_str!("../topics/networks.md"),
             Self::Overrides => include_str!("../topics/overrides.md"),
             Self::Routes => include_str!("../topics/routes.md"),
             Self::Env => include_str!("../topics/env.md"),
@@ -153,6 +156,21 @@ mod tests {
             "ask the user before you run it",
         ] {
             assert!(OVERVIEW.contains(phrase), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn networks_topic_includes_decision_guidance_and_docs_link() {
+        let text = Topic::Networks.text();
+        for phrase in [
+            "same stack",
+            "ask the user",
+            "holo.networks",
+            "holo.ingress",
+            "caddy_ingress_network",
+            "https://l3uddz.github.io/holo/networks.html",
+        ] {
+            assert!(text.contains(phrase), "{phrase}");
         }
     }
 }

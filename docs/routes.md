@@ -63,10 +63,11 @@ For a `public` or `private` service, holo writes these labels:
   `docker ps --filter label=holo.ingress.hostname` lists the containers that
   have a route.
 
-The service joins `tunnel_network`, which is `holo_tunnel` by default, and
-keeps its default network. `up` creates `tunnel_network` if it is missing.
-If `tunnel_network` is the same as `docker_network`, holo uses the default
-network of the stack instead.
+The service joins this stack's `--internal` tunnel network,
+`<tunnel_network>_<stack>` (such as `holo_tunnel_apps`), and keeps its stack
+default network (`holo_apps`) for outbound internet access. `up` creates the
+network if it is missing and attaches `cloudflared` to it live. See
+[Networks](networks.md).
 
 A service on `network_mode: host` gets the route `http://<lan_ip>:<port>`
 and no network.
@@ -91,35 +92,40 @@ services:
       holo.port: "32400"
 ```
 
-For such a service, holo writes these labels into
+For such a service in stack `media`, holo writes these labels into
 `.compose.auto.ingress.yml`:
 
 ```yaml
 holo.caddy: "media.example.com"
 holo.caddy.reverse_proxy: "{{upstreams 32400}}"
+caddy_ingress_network: "holo_direct_media"
 holo.ingress.hostname: "media.example.com"
 ```
 
-The service joins `direct_network`, which is `holo_direct` by default. `up`
-creates it if it is missing. The rules of tunnel routes apply too:
+The service joins this stack's `--internal` direct network,
+`<direct_network>_<stack>` (such as `holo_direct_media`). `up` creates it if
+it is missing and attaches Caddy to it live. The rules of tunnel routes apply
+too:
 
-- The service keeps its default network.
-- If `direct_network` is the same as `docker_network`, holo uses the default
-  network of the stack.
+- The service keeps its stack default network (`holo_media`) for outbound
+  internet access.
+- `docker_network`, `tunnel_network`, and `direct_network` must be distinct.
 - An invalid port or name produces a warning only.
 
 A service on `network_mode: host` gets
-`holo.caddy.reverse_proxy: "<lan_ip>:<port>"` and no network. Use an IPv4
-`lan_ip`. `holo_direct` is an IPv4 network, so Caddy cannot reach an IPv6
+`holo.caddy.reverse_proxy: "<lan_ip>:<port>"` and no network or
+`caddy_ingress_network` label. Use an IPv4 `lan_ip`. `holo_caddy_egress` and
+per-stack direct networks are IPv4 networks, so Caddy cannot reach an IPv6
 address.
 
 A direct service that sets its own `holo.caddy` labels keeps them, and holo
-only adds the network. That covers `holo.caddy`, `holo.caddy.<directive>`,
+adds the stack's direct network and `caddy_ingress_network` (unless the
+service already sets it). That covers `holo.caddy`, `holo.caddy.<directive>`,
 and the numbered forms, such as `holo.caddy_0` and
 `holo.caddy_1.<directive>`. Labels that start with plain `caddy` are for
-another Caddy, and change nothing. holo warns about `caddy_ingress_network`
-on a direct service. That label makes Caddy look for the service on another
-network, so the route can find nothing.
+another Caddy, and change nothing. If a service sets `caddy_ingress_network`
+to another network than this stack's direct network, holo warns and leaves
+your label alone.
 
 Before you use direct routes, read
 [What a direct route exposes](caddy.md#what-a-direct-route-exposes).
@@ -127,15 +133,19 @@ Before you use direct routes, read
 ## Controllers
 
 A controller is the container that serves routes. holo attaches a
-controller to its network and gives it no route of its own.
+controller to each routed stack's ingress network and gives it no route of
+its own.
 
 ### Tunnel controllers
 
 cloudflared serves the tunnel routes. It carries the label
-`holo.ingress.controller: tunnel`. holo attaches it to `tunnel_network` the
-same way as a service with a route. `up` creates the tunnel network even in
-a stack whose only tunnel user is cloudflared. The
-[Dockflare template](dockflare.md) sets this label for you.
+`holo.ingress.controller: tunnel`. When you deploy a routed stack, `holo
+docker up` creates that stack's `--internal` tunnel network and runs
+`docker network connect` to attach cloudflared live without restarting it.
+When you deploy `infra`, holo discovers every existing managed per-stack
+tunnel network of registered stacks and writes them into
+`infra/.compose.auto.ingress.yml`. The [Dockflare template](dockflare.md)
+sets this label for you.
 
 After a `holo docker up` that wired at least one route, holo looks for a
 running container with that label anywhere on the host. If it finds none, it
@@ -157,15 +167,16 @@ services:
       holo.ingress.controller: tunnel
 ```
 
-The label also makes holo attach that container to `tunnel_network`, next to
-the networks that it already has.
+The label also makes holo attach that container to each routed stack's tunnel
+network, next to the networks that it already has.
 
 ### Direct controllers
 
 Caddy carries the label `holo.ingress.controller: direct`. holo attaches it
-to `direct_network` without a route. After a `holo docker up` that wired a
-direct route, holo warns if no running container has that label, as it does
-for tunnel controllers.
+to each routed stack's `--internal` direct network without a route, live on
+app deploys and declaratively when `infra` deploys. After a `holo docker up`
+that wired a direct route, holo warns if no running container has that label,
+as it does for tunnel controllers.
 
 ## Turn a route off on one host
 
@@ -193,6 +204,11 @@ holo skips the route and logs a warning in each case below.
   uses it.
 - The service uses a `network_mode` other than `host`.
 - A service on `network_mode: host` has no `lan_ip`.
+
+If `up` warns that a service sets `dockflare.enable` without `holo.ingress`,
+holo joins it to no tunnel network, so cloudflared can't reach it by name.
+Add `holo.ingress: public` or `private` to the service and keep its own
+`dockflare.*` labels.
 
 If `up` warns that it found no running container with the label
 `holo.ingress.controller`, start the controller. For a tunnel route, see

@@ -100,12 +100,16 @@ with `no service selected`, no service is left in the stack: run
 3. It reads the resolved configuration of the stack.
 4. It stops if containers of another folder use the Compose project of the
    stack. See [Shared hosts](stacks.md#shared-hosts).
-5. It checks the default network configuration.
+5. It checks the default network configuration, validates `holo.networks` and
+   network name collisions, and writes `.compose.auto.networks.yml` if any
+   service uses a cross-stack link. See [Networks](networks.md).
 6. It writes the routes into `.compose.auto.ingress.yml`. See
    [Routes](routes.md).
 7. It creates the missing bind-mount paths under `data_dir`. See
    [Bind mounts](#bind-mounts).
-8. It creates the networks that are missing. See [Networks](#networks).
+8. It creates the networks that are missing, and attaches running or stopped
+   ingress controllers (`cloudflared` or `caddy`) to this stack's ingress
+   networks. See [Networks](#networks).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
    [DNS records](caddy.md#dns-records).
@@ -133,28 +137,28 @@ replaced images.
 ### Generated files
 
 holo writes `.compose.auto.yml`. It also writes `.compose.auto.labels.yml`
-when Compose lists one or more services, and `.compose.auto.ingress.yml` when
+when Compose lists one or more services, `.compose.auto.networks.yml` when a
+service joins a cross-stack link network, and `.compose.auto.ingress.yml` when
 a service gets a route or joins an ingress network.
 Keep `.compose.auto*.yml` out of version control.
 
 To list services, holo writes a temporary auto file beside `.compose.auto.yml`.
-Compose reads the temporary file from the same stack folder and leaves both
+Compose reads the temporary file from the same stack folder and leaves the
 generated override files out of the listing. holo keeps the old auto and
 labels files while Compose lists services. It then replaces the labels file,
 or removes it if the listing is empty or fails. It immediately replaces
 the auto file. Later Compose commands use the final file names.
 
-holo keeps the previous ingress file while Compose reads the configuration
-for route planning. That read leaves the previous ingress file out. holo
-replaces the file when the plan adds routes or connects services to an
-ingress network. An empty plan or a failed resolution removes the old file.
-`down` leaves the ingress file out of its Compose commands and removes it
-after Compose returns.
+holo keeps the previous link-networks and ingress files while Compose reads the
+configuration for planning. That read leaves both files out. holo replaces each
+file when the plan adds link networks or routes, and removes an old file on an
+empty plan or a failed resolution. `down` leaves both files out of its Compose
+commands and removes them after Compose returns.
 
 `.compose.auto.yml` sets the default network of the stack to
-`docker_network`. It includes every enabled service, sorted by path in byte
-order. A regular `.disabled` file in a service folder leaves the service
-out. holo skips hidden folders.
+`<docker_network>_<stack>`. It includes every enabled service, sorted by path
+in byte order. A regular `.disabled` file in a service folder leaves the
+service out. holo skips hidden folders.
 
 `holo docker config` logs the line `generated .compose.auto.yml for network
 <network> with <n> service(s)`. `up` logs it once the stack passes the
@@ -164,10 +168,13 @@ only with `-v`.
 
 ### Networks
 
-The default network of the stack is the external network `docker_network`,
-which is `holo` by default. Every service that does not name its own
-`networks` joins it. `holo docker up` creates the network if it is missing.
-`down` keeps it, so that other stacks and containers can share it.
+The default network of stack `<stack>` is the external network
+`<docker_network>_<stack>`, such as `holo_apps`. Every service that does not
+name its own `networks` joins it, isolated from other stacks. `holo docker up`
+creates the stack's default network, any missing `--internal` link networks
+(`holo_link_<name>`), and any missing `--internal` per-stack ingress networks
+(`holo_tunnel_<stack>`, `holo_direct_<stack>`). `down` keeps those networks.
+See [Networks](networks.md).
 
 ### Labels
 
