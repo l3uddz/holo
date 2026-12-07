@@ -159,6 +159,10 @@ network it creates:
 | Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
 | Cross-stack link | `holo_link_<name>` | Yes | `holo.managed=true`, `holo.link=<name>` |
 
+A network has no `com.docker.compose.project` label if it existed before holo
+added that label, or if holo created it while it skipped host checks. See
+[How controllers attach to per-stack ingress networks](#how-controllers-attach-to-per-stack-ingress-networks).
+
 The three prefix preferences (`docker_network`, `tunnel_network`, and
 `direct_network`) must be pairwise distinct.
 
