@@ -318,7 +318,7 @@ The template SHALL declare two networks: `<name>_internal` with `internal: true`
 
 - **GIVEN** `infra` has `dockflare`, and `apps` has an existing managed tunnel network `holo_tunnel_apps`
 - **WHEN** the user runs `holo docker up infra`
-- **THEN** holo attaches `dockflare-cloudflared` to `holo_tunnel_apps` with `docker network connect`, so it is on `dockflare_egress` and `holo_tunnel_apps`, and not on `holo_infra`
+- **THEN** holo attaches `dockflare-cloudflared` to `holo_tunnel_apps` with `docker network connect`, so it is on `holo_dockflare_egress` and `holo_tunnel_apps`, and not on `holo_infra`
 
 #### Scenario: Peer on the tunnel network
 
@@ -878,7 +878,7 @@ The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CAD
 
 - **GIVEN** `caddy` was created from the template in `infra`, and registered stack `media` has the managed direct network `holo_direct_media`
 - **WHEN** the user runs `holo docker up infra`
-- **THEN** holo attaches `caddy` to `holo_direct_media` with `docker network connect`, so it is on `caddy_internal`, `caddy_egress`, and `holo_direct_media`, and not on `holo_infra` or `holo_media`
+- **THEN** holo attaches `caddy` to `holo_direct_media` with `docker network connect`, so it is on `holo_caddy_internal`, `holo_caddy_egress`, and `holo_direct_media`, and not on `holo_infra` or `holo_media`
 
 #### Scenario: Labels for another Caddy
 

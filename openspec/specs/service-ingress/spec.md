@@ -148,8 +148,8 @@ For stack `<stack>`, holo SHALL attach each service asking for `public` or `priv
 #### Scenario: Tunnel controller
 
 - **GIVEN** the defaults for `docker_network` and `tunnel_network`, an existing managed tunnel network `holo_tunnel_apps`, and `cloudflared` in `infra` on `dockflare_egress` with `holo.ingress.controller: tunnel`
-- **WHEN** holo writes the ingress file
-- **THEN** `cloudflared` gets `holo_tunnel_apps: {}` under `networks`, and no labels
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** the ingress file has no entry for `cloudflared`, and holo attaches `cloudflared` to `holo_tunnel_apps` with `docker network connect`
 
 ### Requirement: Host-mode services
 
