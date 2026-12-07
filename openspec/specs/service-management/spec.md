@@ -103,10 +103,10 @@ The template that `--image` uses SHALL define one service of that name, with eve
 
 #### Scenario: Internal hostname
 
-- **GIVEN** one stack is registered
+- **GIVEN** one stack `apps` is registered
 - **WHEN** the user runs `holo docker new whoami --image traefik/whoami:v1.10`
 - **THEN** `whoami/compose.yml` sets `hostname: "whoami.internal"`
-- **AND** another stack's container on the same network reaches it as `whoami.internal`
+- **AND** another container in the same stack (or linked with `holo.networks`) reaches it as `whoami.internal`
 
 ### Requirement: Template guidance
 
@@ -300,29 +300,29 @@ The `<name>` service SHALL carry Dockflare's route labels with the route turned 
 
 ### Requirement: Dockflare template networks
 
-The template SHALL declare two networks: `<name>_internal` with `internal: true`, and `<name>_egress`. `<name>-redis` and `<name>-socket-proxy` SHALL join only `<name>_internal`. `<name>` SHALL join both, so it reaches the Cloudflare API, and SHALL NOT join `default`, so services on `docker_network` or `tunnel_network` cannot reach it. `<name>-cloudflared` SHALL join `default` and `<name>_egress` in the template, so it reaches `<name>:5000`.
+The template SHALL declare two networks: `<name>_internal` with `internal: true`, and `<name>_egress`. `<name>-redis` and `<name>-socket-proxy` SHALL join only `<name>_internal`. `<name>` SHALL join both, so it reaches the Cloudflare API, and SHALL NOT join `default`, so services on stack or ingress networks cannot reach it. `<name>-cloudflared` SHALL join only `<name>_egress` in the template, so it reaches Cloudflare and `<name>:5000` without joining any stack's default network.
 
 #### Scenario: Backends without internet access
 
 - **WHEN** Compose resolves a stack with `dockflare`
-- **THEN** `dockflare-redis` and `dockflare-socket-proxy` are only on the network `dockflare_internal`, which has no route outside the host
-- **AND** `dockflare` is on `dockflare_internal` and `dockflare_egress`, and not on `docker_network`
+- **THEN** `dockflare-redis` and `dockflare-socket-proxy` are only on `dockflare_internal`, which has no route outside the host
+- **AND** `dockflare` is on `dockflare_internal` and `dockflare_egress`, and not on `holo_infra`
 
 #### Scenario: Peer on the stack's network
 
-- **GIVEN** the Dockflare stack is up, and another container is on `docker_network`
+- **GIVEN** the Dockflare stack is up, and another container is on a stack default network
 - **WHEN** that container connects to `dockflare:5000`
 - **THEN** the connection fails, because the two share no network
 
 #### Scenario: Cloudflared reaches the UI
 
-- **GIVEN** `tunnel_network` is `holo_tunnel` and `docker_network` is `holo`
-- **WHEN** Compose resolves a stack with `dockflare` for `holo docker config`
-- **THEN** `dockflare-cloudflared` is on `holo`, `dockflare_egress`, and `holo_tunnel`
+- **GIVEN** `infra` has `dockflare`, and `apps` has an existing managed tunnel network `holo_tunnel_apps`
+- **WHEN** Compose resolves `infra` for `holo docker config infra`
+- **THEN** `dockflare-cloudflared` is on `dockflare_egress` and `holo_tunnel_apps`, and not on `holo_infra`
 
 #### Scenario: Peer on the tunnel network
 
-- **GIVEN** the Dockflare stack is up, and a routed service, not in host network mode, is on `tunnel_network`
+- **GIVEN** the Dockflare stack is up, and a routed service in `apps`, not in host network mode, is on `holo_tunnel_apps`
 - **WHEN** that service connects to `dockflare:5000`
 - **THEN** the connection fails, because the two share no network
 
@@ -851,13 +851,13 @@ holo SHALL allow an override of a disabled service. Because Compose then does no
 
 ### Requirement: Caddy template services
 
-The Caddy template for the name `<name>` SHALL define two services: `<name>` (caddy-docker-proxy) and `<name>-socket-proxy`. Each SHALL use its service name as `container_name`, `restart: unless-stopped`, and an image pinned to a version tag. Every value SHALL be quoted. The template SHALL define no named volumes, and one network, `<name>_internal`, with `internal: true`.
+The Caddy template for `<name>` SHALL define `<name>` (caddy-docker-proxy) and `<name>-socket-proxy`, each with its service name as `container_name`, `restart: unless-stopped`, and a version-pinned image, with every value quoted and no named volumes. It SHALL define two networks: `<name>_internal` (`internal: true`) and `<name>_egress` (normal bridge for outbound Let's Encrypt traffic).
 
 #### Scenario: Services of a new Caddy service
 
 - **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new caddy --template caddy`
-- **THEN** `caddy/compose.yml` defines the services `caddy` and `caddy-socket-proxy`, the network `caddy_internal` with `internal: true`, and no top-level `volumes` section
+- **THEN** `caddy/compose.yml` defines `caddy` and `caddy-socket-proxy`, the networks `caddy_internal` (`internal: true`) and `caddy_egress`, and no top-level `volumes` section
 - **AND** no image in it ends in `:latest` or `:stable`
 
 ### Requirement: Caddy service
@@ -872,13 +872,13 @@ The `<name>` service SHALL run as `${HOLO_UID}:${HOLO_GID}` with a read-only roo
 
 ### Requirement: Caddy service wiring
 
-The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWORK}`, and `DOCKER_HOST` to `tcp://<name>-socket-proxy:2375`, carry the label `holo.ingress.controller: "direct"`, and declare only the network `<name>_internal`.
+The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CADDY_INGRESS_NETWORKS` to `${HOLO_DIRECT_NETWORK}`, and `DOCKER_HOST` to `tcp://<name>-socket-proxy:2375`, carry the label `holo.ingress.controller: "direct"`, and declare the networks `<name>_internal` and `<name>_egress`.
 
 #### Scenario: Networks after holo wires it
 
-- **GIVEN** `caddy` was created from the template, with the defaults for `docker_network` and `direct_network`
-- **WHEN** the user runs `holo docker config`
-- **THEN** the resolved `caddy` service is on `caddy_internal` and `holo_direct`, and not on `holo`
+- **GIVEN** `caddy` was created from the template in `infra`, and registered stack `media` has the managed direct network `holo_direct_media`
+- **WHEN** the user runs `holo docker config infra`
+- **THEN** the resolved `caddy` service is on `caddy_internal`, `caddy_egress`, and `holo_direct_media`, and not on `holo_infra` or `holo_media`
 
 #### Scenario: Labels for another Caddy
 
@@ -1121,7 +1121,7 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 - **GIVEN** the registered stack `media` has the service `web`
 - **WHEN** the user runs `holo docker new base/web --image nginx:1.27`
-- **THEN** holo fails with an error that `web` already exists in the stack `media`, because stacks share their networks, and creates nothing
+- **THEN** holo fails with an error that `web` already exists in the stack `media` and that service names must be unique across registered stacks, and creates nothing
 
 #### Scenario: Name that is not a hostname label
 
@@ -1173,19 +1173,19 @@ The Caddy service of the Caddy template SHALL have no healthcheck, because its i
 
 ### Requirement: Fixed names of template networks
 
-Every network that a built-in template declares SHALL have the Docker name `holo_` followed by its key, such as `holo_dockflare_internal` for the key `dockflare_internal`, whatever the stack's folder or Compose project is called. The keys SHALL stay `<name>_internal` and `<name>_egress`, so overrides and the networks of services keep working. The shared networks SHALL keep the names of their preferences.
+Every network that a built-in template declares SHALL have the Docker name `holo_` followed by its key, such as `holo_dockflare_internal` for `dockflare_internal` and `holo_caddy_egress` for `caddy_egress`, whatever the stack's folder or Compose project is called. The keys SHALL stay `<name>_internal` and `<name>_egress`, so overrides keep working.
 
 #### Scenario: Dockflare in the infra stack
 
-- **GIVEN** the stack folder `infra` with `dockflare` and `autoheal` from their templates
-- **WHEN** the user runs `holo docker up`
-- **THEN** Docker has the networks `holo_dockflare_internal`, `holo_dockflare_egress` and `holo_autoheal_internal`, and none named `infra_dockflare_internal`, `infra_dockflare_egress` or `infra_autoheal_internal`
+- **GIVEN** the stack folder `infra` with `dockflare`, `caddy`, and `autoheal` from their templates
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** Docker has `holo_dockflare_internal`, `holo_dockflare_egress`, `holo_caddy_internal`, `holo_caddy_egress`, and `holo_autoheal_internal`, and none named `infra_*`
 
 #### Scenario: A service in another stack is routed
 
-- **GIVEN** the infra stack runs Dockflare, and the stack `media` has `plex` with a public route
+- **GIVEN** the infra stack runs Dockflare, and stack `media` has `plex` with a public route
 - **WHEN** the user runs `holo docker up media`
-- **THEN** `plex` joins `docker_network` and `tunnel_network` as before, and no network of Dockflare's template
+- **THEN** `plex` joins `holo_media` and `holo_tunnel_media`, and no network of Dockflare's template
 
 ### Requirement: Infra templates
 
