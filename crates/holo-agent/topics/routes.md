@@ -33,7 +33,8 @@ user asks. holo writes the route into `.compose.auto.ingress.yml`, joins the
 service to this stack's `--internal` ingress network
 (`<tunnel_network>_<stack>` or `<direct_network>_<stack>`), and keeps the
 stack's default network too. On `holo docker up`, holo attaches `cloudflared`
-or `caddy` to that stack's ingress network automatically.
+or `caddy` to that stack's ingress network with `docker network connect`,
+without recreating them.
 
 ## Custom rules
 

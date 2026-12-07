@@ -35,9 +35,9 @@ Cargo workspace; run commands from the repository root.
   collisions, and writes `.compose.auto.networks.yml` for `holo.networks`,
   `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` and `caddy_ingress_network` labels),
-  attaches containers labelled `holo.ingress.controller: tunnel` or `direct`
-  to discovered per-stack ingress networks, and writes
-  `.compose.auto.ingress.yml`, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  and writes `.compose.auto.ingress.yml` (never for the containers labelled
+  `holo.ingress.controller: tunnel` or `direct`, which `deploy.rs` attaches
+  with `docker network connect`), `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
   runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
   for those three CLI commands and stops their child process groups,

@@ -154,9 +154,9 @@ network it creates:
 
 | Network | Docker name (default prefixes) | `--internal` | Docker labels |
 | --- | --- | --- | --- |
-| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>` |
-| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>` |
-| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>` |
+| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
+| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
+| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
 | Cross-stack link | `holo_link_<name>` | Yes | `holo.managed=true`, `holo.link=<name>` |
 
 The three prefix preferences (`docker_network`, `tunnel_network`, and
@@ -196,10 +196,17 @@ tunnel or direct route:
    `.compose.auto.ingress.yml`, so Caddy knows which network holds that
    container's upstream IP.
 
-When you later deploy `infra` (`holo docker up infra`), holo lists existing
-managed per-stack ingress networks of registered stacks and writes them into
-`infra/.compose.auto.ingress.yml`, so recreated controllers stay attached to
-every routed stack.
+When you deploy `infra` (`holo docker up infra`), holo finds the tunnel and
+direct networks of every registered stack and attaches cloudflared and Caddy
+to them the same way: before `docker compose up -d`, and again after it in
+case Compose recreated them. holo never writes these networks into the
+generated files of `infra`, so a new routed stack never changes the
+controllers' Compose configuration and never makes Compose recreate them.
+
+The stack networks that holo creates also carry Docker Compose's
+`com.docker.compose.project` label, so tools that group networks by Compose
+project show them under their stack. Link networks span two stacks and carry
+no project label.
 
 ### Generated file
 

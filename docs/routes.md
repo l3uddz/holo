@@ -142,10 +142,10 @@ cloudflared serves the tunnel routes. It carries the label
 `holo.ingress.controller: tunnel`. When you deploy a routed stack, `holo
 docker up` creates that stack's `--internal` tunnel network and runs
 `docker network connect` to attach cloudflared live without restarting it.
-When you deploy `infra`, holo discovers every existing managed per-stack
-tunnel network of registered stacks and writes them into
-`infra/.compose.auto.ingress.yml`. The [Dockflare template](dockflare.md)
-sets this label for you.
+When you deploy `infra`, holo attaches cloudflared to every routed stack's
+tunnel network the same way, also after Compose recreates it. A new routed
+stack never makes holo recreate cloudflared. The
+[Dockflare template](dockflare.md) sets this label for you.
 
 After a `holo docker up` that wired at least one route, holo looks for a
 running container with that label anywhere on the host. If it finds none, it
@@ -173,8 +173,8 @@ network, next to the networks that it already has.
 ### Direct controllers
 
 Caddy carries the label `holo.ingress.controller: direct`. holo attaches it
-to each routed stack's `--internal` direct network without a route, live on
-app deploys and declaratively when `infra` deploys. After a `holo docker up`
+to each routed stack's `--internal` direct network without a route, with
+`docker network connect`, when a routed stack or `infra` deploys. After a `holo docker up`
 that wired a direct route, holo warns if no running container has that label,
 as it does for tunnel controllers.
 
