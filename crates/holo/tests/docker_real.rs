@@ -980,10 +980,15 @@ fn assert_controller_kept_and_rejoined(
     assert_eq!(container(stack_ctrl, "proxy"), proxy);
     assert!(can_reach(&proxy, "web-c", 8080));
 
-    fx.holo("config.toml")
-        .args(["docker", "down", stack_ctrl])
-        .assert()
-        .success();
+    // A changed configuration makes Compose recreate the running controller
+    // during `up`, after holo attached the old container.
+    Fixture::service(
+        &fx.stack_dir("stacks", "tun-ctrl"),
+        "proxy",
+        image,
+        "    labels:\n      holo.ingress.controller: \"tunnel\"\n    environment:\n      \
+         REVISION: \"2\"\n",
+    );
     fx.up(stack_ctrl);
     let recreated = container(stack_ctrl, "proxy");
     assert_ne!(recreated, proxy);
