@@ -4602,7 +4602,7 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
     let compose = fx.read("home/holo/infra/caddy/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=caddy version=6 service=caddy "));
+    assert!(compose.starts_with("# holo-template: template=caddy version=7 service=caddy "));
     fx.holo()
         .args(["docker", "ls", "infra"])
         .assert()

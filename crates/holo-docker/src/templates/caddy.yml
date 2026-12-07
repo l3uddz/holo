@@ -33,8 +33,8 @@
 # Labels for another Caddy, which start with caddy, are ignored.
 #
 # At deploy time holo adds the holo.managed and holo.stack labels, attaches
-# Caddy to the direct network (`holo config get direct_network`), and creates
-# missing bind-mount paths under ${HOLO_DATA_DIR}. To change this service,
+# Caddy to each routed stack's direct network (<direct_network>_<stack>), and
+# creates missing bind-mount paths under ${HOLO_DATA_DIR}. To change this service,
 # put the changes in compose.local.yml next to this file; holo merges it over
 # this one and never changes it.
 services:
@@ -55,8 +55,9 @@ services:
     # so nothing here can ask Caddy whether it serves. Docker still
     # restarts it when it exits.
     labels:
-      # holo attaches containers with this label to the direct network, and
-      # `holo docker up` warns when direct routes exist but none of them runs.
+      # holo attaches containers with this label to each routed stack's direct
+      # network, and `holo docker up` warns when direct routes exist but none
+      # of them runs.
       holo.ingress.controller: "direct"
     environment:
       # Only labels with this prefix count, so another Caddy on this host and
@@ -66,7 +67,10 @@ services:
       # the admin API is not needed. This turns it off unless a holo.caddy
       # label sets Caddy's admin option, which the trust above covers.
       CADDY_ADMIN: "off"
-      # Services are reached only on the direct network.
+      # Kept non-empty so caddy-docker-proxy only calls GET /networks (which
+      # the socket proxy allows) instead of inspecting containers. holo stamps
+      # caddy_ingress_network on each direct-routed container to select its
+      # per-stack direct network (<direct_network>_<stack>).
       CADDY_INGRESS_NETWORKS: "${HOLO_DIRECT_NETWORK:?run it through holo docker}"
       DOCKER_HOST: "tcp://__NAME__-socket-proxy:2375"
       # All of Caddy's state in the one folder below: certificates and the
@@ -87,10 +91,12 @@ services:
       - target: "443"
         published: "443"
         protocol: "udp"
-    # Only the way to the proxy here. holo adds the direct network, which is
-    # also Caddy's way out to Let's Encrypt, so it must not be internal.
+    # __NAME___internal reaches the socket proxy; __NAME___egress gives Caddy
+    # outbound internet for Let's Encrypt because each stack's direct network
+    # is --internal. holo attaches each routed stack's direct network on deploy.
     networks:
       "__NAME___internal": {}
+      "__NAME___egress": {}
     depends_on:
       - "__NAME__-socket-proxy"
 
@@ -140,3 +146,7 @@ networks:
     internal: true
     # holo_ and the service name, whatever the stack is called.
     name: "holo___NAME___internal"
+  # Outbound internet for Let's Encrypt ACME requests, since each routed
+  # stack's direct network is --internal.
+  "__NAME___egress":
+    name: "holo___NAME___egress"
