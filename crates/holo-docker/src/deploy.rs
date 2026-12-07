@@ -226,14 +226,11 @@ impl<'a> Deployment<'a> {
 
         step!("starting containers");
         changing.set(true);
-        self.compose(["up", "-d", "--remove-orphans"], prepared.wired.overrides)?;
-        // Compose may have created or recreated a controller of this stack,
-        // which then lacks the networks connected above.
         let own_controllers: Vec<_> = attach
             .into_iter()
             .filter(|(net, _)| prepared.wired.controllers.contains(net))
             .collect();
-        self.attach_controllers(&own_controllers)?;
+        self.start_containers(prepared.wired.overrides, &own_controllers)?;
         for net in prepared.wired.routes {
             self.check_controller(net)?;
         }
@@ -700,6 +697,23 @@ impl<'a> Deployment<'a> {
     /// Attaches existing controller containers (running or stopped, excluding
     /// host, none and shared network modes) to each network of `targets` they
     /// are not on yet. Errors warn and do not fail `up`.
+    /// Runs `up -d`, then attaches this stack's controllers again: Compose
+    /// may have created or recreated one, which then lacks the networks
+    /// connected before. This also runs when `up -d` fails after it
+    /// recreated a controller, unless holo was interrupted.
+    fn start_containers(
+        &self,
+        overrides: Overrides,
+        controllers: &[(Net, Vec<String>)],
+    ) -> Result<()> {
+        let started = match self.compose(["up", "-d", "--remove-orphans"], overrides) {
+            Ok(()) => Ok(()),
+            Err(err) => Err(interrupt::before_recovery(err)?),
+        };
+        self.attach_controllers(controllers)?;
+        started
+    }
+
     fn attach_controllers(&self, targets: &[(Net, Vec<String>)]) -> Result<()> {
         for (net, networks) in targets {
             self.attach_controllers_for(*net, networks)?;
@@ -945,8 +959,7 @@ impl<'a> Deployment<'a> {
     }
 
     /// Validates link networks and network collisions, writes
-    /// `.compose.auto.networks.yml`, discovers controller networks when needed,
-    /// and writes `.compose.auto.ingress.yml`.
+    /// `.compose.auto.networks.yml`, and writes `.compose.auto.ingress.yml`.
     fn wire_overrides(&self, config: &Value) -> Result<(Wired, Plan)> {
         let net_plan = networks::plan(config)?;
         networks::check_collisions(self.config, self.name, &net_plan.links)?;

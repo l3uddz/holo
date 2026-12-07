@@ -120,7 +120,8 @@ esac
 /// `ps` prints the test's `controllers`, or fails when `ps-fails` exists;
 /// it lists no containers of the project for the image step, and the
 /// folder listing as [`FAKE_DOCKER`] does. `--no-env-resolution` prints
-/// `unresolved.json`, or fails without it.
+/// `unresolved.json`, or fails without it. `up -d` fails when `up-fails`
+/// exists.
 const INGRESS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 case "$*" in
@@ -151,6 +152,7 @@ case "$*" in
     cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
   "network connect"*) [ -e "$HOLO_TEST_DIR/connect-fails" ] && exit 1; true ;;
+  *" up -d "*) [ -e "$HOLO_TEST_DIR/up-fails" ] && exit 1; true ;;
   *"config --services"*) printf 'cloudflared\nredis\n' ;;
   *"config --no-interpolate --format json"*) cat "$HOLO_TEST_DIR/raw.json" 2>/dev/null || true ;;
   *" -f .compose.auto.labels.yml "*"config --format json"*)
@@ -4440,7 +4442,23 @@ fn docker_controller_discovery_failure_fails_only_up() {
         ));
     let log = fx.read("docker.log");
     assert!(log.contains("network ls --format {{.Name}}\n"), "{log}");
+    assert!(!log.contains(" pull"), "{log}");
     assert!(!log.contains("up -d"), "{log}");
+}
+
+/// Compose may recreate a controller and then fail on another service, so
+/// the controller joins its networks again before holo reports the failure.
+#[test]
+fn docker_up_attaches_a_controller_after_a_failed_up() {
+    let fx = ingress_fixture(CONTROLLER_ONLY);
+    fx.write("attach-controllers", "cf1\tholo_dockflare_egress\n");
+    fx.write("tunnel-networks", "holo_tunnel_stack\n");
+    fx.write("up-fails", "");
+    fx.holo().args(["docker", "up"]).assert().failure();
+    let log = fx.read("docker.log");
+    let up_d = log.find("up -d --remove-orphans\n").unwrap();
+    let connect = "network connect holo_tunnel_stack cf1\n";
+    assert!(log.rfind(connect).unwrap() > up_d, "{log}");
 }
 
 #[test]

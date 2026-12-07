@@ -113,7 +113,7 @@ When `.compose.auto.ingress.yml` for `<stack>` declares `<direct_network>_<stack
 
 ### Requirement: Attach controllers live on up
 
-Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each target a container is not on. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, it SHALL repeat this for the kinds this stack declares a controller of. Failures SHALL warn, not fail `up`.
+Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each target a container is not on. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, even a failed one, it SHALL repeat this for its own controller kinds. These failures SHALL only warn.
 
 #### Scenario: New routed stack attaches live to running or stopped cloudflared
 
@@ -132,6 +132,12 @@ Before `docker compose up -d`, `holo docker up` SHALL list controllers with `doc
 - **GIVEN** registered stacks `apps` and `media` have `holo_tunnel_apps` and `holo_tunnel_media`, and `infra`'s `cloudflared` has no container
 - **WHEN** the user runs `holo docker up infra`
 - **THEN** after `docker compose up -d`, holo runs `docker network connect holo_tunnel_apps <id>` and `docker network connect holo_tunnel_media <id>` for the new container
+
+#### Scenario: Controller recreated by a failed up
+
+- **GIVEN** `holo_tunnel_apps` exists, and `docker compose up -d` in `infra` recreates `cloudflared` and then fails on another service
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo runs `docker network connect holo_tunnel_apps <id>` for the new container and then reports the failure of `up -d`
 
 #### Scenario: Controller already attached or host-mode skipped
 
