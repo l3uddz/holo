@@ -198,7 +198,7 @@ tunnel or direct route:
 
 When you deploy `infra` (`holo docker up infra`), holo finds the tunnel and
 direct networks of every registered stack and attaches cloudflared and Caddy
-to them the same way: before `docker compose up -d`, and again after it in
+(controllers without `network_mode`) to them the same way: before `docker compose up -d`, and again after it in
 case Compose recreated them. holo never writes these networks into the
 generated files of `infra`, so a new routed stack never changes the
 controllers' Compose configuration and never makes Compose recreate them.
@@ -208,7 +208,15 @@ The stack networks that holo creates also carry Docker Compose's
 project show them under their stack. `<project>` is the project name that
 Compose resolves for the stack: the stack's folder name, unless the stack
 sets `name:` or `COMPOSE_PROJECT_NAME`. Link networks span two stacks and
-carry no project label.
+carry no project label. Docker can't change the labels of a network, so a
+network created before holo added this label keeps none, until you remove
+it and deploy again. When holo skips host checks, it has no project name and
+creates the network without the label.
+
+holo never disconnects a controller. After `holo stack rm`, a controller stays
+on the old stack's ingress network until Compose recreates it. To remove that
+network, first run `docker network disconnect <network> <controller>`, then
+`docker network rm <network>`.
 
 ### Generated file
 

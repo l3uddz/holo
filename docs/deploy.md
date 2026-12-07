@@ -109,8 +109,9 @@ with `no service selected`, no service is left in the stack: run
    [Bind mounts](#bind-mounts).
 8. It creates the networks that are missing, and attaches running or stopped
    ingress controllers (`cloudflared` or `caddy`) to this stack's ingress
-   networks. If the stack has a controller, holo also attaches it to the
-   tunnel or direct networks of every registered stack. See
+   networks. If the stack has a controller without `network_mode`, holo
+   also attaches it to the tunnel or direct networks of every registered
+   stack. See
    [Networks](#networks).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
@@ -136,8 +137,9 @@ with `no service selected`, no service is left in the stack: run
 
 If holo cannot read the resolved configuration in step 3 or find the project
 name, it warns `skipping host checks`. It skips the folder and default
-network checks, routes, bind-mount paths, DNS records, and the steps for
-replaced images.
+network checks, routes, bind-mount paths, controller attachment, DNS
+records, and the steps for replaced images. The networks it creates then get
+no `com.docker.compose.project` label.
 
 ### Generated files
 
@@ -186,8 +188,9 @@ See [Networks](networks.md).
 Every service gets the labels `holo.managed=true` and
 `holo.stack=<stack folder name>`, merged with its own labels. The network
 that holo creates gets `holo.managed=true`. The stack's default and
-ingress networks also get `com.docker.compose.project` with the stack's
-Compose project name. To find the containers of a
+ingress networks that holo creates also get `com.docker.compose.project`
+with the stack's Compose project name. Networks that already exist keep
+their labels. To find the containers of a
 stack, run, for example:
 
 ```sh

@@ -34,7 +34,9 @@ service to this stack's `--internal` ingress network
 (`<tunnel_network>_<stack>` or `<direct_network>_<stack>`), and keeps the
 stack's default network too. On `holo docker up`, holo attaches `cloudflared`
 or `caddy` to that stack's ingress network with `docker network connect`,
-without recreating them.
+without recreating them. If holo warns `could not attach … controller`, the
+controller can't reach that stack: fix the cause in the warning and run
+`holo docker up <stack>` again.
 
 ## Custom rules
 

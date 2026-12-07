@@ -89,11 +89,11 @@ When `up` cannot read the resolved configuration, or it names no project, holo S
 
 ### Requirement: Docker network
 
-For stack `<stack>`, holo SHALL look for `<docker_network>_<stack>` by exact name in `docker network ls --format {{.Name}}`, never by pattern or ID prefix. When missing, holo SHALL create it with `docker network create --label holo.managed=true --label holo.stack=<stack> --label com.docker.compose.project=<project> <docker_network>_<stack>` (see Compose project label on stack networks). When `docker network ls` fails, holo SHALL fail without creating a network.
+For stack `<stack>`, holo SHALL look for `<docker_network>_<stack>` by exact name in `docker network ls --format {{.Name}}`, never by pattern or ID prefix. When missing, holo SHALL create it with `docker network create --label holo.managed=true --label holo.stack=<stack> --label com.docker.compose.project=<project> <docker_network>_<stack>`, with the project label only as Compose project label on stack networks allows. When `docker network ls` fails, holo SHALL fail without creating a network.
 
 #### Scenario: First deploy of stack apps
 
-- **GIVEN** `holo_apps` does not exist and `docker_network` is `holo`
+- **GIVEN** `holo_apps` does not exist, `docker_network` is `holo`, and `apps` resolves to the project `apps`
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo creates the network with `docker network create --label holo.managed=true --label holo.stack=apps --label com.docker.compose.project=apps holo_apps`
 
@@ -207,7 +207,7 @@ When `.compose.auto.ingress.yml` for `<stack>` declares `<tunnel_network>_<stack
 
 #### Scenario: First routed deploy
 
-- **GIVEN** `holo_apps` exists, `holo_tunnel_apps` does not, and one service in `apps` gets a public route
+- **GIVEN** `holo_apps` exists, `holo_tunnel_apps` does not, `apps` resolves to the project `apps`, and one service in `apps` gets a public route
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs `docker network ls --format {{.Name}}` once and then `docker network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=apps --label com.docker.compose.project=apps holo_tunnel_apps`
 
@@ -301,7 +301,7 @@ When `.compose.auto.ingress.yml` for `<stack>` declares `<direct_network>_<stack
 
 #### Scenario: First direct deploy
 
-- **GIVEN** `holo_media` exists, `holo_direct_media` does not, and one service in `media` gets a direct route
+- **GIVEN** `holo_media` exists, `holo_direct_media` does not, `media` resolves to the project `media`, and one service in `media` gets a direct route
 - **WHEN** the user runs `holo docker up media`
 - **THEN** holo runs `docker network ls --format {{.Name}}` once and then `docker network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=media --label com.docker.compose.project=media holo_direct_media`, before `docker compose pull`
 
@@ -1098,7 +1098,7 @@ Before `docker compose up -d`, `holo docker up` SHALL list controllers with `doc
 
 #### Scenario: Controller stack after a new routed stack
 
-- **GIVEN** `cloudflared` in `infra` is attached to `holo_tunnel_apps`, and the user then deploys a new routed stack `media`, which attaches it to `holo_tunnel_media`
+- **GIVEN** `infra` was last deployed by a holo that writes no controller networks, `cloudflared` in `infra` is attached to `holo_tunnel_apps`, and the user then deploys a new routed stack `media`, which attaches it to `holo_tunnel_media`
 - **WHEN** the user runs `holo docker up infra`
 - **THEN** `infra/.compose.auto.ingress.yml` names no network for `cloudflared`, Compose keeps the same `cloudflared` container, and holo runs no `docker network connect` for it
 
