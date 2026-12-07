@@ -217,9 +217,11 @@ network created before holo added this label keeps none, until you remove
 it and deploy again. When holo skips host checks, it has no project name and
 creates the network without the label.
 
-holo never disconnects a controller. After `holo stack rm`, a controller stays
-on the old stack's ingress network until Compose recreates it. To remove that
-network, first run `docker network disconnect <network> <controller>`, then
+When you remove a stack with `holo stack rm`, the controllers stay on its
+ingress networks until you deploy `infra` again. That `up` detaches them with
+`docker network disconnect`, without recreating them. holo detaches
+controllers only from managed tunnel and direct networks of stacks that are
+no longer registered. After that, you can remove such a network with
 `docker network rm <network>`.
 
 ### Generated file

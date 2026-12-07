@@ -144,7 +144,8 @@ docker up` creates that stack's `--internal` tunnel network and runs
 `docker network connect` to attach cloudflared live without restarting it.
 When you deploy `infra`, holo attaches cloudflared to every routed stack's
 tunnel network the same way, also after Compose recreates it, unless
-cloudflared sets `network_mode`. A new routed
+cloudflared sets `network_mode`. It also detaches cloudflared from the tunnel
+network of a stack that you removed with `holo stack rm`. A new routed
 stack never makes holo recreate cloudflared. The
 [Dockflare template](dockflare.md) sets this label for you.
 

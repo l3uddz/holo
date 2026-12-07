@@ -111,7 +111,8 @@ with `no service selected`, no service is left in the stack: run
    ingress controllers (`cloudflared` or `caddy`) to this stack's ingress
    networks. If the stack has a controller without `network_mode`, holo
    also attaches it to the tunnel or direct networks of every registered
-   stack. See
+   stack, and detaches it from those of stacks that are no longer
+   registered. See
    [Networks](#networks).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
