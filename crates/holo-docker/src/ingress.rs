@@ -9,8 +9,9 @@
 //!   stack's direct network (`<direct_network>_<stack>`).
 //!
 //! A container labelled `holo.ingress.controller: tunnel` or `direct`, such
-//! as cloudflared or Caddy, joins every discovered per-stack ingress network
-//! of that kind (plus its own stack's when routed) without a route.
+//! as cloudflared or Caddy, gets no route and no entry in this file: `up`
+//! attaches it to the per-stack ingress networks of that kind with
+//! `docker network connect`.
 //!
 //! Planning is a pure function of the resolved configuration and the
 //! [`Settings`], so every rule is testable without `docker`.
@@ -996,15 +997,6 @@ mod tests {
             service[key] = value.clone();
         }
         json!({ "cloudflared": service })
-    }
-
-    #[test]
-    fn fresh_controller_with_no_discovered_networks_writes_nothing() {
-        let fx = Fixture::new();
-        let services = controller_with(&json!({}));
-        let plan = fx.plan(&services);
-        assert!(plan.is_empty());
-        assert!(!plan.uses_own(Net::Tunnel));
     }
 
     /// `up` attaches controllers with `docker network connect`, so a new

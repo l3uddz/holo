@@ -154,9 +154,9 @@ network it creates:
 
 | Network | Docker name (default prefixes) | `--internal` | Docker labels |
 | --- | --- | --- | --- |
-| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
-| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
-| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>`, `com.docker.compose.project=<stack>` |
+| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
+| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
+| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
 | Cross-stack link | `holo_link_<name>` | Yes | `holo.managed=true`, `holo.link=<name>` |
 
 The three prefix preferences (`docker_network`, `tunnel_network`, and
@@ -205,8 +205,9 @@ controllers' Compose configuration and never makes Compose recreate them.
 
 The stack networks that holo creates also carry Docker Compose's
 `com.docker.compose.project` label, so tools that group networks by Compose
-project show them under their stack. Link networks span two stacks and carry
-no project label.
+project show them under their stack. `<project>` is the stack's Compose
+project name, which is the stack's folder name unless the stack sets
+`name:`. Link networks span two stacks and carry no project label.
 
 ### Generated file
 
