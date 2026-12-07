@@ -220,9 +220,9 @@ creates the network without the label.
 When you remove a stack with `holo stack rm`, the controllers stay on its
 ingress networks until you deploy `infra` again. That `up` detaches them with
 `docker network disconnect`, without recreating them. holo detaches
-controllers only from managed tunnel and direct networks of stacks that are
-no longer registered. After that, you can remove such a network with
-`docker network rm <network>`.
+controllers only from managed tunnel and direct networks whose `holo.stack`
+label names a stack that is no longer registered. Once no container uses
+such a network, you can remove it with `docker network rm <network>`.
 
 ### Generated file
 
