@@ -40,7 +40,8 @@ or `caddy` to that stack's ingress network automatically.
 - Tunnel: for a custom hostname or path rules, set your own `dockflare.*`
   labels and keep `holo.ingress: public` or `private`. holo then only adds
   the tunnel network and writes no Access group: set `dockflare.access.groups`
-  yourself. Without `holo.ingress`, the service never joins the network.
+  yourself. Without `holo.ingress`, the service never joins the network,
+  and `up` warns that `dockflare.enable` is set without `holo.ingress`.
 - Direct: your own `holo.caddy` labels win, and holo adds this stack's direct
   network and stamps `caddy_ingress_network` (unless you already set it).
   Labels that start with plain `caddy` do nothing. Do not set

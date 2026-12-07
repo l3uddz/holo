@@ -886,6 +886,19 @@ fn per_stack_tunnel_networks_isolate_stacks_and_attach_controllers() {
         "ctrl-stop",
         &["--label", "holo.ingress.controller=tunnel", &image],
     );
+    // Shares the running controller's namespace, so Docker can't attach it.
+    let shared_ns = format!("container:{running_ctrl}");
+    fx.other(
+        &["run", "-d"],
+        "ctrl-shared",
+        &[
+            "--network",
+            &shared_ns,
+            "--label",
+            "holo.ingress.controller=tunnel",
+            &image,
+        ],
+    );
 
     let tunnel_svc = format!(
         "{HTTP_LISTENER}    labels:\n      holo.ingress: \"public\"\n      holo.port: \"8080\"\n"
@@ -900,7 +913,8 @@ fn per_stack_tunnel_networks_isolate_stacks_and_attach_controllers() {
     fx.add("config.toml", &dir_b);
     let stack_b = format!("{}-tun-b", fx.prefix);
 
-    fx.up(&stack_a);
+    let up_a = fx.up(&stack_a);
+    assert!(!up_a.contains("could not attach"), "{up_a}");
     fx.up(&stack_b);
 
     let net_a = format!("{}-tunnel_{stack_a}", fx.prefix);
@@ -1015,4 +1029,39 @@ fn stopped_container_from_prior_network_migrates_to_per_stack_network() {
     let nets = container_networks(&new_cid);
     assert_eq!(nets, vec![format!("{}_{stack}", fx.prefix)]);
     assert!(!nets.contains(&prior_net), "{nets:?}");
+}
+
+/// A host upgraded from the shared layout: the running container moves to
+/// its stack's network on a plain `up`.
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn running_container_from_prior_network_moves_to_per_stack_network() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let stack = fx.stack("mig-run", &fx.image("app", "1"));
+    let prior_prefix = format!("{}-old", fx.prefix);
+    let out = fx
+        .holo("config.toml")
+        .env("HOLO_DOCKER_NETWORK", &prior_prefix)
+        .args(["-v", "docker", "up", &stack])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let prior_net = format!("{prior_prefix}_{stack}");
+    assert_eq!(
+        container_networks(&container(&stack, "app")),
+        vec![prior_net]
+    );
+
+    fx.up(&stack);
+    let cid = container(&stack, "app");
+    assert!(running(&cid));
+    assert_eq!(
+        container_networks(&cid),
+        vec![format!("{}_{stack}", fx.prefix)]
+    );
 }

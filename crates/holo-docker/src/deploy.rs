@@ -1239,10 +1239,11 @@ fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> 
     ids
 }
 
-/// Host and none mode list only that network, and a container that shares
-/// another one's namespace (`container:` or `service:` mode) lists none.
+/// Host and none mode list only that network. A container that shares
+/// another one's namespace (`container:` or `service:` mode) lists no
+/// network; the `container:` prefix covers a Docker that prints the mode.
 fn is_unattachable_mode(nets: &str) -> bool {
-    nets.is_empty() || nets == "host" || nets == "none"
+    nets.is_empty() || nets == "host" || nets == "none" || nets.starts_with("container:")
 }
 
 fn run_with_profile_fallback(

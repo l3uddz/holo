@@ -3927,6 +3927,21 @@ fn ingress_fixture(services: &str) -> Fixture {
 const PUBLIC_REDIS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"hostname":"redis.internal","networks":{"default":null}}}"#;
 
 #[test]
+fn docker_config_warns_about_an_own_dockflare_route_without_an_intent() {
+    let fx = ingress_fixture(
+        r#"{"web":{"labels":{"dockflare.enable":"true","dockflare.hostname":"web.example.com","dockflare.service":"http://web:80"},"networks":{"default":null}}}"#,
+    );
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "web: dockflare.enable is set without holo.ingress",
+        ));
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+}
+
+#[test]
 fn docker_config_writes_tunnel_routes_and_validates_them() {
     let fx = ingress_fixture(PUBLIC_REDIS);
     fx.holo()
@@ -4370,7 +4385,8 @@ fn docker_up_live_attaches_controllers_and_skips_attached_and_host_mode() {
          already333\tholo_dockflare_egress,holo_tunnel_stack\n\
          host444\thost\n\
          none555\tnone\n\
-         shared666\t\n",
+         shared666\t\n\
+         mode777\tcontainer:abc123\n",
     );
     fx.write("controllers", "run111\n");
     fx.holo().args(["docker", "up"]).assert().success();
@@ -4383,7 +4399,7 @@ fn docker_up_live_attaches_controllers_and_skips_attached_and_host_mode() {
         .unwrap();
     let up_d = log.find("up -d --remove-orphans\n").unwrap();
     assert!(connect_run < up_d && connect_stop < up_d, "{log}");
-    for skipped in ["already333", "host444", "none555", "shared666"] {
+    for skipped in ["already333", "host444", "none555", "shared666", "mode777"] {
         assert!(!log.contains(skipped), "{skipped} should be skipped: {log}");
     }
 

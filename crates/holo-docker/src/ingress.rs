@@ -413,8 +413,8 @@ fn unreached_dockflare_route(
     });
     (!reached).then(|| {
         format!(
-            "{name}: dockflare.enable is set without {INTENT}, so cloudflared cannot reach \
-             it; set {INTENT} to public or private"
+            "{name}: dockflare.enable is set without {INTENT}, so holo joins it to no tunnel \
+             network and cloudflared cannot reach it by name; set {INTENT} to public or private"
         )
     })
 }

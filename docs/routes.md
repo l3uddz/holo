@@ -205,6 +205,11 @@ holo skips the route and logs a warning in each case below.
 - The service uses a `network_mode` other than `host`.
 - A service on `network_mode: host` has no `lan_ip`.
 
+If `up` warns that a service sets `dockflare.enable` without `holo.ingress`,
+holo joins it to no tunnel network, so cloudflared can't reach it by name.
+Add `holo.ingress: public` or `private` to the service and keep its own
+`dockflare.*` labels.
+
 If `up` warns that it found no running container with the label
 `holo.ingress.controller`, start the controller. For a tunnel route, see
 [Dockflare](dockflare.md). For a direct route, see [Caddy](caddy.md).
