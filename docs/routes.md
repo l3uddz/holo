@@ -155,7 +155,7 @@ warns. The warning never fails the command, and the routes stay wired. The
 order in which stacks deploy does not matter.
 
 If `docker network connect` fails, holo warns `could not attach tunnel
-controller <id> to <network>` and continues. The controller then runs but
+controller <name> to <network>` and continues. The controller then runs but
 can't reach that stack. Fix the cause in the warning, then run
 `holo docker up <stack>` again.
 

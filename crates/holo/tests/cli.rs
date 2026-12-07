@@ -4078,7 +4078,7 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
          network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=stack --label com.docker.compose.project=stack holo_tunnel_stack\n\
-         ps -a --filter label=holo.ingress.controller=tunnel --format {{.ID}}\t{{.Networks}}\n\
+         ps -a --filter label=holo.ingress.controller=tunnel --format {{.Names}}\t{{.Networks}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml up -d --remove-orphans\n\
@@ -4183,7 +4183,7 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
          network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=stack --label com.docker.compose.project=stack holo_direct_stack\n\
-         ps -a --filter label=holo.ingress.controller=direct --format {{.ID}}\t{{.Networks}}\n\
+         ps -a --filter label=holo.ingress.controller=direct --format {{.Names}}\t{{.Networks}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml up -d --remove-orphans\n\
@@ -4331,7 +4331,10 @@ fn docker_up_attaches_a_tunnel_controller_to_discovered_networks() {
         .args(["docker", "up"])
         .assert()
         .success()
-        .stderr(predicate::str::contains("tunnel route").not());
+        .stderr(predicate::str::contains("tunnel route").not())
+        .stderr(predicate::str::contains(
+            "attached tunnel controller cf1 to holo_tunnel_stack",
+        ));
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
     let log = fx.read("docker.log");
     let connect = "network connect holo_tunnel_stack cf1\n";
@@ -4428,7 +4431,8 @@ fn docker_up_live_attaches_controllers_and_skips_attached_and_host_mode() {
         .success()
         .stderr(predicate::str::contains(
             "could not attach tunnel controller run111 to holo_tunnel_stack",
-        ));
+        ))
+        .stderr(predicate::str::contains("attached tunnel controller").not());
 }
 
 #[test]
@@ -4466,7 +4470,13 @@ fn docker_up_detaches_a_controller_from_an_unregistered_stack() {
         "tunnel-networks",
         "holo_tunnel_stack\tstack\nold_tunnel_stack\tstack\nholo_tunnel_old\told\n",
     );
-    fx.holo().args(["docker", "up"]).assert().success();
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "detached tunnel controller cf1 from holo_tunnel_old",
+        ));
     let log = fx.read("docker.log");
     let up_d = log.find("up -d --remove-orphans\n").unwrap();
     let detach = "network disconnect holo_tunnel_old cf1\n";

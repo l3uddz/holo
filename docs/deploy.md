@@ -112,8 +112,9 @@ with `no service selected`, no service is left in the stack: run
    networks. If the stack has a controller without `network_mode`, holo
    also attaches it to the tunnel or direct networks of every registered
    stack, and detaches it from those of stacks that are no longer
-   registered. See
-   [Networks](#networks).
+   registered. It shows one line for each attach, such as `attached tunnel
+   controller dockflare-cloudflared to holo_tunnel_apps`, and one for each
+   detach. See [Networks](#networks).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
    [DNS records](caddy.md#dns-records).

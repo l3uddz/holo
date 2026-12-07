@@ -769,7 +769,7 @@ impl<'a> Deployment<'a> {
                 "--filter",
                 &filter,
                 "--format",
-                "{{.ID}}\t{{.Networks}}",
+                "{{.Names}}\t{{.Networks}}",
             ],
         )
         .envs(&self.env)
@@ -783,34 +783,38 @@ impl<'a> Deployment<'a> {
             }
         };
         for network in &target.attach {
-            for id in controllers_to_attach(&output, network) {
-                self.connect_controller(kind, network, id)?;
+            for name in controllers_to_attach(&output, network) {
+                self.connect_controller(kind, network, name)?;
             }
         }
         for network in &target.detach {
-            for id in controllers_on(&output, network) {
-                self.disconnect_controller(kind, network, id)?;
+            for name in controllers_on(&output, network) {
+                self.disconnect_controller(kind, network, name)?;
             }
         }
         Ok(())
     }
 
-    fn connect_controller(&self, kind: &str, network: &str, id: &str) -> Result<()> {
-        debug!("attaching {kind} controller {id} to {network}");
-        let cmd = Cmd::new("docker", ["network", "connect", network, id]);
-        if let Err(err) = cmd.envs(&self.env).output(self.stack.root()) {
-            let err = interrupt::before_recovery(err)?;
-            warn!("could not attach {kind} controller {id} to {network}: {err:#}");
+    fn connect_controller(&self, kind: &str, network: &str, name: &str) -> Result<()> {
+        let cmd = Cmd::new("docker", ["network", "connect", network, name]);
+        match cmd.envs(&self.env).output(self.stack.root()) {
+            Ok(_) => note!("attached {kind} controller {name} to {network}"),
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                warn!("could not attach {kind} controller {name} to {network}: {err:#}");
+            }
         }
         Ok(())
     }
 
-    fn disconnect_controller(&self, kind: &str, network: &str, id: &str) -> Result<()> {
-        debug!("detaching {kind} controller {id} from {network}");
-        let cmd = Cmd::new("docker", ["network", "disconnect", network, id]);
-        if let Err(err) = cmd.envs(&self.env).output(self.stack.root()) {
-            let err = interrupt::before_recovery(err)?;
-            warn!("could not detach {kind} controller {id} from {network}: {err:#}");
+    fn disconnect_controller(&self, kind: &str, network: &str, name: &str) -> Result<()> {
+        let cmd = Cmd::new("docker", ["network", "disconnect", network, name]);
+        match cmd.envs(&self.env).output(self.stack.root()) {
+            Ok(_) => note!("detached {kind} controller {name} from {network}"),
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                warn!("could not detach {kind} controller {name} from {network}: {err:#}");
+            }
         }
         Ok(())
     }
@@ -1302,29 +1306,29 @@ fn revalidation_label(overrides: Overrides) -> Option<&'static str> {
     }
 }
 
-/// Parses `docker ps -a --format '{{.ID}}\t{{.Networks}}'` output into the
-/// ID and network list of each container.
+/// Parses `docker ps -a --format '{{.Names}}\t{{.Networks}}'` output into the
+/// name and network list of each container.
 fn controller_rows(ps_output: &str) -> impl Iterator<Item = (&str, &str)> {
     ps_output.lines().filter_map(|line| {
-        let (id, nets) = line.split_once('\t').unwrap_or((line, ""));
-        let id = id.trim();
-        (!id.is_empty()).then(|| (id, nets.trim()))
+        let (name, nets) = line.split_once('\t').unwrap_or((line, ""));
+        let name = name.trim();
+        (!name.is_empty()).then(|| (name, nets.trim()))
     })
 }
 
-/// The IDs of containers that can and should be attached to `network`.
+/// The names of containers that can and should be attached to `network`.
 fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
     controller_rows(ps_output)
         .filter(|(_, nets)| !is_unattachable_mode(nets) && !nets.split(',').any(|n| n == network))
-        .map(|(id, _)| id)
+        .map(|(name, _)| name)
         .collect()
 }
 
-/// The IDs of containers that are on `network`.
+/// The names of containers that are on `network`.
 fn controllers_on<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
     controller_rows(ps_output)
         .filter(|(_, nets)| nets.split(',').any(|n| n == network))
-        .map(|(id, _)| id)
+        .map(|(name, _)| name)
         .collect()
 }
 
