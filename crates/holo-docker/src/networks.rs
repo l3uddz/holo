@@ -168,6 +168,33 @@ fn check_template_networks(
              choose another stack name, link name, or prefix"
         );
     }
+    check_own_template_networks(config, stack)
+}
+
+/// Refuses when any managed template network declared by `stack` itself
+/// collides with another registered stack's derived default/tunnel/direct
+/// networks.
+fn check_own_template_networks(config: &Config, stack: &str) -> Result<()> {
+    let Some(path) = config.stacks().get(stack) else {
+        return Ok(());
+    };
+    let mut own_templates = BTreeSet::new();
+    collect_stack_template_nets(stack, path, &mut own_templates);
+    if own_templates.is_empty() {
+        return Ok(());
+    }
+    for other in config.stacks().keys() {
+        if other == stack {
+            continue;
+        }
+        for net in stack_networks(config, other) {
+            ensure!(
+                !own_templates.contains(&net),
+                "managed template network `{net}` of stack `{stack}` collides with a network of \
+                 registered stack `{other}`; rename the service, the stack, or the network prefixes"
+            );
+        }
+    }
     Ok(())
 }
 
@@ -177,18 +204,22 @@ fn check_template_networks(
 fn managed_template_networks(config: &Config) -> BTreeSet<String> {
     let mut nets = BTreeSet::new();
     for (name, path) in config.stacks() {
-        let services = match Stack::open(path).and_then(|stack| stack.services()) {
-            Ok(services) => services,
-            Err(err) => {
-                debug!("not checking template networks of stack {name}: {err:#}");
-                continue;
-            }
-        };
-        for service in services {
-            collect_service_template_nets(&service, &mut nets);
-        }
+        collect_stack_template_nets(name, path, &mut nets);
     }
     nets
+}
+
+fn collect_stack_template_nets(name: &str, path: &std::path::Path, nets: &mut BTreeSet<String>) {
+    let services = match Stack::open(path).and_then(|stack| stack.services()) {
+        Ok(services) => services,
+        Err(err) => {
+            debug!("not checking template networks of stack {name}: {err:#}");
+            return;
+        }
+    };
+    for service in services {
+        collect_service_template_nets(&service, nets);
+    }
 }
 
 fn collect_service_template_nets(service: &crate::stack::Service, nets: &mut BTreeSet<String>) {
@@ -256,7 +287,27 @@ pub(crate) fn plan(config: &Value) -> Result<Plan> {
             links: links.into_iter().collect(),
         });
     }
+    check_reserved_network_keys(config, &plan.links)?;
     Ok(plan)
+}
+
+/// Refuses when the stack's own `networks:` map already declares a Compose key
+/// (`holo_link_<name>`) that `.compose.auto.networks.yml` would overwrite,
+/// which would silently attach unlabeled services on that key to the link
+/// network.
+fn check_reserved_network_keys(config: &Value, links: &BTreeSet<String>) -> Result<()> {
+    let Some(declared) = config.get("networks").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    for link in links {
+        let key = link_compose_key(link);
+        ensure!(
+            !declared.contains_key(&key),
+            "this stack already declares network key `{key}`, which holo reserves for \
+             `holo.networks: {link}`; rename the stack's network key"
+        );
+    }
+    Ok(())
 }
 
 fn parse_service_links(name: &str, service: &Value) -> Result<Option<BTreeSet<String>>> {
@@ -428,10 +479,25 @@ mod tests {
         let config = config_with(&tmp, &["infra", "dockflare_internal"]);
         let infra = Stack::open(&tmp.path().join("infra")).unwrap();
         scaffold::create(&infra, "dockflare", Source::Template(Template::Dockflare)).unwrap();
-        let err = check_collisions(&config, "dockflare_internal", &BTreeSet::new())
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("holo_dockflare_internal"), "{err}");
+        for target in ["dockflare_internal", "infra"] {
+            let err = check_collisions(&config, target, &BTreeSet::new())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("holo_dockflare_internal"), "{target}: {err}");
+        }
+    }
+
+    #[test]
+    fn refuses_user_declared_holo_link_network_key() {
+        let resolved = json!({
+            "networks": {"holo_link_postgres": {}},
+            "services": {
+                "db": {"labels": {"holo.networks": "postgres"}, "networks": {"default": null}},
+                "other": {"networks": {"holo_link_postgres": null}}
+            }
+        });
+        let err = plan(&resolved).unwrap_err().to_string();
+        assert!(err.contains("holo_link_postgres"), "{err}");
     }
 
     #[test]

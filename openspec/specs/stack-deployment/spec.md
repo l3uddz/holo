@@ -12,7 +12,7 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
 
 #### Scenario: Deploy without a GHCR token
 
-- **GIVEN** a stack with enabled services and no containers yet, a service image from `ghcr.io`, no `GHCR_TOKEN`, no `docker_gid`, and no `holo` network, whose resolved configuration names the project `stack`
+- **GIVEN** a registered stack `stack` with enabled services and no containers yet, a service image from `ghcr.io`, no `GHCR_TOKEN`, no `docker_gid`, and no `holo_stack` network, whose resolved configuration names the project `stack`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo runs, in this order:
   1. `docker context inspect --format {{.Endpoints.docker.Host}}`
@@ -21,7 +21,7 @@ Define what `holo docker up`, `down`, and `config` do to the host and to Docker,
   4. `docker ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label "com.docker.compose.project.working_dir"}}`
   5. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json`
   6. `docker network ls --format {{.Name}}`
-  7. `docker network create --label holo.managed=true holo`
+  7. `docker network create --label holo.managed=true --label holo.stack=stack holo_stack`
   8. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml pull`
   9. `docker ps -a -q --no-trunc --filter label=com.docker.compose.project=stack`
   10. `docker compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans`

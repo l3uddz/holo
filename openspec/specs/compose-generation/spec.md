@@ -305,7 +305,7 @@ Both attempts to list services for labels SHALL run as `docker compose [-f compo
 
 ### Requirement: Link networks file
 
-When at least one resolved service has a valid `holo.networks` label (not empty or `none`) and no `network_mode`, holo SHALL write `.compose.auto.networks.yml` after the header. For each unique link name `<name>` in sorted order, holo SHALL declare external `<docker_network>_link_<name>` under key `holo_link_<name>`, attach matching services, and keep `default: {}` only when the service already uses `default`. Values SHALL be quoted with `$` escaped as `$$`.
+When any resolved service has a valid `holo.networks` label (not empty or `none`) and no `network_mode`, holo SHALL write `.compose.auto.networks.yml` after the header. For each unique link `<name>` (sorted), holo SHALL declare external `<docker_network>_link_<name>` under `holo_link_<name>` (refusing if the stack already declares that key), attach matching services, and keep `default: {}` only when used. Values SHALL be quoted with `$` as `$$`.
 
 #### Scenario: Two services linked across stacks
 

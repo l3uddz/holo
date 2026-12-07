@@ -81,7 +81,7 @@ holo agent overrides routes
 | --- | --- |
 | `stacks` | Register, create, enable and disable stacks |
 | `services` | Add, check, deploy and remove services |
-| `networks` | Per-stack network isolation, `holo.networks` links, and when to ask you |
+| `networks` | Per-stack network isolation, [link networks](README.md#words-holo-uses), and when to ask you |
 | `overrides` | Change a service on this host with `compose.local.yml` |
 | `routes` | Make a service reachable through the tunnel or Caddy |
 | `env` | Preferences and key settings such as tokens |
