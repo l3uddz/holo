@@ -6866,6 +6866,21 @@ fn agent_prints_topics_in_the_order_given_without_host_facts() {
 }
 
 #[test]
+fn agent_prints_the_networks_topic_without_host_facts() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["agent", "networks"])
+        .assert()
+        .success()
+        .stdout(predicate::str::starts_with("# Networks\n"))
+        .stdout(predicate::str::contains("holo.networks"))
+        .stdout(predicate::str::contains("## This host").not())
+        .stdout(predicate::str::ends_with(
+            "Details: https://l3uddz.github.io/holo/networks.html\n",
+        ));
+}
+
+#[test]
 fn agent_lists_the_topics_for_an_unknown_one() {
     let fx = Fixture::new();
     fx.holo()
@@ -6873,7 +6888,7 @@ fn agent_lists_the_topics_for_an_unknown_one() {
         .assert()
         .code(2)
         .stderr(predicate::str::contains(
-            "stacks, services, overrides, routes, env, backup, update",
+            "stacks, services, networks, overrides, routes, env, backup, update",
         ));
 }
 

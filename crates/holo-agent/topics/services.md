@@ -40,7 +40,9 @@ Follow the next steps that holo prints.
 - Keep the Compose service name equal to the folder name. Give helper
   containers names such as `<name>-db`, unique within the stack.
 - Read secrets as `${NAME}` from `holo env`, never as literal values.
-- A service that names no `networks` joins `docker_network`. Keep it so.
+- A service that names no `networks` joins its stack's default network
+  (`<docker_network>_<stack>`), isolated from other stacks. Keep it so. Run
+  `holo agent networks` when services in different stacks must talk.
 - `holo docker config` and `holo docker up` warn when a service breaks the
   `user`, `mounts`, `secrets` or `literals` convention. Fix the service. Add
   the label `holo.check.<check>: "false"` only for a real exception, such as

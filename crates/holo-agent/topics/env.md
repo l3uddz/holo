@@ -16,7 +16,9 @@ plugins as `HOLO_` and the key in uppercase, such as `data_dir` as
 `holo config list` and the host facts of `holo agent` show every key.
 
 Change a preference only when the user asks. Many change every stack:
-`docker_network`, `data_dir`, `uid`, `gid` and `autoheal_label` among them.
+`docker_network`, `tunnel_network`, `direct_network`, `data_dir`, `uid`, `gid`
+and `autoheal_label` among them. `docker_network`, `tunnel_network` and
+`direct_network` are per-stack prefixes and must all be distinct.
 
 ## Key settings: `holo env`
 

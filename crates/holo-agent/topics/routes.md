@@ -29,9 +29,11 @@ writes the labels. For one that exists, use
 `holo docker override <service> --label holo.port=8080`.
 
 Then run `holo docker config <stack>`, and `holo docker up <stack>` when the
-user asks. holo writes the route into `.compose.auto.ingress.yml` and joins
-the service to `tunnel_network` or `direct_network`. It keeps the default
-network too.
+user asks. holo writes the route into `.compose.auto.ingress.yml`, joins the
+service to this stack's `--internal` ingress network
+(`<tunnel_network>_<stack>` or `<direct_network>_<stack>`), and keeps the
+stack's default network too. On `holo docker up`, holo attaches `cloudflared`
+or `caddy` to that stack's ingress network automatically.
 
 ## Custom rules
 
@@ -39,9 +41,10 @@ network too.
   labels and keep `holo.ingress: public` or `private`. holo then only adds
   the tunnel network and writes no Access group: set `dockflare.access.groups`
   yourself. Without `holo.ingress`, the service never joins the network.
-- Direct: your own `holo.caddy` labels win, and holo only adds the network.
+- Direct: your own `holo.caddy` labels win, and holo adds this stack's direct
+  network and stamps `caddy_ingress_network` (unless you already set it).
   Labels that start with plain `caddy` do nothing. Do not set
-  `caddy_ingress_network`.
+  `caddy_ingress_network` by hand.
 - A service on `network_mode: host` needs `lan_ip`. Any other
   `network_mode` gets no route.
 
