@@ -140,9 +140,11 @@ case "$*" in
   ps*) [ -e "$HOLO_TEST_DIR/ps-fails" ] && exit 1; cat "$HOLO_TEST_DIR/controllers" 2>/dev/null || true ;;
   "network ls --filter"*"=tunnel"*)
     [ -e "$HOLO_TEST_DIR/network-ls-fails" ] && exit 1
+    [ -e "$HOLO_TEST_DIR/controller-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/tunnel-networks" 2>/dev/null || true ;;
   "network ls --filter"*"=direct"*)
     [ -e "$HOLO_TEST_DIR/network-ls-fails" ] && exit 1
+    [ -e "$HOLO_TEST_DIR/controller-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/direct-networks" 2>/dev/null || true ;;
   "network ls"*)
     [ -e "$HOLO_TEST_DIR/network-ls-fails" ] && exit 1
@@ -1174,7 +1176,7 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
-         network create --label holo.managed=true --label holo.stack=stack holo_stack\n\
+         network create --label holo.managed=true --label holo.stack=stack --label com.docker.compose.project=stack holo_stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans\n"
@@ -4068,7 +4070,7 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
-         network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=stack holo_tunnel_stack\n\
+         network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=stack --label com.docker.compose.project=stack holo_tunnel_stack\n\
          ps -a --filter label=holo.ingress.controller=tunnel --format {{.ID}}\t{{.Networks}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
@@ -4173,7 +4175,7 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --no-interpolate --format json\n\
          network ls --format {{.Name}}\n\
-         network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=stack holo_direct_stack\n\
+         network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=stack --label com.docker.compose.project=stack holo_direct_stack\n\
          ps -a --filter label=holo.ingress.controller=direct --format {{.ID}}\t{{.Networks}}\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
@@ -4204,10 +4206,10 @@ fn docker_up_checks_both_controllers_in_order() {
     fx.holo().args(["docker", "up"]).assert().success();
     let log = fx.read("docker.log");
     let tunnel = log
-        .find("network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=stack holo_tunnel_stack\n")
+        .find("network create --internal --label holo.managed=true --label holo.ingress.network=tunnel --label holo.stack=stack --label com.docker.compose.project=stack holo_tunnel_stack\n")
         .unwrap();
     let direct = log
-        .find("network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=stack holo_direct_stack\n")
+        .find("network create --internal --label holo.managed=true --label holo.ingress.network=direct --label holo.stack=stack --label com.docker.compose.project=stack holo_direct_stack\n")
         .unwrap();
     assert!(tunnel < direct, "{log}");
     let tunnel = log
@@ -4238,17 +4240,20 @@ fn docker_up_attaches_caddy_to_discovered_direct_networks() {
         r#"{"caddy":{"labels":{"holo.ingress.controller":"direct"},"networks":{"caddy_internal":null,"caddy_egress":null}}}"#,
     );
     fx.write("direct-networks", "holo_direct_stack\n");
-    fx.holo().args(["docker", "up"]).assert().success();
-    assert!(
-        fx.read("stack/.compose.auto.ingress.yml")
-            .ends_with("  \"caddy\":\n    networks:\n      holo_direct_stack: {}\n")
+    fx.write(
+        "attach-controllers",
+        "caddy1\tholo_caddy_internal,holo_caddy_egress\n",
     );
+    fx.holo().args(["docker", "up"]).assert().success();
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
     let log = fx.read("docker.log");
     assert!(!log.contains("network create"), "{log}");
-    assert!(!log.contains("\nps --filter"), "{log}");
-
-    fx.holo().args(["docker", "down"]).assert().success();
-    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    assert_eq!(
+        log.matches("network connect holo_direct_stack caddy1\n")
+            .count(),
+        2,
+        "{log}"
+    );
 }
 
 #[test]
@@ -4282,7 +4287,7 @@ fn docker_up_creates_the_tunnel_network_for_own_dockflare_labels() {
         .stderr(predicate::str::contains("tunnel route").not());
     assert!(fx.read("docker.log").contains(
         "network create --internal --label holo.managed=true \
-             --label holo.ingress.network=tunnel --label holo.stack=stack holo_tunnel_stack\n"
+             --label holo.ingress.network=tunnel --label holo.stack=stack --label com.docker.compose.project=stack holo_tunnel_stack\n"
     ));
     assert!(
         !fx.read("stack/.compose.auto.ingress.yml")
@@ -4295,34 +4300,39 @@ const CONTROLLER_ONLY: &str = r#"{"cloudflared":{"labels":{"holo.ingress.control
 #[test]
 fn docker_up_attaches_a_tunnel_controller_to_discovered_networks() {
     let fx = ingress_fixture(CONTROLLER_ONLY);
-    // Fresh controller stack before any routed stack deploys writes no ingress file.
+    fx.write("attach-controllers", "cf1\tholo_dockflare_egress\n");
+    // Fresh controller stack before any routed stack deploys.
     fx.holo()
         .args(["docker", "up"])
         .assert()
         .success()
         .stderr(predicate::str::contains("tunnel route").not());
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
-    assert!(!fx.read("docker.log").contains("network create"));
+    let log = fx.read("docker.log");
+    assert!(!log.contains("network create"), "{log}");
+    assert!(!log.contains("network connect"), "{log}");
 
-    // Once a registered stack has a managed tunnel network, the controller joins it.
+    // Once a registered stack has a managed tunnel network, the controller
+    // joins it live, before `up -d` and again after it for a recreated
+    // container, and its Compose configuration stays the same.
     fx.write(
         "tunnel-networks",
         "holo_tunnel_stack\nholo_tunnel_unregistered\n",
     );
+    fx.write("docker.log", "");
     fx.holo()
         .args(["docker", "up"])
         .assert()
         .success()
         .stderr(predicate::str::contains("tunnel route").not());
-    assert_eq!(
-        fx.read("stack/.compose.auto.ingress.yml"),
-        format!(
-            "{AUTO_HEADER}networks:\n  holo_tunnel_stack:\n    name: \"holo_tunnel_stack\"\n    \
-             external: true\nservices:\n  \"cloudflared\":\n    networks:\n      \
-             holo_tunnel_stack: {{}}\n"
-        )
-    );
-    assert!(!fx.read("docker.log").contains("network create"));
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    let log = fx.read("docker.log");
+    let connect = "network connect holo_tunnel_stack cf1\n";
+    let up_d = log.find("up -d --remove-orphans\n").unwrap();
+    assert!(log.find(connect).unwrap() < up_d, "{log}");
+    assert!(log.rfind(connect).unwrap() > up_d, "{log}");
+    assert!(!log.contains("holo_tunnel_unregistered"), "{log}");
+    assert!(!log.contains("network create"), "{log}");
 }
 
 #[test]
@@ -4415,16 +4425,12 @@ fn docker_up_live_attaches_controllers_and_skips_attached_and_host_mode() {
 }
 
 #[test]
-fn docker_controller_discovery_failure_fails_up_and_warns_on_config() {
+fn docker_controller_discovery_failure_fails_only_up() {
     let fx = ingress_fixture(CONTROLLER_ONLY);
-    fx.write("network-ls-fails", "");
-    fx.holo()
-        .args(["docker", "config"])
-        .assert()
-        .success()
-        .stderr(predicate::str::contains(
-            "could not list managed tunnel networks for controller",
-        ));
+    fx.write("controller-ls-fails", "");
+    // `config` lists no controller networks.
+    fx.holo().args(["docker", "config"]).assert().success();
+    assert!(!fx.read("docker.log").contains("network ls"));
     fx.holo()
         .args(["docker", "up"])
         .assert()
@@ -4432,7 +4438,9 @@ fn docker_controller_discovery_failure_fails_up_and_warns_on_config() {
         .stderr(predicate::str::contains(
             "could not list managed tunnel networks for controller",
         ));
-    assert!(!fx.read("docker.log").contains("up -d"));
+    let log = fx.read("docker.log");
+    assert!(log.contains("network ls --format {{.Name}}\n"), "{log}");
+    assert!(!log.contains("up -d"), "{log}");
 }
 
 #[test]

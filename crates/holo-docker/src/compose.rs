@@ -277,6 +277,10 @@ fn command_with_files<'a>(
     Cmd::new("docker", base.into_iter().chain(args))
 }
 
+/// The label Docker Compose sets on the containers and networks of a
+/// project, with the project name as its value.
+pub(crate) const PROJECT_LABEL: &str = "com.docker.compose.project";
+
 /// The Compose project that `up` starts, as Compose resolved it: from
 /// `name:`, `COMPOSE_PROJECT_NAME` or the stack directory.
 pub(crate) fn project_name(config: &Value) -> Result<String> {
