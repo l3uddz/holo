@@ -20,6 +20,7 @@ use crate::exec::Cmd;
 use crate::files;
 use crate::ingress;
 use crate::labels;
+use crate::networks;
 use crate::stack::{BASE_FILE, Service, Stack};
 
 /// Generated file; keep it out of version control.
@@ -208,26 +209,37 @@ fn is_empty(value: &Value) -> bool {
     }
 }
 
-/// Whether to use the ingress file that this run generated.
+/// Which optional generated override files this run wrote and passes to
+/// Compose.
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) enum IngressFile {
-    #[default]
-    Omit,
-    Include,
+pub(crate) struct Overrides {
+    pub(crate) networks: bool,
+    pub(crate) ingress: bool,
 }
 
-/// Builds a Compose command with the labels file, and the ingress file only
-/// after this run has written it. Optional files must also exist on disk.
+impl Overrides {
+    pub(crate) const NONE: Self = Self {
+        networks: false,
+        ingress: false,
+    };
+}
+
+/// Builds a Compose command with the labels file, and the link-networks and
+/// ingress files only after this run has written them. Optional files must
+/// also exist on disk.
 pub(crate) fn command<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
-    ingress_file: IngressFile,
+    overrides: Overrides,
 ) -> Cmd {
-    let overrides: &[_] = match ingress_file {
-        IngressFile::Omit => &[labels::FILE],
-        IngressFile::Include => &[labels::FILE, ingress::FILE],
-    };
-    command_with_files(stack, args, AUTO_FILE, overrides)
+    let mut files = vec![labels::FILE];
+    if overrides.networks {
+        files.push(networks::FILE);
+    }
+    if overrides.ingress {
+        files.push(ingress::FILE);
+    }
+    command_with_files(stack, args, AUTO_FILE, &files)
 }
 
 /// Resolves from the backup's auto file without either generated override.
@@ -395,28 +407,40 @@ mod tests {
     #[test]
     fn command_layers_an_existing_base_file_first() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
+        let both = Overrides {
+            networks: true,
+            ingress: true,
+        };
         assert_eq!(
-            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
+            command(&stack, ["up", "-d"], both).to_string(),
             "docker compose -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(BASE_FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
+            command(&stack, ["up", "-d"], both).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml up -d"
         );
 
         fs::write(tmp.path().join(labels::FILE), "").unwrap();
         assert_eq!(
-            command(&stack, ["up", "-d"], IngressFile::Include).to_string(),
+            command(&stack, ["up", "-d"], both).to_string(),
             "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml up -d"
+        );
+
+        fs::write(tmp.path().join(networks::FILE), "").unwrap();
+        fs::write(tmp.path().join(ingress::FILE), "").unwrap();
+        assert_eq!(
+            command(&stack, ["up", "-d"], both).to_string(),
+            "docker compose -f compose.yml -f .compose.auto.yml -f .compose.auto.labels.yml \
+             -f .compose.auto.networks.yml -f .compose.auto.ingress.yml up -d"
         );
     }
 
     #[test]
     fn command_for_listing_omits_both_generated_overrides() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
-        for file in [BASE_FILE, labels::FILE, ingress::FILE] {
+        for file in [BASE_FILE, labels::FILE, networks::FILE, ingress::FILE] {
             fs::write(tmp.path().join(file), "").unwrap();
         }
 
@@ -429,7 +453,7 @@ mod tests {
     #[test]
     fn command_for_view_leaves_out_generated_overrides() {
         let (tmp, stack) = stack_with(&["redis"], &[]);
-        for file in [BASE_FILE, labels::FILE, ingress::FILE] {
+        for file in [BASE_FILE, labels::FILE, networks::FILE, ingress::FILE] {
             fs::write(tmp.path().join(file), "").unwrap();
         }
 
@@ -446,6 +470,7 @@ mod tests {
             (STAGED_AUTO_FILE, true, false),
             (VIEW_AUTO_FILE, true, false),
             (labels::FILE, true, false),
+            (networks::FILE, true, false),
             (ingress::FILE, true, false),
             (".compose.auto-custom.yml", true, false),
             ("compose.auto.yml", false, true),

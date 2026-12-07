@@ -1,14 +1,16 @@
 //! Routes: turns a service's `holo.ingress` and `holo.port` labels into the
-//! labels of a route and a network, written to a generated override file,
-//! `.compose.auto.ingress.yml`, that Compose loads last.
+//! labels of a route and a per-stack ingress network, written to a generated
+//! override file, `.compose.auto.ingress.yml`, that Compose loads last.
 //!
 //! - `public` and `private` are tunnel routes: Dockflare labels and the
-//!   tunnel network.
+//!   stack's tunnel network (`<tunnel_network>_<stack>`).
 //! - `direct` is a route through Caddy: `holo.caddy` labels, which the
-//!   template's caddy-docker-proxy reads, and the direct network.
+//!   template's caddy-docker-proxy reads, `caddy_ingress_network`, and the
+//!   stack's direct network (`<direct_network>_<stack>`).
 //!
 //! A container labelled `holo.ingress.controller: tunnel` or `direct`, such
-//! as cloudflared or Caddy, joins that network without a route.
+//! as cloudflared or Caddy, joins every discovered per-stack ingress network
+//! of that kind (plus its own stack's when routed) without a route.
 //!
 //! Planning is a pure function of the resolved configuration and the
 //! [`Settings`], so every rule is testable without `docker`.
@@ -84,8 +86,41 @@ impl Net {
         }
     }
 
+    /// Index in `[Tunnel, Direct]` arrays.
+    const fn index(self) -> usize {
+        match self {
+            Self::Tunnel => 0,
+            Self::Direct => 1,
+        }
+    }
+
     fn from_controller(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|net| net.as_str() == value)
+    }
+}
+
+/// An existing managed per-stack ingress network discovered for a registered
+/// stack.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ControllerNet {
+    pub(crate) stack: String,
+    pub(crate) name: String,
+}
+
+/// Discovered existing managed per-stack ingress networks of registered
+/// stacks, grouped by kind and ordered by stack name.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub(crate) struct ControllerNetworks {
+    pub(crate) tunnel: Vec<ControllerNet>,
+    pub(crate) direct: Vec<ControllerNet>,
+}
+
+impl ControllerNetworks {
+    fn for_kind(&self, net: Net) -> &[ControllerNet] {
+        match net {
+            Net::Tunnel => &self.tunnel,
+            Net::Direct => &self.direct,
+        }
     }
 }
 
@@ -93,17 +128,20 @@ impl Net {
 pub(crate) struct Settings<'a> {
     pub(crate) domain: Option<&'a str>,
     pub(crate) lan_ip: Option<&'a str>,
-    pub(crate) docker_network: &'a str,
+    /// Derived tunnel network for this stack (`<tunnel_network>_<stack>`).
     pub(crate) tunnel_network: &'a str,
+    /// Derived direct network for this stack (`<direct_network>_<stack>`).
     pub(crate) direct_network: &'a str,
     pub(crate) public_group: &'a str,
     pub(crate) private_group: &'a str,
     /// Service names that another registered stack also uses.
     pub(crate) taken: &'a BTreeSet<String>,
+    /// Existing per-stack ingress networks of registered stacks for controllers.
+    pub(crate) controller_networks: &'a ControllerNetworks,
 }
 
 impl Settings<'_> {
-    /// The name of `net`, from its preference.
+    /// The derived Docker network name of `net` for this stack.
     pub(crate) fn network(&self, net: Net) -> &str {
         match net {
             Net::Tunnel => self.tunnel_network,
@@ -178,19 +216,33 @@ pub(crate) struct Route {
     upstreams: bool,
 }
 
-/// What holo adds to one service: networks, and a route unless the service
-/// sets its own route labels.
+/// What holo adds to one service: networks, extra labels (such as
+/// `caddy_ingress_network` for a service with own `holo.caddy*` labels),
+/// and a route unless the service sets its own route labels.
 #[derive(Debug, PartialEq, Eq)]
 struct Wiring {
     service: String,
-    networks: Vec<&'static str>,
+    networks: Vec<String>,
+    extra_labels: Vec<(&'static str, String)>,
     route: Option<Route>,
+}
+
+impl Wiring {
+    fn is_empty(&self) -> bool {
+        self.networks.is_empty() && self.extra_labels.is_empty() && self.route.is_none()
+    }
 }
 
 /// The planned ingress file and what to tell the user about it.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Plan {
     wirings: Vec<Wiring>,
+    /// External networks declared in `.compose.auto.ingress.yml` as
+    /// `(compose_key, docker_name)`, ordered tunnel before direct.
+    declared: Vec<(String, String)>,
+    /// Whether non-controller services in this stack join this stack's own
+    /// ingress network for `[Tunnel, Direct]`.
+    own_networks: [bool; 2],
     /// Problems to warn about, naming services but no label values.
     pub(crate) warnings: Vec<String>,
     /// Whether a route was skipped because `public_domain` is unset.
@@ -203,12 +255,11 @@ impl Plan {
         self.wirings.is_empty()
     }
 
-    /// Whether a service joins `net` under its own key, so `up` must create
-    /// it.
-    pub(crate) fn uses(&self, net: Net) -> bool {
-        self.wirings
-            .iter()
-            .any(|wiring| wiring.networks.contains(&net.key()))
+    /// Whether a non-controller service in this stack joins this stack's own
+    /// ingress network for `net`, so `up` must create it and attach
+    /// controllers to it.
+    pub(crate) fn uses_own(&self, net: Net) -> bool {
+        self.own_networks[net.index()]
     }
 
     /// The routes the plan wires.
@@ -272,25 +323,120 @@ pub(crate) fn services(config: &Value) -> Result<Services> {
     Ok(found)
 }
 
+/// The ingress controller kinds declared by services in `config` that do not
+/// set `network_mode`.
+pub(crate) fn controller_kinds(config: &Value) -> Vec<Net> {
+    let mut found = [false; 2];
+    let services = config.get("services").and_then(Value::as_object);
+    for (_, service) in services.into_iter().flatten() {
+        if let Some(net) = controller_kind(service)
+            && service.get("network_mode").is_none()
+        {
+            found[net.index()] = true;
+        }
+    }
+    Net::ALL
+        .into_iter()
+        .filter(|net| found[net.index()])
+        .collect()
+}
+
+fn controller_kind(service: &Value) -> Option<Net> {
+    let labels = service.get("labels").and_then(Value::as_object);
+    label(labels, CONTROLLER).and_then(Net::from_controller)
+}
+
 /// Plans the ingress file from `docker compose config --format json` output.
 pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
     let mut plan = Plan::default();
+    let mut controllers = Vec::new();
     let services = config.get("services").and_then(Value::as_object);
     for (name, service) in services.into_iter().flatten() {
-        match plan_service(name, service, settings) {
-            Ok(wiring) if wiring.networks.is_empty() && wiring.route.is_none() => {}
-            Ok(wiring) => {
-                if let Some(warning) = upstream_warning(&wiring, service, settings) {
-                    plan.warnings.push(warning);
-                }
+        if let Some(net) = controller_kind(service) {
+            if service.get("network_mode").is_none() {
+                controllers.push((name.as_str(), service, net));
+            }
+            continue;
+        }
+        apply_service(&mut plan, name, service, settings);
+    }
+    wire_controllers(&mut plan, &controllers, settings);
+    plan.wirings.sort_by(|a, b| a.service.cmp(&b.service));
+    plan
+}
+
+fn apply_service(plan: &mut Plan, name: &str, service: &Value, settings: &Settings<'_>) {
+    match plan_service(name, service, settings) {
+        Ok((wiring, own_net)) => {
+            if let Some(net) = own_net {
+                plan.own_networks[net.index()] = true;
+            }
+            if let Some(warning) = upstream_warning(&wiring, service, settings) {
+                plan.warnings.push(warning);
+            }
+            if !wiring.is_empty() {
                 plan.wirings.push(wiring);
             }
-            Err(Skip::Silent) => {}
-            Err(Skip::Warn(message)) => plan.warnings.push(message),
-            Err(Skip::NoDomain) => plan.needs_domain = true,
+        }
+        Err(Skip::Silent) => {}
+        Err(Skip::Warn(message)) => plan.warnings.push(message),
+        Err(Skip::NoDomain) => plan.needs_domain = true,
+    }
+}
+
+/// Declares networks for `plan` and adds controller wirings, deduplicating
+/// discovered networks against this stack's own ingress network by Docker name.
+fn wire_controllers(plan: &mut Plan, controllers: &[(&str, &Value, Net)], settings: &Settings<'_>) {
+    let mut keys: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for net in Net::ALL {
+        let has_controller = controllers.iter().any(|(_, _, kind)| *kind == net);
+        keys[net.index()] = declare_net(plan, net, has_controller, settings);
+    }
+    for (name, service, net) in controllers {
+        let extra = &keys[net.index()];
+        if extra.is_empty() {
+            continue;
+        }
+        let mut networks = Vec::new();
+        if uses_default(service) {
+            networks.push(DEFAULT_KEY.to_owned());
+        }
+        networks.extend(extra.iter().cloned());
+        plan.wirings.push(Wiring {
+            service: (*name).to_owned(),
+            networks,
+            extra_labels: Vec::new(),
+            route: None,
+        });
+    }
+}
+
+fn declare_net(
+    plan: &mut Plan,
+    net: Net,
+    has_controller: bool,
+    settings: &Settings<'_>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut seen_names = BTreeSet::new();
+    if plan.uses_own(net) {
+        let own_name = settings.network(net);
+        plan.declared
+            .push((net.key().to_owned(), own_name.to_owned()));
+        keys.push(net.key().to_owned());
+        seen_names.insert(own_name);
+    }
+    if !has_controller {
+        return keys;
+    }
+    for cn in settings.controller_networks.for_kind(net) {
+        if seen_names.insert(cn.name.as_str()) {
+            let key = format!("{}_{}", net.key(), cn.stack);
+            plan.declared.push((key.clone(), cn.name.clone()));
+            keys.push(key);
         }
     }
-    plan
+    keys
 }
 
 /// A warning for a direct route whose service carries
@@ -305,34 +451,41 @@ fn upstream_warning(wiring: &Wiring, service: &Value, settings: &Settings<'_>) -
         .is_some_and(|network| network != settings.direct_network);
     (upstreams && other).then(|| {
         format!(
-            "{}: {CADDY_INGRESS_NETWORK} names another network than direct_network, so Caddy \
-             looks for the service only there and may find no upstream; remove the label",
+            "{}: {CADDY_INGRESS_NETWORK} names another network than this stack's direct network, \
+             so Caddy looks for the service only there and may find no upstream; remove the label",
             wiring.service
         )
     })
 }
 
-/// The checks of one service, in the order the spec gives them.
-fn plan_service(name: &str, service: &Value, settings: &Settings<'_>) -> Result<Wiring, Skip> {
+/// The checks of one non-controller service, in the order the spec gives them.
+fn plan_service(
+    name: &str,
+    service: &Value,
+    settings: &Settings<'_>,
+) -> Result<(Wiring, Option<Net>), Skip> {
     let labels = service.get("labels").and_then(Value::as_object);
-    if let Some(net) = label(labels, CONTROLLER).and_then(Net::from_controller) {
-        return Ok(controller(name, service, net, settings));
-    }
     let kind = kind(name, labels)?;
     let host_mode = host_mode(name, service)?;
-    let networks = if host_mode {
-        Vec::new()
-    } else {
-        networks(service, kind.net(), settings)
-    };
-    let wiring = |route| Wiring {
-        service: name.to_owned(),
-        networks: networks.clone(),
-        route,
-    };
+    let own_net = (!host_mode).then_some(kind.net());
+    let networks = own_net.map_or_else(Vec::new, |net| service_networks(service, net));
+    let stamp_caddy_net =
+        kind == Kind::Direct && !host_mode && label(labels, CADDY_INGRESS_NETWORK).is_none();
 
     if labels.is_some_and(|labels| labels.keys().any(|key| kind.is_own_label(key))) {
-        return Ok(wiring(None));
+        let extra_labels = stamp_caddy_net
+            .then(|| (CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()))
+            .into_iter()
+            .collect();
+        return Ok((
+            Wiring {
+                service: name.to_owned(),
+                networks,
+                extra_labels,
+                route: None,
+            },
+            own_net,
+        ));
     }
     if settings.taken.contains(name) {
         return Err(Skip::Silent);
@@ -346,13 +499,19 @@ fn plan_service(name: &str, service: &Value, settings: &Settings<'_>) -> Result<
     }
     let hostname = format!("{name}.{domain}");
     let labels = route_labels(name, service, kind, &hostname, port, host_mode, settings)?;
-    Ok(wiring(Some(Route {
+    let wiring = Wiring {
         service: name.to_owned(),
-        kind,
-        hostname,
-        labels,
-        upstreams: kind == Kind::Direct && !host_mode,
-    })))
+        networks,
+        extra_labels: Vec::new(),
+        route: Some(Route {
+            service: name.to_owned(),
+            kind,
+            hostname,
+            labels,
+            upstreams: kind == Kind::Direct && !host_mode,
+        }),
+    };
+    Ok((wiring, own_net))
 }
 
 /// The labels of a route that passed every check.
@@ -398,10 +557,15 @@ fn route_labels(
                 || format!("{{{{upstreams {port}}}}}"),
                 |ip| socket(ip, port),
             );
-            vec![
+            let mut direct = vec![
                 (CADDY, hostname.to_owned()),
                 ("holo.caddy.reverse_proxy", upstream),
-            ]
+            ];
+            let svc_labels = service.get("labels").and_then(Value::as_object);
+            if !host_mode && label(svc_labels, CADDY_INGRESS_NETWORK).is_none() {
+                direct.push((CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()));
+            }
+            direct
         }
     };
     labels.push((HOSTNAME, hostname.to_owned()));
@@ -414,21 +578,6 @@ fn socket(ip: &str, port: u16) -> String {
         |_| format!("{ip}:{port}"),
         |ip| SocketAddr::new(ip, port).to_string(),
     )
-}
-
-/// A controller joins its network and gets no route, whatever its other
-/// labels. With any `network_mode` it gets nothing, silently.
-fn controller(name: &str, service: &Value, net: Net, settings: &Settings<'_>) -> Wiring {
-    let networks = if service.get("network_mode").is_some() {
-        Vec::new()
-    } else {
-        networks(service, net, settings)
-    };
-    Wiring {
-        service: name.to_owned(),
-        networks,
-        route: None,
-    }
 }
 
 fn label<'a>(labels: Option<&'a Map<String, Value>>, key: &str) -> Option<&'a str> {
@@ -459,19 +608,20 @@ fn host_mode(name: &str, service: &Value) -> Result<bool, Skip> {
     }
 }
 
-/// Networks to add so the service joins `net` and keeps the default network
-/// it already uses. When `net` is the stack's own network, it is the
-/// `default` key.
-fn networks(service: &Value, net: Net, settings: &Settings<'_>) -> Vec<&'static str> {
-    let on_default = service
+fn uses_default(service: &Value) -> bool {
+    service
         .get("networks")
         .and_then(Value::as_object)
-        .is_some_and(|networks| networks.contains_key(DEFAULT_KEY));
-    match (settings.network(net) == settings.docker_network, on_default) {
-        (true, true) => Vec::new(),
-        (true, false) => vec![DEFAULT_KEY],
-        (false, true) => vec![DEFAULT_KEY, net.key()],
-        (false, false) => vec![net.key()],
+        .is_some_and(|networks| networks.contains_key(DEFAULT_KEY))
+}
+
+/// Networks to add so a non-controller service joins `net` and keeps the
+/// default network it already uses.
+fn service_networks(service: &Value, net: Net) -> Vec<String> {
+    if uses_default(service) {
+        vec![DEFAULT_KEY.to_owned(), net.key().to_owned()]
+    } else {
+        vec![net.key().to_owned()]
     }
 }
 
@@ -499,19 +649,17 @@ fn tunnel_target<'a>(name: &'a str, service: &'a Value) -> &'a str {
 
 /// Renders the ingress file. Every name and value is quoted, with `$`
 /// escaped, so Compose substitutes nothing.
-fn render(plan: &Plan, settings: &Settings<'_>) -> String {
+fn render(plan: &Plan) -> String {
     let mut out = HEADER.to_owned();
-    let used: Vec<Net> = Net::ALL.into_iter().filter(|net| plan.uses(*net)).collect();
-    if !used.is_empty() {
+    if !plan.declared.is_empty() {
         out.push_str("networks:\n");
     }
-    for net in used {
+    for (key, name) in &plan.declared {
         // Writing to a `String` cannot fail.
         let _ = write!(
             out,
-            "  {}:\n    name: {}\n    external: true\n",
-            net.key(),
-            quote(settings.network(net))
+            "  {key}:\n    name: {}\n    external: true\n",
+            quote(name)
         );
     }
     out.push_str("services:\n");
@@ -530,9 +678,15 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
             let _ = writeln!(out, "      {network}: {{}}");
         }
     }
-    if let Some(route) = &wiring.route {
+    let labels = wiring
+        .route
+        .as_ref()
+        .map_or(wiring.extra_labels.as_slice(), |route| {
+            route.labels.as_slice()
+        });
+    if !labels.is_empty() {
         out.push_str("    labels:\n");
-        for (key, value) in &route.labels {
+        for (key, value) in labels {
             let _ = writeln!(out, "      {key}: {}", quote(value));
         }
     }
@@ -540,11 +694,11 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
 
 /// Replaces the ingress file for `plan`. An empty plan removes it.
 /// Returns whether it removed an existing file because the plan is empty.
-pub(crate) fn write(stack: &Stack, plan: &Plan, settings: &Settings<'_>) -> Result<bool> {
+pub(crate) fn write(stack: &Stack, plan: &Plan) -> Result<bool> {
     if plan.is_empty() {
         return remove(stack);
     }
-    files::write_atomic(&stack.root().join(FILE), render(plan, settings))?;
+    files::write_atomic(&stack.root().join(FILE), render(plan))?;
     Ok(false)
 }
 
@@ -607,6 +761,7 @@ mod tests {
         tunnel_network: &'static str,
         direct_network: &'static str,
         taken: BTreeSet<String>,
+        controller_networks: ControllerNetworks,
     }
 
     impl Fixture {
@@ -614,22 +769,47 @@ mod tests {
             Self {
                 domain: Some("example.com"),
                 lan_ip: None,
-                tunnel_network: "holo_tunnel",
-                direct_network: "holo_direct",
+                tunnel_network: "holo_tunnel_apps",
+                direct_network: "holo_direct_apps",
                 taken: BTreeSet::new(),
+                controller_networks: ControllerNetworks::default(),
             }
+        }
+
+        fn with_controller_nets(
+            mut self,
+            tunnel: &[(&str, &str)],
+            direct: &[(&str, &str)],
+        ) -> Self {
+            self.controller_networks = ControllerNetworks {
+                tunnel: tunnel
+                    .iter()
+                    .map(|(stack, name)| ControllerNet {
+                        stack: (*stack).to_owned(),
+                        name: (*name).to_owned(),
+                    })
+                    .collect(),
+                direct: direct
+                    .iter()
+                    .map(|(stack, name)| ControllerNet {
+                        stack: (*stack).to_owned(),
+                        name: (*name).to_owned(),
+                    })
+                    .collect(),
+            };
+            self
         }
 
         fn settings(&self) -> Settings<'_> {
             Settings {
                 domain: self.domain,
                 lan_ip: self.lan_ip,
-                docker_network: "holo",
                 tunnel_network: self.tunnel_network,
                 direct_network: self.direct_network,
                 public_group: "public-default-bypass",
                 private_group: "authenticated-sso",
                 taken: &self.taken,
+                controller_networks: &self.controller_networks,
             }
         }
 
@@ -638,7 +818,7 @@ mod tests {
         }
 
         fn render(&self, services: &Value) -> String {
-            render(&self.plan(services), &self.settings())
+            render(&self.plan(services))
         }
     }
 
@@ -659,11 +839,11 @@ mod tests {
     }
 
     #[test]
-    fn renders_a_public_route_on_the_tunnel_network() {
+    fn renders_a_public_route_on_the_stack_tunnel_network() {
         assert_eq!(
             Fixture::new().render(&public_web()),
             format!(
-                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
+                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel_apps\"\n    external: true\n\
                  services:\n  \"web\":\n    networks:\n      default: {{}}\n      holo_tunnel: {{}}\n    \
                  labels:\n      dockflare.enable: \"true\"\n      \
                  dockflare.hostname: \"web.example.com\"\n      \
@@ -738,6 +918,7 @@ mod tests {
         );
         assert!(!out.contains("labels:"));
         let plan = fx.plan(&services);
+        assert!(plan.uses_own(Net::Tunnel));
         assert!(plan.warnings.is_empty() && !plan.needs_domain);
     }
 
@@ -752,24 +933,6 @@ mod tests {
     }
 
     #[test]
-    fn tunnel_on_the_stack_network_uses_the_default_key() {
-        let mut fx = Fixture::new();
-        fx.tunnel_network = "holo";
-        let services = json!({
-            "web": {"labels": {"holo.ingress": "public", "holo.port": "80"},
-                    "networks": {"default": null}},
-            "api": {"labels": {"holo.ingress": "public", "holo.port": "80"},
-                    "networks": {"backend": null}}
-        });
-        let plan = fx.plan(&services);
-        assert!(!plan.uses(Net::Tunnel));
-        let out = fx.render(&services);
-        assert!(!out.contains("holo_tunnel"));
-        assert!(out.contains("  \"api\":\n    networks:\n      default: {}\n    labels:"));
-        assert!(out.contains("  \"web\":\n    labels:"));
-    }
-
-    #[test]
     fn host_mode_targets_lan_ip_or_warns() {
         let services = json!({"media": {
             "labels": {"holo.ingress": "private", "holo.port": "32400"},
@@ -781,6 +944,8 @@ mod tests {
         assert!(plan.warnings[0].contains("needs lan_ip"));
 
         fx.lan_ip = Some("192.0.2.10");
+        let plan = fx.plan(&services);
+        assert!(!plan.uses_own(Net::Tunnel));
         let out = fx.render(&services);
         assert!(out.contains("dockflare.service: \"http://192.0.2.10:32400\""));
         assert!(!out.contains("networks:"));
@@ -845,13 +1010,13 @@ mod tests {
     #[test]
     fn values_are_quoted_and_planning_is_stable() {
         let mut fx = Fixture::new();
-        fx.tunnel_network = "tun$net";
+        fx.tunnel_network = "tun$net_apps";
         let services = json!({"web": {
             "labels": {"holo.ingress": "public", "holo.port": "80"},
             "hostname": "web$x", "networks": {"default": null}
         }});
         let out = fx.render(&services);
-        assert!(out.contains("name: \"tun$$net\""));
+        assert!(out.contains("name: \"tun$$net_apps\""));
         assert!(out.contains("dockflare.service: \"http://web$$x:80\""));
         assert_eq!(out, fx.render(&services));
     }
@@ -862,10 +1027,10 @@ mod tests {
         let stack = Stack::open(tmp.path()).unwrap();
         let fx = Fixture::new();
 
-        write(&stack, &Plan::default(), &fx.settings()).unwrap();
+        write(&stack, &Plan::default()).unwrap();
         assert!(!tmp.path().join(FILE).exists());
 
-        write(&stack, &fx.plan(&public_web()), &fx.settings()).unwrap();
+        write(&stack, &fx.plan(&public_web())).unwrap();
         assert!(tmp.path().join(FILE).is_file());
 
         remove(&stack).unwrap();
@@ -876,7 +1041,7 @@ mod tests {
     fn controller_with(extra: &Value) -> Value {
         let mut service = json!({
             "labels": {"holo.ingress.controller": "tunnel"},
-            "networks": {"default": null}
+            "networks": {"dockflare_egress": null}
         });
         for (key, value) in extra.as_object().unwrap() {
             service[key] = value.clone();
@@ -885,36 +1050,87 @@ mod tests {
     }
 
     #[test]
-    fn controllers_join_the_tunnel_network_without_a_route() {
+    fn fresh_controller_with_no_discovered_networks_writes_nothing() {
         let fx = Fixture::new();
         let services = controller_with(&json!({}));
         let plan = fx.plan(&services);
-        assert!(plan.uses(Net::Tunnel));
+        assert!(plan.is_empty());
+        assert!(!plan.uses_own(Net::Tunnel));
+    }
+
+    #[test]
+    fn controllers_join_discovered_tunnel_networks_without_a_route() {
+        let fx = Fixture::new().with_controller_nets(
+            &[("apps", "holo_tunnel_apps"), ("media", "holo_tunnel_media")],
+            &[],
+        );
+        let services = controller_with(&json!({}));
+        let plan = fx.plan(&services);
+        assert!(!plan.uses_own(Net::Tunnel));
         assert_eq!(plan.routes().count(), 0);
         assert_eq!(
             fx.render(&services),
             format!(
-                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
-                 services:\n  \"cloudflared\":\n    networks:\n      default: {{}}\n      \
-                 holo_tunnel: {{}}\n"
+                "{HEADER}networks:\n  holo_tunnel_apps:\n    name: \"holo_tunnel_apps\"\n    \
+                 external: true\n  holo_tunnel_media:\n    name: \"holo_tunnel_media\"\n    \
+                 external: true\nservices:\n  \"cloudflared\":\n    networks:\n      \
+                 holo_tunnel_apps: {{}}\n      holo_tunnel_media: {{}}\n"
             )
         );
     }
 
     #[test]
-    fn controllers_follow_the_network_rules() {
-        let own = controller_with(&json!({"networks": {"backend": null}}));
-        let out = Fixture::new().render(&own);
-        assert!(out.contains("    networks:\n      holo_tunnel: {}\n"));
-        assert!(!out.contains("default: {}"));
+    fn controller_keeps_default_only_when_it_already_uses_default() {
+        let fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
+        let on_default = controller_with(&json!({"networks": {"default": null}}));
+        let out = fx.render(&on_default);
+        assert!(out.contains("    networks:\n      default: {}\n      holo_tunnel_apps: {}\n"));
 
-        // On the stack's own network a controller on default needs nothing.
-        let mut fx = Fixture::new();
-        fx.tunnel_network = "holo";
-        assert_eq!(fx.plan(&controller_with(&json!({}))), Plan::default());
+        let own = controller_with(&json!({"networks": {"backend": null}}));
+        let out = fx.render(&own);
+        assert!(out.contains("    networks:\n      holo_tunnel_apps: {}\n"));
+        assert!(!out.contains("default: {}"));
+    }
+
+    #[test]
+    fn controller_and_routed_service_in_same_stack_deduplicate_own_network() {
+        let mut fx = Fixture::new().with_controller_nets(
+            &[("apps", "holo_tunnel_apps"), ("infra", "holo_tunnel_infra")],
+            &[],
+        );
+        fx.tunnel_network = "holo_tunnel_infra";
+        let services = json!({
+            "cloudflared": {
+                "labels": {"holo.ingress.controller": "tunnel"},
+                "networks": {"dockflare_egress": null}
+            },
+            "tool": {
+                "labels": {"holo.ingress": "private", "holo.port": "8080"},
+                "networks": {"default": null}
+            }
+        });
+        let plan = fx.plan(&services);
+        assert!(plan.uses_own(Net::Tunnel));
+        let out = fx.render(&services);
+        assert_eq!(out.matches("holo_tunnel_infra").count(), 1, "{out}");
         assert!(
-            fx.render(&own)
-                .contains("    networks:\n      default: {}\n")
+            out.contains("  holo_tunnel:\n    name: \"holo_tunnel_infra\""),
+            "{out}"
+        );
+        assert!(
+            out.contains("  holo_tunnel_apps:\n    name: \"holo_tunnel_apps\""),
+            "{out}"
+        );
+        assert!(
+            out.contains(
+                "  \"cloudflared\":\n    networks:\n      holo_tunnel: {}\n      \
+                 holo_tunnel_apps: {}\n"
+            ),
+            "{out}"
+        );
+        assert!(
+            out.contains("  \"tool\":\n    networks:\n      default: {}\n      holo_tunnel: {}\n"),
+            "{out}"
         );
     }
 
@@ -934,31 +1150,31 @@ mod tests {
             },
             "dockflare-cloudflared": {
                 "labels": {"holo.ingress.controller": "tunnel"},
-                "networks": {"default": null, "dockflare_egress": null}
+                "networks": {"dockflare_egress": null}
             }
         });
-        let fx = Fixture::new();
+        let fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
         let plan = fx.plan(&services);
         assert_eq!(plan.routes().count(), 0);
         assert_eq!(
             fx.render(&services),
             format!(
-                "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n\
-                 services:\n  \"dockflare-cloudflared\":\n    networks:\n      default: {{}}\n      \
-                 holo_tunnel: {{}}\n"
+                "{HEADER}networks:\n  holo_tunnel_apps:\n    name: \"holo_tunnel_apps\"\n    \
+                 external: true\nservices:\n  \"dockflare-cloudflared\":\n    networks:\n      \
+                 holo_tunnel_apps: {{}}\n"
             )
         );
     }
 
     #[test]
     fn controllers_get_no_route_whatever_their_labels() {
-        let mut fx = Fixture::new();
+        let mut fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
         fx.domain = None;
         let services = controller_with(&json!({"labels": {
             "holo.ingress.controller": "tunnel", "holo.ingress": "public", "holo.port": "80"
         }}));
         let plan = fx.plan(&services);
-        assert!(plan.uses(Net::Tunnel));
+        assert!(!plan.is_empty());
         assert_eq!(plan.routes().count(), 0);
         assert!(plan.warnings.is_empty() && !plan.needs_domain);
         assert!(!fx.render(&services).contains("labels:"));
@@ -966,19 +1182,32 @@ mod tests {
 
     #[test]
     fn controllers_with_a_network_mode_get_nothing_silently() {
+        let fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
         for mode in ["host", "service:vpn"] {
-            let plan = Fixture::new().plan(&controller_with(&json!({"network_mode": mode})));
-            assert_eq!(plan, Plan::default(), "{mode}");
+            let services = controller_with(&json!({"network_mode": mode}));
+            assert_eq!(fx.plan(&services), Plan::default(), "{mode}");
+            assert_eq!(controller_kinds(&json!({"services": services})), Vec::new());
         }
     }
 
     #[test]
     fn other_controller_values_are_ignored() {
-        let plan = Fixture::new().plan(&json!({"proxy": {
+        let fx = Fixture::new().with_controller_nets(&[("apps", "holo_tunnel_apps")], &[]);
+        let plan = fx.plan(&json!({"proxy": {
             "labels": {"holo.ingress.controller": "caddy"},
             "networks": {"default": null}
         }}));
         assert_eq!(plan, Plan::default());
+    }
+
+    #[test]
+    fn lists_declared_controller_kinds() {
+        let config = json!({"services": {
+            "caddy": {"labels": {"holo.ingress.controller": "direct"}},
+            "cloudflared": {"labels": {"holo.ingress.controller": "tunnel"}},
+            "host_caddy": {"labels": {"holo.ingress.controller": "direct"}, "network_mode": "host"}
+        }});
+        assert_eq!(controller_kinds(&config), vec![Net::Tunnel, Net::Direct]);
     }
 
     fn direct_media(extra: &Value) -> Value {
@@ -993,18 +1222,19 @@ mod tests {
     }
 
     #[test]
-    fn renders_a_direct_route_on_the_direct_network() {
+    fn renders_a_direct_route_on_the_stack_direct_network() {
         let fx = Fixture::new();
         let plan = fx.plan(&direct_media(&json!({})));
-        assert!(plan.uses(Net::Direct) && !plan.uses(Net::Tunnel));
+        assert!(plan.uses_own(Net::Direct) && !plan.uses_own(Net::Tunnel));
         assert!(plan.routes_on(Net::Direct) && !plan.routes_on(Net::Tunnel));
         assert_eq!(
             fx.render(&direct_media(&json!({}))),
             format!(
-                "{HEADER}networks:\n  holo_direct:\n    name: \"holo_direct\"\n    external: true\n\
+                "{HEADER}networks:\n  holo_direct:\n    name: \"holo_direct_apps\"\n    external: true\n\
                  services:\n  \"media\":\n    networks:\n      default: {{}}\n      holo_direct: {{}}\n    \
                  labels:\n      holo.caddy: \"media.example.com\"\n      \
                  holo.caddy.reverse_proxy: \"{{{{upstreams 32400}}}}\"\n      \
+                 caddy_ingress_network: \"holo_direct_apps\"\n      \
                  holo.ingress.hostname: \"media.example.com\"\n"
             )
         );
@@ -1016,14 +1246,6 @@ mod tests {
         let out = Fixture::new().render(&own);
         assert!(out.contains("    networks:\n      holo_direct: {}\n    labels:"));
         assert!(!out.contains("default: {}"));
-
-        let mut fx = Fixture::new();
-        fx.direct_network = "holo";
-        let plan = fx.plan(&direct_media(&json!({})));
-        assert!(!plan.uses(Net::Direct));
-        let out = fx.render(&direct_media(&json!({})));
-        assert!(!out.contains("holo_direct") && !out.contains("networks:"));
-        assert!(out.contains("  \"media\":\n    labels:"));
     }
 
     #[test]
@@ -1037,14 +1259,18 @@ mod tests {
         ] {
             fx.lan_ip = Some(ip);
             let plan = fx.plan(&host);
+            assert!(!plan.uses_own(Net::Direct));
             let route = plan.routes().next().unwrap();
             assert_eq!(route.label("holo.caddy.reverse_proxy"), Some(upstream));
-            assert!(!fx.render(&host).contains("networks:"));
+            assert_eq!(route.label(CADDY_INGRESS_NETWORK), None);
+            let out = fx.render(&host);
+            assert!(!out.contains("networks:"));
+            assert!(!out.contains(CADDY_INGRESS_NETWORK));
         }
     }
 
     #[test]
-    fn own_caddy_labels_get_the_direct_network_only() {
+    fn own_caddy_labels_get_the_direct_network_and_caddy_ingress_network() {
         let mut fx = Fixture::new();
         fx.domain = None;
         for key in [
@@ -1056,10 +1282,24 @@ mod tests {
         ] {
             let services = direct_media(&json!({"labels": {"holo.ingress": "direct", key: "x"}}));
             let plan = fx.plan(&services);
-            assert!(plan.uses(Net::Direct), "{key}");
+            assert!(plan.uses_own(Net::Direct), "{key}");
             assert_eq!(plan.routes().count(), 0, "{key}");
             assert!(plan.warnings.is_empty() && !plan.needs_domain, "{key}");
+            let out = fx.render(&services);
+            assert!(
+                out.contains("caddy_ingress_network: \"holo_direct_apps\""),
+                "{key}: {out}"
+            );
+            assert!(!out.contains("holo.ingress.hostname"), "{key}: {out}");
         }
+        // When the service already sets caddy_ingress_network, holo leaves it alone.
+        let explicit = direct_media(&json!({"labels": {
+            "holo.ingress": "direct", "holo.caddy": "media.example.org",
+            "caddy_ingress_network": "custom"
+        }}));
+        let out = fx.render(&explicit);
+        assert!(out.contains("holo_direct: {}"));
+        assert!(!out.contains("labels:"), "{out}");
     }
 
     #[test]
@@ -1090,18 +1330,18 @@ mod tests {
     }
 
     #[test]
-    fn direct_controllers_join_the_direct_network() {
-        let fx = Fixture::new();
+    fn direct_controllers_join_discovered_direct_networks() {
+        let fx = Fixture::new().with_controller_nets(&[], &[("media", "holo_direct_media")]);
         let services = json!({"caddy": {
             "labels": {"holo.ingress.controller": "direct", "holo.ingress": "public"},
-            "networks": {"caddy_internal": null}
+            "networks": {"caddy_internal": null, "caddy_egress": null}
         }});
         let plan = fx.plan(&services);
-        assert!(plan.uses(Net::Direct) && !plan.uses(Net::Tunnel));
+        assert!(!plan.uses_own(Net::Direct) && !plan.uses_own(Net::Tunnel));
         assert_eq!(plan.routes().count(), 0);
         assert!(
             fx.render(&services)
-                .ends_with("  \"caddy\":\n    networks:\n      holo_direct: {}\n")
+                .ends_with("  \"caddy\":\n    networks:\n      holo_direct_media: {}\n")
         );
     }
 
@@ -1114,21 +1354,9 @@ mod tests {
         assert!(plan.routes_on(Net::Tunnel) && plan.routes_on(Net::Direct));
         let out = fx.render(&services);
         assert!(out.starts_with(&format!(
-            "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel\"\n    external: true\n  \
-             holo_direct:\n    name: \"holo_direct\"\n    external: true\nservices:\n"
+            "{HEADER}networks:\n  holo_tunnel:\n    name: \"holo_tunnel_apps\"\n    external: true\n  \
+             holo_direct:\n    name: \"holo_direct_apps\"\n    external: true\nservices:\n"
         )));
-    }
-
-    #[test]
-    fn a_shared_name_keeps_both_keys() {
-        let mut services = direct_media(&json!({}));
-        services["web"] = public_web()["web"].clone();
-        let mut fx = Fixture::new();
-        fx.tunnel_network = "holo_edge";
-        fx.direct_network = "holo_edge";
-        let out = fx.render(&services);
-        assert!(out.contains("  holo_tunnel:\n    name: \"holo_edge\""));
-        assert!(out.contains("  holo_direct:\n    name: \"holo_edge\""));
     }
 
     #[test]
@@ -1155,9 +1383,12 @@ mod tests {
         assert_eq!(plan.warnings.len(), 1);
         assert!(plan.warnings[0].starts_with("media: caddy_ingress_network names another network"));
         assert!(!plan.warnings[0].contains("lan-only"));
-        // Naming direct_network, or a host-mode route, is fine.
+        // Does not overwrite the user's caddy_ingress_network label.
+        assert!(!fx.render(&services).contains(CADDY_INGRESS_NETWORK));
+        // Naming this stack's direct network, or a host-mode route, is fine.
         let named = direct_media(&json!({"labels": {
-            "holo.ingress": "direct", "holo.port": "32400", "caddy_ingress_network": "holo_direct"
+            "holo.ingress": "direct", "holo.port": "32400",
+            "caddy_ingress_network": "holo_direct_apps"
         }}));
         assert_eq!(fx.plan(&named).warnings, Vec::<String>::new());
         let mut host = Fixture::new();
@@ -1172,35 +1403,6 @@ mod tests {
             "networks": {"default": null}
         }}));
         assert_eq!(plan.warnings, Vec::<String>::new());
-    }
-
-    #[test]
-    fn one_network_for_everything_uses_the_default_key() {
-        let mut services = direct_media(&json!({}));
-        services["web"] = public_web()["web"].clone();
-        let mut fx = Fixture::new();
-        fx.tunnel_network = "holo";
-        fx.direct_network = "holo";
-        let plan = fx.plan(&services);
-        assert!(!plan.uses(Net::Tunnel) && !plan.uses(Net::Direct));
-        let out = fx.render(&services);
-        assert!(!out.contains("networks:"), "{out}");
-        assert!(out.contains("  \"media\":\n    labels:\n      holo.caddy:"));
-        assert!(out.contains("  \"web\":\n    labels:\n      dockflare.enable:"));
-    }
-
-    #[test]
-    fn a_direct_controller_on_the_stack_network_gets_the_default_key() {
-        let mut fx = Fixture::new();
-        fx.direct_network = "holo";
-        let out = fx.render(&json!({"caddy": {
-            "labels": {"holo.ingress.controller": "direct"},
-            "networks": {"caddy_internal": null}
-        }}));
-        assert!(
-            out.ends_with("  \"caddy\":\n    networks:\n      default: {}\n"),
-            "{out}"
-        );
     }
 
     #[test]

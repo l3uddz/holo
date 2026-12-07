@@ -10,7 +10,7 @@ use holo_log::{done, note, step};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::compose::{self, IngressFile};
+use crate::compose::{self, Overrides};
 use crate::conventions;
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
@@ -20,14 +20,21 @@ use crate::files::{self, Snapshot};
 use crate::ghcr::{self, Credentials};
 use crate::images;
 use crate::infra;
-use crate::ingress::{self, Net, Plan, Settings};
+use crate::ingress::{self, ControllerNet, ControllerNetworks, Net, Plan, Settings};
 use crate::interrupt::{self, Interrupted};
 use crate::labels;
+use crate::managed;
 use crate::mounts;
+use crate::networks;
 use crate::project;
+use crate::scaffold::Template;
 use crate::socket;
-use crate::stack::{LOCAL_FILE, Stack};
+use crate::stack::{LOCAL_FILE, Service, Stack};
 use crate::stacks;
+
+/// Minimum Caddy template version that includes `<name>_egress` so Caddy keeps
+/// outbound Let's Encrypt access now that direct networks are `--internal`.
+const MIN_CADDY_TEMPLATE_VERSION: u32 = 7;
 
 /// The former names of the generated files, each with its current name.
 const LEGACY_FILES: [(&str, &str); 3] = [
@@ -59,15 +66,17 @@ pub(crate) struct Deployment<'a> {
     elsewhere: BTreeMap<String, String>,
 }
 
-/// What the ingress file wires, as far as `up` needs to know.
+/// What the link and ingress override files wire, as far as `up` needs to know.
 #[derive(Debug, Default)]
 struct Wired {
-    file: IngressFile,
-    /// The networks services join under their own key, so `up` must create
-    /// them.
-    networks: Vec<Net>,
-    /// The networks with at least one wired route, whose controller `up`
-    /// checks for.
+    overrides: Overrides,
+    /// Cross-stack link names from `.compose.auto.networks.yml`.
+    links: BTreeSet<String>,
+    /// This stack's own ingress kinds that non-controller services join, so
+    /// `up` must create `<prefix>_<stack>` and attach controllers to it.
+    own_ingress: Vec<Net>,
+    /// The ingress kinds with at least one wired route, whose running
+    /// controller `up` checks for after `up -d`.
     routes: Vec<Net>,
 }
 
@@ -148,14 +157,13 @@ impl<'a> Deployment<'a> {
     }
 
     /// Warns about service names that another registered stack also uses:
-    /// stacks share their networks, so such names resolve to both.
+    /// addresses, routes, and link networks expect unique service names.
     fn warn_about_duplicates(&self) -> Result<()> {
         for service in self.stack.services()? {
             if let Some(other) = self.elsewhere.get(service.name()) {
                 warn!(
-                    "service {} also exists in the registered stack {other}; stacks share \
-                     docker_network, tunnel_network and direct_network, so give each service a \
-                     unique name",
+                    "service {} also exists in the registered stack {other}; service names must \
+                     be unique across registered stacks",
                     service.name()
                 );
             }
@@ -189,8 +197,9 @@ impl<'a> Deployment<'a> {
     ) -> Result<()> {
         let generated = self.generate(false)?;
         let prepared = self.prepare_host(before, &generated)?;
-        self.ensure_networks(&prepared.wired.networks)?;
-        let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.file)?;
+        self.ensure_networks(&prepared.wired)?;
+        self.attach_controllers(&prepared.wired.own_ingress)?;
+        let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.overrides)?;
         self.login(
             dotenv,
             prepared.inspected.as_ref().map(|(config, _)| config),
@@ -198,7 +207,7 @@ impl<'a> Deployment<'a> {
 
         step!("pulling images");
         self.run(
-            compose::command(self.stack, ["pull"], prepared.wired.file)
+            compose::command(self.stack, ["pull"], prepared.wired.overrides)
                 .hide_lines(exec::is_layer_progress),
         )?;
         if let Some(records) = records.as_mut() {
@@ -209,7 +218,7 @@ impl<'a> Deployment<'a> {
 
         step!("starting containers");
         changing.set(true);
-        self.compose(["up", "-d", "--remove-orphans"], prepared.wired.file)?;
+        self.compose(["up", "-d", "--remove-orphans"], prepared.wired.overrides)?;
         for net in prepared.wired.routes {
             self.check_controller(net)?;
         }
@@ -245,14 +254,15 @@ impl<'a> Deployment<'a> {
 
         step!("stopping containers");
         changing.set(true);
-        // Keep the old file through Compose in case this run is interrupted.
-        let down = self.compose(["down", "--remove-orphans"], IngressFile::Omit);
+        // Keep the old files through Compose in case this run is interrupted.
+        let down = self.compose(["down", "--remove-orphans"], Overrides::NONE);
         if down.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
             return down;
         }
         // Preserve the existing removal on ordinary Compose failures.
         interrupt::check()?;
-        down.and(ingress::remove(self.stack))?;
+        let removed = networks::remove(self.stack).and(ingress::remove(self.stack));
+        down.and(removed)?;
         if let Some(mut records) = records {
             records.run(Phase::AfterStart)?;
         }
@@ -295,7 +305,13 @@ impl<'a> Deployment<'a> {
 
     fn generated_paths(&self) -> Result<impl Iterator<Item = PathBuf>> {
         let root = self.stack.root();
-        let current = [compose::AUTO_FILE, labels::FILE, ingress::FILE].map(|file| root.join(file));
+        let current = [
+            compose::AUTO_FILE,
+            labels::FILE,
+            networks::FILE,
+            ingress::FILE,
+        ]
+        .map(|file| root.join(file));
         let legacy = self.legacy_files()?.into_iter().map(|(path, _, _)| path);
         Ok(current.into_iter().chain(legacy))
     }
@@ -354,7 +370,7 @@ impl<'a> Deployment<'a> {
     /// down` then shows Compose's own error.
     fn check_project_on_down(&self, before: &Snapshot) -> Result<()> {
         let first = match self
-            .inspect(IngressFile::Omit)
+            .inspect(Overrides::NONE)
             .and_then(|config| compose::project_name(&config))
         {
             Ok(project) => return self.check_project_keeping(&project, before),
@@ -377,7 +393,7 @@ impl<'a> Deployment<'a> {
         let json = compose::command(
             self.stack,
             ["config", "--no-env-resolution", "--format", "json"],
-            IngressFile::Omit,
+            Overrides::NONE,
         )
         .own_group(self.quiet)
         .envs(&self.env)
@@ -387,14 +403,11 @@ impl<'a> Deployment<'a> {
 
     /// The configuration of the stack's services as Compose resolves them,
     /// including every profile when possible. It resolves from a temporary
-    /// auto file, without the labels and ingress files. It may hold secrets,
-    /// so it is never shown.
+    /// auto file, without the labels, networks, and ingress files. It may hold
+    /// secrets, so it is never shown.
     pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
-        let (staged, _) = compose::stage_as(
-            self.stack,
-            self.config.docker_network(),
-            compose::VIEW_AUTO_FILE,
-        )?;
+        let network = networks::stack_default(self.config, self.name);
+        let (staged, _) = compose::stage_as(self.stack, &network, compose::VIEW_AUTO_FILE)?;
         let run = |args: &[&str]| {
             compose::command_for_view(self.stack, args.iter().copied())
                 .own_group(self.quiet)
@@ -429,18 +442,20 @@ impl<'a> Deployment<'a> {
         self.generate(true)?;
 
         step!("validating configuration");
-        let resolved = self.clear_ingress_on_error(
-            self.compose(["config", "--quiet"], IngressFile::Omit)
-                .and_then(|()| self.inspect(IngressFile::Omit))
+        let resolved = self.clear_overrides_on_error(
+            self.compose(["config", "--quiet"], Overrides::NONE)
+                .and_then(|()| self.inspect(Overrides::NONE))
                 .and_then(|resolved| {
                     compose::check_default_network(&resolved)?;
                     Ok(resolved)
                 }),
         )?;
         self.check_conventions(&resolved)?;
-        if !self.wire_ingress(&resolved)?.is_empty() {
-            step!("validating configuration with routes");
-            self.compose(["config", "--quiet"], IngressFile::Include)?;
+        let (wired, _) = self.clear_overrides_on_error(self.wire_overrides(&resolved, false))?;
+        self.warn_outdated_caddy();
+        if let Some(what) = revalidation_label(wired.overrides) {
+            step!("validating configuration with {what}");
+            self.compose(["config", "--quiet"], wired.overrides)?;
         }
 
         interrupt::check()?;
@@ -454,8 +469,8 @@ impl<'a> Deployment<'a> {
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
         interrupt::check()?;
-        let network = self.config.docker_network();
-        let (auto, included) = compose::stage(self.stack, network)?;
+        let network = networks::stack_default(self.config, self.name);
+        let (auto, included) = compose::stage(self.stack, &network)?;
         let targets = self.services_to_label()?;
         let before_labels = Snapshot::take([self.stack.root().join(labels::FILE)])?;
         self.publish_generated_files(auto, &targets, &before_labels)?;
@@ -574,51 +589,137 @@ impl<'a> Deployment<'a> {
         })
     }
 
-    /// Creates `docker_network`, then each network of `nets`, unless a
-    /// network with exactly that name exists, and each name only once.
-    /// Listing names (rather than inspecting) tells "missing" apart from
-    /// Docker being unreachable, which is an error, and never matches by ID
-    /// prefix.
-    fn ensure_networks(&self, nets: &[Net]) -> Result<()> {
+    /// Creates this stack's default network, each link network from
+    /// `.compose.auto.networks.yml`, and each of this stack's own per-stack
+    /// ingress networks, unless a network with that exact name exists.
+    /// Never creates another stack's discovered network.
+    fn ensure_networks(&self, wired: &Wired) -> Result<()> {
         let names = Cmd::new("docker", ["network", "ls", "--format", "{{.Name}}"])
             .envs(&self.env)
             .output(self.stack.root())?;
         let existing: BTreeSet<&str> = names.lines().collect();
 
-        let mut wanted = vec![self.config.docker_network()];
-        for net in nets {
-            let name = self.ingress_network(*net);
-            if !wanted.contains(&name) {
-                wanted.push(name);
-            }
+        let default_net = networks::stack_default(self.config, self.name);
+        let managed = format!("{}=true", labels::MANAGED);
+        let stack_label = format!("{}={}", labels::STACK, self.name);
+        self.create_network_if_missing(
+            &existing,
+            &default_net,
+            false,
+            &[managed.as_str(), stack_label.as_str()],
+        )?;
+
+        for link in &wired.links {
+            let net = networks::link_docker_name(self.config.docker_network(), link);
+            let link_label = format!("{}={link}", networks::LINK_LABEL);
+            self.create_network_if_missing(
+                &existing,
+                &net,
+                true,
+                &[managed.as_str(), link_label.as_str()],
+            )?;
         }
-        for network in wanted {
-            if existing.contains(network) {
-                debug!("docker network {network} exists");
-                continue;
+
+        for kind in &wired.own_ingress {
+            let net = networks::stack_ingress(self.config, self.name, *kind);
+            let ingress_label = format!("{}={}", networks::INGRESS_LABEL, kind.as_str());
+            self.create_network_if_missing(
+                &existing,
+                &net,
+                true,
+                &[
+                    managed.as_str(),
+                    ingress_label.as_str(),
+                    stack_label.as_str(),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn create_network_if_missing(
+        &self,
+        existing: &BTreeSet<&str>,
+        network: &str,
+        internal: bool,
+        labels: &[&str],
+    ) -> Result<()> {
+        if existing.contains(network) {
+            debug!("docker network {network} exists");
+            return Ok(());
+        }
+        step!("creating docker network {network}");
+        let mut args: Vec<&str> = vec!["network", "create"];
+        if internal {
+            args.push("--internal");
+        }
+        for label in labels {
+            args.push("--label");
+            args.push(label);
+        }
+        args.push(network);
+        self.run(Cmd::new("docker", args))
+    }
+
+    /// Attaches existing controller containers (running or stopped, excluding
+    /// host/none/container network modes) to each of this stack's own ingress
+    /// networks before `docker compose up -d`. Errors warn and do not fail `up`.
+    fn attach_controllers(&self, own_ingress: &[Net]) -> Result<()> {
+        for net in own_ingress {
+            self.attach_controllers_for(*net)?;
+        }
+        Ok(())
+    }
+
+    fn attach_controllers_for(&self, net: Net) -> Result<()> {
+        let kind = net.as_str();
+        let network = networks::stack_ingress(self.config, self.name, net);
+        let filter = format!("label={}={kind}", ingress::CONTROLLER);
+        let output = match Cmd::new(
+            "docker",
+            [
+                "ps",
+                "-a",
+                "--filter",
+                &filter,
+                "--format",
+                "{{.ID}}\t{{.Networks}}",
+            ],
+        )
+        .envs(&self.env)
+        .output(self.stack.root())
+        {
+            Ok(output) => output,
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                warn!("could not list {kind} controllers to attach to {network}: {err:#}");
+                return Ok(());
             }
-            step!("creating docker network {network}");
-            let label = format!("{}=true", labels::MANAGED);
-            self.run(Cmd::new(
-                "docker",
-                ["network", "create", "--label", &label, network],
-            ))?;
+        };
+        for id in controllers_to_attach(&output, &network) {
+            self.connect_controller(kind, &network, id)?;
+        }
+        Ok(())
+    }
+
+    fn connect_controller(&self, kind: &str, network: &str, id: &str) -> Result<()> {
+        debug!("attaching {kind} controller {id} to {network}");
+        let cmd = Cmd::new("docker", ["network", "connect", network, id]);
+        if let Err(err) = cmd.envs(&self.env).output(self.stack.root()) {
+            let err = interrupt::before_recovery(err)?;
+            warn!("could not attach {kind} controller {id} to {network}: {err:#}");
         }
         Ok(())
     }
 
     /// Checks the project's folders and the resolved configuration, writes
-    /// the tunnel routes, and creates missing bind-mount sources inside the
-    /// data directory. Returns what the ingress file wires. If the
-    /// configuration cannot be inspected, or names no project, this only
-    /// warns, so a stack without bind mounts still deploys, without routes;
-    /// another folder in the project, a conflicting network or a path that
-    /// cannot be created is an error.
+    /// the link networks and routes, and creates missing bind-mount sources
+    /// inside the data directory. Returns what the override files wire.
     ///
     /// It logs the generate line of `generated` only once the project check
     /// passes or is skipped, since a refusal puts the files back.
     fn prepare_host(&self, before: &Snapshot, generated: &Generated) -> Result<Prepared> {
-        let read = self.inspect(IngressFile::Omit).and_then(|config| {
+        let read = self.inspect(Overrides::NONE).and_then(|config| {
             let project = compose::project_name(&config)?;
             Ok((config, project))
         });
@@ -631,6 +732,7 @@ impl<'a> Deployment<'a> {
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
                     self.name
                 );
+                networks::remove(self.stack)?;
                 ingress::remove(self.stack)?;
                 return Ok(Prepared {
                     wired: Wired::default(),
@@ -640,21 +742,9 @@ impl<'a> Deployment<'a> {
         };
         self.check_project_keeping(&project, before)?;
         self.announce(generated);
-        self.clear_ingress_on_error(compose::check_default_network(&config))?;
-        let plan = self.wire_ingress(&config)?;
-        let wired = Wired {
-            file: if plan.is_empty() {
-                IngressFile::Omit
-            } else {
-                IngressFile::Include
-            },
-            networks: Net::ALL.into_iter().filter(|net| plan.uses(*net)).collect(),
-            routes: Net::ALL
-                .into_iter()
-                .filter(|net| plan.routes_on(*net))
-                .collect(),
-        };
-
+        self.clear_overrides_on_error(compose::check_default_network(&config))?;
+        let (wired, plan) = self.clear_overrides_on_error(self.wire_overrides(&config, true))?;
+        self.warn_outdated_caddy();
         self.check_conventions(&config)?;
         self.bind_mounts(&config)?;
         Ok(Prepared {
@@ -714,7 +804,7 @@ impl<'a> Deployment<'a> {
     fn start_dns(
         &self,
         inspected: Option<&(Value, Plan)>,
-        ingress_file: IngressFile,
+        overrides: Overrides,
     ) -> Result<Option<Session>> {
         let Some((config, plan)) = inspected.filter(|_| self.dns) else {
             return Ok(None);
@@ -742,7 +832,7 @@ impl<'a> Deployment<'a> {
             config: self.config,
             stack: self.stack,
             ready,
-            kept: self.inspect_every_profile(ingress_file),
+            kept: self.inspect_every_profile(overrides),
             active: Some(Active {
                 plan,
                 services: &services,
@@ -763,18 +853,18 @@ impl<'a> Deployment<'a> {
             config: self.config,
             stack: self.stack,
             ready,
-            kept: self.inspect_every_profile(IngressFile::Omit),
+            kept: self.inspect_every_profile(Overrides::NONE),
             active: None,
         })
     }
 
     /// The resolved configuration with every profile, for which services
     /// are direct. Never logged or printed.
-    fn inspect_every_profile(&self, ingress_file: IngressFile) -> Result<Value> {
+    fn inspect_every_profile(&self, overrides: Overrides) -> Result<Value> {
         let json = compose::command(
             self.stack,
             ["--profile", "*", "config", "--format", "json"],
-            ingress_file,
+            overrides,
         )
         .envs(&self.env)
         .output(self.stack.root())?;
@@ -817,25 +907,126 @@ impl<'a> Deployment<'a> {
         Ok(())
     }
 
-    /// The configured Docker network name for `net`.
-    fn ingress_network(&self, net: Net) -> &str {
-        let key = match net {
-            Net::Tunnel => Key::TunnelNetwork,
-            Net::Direct => Key::DirectNetwork,
+    /// Validates link networks and network collisions, writes
+    /// `.compose.auto.networks.yml`, discovers controller networks when needed,
+    /// and writes `.compose.auto.ingress.yml`.
+    fn wire_overrides(&self, config: &Value, fail_on_discovery: bool) -> Result<(Wired, Plan)> {
+        let net_plan = networks::plan(config)?;
+        networks::check_collisions(self.config, self.name, &net_plan.links)?;
+        if !self.quiet {
+            for warning in &net_plan.warnings {
+                warn!("{warning}");
+            }
+        }
+        interrupt::check()?;
+        if networks::write(self.stack, &net_plan, self.config.docker_network())? {
+            let removed = format!("removed {}: no service uses link networks", networks::FILE);
+            if self.quiet {
+                debug!("{removed}");
+            } else {
+                note!("{removed}");
+            }
+        }
+        let controller_networks = self.discover_controller_networks(config, fail_on_discovery)?;
+        let plan = self.wire_ingress(config, &controller_networks)?;
+        let wired = Wired {
+            overrides: Overrides {
+                networks: !net_plan.is_empty(),
+                ingress: !plan.is_empty(),
+            },
+            links: net_plan.links,
+            own_ingress: Net::ALL
+                .into_iter()
+                .filter(|net| plan.uses_own(*net))
+                .collect(),
+            routes: Net::ALL
+                .into_iter()
+                .filter(|net| plan.routes_on(*net))
+                .collect(),
         };
-        self.config.get(key).unwrap_or_default()
+        Ok((wired, plan))
     }
 
-    /// Plans the tunnel routes from the resolved configuration, reports
-    /// them, and writes the ingress file when there is anything to add.
-    fn wire_ingress(&self, config: &Value) -> Result<Plan> {
+    /// Lists existing managed per-stack ingress networks of registered stacks
+    /// for any controller kind declared in `config`.
+    fn discover_controller_networks(
+        &self,
+        config: &Value,
+        fail_on_error: bool,
+    ) -> Result<ControllerNetworks> {
+        let mut discovered = ControllerNetworks::default();
+        for net in ingress::controller_kinds(config) {
+            let found = self.discover_kind(net, fail_on_error)?;
+            match net {
+                Net::Tunnel => discovered.tunnel = found,
+                Net::Direct => discovered.direct = found,
+            }
+        }
+        Ok(discovered)
+    }
+
+    fn discover_kind(&self, net: Net, fail_on_error: bool) -> Result<Vec<ControllerNet>> {
+        let kind = net.as_str();
+        let managed = format!("label={}=true", labels::MANAGED);
+        let ingress_filter = format!("label={}={kind}", networks::INGRESS_LABEL);
+        let output = Cmd::new(
+            "docker",
+            [
+                "network",
+                "ls",
+                "--filter",
+                &managed,
+                "--filter",
+                &ingress_filter,
+                "--format",
+                "{{.Name}}",
+            ],
+        )
+        .envs(&self.env)
+        .output(self.stack.root());
+        let names = match output {
+            Ok(names) => names,
+            Err(err) => {
+                let err = interrupt::before_recovery(err)?;
+                if fail_on_error {
+                    return Err(err.context(format!(
+                        "could not list managed {kind} networks for controller"
+                    )));
+                }
+                warn!("could not list managed {kind} networks for controller: {err:#}");
+                return Ok(Vec::new());
+            }
+        };
+        let existing: BTreeSet<&str> = names.lines().collect();
+        Ok(self
+            .config
+            .stacks()
+            .keys()
+            .filter_map(|stack| {
+                let expected = networks::stack_ingress(self.config, stack, net);
+                existing.contains(expected.as_str()).then(|| ControllerNet {
+                    stack: stack.clone(),
+                    name: expected,
+                })
+            })
+            .collect())
+    }
+
+    /// Plans the routes from the resolved configuration, reports them, and
+    /// writes the ingress file when there is anything to add.
+    fn wire_ingress(
+        &self,
+        config: &Value,
+        controller_networks: &ControllerNetworks,
+    ) -> Result<Plan> {
         let taken: BTreeSet<String> = self.elsewhere.keys().cloned().collect();
+        let tunnel_network = networks::stack_ingress(self.config, self.name, Net::Tunnel);
+        let direct_network = networks::stack_ingress(self.config, self.name, Net::Direct);
         let settings = Settings {
             domain: self.config.get(Key::PublicDomain),
             lan_ip: self.config.get(Key::LanIp),
-            docker_network: self.config.docker_network(),
-            tunnel_network: self.ingress_network(Net::Tunnel),
-            direct_network: self.ingress_network(Net::Direct),
+            tunnel_network: &tunnel_network,
+            direct_network: &direct_network,
             public_group: self
                 .config
                 .get(Key::DockflarePublicGroup)
@@ -845,13 +1036,14 @@ impl<'a> Deployment<'a> {
                 .get(Key::DockflarePrivateGroup)
                 .unwrap_or_default(),
             taken: &taken,
+            controller_networks,
         };
         let plan = ingress::plan(config, &settings);
         if !self.quiet {
             report(&plan);
         }
         interrupt::check()?;
-        if ingress::write(self.stack, &plan, &settings)? {
+        if ingress::write(self.stack, &plan)? {
             let removed = format!("removed {}: no service has a route", ingress::FILE);
             if self.quiet {
                 debug!("{removed}");
@@ -862,10 +1054,44 @@ impl<'a> Deployment<'a> {
         Ok(plan)
     }
 
-    /// Clears stale ingress on an ordinary failure and keeps the resolution error.
-    fn clear_ingress_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
+    /// Warns when the stack contains an enabled managed Caddy template file
+    /// below version 7, which lacks the egress network needed for Let's Encrypt
+    /// once direct networks are `--internal`.
+    fn warn_outdated_caddy(&self) {
+        if self.quiet {
+            return;
+        }
+        let Ok(services) = self.stack.services() else {
+            return;
+        };
+        for service in services.into_iter().filter(Service::is_enabled) {
+            let Ok(Some(found)) = managed::inspect(service.dir()) else {
+                continue;
+            };
+            if found.header.template == Template::Caddy.name()
+                && found.header.version < MIN_CADDY_TEMPLATE_VERSION
+            {
+                warn!(
+                    "{}/{}: Caddy template version {} is outdated; version {} adds the egress \
+                     network Caddy needs now that direct networks are --internal; move local \
+                     edits to compose.local.yml and run `holo update --force`",
+                    self.name,
+                    service.name(),
+                    found.header.version,
+                    MIN_CADDY_TEMPLATE_VERSION
+                );
+            }
+        }
+    }
+
+    /// Clears stale link-network and ingress overrides on an ordinary failure
+    /// and keeps the original error.
+    fn clear_overrides_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
         resolution.or_else(|err| {
             let err = interrupt::before_recovery(err)?;
+            if let Err(remove) = networks::remove(self.stack) {
+                warn!("could not remove the old link networks file: {remove:#}");
+            }
             if let Err(remove) = ingress::remove(self.stack) {
                 warn!("could not remove the old ingress file: {remove:#}");
             }
@@ -883,7 +1109,7 @@ impl<'a> Deployment<'a> {
         let raw = compose::command(
             self.stack,
             ["config", "--no-interpolate", "--format", "json"],
-            IngressFile::Omit,
+            Overrides::NONE,
         )
         .envs(&self.env)
         .output(self.stack.root())
@@ -921,8 +1147,8 @@ impl<'a> Deployment<'a> {
 
     /// The resolved configuration. It may contain secrets, so it is never
     /// logged or printed.
-    fn inspect(&self, ingress_file: IngressFile) -> Result<Value> {
-        let json = compose::command(self.stack, ["config", "--format", "json"], ingress_file)
+    fn inspect(&self, overrides: Overrides) -> Result<Value> {
+        let json = compose::command(self.stack, ["config", "--format", "json"], overrides)
             .own_group(self.quiet)
             .envs(&self.env)
             .output(self.stack.root())?;
@@ -973,14 +1199,47 @@ impl<'a> Deployment<'a> {
     fn compose<'s>(
         &self,
         args: impl IntoIterator<Item = &'s str>,
-        ingress_file: IngressFile,
+        overrides: Overrides,
     ) -> Result<()> {
-        self.run(compose::command(self.stack, args, ingress_file))
+        self.run(compose::command(self.stack, args, overrides))
     }
 
     fn run(&self, cmd: Cmd) -> Result<()> {
         cmd.envs(&self.env).run(self.stack.root())
     }
+}
+
+fn revalidation_label(overrides: Overrides) -> Option<&'static str> {
+    match (overrides.networks, overrides.ingress) {
+        (true, true) => Some("networks and routes"),
+        (true, false) => Some("networks"),
+        (false, true) => Some("routes"),
+        (false, false) => None,
+    }
+}
+
+/// Parses `docker ps -a --format '{{.ID}}\t{{.Networks}}'` output and returns
+/// the IDs of containers that can and should be attached to `network`.
+fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
+    let mut ids = Vec::new();
+    for line in ps_output.lines() {
+        let line = line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let (id, nets) = line.split_once('\t').unwrap_or((line, ""));
+        let id = id.trim();
+        let nets = nets.trim();
+        if id.is_empty() || is_unattachable_mode(nets) || nets.split(',').any(|n| n == network) {
+            continue;
+        }
+        ids.push(id);
+    }
+    ids
+}
+
+fn is_unattachable_mode(nets: &str) -> bool {
+    nets == "host" || nets == "none" || nets.starts_with("container:")
 }
 
 fn run_with_profile_fallback(
