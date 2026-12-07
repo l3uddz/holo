@@ -256,7 +256,9 @@ impl<'a> Deployment<'a> {
         changing.set(true);
         let own_controllers: Vec<_> = attach
             .into_iter()
-            .filter(|target| prepared.wired.controllers.contains(&target.net))
+            .filter(|target| {
+                !target.attach.is_empty() && prepared.wired.controllers.contains(&target.net)
+            })
             // A created or recreated controller only lacks networks.
             .map(|target| Targets {
                 detach: Vec::new(),
@@ -1047,12 +1049,15 @@ impl<'a> Deployment<'a> {
         Ok((wired, plan))
     }
 
-    /// The existing managed per-stack ingress networks of kind `net` that
-    /// belong to registered stacks, in stack order.
+    /// The existing managed ingress networks of kind `net`: the per-stack
+    /// networks of registered stacks, and the networks whose `holo.stack`
+    /// label names a stack that is no longer registered. A network without
+    /// that label is in neither list.
     fn discover_kind(&self, net: Net) -> Result<(Vec<String>, Vec<String>)> {
         let kind = net.as_str();
         let managed = format!("label={}=true", labels::MANAGED);
         let ingress_filter = format!("label={}={kind}", networks::INGRESS_LABEL);
+        let format = format!("{{{{.Name}}}}\t{{{{.Label \"{}\"}}}}", labels::STACK);
         let output = Cmd::new(
             "docker",
             [
@@ -1063,7 +1068,7 @@ impl<'a> Deployment<'a> {
                 "--filter",
                 &ingress_filter,
                 "--format",
-                "{{.Name}}",
+                &format,
             ],
         )
         .envs(&self.env)
@@ -1077,16 +1082,22 @@ impl<'a> Deployment<'a> {
                 )));
             }
         };
-        let expected: BTreeSet<String> = self
-            .config
-            .stacks()
+        let stacks = self.config.stacks();
+        let rows: Vec<(&str, &str)> = names
+            .lines()
+            .map(|line| line.split_once('\t').unwrap_or((line, "")))
+            .map(|(name, stack)| (name.trim(), stack.trim()))
+            .collect();
+        let registered = stacks
             .keys()
             .map(|stack| networks::stack_ingress(self.config, stack, net))
+            .filter(|expected| rows.iter().any(|(name, _)| name == expected))
             .collect();
-        let (registered, stale) = names
-            .lines()
-            .map(str::to_owned)
-            .partition(|name| expected.contains(name));
+        let stale = rows
+            .iter()
+            .filter(|(_, stack)| !stack.is_empty() && !stacks.contains_key(*stack))
+            .map(|(name, _)| (*name).to_owned())
+            .collect();
         Ok((registered, stale))
     }
 

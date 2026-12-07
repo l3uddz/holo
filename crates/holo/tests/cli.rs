@@ -4453,15 +4453,19 @@ fn docker_controller_discovery_failure_fails_only_up() {
 
 /// A controller leaves the managed network of a stack that is no longer
 /// registered, as it would after Compose recreated it from a regenerated
-/// file, and keeps its other networks.
+/// file, and keeps its other networks, including a registered stack's
+/// network under an earlier prefix.
 #[test]
 fn docker_up_detaches_a_controller_from_an_unregistered_stack() {
     let fx = ingress_fixture(CONTROLLER_ONLY);
     fx.write(
         "attach-controllers",
-        "cf1\tholo_dockflare_egress,holo_tunnel_stack,holo_tunnel_old\n",
+        "cf1\tholo_dockflare_egress,holo_tunnel_stack,old_tunnel_stack,holo_tunnel_old\n",
     );
-    fx.write("tunnel-networks", "holo_tunnel_stack\nholo_tunnel_old\n");
+    fx.write(
+        "tunnel-networks",
+        "holo_tunnel_stack\tstack\nold_tunnel_stack\tstack\nholo_tunnel_old\told\n",
+    );
     fx.holo().args(["docker", "up"]).assert().success();
     let log = fx.read("docker.log");
     let up_d = log.find("up -d --remove-orphans\n").unwrap();

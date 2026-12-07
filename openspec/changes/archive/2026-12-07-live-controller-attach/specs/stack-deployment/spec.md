@@ -155,7 +155,7 @@ Before `docker compose up -d`, `holo docker up` SHALL list controllers with `doc
 
 ### Requirement: Controller attach targets
 
-For each kind `<kind>`, `holo docker up` SHALL attach controllers to this stack's own ingress network of that kind when its services join it. When this stack declares a `<kind>` controller without `network_mode`, it SHALL also target each registered stack's network of that kind listed by `docker network ls --filter label=holo.managed=true --filter label=holo.ingress.network=<kind> --format {{.Name}}`. A failed listing SHALL fail `up` before `docker compose pull`.
+For each kind `<kind>`, `holo docker up` SHALL attach controllers to this stack's own ingress network of that kind when its services join it. When this stack declares a `<kind>` controller without `network_mode`, it SHALL also target each registered stack's network of that kind listed by `docker network ls --filter label=holo.managed=true --filter label=holo.ingress.network=<kind> --format {{.Name}}\t{{.Label "holo.stack"}}`. A failed listing SHALL fail `up` before `docker compose pull`.
 
 #### Scenario: Unregistered stack's network
 
@@ -165,7 +165,7 @@ For each kind `<kind>`, `holo docker up` SHALL attach controllers to this stack'
 
 ### Requirement: Detach controllers from unregistered stacks
 
-When the stack declares a `<kind>` controller without `network_mode`, `holo docker up` SHALL, before `docker compose up -d`, run `docker network disconnect <network> <id>` for each listed controller on a network that the managed `<kind>` listing returns but that belongs to no registered stack. It SHALL never detach a controller from any other network. A failed disconnect SHALL warn and not fail `up`.
+When the stack declares a `<kind>` controller without `network_mode`, `holo docker up` SHALL, before `docker compose up -d`, run `docker network disconnect <network> <id>` for each listed controller on a network of that listing whose `holo.stack` label names a stack that is not registered. It SHALL never detach a controller from any other network. A failed disconnect SHALL warn and not fail `up`.
 
 #### Scenario: Removed stack's network
 
@@ -178,6 +178,12 @@ When the stack declares a `<kind>` controller without `network_mode`, `holo dock
 - **GIVEN** stack `apps` has routes and declares no controller
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs no `docker network disconnect`
+
+#### Scenario: Registered stack under an earlier prefix
+
+- **GIVEN** `infra` declares a tunnel controller `cf1` on `old_tunnel_apps`, which has the label `holo.stack=apps`, `apps` is registered, and `tunnel_network` is now `holo_tunnel`
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo does not detach `cf1` from `old_tunnel_apps`
 
 ### Requirement: Compose project label on stack networks
 
