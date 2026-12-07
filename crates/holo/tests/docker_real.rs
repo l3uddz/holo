@@ -174,10 +174,14 @@ impl Fixture {
     fn configure(&self, config: &str) {
         let stacks = self.path("stacks");
         let data = self.path("appdata");
+        let tunnel = format!("{}-tunnel", self.prefix);
+        let direct = format!("{}-direct", self.prefix);
         let settings = [
             ("data_dir", data.to_str().unwrap()),
             ("stacks_dir", stacks.to_str().unwrap()),
             ("docker_network", self.prefix.as_str()),
+            ("tunnel_network", tunnel.as_str()),
+            ("direct_network", direct.as_str()),
         ];
         for (key, value) in settings {
             self.holo(config)
@@ -458,7 +462,16 @@ impl Drop for Fixture {
             &format!("label=holo.it={}", self.prefix),
         ]);
         remove(&["image", "rm", "-f"], &images);
-        docker_lenient(&["network", "rm", &self.prefix]);
+        let networks: Vec<String> = docker_lenient(&["network", "ls", "--format", "{{.Name}}"])
+            .lines()
+            .filter(|name| name.starts_with(&self.prefix))
+            .map(str::to_owned)
+            .collect();
+        if !networks.is_empty() {
+            let mut args = vec!["network", "rm"];
+            args.extend(networks.iter().map(String::as_str));
+            docker_lenient(&args);
+        }
     }
 }
 
@@ -519,14 +532,15 @@ fn a_first_deploy_creates_the_network_and_removes_nothing() {
     let stack = fx.stack("first", &fx.image("app", "1"));
     let stderr = fx.up(&stack);
     assert!(!stderr.contains("removed image"), "{stderr}");
-    let managed = docker(&[
+    let default_net = format!("{}_{stack}", fx.prefix);
+    let inspected = docker(&[
         "network",
         "inspect",
         "--format",
-        "{{index .Labels \"holo.managed\"}}",
-        &fx.prefix,
+        "{{index .Labels \"holo.managed\"}} {{index .Labels \"holo.stack\"}} {{.Internal}}",
+        &default_net,
     ]);
-    assert_eq!(managed.trim(), "true");
+    assert_eq!(inspected.trim(), format!("true {stack} false"));
     assert!(running(&container(&stack, "app")), "{stderr}");
 }
 
@@ -766,4 +780,239 @@ fn a_moved_stack_folder_deploys() {
     fx.add("config.toml", &to);
     let stderr = fx.up(&stack);
     assert!(running(&container(&stack, "app")), "{stderr}");
+}
+
+/// Whether `from_container` can open a TCP connection to `host:port`.
+fn can_reach(from_container: &str, host: &str, port: u16) -> bool {
+    let port = port.to_string();
+    run(
+        "docker",
+        &["exec", from_container, "nc", "-z", "-w", "2", host, &port],
+    )
+    .status
+    .success()
+}
+
+/// Comma-separated network names attached to container `id`.
+fn container_networks(id: &str) -> Vec<String> {
+    docker(&[
+        "container",
+        "inspect",
+        "--format",
+        "{{range $k, $_ := .NetworkSettings.Networks}}{{$k}}\n{{end}}",
+        id,
+    ])
+    .lines()
+    .map(str::trim)
+    .filter(|line| !line.is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+const HTTP_LISTENER: &str = "    command: [\"httpd\", \"-f\", \"-p\", \"8080\"]\n";
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn isolated_stacks_cannot_reach_each_other() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+
+    let dir_a = fx.stack_dir("stacks", "iso-a");
+    Fixture::service(&dir_a, "svc-a", &image, HTTP_LISTENER);
+    fx.add("config.toml", &dir_a);
+    let stack_a = format!("{}-iso-a", fx.prefix);
+
+    let dir_b = fx.stack_dir("stacks", "iso-b");
+    Fixture::service(&dir_b, "svc-b", &image, "");
+    fx.add("config.toml", &dir_b);
+    let stack_b = format!("{}-iso-b", fx.prefix);
+
+    fx.up(&stack_a);
+    fx.up(&stack_b);
+
+    let cid_a = container(&stack_a, "svc-a");
+    let cid_b = container(&stack_b, "svc-b");
+    assert_eq!(
+        container_networks(&cid_a),
+        vec![format!("{}_{stack_a}", fx.prefix)]
+    );
+    assert_eq!(
+        container_networks(&cid_b),
+        vec![format!("{}_{stack_b}", fx.prefix)]
+    );
+    assert!(!can_reach(&cid_b, "svc-a", 8080));
+    let routes = docker(&["exec", &cid_a, "ip", "route"]);
+    assert!(routes.contains("default via "), "{routes}");
+}
+
+fn assert_tunnel_network(stack: &str, net: &str) {
+    let info = docker(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{.Internal}} {{index .Labels \"holo.managed\"}} \
+         {{index .Labels \"holo.ingress.network\"}} {{index .Labels \"holo.stack\"}}",
+        net,
+    ]);
+    assert_eq!(info.trim(), format!("true true tunnel {stack}"));
+}
+
+fn assert_attached_to(container_id: &str, expected: &[&str]) {
+    let nets = container_networks(container_id);
+    for net in expected {
+        assert!(nets.iter().any(|n| n == net), "{container_id}: {nets:?}");
+    }
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn per_stack_tunnel_networks_isolate_stacks_and_attach_controllers() {
+    let fx = Fixture::new();
+    fx.holo("config.toml")
+        .args(["config", "set", "public_domain", "example.com"])
+        .assert()
+        .success();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+
+    let running_ctrl = fx.other(
+        &["run", "-d"],
+        "ctrl-run",
+        &["--label", "holo.ingress.controller=tunnel", &image],
+    );
+    let stopped_ctrl = fx.other(
+        &["create"],
+        "ctrl-stop",
+        &["--label", "holo.ingress.controller=tunnel", &image],
+    );
+
+    let tunnel_svc = format!(
+        "{HTTP_LISTENER}    labels:\n      holo.ingress: \"public\"\n      holo.port: \"8080\"\n"
+    );
+    let dir_a = fx.stack_dir("stacks", "tun-a");
+    Fixture::service(&dir_a, "web-a", &image, &tunnel_svc);
+    fx.add("config.toml", &dir_a);
+    let stack_a = format!("{}-tun-a", fx.prefix);
+
+    let dir_b = fx.stack_dir("stacks", "tun-b");
+    Fixture::service(&dir_b, "web-b", &image, &tunnel_svc);
+    fx.add("config.toml", &dir_b);
+    let stack_b = format!("{}-tun-b", fx.prefix);
+
+    fx.up(&stack_a);
+    fx.up(&stack_b);
+
+    let net_a = format!("{}-tunnel_{stack_a}", fx.prefix);
+    let net_b = format!("{}-tunnel_{stack_b}", fx.prefix);
+    assert_tunnel_network(&stack_a, &net_a);
+    assert_tunnel_network(&stack_b, &net_b);
+
+    assert!(!can_reach(&container(&stack_b, "web-b"), "web-a", 8080));
+    assert!(!can_reach(&container(&stack_a, "web-a"), "web-b", 8080));
+
+    assert_attached_to(&running_ctrl, &[&net_a, &net_b]);
+    assert_attached_to(&stopped_ctrl, &[&net_a, &net_b]);
+    assert!(can_reach(&running_ctrl, "web-a", 8080));
+    assert!(can_reach(&running_ctrl, "web-b", 8080));
+
+    // A controller stack deployed later discovers both per-stack tunnel networks.
+    let dir_ctrl = fx.stack_dir("stacks", "tun-ctrl");
+    Fixture::service(
+        &dir_ctrl,
+        "proxy",
+        &image,
+        "    labels:\n      holo.ingress.controller: \"tunnel\"\n",
+    );
+    fx.add("config.toml", &dir_ctrl);
+    let stack_ctrl = format!("{}-tun-ctrl", fx.prefix);
+    fx.up(&stack_ctrl);
+    let proxy = container(&stack_ctrl, "proxy");
+    assert_attached_to(&proxy, &[&net_a, &net_b]);
+    assert!(can_reach(&proxy, "web-a", 8080));
+    assert!(can_reach(&proxy, "web-b", 8080));
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn holo_networks_links_two_cross_stack_services_without_exposing_siblings() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+
+    let dir_a = fx.stack_dir("stacks", "lnk-a");
+    Fixture::service(
+        &dir_a,
+        "db",
+        &image,
+        &format!("{HTTP_LISTENER}    labels:\n      holo.networks: \"shared\"\n"),
+    );
+    Fixture::service(&dir_a, "sibling-a", &image, HTTP_LISTENER);
+    fx.add("config.toml", &dir_a);
+    let stack_a = format!("{}-lnk-a", fx.prefix);
+
+    let dir_b = fx.stack_dir("stacks", "lnk-b");
+    Fixture::service(
+        &dir_b,
+        "client",
+        &image,
+        "    labels:\n      holo.networks: \"shared\"\n",
+    );
+    Fixture::service(&dir_b, "sibling-b", &image, "");
+    fx.add("config.toml", &dir_b);
+    let stack_b = format!("{}-lnk-b", fx.prefix);
+
+    fx.up(&stack_a);
+    fx.up(&stack_b);
+
+    let link_net = format!("{}_link_shared", fx.prefix);
+    let info = docker(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{.Internal}} {{index .Labels \"holo.managed\"}} {{index .Labels \"holo.link\"}}",
+        &link_net,
+    ]);
+    assert_eq!(info.trim(), "true true shared");
+
+    let client = container(&stack_b, "client");
+    let sibling_b = container(&stack_b, "sibling-b");
+    assert!(can_reach(&client, "db", 8080));
+    assert!(!can_reach(&client, "sibling-a", 8080));
+    assert!(!can_reach(&sibling_b, "db", 8080));
+    // Outbound internet route stays on the non-internal stack default network.
+    let routes = docker(&["exec", &client, "ip", "route"]);
+    assert!(routes.contains("default via "), "{routes}");
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn stopped_container_from_prior_network_migrates_to_per_stack_network() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let stack = fx.stack("mig", &fx.image("app", "1"));
+    let prior_prefix = format!("{}-old", fx.prefix);
+    let out = fx
+        .holo("config.toml")
+        .env("HOLO_DOCKER_NETWORK", &prior_prefix)
+        .args(["-v", "docker", "up", &stack])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let old_cid = container(&stack, "app");
+    let prior_net = format!("{prior_prefix}_{stack}");
+    assert_eq!(container_networks(&old_cid), vec![prior_net.clone()]);
+    docker(&["stop", &old_cid]);
+    assert!(!running(&old_cid));
+
+    fx.up(&stack);
+    let new_cid = container(&stack, "app");
+    assert!(running(&new_cid));
+    let nets = container_networks(&new_cid);
+    assert_eq!(nets, vec![format!("{}_{stack}", fx.prefix)]);
+    assert!(!nets.contains(&prior_net), "{nets:?}");
 }
