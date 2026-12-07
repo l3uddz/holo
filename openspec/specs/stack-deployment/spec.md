@@ -1088,7 +1088,7 @@ Before writing overrides for a stack, holo SHALL require `docker_network`, `tunn
 
 ### Requirement: Attach controllers live on up
 
-Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each target a container is not on. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, even a failed one, it SHALL repeat this for its own controller kinds. These failures SHALL only warn.
+Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each missing target. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, even a failed one unless interrupted, it SHALL repeat this for its own controller kinds. These failures only warn.
 
 #### Scenario: New routed stack attaches live to running or stopped cloudflared
 

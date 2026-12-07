@@ -694,9 +694,6 @@ impl<'a> Deployment<'a> {
         Ok(targets)
     }
 
-    /// Attaches existing controller containers (running or stopped, excluding
-    /// host, none and shared network modes) to each network of `targets` they
-    /// are not on yet. Errors warn and do not fail `up`.
     /// Runs `up -d`, then attaches this stack's controllers again: Compose
     /// may have created or recreated one, which then lacks the networks
     /// connected before. This also runs when `up -d` fails after it
@@ -714,6 +711,9 @@ impl<'a> Deployment<'a> {
         started
     }
 
+    /// Attaches existing controller containers (running or stopped, excluding
+    /// host, none and shared network modes) to each network of `targets` they
+    /// are not on yet. Errors warn and do not fail `up`.
     fn attach_controllers(&self, targets: &[(Net, Vec<String>)]) -> Result<()> {
         for (net, networks) in targets {
             self.attach_controllers_for(*net, networks)?;

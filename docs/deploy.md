@@ -125,7 +125,8 @@ with `no service selected`, no service is left in the stack: run
 13. It reads which images the stack's containers use.
 14. It starts the containers with `docker compose up -d --remove-orphans`.
     Then it attaches the stack's controllers again, in case Compose created
-    or recreated them. It does this also when this step fails.
+    or recreated them. It does this also when this step fails, unless you
+    interrupted holo.
 15. It warns if no container serves the routes. See
     [Tunnel controllers](routes.md#tunnel-controllers).
 16. It deletes eligible DNS records for services outside the active Compose

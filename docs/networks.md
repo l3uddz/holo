@@ -205,9 +205,10 @@ controllers' Compose configuration and never makes Compose recreate them.
 
 The stack networks that holo creates also carry Docker Compose's
 `com.docker.compose.project` label, so tools that group networks by Compose
-project show them under their stack. `<project>` is the stack's Compose
-project name, which is the stack's folder name unless the stack sets
-`name:`. Link networks span two stacks and carry no project label.
+project show them under their stack. `<project>` is the project name that
+Compose resolves for the stack: the stack's folder name, unless the stack
+sets `name:` or `COMPOSE_PROJECT_NAME`. Link networks span two stacks and
+carry no project label.
 
 ### Generated file
 

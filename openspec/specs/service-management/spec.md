@@ -253,7 +253,7 @@ The `<name>` service SHALL publish container port 5000 on host port 5000 at `127
 
 - **GIVEN** `public_domain` is `example.com`, and the UI route is turned on
 - **WHEN** the user runs `holo docker config` for a stack with `dockflare`
-- **THEN** `.compose.auto.ingress.yml` gives `dockflare-cloudflared` the tunnel network, and has no entry for `dockflare`
+- **THEN** `.compose.auto.ingress.yml` has no entry for `dockflare-cloudflared` or `dockflare`
 - **AND** holo logs no route for `dockflare`
 
 ### Requirement: Dockflare UI route
@@ -317,8 +317,8 @@ The template SHALL declare two networks: `<name>_internal` with `internal: true`
 #### Scenario: Cloudflared reaches the UI
 
 - **GIVEN** `infra` has `dockflare`, and `apps` has an existing managed tunnel network `holo_tunnel_apps`
-- **WHEN** Compose resolves `infra` for `holo docker config infra`
-- **THEN** `dockflare-cloudflared` is on `dockflare_egress` and `holo_tunnel_apps`, and not on `holo_infra`
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo attaches `dockflare-cloudflared` to `holo_tunnel_apps` with `docker network connect`, so it is on `dockflare_egress` and `holo_tunnel_apps`, and not on `holo_infra`
 
 #### Scenario: Peer on the tunnel network
 
@@ -877,8 +877,8 @@ The `<name>` service SHALL set `CADDY_DOCKER_LABEL_PREFIX` to `holo.caddy`, `CAD
 #### Scenario: Networks after holo wires it
 
 - **GIVEN** `caddy` was created from the template in `infra`, and registered stack `media` has the managed direct network `holo_direct_media`
-- **WHEN** the user runs `holo docker config infra`
-- **THEN** the resolved `caddy` service is on `caddy_internal`, `caddy_egress`, and `holo_direct_media`, and not on `holo_infra` or `holo_media`
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo attaches `caddy` to `holo_direct_media` with `docker network connect`, so it is on `caddy_internal`, `caddy_egress`, and `holo_direct_media`, and not on `holo_infra` or `holo_media`
 
 #### Scenario: Labels for another Caddy
 
