@@ -24,8 +24,9 @@ holo creates `whoami/compose.yml` from its general template for images:
 - It uses the time zone from `timezone`.
 - It keeps its data in `${HOLO_DATA_DIR}/whoami`.
 - It restarts unless you stop it.
-- Its hostname is `whoami.internal`. Other containers on the network of the
-  stack reach it by this name.
+- Its hostname is `whoami.internal`. Other containers in the same stack (or
+  connected with `holo.networks`; see [Networks](networks.md)) reach it by
+  this name.
 
 Until you set `uid` and `gid`, Compose stops with a hint such as
 `run holo config set uid <uid>`. The file is yours to edit afterwards. holo

@@ -8,6 +8,7 @@
 - [Stacks](stacks.md)
 - [Deploying stacks](deploy.md)
 - [Services](services.md)
+- [Networks](networks.md)
 - [Routes](routes.md)
 - [Dockflare](dockflare.md)
 - [Caddy](caddy.md)
