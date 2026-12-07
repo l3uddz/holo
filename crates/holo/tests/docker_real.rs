@@ -837,6 +837,14 @@ fn isolated_stacks_cannot_reach_each_other() {
         container_networks(&cid_a),
         vec![format!("{}_{stack_a}", fx.prefix)]
     );
+    let project = docker(&[
+        "network",
+        "inspect",
+        "--format",
+        "{{index .Labels \"com.docker.compose.project\"}}",
+        &format!("{}_{stack_a}", fx.prefix),
+    ]);
+    assert_eq!(project.trim(), stack_a);
     assert_eq!(
         container_networks(&cid_b),
         vec![format!("{}_{stack_b}", fx.prefix)]
@@ -852,10 +860,11 @@ fn assert_tunnel_network(stack: &str, net: &str) {
         "inspect",
         "--format",
         "{{.Internal}} {{index .Labels \"holo.managed\"}} \
-         {{index .Labels \"holo.ingress.network\"}} {{index .Labels \"holo.stack\"}}",
+         {{index .Labels \"holo.ingress.network\"}} {{index .Labels \"holo.stack\"}} \
+         {{index .Labels \"com.docker.compose.project\"}}",
         net,
     ]);
-    assert_eq!(info.trim(), format!("true true tunnel {stack}"));
+    assert_eq!(info.trim(), format!("true true tunnel {stack} {stack}"));
 }
 
 fn assert_attached_to(container_id: &str, expected: &[&str]) {
@@ -945,6 +954,68 @@ fn per_stack_tunnel_networks_isolate_stacks_and_attach_controllers() {
     assert_attached_to(&proxy, &[&net_a, &net_b]);
     assert!(can_reach(&proxy, "web-a", 8080));
     assert!(can_reach(&proxy, "web-b", 8080));
+
+    assert_controller_kept_and_rejoined(&fx, &image, &tunnel_svc, &stack_ctrl, [&net_a, &net_b]);
+}
+
+/// A new routed stack attaches the controller of `stack_ctrl` live, the next
+/// `up` of `stack_ctrl` keeps the same container, a recreated controller
+/// joins every per-stack tunnel network again, and it leaves the network of
+/// a stack that is no longer registered.
+fn assert_controller_kept_and_rejoined(
+    fx: &Fixture,
+    image: &str,
+    tunnel_svc: &str,
+    stack_ctrl: &str,
+    [net_a, net_b]: [&str; 2],
+) {
+    let proxy = container(stack_ctrl, "proxy");
+    let dir_c = fx.stack_dir("stacks", "tun-c");
+    Fixture::service(&dir_c, "web-c", image, tunnel_svc);
+    fx.add("config.toml", &dir_c);
+    let stack_c = format!("{}-tun-c", fx.prefix);
+    fx.up(&stack_c);
+    let net_c = format!("{}-tunnel_{stack_c}", fx.prefix);
+    assert_attached_to(&proxy, &[net_a, net_b, &net_c]);
+    fx.up(stack_ctrl);
+    assert_eq!(container(stack_ctrl, "proxy"), proxy);
+    assert!(can_reach(&proxy, "web-c", 8080));
+
+    // A changed configuration makes Compose recreate the running controller
+    // during `up`, after holo attached the old container.
+    Fixture::service(
+        &fx.stack_dir("stacks", "tun-ctrl"),
+        "proxy",
+        image,
+        "    labels:\n      holo.ingress.controller: \"tunnel\"\n    environment:\n      \
+         REVISION: \"2\"\n",
+    );
+    fx.up(stack_ctrl);
+    let recreated = container(stack_ctrl, "proxy");
+    assert_ne!(recreated, proxy);
+    assert_attached_to(&recreated, &[net_a, net_b, &net_c]);
+    assert_controller_leaves_unregistered(fx, stack_ctrl, &stack_c, &net_c, [net_a, net_b]);
+}
+
+/// Once `stack_c` is unregistered, the next `up` of `stack_ctrl` detaches the
+/// same controller container from `net_c` and keeps its other networks.
+fn assert_controller_leaves_unregistered(
+    fx: &Fixture,
+    stack_ctrl: &str,
+    stack_c: &str,
+    net_c: &str,
+    kept: [&str; 2],
+) {
+    let proxy = container(stack_ctrl, "proxy");
+    fx.holo("config.toml")
+        .args(["stack", "rm", stack_c])
+        .assert()
+        .success();
+    fx.up(stack_ctrl);
+    assert_eq!(container(stack_ctrl, "proxy"), proxy);
+    assert_attached_to(&proxy, &kept);
+    let nets = container_networks(&proxy);
+    assert!(!nets.iter().any(|n| n == net_c), "{nets:?}");
 }
 
 #[test]

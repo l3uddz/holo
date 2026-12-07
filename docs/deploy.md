@@ -109,7 +109,11 @@ with `no service selected`, no service is left in the stack: run
    [Bind mounts](#bind-mounts).
 8. It creates the networks that are missing, and attaches running or stopped
    ingress controllers (`cloudflared` or `caddy`) to this stack's ingress
-   networks. See [Networks](#networks).
+   networks. If the stack has a controller without `network_mode`, holo
+   also attaches it to the tunnel or direct networks of every registered
+   stack, and detaches it from those of stacks that are no longer
+   registered. See
+   [Networks](#networks).
 9. If holo manages DNS, it creates missing records for direct routes and
    reads existing records for tunnel routes. See
    [DNS records](caddy.md#dns-records).
@@ -122,6 +126,9 @@ with `no service selected`, no service is left in the stack: run
     warns if an address record can still block a tunnel route.
 13. It reads which images the stack's containers use.
 14. It starts the containers with `docker compose up -d --remove-orphans`.
+    Then it attaches the stack's controllers again, in case Compose created
+    or recreated them. It does this also when this step fails, unless you
+    interrupted holo.
 15. It warns if no container serves the routes. See
     [Tunnel controllers](routes.md#tunnel-controllers).
 16. It deletes eligible DNS records for services outside the active Compose
@@ -131,8 +138,9 @@ with `no service selected`, no service is left in the stack: run
 
 If holo cannot read the resolved configuration in step 3 or find the project
 name, it warns `skipping host checks`. It skips the folder and default
-network checks, routes, bind-mount paths, DNS records, and the steps for
-replaced images.
+network checks, routes, bind-mount paths, controller attachment, DNS
+records, and the steps for replaced images. The networks it creates then get
+no `com.docker.compose.project` label.
 
 ### Generated files
 
@@ -180,7 +188,10 @@ See [Networks](networks.md).
 
 Every service gets the labels `holo.managed=true` and
 `holo.stack=<stack folder name>`, merged with its own labels. The network
-that holo creates gets `holo.managed=true`. To find the containers of a
+that holo creates gets `holo.managed=true`. The stack's default and
+ingress networks that holo creates also get `com.docker.compose.project`
+with the stack's Compose project name. Networks that already exist keep
+their labels. To find the containers of a
 stack, run, for example:
 
 ```sh

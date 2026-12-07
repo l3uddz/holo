@@ -36,7 +36,7 @@ A service SHALL ask for a route with the label `holo.ingress` set to `public`, `
 
 ### Requirement: Generated ingress file
 
-When holo adds labels or networks to any service, it SHALL write `.compose.auto.ingress.yml` after the header. For stack `<stack>`, it SHALL declare `<tunnel_network>_<stack>` under `holo_tunnel` and `<direct_network>_<stack>` under `holo_direct` when joined, plus each discovered registered-stack ingress network on a controller stack (deduplicated by Docker name). Values SHALL be quoted with `$` as `$$`. Otherwise holo SHALL write no file.
+When holo adds labels or networks to any service, it SHALL write `.compose.auto.ingress.yml` after the header. For stack `<stack>`, it SHALL declare `<tunnel_network>_<stack>` under `holo_tunnel` and `<direct_network>_<stack>` under `holo_direct` when joined. It SHALL list no network and no label for a controller. Values SHALL be quoted with `$` as `$$`. Otherwise holo SHALL write no file.
 
 #### Scenario: One public service
 
@@ -148,8 +148,8 @@ For stack `<stack>`, holo SHALL attach each service asking for `public` or `priv
 #### Scenario: Tunnel controller
 
 - **GIVEN** the defaults for `docker_network` and `tunnel_network`, an existing managed tunnel network `holo_tunnel_apps`, and `cloudflared` in `infra` on `dockflare_egress` with `holo.ingress.controller: tunnel`
-- **WHEN** holo writes the ingress file
-- **THEN** `cloudflared` gets `holo_tunnel_apps: {}` under `networks`, and no labels
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** the ingress file has no entry for `cloudflared`, and holo attaches `cloudflared` to `holo_tunnel_apps` with `docker network connect`
 
 ### Requirement: Host-mode services
 
@@ -273,43 +273,43 @@ For each route it wires, holo SHALL log an `info` line with the service, its hos
 
 ### Requirement: Tunnel controller label
 
-A container with `holo.ingress.controller: tunnel` SHALL join every discovered managed per-stack tunnel network of a registered stack (plus this stack's own tunnel network if it wires tunnel routes, deduplicated by Docker network name so `holo_tunnel` is reused instead of adding a second key), getting no route labels or warnings. With no networks or any `network_mode`, it SHALL get no entry silently. Other controller values SHALL be ignored.
+A container with `holo.ingress.controller: tunnel` SHALL get no entry in `.compose.auto.ingress.yml`, no route labels, and no route warnings, whatever its other labels and whether its stack wires tunnel routes. `holo docker up` SHALL attach it to per-stack tunnel networks with `docker network connect` instead (see stack-deployment). A controller with any `network_mode` SHALL be ignored silently. Other controller values SHALL be ignored.
 
 #### Scenario: Stack with only the controller
 
 - **GIVEN** registered stack `apps` has existing managed tunnel network `holo_tunnel_apps`, and `infra`'s only labelled service is `cloudflared` with `holo.ingress.controller: tunnel`
-- **WHEN** the user runs `holo docker up infra`
-- **THEN** holo writes `infra/.compose.auto.ingress.yml` attaching `cloudflared` to `holo_tunnel_apps`
+- **WHEN** holo plans `infra`
+- **THEN** holo writes no `.compose.auto.ingress.yml` for `infra`
 
 #### Scenario: Controller and routed service in the same stack
 
-- **GIVEN** `infra` has `cloudflared` (`holo.ingress.controller: tunnel`) and `tool` (`holo.ingress: private`, `holo.port: "8080"`), and `holo_tunnel_infra` already exists
+- **GIVEN** `infra` has `cloudflared` (`holo.ingress.controller: tunnel`) and `tool` (`holo.ingress: private`, `holo.port: "8080"`)
 - **WHEN** holo writes `infra/.compose.auto.ingress.yml`
-- **THEN** `holo_tunnel_infra` is declared once under key `holo_tunnel`, and both `tool` and `cloudflared` join `holo_tunnel`
+- **THEN** `holo_tunnel_infra` is declared under key `holo_tunnel`, `tool` joins `default` and `holo_tunnel`, and the file names no `cloudflared` service
 
 #### Scenario: Fresh infra stack before any routed stack deploys
 
 - **GIVEN** no managed tunnel network exists yet, and `infra` has only `cloudflared` with `holo.ingress.controller: tunnel`
 - **WHEN** the user runs `holo docker up infra`
-- **THEN** holo writes no `.compose.auto.ingress.yml` for `infra` and creates no tunnel network
-
-#### Scenario: Controller that also asks for a route
-
-- **GIVEN** `cloudflared` has `holo.ingress.controller: tunnel` and `holo.ingress: public`, and `holo_tunnel_apps` exists
-- **WHEN** holo writes the ingress file
-- **THEN** `cloudflared` joins `holo_tunnel_apps`, gets no `dockflare.*` or `holo.ingress.hostname` label, and holo logs no route for it
-
-#### Scenario: Controller on a host without a domain
-
-- **GIVEN** `public_domain` is unset, `holo_tunnel_apps` exists, and `cloudflared` has `holo.ingress.controller: tunnel`
-- **WHEN** holo writes the ingress file
-- **THEN** `cloudflared` gets `holo_tunnel_apps`, and holo logs nothing about `public_domain` for it
+- **THEN** holo writes no `.compose.auto.ingress.yml` for `infra`, creates no tunnel network, and runs no `docker network connect`
 
 #### Scenario: Controller on the host network
 
 - **GIVEN** `cloudflared` has `network_mode: host` and `holo.ingress.controller: tunnel`
 - **WHEN** holo writes the ingress file
 - **THEN** `cloudflared` gets no entry, and holo warns about nothing for it
+
+#### Scenario: Controller that also asks for a route
+
+- **GIVEN** `cloudflared` has `holo.ingress.controller: tunnel` and `holo.ingress: public`
+- **WHEN** holo writes the ingress file
+- **THEN** `cloudflared` gets no entry, and holo logs no route and no warning for it
+
+#### Scenario: Controller on a host without a domain
+
+- **GIVEN** `public_domain` is unset and `cloudflared` has `holo.ingress.controller: tunnel`
+- **WHEN** holo writes the ingress file
+- **THEN** holo logs nothing about `public_domain` for `cloudflared`
 
 ### Requirement: Controller check after up
 
@@ -458,19 +458,19 @@ When a service in stack `<stack>` gets a direct route through `{{upstreams}}` an
 
 ### Requirement: Direct controller label
 
-A container with `holo.ingress.controller: direct` SHALL be treated like a tunnel controller, joining every discovered managed per-stack direct network of a registered stack (plus this stack's own direct network if it wires direct routes, deduplicated under `holo_direct`).
+A container with `holo.ingress.controller: direct` SHALL be treated like a tunnel controller: no entry in `.compose.auto.ingress.yml`, no route labels, and attachment to per-stack direct networks only through `docker network connect` on `holo docker up`.
 
 #### Scenario: Stack with only Caddy
 
 - **GIVEN** registered stack `media` has existing managed direct network `holo_direct_media`, and `infra`'s only labelled service is `caddy` with `holo.ingress.controller: direct`
-- **WHEN** the user runs `holo docker up infra`
-- **THEN** holo writes `infra/.compose.auto.ingress.yml` attaching `caddy` to `holo_direct_media`
+- **WHEN** holo plans `infra`
+- **THEN** holo writes no `.compose.auto.ingress.yml` for `infra`
 
 #### Scenario: Direct controller that asks for a tunnel route
 
-- **GIVEN** `caddy` has `holo.ingress.controller: direct` and `holo.ingress: public`, and `holo_direct_media` exists
+- **GIVEN** `caddy` has `holo.ingress.controller: direct` and `holo.ingress: public`
 - **WHEN** holo writes the ingress file
-- **THEN** `caddy` gets `holo_direct_media`, no tunnel network, and no route labels
+- **THEN** `caddy` gets no entry and no route labels
 
 ### Requirement: Direct controller check after up
 

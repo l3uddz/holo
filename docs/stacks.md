@@ -77,7 +77,8 @@ folder outside that stack before you run `holo stack new`.
 `holo stack ls` shows each stack as `enabled` or `disabled`, with its name
 and path. If the folder of a stack no longer exists, the line ends with
 `(missing)`. `holo stack rm <name>` unregisters a stack and leaves its files
-alone.
+alone. The next `holo docker up infra` detaches cloudflared and Caddy from the
+stack's ingress networks.
 
 ```text
 enabled   infra  /home/alice/holo/infra

@@ -154,10 +154,14 @@ network it creates:
 
 | Network | Docker name (default prefixes) | `--internal` | Docker labels |
 | --- | --- | --- | --- |
-| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>` |
-| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>` |
-| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>` |
+| Stack default | `holo_<stack>` | No | `holo.managed=true`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
+| Stack tunnel | `holo_tunnel_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=tunnel`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
+| Stack direct | `holo_direct_<stack>` | Yes | `holo.managed=true`, `holo.ingress.network=direct`, `holo.stack=<stack>`, `com.docker.compose.project=<project>` |
 | Cross-stack link | `holo_link_<name>` | Yes | `holo.managed=true`, `holo.link=<name>` |
+
+A network has no `com.docker.compose.project` label if it existed before holo
+added that label, or if holo created it while it skipped host checks. See
+[How controllers attach to per-stack ingress networks](#how-controllers-attach-to-per-stack-ingress-networks).
 
 The three prefix preferences (`docker_network`, `tunnel_network`, and
 `direct_network`) must be pairwise distinct.
@@ -196,10 +200,29 @@ tunnel or direct route:
    `.compose.auto.ingress.yml`, so Caddy knows which network holds that
    container's upstream IP.
 
-When you later deploy `infra` (`holo docker up infra`), holo lists existing
-managed per-stack ingress networks of registered stacks and writes them into
-`infra/.compose.auto.ingress.yml`, so recreated controllers stay attached to
-every routed stack.
+When you deploy `infra` (`holo docker up infra`), holo finds the tunnel and
+direct networks of every registered stack and attaches cloudflared and Caddy
+(controllers without `network_mode`) to them the same way: before `docker compose up -d`, and again after it in
+case Compose recreated them. holo never writes these networks into the
+generated files of `infra`, so a new routed stack never changes the
+controllers' Compose configuration and never makes Compose recreate them.
+
+The stack networks that holo creates also carry Docker Compose's
+`com.docker.compose.project` label, so tools that group networks by Compose
+project show them under their stack. `<project>` is the project name that
+Compose resolves for the stack: the stack's folder name, unless the stack
+sets `name:` or `COMPOSE_PROJECT_NAME`. Link networks span two stacks and
+carry no project label. Docker can't change the labels of a network, so a
+network created before holo added this label keeps none, until you remove
+it and deploy again. When holo skips host checks, it has no project name and
+creates the network without the label.
+
+When you remove a stack with `holo stack rm`, the controllers stay on its
+ingress networks until you deploy `infra` again. That `up` detaches them with
+`docker network disconnect`, without recreating them. holo detaches
+controllers only from managed tunnel and direct networks whose `holo.stack`
+label names a stack that is no longer registered. Once no container uses
+such a network, you can remove it with `docker network rm <network>`.
 
 ### Generated file
 
