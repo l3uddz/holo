@@ -4451,6 +4451,26 @@ fn docker_controller_discovery_failure_fails_only_up() {
     assert!(!log.contains("up -d"), "{log}");
 }
 
+/// A controller leaves the managed network of a stack that is no longer
+/// registered, as it would after Compose recreated it from a regenerated
+/// file, and keeps its other networks.
+#[test]
+fn docker_up_detaches_a_controller_from_an_unregistered_stack() {
+    let fx = ingress_fixture(CONTROLLER_ONLY);
+    fx.write(
+        "attach-controllers",
+        "cf1\tholo_dockflare_egress,holo_tunnel_stack,holo_tunnel_old\n",
+    );
+    fx.write("tunnel-networks", "holo_tunnel_stack\nholo_tunnel_old\n");
+    fx.holo().args(["docker", "up"]).assert().success();
+    let log = fx.read("docker.log");
+    let up_d = log.find("up -d --remove-orphans\n").unwrap();
+    let detach = "network disconnect holo_tunnel_old cf1\n";
+    assert!(log.find(detach).unwrap() < up_d, "{log}");
+    assert_eq!(log.matches("network disconnect").count(), 1, "{log}");
+    assert!(!log.contains("network connect"), "{log}");
+}
+
 /// Compose may recreate a controller and then fail on another service, so
 /// the controller joins its networks again before holo reports the failure.
 #[test]

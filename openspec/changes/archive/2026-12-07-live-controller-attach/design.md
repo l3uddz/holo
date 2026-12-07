@@ -12,7 +12,7 @@ Before this change, holo used two paths. `up` of a routed stack connected existi
 
 ## Goals / Non-Goals
 
-Goals: adding a routed stack never recreates a controller; a recreated controller still ends up on every per-stack ingress network in the same `up`; holo-created stack networks carry Compose's project label.
+Goals: adding a routed stack never recreates a controller; a recreated controller still ends up on every per-stack ingress network in the same `up`; a controller leaves the network of a stack that is no longer registered, as it did when Compose recreated it from a regenerated file; holo-created stack networks carry Compose's project label.
 
 Non-goals: relabelling existing networks; labelling link networks; guarding against someone running `docker compose up` by hand for the controller stack.
 
@@ -27,6 +27,8 @@ Alternative considered: keep declaring the networks and accept the recreate. Rej
 ### 2. Attach before and after `docker compose up -d`
 
 `Deployment::controller_targets` builds, per kind, this stack's own ingress network (when its services join it) plus, when this stack declares a controller of that kind, every registered stack's existing managed network of that kind (one `docker network ls` with the `holo.managed` and `holo.ingress.network` filters). Before `up -d`, holo connects existing controllers to every target. After `up -d`, holo runs the same step for the kinds this stack declares, because Compose may have created or recreated the controller. It also runs it when `up -d` fails, unless holo was interrupted, since Compose may have recreated the controller before another service failed. Each step runs one `docker ps -a --filter label=holo.ingress.controller=<kind>` per kind and skips containers already on the network or in `host`, `none`, or shared namespace mode. A failed `docker ps` or `docker network connect` warns and does not fail `up`. A failed discovery fails `up` before `pull`.
+
+Before `up -d`, holo also detaches the stack's controllers from each managed network of that kind that the listing returns but that belongs to no registered stack, with `docker network disconnect`. Before this change, Compose dropped such a network when it recreated the controller from a regenerated file. Live detach keeps that result without a recreate. The pass after `up -d` only attaches, because a created or recreated controller never has such a network.
 
 Attaching before `up -d` keeps a controller that is not recreated on its networks the whole time. Attaching after covers a new or recreated container. Its routes come back within the same `up`.
 

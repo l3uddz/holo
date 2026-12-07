@@ -79,8 +79,36 @@ struct Wired {
     /// controller `up` checks for after `up -d`.
     routes: Vec<Net>,
     /// The controller kinds that services of this stack declare, which `up`
-    /// attaches to every registered stack's ingress network of that kind.
+    /// attaches to every registered stack's ingress network of that kind,
+    /// and detaches from the managed ones of stacks that are not registered.
     controllers: Vec<Net>,
+}
+
+/// The networks of one controller kind that `up` wires controllers to.
+#[derive(Debug)]
+struct Targets {
+    net: Net,
+    /// Networks to attach the controllers to.
+    attach: Vec<String>,
+    /// Managed networks of this kind that belong to no registered stack,
+    /// to detach the controllers from.
+    detach: Vec<String>,
+}
+
+impl Targets {
+    /// Adds the discovered networks of registered stacks to `attach`, and the
+    /// stale ones to `detach`, never detaching a network it attaches.
+    fn add(&mut self, registered: Vec<String>, stale: Vec<String>) {
+        for name in registered {
+            if !self.attach.contains(&name) {
+                self.attach.push(name);
+            }
+        }
+        self.detach = stale
+            .into_iter()
+            .filter(|name| !self.attach.contains(name))
+            .collect();
+    }
 }
 
 /// What `prepare_host` found: the wiring, and the configuration with its
@@ -228,7 +256,12 @@ impl<'a> Deployment<'a> {
         changing.set(true);
         let own_controllers: Vec<_> = attach
             .into_iter()
-            .filter(|(net, _)| prepared.wired.controllers.contains(net))
+            .filter(|target| prepared.wired.controllers.contains(&target.net))
+            // A created or recreated controller only lacks networks.
+            .map(|target| Targets {
+                detach: Vec::new(),
+                ..target
+            })
             .collect();
         self.start_containers(prepared.wired.overrides, &own_controllers)?;
         for net in prepared.wired.routes {
@@ -669,26 +702,31 @@ impl<'a> Deployment<'a> {
         self.run(Cmd::new("docker", args))
     }
 
-    /// The ingress networks `up` attaches controllers to, by kind: this
-    /// stack's own ingress networks, and for each controller kind this stack
-    /// declares, every registered stack's existing managed network of that
-    /// kind. A failed `docker network ls` fails `up`.
-    fn controller_targets(&self, wired: &Wired) -> Result<Vec<(Net, Vec<String>)>> {
+    /// The networks `up` wires controllers to, by kind. It attaches them to
+    /// this stack's own ingress networks, and for each controller kind this
+    /// stack declares, to every registered stack's existing managed network
+    /// of that kind. It detaches them from the managed networks of that kind
+    /// that belong to no registered stack, as a regenerated Compose file
+    /// would. A failed `docker network ls` fails `up`.
+    fn controller_targets(&self, wired: &Wired) -> Result<Vec<Targets>> {
         let mut targets = Vec::new();
         for net in Net::ALL {
-            let mut names = Vec::new();
+            let mut target = Targets {
+                net,
+                attach: Vec::new(),
+                detach: Vec::new(),
+            };
             if wired.own_ingress.contains(&net) {
-                names.push(networks::stack_ingress(self.config, self.name, net));
+                target
+                    .attach
+                    .push(networks::stack_ingress(self.config, self.name, net));
             }
             if wired.controllers.contains(&net) {
-                for name in self.discover_kind(net)? {
-                    if !names.contains(&name) {
-                        names.push(name);
-                    }
-                }
+                let (registered, stale) = self.discover_kind(net)?;
+                target.add(registered, stale);
             }
-            if !names.is_empty() {
-                targets.push((net, names));
+            if !target.attach.is_empty() || !target.detach.is_empty() {
+                targets.push(target);
             }
         }
         Ok(targets)
@@ -698,11 +736,7 @@ impl<'a> Deployment<'a> {
     /// may have created or recreated one, which then lacks the networks
     /// connected before. This also runs when `up -d` fails after it
     /// recreated a controller, unless holo was interrupted.
-    fn start_containers(
-        &self,
-        overrides: Overrides,
-        controllers: &[(Net, Vec<String>)],
-    ) -> Result<()> {
+    fn start_containers(&self, overrides: Overrides, controllers: &[Targets]) -> Result<()> {
         let started = match self.compose(["up", "-d", "--remove-orphans"], overrides) {
             Ok(()) => Ok(()),
             Err(err) => Err(interrupt::before_recovery(err)?),
@@ -712,17 +746,18 @@ impl<'a> Deployment<'a> {
     }
 
     /// Attaches existing controller containers (running or stopped, excluding
-    /// host, none and shared network modes) to each network of `targets` they
-    /// are not on yet. Errors warn and do not fail `up`.
-    fn attach_controllers(&self, targets: &[(Net, Vec<String>)]) -> Result<()> {
-        for (net, networks) in targets {
-            self.attach_controllers_for(*net, networks)?;
+    /// host, none and shared network modes) to each `attach` network they
+    /// are not on yet, and detaches them from each `detach` network they are
+    /// on. Errors warn and do not fail `up`.
+    fn attach_controllers(&self, targets: &[Targets]) -> Result<()> {
+        for target in targets {
+            self.attach_controllers_for(target)?;
         }
         Ok(())
     }
 
-    fn attach_controllers_for(&self, net: Net, networks: &[String]) -> Result<()> {
-        let kind = net.as_str();
+    fn attach_controllers_for(&self, target: &Targets) -> Result<()> {
+        let kind = target.net.as_str();
         let filter = format!("label={}={kind}", ingress::CONTROLLER);
         let output = match Cmd::new(
             "docker",
@@ -745,9 +780,14 @@ impl<'a> Deployment<'a> {
                 return Ok(());
             }
         };
-        for network in networks {
+        for network in &target.attach {
             for id in controllers_to_attach(&output, network) {
                 self.connect_controller(kind, network, id)?;
+            }
+        }
+        for network in &target.detach {
+            for id in controllers_on(&output, network) {
+                self.disconnect_controller(kind, network, id)?;
             }
         }
         Ok(())
@@ -759,6 +799,16 @@ impl<'a> Deployment<'a> {
         if let Err(err) = cmd.envs(&self.env).output(self.stack.root()) {
             let err = interrupt::before_recovery(err)?;
             warn!("could not attach {kind} controller {id} to {network}: {err:#}");
+        }
+        Ok(())
+    }
+
+    fn disconnect_controller(&self, kind: &str, network: &str, id: &str) -> Result<()> {
+        debug!("detaching {kind} controller {id} from {network}");
+        let cmd = Cmd::new("docker", ["network", "disconnect", network, id]);
+        if let Err(err) = cmd.envs(&self.env).output(self.stack.root()) {
+            let err = interrupt::before_recovery(err)?;
+            warn!("could not detach {kind} controller {id} from {network}: {err:#}");
         }
         Ok(())
     }
@@ -999,7 +1049,7 @@ impl<'a> Deployment<'a> {
 
     /// The existing managed per-stack ingress networks of kind `net` that
     /// belong to registered stacks, in stack order.
-    fn discover_kind(&self, net: Net) -> Result<Vec<String>> {
+    fn discover_kind(&self, net: Net) -> Result<(Vec<String>, Vec<String>)> {
         let kind = net.as_str();
         let managed = format!("label={}=true", labels::MANAGED);
         let ingress_filter = format!("label={}={kind}", networks::INGRESS_LABEL);
@@ -1027,14 +1077,17 @@ impl<'a> Deployment<'a> {
                 )));
             }
         };
-        let existing: BTreeSet<&str> = names.lines().collect();
-        Ok(self
+        let expected: BTreeSet<String> = self
             .config
             .stacks()
             .keys()
             .map(|stack| networks::stack_ingress(self.config, stack, net))
-            .filter(|expected| existing.contains(expected.as_str()))
-            .collect())
+            .collect();
+        let (registered, stale) = names
+            .lines()
+            .map(str::to_owned)
+            .partition(|name| expected.contains(name));
+        Ok((registered, stale))
     }
 
     /// Plans the routes from the resolved configuration, reports them, and
@@ -1238,24 +1291,30 @@ fn revalidation_label(overrides: Overrides) -> Option<&'static str> {
     }
 }
 
-/// Parses `docker ps -a --format '{{.ID}}\t{{.Networks}}'` output and returns
-/// the IDs of containers that can and should be attached to `network`.
-fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
-    let mut ids = Vec::new();
-    for line in ps_output.lines() {
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.trim().is_empty() {
-            continue;
-        }
+/// Parses `docker ps -a --format '{{.ID}}\t{{.Networks}}'` output into the
+/// ID and network list of each container.
+fn controller_rows(ps_output: &str) -> impl Iterator<Item = (&str, &str)> {
+    ps_output.lines().filter_map(|line| {
         let (id, nets) = line.split_once('\t').unwrap_or((line, ""));
         let id = id.trim();
-        let nets = nets.trim();
-        if id.is_empty() || is_unattachable_mode(nets) || nets.split(',').any(|n| n == network) {
-            continue;
-        }
-        ids.push(id);
-    }
-    ids
+        (!id.is_empty()).then(|| (id, nets.trim()))
+    })
+}
+
+/// The IDs of containers that can and should be attached to `network`.
+fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
+    controller_rows(ps_output)
+        .filter(|(_, nets)| !is_unattachable_mode(nets) && !nets.split(',').any(|n| n == network))
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// The IDs of containers that are on `network`.
+fn controllers_on<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
+    controller_rows(ps_output)
+        .filter(|(_, nets)| nets.split(',').any(|n| n == network))
+        .map(|(id, _)| id)
+        .collect()
 }
 
 /// Host and none mode list only that network. A container that shares

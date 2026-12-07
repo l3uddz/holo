@@ -959,8 +959,9 @@ fn per_stack_tunnel_networks_isolate_stacks_and_attach_controllers() {
 }
 
 /// A new routed stack attaches the controller of `stack_ctrl` live, the next
-/// `up` of `stack_ctrl` keeps the same container, and a recreated controller
-/// joins every per-stack tunnel network again.
+/// `up` of `stack_ctrl` keeps the same container, a recreated controller
+/// joins every per-stack tunnel network again, and it leaves the network of
+/// a stack that is no longer registered.
 fn assert_controller_kept_and_rejoined(
     fx: &Fixture,
     image: &str,
@@ -993,6 +994,28 @@ fn assert_controller_kept_and_rejoined(
     let recreated = container(stack_ctrl, "proxy");
     assert_ne!(recreated, proxy);
     assert_attached_to(&recreated, &[net_a, net_b, &net_c]);
+    assert_controller_leaves_unregistered(fx, stack_ctrl, &stack_c, &net_c, [net_a, net_b]);
+}
+
+/// Once `stack_c` is unregistered, the next `up` of `stack_ctrl` detaches the
+/// same controller container from `net_c` and keeps its other networks.
+fn assert_controller_leaves_unregistered(
+    fx: &Fixture,
+    stack_ctrl: &str,
+    stack_c: &str,
+    net_c: &str,
+    kept: [&str; 2],
+) {
+    let proxy = container(stack_ctrl, "proxy");
+    fx.holo("config.toml")
+        .args(["stack", "rm", stack_c])
+        .assert()
+        .success();
+    fx.up(stack_ctrl);
+    assert_eq!(container(stack_ctrl, "proxy"), proxy);
+    assert_attached_to(&proxy, &kept);
+    let nets = container_networks(&proxy);
+    assert!(!nets.iter().any(|n| n == net_c), "{nets:?}");
 }
 
 #[test]

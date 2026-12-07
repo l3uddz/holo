@@ -1088,7 +1088,7 @@ Before writing overrides for a stack, holo SHALL require `docker_network`, `tunn
 
 ### Requirement: Attach controllers live on up
 
-Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each missing target. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, even a failed one unless interrupted, it SHALL repeat this for its own controller kinds. These failures only warn.
+Before `docker compose up -d`, `holo docker up` SHALL list controllers with `docker ps -a --filter label=holo.ingress.controller=<kind> --format {{.ID}}\t{{.Networks}}` once per kind with targets, and run `docker network connect` for each missing target. It SHALL skip a container whose network list is empty, `host`, `none`, or starts with `container:`. After `up -d`, even a failed one unless interrupted, it SHALL repeat the connect for its own controller kinds. These failures only warn.
 
 #### Scenario: New routed stack attaches live to running or stopped cloudflared
 
@@ -1144,7 +1144,23 @@ For each kind `<kind>`, `holo docker up` SHALL attach controllers to this stack'
 
 - **GIVEN** `infra` declares a tunnel controller, and `docker network ls` lists `holo_tunnel_apps` for registered stack `apps` and `holo_tunnel_old` for no registered stack
 - **WHEN** the user runs `holo docker up infra`
-- **THEN** holo targets `holo_tunnel_apps` only
+- **THEN** holo attaches controllers to `holo_tunnel_apps` only
+
+### Requirement: Detach controllers from unregistered stacks
+
+When the stack declares a `<kind>` controller without `network_mode`, `holo docker up` SHALL, before `docker compose up -d`, run `docker network disconnect <network> <id>` for each listed controller on a network that the managed `<kind>` listing returns but that belongs to no registered stack. It SHALL never detach a controller from any other network. A failed disconnect SHALL warn and not fail `up`.
+
+#### Scenario: Removed stack's network
+
+- **GIVEN** `infra` declares a tunnel controller `cf1` on `holo_dockflare_egress`, `holo_tunnel_apps` and `holo_tunnel_old`, and `old` is no longer registered
+- **WHEN** the user runs `holo docker up infra`
+- **THEN** holo runs `docker network disconnect holo_tunnel_old cf1` before `docker compose up -d`, keeps the same `cf1` container, and leaves it on `holo_dockflare_egress` and `holo_tunnel_apps`
+
+#### Scenario: Routed stack without a controller
+
+- **GIVEN** stack `apps` has routes and declares no controller
+- **WHEN** the user runs `holo docker up apps`
+- **THEN** holo runs no `docker network disconnect`
 
 ### Requirement: Compose project label on stack networks
 
