@@ -24,6 +24,7 @@ use serde_json::{Map, Value};
 
 use crate::compose::{HEADER, yaml_string as quote};
 use crate::files;
+use crate::networks;
 use crate::stack::{Stack, is_dns_label};
 
 /// Generated override file; keep it out of version control.
@@ -392,7 +393,8 @@ fn apply_service(plan: &mut Plan, name: &str, service: &Value, settings: &Settin
 /// A warning for a service that enables its own Dockflare route without
 /// `holo.ingress`: holo then joins it to no tunnel network, so cloudflared
 /// reaches it only over a network of this stack that a tunnel controller
-/// shares, such as the managed Dockflare UI over `<name>_egress`.
+/// shares, such as the managed Dockflare UI over `<name>_egress`, or over a
+/// link network, which a controller in any stack may join.
 fn unreached_dockflare_route(
     name: &str,
     service: &Value,
@@ -403,6 +405,7 @@ fn unreached_dockflare_route(
         || label(labels, "dockflare.enable") != Some("true")
         || controller_kind(service).is_some()
         || service.get("network_mode").is_some()
+        || label(labels, networks::LABEL).is_some_and(|links| !matches!(links.trim(), "" | "none"))
     {
         return None;
     }
@@ -1230,7 +1233,15 @@ mod tests {
         assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
         assert!(plan.warnings[0].starts_with("web: dockflare.enable is set without holo.ingress"));
         assert_eq!(plan.routes().count(), 0);
-        for quiet in [[("holo.ingress", "none")], [("dockflare.enable", "false")]] {
+        assert_eq!(
+            fx.plan(&own(&[("holo.networks", "none")])).warnings.len(),
+            1
+        );
+        for quiet in [
+            [("holo.ingress", "none")],
+            [("dockflare.enable", "false")],
+            [("holo.networks", "ui")],
+        ] {
             assert_eq!(
                 fx.plan(&own(&quiet)).warnings,
                 Vec::<String>::new(),

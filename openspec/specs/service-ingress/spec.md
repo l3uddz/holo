@@ -198,7 +198,7 @@ When a service that asks for `public` or `private` already has any label that st
 #### Scenario: Own route without an intent
 
 - **GIVEN** the service `web` in stack `apps` with `dockflare.enable: "true"` and its own `dockflare.hostname` and `dockflare.service` labels, no `holo.ingress` label and no `network_mode`
-- **AND** no tunnel controller of `apps` shares a network with `web`
+- **AND** no tunnel controller of `apps` shares a network with `web`, and `web` joins no link network with `holo.networks`
 - **WHEN** the user runs `holo docker up` or `holo docker config`
 - **THEN** holo warns that `web` sets `dockflare.enable` without `holo.ingress`, so cloudflared cannot reach it, and joins `web` to no tunnel network
 - **AND** holo logs no such warning for the managed Dockflare UI, which shares `<name>_egress` with cloudflared

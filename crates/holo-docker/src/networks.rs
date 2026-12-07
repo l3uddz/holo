@@ -21,7 +21,7 @@ use crate::stack::Stack;
 pub(crate) const FILE: &str = ".compose.auto.networks.yml";
 
 /// Label that attaches a service to one or more cross-stack link networks.
-const LABEL: &str = "holo.networks";
+pub(crate) const LABEL: &str = "holo.networks";
 
 /// Compose key of the stack's default network.
 const DEFAULT_KEY: &str = "default";
