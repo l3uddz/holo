@@ -129,6 +129,10 @@ pub fn describe(err: &ureq::Error) -> String {
 ///
 /// Fails when the system has no CA certificates.
 pub fn agent(direct: bool) -> Result<Agent> {
+    #[expect(
+        deprecated,
+        reason = "holo uses ring to avoid building aws-lc-sys for musl"
+    )]
     let provider = Arc::new(rustls::crypto::ring::default_provider());
     let tls = TlsConfig::builder()
         .provider(TlsProvider::Rustls)

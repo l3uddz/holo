@@ -30,7 +30,7 @@ ignore = "0.4.25"
 predicates = "3.1.4"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rpassword = "7.5.5"
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23.48", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8.5"
 # Directory-relative file calls for managed template files (tempfile uses it
 # too), process groups, and the terminal settings of the TUI hand-off.
@@ -38,7 +38,7 @@ rustix = { version = "1.1.6", features = ["event", "fs", "process", "termios"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.0"
-signal-hook = { version = "0.3.18", features = ["iterator"], default-features = false }
+signal-hook = { version = "0.4.6", features = ["iterator"], default-features = false }
 tar = { version = "0.4.46", default-features = false }
 tempfile = "3.27.0"
 toml = "1.2.3"
