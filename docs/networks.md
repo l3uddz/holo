@@ -140,8 +140,15 @@ When no service in a stack uses a link network anymore, holo removes
 · removed .compose.auto.networks.yml: no service uses link networks
 ```
 
-`holo docker down` leaves link networks in place (another stack may still use
-them). Remove an unused link network by hand with `docker network rm`.
+The link network itself stays while any container uses it, so another stack
+can still share it. Once no container uses it, the next `holo docker up` or
+`holo docker down` removes it:
+
+```text
+→ removing unused docker network holo_link_postgres
+```
+
+See [Unused networks](#unused-networks).
 
 ## Details
 
@@ -222,7 +229,32 @@ ingress networks until you deploy `infra` again. That `up` detaches them with
 `docker network disconnect`, without recreating them. holo detaches
 controllers only from managed tunnel and direct networks whose `holo.stack`
 label names a stack that is no longer registered. Once no container uses
-such a network, you can remove it with `docker network rm <network>`.
+the removed stack's default and ingress networks, holo removes them at the end
+of that `up` or of a later `up` or `down`, unless a registered stack uses the
+same name for one of its own networks.
+
+### Unused networks
+
+holo marks the networks it creates `external` in the generated files, so
+Compose never removes them. holo removes them itself at the end of every
+`holo docker up` that deploys at least one stack and every `holo docker down`
+that acts on at least one, when no stack failed. An `up` in which every
+selected stack is disabled or has no services removes nothing. It removes:
+
+- a link network, labelled `holo.link`;
+- the default and ingress networks of a stack that is no longer registered,
+  labelled `holo.stack`. A disabled stack is still registered.
+
+holo removes such a network only when no container uses it. A stopped
+container still uses its networks, so its next start works. holo also checks
+that the network's name is the one the current `docker_network`,
+`tunnel_network` and `direct_network` preferences give it. If holo cannot
+list or remove a network, it warns, and the command still succeeds.
+
+holo keeps a registered stack's own default and ingress networks, also after
+`holo docker down`, because the stack usually comes back up. It also keeps a
+network whose name a registered stack uses for its own networks, whatever its
+labels.
 
 ### Generated file
 
@@ -240,7 +272,10 @@ host with `bridge` (1), built-in template networks (up to 5 for Dockflare,
 Caddy, and autoheal), and any unused old networks, you can run roughly 6 to 8
 routed stacks before Docker runs out of subnets.
 
-1. Remove old or unused networks first:
+1. Remove old or unused networks first. holo removes its own unused networks
+   (see [Unused networks](#unused-networks)), but not the networks that other
+   tools made, or that holo made under a `docker_network`, `tunnel_network` or
+   `direct_network` value that you have since changed:
 
    ```sh
    docker network ls

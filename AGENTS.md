@@ -29,7 +29,9 @@ Cargo workspace; run commands from the repository root.
   `stack.rs` opens a stack and finds its services, `compose.rs` writes `.compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `project.rs` refuses a Compose project whose containers
   come from another folder, `images.rs` removes the images that `up` replaced,
-  `ghcr.rs` handles GHCR login, `labels.rs` writes `.compose.auto.labels.yml`
+  `ghcr.rs` handles GHCR login, `cleanup.rs` removes the link networks and
+  the networks of unregistered stacks that no container uses, at the end of
+  `up` and `down`, `labels.rs` writes `.compose.auto.labels.yml`
   with the `holo.*` and autoheal labels, `networks.rs` derives per-stack
   default, ingress, and link network names, checks distinct prefixes and
   collisions, and writes `.compose.auto.networks.yml` for `holo.networks`,

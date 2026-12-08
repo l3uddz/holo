@@ -182,8 +182,10 @@ The default network of stack `<stack>` is the external network
 name its own `networks` joins it, isolated from other stacks. `holo docker up`
 creates the stack's default network, any missing `--internal` link networks
 (`holo_link_<name>`), and any missing `--internal` per-stack ingress networks
-(`holo_tunnel_<stack>`, `holo_direct_<stack>`). `down` keeps those networks.
-See [Networks](networks.md).
+(`holo_tunnel_<stack>`, `holo_direct_<stack>`). `down` keeps the stack's own
+networks. At the end of `up` and `down`, holo removes the link networks and
+the networks of removed stacks that no container uses. See
+[Networks](networks.md#unused-networks).
 
 ### Labels
 

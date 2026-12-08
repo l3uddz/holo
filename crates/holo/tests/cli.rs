@@ -19,6 +19,13 @@ use assert_cmd::Command;
 use common::{Sandbox, path_with};
 use predicates::prelude::*;
 
+/// The listing of the networks holo made, which ends every `up` and `down`.
+macro_rules! sweep {
+    () => {
+        "network ls --filter label=holo.managed=true --format {{.Name}}\t{{.Label \"holo.stack\"}}\t{{.Label \"holo.ingress.network\"}}\t{{.Label \"holo.link\"}}\n"
+    };
+}
+
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
 /// `login` stdin, remembers created networks, prints a layer's progress
 /// and `Pulled` on `pull`,
@@ -34,7 +41,11 @@ use predicates::prelude::*;
 /// sends SIGTERM to holo during that step. With `usage-after-signal`, `pull`
 /// sends SIGTERM to holo, waits for holo to forward it, then prints a
 /// Compose line and the Docker CLI's usage text. With `flood-pull`, `pull`
-/// writes 200,000 bytes, records each SIGTERM and never ends.
+/// writes 200,000 bytes, records each SIGTERM and never ends. It answers
+/// the listing of managed networks with `managed-networks`, fails it when
+/// `managed-ls-fails` exists, answers `ps -a --format {{.Networks}}` with
+/// `container-networks`, and fails `network rm` when `network-rm-fails`
+/// exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
@@ -43,8 +54,13 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/terminate-inspect" ] && { kill -s TERM "$PPID"; exit 1; }
     [ -e "$HOLO_TEST_DIR/inspect-fails" ] && exit 1; cat "$HOLO_TEST_DIR/endpoint" 2>/dev/null || true ;;
   login*) cat > "$HOLO_TEST_DIR/login.stdin" ;;
+  "network ls --filter label=holo.managed=true "*)
+    [ -e "$HOLO_TEST_DIR/managed-ls-fails" ] && exit 1
+    cat "$HOLO_TEST_DIR/managed-networks" 2>/dev/null; true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
   "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "network rm "*) [ -e "$HOLO_TEST_DIR/network-rm-fails" ] && exit 1; true ;;
+  "ps -a --format {{.Networks}}") cat "$HOLO_TEST_DIR/container-networks" 2>/dev/null; true ;;
   "ps -a -q --no-trunc"*) true ;;
   "ps -a --no-trunc"*)
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
@@ -1177,7 +1193,8 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
         .stderr(predicate::str::ends_with("\n✓ stack is up\n"));
     assert_eq!(
         fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
+        concat!(
+            "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
@@ -1186,7 +1203,9 @@ fn docker_up_runs_the_deploy_sequence_without_ghcr_token() {
          network create --label holo.managed=true --label holo.stack=stack --label com.docker.compose.project=stack holo_stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans\n"
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml up -d --remove-orphans\n",
+            sweep!()
+        )
     );
 
     // A second run finds the network and does not create it again.
@@ -1373,6 +1392,90 @@ fn quiet_still_shows_docker_output_indented() {
         .stderr("    Pulled\n");
 }
 
+/// Networks holo made, as `docker network ls` prints them with their
+/// `holo.stack`, `holo.ingress.network` and `holo.link` labels: unused
+/// links, a link in use, the networks of the unregistered stack `media`,
+/// the registered stack's network, and a link with another prefix.
+const MANAGED_NETWORKS: &str = "holo_link_postgres\t\t\tpostgres\n\
+                                holo_link_redis\t\t\tredis\n\
+                                holo_media\tmedia\t\t\n\
+                                holo_tunnel_media\tmedia\ttunnel\t\n\
+                                holo_stack\tstack\t\t\n\
+                                old_link_postgres\t\t\tpostgres\n";
+
+fn removed_networks(fx: &Fixture) -> Vec<String> {
+    fx.read("docker.log")
+        .lines()
+        .filter_map(|line| line.strip_prefix("network rm "))
+        .map(str::to_owned)
+        .collect()
+}
+
+#[test]
+fn up_and_down_remove_the_unused_networks_holo_made() {
+    for command in ["up", "down"] {
+        let fx = Fixture::new();
+        fx.write("managed-networks", MANAGED_NETWORKS);
+        // A stopped container still names its networks in `docker ps -a`.
+        fx.write("container-networks", "holo_stack\nbridge,holo_link_redis\n");
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "removing unused docker network holo_link_postgres",
+            ));
+        assert_eq!(
+            removed_networks(&fx),
+            ["holo_link_postgres", "holo_media", "holo_tunnel_media"],
+            "{command}"
+        );
+        let log = fx.read("docker.log");
+        assert_eq!(log.matches(sweep!()).count(), 1, "{log}");
+        assert_eq!(
+            log.matches("ps -a --format {{.Networks}}").count(),
+            1,
+            "{log}"
+        );
+    }
+}
+
+#[test]
+fn network_cleanup_only_warns_when_docker_fails() {
+    let fx = Fixture::new();
+    fx.write("managed-networks", MANAGED_NETWORKS);
+    fx.write("network-rm-fails", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not remove docker network holo_link_postgres",
+        ))
+        .stderr(predicate::str::contains(
+            "could not remove docker network holo_tunnel_media",
+        ));
+
+    let fx = Fixture::new();
+    fx.write("managed-ls-fails", "");
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "could not list the docker networks holo made",
+        ));
+    assert!(!fx.read("docker.log").contains("{{.Networks}}"));
+}
+
+#[test]
+fn a_failed_stack_removes_no_networks() {
+    let fx = Fixture::new().with_bin("failing-pull");
+    fx.write("managed-networks", MANAGED_NETWORKS);
+    fx.holo().args(["docker", "up"]).assert().failure();
+    assert!(!fx.read("docker.log").contains("label=holo.managed=true"));
+}
+
 #[test]
 fn docker_down_removes_orphans() {
     let fx = Fixture::new();
@@ -1383,11 +1486,14 @@ fn docker_down_removes_orphans() {
         .stderr(predicate::str::contains("git -C").not());
     assert_eq!(
         fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
+        concat!(
+            "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
-         compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n"
+         compose -f .compose.auto.yml -f .compose.auto.labels.yml down --remove-orphans\n",
+            sweep!()
+        )
     );
 }
 
@@ -2733,7 +2839,10 @@ fn docker_skips_labels_when_services_cannot_be_listed() {
         "{log}"
     );
     assert!(
-        log.ends_with("compose -f .compose.auto.yml down --remove-orphans\n"),
+        log.ends_with(concat!(
+            "compose -f .compose.auto.yml down --remove-orphans\n",
+            sweep!()
+        )),
         "{log}"
     );
 }
@@ -3304,6 +3413,22 @@ fn stack_order(fx: &Fixture, args: &[&str]) -> Vec<&'static str> {
 }
 
 #[test]
+fn a_run_over_several_stacks_lists_the_networks_once_at_the_end() {
+    let fx = Fixture::unregistered();
+    for (stack, service) in [("apps", "web"), ("media", "plex")] {
+        fx.write(&format!("{stack}/{service}/compose.yml"), "services: {}\n");
+        fx.register(stack);
+    }
+    for command in ["up", "down"] {
+        fx.write("docker.log", "");
+        fx.holo().args(["docker", command]).assert().success();
+        let log = fx.read("docker.log");
+        assert_eq!(log.matches(sweep!()).count(), 1, "{command}: {log}");
+        assert!(log.ends_with(sweep!()), "{command}: {log}");
+    }
+}
+
+#[test]
 fn infra_runs_first_on_up_and_last_on_down() {
     let fx = Fixture::unregistered();
     for (stack, service) in [("apps", "web"), ("infra", "caddy"), ("media", "plex")] {
@@ -3624,6 +3749,8 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
         .stderr(predicate::str::contains(
             "the stack has no services, so nothing starts; `holo docker down tools` stops",
         ));
+    // A stack that starts nothing runs no Docker command, not even the
+    // listing of unused networks.
     assert!(!fx.path("docker.log").exists());
     assert!(!fx.path("media/.compose.auto.yml").exists());
 
@@ -4071,7 +4198,8 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(
         fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
+        concat!(
+            "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
@@ -4082,7 +4210,9 @@ fn docker_up_deploys_with_routes_and_creates_the_tunnel_network_once() {
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml up -d --remove-orphans\n\
-         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n"
+         ps --filter label=holo.ingress.controller=tunnel --filter status=running --format {{.ID}}\n",
+            sweep!()
+        )
     );
     fx.holo().args(["docker", "up"]).assert().success();
     assert_eq!(fx.read("docker.log").matches("network create").count(), 1);
@@ -4121,7 +4251,10 @@ fn docker_up_only_warns_when_the_controller_check_fails() {
             "could not check for a tunnel controller",
         ))
         .stderr(predicate::str::contains(NO_CONTROLLER).not());
-    assert!(fx.read("docker.log").ends_with("--format {{.ID}}\n"));
+    assert!(
+        fx.read("docker.log")
+            .ends_with(concat!("--format {{.ID}}\n", sweep!()))
+    );
 }
 
 const DIRECT_MEDIA: &str = r#"{"media":{"labels":{"holo.ingress":"direct","holo.port":"32400"},"networks":{"default":null}}}"#;
@@ -4176,7 +4309,8 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
     );
     assert_eq!(
         fx.read("docker.log"),
-        "context inspect --format {{.Endpoints.docker.Host}}\n\
+        concat!(
+            "context inspect --format {{.Endpoints.docker.Host}}\n\
          compose -f .compose.auto.next.yml --profile * config --services\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml config --format json\n\
          ps -a --no-trunc --filter label=com.docker.compose.project=stack --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n\
@@ -4187,7 +4321,9 @@ fn docker_up_wires_a_direct_route_and_checks_for_caddy() {
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml pull\n\
          ps -a -q --no-trunc --filter label=com.docker.compose.project=stack\n\
          compose -f .compose.auto.yml -f .compose.auto.labels.yml -f .compose.auto.ingress.yml up -d --remove-orphans\n\
-         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n"
+         ps --filter label=holo.ingress.controller=direct --filter status=running --format {{.ID}}\n",
+            sweep!()
+        )
     );
 }
 
@@ -4204,7 +4340,10 @@ fn docker_up_only_warns_when_the_direct_controller_check_fails() {
              holo.ingress.controller=direct",
         ))
         .stderr(predicate::str::contains(NO_DIRECT_CONTROLLER).not());
-    assert!(fx.read("docker.log").ends_with("--format {{.ID}}\n"));
+    assert!(
+        fx.read("docker.log")
+            .ends_with(concat!("--format {{.ID}}\n", sweep!()))
+    );
 }
 
 #[test]
@@ -4358,7 +4497,7 @@ fn docker_without_routes_writes_no_ingress_file_and_warns() {
             "cloudflared: holo.ingress must be public, private, direct or none",
         ));
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
-    let log = fx.read("docker.log");
+    let log = fx.read("docker.log").replace(sweep!(), "");
     assert!(
         !log.contains("ingress") && !log.contains("holo_tunnel"),
         "{log}"
@@ -4596,7 +4735,7 @@ fn docker_down_omits_and_removes_link_networks_file() {
     fx.write("docker.log", "");
     fx.holo().args(["docker", "down"]).assert().success();
     assert!(!fx.path("stack/.compose.auto.networks.yml").exists());
-    let log = fx.read("docker.log");
+    let log = fx.read("docker.log").replace(sweep!(), "");
     assert!(!log.contains(".compose.auto.networks.yml"), "{log}");
     assert!(!log.contains("network "), "{log}");
 }
@@ -4650,7 +4789,7 @@ fn docker_down_removes_the_ingress_file() {
     fs::remove_file(fx.path("docker.log")).unwrap();
     fx.holo().args(["docker", "down"]).assert().success();
     assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
-    let log = fx.read("docker.log");
+    let log = fx.read("docker.log").replace(sweep!(), "");
     assert!(!log.contains("ingress"), "{log}");
     assert!(
         log.ends_with(
