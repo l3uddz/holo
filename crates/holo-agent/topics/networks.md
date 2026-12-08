@@ -68,6 +68,9 @@ services:
   `holo docker override <service> --label holo.networks=none`.
 - After editing, run `holo docker config <stack>` for each affected stack, and
   deploy with `holo docker up <stack>` only when the user asks.
+- Once no container uses a link network, in any state, the next
+  `holo docker up` or `holo docker down` removes it. The same goes for the
+  networks of a stack removed with `holo stack rm <name>`.
 
 ## Never
 
@@ -75,8 +78,8 @@ services:
   or `holo_link_<name>` by hand in `compose.yml` or `compose.local.yml`. holo
   writes `.compose.auto.yml`, `.compose.auto.networks.yml`, and
   `.compose.auto.ingress.yml`.
-- Never run `docker network create` or `docker network connect` by hand for
-  holo-managed networks.
+- Never run `docker network create`, `docker network connect` or
+  `docker network rm` by hand for holo-managed networks.
 - Never set `caddy_ingress_network` by hand. holo stamps it on each
   direct-routed service.
 - Never set `docker_network`, `tunnel_network`, and `direct_network` to the
