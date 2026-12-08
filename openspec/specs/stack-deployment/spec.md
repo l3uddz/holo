@@ -1203,7 +1203,7 @@ When `holo docker up` creates a stack's default network or one of its own ingres
 
 ### Requirement: Unused network candidates
 
-After `holo docker up` or `holo docker down` has acted on at least one stack and no stack failed, holo SHALL list the networks labelled `holo.managed=true` once. A candidate SHALL be a link network (`holo.link`), or the default or ingress network of a stack that is not registered (`holo.stack`), whose name is exactly the one holo gives it from those labels and the network preferences, and that no registered stack names as its own network. A disabled stack SHALL count as registered.
+When `up` deployed a stack or `down` acted on one, and no stack failed, holo SHALL list the networks labelled `holo.managed=true` once. A candidate SHALL be a link network (`holo.link`), or the default or ingress network of an unregistered stack (`holo.stack`), whose name is exactly the one holo gives it from those labels and the network preferences, and that no registered stack uses for its own networks. A disabled stack SHALL count as registered.
 
 #### Scenario: One listing
 
@@ -1233,6 +1233,12 @@ After `holo docker up` or `holo docker down` has acted on at least one stack and
 - **GIVEN** `apps` is registered and down, and its network `holo_apps` has no container
 - **WHEN** the user runs `holo docker down apps`
 - **THEN** holo runs no `docker network rm` for `holo_apps`
+
+#### Scenario: Nothing deployed
+
+- **GIVEN** every selected stack is disabled, or has no services
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo lists and removes no networks
 
 #### Scenario: A stack fails
 

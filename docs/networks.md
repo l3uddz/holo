@@ -237,9 +237,9 @@ same name for one of its own networks.
 
 holo marks the networks it creates `external` in the generated files, so
 Compose never removes them. holo removes them itself at the end of every
-`holo docker up` and `holo docker down` that acts on at least one stack, when
-no stack failed. A command that skips every selected stack because each one
-is disabled removes nothing. It removes:
+`holo docker up` that deploys at least one stack and every `holo docker down`
+that acts on at least one, when no stack failed. An `up` in which every
+selected stack is disabled or has no services removes nothing. It removes:
 
 - a link network, labelled `holo.link`;
 - the default and ingress networks of a stack that is no longer registered,

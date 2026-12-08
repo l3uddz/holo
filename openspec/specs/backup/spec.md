@@ -535,7 +535,7 @@ holo SHALL label each helper container `holo.managed=true` and `holo.helper=1`. 
 
 #### Scenario: Labels on the helper and its image
 
-- **GIVEN** no image `holo-helper:empty`
+- **GIVEN** no image `holo-helper:empty`, and a registered app with data to back up
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo makes the image with the label `holo.managed=true` and starts each helper container with the labels `holo.managed=true` and `holo.helper=1`
 

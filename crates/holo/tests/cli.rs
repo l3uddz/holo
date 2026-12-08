@@ -3749,8 +3749,9 @@ fn up_skips_a_stack_with_no_services_and_all_goes_on() {
         .stderr(predicate::str::contains(
             "the stack has no services, so nothing starts; `holo docker down tools` stops",
         ));
-    // Only the listing of unused networks runs.
-    assert_eq!(fx.read("docker.log"), sweep!());
+    // A stack that starts nothing runs no Docker command, not even the
+    // listing of unused networks.
+    assert!(!fx.path("docker.log").exists());
     assert!(!fx.path("media/.compose.auto.yml").exists());
 
     fx.holo()

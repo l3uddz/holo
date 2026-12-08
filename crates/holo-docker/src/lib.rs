@@ -247,20 +247,28 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
         git::Action::Down => (Order::InfraLast, Disabled::Run),
     };
     let mut acted_on = Vec::new();
+    // The folder of the first stack that ran Docker, for the cleanup.
+    let mut changed: Option<PathBuf> = None;
     interrupt::run(|| {
         each(config, stacks, order, disabled, |name, stack| {
-            match action {
+            let ran_docker = match action {
                 git::Action::Up => up(name, stack, config)?,
-                git::Action::Down => Deployment::new(name, stack, config).with_dns().down()?,
+                git::Action::Down => {
+                    Deployment::new(name, stack, config).with_dns().down()?;
+                    true
+                }
+            };
+            if ran_docker && changed.is_none() {
+                changed = Some(stack.root().to_owned());
             }
             acted_on.push((name.to_owned(), stack.root().to_owned()));
             Ok(())
         })?;
         // Once per command, after `up` of infra detached the controllers
         // from the networks of removed stacks.
-        acted_on
-            .first()
-            .map_or(Ok(()), |(_, root)| cleanup::remove_unused(config, root))
+        changed
+            .as_deref()
+            .map_or(Ok(()), |root| cleanup::remove_unused(config, root))
     })?;
     guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);
@@ -466,8 +474,8 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
 /// run over every stack would stop there. An empty directory, such as a
 /// mount point that is down, has no marker, so `up` still fails there.
 /// A stack with a service or a base file gets the marker, so it stays a
-/// stack once its last service is gone.
-fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
+/// stack once its last service is gone. Returns whether it deployed.
+fn up(name: &str, stack: &Stack, config: &Config) -> Result<bool> {
     infra::check(name, stack)?;
     if stack.has_base_file() || !stack.services_checked()?.is_empty() {
         if stack.mark()? {
@@ -478,9 +486,10 @@ fn up(name: &str, stack: &Stack, config: &Config) -> Result<()> {
             "the stack has no services, so nothing starts; `holo docker down {name}` stops the \
              containers of removed services"
         );
-        return Ok(());
+        return Ok(false);
     }
-    Deployment::new(name, stack, config).with_dns().up()
+    Deployment::new(name, stack, config).with_dns().up()?;
+    Ok(true)
 }
 
 /// What a command does with a disabled stack.
