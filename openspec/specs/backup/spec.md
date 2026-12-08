@@ -529,6 +529,16 @@ holo SHALL use `--mount type=bind` with quoted source and target fields for ever
 - **WHEN** the helper container fails to start it
 - **THEN** holo fails and says to use the static release binary
 
+### Requirement: Helper labels
+
+holo SHALL label each helper container `holo.managed=true` and `holo.helper=1`. holo SHALL make the helper image with `docker import --change "LABEL holo.managed=true"`, so the image carries `holo.managed=true`. An image that already exists SHALL keep its labels.
+
+#### Scenario: Labels on the helper and its image
+
+- **GIVEN** no image `holo-helper:empty`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo makes the image with the label `holo.managed=true` and starts each helper container with the labels `holo.managed=true` and `holo.helper=1`
+
 ### Requirement: Helper command in the debug log
 
 With `-v`, holo SHALL log each helper's full `docker run` command at debug level before it starts the helper.

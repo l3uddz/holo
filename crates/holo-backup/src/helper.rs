@@ -72,7 +72,7 @@ impl<'a> Helper<'a> {
             return Ok(());
         }
         let mut child = proc::docker(self.config)
-            .args(["import", "-", IMAGE])
+            .args(["import", "--change", "LABEL holo.managed=true", "-", IMAGE])
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -123,6 +123,8 @@ impl<'a> Helper<'a> {
                 "ALL",
                 "--security-opt",
                 "no-new-privileges",
+                "--label",
+                "holo.managed=true",
                 "--label",
                 "holo.helper=1",
                 "--name",

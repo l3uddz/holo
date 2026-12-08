@@ -789,7 +789,11 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
         [PathBuf::from("./"), PathBuf::from("data")]
     );
     let log = fx.log();
-    assert_eq!(log.matches("import - holo-helper:empty").count(), 1);
+    assert_eq!(
+        log.matches("import --change LABEL holo.managed=true - holo-helper:empty")
+            .count(),
+        1
+    );
     let exe = assert_cmd::cargo::cargo_bin!("holo")
         .canonicalize()
         .unwrap();
@@ -800,7 +804,7 @@ fn a_run_contains_private_archives_and_passes_exact_helper_flags() {
         r#" --cap-add DAC_READ_SEARCH --mount type=bind,"source={source}","target={source}",readonly --mount type=bind,"source={exe}","target={exe}",readonly --entrypoint {exe} holo-helper:empty __helper archive {source} "#
     );
     let line = log.lines().find(|line| line.contains(&expected)).unwrap();
-    assert!(line.starts_with("run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges --label holo.helper=1 --name holo-helper-"), "{line}");
+    assert!(line.starts_with("run --rm -i --pull never --log-driver none --network none --read-only --user 0:0 --cap-drop ALL --security-opt no-new-privileges --label holo.managed=true --label holo.helper=1 --name holo-helper-"), "{line}");
     assert!(!line.contains("backups"));
 }
 
