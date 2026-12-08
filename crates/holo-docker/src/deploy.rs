@@ -285,9 +285,10 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and removes the stack's containers. The
     /// stack's networks are kept: a controller may still be attached to its
-    /// ingress networks, and another stack may share a link network. The files only let
-    /// Compose find the stack's containers, so the generate line is a debug
-    /// line here.
+    /// ingress networks, and another stack may share a link network, which
+    /// the command removes at the end once nothing uses it. The files only
+    /// let Compose find the stack's containers, so the generate line is a
+    /// debug line here.
     pub(crate) fn down(&self) -> Result<()> {
         let before = self.generated_files()?;
         let changing = Cell::new(false);

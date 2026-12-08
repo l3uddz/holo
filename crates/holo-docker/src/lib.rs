@@ -10,6 +10,7 @@
 
 mod address;
 mod checkout;
+mod cleanup;
 mod compose;
 mod conventions;
 mod deploy;
@@ -254,7 +255,12 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
             }
             acted_on.push((name.to_owned(), stack.root().to_owned()));
             Ok(())
-        })
+        })?;
+        // Once per command, after `up` of infra detached the controllers
+        // from the networks of removed stacks.
+        acted_on
+            .first()
+            .map_or(Ok(()), |(_, root)| cleanup::remove_unused(config, root))
     })?;
     guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);

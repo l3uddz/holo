@@ -1070,6 +1070,58 @@ fn holo_networks_links_two_cross_stack_services_without_exposing_siblings() {
     assert!(routes.contains("default via "), "{routes}");
 }
 
+/// Runs `holo docker down <stack>`, which must succeed, and returns its
+/// stderr.
+fn down(fx: &Fixture, stack: &str) -> String {
+    let out = fx
+        .holo("config.toml")
+        .args(["-v", "docker", "down", stack])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "down failed:\n{stderr}\n{}", state());
+    stderr
+}
+
+fn network_exists(name: &str) -> bool {
+    docker_lenient(&["network", "ls", "--format", "{{.Name}}"])
+        .lines()
+        .any(|line| line == name)
+}
+
+#[test]
+#[ignore = "changes Docker on this host; run `mise run test:docker`"]
+fn a_link_network_stays_while_a_stopped_container_uses_it() {
+    let fx = Fixture::new();
+    fx.publish("app", "1");
+    let image = fx.image("app", "1");
+    let linked = format!("{HTTP_LISTENER}    labels:\n      holo.networks: \"gone\"\n");
+    let mut stacks = Vec::new();
+    for (name, service) in [("gone-a", "db"), ("gone-b", "client")] {
+        let dir = fx.stack_dir("stacks", name);
+        Fixture::service(&dir, service, &image, &linked);
+        fx.add("config.toml", &dir);
+        let stack = format!("{}-{name}", fx.prefix);
+        fx.up(&stack);
+        stacks.push(stack);
+    }
+    let link_net = format!("{}_link_gone", fx.prefix);
+    assert!(network_exists(&link_net));
+
+    // Docker keeps no endpoint for a stopped container, but `docker start`
+    // still needs its network.
+    docker(&["stop", &container(&stacks[1], "client")]);
+    down(&fx, &stacks[0]);
+    assert!(network_exists(&link_net), "{}", state());
+
+    let stderr = down(&fx, &stacks[1]);
+    expect_line(
+        &stderr,
+        &format!("removing unused docker network {link_net}"),
+    );
+    assert!(!network_exists(&link_net), "{}", state());
+}
+
 #[test]
 #[ignore = "changes Docker on this host; run `mise run test:docker`"]
 fn stopped_container_from_prior_network_migrates_to_per_stack_network() {
