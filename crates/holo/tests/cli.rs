@@ -19,6 +19,13 @@ use assert_cmd::Command;
 use common::{Sandbox, path_with};
 use predicates::prelude::*;
 
+/// The listing of the networks holo made, which ends every `up` and `down`.
+macro_rules! sweep {
+    () => {
+        "network ls --filter label=holo.managed=true --format {{.Name}}\t{{.Label \"holo.stack\"}}\t{{.Label \"holo.ingress.network\"}}\t{{.Label \"holo.link\"}}\n"
+    };
+}
+
 /// Fake `docker`: logs its arguments and `HOLO_*` environment, records
 /// `login` stdin, remembers created networks, prints a layer's progress
 /// and `Pulled` on `pull`,
@@ -34,14 +41,11 @@ use predicates::prelude::*;
 /// sends SIGTERM to holo during that step. With `usage-after-signal`, `pull`
 /// sends SIGTERM to holo, waits for holo to forward it, then prints a
 /// Compose line and the Docker CLI's usage text. With `flood-pull`, `pull`
-/// writes 200,000 bytes, records each SIGTERM and never ends.
-/// The listing of the networks holo made, which ends every `up` and `down`.
-macro_rules! sweep {
-    () => {
-        "network ls --filter label=holo.managed=true --format {{.Name}}\t{{.Label \"holo.stack\"}}\t{{.Label \"holo.ingress.network\"}}\t{{.Label \"holo.link\"}}\n"
-    };
-}
-
+/// writes 200,000 bytes, records each SIGTERM and never ends. It answers
+/// the listing of managed networks with `managed-networks`, fails it when
+/// `managed-ls-fails` exists, answers `ps -a --format {{.Networks}}` with
+/// `container-networks`, and fails `network rm` when `network-rm-fails`
+/// exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
 env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
