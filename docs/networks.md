@@ -230,15 +230,16 @@ ingress networks until you deploy `infra` again. That `up` detaches them with
 controllers only from managed tunnel and direct networks whose `holo.stack`
 label names a stack that is no longer registered. Once no container uses
 the removed stack's default and ingress networks, holo removes them at the end
-of that `up` or of a later `up` or `down`.
+of that `up` or of a later `up` or `down`, unless a registered stack uses the
+same name for one of its own networks.
 
 ### Unused networks
 
 holo marks the networks it creates `external` in the generated files, so
 Compose never removes them. holo removes them itself at the end of every
 `holo docker up` and `holo docker down` that acts on at least one stack, when
-no stack failed. A command that skips every stack, for example because each
-one is disabled, removes nothing. It removes:
+no stack failed. A command that skips every selected stack because each one
+is disabled removes nothing. It removes:
 
 - a link network, labelled `holo.link`;
 - the default and ingress networks of a stack that is no longer registered,
