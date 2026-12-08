@@ -236,7 +236,9 @@ of that `up` or of a later `up` or `down`.
 
 holo marks the networks it creates `external` in the generated files, so
 Compose never removes them. holo removes them itself at the end of every
-`holo docker up` and `holo docker down` in which no stack failed. It removes:
+`holo docker up` and `holo docker down` that acts on at least one stack, when
+no stack failed. A command that skips every stack, for example because each
+one is disabled, removes nothing. It removes:
 
 - a link network, labelled `holo.link`;
 - the default and ingress networks of a stack that is no longer registered,
@@ -249,7 +251,9 @@ that the network's name is the one the current `docker_network`,
 list or remove a network, it warns, and the command still succeeds.
 
 holo keeps a registered stack's own default and ingress networks, also after
-`holo docker down`, because the stack usually comes back up.
+`holo docker down`, because the stack usually comes back up. It also keeps a
+network whose name a registered stack uses for its own networks, whatever its
+labels.
 
 ### Generated file
 

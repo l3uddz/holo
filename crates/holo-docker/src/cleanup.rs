@@ -75,9 +75,21 @@ fn recoverable<T>(result: Result<T>, what: &str) -> Result<Option<T>> {
 /// The networks in `rows` (name, `holo.stack`, `holo.ingress.network` and
 /// `holo.link`, separated by tabs) that are link networks, or networks of a
 /// stack that is not registered, and whose name is exactly the one holo
-/// gives them from those labels.
+/// gives them from those labels. A name that a registered stack uses for
+/// its own networks is never one: that stack's `up` reuses such a network,
+/// whatever its labels.
 fn candidates(config: &Config, rows: &str) -> Vec<String> {
     let stacks = config.stacks();
+    let registered: BTreeSet<String> = stacks
+        .keys()
+        .flat_map(|stack| {
+            [
+                networks::stack_default(config, stack),
+                networks::stack_ingress(config, stack, Net::Tunnel),
+                networks::stack_ingress(config, stack, Net::Direct),
+            ]
+        })
+        .collect();
     rows.lines()
         .filter_map(|line| {
             let mut fields = line.split('\t').map(str::trim);
@@ -89,7 +101,8 @@ fn candidates(config: &Config, rows: &str) -> Vec<String> {
             } else {
                 Some(networks::link_docker_name(config.docker_network(), link))
             };
-            (expected.as_deref() == Some(name)).then(|| name.to_owned())
+            (expected.as_deref() == Some(name) && !registered.contains(name))
+                .then(|| name.to_owned())
         })
         .collect()
 }
@@ -161,6 +174,15 @@ mod tests {
                     holo_tunnel_media\tmedia\tdirect\t\n\
                     holo_other_media\tmedia\tother\t\n\
                     holo_plain\t\t\t\n";
+        assert_eq!(candidates(&config(&tmp), rows), Vec::<String>::new());
+    }
+
+    #[test]
+    fn keeps_a_network_whose_name_a_registered_stack_uses() {
+        let tmp = TempDir::new().unwrap();
+        // The removed stack `tunnel_apps` left `holo_tunnel_apps`, which is
+        // also the tunnel network of the registered stack `apps`.
+        let rows = "holo_tunnel_apps\ttunnel_apps\t\t\n";
         assert_eq!(candidates(&config(&tmp), rows), Vec::<String>::new());
     }
 

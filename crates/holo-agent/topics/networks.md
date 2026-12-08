@@ -69,7 +69,7 @@ services:
 - After editing, run `holo docker config <stack>` for each affected stack, and
   deploy with `holo docker up <stack>` only when the user asks.
 - Once no container uses a link network, in any state, the next
-  `holo docker up` or `holo docker down` removes it. The same goes for the
+  `holo docker up` or `holo docker down` that acts on a stack removes it. The same goes for the
   networks of a stack removed with `holo stack rm <name>`.
 
 ## Never

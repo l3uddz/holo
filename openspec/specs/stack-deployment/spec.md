@@ -1056,14 +1056,14 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 
 ### Requirement: Link networks on up
 
-When `.compose.auto.networks.yml` declares link networks, `holo docker up` SHALL check each `<docker_network>_link_<name>` in the same `docker network ls --format {{.Name}}` output it reads for the stack default network, and create each missing one with `docker network create --internal --label holo.managed=true --label holo.link=<name> <docker_network>_link_<name>`. `holo docker down` SHALL keep every link network.
+When `.compose.auto.networks.yml` declares link networks, `holo docker up` SHALL check each `<docker_network>_link_<name>` in the same `docker network ls --format {{.Name}}` output it reads for the stack default network, and create each missing one with `docker network create --internal --label holo.managed=true --label holo.link=<name> <docker_network>_link_<name>`. `holo docker down` SHALL keep a link network while a container uses it.
 
 #### Scenario: First deploy with a link network
 
 - **GIVEN** stack `apps` has a service with `holo.networks: "postgres"`, `holo_apps` exists, and `holo_link_postgres` does not exist
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs `docker network create --internal --label holo.managed=true --label holo.link=postgres holo_link_postgres` before `docker compose pull`
-- **AND** `holo docker down apps` runs no `docker network` command
+- **AND** `holo docker down apps` runs no `docker network create`
 
 ### Requirement: Network name collisions
 
@@ -1203,7 +1203,7 @@ When `holo docker up` creates a stack's default network or one of its own ingres
 
 ### Requirement: Unused network candidates
 
-After `holo docker up` or `holo docker down` has acted on every selected stack without a failure, holo SHALL list the networks labelled `holo.managed=true` once. A candidate SHALL be a link network (`holo.link`), or the default or ingress network of a stack that is not registered (`holo.stack`), whose name is exactly the one holo gives it from those labels and the network preferences. A disabled stack SHALL count as registered.
+After `holo docker up` or `holo docker down` has acted on at least one stack and no stack failed, holo SHALL list the networks labelled `holo.managed=true` once. A candidate SHALL be a link network (`holo.link`), or the default or ingress network of a stack that is not registered (`holo.stack`), whose name is exactly the one holo gives it from those labels and the network preferences, and that no registered stack names as its own network. A disabled stack SHALL count as registered.
 
 #### Scenario: One listing
 
@@ -1221,6 +1221,12 @@ After `holo docker up` or `holo docker down` has acted on every selected stack w
 - **GIVEN** `docker_network` is `holo`, and a network `old_link_postgres` carries `holo.managed=true` and `holo.link=postgres`
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs no `docker network rm` for `old_link_postgres`
+
+#### Scenario: Name a registered stack uses
+
+- **GIVEN** the unregistered stack `tunnel_apps` left `holo_tunnel_apps` with `holo.stack=tunnel_apps`, and the registered stack `apps` uses that name for its tunnel network
+- **WHEN** the user runs `holo docker down apps`
+- **THEN** holo runs no `docker network rm` for `holo_tunnel_apps`
 
 #### Scenario: Registered stack is down
 

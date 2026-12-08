@@ -3409,6 +3409,22 @@ fn stack_order(fx: &Fixture, args: &[&str]) -> Vec<&'static str> {
 }
 
 #[test]
+fn a_run_over_several_stacks_lists_the_networks_once_at_the_end() {
+    let fx = Fixture::unregistered();
+    for (stack, service) in [("apps", "web"), ("media", "plex")] {
+        fx.write(&format!("{stack}/{service}/compose.yml"), "services: {}\n");
+        fx.register(stack);
+    }
+    for command in ["up", "down"] {
+        fx.write("docker.log", "");
+        fx.holo().args(["docker", command]).assert().success();
+        let log = fx.read("docker.log");
+        assert_eq!(log.matches(sweep!()).count(), 1, "{command}: {log}");
+        assert!(log.ends_with(sweep!()), "{command}: {log}");
+    }
+}
+
+#[test]
 fn infra_runs_first_on_up_and_last_on_down() {
     let fx = Fixture::unregistered();
     for (stack, service) in [("apps", "web"), ("infra", "caddy"), ("media", "plex")] {
