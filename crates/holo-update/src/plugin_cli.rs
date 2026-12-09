@@ -2,7 +2,7 @@
 //! in the plugins directory, so a plugin is installed or absent, never half.
 
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Write as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -10,6 +10,7 @@ use holo_config::{BackupLock, Config};
 use holo_log::{done, note};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
+use serde::Serialize;
 
 use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
@@ -97,9 +98,41 @@ fn rename_into_place(staging: &Path, target: &Path, name: &str) -> Result<()> {
     }
 }
 
+#[derive(Serialize)]
+struct PluginEntry {
+    name: String,
+    state: &'static str,
+    repo: Option<String>,
+    version: Option<String>,
+}
+
 /// Prints every managed plugin.
-pub(crate) fn ls() -> Result<()> {
+pub(crate) fn ls(json: bool) -> Result<()> {
     let plugins = plugins::list(&plugins::require_dir()?)?;
+    if json {
+        let entries: Vec<_> = plugins
+            .into_iter()
+            .map(|(name, state)| match state {
+                State::Installed(installed) => PluginEntry {
+                    name,
+                    state: "installed",
+                    repo: Some(installed.repo),
+                    version: Some(installed.version.to_string()),
+                },
+                State::Broken(_) => PluginEntry {
+                    name,
+                    state: "broken",
+                    repo: None,
+                    version: None,
+                },
+            })
+            .collect();
+        let mut out = io::stdout().lock();
+        serde_json::to_writer_pretty(&mut out, &entries)
+            .context("failed to write JSON to stdout")?;
+        writeln!(out)?;
+        return Ok(());
+    }
     if plugins.is_empty() {
         let message = plugins::NO_PLUGINS;
         note!("{message}; add one with `holo plugin add <name> <owner/repo>`");

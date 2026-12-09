@@ -7,12 +7,13 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config};
 use holo_log::done;
+use serde::Serialize;
 
 use crate::manifest::{self, Archive, Kind, Manifest, Status, is_timestamp};
 use crate::{table, verify};
 
 /// `holo backup show [RUN]`: print manifest details of a finished run on stdout.
-pub(crate) fn show(config: &Config, run: &str) -> Result<ExitCode> {
+pub(crate) fn show(config: &Config, run: &str, json: bool) -> Result<ExitCode> {
     let dir = verify::run_dir(config, run)?;
     let manifest = Manifest::read(&dir)?;
     let name = dir
@@ -20,10 +21,16 @@ pub(crate) fn show(config: &Config, run: &str) -> Result<ExitCode> {
         .and_then(|name| name.to_str())
         .unwrap_or(&manifest.time);
     let mut out = io::stdout().lock();
-    write_run(&mut out, name, &manifest, table::now(), |text| {
-        config.mask_stored_values(text)
-    })
-    .context("failed to write to stdout")?;
+    if json {
+        write_run_json(&mut out, name, &manifest, |text| {
+            config.mask_stored_values(text)
+        })?;
+    } else {
+        write_run(&mut out, name, &manifest, table::now(), |text| {
+            config.mask_stored_values(text)
+        })
+        .context("failed to write to stdout")?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -63,6 +70,107 @@ fn check_run_name(run: &str) -> Result<()> {
         "expected a run name in backup_dir (YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSSZ.partial), not \
          `{run}`"
     );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ShowJson<'a> {
+    run: &'a str,
+    time: &'a str,
+    state: String,
+    host: &'a str,
+    version: &'a str,
+    format: u32,
+    data_dir: String,
+    uid: u32,
+    gid: u32,
+    stacks: Vec<&'a str>,
+    total_bytes: u64,
+    archives: Vec<ArchiveJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct ArchiveJson<'a> {
+    target: String,
+    kind: Kind,
+    name: &'a str,
+    stack: Option<&'a str>,
+    status: Status,
+    mode: &'a str,
+    sha256: Option<&'a str>,
+    size: u64,
+    bytes_read: u64,
+    files: u64,
+    warnings: u64,
+    rules: Vec<RuleJson>,
+    skipped: Vec<String>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RuleJson {
+    pattern: String,
+    source: String,
+}
+
+fn write_run_json(
+    out: &mut impl io::Write,
+    name: &str,
+    manifest: &Manifest,
+    mask: impl Fn(&str) -> String,
+) -> Result<()> {
+    let total_bytes = manifest
+        .archives
+        .iter()
+        .map(|archive| archive.size)
+        .fold(0_u64, u64::saturating_add);
+    let archives = manifest
+        .archives
+        .iter()
+        .map(|archive| ArchiveJson {
+            target: archive_target(archive),
+            kind: archive.kind,
+            name: &archive.name,
+            stack: archive.stack.as_deref(),
+            status: archive.status,
+            mode: &archive.mode,
+            sha256: archive.sha256.as_deref(),
+            size: archive.size,
+            bytes_read: archive.bytes_read,
+            files: archive.files,
+            warnings: archive.warnings,
+            rules: archive
+                .rules
+                .iter()
+                .map(|rule| RuleJson {
+                    pattern: mask(&rule.pattern),
+                    source: mask(&rule.source),
+                })
+                .collect(),
+            skipped: archive
+                .skipped
+                .iter()
+                .map(|path| mask(&path.display().to_string()))
+                .collect(),
+            error: archive.error.as_deref().map(&mask),
+        })
+        .collect();
+    let payload = ShowJson {
+        run: name,
+        time: &manifest.time,
+        state: run_state(manifest),
+        host: &manifest.host,
+        version: &manifest.version,
+        format: manifest.format,
+        data_dir: mask(&manifest.data_dir.display().to_string()),
+        uid: manifest.uid,
+        gid: manifest.gid,
+        stacks: manifest.stacks.iter().map(|s| s.name.as_str()).collect(),
+        total_bytes,
+        archives,
+    };
+    serde_json::to_writer_pretty(&mut *out, &payload).context("failed to write JSON to stdout")?;
+    writeln!(out)?;
     Ok(())
 }
 
@@ -349,6 +457,42 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("s3cr3t-value"), "{text}");
+    }
+
+    #[test]
+    fn write_run_json_masks_stored_values_across_metadata_before_serializing() {
+        let mut manifest = sample_manifest();
+        manifest.data_dir = PathBuf::from("/srv/s3cr3t-value/data");
+        manifest.archives[0]
+            .skipped
+            .push(PathBuf::from("apps/s3cr3t-value/unreadable"));
+        manifest.archives[1].rules.push(Rule {
+            pattern: "/tokens/s3cr3t-value/cache".into(),
+            source: "/srv/stacks/s3cr3t-value/plex/.backupignore".into(),
+        });
+        manifest.archives[2].error = Some("failed at /srv/s3cr3t-value/db".into());
+        let mut out = Vec::new();
+        write_run_json(&mut out, "20261201T030000Z", &manifest, |text| {
+            text.replace("s3cr3t-value", "********")
+        })
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("s3cr3t-value"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["data_dir"], "/srv/********/data");
+        assert_eq!(
+            value["archives"][0]["skipped"][1],
+            "apps/********/unreadable"
+        );
+        assert_eq!(
+            value["archives"][1]["rules"][1]["pattern"],
+            "/tokens/********/cache"
+        );
+        assert_eq!(
+            value["archives"][1]["rules"][1]["source"],
+            "/srv/stacks/********/plex/.backupignore"
+        );
+        assert_eq!(value["archives"][2]["error"], "failed at /srv/********/db");
     }
 
     #[test]

@@ -95,15 +95,35 @@ impl<'a> Remote<'a> {
         }
     }
 
-    fn print_runs(&self) -> Result<ExitCode> {
+    fn print_runs(&self, json: bool) -> Result<ExitCode> {
         let Some(runs) = self.checked_listing(self.runs())? else {
             return Ok(ExitCode::FAILURE);
         };
+        let summaries: Vec<_> = summaries(runs).collect();
+        let total = summaries
+            .iter()
+            .map(|run| run.bytes)
+            .fold(0_u64, u64::saturating_add);
+        let mut stdout = io::stdout().lock();
+        if json {
+            let entries = summaries
+                .into_iter()
+                .map(|run| verify::RunListEntry {
+                    state: run.state().to_owned(),
+                    name: run.name,
+                    place: "remote",
+                    apps: None,
+                    bytes: run.bytes,
+                    modes: Vec::new(),
+                })
+                .collect();
+            verify::write_run_list_json(&mut stdout, entries, total)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         let now = table::now();
-        let mut total = 0_u64;
-        let rows: Vec<_> = summaries(runs)
+        let rows: Vec<_> = summaries
+            .into_iter()
             .map(|run| {
-                total = total.saturating_add(run.bytes);
                 vec![
                     table::name_and_age(&run.name, now),
                     run.state().to_owned(),
@@ -111,23 +131,22 @@ impl<'a> Remote<'a> {
                 ]
             })
             .collect();
-        let mut stdout = io::stdout().lock();
         holo_log::write_rows(&mut stdout, &rows)?;
         verify::write_total(&mut stdout, rows.len(), total)?;
         Ok(ExitCode::SUCCESS)
     }
 
-    fn print_all(&self, base: &Path) -> Result<ExitCode> {
+    fn print_all(&self, base: &Path, json: bool) -> Result<ExitCode> {
         let Some(runs) = self.checked_listing(self.runs())? else {
             return Ok(ExitCode::FAILURE);
         };
         let local = local_listing(base)?.filter_map(verify::readable);
-        combined::write(
-            &mut io::stdout().lock(),
-            table::now(),
-            local,
-            summaries(runs),
-        )?;
+        let mut stdout = io::stdout().lock();
+        if json {
+            combined::write_json(&mut stdout, local, summaries(runs))?;
+        } else {
+            combined::write(&mut stdout, table::now(), local, summaries(runs))?;
+        }
         Ok(ExitCode::SUCCESS)
     }
 
@@ -540,19 +559,19 @@ pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
     interrupt.finish("backup upload", uploaded)
 }
 
-pub(crate) fn ls(config: &Config, host: Option<&str>) -> Result<ExitCode> {
+pub(crate) fn ls(config: &Config, host: Option<&str>, json: bool) -> Result<ExitCode> {
     let host = requested_host(config, host)?;
     let interrupt = Interrupt::new(config)?;
     let remote = Remote::new(config, &host, &interrupt)?;
-    interrupt.finish("backup ls", remote.print_runs())
+    interrupt.finish("backup ls", remote.print_runs(json))
 }
 
-pub(crate) fn ls_all(config: &Config) -> Result<ExitCode> {
+pub(crate) fn ls_all(config: &Config, json: bool) -> Result<ExitCode> {
     let base = configured_dir(config)?;
     let host = manifest::host_name(config)?;
     let interrupt = Interrupt::new(config)?;
     let remote = Remote::new(config, &host, &interrupt)?;
-    interrupt.finish("backup ls", remote.print_all(&base))
+    interrupt.finish("backup ls", remote.print_all(&base, json))
 }
 
 pub(crate) fn download(config: &Config, run: &str, host: Option<&str>) -> Result<ExitCode> {

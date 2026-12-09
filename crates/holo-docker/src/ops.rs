@@ -4,7 +4,7 @@
 //! through `docker`, without regenerating Compose files or taking a stack lock.
 
 use std::collections::BTreeMap;
-use std::io::{self, ErrorKind, IsTerminal as _};
+use std::io::{self, ErrorKind, IsTerminal as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
@@ -114,15 +114,32 @@ struct ResolvedTarget {
     containers: Vec<Container>,
 }
 
+#[derive(Debug, PartialEq, Eq, serde::Serialize)]
+struct PsEntry {
+    stack: String,
+    service: String,
+    address: String,
+    container: String,
+    state: String,
+    status: String,
+}
+
 /// `holo docker ps [<stack>...]`.
-pub(crate) fn ps(config: &Config, selected: &[Selected]) -> Result<()> {
+pub(crate) fn ps(config: &Config, selected: &[Selected], json: bool) -> Result<()> {
     let containers = list_managed(config, &[], &Interrupt::noop())?;
-    let rows = ps_rows(selected, &containers);
-    if rows.is_empty() {
+    let entries = ps_entries(selected, &containers);
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut out, &entries)
+            .context("failed to write JSON to stdout")?;
+        writeln!(out)?;
+        return Ok(());
+    }
+    if entries.is_empty() {
         note!("no containers found");
         return Ok(());
     }
-    let mut out = io::stdout().lock();
+    let rows = ps_rows_from(&entries, selected.len() > 1);
     holo_log::write_rows(&mut out, &rows).context("failed to write to stdout")
 }
 
@@ -453,7 +470,7 @@ fn parse(output: &str) -> Vec<Container> {
         .collect()
 }
 
-fn ps_rows(selected: &[Selected], containers: &[Container]) -> Vec<Vec<String>> {
+fn ps_entries(selected: &[Selected], containers: &[Container]) -> Vec<PsEntry> {
     let mut by_stack: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
     for container in containers {
         by_stack
@@ -461,8 +478,7 @@ fn ps_rows(selected: &[Selected], containers: &[Container]) -> Vec<Vec<String>> 
             .or_default()
             .push(container);
     }
-    let several = selected.len() > 1;
-    let mut rows = Vec::new();
+    let mut entries = Vec::new();
     for stack in selected {
         let Some(dir) = stack.path().file_name().and_then(|name| name.to_str()) else {
             continue;
@@ -472,20 +488,41 @@ fn ps_rows(selected: &[Selected], containers: &[Container]) -> Vec<Vec<String>> 
         };
         list.sort_by(|left, right| (&left.service, &left.name).cmp(&(&right.service, &right.name)));
         for container in list {
-            let address = if several {
-                format!("{}/{}", stack.name, container.service)
-            } else {
-                container.service.clone()
-            };
-            rows.push(vec![
-                address,
-                container.name.clone(),
-                container.state.clone(),
-                container.status.clone(),
-            ]);
+            entries.push(PsEntry {
+                stack: stack.name.clone(),
+                service: container.service.clone(),
+                address: format!("{}/{}", stack.name, container.service),
+                container: container.name.clone(),
+                state: container.state.clone(),
+                status: container.status.clone(),
+            });
         }
     }
-    rows
+    entries
+}
+
+fn ps_rows_from(entries: &[PsEntry], several: bool) -> Vec<Vec<String>> {
+    entries
+        .iter()
+        .map(|entry| {
+            let label = if several {
+                entry.address.clone()
+            } else {
+                entry.service.clone()
+            };
+            vec![
+                label,
+                entry.container.clone(),
+                entry.state.clone(),
+                entry.status.clone(),
+            ]
+        })
+        .collect()
+}
+
+#[cfg(test)]
+fn ps_rows(selected: &[Selected], containers: &[Container]) -> Vec<Vec<String>> {
+    ps_rows_from(&ps_entries(selected, containers), selected.len() > 1)
 }
 
 fn check_tail(tail: &str) -> Result<()> {

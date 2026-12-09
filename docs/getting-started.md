@@ -191,6 +191,22 @@ With `-v` and `-vv`, lines show timestamps, targets, and level names instead
 of icons. Trace output masks the value of every variable that is not a
 `HOLO_*` preference.
 
+### JSON output
+
+Pass `--json` to print structured JSON on stdout for scripts and checks.
+These read-only listing and status commands accept `--json`:
+
+- `holo config list --json`
+- `holo stack ls --json`
+- `holo docker ls --json` and `holo docker ps --json`
+- `holo backup ls --json` (including `--remote` and `--all`) and `holo backup show --json`
+- `holo system btrfs status --json` and `holo system doctor --json`
+- `holo plugin ls --json`
+
+`holo env` does not accept `--json`, and `holo backup show --json` masks stored
+`holo env` values in exclusion rules and archive errors. `holo system doctor --json`
+keeps its exit code (`0` when all checks pass or warn, `1` when any check fails).
+
 ## Shell completions
 
 Generate tab completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:

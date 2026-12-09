@@ -5,6 +5,7 @@ use std::io::{self, Write as _};
 use anyhow::{Context as _, Result};
 use clap::{Args, Subcommand};
 use holo_log::{done, note};
+use serde::Serialize;
 use tracing::warn;
 
 use crate::{Config, Key, Source};
@@ -19,7 +20,11 @@ pub struct ConfigArgs {
 #[derive(Debug, Subcommand)]
 enum ConfigCommand {
     /// Show every key, its variable and its value (default)
-    List,
+    List {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Print a key's value
     Get {
         /// Key to read
@@ -69,8 +74,13 @@ fn unset(config: &mut Config, key: Key) -> Result<()> {
 /// Returns an error when a value is invalid or unset, or the file cannot be saved.
 pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
     let mut out = io::stdout().lock();
-    match args.command.as_ref().unwrap_or(&ConfigCommand::List) {
-        ConfigCommand::List => write_preferences(&config, &mut out)?,
+    match args
+        .command
+        .as_ref()
+        .unwrap_or(&ConfigCommand::List { json: false })
+    {
+        ConfigCommand::List { json: true } => write_preferences_json(&config, &mut out)?,
+        ConfigCommand::List { json: false } => write_preferences(&config, &mut out)?,
         ConfigCommand::Get { key } => {
             let value = config
                 .get(*key)
@@ -121,6 +131,71 @@ pub fn write_preferences(config: &Config, out: &mut impl io::Write) -> Result<()
             key.env_var()
         )?;
     }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct PreferenceEntry<'a> {
+    key: &'a str,
+    env_var: String,
+    value: Option<&'a str>,
+    source: Option<&'static str>,
+}
+
+/// Writes every preference with its variable, value, and source as JSON.
+///
+/// # Errors
+///
+/// Fails when `out` cannot be written.
+fn write_preferences_json(config: &Config, out: &mut impl io::Write) -> Result<()> {
+    let entries: Vec<_> = Key::ALL
+        .iter()
+        .map(|&key| {
+            let (value, source) = match config.lookup(key) {
+                Some((value, Source::File)) => (Some(value), Some("file")),
+                Some((value, Source::Default)) => (Some(value), Some("default")),
+                Some((value, Source::Env)) => (Some(value), Some("env")),
+                None => (None, None),
+            };
+            PreferenceEntry {
+                key: key.name(),
+                env_var: key.env_var(),
+                value,
+                source,
+            }
+        })
+        .collect();
+    serde_json::to_writer_pretty(&mut *out, &entries).context("failed to write JSON to stdout")?;
+    writeln!(out)?;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct StackEntry<'a> {
+    name: &'a str,
+    path: &'a std::path::Path,
+    enabled: bool,
+    missing: bool,
+}
+
+/// Writes every registered stack with its state and folder as JSON.
+///
+/// # Errors
+///
+/// Fails when `out` cannot be written.
+pub fn write_stacks_json(config: &Config, out: &mut impl io::Write) -> Result<()> {
+    let entries: Vec<_> = config
+        .stacks()
+        .iter()
+        .map(|(name, path)| StackEntry {
+            name,
+            path,
+            enabled: is_stack_enabled(path),
+            missing: !path.is_dir(),
+        })
+        .collect();
+    serde_json::to_writer_pretty(&mut *out, &entries).context("failed to write JSON to stdout")?;
+    writeln!(out)?;
     Ok(())
 }
 

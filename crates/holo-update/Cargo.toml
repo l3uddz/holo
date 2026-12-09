@@ -25,6 +25,7 @@ holo-http.workspace = true
 holo-log.workspace = true
 holo-sys.workspace = true
 rustix.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 tar.workspace = true

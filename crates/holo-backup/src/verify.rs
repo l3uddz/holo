@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use holo_log::done;
+use serde::Serialize;
 use tracing::warn;
 
 use crate::extract::{self, Owner, Remap};
@@ -16,20 +17,73 @@ use crate::overview::{
 use crate::signals::Cancelled;
 use crate::{config_archive, helper, table, walk};
 
-pub(crate) fn ls(config: &Config) -> Result<ExitCode> {
+#[derive(Serialize)]
+struct RunListJson {
+    runs: Vec<RunListEntry>,
+    total_bytes: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RunListEntry {
+    pub(crate) name: String,
+    pub(crate) place: &'static str,
+    pub(crate) state: String,
+    pub(crate) apps: Option<usize>,
+    pub(crate) bytes: u64,
+    pub(crate) modes: Vec<String>,
+}
+
+pub(crate) fn split_modes(modes: &str) -> Vec<String> {
+    if modes.is_empty() {
+        Vec::new()
+    } else {
+        modes.split(',').map(str::to_owned).collect()
+    }
+}
+
+pub(crate) fn write_run_list_json(
+    out: &mut impl io::Write,
+    runs: Vec<RunListEntry>,
+    total_bytes: u64,
+) -> Result<()> {
+    serde_json::to_writer_pretty(&mut *out, &RunListJson { runs, total_bytes })
+        .context("failed to write JSON to stdout")?;
+    writeln!(out)?;
+    Ok(())
+}
+
+pub(crate) fn ls(config: &Config, json: bool) -> Result<ExitCode> {
     let base = configured_dir(config)?;
+    let runs: Vec<_> = local_listing(&base)?.filter_map(readable).collect();
+    let total = runs
+        .iter()
+        .map(|run| run.bytes)
+        .fold(0_u64, u64::saturating_add);
+    let mut stdout = io::stdout().lock();
+    if json {
+        let entries = runs
+            .into_iter()
+            .map(|run| RunListEntry {
+                name: run.name,
+                place: "local",
+                state: run.state.to_string(),
+                apps: Some(run.apps),
+                bytes: run.bytes,
+                modes: split_modes(&run.modes),
+            })
+            .collect();
+        write_run_list_json(&mut stdout, entries, total)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let now = table::now();
-    let mut total = 0_u64;
-    let rows: Vec<_> = local_listing(&base)?
-        .filter_map(readable)
+    let rows: Vec<_> = runs
+        .into_iter()
         .map(|run| {
-            total = total.saturating_add(run.bytes);
             let mut row = vec![table::name_and_age(&run.name, now)];
             row.extend(local_fields(&run));
             row
         })
         .collect();
-    let mut stdout = io::stdout().lock();
     holo_log::write_rows(&mut stdout, &rows)?;
     write_total(&mut stdout, rows.len(), total)?;
     Ok(ExitCode::SUCCESS)

@@ -12,6 +12,7 @@ use std::process::{Command, ExitCode, Stdio};
 
 use anyhow::{Context as _, Result};
 use holo_config::{Config, Key};
+use serde::Serialize;
 
 use crate::btrfs::{self, Health};
 
@@ -59,8 +60,21 @@ impl Check {
     }
 }
 
-/// Runs every host diagnostic check and writes aligned rows to `out`.
-pub(crate) fn run(config: &Config, out: &mut impl Write) -> Result<ExitCode> {
+#[derive(Serialize)]
+struct DoctorJson<'a> {
+    ok: bool,
+    checks: Vec<CheckJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct CheckJson<'a> {
+    name: &'a str,
+    status: &'static str,
+    detail: &'a str,
+}
+
+/// Runs every host diagnostic check and writes aligned rows or JSON to `out`.
+pub(crate) fn run(config: &Config, out: &mut impl Write, json: bool) -> Result<ExitCode> {
     let (docker, docker_present) = check_docker();
     let checks = [
         docker,
@@ -74,6 +88,22 @@ pub(crate) fn run(config: &Config, out: &mut impl Write) -> Result<ExitCode> {
         check_credentials(|name| has_credential(config, name)),
     ];
     let has_fail = checks.iter().any(|check| check.status == Status::Fail);
+    if json {
+        let payload = DoctorJson {
+            ok: !has_fail,
+            checks: checks
+                .iter()
+                .map(|check| CheckJson {
+                    name: check.name,
+                    status: check.status.as_str(),
+                    detail: &check.detail,
+                })
+                .collect(),
+        };
+        serde_json::to_writer_pretty(&mut *out, &payload).context("write doctor JSON report")?;
+        writeln!(out)?;
+        return Ok(ExitCode::from(u8::from(has_fail)));
+    }
     let rows: Vec<Vec<String>> = checks
         .into_iter()
         .map(|check| {

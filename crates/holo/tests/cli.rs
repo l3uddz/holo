@@ -7963,3 +7963,78 @@ fn completions_writes_scripts_for_each_shell_without_hidden_commands() {
         .code(2)
         .stderr(predicate::str::contains("bash").and(predicate::str::contains("zsh")));
 }
+
+#[test]
+fn config_and_stack_output_valid_json_and_exclude_env() {
+    let fx = Fixture::new();
+
+    let out = fx
+        .holo()
+        .args(["config", "list", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let prefs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        prefs
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["key"] == "data_dir" && entry["env_var"] == "HOLO_DATA_DIR")
+    );
+
+    let out = fx.holo().args(["stack", "ls", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let stacks: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(stacks[0]["name"], "stack");
+    assert_eq!(stacks[0]["enabled"], true);
+    assert_eq!(stacks[0]["missing"], false);
+
+    // `holo env list --json` is rejected so secrets are never serialized.
+    fx.holo().args(["env", "list", "--json"]).assert().code(2);
+}
+
+#[test]
+fn docker_ls_and_ps_output_valid_json() {
+    let fx = Fixture::new().with_bin("ops");
+    fx.write(
+        "stack/web/compose.yml",
+        "services:\n  web:\n    image: nginx\n",
+    );
+    fx.write(
+        "stack/off/compose.yml",
+        "services:\n  off:\n    image: nginx\n",
+    );
+    fx.write("stack/off/.disabled", "");
+
+    let out = fx.holo().args(["docker", "ls", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let services: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let list = services.as_array().unwrap();
+    let off = list.iter().find(|e| e["address"] == "stack/off").unwrap();
+    let web = list.iter().find(|e| e["address"] == "stack/web").unwrap();
+    assert_eq!(
+        (&off["enabled"], &web["enabled"]),
+        (&serde_json::json!(false), &serde_json::json!(true))
+    );
+
+    fx.write("ps-output", "");
+    let empty = fx.holo().args(["docker", "ps", "--json"]).output().unwrap();
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&empty.stdout).unwrap(),
+        serde_json::json!([])
+    );
+    fx.write("ps-output", "stack\tweb\tstack-web\trunning\tUp 1 hour\n");
+    let out = fx.holo().args(["docker", "ps", "--json"]).output().unwrap();
+    assert!(out.status.success());
+    let ps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&ps[0]["address"], &ps[0]["container"], &ps[0]["state"]),
+        (
+            &serde_json::json!("stack/web"),
+            &serde_json::json!("stack-web"),
+            &serde_json::json!("running")
+        )
+    );
+}

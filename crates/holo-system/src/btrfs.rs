@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use holo_log::size;
+use serde::Serialize;
 
 use crate::mountinfo::{self, Mount};
 
@@ -117,9 +118,100 @@ pub(crate) fn check_dir(data_dir: &Path) -> Health {
 ///
 /// Fails when `data_dir` does not exist or is not on btrfs, or when the
 /// filesystem's allocation files cannot be read.
-pub(crate) fn status(data_dir: &Path, out: &mut impl Write) -> Result<()> {
+pub(crate) fn status(data_dir: &Path, out: &mut impl Write, json: bool) -> Result<()> {
     let report = read(data_dir)?;
-    write(&report, out).context("write the report")
+    if json {
+        write_json(&report, out).context("write JSON report")
+    } else {
+        write(&report, out).context("write the report")
+    }
+}
+
+#[derive(Serialize)]
+struct SpaceJson {
+    #[serde(rename = "allocated_bytes")]
+    allocated: u64,
+    #[serde(rename = "used_bytes")]
+    used: u64,
+    #[serde(rename = "on_devices_bytes")]
+    on_devices: u64,
+}
+
+impl From<Space> for SpaceJson {
+    fn from(space: Space) -> Self {
+        Self {
+            allocated: space.allocated,
+            used: space.used,
+            on_devices: space.on_devices,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct ReclaimJson {
+    threshold: Option<u64>,
+    dynamic: bool,
+    periodic: bool,
+}
+
+#[derive(Serialize)]
+struct ImageJson<'a> {
+    path: &'a Path,
+    apparent_bytes: Option<u64>,
+    disk_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ReportJson<'a> {
+    uuid: &'a str,
+    mount_point: &'a Path,
+    mount_root: &'a Path,
+    data_dir: &'a Path,
+    device: &'a Path,
+    images: Vec<ImageJson<'a>>,
+    size_bytes: u64,
+    unallocated_bytes: u64,
+    data: SpaceJson,
+    metadata: SpaceJson,
+    system: SpaceJson,
+    reclaim: ReclaimJson,
+    operation: Option<&'a str>,
+    verdict: String,
+}
+
+fn write_json(report: &Report, out: &mut impl Write) -> Result<()> {
+    let free = unallocated(report);
+    let payload = ReportJson {
+        uuid: &report.uuid,
+        mount_point: &report.mount.path,
+        mount_root: &report.mount.root,
+        data_dir: &report.data_dir,
+        device: &report.mount.source,
+        images: report
+            .images
+            .iter()
+            .map(|image| ImageJson {
+                path: &image.path,
+                apparent_bytes: image.sizes.map(|(apparent, _)| apparent),
+                disk_bytes: image.sizes.map(|(_, on_disk)| on_disk),
+            })
+            .collect(),
+        size_bytes: report.size,
+        unallocated_bytes: free,
+        data: report.data.into(),
+        metadata: report.metadata.into(),
+        system: report.system.into(),
+        reclaim: ReclaimJson {
+            threshold: report.reclaim.threshold,
+            dynamic: report.reclaim.dynamic,
+            periodic: report.reclaim.periodic,
+        },
+        operation: report.operation.as_deref(),
+        verdict: verdict(report.size, free, report.data),
+    };
+    serde_json::to_writer_pretty(&mut *out, &payload)?;
+    writeln!(out)?;
+    Ok(())
 }
 
 fn read(data_dir: &Path) -> Result<Report> {
