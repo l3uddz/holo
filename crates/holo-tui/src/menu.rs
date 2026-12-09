@@ -27,23 +27,28 @@ pub(crate) enum Command {
 
 #[derive(Clone, Copy)]
 pub(crate) enum RunAction {
+    Show,
     Verify,
     RestoreDryRun,
     Restore,
     Download,
+    Remove,
 }
 
 impl RunAction {
     pub(crate) fn action(self, row: &RunRow) -> Result<Action, &'static str> {
         match self {
             Self::Download => row.download?,
-            _ => row.read_local?,
+            Self::Remove => row.remove_local?,
+            Self::Show | Self::Verify | Self::RestoreDryRun | Self::Restore => row.read_local?,
         }
         let (path, options) = match self {
+            Self::Show => ("backup show", vec![]),
             Self::Verify => ("backup verify", vec![]),
             Self::RestoreDryRun => ("restore", vec!["--dry-run".into()]),
             Self::Restore => ("restore", vec![]),
             Self::Download => ("backup download", vec![]),
+            Self::Remove => ("backup rm", vec![]),
         };
         Ok(Action::builtin(path, options, vec![row.name.clone()]))
     }
@@ -100,10 +105,12 @@ impl Menu {
 
     pub(crate) fn for_run(row: &RunRow, anchor: Position) -> Self {
         let items = [
+            ("Details", Some("i"), RunAction::Show),
             ("Verify", Some("v"), RunAction::Verify),
             ("Restore dry run", None, RunAction::RestoreDryRun),
             ("Restore", None, RunAction::Restore),
             ("Download", Some("d"), RunAction::Download),
+            ("Remove local", Some("x"), RunAction::Remove),
         ]
         .into_iter()
         .filter_map(|(name, key, command)| {
