@@ -98,9 +98,12 @@ service address, container name, state, and status. It writes no generated
 files.
 
 `logs`, `restart`, and `exec` find the container by service address
-(`<name>` or `<stack>/<name>`). Add `--compose-service <name>` to target a
-helper container in the same service folder, such as
-`holo docker logs dockflare --compose-service dockflare-cloudflared`.
+(`<name>` or `<stack>/<name>`). You can target a helper container either
+directly by the name shown in `holo docker ps` (such as
+`holo docker logs dockflare-cloudflared` or
+`holo docker logs infra/dockflare-cloudflared`) or with
+`--compose-service <name>` on its owning service (such as
+`holo docker logs dockflare --compose-service dockflare-cloudflared`).
 
 - `logs` streams directly from `docker logs` and exits with `docker`'s exit
   code. Use `-f` (`--follow`), `--tail <n>`, `--since <time>`, and `-t`

@@ -39,7 +39,7 @@ Define how users list, enable, disable, and create the services of a stack, so t
 
 ### Requirement: Service names on the command line
 
-`enable`, `disable`, `override`, `logs`, `restart`, and `exec` SHALL take a service address: `<name>` or `<stack>/<name>`. holo SHALL look in the named registered stack, or in every one. Any other form SHALL fail with the two accepted forms. An unknown stack SHALL fail with the registered names, several matches with their full ids, and an unknown service with a pointer to `holo docker ls` and each stack that holo could not read.
+`enable`, `disable`, `override`, `logs`, `restart`, and `exec` SHALL take `<name>` or `<stack>/<name>`, searching the named stack or all registered stacks. Without `--compose-service`, `logs`, `restart`, and `exec` SHALL also match a managed helper container by Compose service name when no folder matches. Invalid forms SHALL name both forms; unknown stacks list registered names; ambiguous names list full ids; missing names point to `holo docker ls` and unread stacks.
 
 #### Scenario: Service in another stack
 
@@ -1361,7 +1361,7 @@ editor exits.
 #### Scenario: Helper service logs
 
 - **GIVEN** `infra/dockflare` has a managed container `dockflare-cloudflared` for Compose service `dockflare-cloudflared`
-- **WHEN** the user runs `holo docker logs dockflare --compose-service dockflare-cloudflared`
+- **WHEN** the user runs `holo docker logs dockflare --compose-service dockflare-cloudflared`, or `holo docker logs infra/dockflare-cloudflared`, or `holo docker logs dockflare-cloudflared`
 - **THEN** holo runs `docker logs dockflare-cloudflared`
 
 #### Scenario: No container for service

@@ -7823,3 +7823,67 @@ fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
         "docker exec should not have been called for a stopped container"
     );
 }
+
+#[test]
+fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
+    let fx = Fixture::new().with_bin("ops");
+    let infra = fx.path("infra");
+    fs::create_dir_all(infra.join("dockflare")).unwrap();
+    fs::write(infra.join("dockflare/compose.yml"), "services: {}\n").unwrap();
+    fx.holo()
+        .args(["stack", "add", infra.to_str().unwrap()])
+        .assert()
+        .success();
+
+    fx.write(
+        "ps-output",
+        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\n",
+    );
+    fx.write("logs-out", "tunnel ok\n");
+
+    // Addressable directly by the bare helper name or `<stack>/<helper>` shown by `ps`.
+    fx.holo()
+        .args(["docker", "logs", "dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stdout("tunnel ok\n");
+    fx.holo()
+        .args(["docker", "logs", "infra/dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stdout("tunnel ok\n");
+    fx.holo()
+        .args(["docker", "restart", "infra/dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "restarted infra/dockflare-cloudflared",
+        ));
+    assert!(
+        fx.read("docker.log")
+            .contains("restart dockflare-cloudflared\n")
+    );
+
+    // Ambiguous helper name across two registered stacks fails with both qualified names.
+    fx.write(
+        "ps-output",
+        concat!(
+            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\n",
+            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\n",
+        ),
+    );
+    fx.holo()
+        .args(["docker", "logs", "socket-proxy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`socket-proxy` is ambiguous: use one of infra/socket-proxy, stack/socket-proxy",
+        ));
+
+    // Unknown service with no matching container still reports `no service named`.
+    fx.holo()
+        .args(["docker", "logs", "nosuch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no service named `nosuch`"));
+}

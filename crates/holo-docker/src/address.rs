@@ -49,11 +49,28 @@ impl Found {
     }
 }
 
+/// Result of searching registered stacks for a service folder.
+pub(crate) enum Lookup {
+    /// Exactly one service folder matched.
+    Found(Found),
+    /// No service folder matched; carries the user-facing error.
+    Missing(anyhow::Error),
+}
+
 /// Finds the one service that `address` names, in the stack it names or
 /// in every registered stack, in name order. A stack that is missing, is
 /// no stack (such as an empty mount point), or cannot be read is skipped,
 /// and named when nothing is found, so a service never hides behind it.
 pub(crate) fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
+    match lookup(config, address)? {
+        Lookup::Found(found) => Ok(found),
+        Lookup::Missing(err) => Err(err),
+    }
+}
+
+/// Like [`find`], but distinguishes an absent service folder (`Ok(Lookup::Missing)`)
+/// from an unknown stack, empty registry, or ambiguous match (`Err`).
+pub(crate) fn lookup(config: &Config, address: &Address<'_>) -> Result<Lookup> {
     let stacks = if let Some(name) = address.stack {
         let entry = config.stacks().get_key_value(name);
         vec![entry.ok_or_else(|| target::unknown(config, name))?]
@@ -79,8 +96,23 @@ pub(crate) fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
             }
         }
     }
-    one(address.text, found, &skipped)
+    match one(address.text, found, &skipped) {
+        Ok(found) => Ok(Lookup::Found(found)),
+        Err(err) if err.is::<NotFound>() => Ok(Lookup::Missing(err)),
+        Err(err) => Err(err),
+    }
 }
+
+#[derive(Debug)]
+struct NotFound(String);
+
+impl std::fmt::Display for NotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotFound {}
 
 /// The stack at `path` and its services that match `address`, or `None`
 /// when the directory is no stack.
@@ -96,14 +128,16 @@ fn matching(path: &Path, address: &Address<'_>) -> Result<Option<(Stack, Vec<Ser
 fn one(text: &str, mut found: Vec<Found>, skipped: &[&str]) -> Result<Found> {
     match found.len() {
         1 => Ok(found.remove(0)),
-        0 if skipped.is_empty() => {
-            bail!("no service named `{text}` in the registered stacks; see `holo docker ls`")
-        }
-        0 => bail!(
+        0 if skipped.is_empty() => Err(NotFound(format!(
+            "no service named `{text}` in the registered stacks; see `holo docker ls`"
+        ))
+        .into()),
+        0 => Err(NotFound(format!(
             "no service named `{text}` in the registered stacks, and holo could not read the \
              stack {}; see `holo docker ls`",
             skipped.join(", ")
-        ),
+        ))
+        .into()),
         _ => {
             let ids: Vec<String> = found.iter().map(Found::id).collect();
             bail!("`{text}` is ambiguous: use one of {}", ids.join(", "))

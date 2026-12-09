@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, IsTerminal as _};
 use std::os::unix::process::ExitStatusExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, ExitStatus};
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -15,12 +15,12 @@ use holo_config::Config;
 use holo_log::{done, note, step};
 use tracing::debug;
 
-use crate::address::{self, Address, Found};
+use crate::address::{self, Address, Found, Lookup};
 use crate::exec::Cmd;
 use crate::interrupt::{self, Interrupt};
 use crate::labels::{MANAGED, STACK};
-use crate::stack::check_compose_name;
-use crate::target::Selected;
+use crate::stack::{check_compose_name, is_compose_name};
+use crate::target::{self, Order, Selected};
 
 const FORMAT: &str = concat!(
     r#"{{.Label "holo.stack"}}{{"\t"}}{{.Label "com.docker.compose.service"}}{{"\t"}}"#,
@@ -106,20 +106,12 @@ impl Container {
     }
 }
 
-/// A resolved service target and the Compose service name within it.
-struct Target {
-    found: Found,
-    compose: String,
-}
-
-impl Target {
-    fn label(&self) -> String {
-        if self.compose == self.found.service.name() {
-            self.found.id()
-        } else {
-            format!("{} ({})", self.found.id(), self.compose)
-        }
-    }
+/// A resolved service or helper container target and its matching containers.
+struct ResolvedTarget {
+    stack_name: String,
+    stack_root: PathBuf,
+    label: String,
+    containers: Vec<Container>,
 }
 
 /// `holo docker ps [<stack>...]`.
@@ -139,9 +131,13 @@ pub(crate) fn logs(config: &Config, opts: &LogsArgs) -> Result<ExitCode> {
     if let Some(tail) = opts.tail.as_deref() {
         check_tail(tail)?;
     }
-    let target = resolve_target(config, &opts.service, opts.compose_service.as_deref())?;
-    let containers = service_containers(config, &target, &Interrupt::noop())?;
-    let container = single_container(&target, containers, "logs")?;
+    let resolved = resolve_containers(
+        config,
+        &opts.service,
+        opts.compose_service.as_deref(),
+        &Interrupt::noop(),
+    )?;
+    let container = single_container(resolved, "logs")?;
     let args = logs_args(&container.name, opts);
     debug!("running docker logs on {}", container.name);
     run_passthrough(config, &args, "docker logs")
@@ -149,21 +145,29 @@ pub(crate) fn logs(config: &Config, opts: &LogsArgs) -> Result<ExitCode> {
 
 /// `holo docker restart <service>`.
 pub(crate) fn restart(config: &Config, opts: &RestartArgs) -> Result<()> {
-    let target = resolve_target(config, &opts.service, opts.compose_service.as_deref())?;
     interrupt::run(|interrupt| {
-        let containers = service_containers(config, &target, interrupt)?;
-        if containers.is_empty() {
-            return Err(no_container_error(&target));
+        let resolved = resolve_containers(
+            config,
+            &opts.service,
+            opts.compose_service.as_deref(),
+            interrupt,
+        )?;
+        if resolved.containers.is_empty() {
+            return Err(no_container_error(&resolved.label, &resolved.stack_name));
         }
-        let label = target.label();
-        step!("restarting {label}");
+        step!("restarting {}", resolved.label);
         let mut args = vec!["restart".to_owned()];
-        args.extend(containers.into_iter().map(|container| container.name));
+        args.extend(
+            resolved
+                .containers
+                .into_iter()
+                .map(|container| container.name),
+        );
         Cmd::new("docker", args)
             .interrupt(interrupt)
             .envs(&config.exports())
-            .run(target.found.stack.root())?;
-        done!("restarted {label}");
+            .run(&resolved.stack_root)?;
+        done!("restarted {}", resolved.label);
         Ok(())
     })
 }
@@ -171,16 +175,20 @@ pub(crate) fn restart(config: &Config, opts: &RestartArgs) -> Result<()> {
 /// `holo docker exec <service> -- <command...>`.
 pub(crate) fn exec(config: &Config, opts: &ExecArgs) -> Result<ExitCode> {
     ensure!(!opts.command.is_empty(), "holo docker exec needs a command");
-    let target = resolve_target(config, &opts.service, opts.compose_service.as_deref())?;
-    let containers = service_containers(config, &target, &Interrupt::noop())?;
-    let container = single_container(&target, containers, "exec")?;
+    let resolved = resolve_containers(
+        config,
+        &opts.service,
+        opts.compose_service.as_deref(),
+        &Interrupt::noop(),
+    )?;
+    let (label, stack_name) = (resolved.label.clone(), resolved.stack_name.clone());
+    let container = single_container(resolved, "exec")?;
     if !container.is_running() {
         bail!(
-            "container `{}` for `{}` is not running (state: {}); run `holo docker up {}` first",
+            "container `{}` for `{label}` is not running (state: {}); run `holo docker up \
+             {stack_name}` first",
             container.name,
-            target.label(),
             container.state,
-            target.found.stack_name
         );
     }
     let tty = !opts.no_tty && io::stdin().is_terminal() && io::stdout().is_terminal();
@@ -190,61 +198,155 @@ pub(crate) fn exec(config: &Config, opts: &ExecArgs) -> Result<ExitCode> {
     run_passthrough(config, &args, "docker exec")
 }
 
-fn resolve_target(config: &Config, service: &str, compose_service: Option<&str>) -> Result<Target> {
+fn resolve_containers(
+    config: &Config,
+    service: &str,
+    compose_service: Option<&str>,
+    interrupt: &Interrupt,
+) -> Result<ResolvedTarget> {
     if let Some(name) = compose_service {
         check_compose_name(name)?;
     }
-    let found = address::find(config, &Address::parse(service)?)?;
-    let compose = compose_service
-        .unwrap_or_else(|| found.service.name())
-        .to_owned();
-    Ok(Target { found, compose })
+    let address = Address::parse(service)?;
+    match address::lookup(config, &address)? {
+        Lookup::Found(found) => resolve_found(config, found, compose_service, interrupt),
+        Lookup::Missing(err) if compose_service.is_none() && is_compose_name(address.name) => {
+            resolve_helper(config, &address, err, interrupt)
+        }
+        Lookup::Missing(err) => Err(err),
+    }
+}
+
+fn resolve_found(
+    config: &Config,
+    found: Found,
+    compose_service: Option<&str>,
+    interrupt: &Interrupt,
+) -> Result<ResolvedTarget> {
+    let compose = compose_service.unwrap_or_else(|| found.service.name());
+    let label = if compose == found.service.name() {
+        found.id()
+    } else {
+        format!("{} ({compose})", found.id())
+    };
+    let stack_label = found.stack.name()?;
+    let containers = service_containers(config, &stack_label, compose, interrupt)?;
+    Ok(ResolvedTarget {
+        stack_name: found.stack_name,
+        stack_root: found.stack.root().to_owned(),
+        label,
+        containers,
+    })
+}
+
+/// Falls back to matching a live managed helper container (such as
+/// `dockflare-cloudflared`, printed by `holo docker ps`) when no service
+/// directory has that name.
+fn resolve_helper(
+    config: &Config,
+    address: &Address<'_>,
+    not_found: anyhow::Error,
+    interrupt: &Interrupt,
+) -> Result<ResolvedTarget> {
+    let stacks = match address.stack {
+        Some(name) => target::select(config, &[name.to_owned()], Order::InfraFirst)?,
+        None => target::select(config, &[], Order::InfraFirst)?,
+    };
+    let filter = [format!("com.docker.compose.service={}", address.name)];
+    let containers = list_managed(config, &filter, interrupt)?;
+    let mut matches = matching_stacks(&stacks, address.name, containers);
+    match matches.len() {
+        0 => Err(not_found),
+        1 => Ok(matches.remove(0)),
+        _ => {
+            let ids: Vec<&str> = matches.iter().map(|target| target.label.as_str()).collect();
+            bail!(
+                "`{}` is ambiguous: use one of {}",
+                address.text,
+                ids.join(", ")
+            );
+        }
+    }
+}
+
+fn matching_stacks(
+    stacks: &[Selected],
+    compose: &str,
+    containers: Vec<Container>,
+) -> Vec<ResolvedTarget> {
+    let mut by_dir: BTreeMap<String, Vec<Container>> = BTreeMap::new();
+    for container in containers {
+        if container.service == compose {
+            by_dir
+                .entry(container.stack.clone())
+                .or_default()
+                .push(container);
+        }
+    }
+    let mut matched = Vec::new();
+    for stack in stacks {
+        let Some(dir) = stack.path().file_name().and_then(|name| name.to_str()) else {
+            continue;
+        };
+        let Some(mut list) = by_dir.remove(dir) else {
+            continue;
+        };
+        list.sort_by(|left, right| left.name.cmp(&right.name));
+        let root = if stack.path().is_dir() {
+            stack.path().to_owned()
+        } else {
+            PathBuf::from(".")
+        };
+        matched.push(ResolvedTarget {
+            label: format!("{}/{compose}", stack.name),
+            stack_name: stack.name.clone(),
+            stack_root: root,
+            containers: list,
+        });
+    }
+    matched
 }
 
 fn service_containers(
     config: &Config,
-    target: &Target,
+    stack_label: &str,
+    compose: &str,
     interrupt: &Interrupt,
 ) -> Result<Vec<Container>> {
-    let stack_label = target.found.stack.name()?;
     let filters = [
         format!("{STACK}={stack_label}"),
-        format!("com.docker.compose.service={}", target.compose),
+        format!("com.docker.compose.service={compose}"),
     ];
     let mut containers: Vec<Container> = list_managed(config, &filters, interrupt)?
         .into_iter()
-        .filter(|container| container.stack == stack_label && container.service == target.compose)
+        .filter(|container| container.stack == stack_label && container.service == compose)
         .collect();
     containers.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(containers)
 }
 
-fn single_container(
-    target: &Target,
-    mut containers: Vec<Container>,
-    subcommand: &str,
-) -> Result<Container> {
-    match containers.len() {
-        0 => Err(no_container_error(target)),
-        1 => Ok(containers.remove(0)),
+fn single_container(mut resolved: ResolvedTarget, subcommand: &str) -> Result<Container> {
+    match resolved.containers.len() {
+        0 => Err(no_container_error(&resolved.label, &resolved.stack_name)),
+        1 => Ok(resolved.containers.remove(0)),
         _ => {
-            let names: Vec<&str> = containers.iter().map(|c| c.name.as_str()).collect();
+            let names: Vec<&str> = resolved
+                .containers
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect();
             bail!(
                 "more than one container found for `{}` ({}); run `docker {subcommand}` with a \
                  container name directly",
-                target.label(),
+                resolved.label,
                 names.join(", ")
             );
         }
     }
 }
 
-fn no_container_error(target: &Target) -> anyhow::Error {
-    anyhow::anyhow!(
-        "no container found for `{}`; run `holo docker up {}` first",
-        target.label(),
-        target.found.stack_name
-    )
+fn no_container_error(label: &str, stack_name: &str) -> anyhow::Error {
+    anyhow::anyhow!("no container found for `{label}`; run `holo docker up {stack_name}` first")
 }
 
 fn list_managed(
