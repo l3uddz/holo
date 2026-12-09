@@ -261,7 +261,14 @@ impl App {
             .as_deref()
             .and_then(|name| visible_stacks.iter().position(|stack| stack.name == name));
         let stack_index = found_stack.or_else(|| clamp(old_stack_index, visible_stacks.len()));
+        let next_stack = stack_index
+            .and_then(|index| visible_stacks.get(index))
+            .map(|stack| stack.name.as_str());
+        let stack_changed = next_stack != previous_stack.as_deref();
         self.stacks.select(stack_index);
+        if stack_changed && self.active_filter(Pane::Services).is_some() {
+            self.filter = None;
+        }
         let visible_services = self.visible_services();
         let service_index = if found_stack.is_some() {
             previous_service
@@ -317,10 +324,14 @@ impl App {
         self.services.select(next);
     }
 
-    fn reselect_in(&mut self, pane: Pane, previous_name: Option<&str>) {
+    fn reselect_in(
+        &mut self,
+        pane: Pane,
+        previous_name: Option<&str>,
+        previous_service: Option<&str>,
+    ) {
         match pane {
             Pane::Stacks => {
-                let old_service = self.selected_row().map(|row| row.name.clone());
                 let visible = self.visible_stacks();
                 let next = previous_name
                     .and_then(|name| visible.iter().position(|stack| stack.name == name))
@@ -333,7 +344,7 @@ impl App {
                 if changed {
                     self.reset_services();
                 } else {
-                    self.reselect_services(old_service.as_deref());
+                    self.reselect_services(previous_service);
                 }
             }
             Pane::Services => self.reselect_services(previous_name),
@@ -344,6 +355,15 @@ impl App {
             }
             Pane::Output => {}
         }
+    }
+
+    fn update_filter(&mut self, pane: Pane, update: impl FnOnce(&mut Option<PaneFilter>)) {
+        let previous = self.selected_name_in(pane);
+        let previous_service = (pane == Pane::Stacks)
+            .then(|| self.selected_row().map(|row| row.name.clone()))
+            .flatten();
+        update(&mut self.filter);
+        self.reselect_in(pane, previous.as_deref(), previous_service.as_deref());
     }
 
     fn start_filter(&mut self) {
@@ -382,9 +402,7 @@ impl App {
         let Some(pane) = self.filter.as_ref().map(|filter| filter.pane) else {
             return;
         };
-        let previous = self.selected_name_in(pane);
-        self.filter = None;
-        self.reselect_in(pane, previous.as_deref());
+        self.update_filter(pane, |filter| *filter = None);
     }
 
     fn make_form(&self, index: usize) -> Option<Form> {
@@ -795,11 +813,11 @@ fn filter_key(app: &mut App, key: KeyEvent) -> Effect {
 }
 
 fn edit_filter_query(app: &mut App, pane: Pane, update: impl FnOnce(&mut String)) {
-    let previous = app.selected_name_in(pane);
-    if let Some(filter) = &mut app.filter {
-        update(&mut filter.query);
-    }
-    app.reselect_in(pane, previous.as_deref());
+    app.update_filter(pane, |filter| {
+        if let Some(filter) = filter {
+            update(&mut filter.query);
+        }
+    });
 }
 
 fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
@@ -2025,6 +2043,91 @@ mod tests {
         );
         assert!(app.filter.is_none());
         assert!(app.output.running());
+    }
+
+    #[test]
+    fn refresh_clears_services_filter_only_when_selected_stack_changes() {
+        let mut app = filter_example();
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "plex");
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(
+            (
+                app.selected_stack().map(|s| s.name.as_str()),
+                app.selected_row().map(|r| r.name.as_str())
+            ),
+            (Some("infra"), Some("plex"))
+        );
+
+        // Refresh where the same stack survives preserves the Services filter.
+        app.refresh(Ok(filter_example().view.expect("overview")));
+        assert_eq!(
+            (
+                app.filter_query(Pane::Services),
+                app.selected_stack().map(|s| s.name.as_str()),
+                app.selected_row().map(|r| r.name.as_str())
+            ),
+            (Some("plex"), Some("infra"), Some("plex"))
+        );
+
+        // Refresh where `infra` disappears switches to `media` and clears the Services filter.
+        let mut only_media = filter_example().view.expect("overview");
+        only_media.stacks.retain(|stack| stack.name != "infra");
+        app.refresh(Ok(only_media));
+        assert_eq!(
+            (
+                app.filter.is_none(),
+                app.selected_stack().map(|s| s.name.as_str()),
+                app.visible_services().len(),
+                app.selected_row().map(|r| r.name.as_str())
+            ),
+            (true, Some("media"), 1, Some("jellyfin"))
+        );
+    }
+
+    #[test]
+    fn stacks_filter_updates_keep_selected_service_when_stack_survives() {
+        fn selected(app: &App) -> (Option<&str>, Option<&str>) {
+            (
+                app.selected_stack().map(|s| s.name.as_str()),
+                app.selected_row().map(|r| r.name.as_str()),
+            )
+        }
+
+        let mut app = filter_example();
+        let mut overview = filter_example().view.expect("overview");
+        overview.stacks[1].rows.insert(
+            0,
+            ServiceRow {
+                name: "plex".into(),
+                directory: None,
+                containers: None,
+            },
+        );
+        app.refresh(Ok(overview));
+        app.focus = Pane::Stacks;
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "med");
+        send(&mut app, KeyCode::Enter);
+        app.focus = Pane::Services;
+        send(&mut app, KeyCode::Down);
+        assert_eq!(selected(&app), (Some("media"), Some("jellyfin")));
+
+        // Clearing the Stacks filter keeps `media/jellyfin` selected.
+        send(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_none());
+        assert_eq!(selected(&app), (Some("media"), Some("jellyfin")));
+
+        // Narrowing then clearing the Stacks query via Ctrl-U also keeps `media/jellyfin`.
+        app.focus = Pane::Stacks;
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "med");
+        assert_eq!(selected(&app), (Some("media"), Some("jellyfin")));
+        key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(selected(&app), (Some("media"), Some("jellyfin")));
     }
 
     fn view(names: &[&str]) -> Overview {
