@@ -6,6 +6,7 @@ mod combined;
 mod config_archive;
 mod extract;
 mod helper;
+mod inspect;
 mod manifest;
 mod notify;
 pub mod overview;
@@ -81,6 +82,17 @@ enum BackupCommand {
         #[arg(default_value = "latest")]
         run: String,
     },
+    /// Show details of a backup run from its manifest.
+    Show {
+        /// Run name, run folder, or latest.
+        #[arg(default_value = "latest")]
+        run: String,
+    },
+    /// Remove a local backup run from `backup_dir`.
+    Rm {
+        /// Run name in `backup_dir` (`YYYYMMDDTHHMMSSZ` or `YYYYMMDDTHHMMSSZ.partial`).
+        run: String,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -152,6 +164,8 @@ pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<E
         BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
         BackupCommand::Schedule { command } => schedule::run(config, command),
         BackupCommand::Verify { run } => verify::verify(config, run),
+        BackupCommand::Show { run } => inspect::show(config, run),
+        BackupCommand::Rm { run } => inspect::rm(config, run),
     }
 }
 
