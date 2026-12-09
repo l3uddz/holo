@@ -191,6 +191,18 @@ With `-v` and `-vv`, lines show timestamps, targets, and level names instead
 of icons. Trace output masks the value of every variable that is not a
 `HOLO_*` preference.
 
+## Shell completions
+
+Generate tab completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:
+
+```sh
+holo completions bash > ~/.local/share/bash-completion/completions/holo
+holo completions zsh > ~/.zfunc/_holo
+holo completions fish > ~/.config/fish/completions/holo.fish
+```
+
+`holo completions <shell>` writes the script to stdout and exits with `0`.
+
 ## If something goes wrong
 
 - If holo says `no stacks are registered`, create a stack first. See [Make a stack](#make-a-stack).
