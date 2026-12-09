@@ -39,8 +39,13 @@ copy or share one.
 
 - `holo backup ls`: local runs, newest first.
 - `holo backup ls --all`: local and remote runs in one list.
+- `holo backup show latest` or `holo backup show <run>`: prints the
+  manifest details of a finished run (metadata, archives, exclusions,
+  skipped files, errors).
 - `holo backup verify latest` or `holo backup verify <run>`: checks the
   hashes and archives of a run.
+- `holo backup rm <run>`: removes a local run (`YYYYMMDDTHHMMSSZ` or
+  `YYYYMMDDTHHMMSSZ.partial`) from `backup_dir` only (ask the user first).
 - `holo backup upload`: uploads missing runs to `backup_remote`.
 - `holo backup download <run>`: copies a run from the remote.
 

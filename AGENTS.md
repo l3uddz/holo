@@ -82,7 +82,8 @@ Cargo workspace; run commands from the repository root.
   preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
   `overview.rs` reads local runs, remote runs and the schedule without
-  printing. `verify.rs` lists and verifies runs. `restore.rs` checks and
+  printing. `inspect.rs` is `holo backup show` and `holo backup rm`.
+  `verify.rs` lists and verifies runs. `restore.rs` checks and
   applies a restore.
   `retention.rs` decides which runs to keep, upload and remove.
   `rclone.rs` runs rclone and strips filters from its environment. `remote.rs` lists,
