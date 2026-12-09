@@ -677,6 +677,8 @@ dependencies = [
  "holo-log",
  "holo-sys",
  "rpassword",
+ "serde",
+ "serde_json",
  "tempfile",
  "toml",
  "tracing",
@@ -695,6 +697,7 @@ dependencies = [
  "holo-log",
  "holo-sys",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "signal-hook 0.4.6",
@@ -741,6 +744,8 @@ dependencies = [
  "clap",
  "holo-config",
  "holo-log",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
@@ -778,6 +783,7 @@ dependencies = [
  "holo-log",
  "holo-sys",
  "rustix",
+ "serde",
  "serde_json",
  "sha2",
  "tar",
