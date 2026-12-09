@@ -818,12 +818,16 @@ mod tests {
     #[test]
     fn version_debug_omits_contents() {
         let (_tmp, _path, dir) = service();
-        let published = dir
-            .create("secret.yml", b"TOKEN=super-secret-value\n")
-            .unwrap();
+        let secret = b"TOKEN=super-secret-value\n";
+        let published = dir.create("secret.yml", secret).unwrap();
         let debug_out = format!("{published:?}");
+        assert!(debug_out.contains("bytes_len: 25"), "{debug_out}");
         assert!(!debug_out.contains("super-secret-value"), "{debug_out}");
         assert!(!debug_out.contains("TOKEN"), "{debug_out}");
+        assert!(
+            !debug_out.contains(&format!("{:?}", secret.as_slice())),
+            "{debug_out}"
+        );
     }
 
     #[test]
