@@ -7886,4 +7886,34 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("no service named `nosuch`"));
+
+    // Collision between a helper container in `infra` and a service folder in `stack`
+    // is reported as ambiguous for an unqualified name, and works when stack-qualified.
+    fx.write(
+        "ps-output",
+        concat!(
+            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\n",
+            "stack\tredis\tstack-redis\trunning\tUp 1 hour\n",
+        ),
+    );
+    let log_before = fx.read("docker.log");
+    fx.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`redis` is ambiguous: use one of infra/redis, stack/redis",
+        ));
+    assert!(
+        !fx.read("docker.log")[log_before.len()..].contains("restart "),
+        "docker restart should not have been called on an ambiguous name"
+    );
+    fx.holo()
+        .args(["docker", "restart", "infra/redis"])
+        .assert()
+        .success();
+    assert!(
+        fx.read("docker.log")
+            .contains("restart infra-redis-helper\n")
+    );
 }

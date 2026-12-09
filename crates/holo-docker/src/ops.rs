@@ -209,7 +209,7 @@ fn resolve_containers(
     }
     let address = Address::parse(service)?;
     match address::lookup(config, &address)? {
-        Lookup::Found(found) => resolve_found(config, found, compose_service, interrupt),
+        Lookup::Found(found) => resolve_found(config, &address, found, compose_service, interrupt),
         Lookup::Missing(err) if compose_service.is_none() && is_compose_name(address.name) => {
             resolve_helper(config, &address, err, interrupt)
         }
@@ -219,6 +219,7 @@ fn resolve_containers(
 
 fn resolve_found(
     config: &Config,
+    address: &Address<'_>,
     found: Found,
     compose_service: Option<&str>,
     interrupt: &Interrupt,
@@ -230,13 +231,62 @@ fn resolve_found(
         format!("{} ({compose})", found.id())
     };
     let stack_label = found.stack.name()?;
-    let containers = service_containers(config, &stack_label, compose, interrupt)?;
+    let containers = if address.stack.is_none() && compose_service.is_none() {
+        containers_without_collision(config, address, &found, &stack_label, compose, interrupt)?
+    } else {
+        service_containers(config, &stack_label, compose, interrupt)?
+    };
     Ok(ResolvedTarget {
         stack_name: found.stack_name,
         stack_root: found.stack.root().to_owned(),
         label,
         containers,
     })
+}
+
+/// Lists containers for `found` and refuses an unqualified name when another
+/// registered stack also runs a helper container with the same Compose service
+/// name.
+fn containers_without_collision(
+    config: &Config,
+    address: &Address<'_>,
+    found: &Found,
+    stack_label: &str,
+    compose: &str,
+    interrupt: &Interrupt,
+) -> Result<Vec<Container>> {
+    let stacks = target::select(config, &[], Order::InfraFirst)?;
+    let filter = [format!("com.docker.compose.service={compose}")];
+    let containers = list_managed(config, &filter, interrupt)?;
+    let matches = matching_stacks(&stacks, compose, containers);
+    if matches
+        .iter()
+        .any(|target| target.stack_name != found.stack_name)
+    {
+        let ordered: Vec<String> = stacks
+            .iter()
+            .filter(|stack| {
+                stack.name == found.stack_name
+                    || matches.iter().any(|target| target.stack_name == stack.name)
+            })
+            .map(|stack| format!("{}/{compose}", stack.name))
+            .collect();
+        bail!(
+            "`{}` is ambiguous: use one of {}",
+            address.text,
+            ordered.join(", ")
+        );
+    }
+    Ok(matches
+        .into_iter()
+        .find(|target| target.stack_name == found.stack_name)
+        .map_or_default(|target| {
+            target
+                .containers
+                .into_iter()
+                .filter(|container| container.stack == stack_label)
+                .collect()
+        }))
 }
 
 /// Falls back to matching a live managed helper container (such as
