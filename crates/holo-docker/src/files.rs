@@ -11,9 +11,7 @@ use holo_sys::fs::AtomicWrite;
 
 #[cfg(test)]
 pub(crate) use holo_sys::dir::{ACL, read_acl};
-pub(crate) use holo_sys::dir::{
-    Dir, Entry, FILE_LIMIT, Published, Version, cannot_read, read_rest,
-};
+pub(crate) use holo_sys::dir::{Dir, Entry, Published, Version, cannot_read, read_rest};
 pub(crate) use holo_sys::fs::{is_regular, remove_existing, remove_if_present};
 
 /// Writes `contents` to a unique sibling temporary file (never following a

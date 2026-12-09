@@ -217,7 +217,7 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
     match &args.command {
         StackCommand::New { name } => new_stack(&mut config, name),
         StackCommand::Add { target, name } => add(&mut config, target, name.as_deref()),
-        StackCommand::Ls => write_stacks(&config, &mut io::stdout().lock()),
+        StackCommand::Ls => holo_config::write_stacks(&config, &mut io::stdout().lock()),
         StackCommand::Rm { name } => remove(&mut config, name),
         StackCommand::Enable { name } => set_enabled(&config, name, true),
         StackCommand::Disable { name } => set_enabled(&config, name, false),
@@ -510,26 +510,6 @@ fn check_stack_nesting(
         }
     };
     bail!("{clash}")
-}
-
-/// Writes every registered stack with its state and folder, as
-/// `holo stack ls` prints them.
-///
-/// # Errors
-///
-/// Fails when `out` cannot be written.
-pub fn write_stacks(config: &Config, out: &mut impl io::Write) -> Result<()> {
-    let width = config.stacks().keys().map(String::len).max().unwrap_or(0) + 2;
-    for (name, path) in config.stacks() {
-        let missing = if path.is_dir() { "" } else { " (missing)" };
-        let state = if target::is_enabled(path) {
-            "enabled"
-        } else {
-            "disabled"
-        };
-        writeln!(out, "{state:<9} {name:<width$}{}{missing}", path.display())?;
-    }
-    Ok(())
 }
 
 fn remove(config: &mut Config, name: &str) -> Result<()> {

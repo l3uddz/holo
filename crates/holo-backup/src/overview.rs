@@ -51,6 +51,27 @@ pub struct LocalRun {
     pub modes: String,
 }
 
+impl LocalRun {
+    /// Run name without a trailing `.partial` suffix.
+    #[must_use]
+    pub fn base_name(&self) -> &str {
+        self.name.strip_suffix(".partial").unwrap_or(&self.name)
+    }
+
+    /// Whether this local folder is the unfinished `.partial` copy of `name`.
+    #[must_use]
+    pub fn is_partial_of(&self, name: &str) -> bool {
+        self.name.strip_suffix(".partial") == Some(name)
+    }
+}
+
+/// Whether `local` holds an unfinished `<name>.partial` folder, which
+/// `holo backup download` refuses to replace.
+#[must_use]
+pub fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
+    local.iter().any(|run| run.is_partial_of(name))
+}
+
 /// A run in the host folder on the backup remote.
 #[derive(Debug)]
 pub struct RemoteRun {

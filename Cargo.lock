@@ -622,8 +622,11 @@ dependencies = [
  "anyhow",
  "clap",
  "holo-config",
- "holo-docker",
+ "holo-log",
+ "holo-sys",
+ "sha2",
  "tempfile",
+ "tracing",
 ]
 
 [[package]]
@@ -686,6 +689,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "holo-agent",
  "holo-cloudflare",
  "holo-config",
  "holo-log",
@@ -767,6 +771,7 @@ dependencies = [
  "anyhow",
  "clap",
  "flate2",
+ "holo-agent",
  "holo-config",
  "holo-docker",
  "holo-http",

@@ -390,11 +390,11 @@ impl Backup<'_> {
             .iter()
             .map(|app| {
                 let mode = if live {
-                    "live"
+                    BackupMode::Live
                 } else {
                     mode_for(self.host, &app.source, snapshot.is_some())?
                 };
-                let source = snapshot.filter(|_| mode == "snapshot").map_or_else(
+                let source = snapshot.filter(|_| mode.is_snapshot()).map_or_else(
                     || app.source.clone(),
                     |snapshot| snapshot.app_source(&app.name),
                 );
@@ -534,20 +534,45 @@ impl Backup<'_> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BackupMode {
+    Snapshot,
+    Stopped,
+    Live,
+}
+
+impl BackupMode {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Snapshot => "snapshot",
+            Self::Stopped => "stopped",
+            Self::Live => "live",
+        }
+    }
+
+    const fn is_snapshot(self) -> bool {
+        matches!(self, Self::Snapshot)
+    }
+
+    const fn stops(self) -> bool {
+        matches!(self, Self::Stopped)
+    }
+}
+
 struct Job<'a> {
     app: &'a App,
-    mode: &'static str,
+    mode: BackupMode,
     source: PathBuf,
     total: Total,
 }
 
 impl Job<'_> {
     fn stops(&self) -> bool {
-        self.mode == "stopped"
+        self.mode.stops()
     }
 
     fn announce(&self) {
-        step!("archiving {} ({})", self.app.name, self.mode);
+        step!("archiving {} ({})", self.app.name, self.mode.as_str());
     }
 
     fn report(&self, archive: &Archive) {
@@ -565,7 +590,7 @@ impl Job<'_> {
             &self.source,
             &path,
             workers,
-            self.mode == "snapshot",
+            self.mode.is_snapshot(),
             self.total,
         ) {
             Ok(result) => {
@@ -585,24 +610,24 @@ impl Job<'_> {
             Kind::App,
             self.app.name.clone(),
             Some(self.app.stack.clone()),
-            self.mode,
+            self.mode.as_str(),
         );
         archive.rules.clone_from(&self.app.rules.exclude);
         archive
     }
 }
 
-fn mode_for(host: &Host, path: &Path, snapshot: bool) -> Result<&'static str> {
+fn mode_for(host: &Host, path: &Path, snapshot: bool) -> Result<BackupMode> {
     if snapshot {
         if !(host.has_app_root(path)? || host.has_mount_below(path)) {
-            return Ok("snapshot");
+            return Ok(BackupMode::Snapshot);
         }
         note!(
             "{} has its own subvolume or a mount in it; stopping the app",
             path.display()
         );
     }
-    Ok("stopped")
+    Ok(BackupMode::Stopped)
 }
 
 fn cpu_count() -> usize {
@@ -645,7 +670,7 @@ fn preview(
         .iter()
         .map(|app| {
             let mode = if live {
-                "live"
+                BackupMode::Live
             } else {
                 mode_for(host, &app.source, snapshot)?
             };
@@ -654,16 +679,16 @@ fn preview(
         .collect::<Result<Vec<_>>>()?;
     let containers = jobs
         .iter()
-        .any(|(_, mode)| *mode == "stopped")
+        .any(|(_, mode)| mode.stops())
         .then(|| Containers::read(config))
         .transpose()?;
     let mut warned = BTreeSet::new();
     for (app, mode) in jobs {
-        note!("{} ({mode}): {}", app.name, app.source.display());
+        note!("{} ({}): {}", app.name, mode.as_str(), app.source.display());
         for rule in &app.rules.exclude {
             detail!("exclude {} from {}", rule.pattern, rule.source);
         }
-        if let Some(containers) = containers.as_ref().filter(|_| mode == "stopped") {
+        if let Some(containers) = containers.as_ref().filter(|_| mode.stops()) {
             let selection = containers.for_backup(&app.source, host.data(), &mut warned)?;
             for target in selection.stop.iter().rev() {
                 detail!("stop container {}", target.name);

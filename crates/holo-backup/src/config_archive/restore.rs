@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, File, Metadata};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -9,152 +9,14 @@ use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
 use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
-use tar::{Builder, Header};
 use tempfile::{NamedTempFile, TempDir};
-use tracing::warn;
 
 use crate::extract::{self, Owner};
-use crate::manifest::{self, Archive, CONFIG_ARCHIVE, Kind, Manifest};
+use crate::manifest::{self, CONFIG_ARCHIVE, Kind, Manifest};
 use crate::signals::Interrupt;
 use crate::{helper, verify, walk};
 
-pub(crate) fn write(config: &Config, base: &Path) -> Result<Archive> {
-    let file = manifest::private_file(&base.join(CONFIG_ARCHIVE))?;
-    let mut encoder = zstd::Encoder::new(file, 3)?;
-    encoder.include_checksum(true)?;
-    let mut tar = Builder::new(encoder);
-    let mut info = Archive::new(Kind::Config, "holo".to_owned(), None, "live");
-    append_config(&mut tar, config.path(), "config/config.toml", &mut info)?;
-    append_config(&mut tar, config.env_path(), "config/env.toml", &mut info)?;
-    for (i, root) in config.stacks().values().enumerate() {
-        write_stack(
-            &mut tar,
-            &root.canonicalize()?,
-            Path::new("stacks").join(i.to_string()).as_path(),
-            &mut info,
-        )?;
-    }
-    let file = tar.into_inner()?.finish()?;
-    file.sync_all()?;
-    let (hash, size) =
-        helper::hash_copy(File::open(base.join(CONFIG_ARCHIVE))?, io::sink(), |_| {})?;
-    info.sha256 = Some(hash);
-    info.size = size;
-    Ok(info)
-}
-
-fn append_config(
-    tar: &mut Builder<impl Write>,
-    src: &Path,
-    dst: &str,
-    archive: &mut Archive,
-) -> Result<()> {
-    match File::open(src) {
-        Ok(file) => append_file(tar, file, Path::new(dst), archive),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err).with_context(|| format!("read {}", src.display())),
-    }
-}
-
-fn write_stack(
-    tar: &mut Builder<impl Write>,
-    root: &Path,
-    prefix: &Path,
-    info: &mut Archive,
-) -> Result<()> {
-    let walker = ignore::WalkBuilder::new(root)
-        .standard_filters(false)
-        .filter_entry(keep_stack_entry)
-        .sort_by_file_name(OsStr::cmp)
-        .build();
-    tar.follow_symlinks(false);
-    for item in walker {
-        match item {
-            Ok(entry) => {
-                let target = prefix.join(entry.path().strip_prefix(root)?);
-                write_stack_entry(tar, &entry, &target, info)?;
-            }
-            Err(err) => skip_walk_entry(&err, info)?,
-        }
-    }
-    Ok(())
-}
-
-fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
-    if entry.depth() != 1 || entry.file_type().is_some_and(|kind| kind.is_dir()) {
-        return true;
-    }
-    let name = entry.file_name();
-    !(holo_docker::is_generated_compose_file(name)
-        || holo_docker::is_legacy_generated_compose_file(name))
-}
-
-fn skip_walk_entry(err: &ignore::Error, info: &mut Archive) -> Result<()> {
-    if let ignore::Error::WithPath { path, err } = err
-        && err.is_io()
-    {
-        skipped(path, info);
-        return Ok(());
-    }
-    if let ignore::Error::WithDepth { err, .. } = err {
-        return skip_walk_entry(err, info);
-    }
-    anyhow::bail!("could not walk a registered stack: {err}");
-}
-
-fn write_stack_entry(
-    tar: &mut Builder<impl Write>,
-    entry: &ignore::DirEntry,
-    target: &Path,
-    info: &mut Archive,
-) -> Result<()> {
-    let src = entry.path();
-    let kind = entry.file_type().context("stack member type is missing")?;
-    if kind.is_file() {
-        match walk::open_file(src) {
-            Ok(file) => append_file(tar, file, target, info)?,
-            Err(_) => skipped(src, info),
-        }
-    } else if kind.is_dir() || kind.is_symlink() {
-        tar.append_path_with_name(src, target)?;
-        info.files += 1;
-    } else {
-        skipped(src, info);
-    }
-    Ok(())
-}
-
-fn skipped(path: &Path, info: &mut Archive) {
-    warn!(
-        "skip unreadable or unsupported stack member {}",
-        path.display()
-    );
-    // The manifest is TOML, which holds only UTF-8: a name that is not
-    // UTF-8 goes in with U+FFFD, as the warning shows it.
-    info.skipped
-        .push(PathBuf::from(path.to_string_lossy().into_owned()));
-    info.warnings += 1;
-}
-
-fn append_file(
-    tar: &mut Builder<impl Write>,
-    file: File,
-    target: &Path,
-    info: &mut Archive,
-) -> Result<()> {
-    let mut header = Header::new_gnu();
-    let meta = file.metadata()?;
-    header.set_metadata(&meta);
-    let mut padded = walk::Padded {
-        reader: file,
-        left: meta.len(),
-        read: 0,
-    };
-    tar.append_data(&mut header, target, &mut padded)?;
-    info.files += 1;
-    info.bytes_read += padded.read;
-    Ok(())
-}
+use super::keep_stack_entry;
 
 pub(crate) struct ConfigPlan {
     // Keeps the staged config and stack files alive until they are copied.
@@ -434,25 +296,20 @@ fn plan_preferences(
             current.source(key) == Some(holo_config::Source::Env)
                 && parsed.get(key) != current.get(key)
         });
-    let config = WritePlan::plan(
-        rewritten,
-        current.path().to_path_buf(),
-        input.overwrite || (identical_original && same_layout && owner_changed),
-        input.time,
-        identical_original && same_layout && !owner_changed,
-        &BTreeSet::new(),
-    )?;
+    let config = Planner {
+        overwrite: input.overwrite || (identical_original && same_layout && owner_changed),
+        time: input.time,
+        identical_original: identical_original && same_layout && !owner_changed,
+        skipped: &BTreeSet::new(),
+    }
+    .plan(rewritten, current.path().to_path_buf())?;
     let mut writes = vec![config];
     let env = input.temp.join("config/env.toml");
     if env.is_file() {
-        writes.push(WritePlan::plan(
-            env,
-            current.env_path().to_path_buf(),
-            input.overwrite,
-            input.time,
-            false,
-            &BTreeSet::new(),
-        )?);
+        writes.push(
+            Planner::new(input.time, input.overwrite)
+                .plan(env, current.env_path().to_path_buf())?,
+        );
     }
     Ok(writes)
 }
@@ -553,14 +410,13 @@ fn plan_stacks(
                     .map(Path::to_path_buf)
             })
             .collect();
-        let mut write = WritePlan::plan(
-            staged,
-            target.clone(),
-            input.overwrite,
-            input.time,
-            false,
-            &skipped,
-        )?;
+        let mut write = Planner {
+            overwrite: input.overwrite,
+            time: input.time,
+            identical_original: false,
+            skipped: &skipped,
+        }
+        .plan(staged, target.clone())?;
         write.modes = input
             .modes
             .iter()
@@ -629,40 +485,55 @@ pub(crate) fn protect_run(target: &Path, run: &Path) -> Result<()> {
     Ok(())
 }
 
-impl WritePlan {
-    fn plan(
-        source: PathBuf,
-        target: PathBuf,
-        overwrite: bool,
-        time: &str,
-        identical_original: bool,
-        skipped: &BTreeSet<PathBuf>,
-    ) -> Result<Self> {
+struct Planner<'a> {
+    overwrite: bool,
+    time: &'a str,
+    identical_original: bool,
+    skipped: &'a BTreeSet<PathBuf>,
+}
+
+impl<'a> Planner<'a> {
+    fn new(time: &'a str, overwrite: bool) -> Self {
+        static EMPTY: BTreeSet<PathBuf> = BTreeSet::new();
+        Self {
+            overwrite,
+            time,
+            identical_original: false,
+            skipped: &EMPTY,
+        }
+    }
+
+    fn plan(&self, source: PathBuf, target: PathBuf) -> Result<WritePlan> {
         let action = match fs::symlink_metadata(&target) {
-            Ok(meta) if identical_original || same_content(&source, &target, &meta, skipped)? => {
+            Ok(meta)
+                if self.identical_original
+                    || same_content(&source, &target, &meta, self.skipped)? =>
+            {
                 Action::Skip
             }
             Ok(_) => {
                 ensure!(
-                    overwrite,
+                    self.overwrite,
                     "{} differs; use --overwrite-config to keep it aside",
                     target.display()
                 );
-                let old = aside(&target, time)?;
+                let old = aside(&target, self.time)?;
                 ensure!(!old.try_exists()?, "{} already exists", old.display());
                 Action::Replace(old)
             }
             Err(err) if err.kind() == ErrorKind::NotFound => Action::Write,
             Err(err) => return Err(err).with_context(|| format!("inspect {}", target.display())),
         };
-        Ok(Self {
+        Ok(WritePlan {
             source,
             target,
             action,
             modes: BTreeMap::new(),
         })
     }
+}
 
+impl WritePlan {
     fn apply(&self, stage: &Stage) -> Result<()> {
         if let Action::Replace(old) = &self.action {
             rename(&self.target, old)?;
@@ -927,8 +798,10 @@ pub(crate) fn report_preferences(config: &Config) {
 
 #[cfg(test)]
 mod tests {
+    use tar::{Builder, EntryType, Header};
+
+    use super::super::write;
     use super::*;
-    use tar::EntryType;
 
     #[test]
     fn generated_names_are_excluded_only_for_non_directories_in_the_stack_root() {

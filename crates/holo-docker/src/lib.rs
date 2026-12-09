@@ -12,6 +12,7 @@ mod address;
 mod checkout;
 mod cleanup;
 mod compose;
+mod controllers;
 mod conventions;
 mod deploy;
 mod dns;
@@ -21,7 +22,6 @@ mod exec;
 mod files;
 mod ghcr;
 mod git;
-pub mod guidance;
 mod images;
 mod infra;
 mod ingress;
@@ -54,7 +54,7 @@ use tracing::{debug, warn};
 pub use crate::compose::{is_generated_compose_file, is_legacy_generated_compose_file};
 pub use crate::interrupt::Interrupted;
 pub use crate::stack::is_dns_label;
-pub use crate::stacks::{StackArgs, run_stack, write_stacks};
+pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 
 use crate::address::Address;
@@ -279,7 +279,7 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
             cleanup::remove_unused(config, root, interrupt)
         })
     })?;
-    guidance::offer(config, &acted_on);
+    holo_agent::guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);
     Ok(())
 }

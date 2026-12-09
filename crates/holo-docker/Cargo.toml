@@ -18,6 +18,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 dotenvy.workspace = true
+holo-agent.workspace = true
 holo-cloudflare.workspace = true
 holo-config.workspace = true
 holo-log.workspace = true

@@ -31,7 +31,15 @@ pub(crate) fn read(
     let mounts = mount_points(&read_mountinfo()?);
     std::thread::scope(|scope| {
         let (send, recv) = sync_channel(SLOTS.saturating_sub(workers));
-        let thread = scope.spawn(move || walk(source, workers, snapshot, exclude, &mounts, &send));
+        let walker = Walker {
+            source,
+            snapshot,
+            exclude,
+            mounts: &mounts,
+            send,
+            vanished: AtomicU64::new(0),
+        };
+        let thread = scope.spawn(move || walker.run(workers));
         consume(recv)?;
         thread
             .join()
@@ -39,34 +47,80 @@ pub(crate) fn read(
     })
 }
 
-fn walk(
-    source: &Path,
-    workers: usize,
+struct Walker<'a> {
+    source: &'a Path,
     snapshot: bool,
-    exclude: &Gitignore,
-    mounts: &HashSet<PathBuf>,
-    send: &SyncSender<Result<Entry>>,
-) -> u64 {
-    let vanished = AtomicU64::new(0);
-    WalkBuilder::new(source)
-        .standard_filters(false)
-        .threads(workers)
-        .build_parallel()
-        .run(|| {
-            Box::new(|item| match item {
-                Ok(entry) => visit(entry, source, snapshot, exclude, mounts, send, &vanished),
-                Err(err) if removed_from_walk(&err) => {
-                    warn!("entry removed while read: {err}");
-                    vanished.fetch_add(1, Ordering::Relaxed);
-                    WalkState::Continue
-                }
-                Err(err) => {
-                    let _ = send.send(Err(err.into()));
-                    WalkState::Quit
-                }
-            })
-        });
-    vanished.into_inner()
+    exclude: &'a Gitignore,
+    mounts: &'a HashSet<PathBuf>,
+    send: SyncSender<Result<Entry>>,
+    vanished: AtomicU64,
+}
+
+impl Walker<'_> {
+    fn run(self, workers: usize) -> u64 {
+        WalkBuilder::new(self.source)
+            .standard_filters(false)
+            .threads(workers)
+            .build_parallel()
+            .run(|| {
+                Box::new(|item| match item {
+                    Ok(entry) => self.visit(entry),
+                    Err(err) if removed_from_walk(&err) => {
+                        warn!("entry removed while read: {err}");
+                        self.vanished.fetch_add(1, Ordering::Relaxed);
+                        WalkState::Continue
+                    }
+                    Err(err) => {
+                        let _ = self.send.send(Err(err.into()));
+                        WalkState::Quit
+                    }
+                })
+            });
+        self.vanished.into_inner()
+    }
+
+    fn visit(&self, entry: DirEntry) -> WalkState {
+        if entry.depth() == 0 {
+            return WalkState::Continue;
+        }
+        let mounted = self.mounts.contains(entry.path());
+        let relative = entry
+            .path()
+            .strip_prefix(self.source)
+            .unwrap_or(entry.path());
+        let is_dir = entry.file_type().is_some_and(|ty| ty.is_dir());
+        let ignored = self.exclude.matched(relative, is_dir).is_ignore();
+        if ignored && !is_dir && !mounted {
+            return WalkState::Skip;
+        }
+        let path = entry.into_path();
+        let flags = EntryFlags {
+            snapshot: self.snapshot,
+            mounted,
+            ignored,
+        };
+        let result = record(&path, flags);
+        if result.as_ref().is_err_and(not_found) {
+            warn!("{} removed while read", path.display());
+            self.vanished.fetch_add(1, Ordering::Relaxed);
+            return WalkState::Skip;
+        }
+        let failed = result.is_err();
+        if self.send.send(result).is_err() || failed {
+            WalkState::Quit
+        } else if ignored || mounted {
+            WalkState::Skip
+        } else {
+            WalkState::Continue
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EntryFlags {
+    snapshot: bool,
+    mounted: bool,
+    ignored: bool,
 }
 
 fn removed_from_walk(err: &ignore::Error) -> bool {
@@ -88,51 +142,15 @@ pub(crate) fn not_found(err: &anyhow::Error) -> bool {
         || err.downcast_ref::<rustix::io::Errno>() == Some(&rustix::io::Errno::NOENT)
 }
 
-fn visit(
-    entry: DirEntry,
-    source: &Path,
-    snapshot: bool,
-    exclude: &Gitignore,
-    mounts: &HashSet<PathBuf>,
-    send: &SyncSender<Result<Entry>>,
-    vanished: &AtomicU64,
-) -> WalkState {
-    if entry.depth() == 0 {
-        return WalkState::Continue;
-    }
-    let mounted = mounts.contains(entry.path());
-    let relative = entry.path().strip_prefix(source).unwrap_or(entry.path());
-    let is_dir = entry.file_type().is_some_and(|ty| ty.is_dir());
-    let ignored = exclude.matched(relative, is_dir).is_ignore();
-    if ignored && !is_dir && !mounted {
-        return WalkState::Skip;
-    }
-    let path = entry.into_path();
-    let result = record(&path, snapshot, mounted, ignored);
-    if result.as_ref().is_err_and(not_found) {
-        warn!("{} removed while read", path.display());
-        vanished.fetch_add(1, Ordering::Relaxed);
-        return WalkState::Skip;
-    }
-    let failed = result.is_err();
-    if send.send(result).is_err() || failed {
-        WalkState::Quit
-    } else if ignored || mounted {
-        WalkState::Skip
-    } else {
-        WalkState::Continue
-    }
-}
-
-fn record(path: &Path, snapshot: bool, mounted: bool, ignored: bool) -> Result<Entry> {
+fn record(path: &Path, flags: EntryFlags) -> Result<Entry> {
     let mut meta =
         fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
     // Inode 2 marks a subvolume placeholder only in a btrfs snapshot.
     // Check only folders whose contents we expect to read.
-    if snapshot && !mounted && !ignored {
+    if flags.snapshot && !flags.mounted && !flags.ignored {
         check_inode(path, meta.is_dir(), entry_inode(path, &meta))?;
     }
-    let contents = if !mounted && should_buffer(&meta) {
+    let contents = if !flags.mounted && should_buffer(&meta) {
         let file = open_file(path)?;
         meta = file.metadata()?;
         ensure!(
@@ -152,7 +170,7 @@ fn record(path: &Path, snapshot: bool, mounted: bool, ignored: bool) -> Result<E
         path: path.to_path_buf(),
         meta,
         contents,
-        mounted,
+        mounted: flags.mounted,
     })
 }
 

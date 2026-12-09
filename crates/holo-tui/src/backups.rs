@@ -5,7 +5,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
-use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun, remote_runs};
+use holo_backup::overview::{
+    LocalRun, LocalRunState, RemoteList, RemoteRun, has_partial_copy, remote_runs,
+};
 use holo_config::Config;
 use ratatui::widgets::TableState;
 use tracing::subscriber::{NoSubscriber, set_default};
@@ -257,14 +259,6 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
             });
     }
     rows.into_values().rev().collect()
-}
-
-/// Whether `backup_dir` holds `<name>.partial`, which `holo backup download`
-/// refuses to replace.
-fn has_partial_copy(local: &[LocalRun], name: &str) -> bool {
-    local
-        .iter()
-        .any(|run| run.name.strip_suffix(".partial") == Some(name))
 }
 
 #[cfg(test)]

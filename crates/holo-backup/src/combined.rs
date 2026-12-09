@@ -75,8 +75,8 @@ fn join(
 ) -> BTreeMap<String, Entry> {
     let mut runs = BTreeMap::new();
     for run in local {
-        let key = run.name.strip_suffix(".partial").unwrap_or(&run.name);
-        runs.insert(key.to_owned(), Entry::Local(run, None));
+        let key = run.base_name().to_owned();
+        runs.insert(key, Entry::Local(run, None));
     }
     for run in remote {
         match runs.get_mut(&run.name) {

@@ -18,6 +18,7 @@ workspace = true
 anyhow.workspace = true
 clap.workspace = true
 flate2.workspace = true
+holo-agent.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-http.workspace = true

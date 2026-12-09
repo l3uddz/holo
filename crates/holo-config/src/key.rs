@@ -197,40 +197,17 @@ impl Key {
         match self {
             Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
             Self::BackupRemote => check_backup_remote(value)?,
-            Self::BackupKeepLocal | Self::BackupKeepRemote => ensure!(
-                value.bytes().all(|byte| byte.is_ascii_digit())
-                    && value
-                        .parse::<u16>()
-                        .is_ok_and(|count| (1..=1000).contains(&count)),
-                "{name} must be a number from 1 to 1000"
-            ),
+            Self::BackupKeepLocal | Self::BackupKeepRemote => check_backup_keep(name, value)?,
             Self::BackupMinFree => ensure!(
                 parse_size(value).is_some(),
                 "{name} must be a whole number of bytes or a whole number with K, M, G or T \
                  (optionally followed by iB), within the 64-bit byte range"
             ),
             Self::BackupNotify => ensure!(value == "pushover", "{name} only supports pushover"),
-            Self::AutohealLabel => {
-                ensure!(
-                    is_simple_name(value),
-                    "{name} must start with a letter or digit and contain only letters, \
-                     digits, '_', '.' and '-'"
-                );
-                // autoheal reads `all` as "watch every container".
-                ensure!(
-                    value != "all",
-                    "{name} cannot be `all`, which autoheal reads as every container"
-                );
-                ensure!(
-                    !value.starts_with("holo."),
-                    "{name} cannot start with holo., which holo uses for its own labels"
-                );
+            Self::AutohealLabel => check_autoheal_label(name, value)?,
+            Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => {
+                check_simple_name(name, value)?;
             }
-            Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => ensure!(
-                is_simple_name(value),
-                "{name} must start with a letter or digit and contain only letters, digits, \
-                 '_', '.' and '-'"
-            ),
             Self::PublicIp | Self::LanIp => {
                 ensure!(
                     value.parse::<IpAddr>().is_ok(),
@@ -238,25 +215,14 @@ impl Key {
                 );
             }
             Self::PublicDomain => {
-                ensure!(
-                    is_dns_name(value),
-                    "{name} must contain only letters, digits, '-' and '.'"
-                );
+                check_dns_name(name, value)?;
                 ensure!(
                     !value.bytes().any(|byte| byte.is_ascii_uppercase()),
                     "{name} must be in lower case"
                 );
             }
-            Self::Hostname => ensure!(
-                is_dns_name(value),
-                "{name} must contain only letters, digits, '-' and '.'"
-            ),
-            Self::Uid | Self::Gid | Self::DockerGid => ensure!(
-                value.bytes().all(|byte| byte.is_ascii_digit())
-                    && value.parse::<u32>().is_ok_and(|id| id != u32::MAX),
-                "{name} must be a number from 0 to {} written with digits 0 to 9 only",
-                u32::MAX - 1
-            ),
+            Self::Hostname => check_dns_name(name, value)?,
+            Self::Uid | Self::Gid | Self::DockerGid => check_id(name, value)?,
             Self::Timezone
             | Self::User
             | Self::DockflarePublicGroup
@@ -264,6 +230,58 @@ impl Key {
         }
         Ok(())
     }
+}
+
+fn check_backup_keep(name: &str, value: &str) -> Result<()> {
+    ensure!(
+        value.bytes().all(|byte| byte.is_ascii_digit())
+            && value
+                .parse::<u16>()
+                .is_ok_and(|count| (1..=1000).contains(&count)),
+        "{name} must be a number from 1 to 1000"
+    );
+    Ok(())
+}
+
+fn check_autoheal_label(name: &str, value: &str) -> Result<()> {
+    check_simple_name(name, value)?;
+    // autoheal reads `all` as "watch every container".
+    ensure!(
+        value != "all",
+        "{name} cannot be `all`, which autoheal reads as every container"
+    );
+    ensure!(
+        !value.starts_with("holo."),
+        "{name} cannot start with holo., which holo uses for its own labels"
+    );
+    Ok(())
+}
+
+fn check_simple_name(name: &str, value: &str) -> Result<()> {
+    ensure!(
+        is_simple_name(value),
+        "{name} must start with a letter or digit and contain only letters, \
+         digits, '_', '.' and '-'"
+    );
+    Ok(())
+}
+
+fn check_dns_name(name: &str, value: &str) -> Result<()> {
+    ensure!(
+        is_dns_name(value),
+        "{name} must contain only letters, digits, '-' and '.'"
+    );
+    Ok(())
+}
+
+fn check_id(name: &str, value: &str) -> Result<()> {
+    ensure!(
+        value.bytes().all(|byte| byte.is_ascii_digit())
+            && value.parse::<u32>().is_ok_and(|id| id != u32::MAX),
+        "{name} must be a number from 0 to {} written with digits 0 to 9 only",
+        u32::MAX - 1
+    );
+    Ok(())
 }
 
 pub(crate) fn parse_size(size: &str) -> Option<u64> {
