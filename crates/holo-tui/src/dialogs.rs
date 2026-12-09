@@ -156,11 +156,11 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
             "Enter / Right-click a row   Open its action menu",
             "Copy text    Shift-drag (Option-drag on some Macs)",
             "Home/g, End/G    First/last row (End follows output)",
-            "PgUp/PgDn Scroll output  r Refresh  : Commands  ? Help",
+            "PgUp/PgDn Output / Filter r Refresh : Commands ? Help",
             "Space   holo docker enable/disable <stack>/<service>",
             "c holo docker config <stack>   v holo update --check",
             "u/d     holo docker up/down <stack> (confirm)",
-            "In Backups, c Create  u Upload  v Verify  d Download",
+            "Backups: c Create u Upload i Show v Verify d Get x Rm",
             "y Confirm    n/Esc Cancel    Enter No change",
             "Esc/Ctrl-C   Close a dialog    q   Quit when idle",
             "On the main screen, Ctrl-C interrupts or quits when idle",
@@ -310,7 +310,12 @@ fn field_line(field: &Field) -> Line<'static> {
     Line::from(vec![Span::raw(field_label(field)), value])
 }
 
-fn input_line(label: &str, text: &str, default: &str, width: u16) -> (Line<'static>, u16) {
+pub(crate) fn input_line(
+    label: &str,
+    text: &str,
+    default: &str,
+    width: u16,
+) -> (Line<'static>, u16) {
     // Leave at least two cells for a wide character and one for the cursor.
     let label = Span::raw(fit_cell(label, width.saturating_sub(3)));
     let label_width = u16::try_from(label.width()).unwrap_or(u16::MAX);

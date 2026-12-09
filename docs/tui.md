@@ -101,16 +101,21 @@ means that the run is in `backup_dir` and has an uploaded copy.
 | --- | --- |
 | `c` | Create a backup with `holo backup create` |
 | `u` | Upload missing runs and apply keep limits with `holo backup upload` |
+| `i` | Show manifest details of the selected finished local run in the Output pane |
 | `v` | Check the selected finished local run in the Output pane |
 | `d` | Download the selected uploaded run when it is only on the remote |
+| `x` | Remove the selected local run from `backup_dir` with `holo backup rm` |
+| `/` | Filter backup runs by name, state, or location |
 | Enter | Open the action menu for the selected run |
 | `r` | Read the local runs, the remote list, and the schedule again |
 
-`c` and `u` work from either pane. To use `v`, `d`, or Enter, focus the
-Backups pane. The menu offers Verify, Restore dry run, and Restore for a
-finished local run. It offers Download for an uploaded run that is only
-on the remote. More commands… opens the command list. Create, Upload,
-and Restore ask for confirmation. See [Backup and restore](backup.md).
+`c` and `u` work from either pane. To use `i`, `v`, `d`, `x`, `/`, or Enter,
+focus the Backups pane. The menu offers Details, Verify, Restore dry run,
+Restore, and Remove local for a finished local run. It offers Remove local for
+an incomplete or unreadable local run, and Download for an uploaded run that is
+only on the remote. More commands… opens the command list. Create, Upload,
+Restore, and Remove local ask for confirmation. See
+[Backup and restore](backup.md).
 
 While the view is open, holo reads the local runs and the schedule every
 three seconds. When you open the view, holo lists the remote if the last
@@ -135,6 +140,7 @@ close help. For the backup actions, see [Backups view](#backups-view).
 | PgUp, PgDn | Scroll the Output pane, from any pane |
 | `b` | Switch between the stacks and backups views |
 | `r` | Refresh now |
+| `/` | Filter the focused Stacks, services, or Backups pane |
 | Enter | Open the action menu for the selected stack, service, or run |
 | Space | Turn the selected service on or off |
 | `c` | Check the selected stack: `holo docker config <stack>` |
@@ -154,6 +160,13 @@ commands, it changes no container. Press `u` to apply the change.
 
 `c`, `u`, and `d` act on the stack that is selected in the Stacks pane. They
 work while the Stacks pane or the services pane has the focus.
+
+Press `/` in the Stacks, services, or Backups pane to filter its rows by
+case-insensitive text. While you type, `q` enters the letter `q`, Ctrl-U
+clears the text, and ↑ or ↓ moves the selection. Press Enter to keep the
+filter and use the normal keys on the matching rows. Press Esc to clear the
+filter and keep the selected row. Switching views with `b` clears the filter,
+and selecting another stack clears a services filter.
 
 ## Use the mouse
 

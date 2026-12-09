@@ -66,13 +66,37 @@ impl Backups {
         }
     }
 
-    pub(crate) fn refresh(&mut self, facts: BackupFacts) {
+    pub(crate) fn refresh(&mut self, facts: BackupFacts, filter: Option<&str>) {
         self.facts = Some(facts);
-        self.rebuild_rows();
+        self.rebuild_rows(filter);
     }
 
-    pub(crate) fn selected(&self) -> Option<&RunRow> {
-        self.rows.get(self.selection.selected()?)
+    pub(crate) fn visible_rows<'a>(&'a self, filter: Option<&str>) -> Vec<&'a RunRow> {
+        let Some(query) = filter.filter(|query| !query.is_empty()) else {
+            return self.rows.iter().collect();
+        };
+        let needle = query.to_lowercase();
+        self.rows
+            .iter()
+            .filter(|row| row.matches_lower(&needle))
+            .collect()
+    }
+
+    pub(crate) fn selected_with(&self, filter: Option<&str>) -> Option<&RunRow> {
+        let index = self.selection.selected()?;
+        self.visible_rows(filter).get(index).copied()
+    }
+
+    pub(crate) fn reselect_for_filter(
+        &mut self,
+        previous_name: Option<&str>,
+        filter: Option<&str>,
+    ) {
+        let visible = self.visible_rows(filter);
+        let next = previous_name
+            .and_then(|name| visible.iter().position(|row| row.name == name))
+            .or_else(|| clamp(self.selection.selected(), visible.len()));
+        self.selection.select(next);
     }
 
     /// A command may have changed the remote. List it now while the view
@@ -114,9 +138,10 @@ impl Backups {
             });
         match started {
             Ok(_) => self.remote_job = Some(receive),
-            Err(err) => self.finish_remote(RemoteReport::new(Err(format!(
-                "start the remote listing: {err}"
-            )))),
+            Err(err) => self.finish_remote(
+                RemoteReport::new(Err(format!("start the remote listing: {err}"))),
+                None,
+            ),
         }
     }
 
@@ -124,7 +149,7 @@ impl Backups {
         self.remote_job.is_some()
     }
 
-    pub(crate) fn poll_remote(&mut self) {
+    pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>) {
         let Some(receive) = &self.remote_job else {
             return;
         };
@@ -135,23 +160,20 @@ impl Backups {
                 RemoteReport::new(Err("remote listing stopped".into()))
             }
         };
-        self.finish_remote(report);
+        self.finish_remote(report, filter);
     }
 
-    fn finish_remote(&mut self, report: RemoteReport) {
+    fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>) {
         self.remote_job = None;
         self.last_remote = Some(report);
-        self.rebuild_rows();
+        self.rebuild_rows(filter);
         if std::mem::take(&mut self.rerun) {
             self.request_remote();
         }
     }
 
-    fn rebuild_rows(&mut self) {
-        let selected = self.selection.selected();
-        let name = selected
-            .and_then(|index| self.rows.get(index))
-            .map(|row| &row.name);
+    fn rebuild_rows(&mut self, filter: Option<&str>) {
+        let name = self.selected_with(filter).map(|row| row.name.clone());
         let local = self
             .facts
             .as_ref()
@@ -161,11 +183,8 @@ impl Backups {
             .as_ref()
             .and_then(|last| last.list.as_ref().ok()?.as_ref())
             .map_or(&[][..], |list| list.runs.as_slice());
-        let rows = merge(local, remote);
-        let next = name.and_then(|name| rows.iter().position(|row| &row.name == name));
-        self.selection
-            .select(next.or_else(|| clamp(selected, rows.len())));
-        self.rows = rows;
+        self.rows = merge(local, remote);
+        self.reselect_for_filter(name.as_deref(), filter);
     }
 }
 
@@ -176,10 +195,17 @@ pub(crate) struct RunRow {
     pub(crate) bytes: u64,
     pub(crate) place: RunPlace,
     pub(crate) read_local: Result<(), &'static str>,
+    pub(crate) remove_local: Result<(), &'static str>,
     pub(crate) download: Result<(), &'static str>,
 }
 
 impl RunRow {
+    fn matches_lower(&self, needle: &str) -> bool {
+        self.name.to_lowercase().contains(needle)
+            || self.state.to_lowercase().contains(needle)
+            || self.place.label().contains(needle)
+    }
+
     fn local(run: &LocalRun) -> Self {
         Self {
             name: run.name.clone(),
@@ -192,21 +218,24 @@ impl RunRow {
                 LocalRunState::Incomplete => Err("This run is incomplete."),
                 LocalRunState::Unreadable(_) => Err("This run cannot be read."),
             },
+            remove_local: Ok(()),
             download: Err("This run is already in backup_dir."),
         }
     }
 
     fn remote(run: &RemoteRun, local_listed: bool) -> Self {
-        let (read_local, download) = if local_listed {
+        let (read_local, remove_local, download) = if local_listed {
+            let not_local = Err("This run is not in backup_dir.");
             (
-                Err("This run is not in backup_dir."),
+                not_local,
+                not_local,
                 run.uploaded
                     .then_some(())
                     .ok_or("This run is not uploaded."),
             )
         } else {
             let unavailable = Err("Cannot check backup_dir. Press r to refresh.");
-            (unavailable, unavailable)
+            (unavailable, unavailable, unavailable)
         };
         Self {
             name: run.name.clone(),
@@ -215,6 +244,7 @@ impl RunRow {
             bytes: run.bytes,
             place: RunPlace::Remote,
             read_local,
+            remove_local,
             download,
         }
     }
@@ -270,7 +300,7 @@ impl Backups {
             .unwrap()
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
-        self.finish_remote(report);
+        self.finish_remote(report, None);
     }
 }
 

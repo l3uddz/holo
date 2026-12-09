@@ -72,7 +72,7 @@ fn interact(
         for view in refresh.views.try_iter() {
             app.apply_refresh(view);
         }
-        app.backups.poll_remote();
+        app.poll_remote();
         poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
