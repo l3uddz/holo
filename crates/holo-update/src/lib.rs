@@ -69,7 +69,11 @@ enum PluginCommand {
         repo: String,
     },
     /// List the installed plugins
-    Ls,
+    Ls {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove an installed plugin
     Rm {
         /// Plugin name
@@ -92,7 +96,7 @@ pub fn run_plugin(
 ) -> Result<()> {
     match &args.command {
         PluginCommand::Add { name, repo } => plugin_cli::add(config, version, builtins, name, repo),
-        PluginCommand::Ls => plugin_cli::ls(),
+        PluginCommand::Ls { json } => plugin_cli::ls(*json),
         PluginCommand::Rm { name } => plugin_cli::rm(config, name),
     }
 }

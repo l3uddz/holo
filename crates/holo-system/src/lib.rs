@@ -23,7 +23,11 @@ enum SystemCommand {
     /// Check the btrfs filesystem that holds `data_dir`
     Btrfs(BtrfsArgs),
     /// Run read-only diagnostic checks of the host environment
-    Doctor,
+    Doctor {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Args)]
@@ -35,7 +39,11 @@ struct BtrfsArgs {
 #[derive(Debug, Subcommand)]
 enum BtrfsCommand {
     /// Show how the filesystem uses its space, and whether a balance would help
-    Status,
+    Status {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Runs `holo system`.
@@ -46,11 +54,11 @@ enum BtrfsCommand {
 pub fn run(args: &SystemArgs, config: &Config) -> Result<ExitCode> {
     match &args.command {
         SystemCommand::Btrfs(btrfs) => match btrfs.command {
-            BtrfsCommand::Status => {
-                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock())?;
+            BtrfsCommand::Status { json } => {
+                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock(), json)?;
                 Ok(ExitCode::SUCCESS)
             }
         },
-        SystemCommand::Doctor => doctor::run(config, &mut std::io::stdout().lock()),
+        SystemCommand::Doctor { json } => doctor::run(config, &mut std::io::stdout().lock(), *json),
     }
 }
