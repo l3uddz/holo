@@ -1,6 +1,7 @@
 //! Directory-relative file operations that never follow symbolic links and
 //! preserve owner, mode, and POSIX access ACLs on replacement.
 
+use std::fmt;
 use std::fs::{File, Permissions};
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
@@ -59,7 +60,7 @@ pub enum Entry {
 
 /// One version of a regular file: what holo read or wrote, so a later
 /// write can tell whether the file changed meanwhile.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Version {
     /// The file's contents.
     pub bytes: Vec<u8>,
@@ -68,6 +69,18 @@ pub struct Version {
     mode: u32,
     /// The access ACL, if the file has one.
     acl: Option<Vec<u8>>,
+}
+
+impl fmt::Debug for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Version")
+            .field("bytes_len", &self.bytes.len())
+            .field("id", &self.id)
+            .field("owner", &self.owner)
+            .field("mode", &self.mode)
+            .field("has_acl", &self.acl.is_some())
+            .finish()
+    }
 }
 
 /// A file that holo put in place. `unsynced` holds the error when its
@@ -132,9 +145,10 @@ impl Dir {
     ///
     /// # Errors
     ///
-    /// Fails when opening `name` fails for a reason other than `ENOENT` or
-    /// `ELOOP`.
+    /// Fails when `name` is not a single file name or when opening `name` fails
+    /// for a reason other than `ENOENT` or `ELOOP`.
     pub fn entry(&self, name: &str) -> Result<Entry> {
+        check_entry_name(name)?;
         match sys::openat(&self.fd, name, READ_FLAGS, Mode::empty()) {
             Ok(fd) => Ok(Entry::File(File::from(fd))),
             Err(Errno::NOENT) => Ok(Entry::Missing),
@@ -197,6 +211,7 @@ impl Dir {
     /// Fails when `contents` exceeds [`FILE_LIMIT`], the staged write or
     /// attribute copy fails, or `name` changed while this command ran.
     pub fn replace(&self, name: &str, old: &Version, contents: &[u8]) -> Result<Published> {
+        check_entry_name(name)?;
         self.check_size(name, contents)?;
         let mut staged = Staged::create(self, name, 0o600)?;
         staged.write(contents)?;
@@ -218,6 +233,7 @@ impl Dir {
     /// Fails when `contents` exceeds [`FILE_LIMIT`], the file already exists,
     /// or the write fails.
     pub fn create(&self, name: &str, contents: &[u8]) -> Result<Published> {
+        check_entry_name(name)?;
         self.check_size(name, contents)?;
         let mut staged = Staged::create(self, name, 0o666)?;
         staged.write(contents)?;
@@ -232,6 +248,7 @@ impl Dir {
     /// Fails when `old.bytes` exceeds [`FILE_LIMIT`], `name` already exists,
     /// or attribute restoration or writing fails.
     pub fn recreate(&self, name: &str, old: &Version) -> Result<Published> {
+        check_entry_name(name)?;
         self.check_size(name, &old.bytes)?;
         let mut staged = Staged::create(self, name, 0o600)?;
         staged.write(&old.bytes)?;
@@ -258,6 +275,7 @@ impl Dir {
     ///
     /// Fails when `name` cannot be removed or changed before removal.
     pub fn remove(&self, name: &str, version: &Version) -> Result<()> {
+        check_entry_name(name)?;
         let path = self.path(name);
         let aside = Staged::name(name, "removed", 0);
         sys::renameat(&self.fd, name, &self.fd, aside.as_str())
@@ -293,7 +311,21 @@ impl Dir {
         );
         Ok(())
     }
+}
 
+fn check_entry_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name != "."
+            && name != ".."
+            && !name.contains('/')
+            && !name.contains('\0'),
+        "directory entry name `{name}` must be a single file name"
+    );
+    Ok(())
+}
+
+impl Dir {
     fn changed(&self, name: &str) -> String {
         format!(
             "{} changed while this command ran; run the command again",
@@ -463,7 +495,7 @@ struct Staged<'a> {
 }
 
 impl<'a> Staged<'a> {
-    fn name(name: &str, nanos: impl std::fmt::Display, attempt: u32) -> String {
+    fn name(name: &str, nanos: impl fmt::Display, attempt: u32) -> String {
         format!(".{name}.holo-{}-{nanos}-{attempt}", std::process::id())
     }
 
@@ -781,5 +813,39 @@ mod tests {
         let root = tmp.path().join("registered");
         symlink(tmp.path().join("stack"), &root).unwrap();
         assert!(Dir::open(&root.join("web")).unwrap().is_some());
+    }
+
+    #[test]
+    fn version_debug_omits_contents() {
+        let (_tmp, _path, dir) = service();
+        let published = dir
+            .create("secret.yml", b"TOKEN=super-secret-value\n")
+            .unwrap();
+        let debug_out = format!("{published:?}");
+        assert!(!debug_out.contains("super-secret-value"), "{debug_out}");
+        assert!(!debug_out.contains("TOKEN"), "{debug_out}");
+    }
+
+    #[test]
+    fn dir_rejects_nested_and_invalid_names() {
+        let (_tmp, _path, dir) = service();
+        let version = dir.create("ok.yml", b"ok\n").unwrap().version;
+        for bad in ["", ".", "..", "sub/file", "../escape", "a\0b"] {
+            assert!(dir.entry(bad).is_err(), "entry accepted {bad:?}");
+            assert!(dir.read(bad).is_err(), "read accepted {bad:?}");
+            assert!(dir.create(bad, b"x").is_err(), "create accepted {bad:?}");
+            assert!(
+                dir.replace(bad, &version, b"x").is_err(),
+                "replace accepted {bad:?}"
+            );
+            assert!(
+                dir.recreate(bad, &version).is_err(),
+                "recreate accepted {bad:?}"
+            );
+            assert!(
+                dir.remove(bad, &version).is_err(),
+                "remove accepted {bad:?}"
+            );
+        }
     }
 }

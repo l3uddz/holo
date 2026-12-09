@@ -8,7 +8,8 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
+use signal_hook::consts::FORBIDDEN;
 use signal_hook::flag;
 
 struct Entry {
@@ -38,6 +39,12 @@ impl ConditionalDefaults {
     ///
     /// Fails when `signal-hook` cannot register a signal handler.
     pub fn register(signals: &[i32], context: &'static str) -> Result<Self> {
+        for &signal in signals {
+            ensure!(
+                !FORBIDDEN.contains(&signal),
+                "{context}: signal {signal} cannot be handled"
+            );
+        }
         let mut unique = Vec::with_capacity(signals.len());
         let mut registry = lock_registry();
         for &signal in signals {
@@ -138,5 +145,13 @@ mod tests {
 
         outer.restore();
         assert!(is_default_enabled(SIGUSR2));
+    }
+
+    #[test]
+    fn rejects_forbidden_signals_without_panicking() {
+        let err = ConditionalDefaults::register(&[signal_hook::consts::SIGILL], "register")
+            .err()
+            .expect("SIGILL must fail");
+        assert!(err.to_string().contains("cannot be handled"), "{err}");
     }
 }

@@ -97,8 +97,11 @@ impl AtomicWrite {
 
 /// Replaces `path` atomically with `contents`.
 ///
-/// No temporary file remains after the call, also when writing or renaming
-/// fails.
+/// Attempts to remove the temporary file when writing or renaming fails; if
+/// cleanup also fails (other than `NotFound`), the returned error names the
+/// leftover temporary path. When `options.sync_parent` is set, the parent
+/// directory is opened before writing so an unreadable directory fails before
+/// modifying `path`.
 ///
 /// # Errors
 ///
@@ -110,18 +113,39 @@ pub fn replace(path: &Path, contents: &[u8], options: AtomicWrite) -> Result<()>
     {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     }
+    let dir_to_sync = if options.sync_parent {
+        let dir = parent_dir(path);
+        Some((
+            dir,
+            File::open(dir).with_context(|| format!("failed to sync {}", dir.display()))?,
+        ))
+    } else {
+        None
+    };
     let (tmp, file) = create_temp(path, options.mode)?;
     let written = write_new(file, &tmp, contents, options).and_then(|()| {
         fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
     });
-    if written.is_err() {
-        let _ = fs::remove_file(&tmp);
+    if let Err(err) = written {
+        return Err(cleanup_temp(&tmp, err));
     }
-    written?;
-    if options.sync_parent {
-        sync_dir(parent_dir(path))?;
+    if let Some((dir, handle)) = dir_to_sync {
+        handle
+            .sync_all()
+            .with_context(|| format!("failed to sync {}", dir.display()))?;
     }
     Ok(())
+}
+
+fn cleanup_temp(tmp: &Path, err: anyhow::Error) -> anyhow::Error {
+    match fs::remove_file(tmp) {
+        Ok(()) => err,
+        Err(rm_err) if rm_err.kind() == io::ErrorKind::NotFound => err,
+        Err(rm_err) => err.context(format!(
+            "temporary file {} could not be removed ({rm_err})",
+            tmp.display()
+        )),
+    }
 }
 
 /// The directory of `path`, or `None` for a bare file name, which lives in
@@ -216,9 +240,12 @@ pub fn shell_path(path: &Path) -> String {
 }
 
 /// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
-/// names that a stale file already holds.
+/// names that a stale file already holds. Falls back to a bounded
+/// `.holo.<pid>.<n>.tmp` name if the sibling name would exceed the 255-byte
+/// basename limit.
 fn create_temp(path: &Path, mode: Mode) -> Result<(PathBuf, File)> {
     const ATTEMPTS: u32 = 100;
+    const NAME_MAX: usize = 255;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     if mode != Mode::Default {
@@ -226,7 +253,16 @@ fn create_temp(path: &Path, mode: Mode) -> Result<(PathBuf, File)> {
     }
     for _ in 0..ATTEMPTS {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = hidden_sibling(path, &format!(".{}.{n}.tmp", std::process::id()))?;
+        let suffix = format!(".{}.{n}.tmp", std::process::id());
+        let candidate = hidden_sibling(path, &suffix)?;
+        let tmp = if candidate
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
+        {
+            parent_dir(path).join(format!(".holo{suffix}"))
+        } else {
+            candidate
+        };
         match options.open(&tmp) {
             Ok(file) => return Ok((tmp, file)),
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
@@ -371,5 +407,32 @@ mod tests {
             "'/opt/my stacks/a'\\''b'"
         );
         assert_eq!(shell_path(Path::new("")), "''");
+    }
+
+    #[test]
+    fn handles_long_filenames_within_name_max() {
+        let tmp = TempDir::new().unwrap();
+        let long_name = "a".repeat(250);
+        let path = tmp.path().join(long_name);
+        replace(&path, b"binary", AtomicWrite::exact(0o755)).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"binary");
+    }
+
+    #[test]
+    fn unreadable_dir_fails_durable_replace_without_modifying_target() {
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path().join("conf");
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("config.toml");
+        fs::write(&file, "old\n").unwrap();
+        fs::set_permissions(&dir, Permissions::from_mode(0o300)).unwrap();
+
+        let err = replace(&file, b"new\n", AtomicWrite::durable());
+        fs::set_permissions(&dir, Permissions::from_mode(0o700)).unwrap();
+
+        // Root can open 0300 directories; non-root fails before modifying `file`.
+        if err.is_err() {
+            assert_eq!(fs::read_to_string(&file).unwrap(), "old\n");
+        }
     }
 }

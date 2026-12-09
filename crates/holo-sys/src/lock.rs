@@ -3,32 +3,57 @@
 use std::fs::{self, File, TryLockError};
 use std::path::Path;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::fs::parent;
 
 /// Opens or creates a private (`0600`) lock file at `path` without following a
-/// symbolic link, creating missing parent directories first.
+/// symbolic link, creating missing parent directories first. Newly created
+/// lock files are explicitly chmodded to `0600` regardless of process umask,
+/// without replacing an existing lock inode.
 ///
 /// # Errors
 ///
 /// Fails when parent directories cannot be created or `path` cannot be opened
 /// as a non-symlink file.
 pub fn open_lock(path: &Path) -> Result<File> {
+    const ATTEMPTS: u32 = 8;
     if let Some(dir) = parent(path) {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     }
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(0o600))
-        .map_err(std::io::Error::from)
-        .with_context(|| {
-            format!(
-                "failed to open the lock file {}, which must be a regular file and not a link",
-                path.display()
-            )
-        })?;
-    Ok(File::from(fd))
+    let open_existing = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let create_new = open_existing | OFlags::CREATE | OFlags::EXCL;
+    let private = Mode::from_raw_mode(0o600);
+    for _ in 0..ATTEMPTS {
+        match rustix::fs::open(path, open_existing, Mode::empty()) {
+            Ok(fd) => return Ok(File::from(fd)),
+            Err(Errno::NOENT) => {}
+            Err(err) => return Err(open_lock_error(path, err)),
+        }
+        match rustix::fs::open(path, create_new, private) {
+            Ok(fd) => {
+                rustix::fs::fchmod(&fd, private)
+                    .map_err(std::io::Error::from)
+                    .with_context(|| format!("failed to restrict {}", path.display()))?;
+                return Ok(File::from(fd));
+            }
+            Err(Errno::EXIST) => {}
+            Err(err) => return Err(open_lock_error(path, err)),
+        }
+    }
+    bail!(
+        "failed to open the lock file {} after concurrent updates",
+        path.display()
+    )
+}
+
+fn open_lock_error(path: &Path, err: Errno) -> anyhow::Error {
+    anyhow::Error::from(std::io::Error::from(err)).context(format!(
+        "failed to open the lock file {}, which must be a regular file and not a link",
+        path.display()
+    ))
 }
 
 /// Attempts to acquire an exclusive non-blocking lock on `file`.
@@ -67,8 +92,7 @@ pub fn lock_waiting(file: &File, path: &Path, on_wait: impl FnOnce()) -> Result<
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::{PermissionsExt as _, symlink};
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
     use std::time::Duration;
 
     use tempfile::TempDir;
@@ -112,24 +136,23 @@ mod tests {
         let first = open_lock(&path).unwrap();
         assert!(try_lock(&first, &path).unwrap());
 
-        let waited = Arc::new(AtomicBool::new(false));
-        let waited_flag = Arc::clone(&waited);
-        let (tx, rx) = mpsc::channel();
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
         let worker = {
             let path = path.clone();
             std::thread::spawn(move || {
                 let file = open_lock(&path).unwrap();
                 lock_waiting(&file, &path, || {
-                    waited_flag.store(true, Ordering::SeqCst);
+                    wait_tx.send(()).unwrap();
                 })
                 .unwrap();
-                tx.send(()).unwrap();
+                done_tx.send(()).unwrap();
             })
         };
-        assert!(rx.recv_timeout(Duration::from_millis(150)).is_err());
+        wait_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(done_rx.try_recv().is_err());
         drop(first);
-        rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
-        assert!(waited.load(Ordering::SeqCst));
     }
 }
