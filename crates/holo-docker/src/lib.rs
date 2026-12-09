@@ -32,6 +32,7 @@ mod lock;
 mod managed;
 mod mounts;
 mod networks;
+mod ops;
 mod overrides;
 pub mod overview;
 mod project;
@@ -45,6 +46,7 @@ pub mod view;
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail};
 use clap::{Args, Subcommand};
@@ -100,6 +102,18 @@ enum DockerCommand {
         #[arg(value_name = "STACK")]
         stacks: Vec<String>,
     },
+    /// Show managed containers and their status
+    Ps {
+        /// Registered stacks, in this order [default: every registered stack]
+        #[arg(value_name = "STACK")]
+        stacks: Vec<String>,
+    },
+    /// Show logs of a service's container
+    Logs(ops::LogsArgs),
+    /// Restart a service's container
+    Restart(ops::RestartArgs),
+    /// Run a command inside a service's running container
+    Exec(ops::ExecArgs),
     /// Enable a service (takes effect on the next `up`)
     Enable {
         /// Service: `name` or `stack/name`
@@ -176,19 +190,20 @@ fn port() -> clap::builder::RangedI64ValueParser<u16> {
 ///
 /// Returns an error when no stack can be selected or read, or when a
 /// `docker` command fails.
-pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
+pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
     let mut config = config;
     if acts_on_stack_files(&args.command) {
         checkout::warn_if_other_checkout(config.stacks());
     }
+    let ok = |()| ExitCode::SUCCESS;
     match &args.command {
-        DockerCommand::Enable { service } => set_enabled(&config, service, true),
-        DockerCommand::Disable { service } => set_enabled(&config, service, false),
+        DockerCommand::Enable { service } => set_enabled(&config, service, true).map(ok),
+        DockerCommand::Disable { service } => set_enabled(&config, service, false).map(ok),
         DockerCommand::Override { .. } => {
             let request = override_request(args).context("not an override")?;
             let edits = overrides::check(&request)?;
             let found = address::find(&config, &Address::parse(request.service)?)?;
-            overrides::run(&found, &config, &request, &edits)
+            overrides::run(&found, &config, &request, &edits).map(ok)
         }
         DockerCommand::New {
             target,
@@ -207,10 +222,12 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
                 // clap requires one of them.
                 (None, None) => bail!("holo docker new needs --image or --template"),
             };
-            new_service(&mut config, target, source)
+            new_service(&mut config, target, source).map(ok)
         }
-        DockerCommand::Up { stacks } => deploy_and_offer(&config, stacks, git::Action::Up),
-        DockerCommand::Down { stacks } => deploy_and_offer(&config, stacks, git::Action::Down),
+        DockerCommand::Up { stacks } => deploy_and_offer(&config, stacks, git::Action::Up).map(ok),
+        DockerCommand::Down { stacks } => {
+            deploy_and_offer(&config, stacks, git::Action::Down).map(ok)
+        }
         DockerCommand::Config { stacks } => interrupt::run(|interrupt| {
             let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Note);
             each(
@@ -228,8 +245,19 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
                     Deployment::with_interrupt(name, stack, &config, interrupt).config()
                 },
             )
-        }),
-        DockerCommand::Ls { stacks } => list(&target::select(&config, stacks, Order::InfraFirst)?),
+        })
+        .map(ok),
+        DockerCommand::Ls { stacks } => {
+            list(&target::select(&config, stacks, Order::InfraFirst)?).map(ok)
+        }
+        DockerCommand::Ps { stacks } => ops::ps(
+            &config,
+            &target::select(&config, stacks, Order::InfraFirst)?,
+        )
+        .map(ok),
+        DockerCommand::Logs(opts) => ops::logs(&config, opts),
+        DockerCommand::Restart(opts) => ops::restart(&config, opts).map(ok),
+        DockerCommand::Exec(opts) => ops::exec(&config, opts),
     }
 }
 
