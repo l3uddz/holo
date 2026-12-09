@@ -1,20 +1,20 @@
 //! Signal handling for the direct Docker deployment commands.
 
-use std::cell::RefCell;
 use std::fmt;
 use std::io::Read as _;
 use std::net::Shutdown;
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, ExitCode, ExitStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 use anyhow::{Context as _, Result};
+use holo_sys::process::{kill_group, wait_exited_nowait};
+use holo_sys::signals::ConditionalDefaults;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
-use signal_hook::{SigId, flag, low_level};
+use rustix::process::{Pid, Signal};
+use signal_hook::{SigId, low_level};
 
 const SIGNALS: [Signal; 3] = [Signal::INT, Signal::TERM, Signal::HUP];
 
@@ -44,79 +44,99 @@ impl fmt::Display for Interrupted {
 
 impl std::error::Error for Interrupted {}
 
-thread_local! {
-    static SESSION: RefCell<Option<Arc<Session>>> = const { RefCell::new(None) };
-}
+/// Handle to the active Docker deployment signal session, or a no-op handle
+/// outside `up`, `down`, and `config`.
+#[derive(Clone, Default)]
+pub(crate) struct Interrupt(Option<Arc<Session>>);
 
-// signal-hook keeps its OS handlers after unregistering an action. Install
-// these defaults once so the signals still work outside a deployment.
-static DEFAULT_ACTION: LazyLock<Arc<AtomicBool>> =
-    LazyLock::new(|| Arc::new(AtomicBool::new(true)));
-static REGISTERED: Mutex<bool> = Mutex::new(false);
-
-pub(crate) fn run(action: impl FnOnce() -> Result<()>) -> Result<()> {
-    let mut registered = lock(&REGISTERED);
-    if !*registered {
-        for signal in SIGNALS {
-            flag::register_conditional_default(signal.as_raw(), Arc::clone(&DEFAULT_ACTION))
-                .context("cannot set the default Docker signal action")?;
-        }
-        *registered = true;
+impl Interrupt {
+    pub(crate) const fn noop() -> Self {
+        Self(None)
     }
 
+    pub(crate) const fn active(&self) -> bool {
+        self.0.is_some()
+    }
+
+    pub(crate) fn check(&self) -> Result<()> {
+        self.0.as_ref().map_or(Ok(()), |session| {
+            let mut state = lock(&session.state);
+            session.receive(&mut state);
+            state.check()
+        })
+    }
+
+    /// Whether holo has forwarded a signal to the active Docker command and
+    /// is waiting for it to stop. Recovery commands are not stopping.
+    pub(crate) fn stopping(&self) -> bool {
+        self.0.as_ref().is_some_and(|session| {
+            let mut state = lock(&session.state);
+            session.receive(&mut state);
+            state.check().is_err()
+        })
+    }
+
+    /// Returns an interruption before treating an error as recoverable.
+    pub(crate) fn before_recovery(&self, err: anyhow::Error) -> Result<anyhow::Error> {
+        if err.is::<Interrupted>() {
+            return Err(err);
+        }
+        self.check()?;
+        Ok(err)
+    }
+
+    /// A blocking operation that already has a deadline can finish, but its
+    /// caller must check for interruption before acting on the result.
+    pub(crate) fn step<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
+        self.check()?;
+        let result = operation();
+        self.check()?;
+        Ok(result)
+    }
+
+    pub(crate) fn spawn(&self, command: &mut Command) -> Result<Child> {
+        let Some(session) = &self.0 else {
+            return Ok(command.spawn()?);
+        };
+        // The worker cannot forward a signal until it knows the child's
+        // group. Check for signals again before starting a new child.
+        let mut state = lock(&session.state);
+        session.receive(&mut state);
+        state.check()?;
+        let child = command.spawn()?;
+        state.group = Some(Pid::from_child(&child));
+        Ok(child)
+    }
+
+    pub(crate) fn wait(&self, mut child: Child) -> Result<ExitStatus> {
+        let Some(session) = &self.0 else {
+            return Ok(child.wait()?);
+        };
+        // Keep the PID reserved until the worker can no longer signal the
+        // group. This wait must leave the lock free for the signal worker.
+        let exited = wait_exited_nowait(&child);
+        let mut state = lock(&session.state);
+        session.receive(&mut state);
+        let interrupted = state.check();
+        if interrupted.is_err() || exited.is_err() {
+            state.signal_group(Signal::KILL);
+        }
+        state.group = None;
+        let status = child.wait();
+        interrupted?;
+        Ok(status?)
+    }
+}
+
+pub(crate) fn run(action: impl FnOnce(&Interrupt) -> Result<()>) -> Result<()> {
     let (scope, session) = Scope::start()?;
-    SESSION.with_borrow_mut(|active| *active = Some(Arc::clone(&session)));
-    DEFAULT_ACTION.store(false, Ordering::SeqCst);
-    let result = action();
+    let interrupt = Interrupt(Some(Arc::clone(&session)));
+    let result = action(&interrupt);
     drop(scope);
     if result.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
         return result;
     }
     lock(&session.state).check().and(result)
-}
-
-pub(crate) fn active() -> bool {
-    SESSION.with_borrow(Option::is_some)
-}
-
-pub(crate) fn check() -> Result<()> {
-    SESSION.with_borrow(|session| {
-        session.as_ref().map_or(Ok(()), |session| {
-            let mut state = lock(&session.state);
-            session.receive(&mut state);
-            state.check()
-        })
-    })
-}
-
-/// Whether holo has forwarded a signal to the active Docker command and
-/// is waiting for it to stop. Recovery commands are not stopping.
-pub(crate) fn stopping() -> bool {
-    SESSION.with_borrow(|session| {
-        session.as_ref().is_some_and(|session| {
-            let mut state = lock(&session.state);
-            session.receive(&mut state);
-            state.check().is_err()
-        })
-    })
-}
-
-/// Returns an interruption before treating an error as recoverable.
-pub(crate) fn before_recovery(err: anyhow::Error) -> Result<anyhow::Error> {
-    if err.is::<Interrupted>() {
-        return Err(err);
-    }
-    check()?;
-    Ok(err)
-}
-
-/// A blocking operation that already has a deadline can finish, but its
-/// caller must check for interruption before acting on the result.
-pub(crate) fn step<T>(operation: impl FnOnce() -> T) -> Result<T> {
-    check()?;
-    let result = operation();
-    check()?;
-    Ok(result)
 }
 
 /// The worker and command thread share the signal sockets. The worker
@@ -142,7 +162,7 @@ impl State {
 
     fn signal_group(&self, signal: Signal) {
         if let Some(group) = self.group {
-            let _ = kill_process_group(group, signal);
+            kill_group(group, signal);
         }
     }
 
@@ -229,6 +249,7 @@ impl Drop for Registrations {
 }
 
 struct Scope {
+    defaults: ConditionalDefaults,
     stop: UnixStream,
     worker: Option<thread::JoinHandle<()>>,
     _registrations: Registrations,
@@ -236,6 +257,11 @@ struct Scope {
 
 impl Scope {
     fn start() -> Result<(Self, Arc<Session>)> {
+        let raw_signals = SIGNALS.map(Signal::as_raw);
+        let mut defaults = ConditionalDefaults::register(
+            &raw_signals,
+            "cannot set the default Docker signal action",
+        )?;
         let mut registrations = Registrations::default();
         let [int, term, hup] = SIGNALS;
         let session = Arc::new(Session {
@@ -253,8 +279,10 @@ impl Scope {
             .name("docker-signals".to_owned())
             .spawn(move || listener.serve(&wake))
             .context("cannot start the Docker signal worker")?;
+        defaults.suppress();
         Ok((
             Self {
+                defaults,
                 stop,
                 worker: Some(worker),
                 _registrations: registrations,
@@ -266,12 +294,11 @@ impl Scope {
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        DEFAULT_ACTION.store(true, Ordering::SeqCst);
+        self.defaults.restore();
         let _ = self.stop.shutdown(Shutdown::Write);
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
-        SESSION.with_borrow_mut(|session| *session = None);
     }
 }
 
@@ -279,47 +306,4 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(crate) fn spawn(command: &mut Command) -> Result<Child> {
-    SESSION.with_borrow(|session| {
-        let Some(session) = session else {
-            return Ok(command.spawn()?);
-        };
-        // The worker cannot forward a signal until it knows the child's
-        // group. Check for signals again before starting a new child.
-        let mut state = lock(&session.state);
-        session.receive(&mut state);
-        state.check()?;
-        let child = command.spawn()?;
-        state.group = Some(Pid::from_child(&child));
-        Ok(child)
-    })
-}
-
-pub(crate) fn wait(mut child: Child) -> Result<ExitStatus> {
-    SESSION.with_borrow(|session| {
-        let Some(session) = session else {
-            return Ok(child.wait()?);
-        };
-        // Keep the PID reserved until the worker can no longer signal the
-        // group. This wait must leave the lock free for the signal worker.
-        let pid = Pid::from_child(&child);
-        let exited = retry_on_intr(|| {
-            waitid(
-                WaitId::Pid(pid),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-            )
-        });
-        let mut state = lock(&session.state);
-        session.receive(&mut state);
-        let interrupted = state.check();
-        if interrupted.is_err() || exited.is_err() {
-            state.signal_group(Signal::KILL);
-        }
-        state.group = None;
-        let status = child.wait();
-        interrupted?;
-        Ok(status?)
-    })
 }

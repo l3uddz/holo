@@ -1,0 +1,28 @@
+[package]
+name = "holo-sys"
+description = "Shared OS-level filesystem, lock, process, and signal helpers for holo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["cli", "filesystem", "signals"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lints]
+workspace = true
+
+[features]
+# Enables thread-local test hooks inside `dir::Dir::replace` for race tests.
+test-hooks = []
+
+[dependencies]
+anyhow.workspace = true
+rustix.workspace = true
+signal-hook.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

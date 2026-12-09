@@ -3,20 +3,20 @@
 //! writes and `holo update` refreshes.
 
 use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
 use std::ops::Range;
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note};
+use holo_sys::dir::{Dir, Entry, FILE_LIMIT, Version};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, warn};
-
-use crate::files::{Dir, Entry, FILE_LIMIT, Version};
 
 /// The text inside the block. A change raises [`VERSION`].
 const TEXT: &str = include_str!("guidance.md");
@@ -196,13 +196,13 @@ fn appended(text: &str, line: &str) -> String {
 /// whose `AGENTS.md` has no block, after `holo docker up` or `down`. It
 /// asks on a terminal and notes the command otherwise, and records the
 /// folder either way. Problems are warnings.
-pub(crate) fn offer(config: &Config, stacks: &[(String, PathBuf)]) {
-    if !crate::git::offers_at(LevelFilter::current()) {
+pub fn offer(config: &Config, stacks: &[(String, PathBuf)]) {
+    if !offers_at(LevelFilter::current()) {
         return;
     }
     let terminal = io::stdin().is_terminal() && io::stderr().is_terminal();
     let record = record_path(|name| std::env::var_os(name));
-    offer_with(config, stacks, record, terminal.then_some(crate::git::ask));
+    offer_with(config, stacks, record, terminal.then_some(ask));
 }
 
 fn offer_with(
@@ -540,7 +540,7 @@ fn folders<'a>(
 ) -> Folders {
     let mut folders = Folders::default();
     for (name, root) in stacks {
-        let folder = crate::git::top(root).or_else(|| {
+        let folder = git_top(root).or_else(|| {
             stacks_dir
                 .filter(|dir| root.starts_with(dir))
                 .map(Path::to_owned)
@@ -649,17 +649,91 @@ fn with_block(text: &str, range: Option<Range<usize>>) -> String {
     }
 }
 
+/// Whether holo offers at the log `level`. With `-q` it shows only
+/// warnings and errors, so it could not show the files it asks about.
+fn offers_at(level: LevelFilter) -> bool {
+    level >= LevelFilter::INFO
+}
+
+fn ask(question: &str) -> bool {
+    {
+        let mut stderr = io::stderr().lock();
+        if write!(stderr, "{question} ")
+            .and_then(|()| stderr.flush())
+            .is_err()
+        {
+            return false;
+        }
+    }
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer).is_ok() && {
+        let trimmed = answer.trim();
+        trimmed.eq_ignore_ascii_case("y") || trimmed.eq_ignore_ascii_case("yes")
+    }
+}
+
+/// Variables that make git use another repository than the one that holds
+/// `root`, from `git rev-parse --local-env-vars`.
+const GIT_REPOSITORY_VARIABLES: [&str; 8] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
+fn git(root: &Path) -> Command {
+    let mut command = Command::new("git");
+    command.arg("-C").arg(root);
+    for variable in GIT_REPOSITORY_VARIABLES {
+        command.env_remove(variable);
+    }
+    #[cfg(test)]
+    command
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
+}
+
+/// The top folder of the git work tree that holds `root`, or `None` when
+/// git or a work tree is unavailable.
+fn git_top(root: &Path) -> Option<PathBuf> {
+    let output = git(root)
+        .args(["rev-parse", "--show-toplevel"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let bytes = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    Some(PathBuf::from(OsStr::from_bytes(bytes)))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
     use std::fs;
 
+    use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
 
     use super::*;
 
     fn git_init(dir: &Path) {
-        let status = crate::git::git(dir).args(["init", "-q"]).status().unwrap();
+        let status = git(dir).args(["init", "-q"]).status().unwrap();
         assert!(status.success());
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        let mut out = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
     }
 
     fn stacks(roots: &[(&str, PathBuf)]) -> Vec<(String, PathBuf)> {
@@ -699,7 +773,7 @@ mod tests {
     #[test]
     fn guidance_version_matches_its_text() {
         assert_eq!(
-            (VERSION, crate::managed::sha256(TEXT.as_bytes()).as_str()),
+            (VERSION, sha256(TEXT.as_bytes()).as_str()),
             (
                 2,
                 "e3ef23287a5983d587974c6721cb86d396889aff607fafb1fd50cce10124cff9"

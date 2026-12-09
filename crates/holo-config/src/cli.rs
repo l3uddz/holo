@@ -124,6 +124,36 @@ pub fn write_preferences(config: &Config, out: &mut impl io::Write) -> Result<()
     Ok(())
 }
 
+/// Marker file that disables a stack when placed in its root directory.
+pub const STACK_DISABLED_MARKER: &str = ".disabled";
+
+/// Whether the stack at `path` is enabled: its root holds no regular
+/// `.disabled` file. A folder that is missing counts as enabled.
+#[must_use]
+pub fn is_stack_enabled(path: &std::path::Path) -> bool {
+    !path.join(STACK_DISABLED_MARKER).is_file()
+}
+
+/// Writes every registered stack with its state and folder, as
+/// `holo stack ls` prints them.
+///
+/// # Errors
+///
+/// Fails when `out` cannot be written.
+pub fn write_stacks(config: &Config, out: &mut impl io::Write) -> Result<()> {
+    let width = config.stacks().keys().map(String::len).max().unwrap_or(0) + 2;
+    for (name, path) in config.stacks() {
+        let missing = if path.is_dir() { "" } else { " (missing)" };
+        let state = if is_stack_enabled(path) {
+            "enabled"
+        } else {
+            "disabled"
+        };
+        writeln!(out, "{state:<9} {name:<width$}{}{missing}", path.display())?;
+    }
+    Ok(())
+}
+
 fn warn_if_overridden(config: &Config, key: Key) {
     if config.source(key) == Some(Source::Env) {
         warn!(

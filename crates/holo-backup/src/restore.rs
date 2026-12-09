@@ -191,14 +191,14 @@ fn restore(
             Config::load().map_err(|_| anyhow::anyhow!("could not read the restored config"))?;
         config_archive::report_preferences(&restored);
     }
-    let idle = execute(
+    let idle = RestoreContext {
         config,
-        &plan.data,
-        plan.apps,
+        data: &plan.data,
         remap,
-        args.discard_old,
+        discard: args.discard_old,
         interrupt,
-    )?;
+    }
+    .execute(plan.apps)?;
     Ok((status, Hint::new(wrote_config, idle)))
 }
 
@@ -332,6 +332,36 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
     Ok(names)
 }
 
+struct PlanContext<'a> {
+    dir: &'a Path,
+    data: &'a Path,
+    names: &'a BTreeSet<String>,
+    host: &'a Host,
+    time: &'a str,
+    stacks: &'a [(&'a String, &'a PathBuf)],
+}
+
+impl PlanContext<'_> {
+    fn plan_app(&self, archive: &Archive) -> Result<AppRestore> {
+        let name = &archive.name;
+        ensure!(self.names.contains(name), "app `{name}` is not registered");
+        let paths = Paths::new(self.data, name, self.time);
+        config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, self.dir)?;
+        crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
+        let file = verify::checked_file(archive, &verify::archive_path(self.dir, archive))
+            .with_context(|| format!("check app {name} in run {}", self.dir.display()))?;
+        paths.check(self.host)?;
+        Ok(AppRestore {
+            name: name.clone(),
+            input: ExtractInput {
+                file,
+                size: archive.size,
+            },
+            paths,
+        })
+    }
+}
+
 fn plan_apps(
     dir: &Path,
     data: &Path,
@@ -345,9 +375,17 @@ fn plan_apps(
         .iter()
         .map(|archive| archive.bytes_read)
         .fold(0_u64, u64::saturating_add);
+    let ctx = PlanContext {
+        dir,
+        data,
+        names,
+        host: &host,
+        time: &time,
+        stacks,
+    };
     let apps = selected
         .into_iter()
-        .map(|archive| plan_app(archive, names, &host, dir, data, &time, stacks))
+        .map(|archive| ctx.plan_app(archive))
         .collect::<Result<_>>()?;
     let free = verify::free_space(data)?;
     ensure!(
@@ -358,33 +396,6 @@ fn plan_apps(
         size(free)
     );
     Ok(apps)
-}
-
-fn plan_app(
-    archive: &Archive,
-    names: &BTreeSet<String>,
-    host: &Host,
-    dir: &Path,
-    data: &Path,
-    time: &str,
-    stacks: &[(&String, &PathBuf)],
-) -> Result<AppRestore> {
-    let name = &archive.name;
-    ensure!(names.contains(name), "app `{name}` is not registered");
-    let paths = Paths::new(data, name, time);
-    config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, dir)?;
-    crate::apps::protect_stacks(stacks.iter().copied(), name, &paths.live)?;
-    let file = verify::checked_file(archive, &verify::archive_path(dir, archive))
-        .with_context(|| format!("check app {name} in run {}", dir.display()))?;
-    paths.check(host)?;
-    Ok(AppRestore {
-        name: name.clone(),
-        input: ExtractInput {
-            file,
-            size: archive.size,
-        },
-        paths,
-    })
 }
 
 fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> Result<()> {
@@ -406,28 +417,72 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
     Ok(())
 }
 
-fn execute(
-    config: &Config,
-    data: &Path,
-    apps: Vec<AppRestore>,
+struct RestoreContext<'a> {
+    config: &'a Config,
+    data: &'a Path,
     remap: Remap,
     discard: bool,
-    interrupt: &Interrupt,
-) -> Result<Vec<String>> {
-    let mut idle = Vec::new();
-    if apps.is_empty() {
-        return Ok(idle);
-    }
-    prepare_data(data)?;
-    let helper = Helper::prepare(config, interrupt)?;
-    for app in apps {
-        interrupt.check()?;
-        let name = app.name.clone();
-        if !restore_app(config, &helper, data, app, remap, discard, interrupt)? {
-            idle.push(name);
+    interrupt: &'a Interrupt,
+}
+
+impl RestoreContext<'_> {
+    fn execute(&self, apps: Vec<AppRestore>) -> Result<Vec<String>> {
+        let mut idle = Vec::new();
+        if apps.is_empty() {
+            return Ok(idle);
         }
+        prepare_data(self.data)?;
+        let helper = Helper::prepare(self.config, self.interrupt)?;
+        for app in apps {
+            self.interrupt.check()?;
+            let name = app.name.clone();
+            if !self.restore_app(&helper, app)? {
+                idle.push(name);
+            }
+        }
+        Ok(idle)
     }
-    Ok(idle)
+
+    fn restore_app(&self, helper: &Helper<'_>, app: AppRestore) -> Result<bool> {
+        let paths = app.paths;
+        step!("extracting {}", app.name);
+        if let Err(err) = helper.extract(self.data, &paths.stage, &app.name, app.input, self.remap)
+        {
+            return Err(err).with_context(|| format!("extract {}", app.name));
+        }
+        let mut stopped = match stop_for_restore(
+            self.config,
+            &app.name,
+            &paths.live,
+            self.data,
+            self.interrupt,
+        ) {
+            Ok(stopped) => stopped,
+            Err(err) => {
+                return Err(match helper.remove(self.data, &paths.stage) {
+                    Ok(()) => err,
+                    Err(cleanup) => {
+                        warn!(
+                            "the unpacked copy stays in {}; remove it",
+                            paths.stage.display()
+                        );
+                        err.context(format!("could not remove the staged app: {cleanup:#}"))
+                    }
+                });
+            }
+        };
+        let restarted = stopped.any();
+        let exchanged = helper.exchange(self.data, &paths);
+        stopped.start()?;
+        exchanged?;
+        if self.discard {
+            helper.remove(self.data, &paths.old)?;
+        } else if paths.old.is_dir() {
+            note!("old data is in {}", paths.old.display());
+        }
+        done!("restored {}", app.name);
+        Ok(restarted)
+    }
 }
 
 fn prepare_data(data: &Path) -> Result<()> {
@@ -437,48 +492,6 @@ fn prepare_data(data: &Path) -> Result<()> {
         .mode(0o750)
         .create(data)
         .with_context(|| format!("prepare data_dir {}", data.display()))
-}
-
-fn restore_app(
-    config: &Config,
-    helper: &Helper<'_>,
-    data: &Path,
-    app: AppRestore,
-    remap: Remap,
-    discard: bool,
-    interrupt: &Interrupt,
-) -> Result<bool> {
-    let paths = app.paths;
-    step!("extracting {}", app.name);
-    if let Err(err) = helper.extract(data, &paths.stage, &app.name, app.input, remap) {
-        return Err(err).with_context(|| format!("extract {}", app.name));
-    }
-    let mut stopped = match stop_for_restore(config, &app.name, &paths.live, data, interrupt) {
-        Ok(stopped) => stopped,
-        Err(err) => {
-            return Err(match helper.remove(data, &paths.stage) {
-                Ok(()) => err,
-                Err(cleanup) => {
-                    warn!(
-                        "the unpacked copy stays in {}; remove it",
-                        paths.stage.display()
-                    );
-                    err.context(format!("could not remove the staged app: {cleanup:#}"))
-                }
-            });
-        }
-    };
-    let restarted = stopped.any();
-    let exchanged = helper.exchange(data, &paths);
-    stopped.start()?;
-    exchanged?;
-    if discard {
-        helper.remove(data, &paths.old)?;
-    } else if paths.old.is_dir() {
-        note!("old data is in {}", paths.old.display());
-    }
-    done!("restored {}", app.name);
-    Ok(restarted)
 }
 
 fn stop_for_restore<'a>(

@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result, anyhow, ensure};
 use holo_config::Config;
 
 use crate::infra;
-use crate::stack::{DISABLED_MARKER, Stack};
+use crate::stack::Stack;
 
 /// Where the infra stack goes when a command acts on every stack: first
 /// for `up`, `config` and `ls`, so the controllers run before the apps
@@ -80,7 +80,7 @@ pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<
 /// Whether the stack at `path` is enabled: its root holds no regular
 /// `.disabled` file. A folder that is missing counts as enabled.
 pub(crate) fn is_enabled(path: &Path) -> bool {
-    !path.join(DISABLED_MARKER).is_file()
+    holo_config::is_stack_enabled(path)
 }
 
 /// The error for deploying the disabled stack `name`.

@@ -3093,16 +3093,18 @@ fn docker_replaces_leftover_staging_and_drops_removed_services_from_both_files()
 }
 
 #[test]
-fn docker_cleans_up_staging_when_the_labels_write_fails() {
+fn docker_cleans_up_staging_when_preparing_labels_fails() {
     let fx = Fixture::new();
     fx.write(GENERATED[0], "# old auto\n");
-    fs::create_dir(fx.path("stack/..compose.auto.labels.yml.tmp")).unwrap();
+    fs::create_dir(fx.path(GENERATED[1])).unwrap();
 
     fx.holo()
         .args(["docker", "config"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("failed to write"));
+        .stderr(
+            predicate::str::contains("failed to read").and(predicate::str::contains(GENERATED[1])),
+        );
 
     assert_eq!(fx.read(GENERATED[0]), "# old auto\n");
     assert!(!fx.path(STAGED_AUTO).exists());
@@ -7386,4 +7388,198 @@ fn docker_commands_warn_in_another_worktree_of_a_stack_repository() {
         .assert()
         .success()
         .stderr(predicate::str::contains("another checkout").not());
+}
+
+#[test]
+fn docker_config_ignores_a_symlink_at_the_former_labels_tmp_path() {
+    let fx = Fixture::new();
+    let stack = fx.path("stack");
+    let target = fx.path("target.txt");
+    fs::write(&target, "untouched\n").unwrap();
+    std::os::unix::fs::symlink(&target, stack.join("..compose.auto.labels.yml.tmp")).unwrap();
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(stack.join(".compose.auto.labels.yml").is_file());
+    let leftovers: Vec<_> = fs::read_dir(&stack)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+                .then_some(name)
+        })
+        .collect();
+    assert_eq!(leftovers, ["..compose.auto.labels.yml.tmp"]);
+}
+
+#[test]
+fn docker_up_down_and_config_fail_immediately_when_the_stack_lock_is_held() {
+    let fx = Fixture::new();
+    let locks_dir = fx.path("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let lock_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join("stack-stack.lock"))
+        .unwrap();
+    lock_file.lock().unwrap();
+
+    let expected =
+        "another holo command is already running on stack `stack`; try again when it ends";
+    for sub in ["up", "down", "config"] {
+        fx.holo()
+            .args(["docker", sub, "stack"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(expected));
+    }
+
+    assert!(!fx.path("docker.log").exists());
+    for file in GENERATED {
+        assert!(!fx.path(file).exists(), "{file} should not be written");
+    }
+    assert!(!fx.path(STAGED_AUTO).exists());
+
+    // Read-only `ls` takes no stack lock.
+    fx.holo().args(["docker", "ls", "stack"]).assert().success();
+    drop(lock_file);
+}
+
+#[test]
+fn docker_stack_lock_is_per_stack_and_private_outside_the_stack() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = Fixture::unregistered();
+    for name in ["apps", "media"] {
+        fx.write(&format!("{name}/.holo-stack"), "");
+        fx.write(&format!("{name}/web/compose.yml"), "services: {}\n");
+        fx.holo()
+            .args(["stack", "add", fx.path(name).to_str().unwrap()])
+            .assert()
+            .success();
+    }
+
+    // First run creates `locks/` (0700) and `stack-apps.lock` (0600) outside the stack.
+    fx.holo()
+        .args(["docker", "config", "apps"])
+        .assert()
+        .success();
+
+    let locks_dir = fx.path("locks");
+    let dir_meta = fs::symlink_metadata(&locks_dir).unwrap();
+    assert!(dir_meta.is_dir());
+    assert_eq!(dir_meta.permissions().mode() & 0o777, 0o700);
+
+    let lock_file = locks_dir.join("stack-apps.lock");
+    let meta = fs::symlink_metadata(&lock_file).unwrap();
+    assert!(meta.file_type().is_file());
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+
+    let stack_locks: Vec<_> = fs::read_dir(fx.path("apps"))
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "lock")
+                .then_some(name)
+        })
+        .collect();
+    assert_eq!(stack_locks, Vec::<String>::new());
+
+    // Holding stack `media`'s lock does not block stack `apps`.
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join("stack-media.lock"))
+        .unwrap();
+    held.lock().unwrap();
+
+    fx.holo()
+        .args(["docker", "config", "apps"])
+        .assert()
+        .success();
+
+    drop(held);
+}
+
+#[test]
+fn docker_config_refuses_a_symlink_at_the_stack_lock_path() {
+    let fx = Fixture::new();
+    let locks_dir = fx.path("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let target = fx.path("outside.lock");
+    std::os::unix::fs::symlink(&target, locks_dir.join("stack-stack.lock")).unwrap();
+
+    fx.holo()
+        .args(["docker", "config", "stack"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a link"));
+
+    assert!(!target.exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn docker_override_reports_stack_lock_contention_without_claiming_invalid_config() {
+    let fx = Fixture::new();
+    let locks_dir = fx.path("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    let held = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join("stack-stack.lock"))
+        .unwrap();
+    held.lock().unwrap();
+
+    let expected =
+        "another holo command is already running on stack `stack`; try again when it ends";
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "foo=bar"])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains(expected)
+                .and(predicate::str::contains("configuration is invalid").not()),
+        );
+    assert!(!fx.path("stack/redis/compose.local.yml").exists());
+    assert!(!fx.path("docker.log").exists());
+
+    // Editor path keeps the user's edit and reports contention without claiming invalid config.
+    let editor = fx.path("edit.sh");
+    fs::write(
+        &editor,
+        "#!/bin/sh\nprintf 'services:\\n  redis:\\n    labels:\\n      foo: bar\\n' > \"$1\"\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(&editor, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fx.holo()
+        .env("VISUAL", &editor)
+        .args(["docker", "override", "redis"])
+        .assert()
+        .code(1)
+        .stderr(
+            predicate::str::contains(expected)
+                .and(predicate::str::contains(
+                    "could not validate stack `stack` now",
+                ))
+                .and(predicate::str::contains("configuration is invalid").not()),
+        );
+    assert!(fx.path("stack/redis/compose.local.yml").is_file());
+    assert!(!fx.path("docker.log").exists());
+    drop(held);
 }

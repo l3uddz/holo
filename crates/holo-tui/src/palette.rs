@@ -323,15 +323,12 @@ fn check_fields(entry: &Entry, command: &Command, errors: &mut Vec<String>) {
 }
 
 fn check_tables(command: &Command, catalog: &Catalog, errors: &mut Vec<String>) {
-    for path in action::command_paths() {
-        if !catalog
-            .entries
-            .iter()
-            .any(|entry| entry.path == path && !entry.plugin)
-        {
-            errors.push(format!("Unknown policy command: {path}"));
-        }
-    }
+    check_routing(
+        catalog,
+        action::routed_paths(),
+        action::command_paths(),
+        errors,
+    );
     for (path, id) in EXCLUDED
         .iter()
         .copied()
@@ -354,6 +351,34 @@ fn check_tables(command: &Command, catalog: &Catalog, errors: &mut Vec<String>) 
         });
         if !valid {
             errors.push(format!("Unknown policy flag: {path} {id} ({flag})"));
+        }
+    }
+}
+
+fn check_routing<'a>(
+    catalog: &Catalog,
+    routed: impl IntoIterator<Item = &'a str>,
+    policy: impl IntoIterator<Item = &'a str>,
+    errors: &mut Vec<String>,
+) {
+    let mut seen = HashSet::new();
+    for path in routed {
+        if !seen.insert(path) {
+            errors.push(format!("Duplicate routed command: {path}"));
+        }
+    }
+    for entry in catalog.entries.iter().filter(|entry| !entry.plugin) {
+        if !seen.contains(entry.path.as_str()) {
+            errors.push(format!("Unclassified command: {}", entry.path));
+        }
+    }
+    for path in policy {
+        if !catalog
+            .entries
+            .iter()
+            .any(|entry| entry.path == path && !entry.plugin)
+        {
+            errors.push(format!("Unknown policy command: {path}"));
         }
     }
 }
@@ -636,6 +661,29 @@ pub(crate) mod tests {
                 .entries
                 .iter()
                 .any(|entry| entry.path == "docker")
+        );
+        assert!(
+            errors
+                .iter()
+                .any(|error| error == "Unclassified command: docker")
+        );
+    }
+
+    #[test]
+    fn routing_check_reports_unclassified_and_duplicate_commands() {
+        let mut cli = Command::new("holo")
+            .subcommand(Command::new("alpha"))
+            .subcommand(Command::new("beta"));
+        cli.build();
+        let catalog = Catalog::new(&cli);
+        let mut errors = Vec::new();
+        check_routing(&catalog, ["alpha", "alpha"], ["alpha"], &mut errors);
+        assert_eq!(
+            errors,
+            [
+                "Duplicate routed command: alpha",
+                "Unclassified command: beta",
+            ]
         );
     }
 }

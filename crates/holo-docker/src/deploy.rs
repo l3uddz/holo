@@ -1,6 +1,6 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -11,6 +11,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::compose::{self, Overrides};
+use crate::controllers::{Controllers, Targets};
 use crate::conventions;
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
@@ -21,8 +22,9 @@ use crate::ghcr::{self, Credentials};
 use crate::images;
 use crate::infra;
 use crate::ingress::{self, Net, Plan, Settings};
-use crate::interrupt::{self, Interrupted};
+use crate::interrupt::{Interrupt, Interrupted};
 use crate::labels;
+use crate::lock::StackLock;
 use crate::managed;
 use crate::mounts;
 use crate::networks;
@@ -60,10 +62,11 @@ pub(crate) struct Deployment<'a> {
     /// Only the `up` and `down` commands turn it on.
     dns: bool,
     quiet: bool,
-    env: Vec<(String, String)>,
+    env: OnceCell<Vec<(String, String)>>,
     /// Service names that another registered stack also uses, each with
     /// the name of that stack.
     elsewhere: BTreeMap<String, String>,
+    interrupt: Interrupt,
 }
 
 /// What the link and ingress override files wire, as far as `up` needs to know.
@@ -84,33 +87,6 @@ struct Wired {
     controllers: Vec<Net>,
 }
 
-/// The networks of one controller kind that `up` wires controllers to.
-#[derive(Debug)]
-struct Targets {
-    net: Net,
-    /// Networks to attach the controllers to.
-    attach: Vec<String>,
-    /// Managed networks of this kind that belong to no registered stack,
-    /// to detach the controllers from.
-    detach: Vec<String>,
-}
-
-impl Targets {
-    /// Adds the discovered networks of registered stacks to `attach`, and the
-    /// stale ones to `detach`, never detaching a network it attaches.
-    fn add(&mut self, registered: Vec<String>, stale: Vec<String>) {
-        for name in registered {
-            if !self.attach.contains(&name) {
-                self.attach.push(name);
-            }
-        }
-        self.detach = stale
-            .into_iter()
-            .filter(|name| !self.attach.contains(name))
-            .collect();
-    }
-}
-
 /// What `prepare_host` found: the wiring, and the configuration with its
 /// plan when it could read them. `None` means that holo knows nothing of
 /// the stack's routes, which is not the same as a stack without routes.
@@ -122,23 +98,40 @@ struct Prepared {
 impl<'a> Deployment<'a> {
     /// The deployment of `stack`, registered as `name`.
     pub(crate) fn new(name: &'a str, stack: &'a Stack, config: &'a Config) -> Self {
-        let mut env = config.exports();
-        // The preference, or its environment override, wins over detection.
-        if config.get(Key::DockerGid).is_none() {
-            env.extend(
-                socket::docker_gid(&env, stack.root())
-                    .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
-            );
-        }
+        Self::with_interrupt(name, stack, config, &Interrupt::noop())
+    }
+
+    /// The deployment of `stack`, registered as `name`, bound to `interrupt`.
+    pub(crate) fn with_interrupt(
+        name: &'a str,
+        stack: &'a Stack,
+        config: &'a Config,
+        interrupt: &Interrupt,
+    ) -> Self {
         Self {
             name,
             stack,
             config,
             dns: false,
             quiet: false,
-            env,
+            env: OnceCell::new(),
             elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
+            interrupt: interrupt.clone(),
         }
+    }
+
+    fn env(&self) -> &[(String, String)] {
+        self.env.get_or_init(|| {
+            let mut env = self.config.exports();
+            // The preference, or its environment override, wins over detection.
+            if self.config.get(Key::DockerGid).is_none() {
+                env.extend(
+                    socket::docker_gid(&env, self.stack.root(), &self.interrupt)
+                        .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
+                );
+            }
+            env
+        })
     }
 
     /// Makes `up` and `down` manage the DNS records of direct routes.
@@ -204,9 +197,9 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// removes the images the stack replaced.
-    pub(crate) fn up(&self) -> Result<()> {
+    pub(crate) fn up(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
-        interrupt::check()?;
+        self.interrupt.check()?;
         // A service folder holo can't check would drop out of the Compose
         // file, and `--remove-orphans` would remove its containers.
         self.stack.services_checked()?;
@@ -215,7 +208,7 @@ impl<'a> Deployment<'a> {
         self.warn_about_env_conflicts(&dotenv);
         let before = self.generated_files()?;
         let changing = Cell::new(false);
-        Self::keep_files_on_interrupt(&before, &changing, || {
+        self.keep_files_on_interrupt(&before, &changing, || {
             self.start(&dotenv, &before, &changing)
         })
     }
@@ -233,8 +226,10 @@ impl<'a> Deployment<'a> {
             .as_ref()
             .and_then(|(config, _)| compose::project_name(config).ok());
         self.ensure_networks(&prepared.wired, project.as_deref())?;
-        let attach = self.controller_targets(&prepared.wired)?;
-        self.attach_controllers(&attach)?;
+        let controllers = self.controllers();
+        let attach =
+            controllers.targets(&prepared.wired.own_ingress, &prepared.wired.controllers)?;
+        controllers.attach(&attach)?;
         let mut records = self.start_dns(prepared.inspected.as_ref(), prepared.wired.overrides)?;
         self.login(
             dotenv,
@@ -254,31 +249,21 @@ impl<'a> Deployment<'a> {
 
         step!("starting containers");
         changing.set(true);
-        let own_controllers: Vec<_> = attach
-            .into_iter()
-            .filter(|target| {
-                !target.attach.is_empty() && prepared.wired.controllers.contains(&target.net)
-            })
-            // A created or recreated controller only lacks networks.
-            .map(|target| Targets {
-                detach: Vec::new(),
-                ..target
-            })
-            .collect();
+        let own_controllers = Targets::for_recreated(attach, &prepared.wired.controllers);
         self.start_containers(prepared.wired.overrides, &own_controllers)?;
         for net in prepared.wired.routes {
-            self.check_controller(net)?;
+            controllers.check(net)?;
         }
         if let Some(records) = records.as_mut() {
             records.run(Phase::AfterStart)?;
         }
 
         if let Some((project, before, config)) = images {
-            let docker = images::Docker::new(&self.env, self.stack.root());
+            let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
             images::remove_replaced(&docker, &project, &before, config)?;
         }
 
-        interrupt::check()?;
+        self.interrupt.check()?;
         done!("stack is up");
         Ok(())
     }
@@ -290,9 +275,10 @@ impl<'a> Deployment<'a> {
     /// let Compose find the stack's containers, so the generate line is a
     /// debug line here.
     pub(crate) fn down(&self) -> Result<()> {
+        let _lock = StackLock::take(self.config, self.name)?;
         let before = self.generated_files()?;
         let changing = Cell::new(false);
-        Self::keep_files_on_interrupt(&before, &changing, || self.stop(&before, &changing))
+        self.keep_files_on_interrupt(&before, &changing, || self.stop(&before, &changing))
     }
 
     fn stop(&self, before: &Snapshot, changing: &Cell<bool>) -> Result<()> {
@@ -309,14 +295,14 @@ impl<'a> Deployment<'a> {
             return down;
         }
         // Preserve the existing removal on ordinary Compose failures.
-        interrupt::check()?;
+        self.interrupt.check()?;
         let removed = networks::remove(self.stack).and(ingress::remove(self.stack));
         down.and(removed)?;
         if let Some(mut records) = records {
             records.run(Phase::AfterStart)?;
         }
 
-        interrupt::check()?;
+        self.interrupt.check()?;
         done!("stack is down");
         Ok(())
     }
@@ -325,11 +311,12 @@ impl<'a> Deployment<'a> {
     /// `project`, so that Compose never removes or stops them.
     pub(crate) fn check_project(&self, project: &str) -> Result<()> {
         project::check(
-            &self.env,
+            self.env(),
             self.stack.root(),
             self.name,
             project,
             self.config.stacks(),
+            &self.interrupt,
         )
     }
 
@@ -370,11 +357,14 @@ impl<'a> Deployment<'a> {
     /// `changing` is set, the new files describe what Docker runs, so they
     /// stay.
     fn keep_files_on_interrupt(
+        &self,
         before: &Snapshot,
         changing: &Cell<bool>,
         action: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        interrupt::check().map_err(|err| put_back(before, err))?;
+        self.interrupt
+            .check()
+            .map_err(|err| put_back(before, err))?;
         let result = action();
         let put_back_unchanged = |err| {
             if changing.get() {
@@ -388,7 +378,10 @@ impl<'a> Deployment<'a> {
         {
             return result.map_err(put_back_unchanged);
         }
-        interrupt::check().map_err(put_back_unchanged).and(result)
+        self.interrupt
+            .check()
+            .map_err(put_back_unchanged)
+            .and(result)
     }
 
     /// The former generated files in the stack root, with their former and
@@ -408,7 +401,7 @@ impl<'a> Deployment<'a> {
     /// when it refuses, so a refused command leaves the stack as it was.
     fn check_project_keeping(&self, project: &str, before: &Snapshot) -> Result<()> {
         self.check_project(project).or_else(|err| {
-            let err = interrupt::before_recovery(err)?;
+            let err = self.interrupt.before_recovery(err)?;
             Err(put_back(before, err))
         })
     }
@@ -423,12 +416,12 @@ impl<'a> Deployment<'a> {
             .and_then(|config| compose::project_name(&config))
         {
             Ok(project) => return self.check_project_keeping(&project, before),
-            Err(err) => interrupt::before_recovery(err)?,
+            Err(err) => self.interrupt.before_recovery(err)?,
         };
         match self.project_without_env_files() {
             Ok(project) => self.check_project_keeping(&project, before),
             Err(err) => {
-                let err = interrupt::before_recovery(err)?;
+                let err = self.interrupt.before_recovery(err)?;
                 debug!("reading the project name without env files failed: {err:#}");
                 warn!("not checking the folders of the stack's Compose project: {first:#}");
                 Ok(())
@@ -439,14 +432,14 @@ impl<'a> Deployment<'a> {
     /// The project name as Compose reads it without the services'
     /// `env_file`s. The output may hold secrets, so it is never shown.
     fn project_without_env_files(&self) -> Result<String> {
-        let json = compose::command(
-            self.stack,
-            ["config", "--no-env-resolution", "--format", "json"],
-            Overrides::NONE,
-        )
-        .own_group(self.quiet)
-        .envs(&self.env)
-        .output(self.stack.root())?;
+        let json = self.output(
+            compose::command(
+                self.stack,
+                ["config", "--no-env-resolution", "--format", "json"],
+                Overrides::NONE,
+            )
+            .own_group(self.quiet),
+        )?;
         compose::project_name(&compose::parse_config(&json)?)
     }
 
@@ -460,7 +453,7 @@ impl<'a> Deployment<'a> {
         let run = |args: &[&str]| {
             compose::command_for_view(self.stack, args.iter().copied())
                 .own_group(self.quiet)
-                .envs(&self.env)
+                .envs(self.env())
                 .output(self.stack.root())
         };
         let json = run_with_profile_fallback(&["config", "--format", "json"], run, |err| {
@@ -473,18 +466,25 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        let lock = StackLock::take(self.config, self.name)?;
+        self.config_with_lock(&lock)
+    }
+
+    /// Generates the Compose file and validates the combined configuration
+    /// while the caller already holds the stack lock.
+    pub(crate) fn config_with_lock(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
-        interrupt::check()?;
+        self.interrupt.check()?;
         self.stack.services_checked()?;
         self.warn_about_duplicates()?;
         self.check_env_file();
-        if !interrupt::active() {
+        if !self.interrupt.active() {
             return self.validate();
         }
         // A directory at a generated path cannot be replaced. Let the
         // publication step report that error, as it does without a snapshot.
         let before = self.snapshot(self.generated_paths()?.filter(|path| !path.is_dir()))?;
-        Self::keep_files_on_interrupt(&before, &Cell::new(false), || self.validate())
+        self.keep_files_on_interrupt(&before, &Cell::new(false), || self.validate())
     }
 
     fn validate(&self) -> Result<()> {
@@ -507,7 +507,7 @@ impl<'a> Deployment<'a> {
             self.compose(["config", "--quiet"], wired.overrides)?;
         }
 
-        interrupt::check()?;
+        self.interrupt.check()?;
         done!("configuration is valid");
         Ok(())
     }
@@ -517,7 +517,7 @@ impl<'a> Deployment<'a> {
     /// once; otherwise the line as a debug line, and the caller may
     /// [`Self::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
-        interrupt::check()?;
+        self.interrupt.check()?;
         let network = networks::stack_default(self.config, self.name);
         let (auto, included) = compose::stage(self.stack, &network)?;
         let targets = self.services_to_label()?;
@@ -580,19 +580,19 @@ impl<'a> Deployment<'a> {
         targets: &[labels::Target],
         before_labels: &Snapshot,
     ) -> Result<()> {
-        interrupt::check()?;
+        self.interrupt.check()?;
         // Publish labels first so labels for removed services are gone before
         // the auto file drops those services. Check for signals only after
         // both updates so the first signal cannot split the pair.
         labels::write(self.stack, targets)?;
         auto.publish().map_err(|err| put_back(before_labels, err))?;
-        interrupt::check()
+        self.interrupt.check()
     }
 
     /// An ordinary listing failure is treated as empty so holo removes stale labels.
     fn services_to_label(&self) -> Result<Vec<labels::Target>> {
         self.label_targets().or_else(|err| {
-            let err = interrupt::before_recovery(err)?;
+            let err = self.interrupt.before_recovery(err)?;
             if self.quiet {
                 debug!("not labelling containers: {err:#}");
             } else {
@@ -626,13 +626,13 @@ impl<'a> Deployment<'a> {
     /// active by default.
     fn list(&self, args: &[&str]) -> Result<String> {
         let run = |args: &[&str]| {
-            compose::command_for_listing(self.stack, args.iter().copied())
-                .own_group(self.quiet)
-                .envs(&self.env)
-                .output(self.stack.root())
+            self.output(
+                compose::command_for_listing(self.stack, args.iter().copied())
+                    .own_group(self.quiet),
+            )
         };
         run_with_profile_fallback(args, run, |err| {
-            let err = interrupt::before_recovery(err)?;
+            let err = self.interrupt.before_recovery(err)?;
             debug!("listing services of every profile failed ({err:#}); listing active ones");
             Ok(())
         })
@@ -643,9 +643,10 @@ impl<'a> Deployment<'a> {
     /// ingress networks, unless a network with that exact name exists.
     /// Never creates another stack's discovered network.
     fn ensure_networks(&self, wired: &Wired, project: Option<&str>) -> Result<()> {
-        let names = Cmd::new("docker", ["network", "ls", "--format", "{{.Name}}"])
-            .envs(&self.env)
-            .output(self.stack.root())?;
+        let names = self.output(Cmd::new(
+            "docker",
+            ["network", "ls", "--format", "{{.Name}}"],
+        ))?;
         let existing: BTreeSet<&str> = names.lines().collect();
 
         let default_net = networks::stack_default(self.config, self.name);
@@ -705,34 +706,14 @@ impl<'a> Deployment<'a> {
         self.run(Cmd::new("docker", args))
     }
 
-    /// The networks `up` wires controllers to, by kind. It attaches them to
-    /// this stack's own ingress networks, and for each controller kind this
-    /// stack declares, to every registered stack's existing managed network
-    /// of that kind. It detaches them from the managed networks of that kind
-    /// that belong to no registered stack, as a regenerated Compose file
-    /// would. A failed `docker network ls` fails `up`.
-    fn controller_targets(&self, wired: &Wired) -> Result<Vec<Targets>> {
-        let mut targets = Vec::new();
-        for net in Net::ALL {
-            let mut target = Targets {
-                net,
-                attach: Vec::new(),
-                detach: Vec::new(),
-            };
-            if wired.own_ingress.contains(&net) {
-                target
-                    .attach
-                    .push(networks::stack_ingress(self.config, self.name, net));
-            }
-            if wired.controllers.contains(&net) {
-                let (registered, stale) = self.discover_kind(net)?;
-                target.add(registered, stale);
-            }
-            if !target.attach.is_empty() || !target.detach.is_empty() {
-                targets.push(target);
-            }
-        }
-        Ok(targets)
+    fn controllers(&self) -> Controllers<'_> {
+        Controllers::new(
+            self.config,
+            self.name,
+            self.env(),
+            self.stack.root(),
+            &self.interrupt,
+        )
     }
 
     /// Runs `up -d`, then attaches this stack's controllers again: Compose
@@ -742,82 +723,10 @@ impl<'a> Deployment<'a> {
     fn start_containers(&self, overrides: Overrides, controllers: &[Targets]) -> Result<()> {
         let started = match self.compose(["up", "-d", "--remove-orphans"], overrides) {
             Ok(()) => Ok(()),
-            Err(err) => Err(interrupt::before_recovery(err)?),
+            Err(err) => Err(self.interrupt.before_recovery(err)?),
         };
-        self.attach_controllers(controllers)?;
+        self.controllers().attach(controllers)?;
         started
-    }
-
-    /// Attaches existing controller containers (running or stopped, excluding
-    /// host, none and shared network modes) to each `attach` network they
-    /// are not on yet, and detaches them from each `detach` network they are
-    /// on. Errors warn and do not fail `up`.
-    fn attach_controllers(&self, targets: &[Targets]) -> Result<()> {
-        for target in targets {
-            self.attach_controllers_for(target)?;
-        }
-        Ok(())
-    }
-
-    fn attach_controllers_for(&self, target: &Targets) -> Result<()> {
-        let kind = target.net.as_str();
-        let filter = format!("label={}={kind}", ingress::CONTROLLER);
-        let output = match Cmd::new(
-            "docker",
-            [
-                "ps",
-                "-a",
-                "--filter",
-                &filter,
-                "--format",
-                "{{.Names}}\t{{.Networks}}",
-            ],
-        )
-        .envs(&self.env)
-        .output(self.stack.root())
-        {
-            Ok(output) => output,
-            Err(err) => {
-                let err = interrupt::before_recovery(err)?;
-                warn!("could not list {kind} controllers to attach: {err:#}");
-                return Ok(());
-            }
-        };
-        for network in &target.attach {
-            for name in controllers_to_attach(&output, network) {
-                self.connect_controller(kind, network, name)?;
-            }
-        }
-        for network in &target.detach {
-            for name in controllers_on(&output, network) {
-                self.disconnect_controller(kind, network, name)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn connect_controller(&self, kind: &str, network: &str, name: &str) -> Result<()> {
-        let cmd = Cmd::new("docker", ["network", "connect", network, name]);
-        match cmd.envs(&self.env).output(self.stack.root()) {
-            Ok(_) => note!("attached {kind} controller {name} to {network}"),
-            Err(err) => {
-                let err = interrupt::before_recovery(err)?;
-                warn!("could not attach {kind} controller {name} to {network}: {err:#}");
-            }
-        }
-        Ok(())
-    }
-
-    fn disconnect_controller(&self, kind: &str, network: &str, name: &str) -> Result<()> {
-        let cmd = Cmd::new("docker", ["network", "disconnect", network, name]);
-        match cmd.envs(&self.env).output(self.stack.root()) {
-            Ok(_) => note!("detached {kind} controller {name} from {network}"),
-            Err(err) => {
-                let err = interrupt::before_recovery(err)?;
-                warn!("could not detach {kind} controller {name} from {network}: {err:#}");
-            }
-        }
-        Ok(())
     }
 
     /// Checks the project's folders and the resolved configuration, writes
@@ -834,7 +743,7 @@ impl<'a> Deployment<'a> {
         let (config, project) = match read {
             Ok(read) => read,
             Err(err) => {
-                let err = interrupt::before_recovery(err)?;
+                let err = self.interrupt.before_recovery(err)?;
                 self.announce(generated);
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
@@ -897,12 +806,12 @@ impl<'a> Deployment<'a> {
         let project = match compose::project_name(config) {
             Ok(project) => project,
             Err(err) => {
-                let err = interrupt::before_recovery(err)?;
+                let err = self.interrupt.before_recovery(err)?;
                 warn!("not removing replaced images: {err:#}");
                 return Ok(None);
             }
         };
-        let docker = images::Docker::new(&self.env, self.stack.root());
+        let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
         let before = images::before(&docker, &project)?;
         Ok(before.map(|before| (project, before, config)))
     }
@@ -920,12 +829,12 @@ impl<'a> Deployment<'a> {
         let services = match ingress::services(config) {
             Ok(services) => services,
             Err(err) => {
-                let err = interrupt::before_recovery(err)?;
+                let err = self.interrupt.before_recovery(err)?;
                 debug!("not managing DNS records: {err:#}");
                 return Ok(None);
             }
         };
-        let ready = interrupt::step(|| {
+        let ready = self.interrupt.step(|| {
             dns::gate(
                 self.config,
                 self.stack,
@@ -945,6 +854,7 @@ impl<'a> Deployment<'a> {
                 plan,
                 services: &services,
             }),
+            interrupt: self.interrupt.clone(),
         })
     }
 
@@ -953,7 +863,9 @@ impl<'a> Deployment<'a> {
         if !self.dns {
             return Ok(None);
         }
-        let ready = interrupt::step(|| dns::gate(self.config, self.stack, self.name, false))?;
+        let ready = self
+            .interrupt
+            .step(|| dns::gate(self.config, self.stack, self.name, false))?;
         let Some(ready) = ready else {
             return Ok(None);
         };
@@ -963,56 +875,19 @@ impl<'a> Deployment<'a> {
             ready,
             kept: self.inspect_every_profile(Overrides::NONE),
             active: None,
+            interrupt: self.interrupt.clone(),
         })
     }
 
     /// The resolved configuration with every profile, for which services
     /// are direct. Never logged or printed.
     fn inspect_every_profile(&self, overrides: Overrides) -> Result<Value> {
-        let json = compose::command(
+        let json = self.output(compose::command(
             self.stack,
             ["--profile", "*", "config", "--format", "json"],
             overrides,
-        )
-        .envs(&self.env)
-        .output(self.stack.root())?;
+        ))?;
         compose::parse_config(&json)
-    }
-
-    /// Warns when no running container, on any stack, is labelled as the
-    /// controller of `net`. The routes stay wired if the check fails.
-    fn check_controller(&self, net: Net) -> Result<()> {
-        let kind = net.as_str();
-        let filter = format!("label={}={kind}", ingress::CONTROLLER);
-        let cmd = Cmd::new(
-            "docker",
-            [
-                "ps",
-                "--filter",
-                &filter,
-                "--filter",
-                "status=running",
-                "--format",
-                "{{.ID}}",
-            ],
-        );
-        match cmd.envs(&self.env).output(self.stack.root()) {
-            Ok(ids) if ids.trim().is_empty() => warn!(
-                "found no running container with the label {}={kind}, which serves {kind} \
-                 routes; see {kind} controllers in docs/routes.md",
-                ingress::CONTROLLER,
-            ),
-            Ok(_) => debug!("a {kind} controller is running"),
-            Err(err) => {
-                let err = interrupt::before_recovery(err)?;
-                warn!(
-                    "could not check for a {kind} controller, a running container with the label \
-                 {}={kind}: {err:#}",
-                    ingress::CONTROLLER
-                );
-            }
-        }
-        Ok(())
     }
 
     /// Validates link networks and network collisions, writes
@@ -1025,7 +900,7 @@ impl<'a> Deployment<'a> {
                 warn!("{warning}");
             }
         }
-        interrupt::check()?;
+        self.interrupt.check()?;
         if networks::write(self.stack, &net_plan, self.config.docker_network())? {
             let removed = format!("removed {}: no service uses link networks", networks::FILE);
             if self.quiet {
@@ -1054,58 +929,6 @@ impl<'a> Deployment<'a> {
         Ok((wired, plan))
     }
 
-    /// The existing managed ingress networks of kind `net`: the per-stack
-    /// networks of registered stacks, and the networks whose `holo.stack`
-    /// label names a stack that is no longer registered. A network without
-    /// that label is in neither list.
-    fn discover_kind(&self, net: Net) -> Result<(Vec<String>, Vec<String>)> {
-        let kind = net.as_str();
-        let managed = format!("label={}=true", labels::MANAGED);
-        let ingress_filter = format!("label={}={kind}", networks::INGRESS_LABEL);
-        let format = format!("{{{{.Name}}}}\t{{{{.Label \"{}\"}}}}", labels::STACK);
-        let output = Cmd::new(
-            "docker",
-            [
-                "network",
-                "ls",
-                "--filter",
-                &managed,
-                "--filter",
-                &ingress_filter,
-                "--format",
-                &format,
-            ],
-        )
-        .envs(&self.env)
-        .output(self.stack.root());
-        let names = match output {
-            Ok(names) => names,
-            Err(err) => {
-                let err = interrupt::before_recovery(err)?;
-                return Err(err.context(format!(
-                    "could not list managed {kind} networks for controller"
-                )));
-            }
-        };
-        let stacks = self.config.stacks();
-        let rows: Vec<(&str, &str)> = names
-            .lines()
-            .map(|line| line.split_once('\t').unwrap_or((line, "")))
-            .map(|(name, stack)| (name.trim(), stack.trim()))
-            .collect();
-        let registered = stacks
-            .keys()
-            .map(|stack| networks::stack_ingress(self.config, stack, net))
-            .filter(|expected| rows.iter().any(|(name, _)| name == expected))
-            .collect();
-        let stale = rows
-            .iter()
-            .filter(|(_, stack)| !stack.is_empty() && !stacks.contains_key(*stack))
-            .map(|(name, _)| (*name).to_owned())
-            .collect();
-        Ok((registered, stale))
-    }
-
     /// Plans the routes from the resolved configuration, reports them, and
     /// writes the ingress file when there is anything to add.
     fn wire_ingress(&self, config: &Value) -> Result<Plan> {
@@ -1131,7 +954,7 @@ impl<'a> Deployment<'a> {
         if !self.quiet {
             report(&plan);
         }
-        interrupt::check()?;
+        self.interrupt.check()?;
         if ingress::write(self.stack, &plan)? {
             let removed = format!("removed {}: no service has a route", ingress::FILE);
             if self.quiet {
@@ -1177,7 +1000,7 @@ impl<'a> Deployment<'a> {
     /// and keeps the original error.
     fn clear_overrides_on_error<T>(&self, resolution: Result<T>) -> Result<T> {
         resolution.or_else(|err| {
-            let err = interrupt::before_recovery(err)?;
+            let err = self.interrupt.before_recovery(err)?;
             if let Err(remove) = networks::remove(self.stack) {
                 warn!("could not remove the old link networks file: {remove:#}");
             }
@@ -1195,20 +1018,19 @@ impl<'a> Deployment<'a> {
         if self.quiet {
             return Ok(());
         }
-        let raw = compose::command(
-            self.stack,
-            ["config", "--no-interpolate", "--format", "json"],
-            Overrides::NONE,
-        )
-        .envs(&self.env)
-        .output(self.stack.root())
-        .and_then(|json| compose::parse_config(&json));
+        let raw = self
+            .output(compose::command(
+                self.stack,
+                ["config", "--no-interpolate", "--format", "json"],
+                Overrides::NONE,
+            ))
+            .and_then(|json| compose::parse_config(&json));
         let raw = match raw {
             Ok(raw) => Some(raw),
             Err(err) => {
                 debug!(
                     "not checking literal values: {:#}",
-                    interrupt::before_recovery(err)?
+                    self.interrupt.before_recovery(err)?
                 );
                 None
             }
@@ -1237,10 +1059,10 @@ impl<'a> Deployment<'a> {
     /// The resolved configuration. It may contain secrets, so it is never
     /// logged or printed.
     fn inspect(&self, overrides: Overrides) -> Result<Value> {
-        let json = compose::command(self.stack, ["config", "--format", "json"], overrides)
-            .own_group(self.quiet)
-            .envs(&self.env)
-            .output(self.stack.root())?;
+        let json = self.output(
+            compose::command(self.stack, ["config", "--format", "json"], overrides)
+                .own_group(self.quiet),
+        )?;
         compose::parse_config(&json)
     }
 
@@ -1260,11 +1082,13 @@ impl<'a> Deployment<'a> {
                 .or_else(|| self.exported(key))
         };
         let current_user = || {
-            let user = Cmd::new("id", ["-un"]).output(self.stack.root()).ok()?;
+            let user = self.output(Cmd::new("id", ["-un"])).ok()?;
             Some(user.trim().to_owned())
         };
 
-        let credentials = interrupt::step(|| Credentials::resolve(dotenv, vars, current_user))??;
+        let credentials = self
+            .interrupt
+            .step(|| Credentials::resolve(dotenv, vars, current_user))??;
         let Some(credentials) = credentials else {
             note!("GHCR_TOKEN not set; skipping GHCR login");
             return Ok(());
@@ -1279,7 +1103,7 @@ impl<'a> Deployment<'a> {
 
     /// The value holo passes to child processes as `name`, if any.
     fn exported(&self, name: &str) -> Option<String> {
-        self.env
+        self.env()
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
@@ -1294,7 +1118,15 @@ impl<'a> Deployment<'a> {
     }
 
     fn run(&self, cmd: Cmd) -> Result<()> {
-        cmd.envs(&self.env).run(self.stack.root())
+        cmd.interrupt(&self.interrupt)
+            .envs(self.env())
+            .run(self.stack.root())
+    }
+
+    fn output(&self, cmd: Cmd) -> Result<String> {
+        cmd.interrupt(&self.interrupt)
+            .envs(self.env())
+            .output(self.stack.root())
     }
 }
 
@@ -1305,39 +1137,6 @@ fn revalidation_label(overrides: Overrides) -> Option<&'static str> {
         (false, true) => Some("routes"),
         (false, false) => None,
     }
-}
-
-/// Parses `docker ps -a --format '{{.Names}}\t{{.Networks}}'` output into the
-/// name and network list of each container.
-fn controller_rows(ps_output: &str) -> impl Iterator<Item = (&str, &str)> {
-    ps_output.lines().filter_map(|line| {
-        let (name, nets) = line.split_once('\t').unwrap_or((line, ""));
-        let name = name.trim();
-        (!name.is_empty()).then(|| (name, nets.trim()))
-    })
-}
-
-/// The names of containers that can and should be attached to `network`.
-fn controllers_to_attach<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
-    controller_rows(ps_output)
-        .filter(|(_, nets)| !is_unattachable_mode(nets) && !nets.split(',').any(|n| n == network))
-        .map(|(name, _)| name)
-        .collect()
-}
-
-/// The names of containers that are on `network`.
-fn controllers_on<'a>(ps_output: &'a str, network: &str) -> Vec<&'a str> {
-    controller_rows(ps_output)
-        .filter(|(_, nets)| nets.split(',').any(|n| n == network))
-        .map(|(name, _)| name)
-        .collect()
-}
-
-/// Host and none mode list only that network. A container that shares
-/// another one's namespace (`container:` or `service:` mode) lists no
-/// network; the `container:` prefix covers a Docker that prints the mode.
-fn is_unattachable_mode(nets: &str) -> bool {
-    nets.is_empty() || nets == "host" || nets == "none" || nets.starts_with("container:")
 }
 
 fn run_with_profile_fallback(

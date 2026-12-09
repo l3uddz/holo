@@ -340,17 +340,7 @@ fn is_yes(answer: &str) -> bool {
     answer.eq_ignore_ascii_case("y") || answer.eq_ignore_ascii_case("yes")
 }
 
-pub(crate) fn shell_path(path: &Path) -> String {
-    let path = path.to_string_lossy();
-    if path
-        .bytes()
-        .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
-    {
-        path.into_owned()
-    } else {
-        format!("'{}'", path.replace('\'', "'\\''"))
-    }
-}
+pub(crate) use holo_sys::fs::shell_path;
 
 /// Variables that make git use another repository than the one that holds
 /// `root`, from `git rev-parse --local-env-vars`.

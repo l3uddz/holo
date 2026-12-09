@@ -13,9 +13,10 @@ Cargo workspace; run commands from the repository root.
   defaults that depend on `HOME`, `stacks_dir` and `backup_dir`, come from
   `src/lib.rs` when the config loads. `src/env.rs`
   stores the variables of `holo env` in `env.toml` (mode 0600) and masks their
-  values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` is
-  the lock that makes changes to both files run one at a time, and
-  `src/save.rs` saves either file through a new temporary file.
+  values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` wraps
+  `holo-sys`'s advisory locks for config and env changes plus the backup lock,
+  and `src/save.rs` saves either file through `holo-sys`'s durable atomic
+  writer.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the registered stacks a command acts on (named as words, or every one),
   `address.rs` finds a service by its address (`name` or `stack/name`)
@@ -38,21 +39,22 @@ Cargo workspace; run commands from the repository root.
   `ingress.rs` plans tunnel routes (Dockflare
   labels) and direct routes (`holo.caddy` and `caddy_ingress_network` labels),
   and writes `.compose.auto.ingress.yml` (never for the containers labelled
-  `holo.ingress.controller: tunnel` or `direct`, which `deploy.rs` attaches
-  with `docker network connect`), `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
+  `holo.ingress.controller: tunnel` or `direct`, which `controllers.rs` attaches
+  with `docker network connect`), `controllers.rs` discovers ingress controller
+  networks, attaches/detaches controller containers, and checks for running
+  controllers, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
   Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
-  runs the `up`/`down`/`config` steps, `interrupt.rs` handles signals
+  runs the `up`/`down`/`config` steps, `lock.rs` takes the exclusive
+  per-stack advisory lock (`locks/stack-<name>.lock` under the config
+  directory) during those three commands, `interrupt.rs` handles signals
   for those three CLI commands and stops their child process groups,
   `git.rs` offers to commit and push repository changes after a successful
-  `up` or `down`, `guidance.rs` writes holo's guidance for coding agents
-  (the versioned block of `guidance.md` in `AGENTS.md`, and the import
-  lines in `CLAUDE.md` and `GEMINI.md`) for `holo agent init`, offers it
-  once after `up` or `down`, and refreshes it for `holo update`,
+  `up` or `down`,
   `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
   runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
-  atomically and safely replaces the user's files in a service directory
-  (no links followed, owner, mode and ACL kept), `overrides.rs` is
+  atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
+  file operations (`Dir`, `Entry`, `Version`), `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and
   `environment` of a `compose.local.yml` line by line, `dns.rs` creates and deletes the DNS records
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
@@ -75,7 +77,8 @@ Cargo workspace; run commands from the repository root.
   Keep the archive stream on stdout and away from container logs.
   `walk.rs` reads entries ahead of the writer in `archive.rs`.
   `extract.rs` unpacks app data and exchanges folders.
-  `config_archive.rs` saves and restores host preferences and stack files.
+  `config_archive/` (`backup.rs` and `restore.rs`) saves and restores host
+  preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
   `overview.rs` reads local runs, remote runs and the schedule without
   printing. `verify.rs` lists and verifies runs. `restore.rs` checks and
@@ -91,8 +94,16 @@ Cargo workspace; run commands from the repository root.
   `topics/` holds the overview and each topic as Markdown, built into the
   binary. A test in `crates/holo/src/main.rs` parses every `holo …` command
   in them and in the guidance block. Update a topic in the same branch as
-  the behaviour it describes. `holo agent init` calls `holo-docker`'s
-  `guidance.rs`.
+  the behaviour it describes. `guidance.rs` writes holo's guidance for coding
+  agents (the versioned block of `guidance.md` in `AGENTS.md`, and the import
+  lines in `CLAUDE.md` and `GEMINI.md`) for `holo agent init`, offers it once
+  after `up` or `down`, and refreshes it for `holo update`.
+- `crates/holo-sys`: shared OS-level primitives with no dependencies on
+  holo's domain crates: `fs.rs` (unique symlink-safe atomic writes, `parent_dir`,
+  `sync_dir`, `shell_path`), `dir.rs` (directory-relative fd operations keeping
+  owner, mode and ACL), `lock.rs` (symlink-safe `0600` advisory locks),
+  `process.rs` (PID-reserving `waitid(NOWAIT)` and process-group signalling),
+  and `signals.rs` (once-only conditional default signal registration).
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
@@ -194,7 +205,7 @@ file in `crates/holo-docker/src/templates/` must raise that template's
 `template_versions_match_their_text`, or existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
-In the same way, any change to `crates/holo-docker/src/guidance.md` must
+In the same way, any change to `crates/holo-agent/src/guidance.md` must
 raise `guidance::VERSION` and update the hash pinned in
 `guidance_version_matches_its_text`, or `holo update` never refreshes the
 block in existing repositories.

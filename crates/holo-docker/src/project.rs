@@ -16,6 +16,7 @@ use tracing::debug;
 
 use crate::exec::Cmd;
 use crate::infra;
+use crate::interrupt::Interrupt;
 use crate::stacks::{StackNesting, stack_nesting};
 
 /// The Compose label that holds the folder a container was started from.
@@ -30,6 +31,7 @@ pub(crate) fn check(
     stack: &str,
     project: &str,
     registry: &BTreeMap<String, PathBuf>,
+    interrupt: &Interrupt,
 ) -> Result<()> {
     let own = root
         .canonicalize()
@@ -48,6 +50,7 @@ pub(crate) fn check(
             &format,
         ],
     )
+    .interrupt(interrupt)
     .envs(env)
     .output(root)
     .with_context(|| format!("could not list the containers of the Compose project {project}"))?;

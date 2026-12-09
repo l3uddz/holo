@@ -475,7 +475,15 @@ fn plan_service(
         )));
     }
     let hostname = format!("{name}.{domain}");
-    let labels = route_labels(name, service, kind, &hostname, port, host_mode, settings)?;
+    let target = RouteTarget {
+        name,
+        service,
+        kind,
+        hostname: &hostname,
+        port,
+        host_mode,
+    };
+    let labels = target.labels(settings)?;
     let wiring = Wiring {
         service: name.to_owned(),
         networks,
@@ -491,62 +499,66 @@ fn plan_service(
     Ok((wiring, own_net))
 }
 
-/// The labels of a route that passed every check.
-fn route_labels(
-    name: &str,
-    service: &Value,
+struct RouteTarget<'a> {
+    name: &'a str,
+    service: &'a Value,
     kind: Kind,
-    hostname: &str,
+    hostname: &'a str,
     port: u16,
     host_mode: bool,
-    settings: &Settings<'_>,
-) -> Result<Vec<(&'static str, String)>, Skip> {
-    let lan_ip = if host_mode {
-        Some(settings.lan_ip.ok_or_else(|| {
-            Skip::Warn(format!(
-                "{name}: a host-mode service needs lan_ip; run holo config set lan_ip <ip>; \
-                 no route"
-            ))
-        })?)
-    } else {
-        None
-    };
-    let mut labels = match kind {
-        Kind::Public | Kind::Private => {
-            let target = lan_ip.unwrap_or_else(|| tunnel_target(name, service));
-            let group = if kind == Kind::Public {
-                settings.public_group
-            } else {
-                settings.private_group
-            };
-            vec![
-                ("dockflare.enable", "true".to_owned()),
-                ("dockflare.hostname", hostname.to_owned()),
-                (
-                    "dockflare.service",
-                    format!("http://{}", socket(target, port)),
-                ),
-                ("dockflare.access.groups", group.to_owned()),
-            ]
-        }
-        Kind::Direct => {
-            let upstream = lan_ip.map_or_else(
-                || format!("{{{{upstreams {port}}}}}"),
-                |ip| socket(ip, port),
-            );
-            let mut direct = vec![
-                (CADDY, hostname.to_owned()),
-                ("holo.caddy.reverse_proxy", upstream),
-            ];
-            let svc_labels = service.get("labels").and_then(Value::as_object);
-            if !host_mode && label(svc_labels, CADDY_INGRESS_NETWORK).is_none() {
-                direct.push((CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()));
+}
+
+impl RouteTarget<'_> {
+    /// The labels of a route that passed every check.
+    fn labels(&self, settings: &Settings<'_>) -> Result<Vec<(&'static str, String)>, Skip> {
+        let lan_ip = if self.host_mode {
+            Some(settings.lan_ip.ok_or_else(|| {
+                Skip::Warn(format!(
+                    "{}: a host-mode service needs lan_ip; run holo config set lan_ip <ip>; \
+                     no route",
+                    self.name
+                ))
+            })?)
+        } else {
+            None
+        };
+        let mut labels = match self.kind {
+            Kind::Public | Kind::Private => {
+                let target = lan_ip.unwrap_or_else(|| tunnel_target(self.name, self.service));
+                let group = if self.kind == Kind::Public {
+                    settings.public_group
+                } else {
+                    settings.private_group
+                };
+                vec![
+                    ("dockflare.enable", "true".to_owned()),
+                    ("dockflare.hostname", self.hostname.to_owned()),
+                    (
+                        "dockflare.service",
+                        format!("http://{}", socket(target, self.port)),
+                    ),
+                    ("dockflare.access.groups", group.to_owned()),
+                ]
             }
-            direct
-        }
-    };
-    labels.push((HOSTNAME, hostname.to_owned()));
-    Ok(labels)
+            Kind::Direct => {
+                let upstream = lan_ip.map_or_else(
+                    || format!("{{{{upstreams {}}}}}", self.port),
+                    |ip| socket(ip, self.port),
+                );
+                let mut direct = vec![
+                    (CADDY, self.hostname.to_owned()),
+                    ("holo.caddy.reverse_proxy", upstream),
+                ];
+                let svc_labels = self.service.get("labels").and_then(Value::as_object);
+                if !self.host_mode && label(svc_labels, CADDY_INGRESS_NETWORK).is_none() {
+                    direct.push((CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()));
+                }
+                direct
+            }
+        };
+        labels.push((HOSTNAME, self.hostname.to_owned()));
+        Ok(labels)
+    }
 }
 
 /// `ip:port`, with an IPv6 address in brackets.

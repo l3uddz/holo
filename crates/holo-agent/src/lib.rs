@@ -4,6 +4,8 @@
 //! the installed holo. `holo agent` adds facts about this host, but never a
 //! secret: only the names of `holo env` variables.
 
+pub mod guidance;
+
 use std::io::{self, Write};
 use std::process::ExitCode;
 
@@ -73,7 +75,7 @@ impl Topic {
 /// commands with the CLI of the binary.
 #[doc(hidden)]
 pub fn texts() -> impl Iterator<Item = &'static str> {
-    [OVERVIEW, holo_docker::guidance::text()]
+    [OVERVIEW, guidance::text()]
         .into_iter()
         .chain(Topic::value_variants().iter().map(|topic| topic.text()))
 }
@@ -87,7 +89,7 @@ pub fn texts() -> impl Iterator<Item = &'static str> {
 /// Fails when stdout cannot be written.
 pub fn run(args: &AgentArgs, config: &Config, version: &str) -> Result<ExitCode> {
     if let Some(AgentCommand::Init) = args.command {
-        return Ok(if holo_docker::guidance::init(config) {
+        return Ok(if guidance::init(config) {
             ExitCode::SUCCESS
         } else {
             ExitCode::FAILURE
@@ -124,7 +126,7 @@ fn write_host(config: &Config, version: &str, out: &mut impl Write) -> Result<()
         writeln!(out, "None yet.")?;
     } else {
         writeln!(out, "```text")?;
-        holo_docker::write_stacks(config, out)?;
+        holo_config::write_stacks(config, out)?;
         writeln!(out, "```")?;
     }
     let names = config.variable_names().collect::<Vec<_>>();
