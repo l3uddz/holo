@@ -3,6 +3,7 @@ use std::fmt;
 const PANE_COMMANDS: &[&str] = &[
     "agent",
     "agent init",
+    "completions",
     "config list",
     "config get",
     "config set",
@@ -194,6 +195,7 @@ mod tests {
         for (path, options, destination, confirm) in [
             ("agent", &[][..], Pane, false),
             ("agent init", &[], Pane, false),
+            ("completions", &[], Pane, false),
             ("docker up", &[], Pane, true),
             ("docker down", &[], Pane, true),
             ("docker config", &[], Pane, false),
