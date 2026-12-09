@@ -242,11 +242,6 @@ impl Override<'_> {
         }
     }
 
-    fn validated(&self) -> Result<()> {
-        let lock = StackLock::take(self.config, self.stack_name)?;
-        self.validated_with(&lock)
-    }
-
     fn validated_with(&self, lock: &StackLock) -> Result<()> {
         self.warn_if_disabled();
         Deployment::new(self.stack_name, self.stack, self.config).config_with_lock(lock)?;
@@ -449,21 +444,33 @@ impl Override<'_> {
             note!("no change to {}", path.display());
             return Ok(());
         }
-        match self.validated() {
-            Ok(()) => Ok(()),
-            Err(err) if err.is::<StackLockHeld>() => Err(err.context(format!(
-                "saved {}, but could not validate stack `{}` now; run `holo docker config {}` \
-                 when it ends",
-                path.display(),
-                self.stack_name,
-                self.stack_name
-            ))),
-            Err(err) => Err(err.context(format!(
+        let lock = match StackLock::take(self.config, self.stack_name) {
+            Ok(lock) => lock,
+            Err(err) if err.is::<StackLockHeld>() => {
+                return Err(err.context(format!(
+                    "saved {}, but could not validate stack `{}` now; run `holo docker config {}` \
+                     when it ends",
+                    path.display(),
+                    self.stack_name,
+                    self.stack_name
+                )));
+            }
+            Err(err) => {
+                return Err(err.context(format!(
+                    "saved {}, but could not validate stack `{}` because the stack lock could not \
+                     be acquired",
+                    path.display(),
+                    self.stack_name
+                )));
+            }
+        };
+        self.validated_with(&lock).with_context(|| {
+            format!(
                 "the stack's configuration is invalid; fix {} with `{}`, or remove it",
                 path.display(),
                 self.editor_hint()
-            ))),
-        }
+            )
+        })
     }
 }
 
