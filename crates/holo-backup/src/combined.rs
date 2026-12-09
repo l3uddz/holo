@@ -3,9 +3,11 @@
 use std::collections::BTreeMap;
 use std::io;
 
+use anyhow::Result;
+
 use crate::overview::{LocalRun, RemoteRun, size};
 use crate::table;
-use crate::verify::{local_fields, write_total};
+use crate::verify::{RunListEntry, local_fields, split_modes, write_run_list_json, write_total};
 
 /// One run of the list, keyed by its name without `.partial`.
 enum Entry {
@@ -67,6 +69,48 @@ pub(crate) fn write(
         .collect();
     holo_log::write_rows(out, &rows)?;
     write_total(out, rows.len(), total)
+}
+
+pub(crate) fn write_json(
+    out: &mut impl io::Write,
+    local: impl IntoIterator<Item = LocalRun>,
+    remote: impl IntoIterator<Item = RemoteRun>,
+) -> Result<()> {
+    let mut total = 0_u64;
+    let runs: Vec<_> = join(local, remote)
+        .into_values()
+        .rev()
+        .map(|entry| match entry {
+            Entry::Local(run, remote) => {
+                total = total.saturating_add(run.bytes);
+                let place = match remote {
+                    None => "local",
+                    Some(true) => "local+remote",
+                    Some(false) => "local+remote(incomplete)",
+                };
+                RunListEntry {
+                    name: run.name,
+                    place,
+                    state: run.state.to_string(),
+                    apps: Some(run.apps),
+                    bytes: run.bytes,
+                    modes: split_modes(&run.modes),
+                }
+            }
+            Entry::Remote(run) => {
+                total = total.saturating_add(run.bytes);
+                RunListEntry {
+                    state: run.state().to_owned(),
+                    name: run.name,
+                    place: "remote",
+                    apps: None,
+                    bytes: run.bytes,
+                    modes: Vec::new(),
+                }
+            }
+        })
+        .collect();
+    write_run_list_json(out, runs, total)
 }
 
 fn join(

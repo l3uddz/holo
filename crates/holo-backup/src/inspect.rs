@@ -2,17 +2,19 @@
 
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config};
 use holo_log::done;
+use serde::Serialize;
 
 use crate::manifest::{self, Archive, Kind, Manifest, Status, is_timestamp};
 use crate::{table, verify};
 
 /// `holo backup show [RUN]`: print manifest details of a finished run on stdout.
-pub(crate) fn show(config: &Config, run: &str) -> Result<ExitCode> {
+pub(crate) fn show(config: &Config, run: &str, json: bool) -> Result<ExitCode> {
     let dir = verify::run_dir(config, run)?;
     let manifest = Manifest::read(&dir)?;
     let name = dir
@@ -20,10 +22,16 @@ pub(crate) fn show(config: &Config, run: &str) -> Result<ExitCode> {
         .and_then(|name| name.to_str())
         .unwrap_or(&manifest.time);
     let mut out = io::stdout().lock();
-    write_run(&mut out, name, &manifest, table::now(), |text| {
-        config.mask_stored_values(text)
-    })
-    .context("failed to write to stdout")?;
+    if json {
+        write_run_json(&mut out, name, &manifest, |text| {
+            config.mask_stored_values(text)
+        })?;
+    } else {
+        write_run(&mut out, name, &manifest, table::now(), |text| {
+            config.mask_stored_values(text)
+        })
+        .context("failed to write to stdout")?;
+    }
     Ok(ExitCode::SUCCESS)
 }
 
@@ -63,6 +71,103 @@ fn check_run_name(run: &str) -> Result<()> {
         "expected a run name in backup_dir (YYYYMMDDTHHMMSSZ or YYYYMMDDTHHMMSSZ.partial), not \
          `{run}`"
     );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct ShowJson<'a> {
+    run: &'a str,
+    time: &'a str,
+    state: String,
+    host: &'a str,
+    version: &'a str,
+    format: u32,
+    data_dir: &'a std::path::Path,
+    uid: u32,
+    gid: u32,
+    stacks: Vec<&'a str>,
+    total_bytes: u64,
+    archives: Vec<ArchiveJson<'a>>,
+}
+
+#[derive(Serialize)]
+struct ArchiveJson<'a> {
+    target: String,
+    kind: Kind,
+    name: &'a str,
+    stack: Option<&'a str>,
+    status: Status,
+    mode: &'a str,
+    sha256: Option<&'a str>,
+    size: u64,
+    bytes_read: u64,
+    files: u64,
+    warnings: u64,
+    rules: Vec<RuleJson<'a>>,
+    skipped: &'a [PathBuf],
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct RuleJson<'a> {
+    pattern: String,
+    source: &'a str,
+}
+
+fn write_run_json(
+    out: &mut impl io::Write,
+    name: &str,
+    manifest: &Manifest,
+    mask: impl Fn(&str) -> String,
+) -> Result<()> {
+    let total_bytes = manifest
+        .archives
+        .iter()
+        .map(|archive| archive.size)
+        .fold(0_u64, u64::saturating_add);
+    let archives = manifest
+        .archives
+        .iter()
+        .map(|archive| ArchiveJson {
+            target: archive_target(archive),
+            kind: archive.kind,
+            name: &archive.name,
+            stack: archive.stack.as_deref(),
+            status: archive.status,
+            mode: &archive.mode,
+            sha256: archive.sha256.as_deref(),
+            size: archive.size,
+            bytes_read: archive.bytes_read,
+            files: archive.files,
+            warnings: archive.warnings,
+            rules: archive
+                .rules
+                .iter()
+                .map(|rule| RuleJson {
+                    pattern: mask(&rule.pattern),
+                    source: &rule.source,
+                })
+                .collect(),
+            skipped: &archive.skipped,
+            error: archive.error.as_deref().map(&mask),
+        })
+        .collect();
+    let payload = ShowJson {
+        run: name,
+        time: &manifest.time,
+        state: run_state(manifest),
+        host: &manifest.host,
+        version: &manifest.version,
+        format: manifest.format,
+        data_dir: &manifest.data_dir,
+        uid: manifest.uid,
+        gid: manifest.gid,
+        stacks: manifest.stacks.iter().map(|s| s.name.as_str()).collect(),
+        total_bytes,
+        archives,
+    };
+    serde_json::to_writer_pretty(&mut *out, &payload).context("failed to write JSON to stdout")?;
+    writeln!(out)?;
     Ok(())
 }
 

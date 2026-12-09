@@ -60,6 +60,9 @@ enum BackupCommand {
         /// List local runs and the runs on the backup remote in one list.
         #[arg(long)]
         all: bool,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Upload missing runs and apply retention without writing a new run.
     Upload,
@@ -87,6 +90,9 @@ enum BackupCommand {
         /// Run name, run folder, or latest.
         #[arg(default_value = "latest")]
         run: String,
+        /// Output as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a local backup run from `backup_dir`.
     Rm {
@@ -155,16 +161,21 @@ enum HelperCommand {
 pub fn run_backup(args: &BackupArgs, config: &Config, version: &str) -> Result<ExitCode> {
     match &args.command {
         BackupCommand::Create(args) => run::create(config, version, args),
-        BackupCommand::Ls { all: true, .. } => remote::ls_all(config),
         BackupCommand::Ls {
-            remote: true, host, ..
-        } => remote::ls(config, host.as_deref()),
-        BackupCommand::Ls { .. } => verify::ls(config),
+            all: true, json, ..
+        } => remote::ls_all(config, *json),
+        BackupCommand::Ls {
+            remote: true,
+            host,
+            json,
+            ..
+        } => remote::ls(config, host.as_deref(), *json),
+        BackupCommand::Ls { json, .. } => verify::ls(config, *json),
         BackupCommand::Upload => remote::upload(config),
         BackupCommand::Download { run, host } => remote::download(config, run, host.as_deref()),
         BackupCommand::Schedule { command } => schedule::run(config, command),
         BackupCommand::Verify { run } => verify::verify(config, run),
-        BackupCommand::Show { run } => inspect::show(config, run),
+        BackupCommand::Show { run, json } => inspect::show(config, run, *json),
         BackupCommand::Rm { run } => inspect::rm(config, run),
     }
 }
