@@ -1,0 +1,468 @@
+//! `holo system doctor`: read-only host diagnostic checks.
+//!
+//! Checks Docker, Compose, configuration, `env.toml` permissions, `data_dir`,
+//! btrfs status, registered stacks, `rclone` (when `backup_remote` is set),
+//! and credential presence without printing any secret values or modifying the
+//! host.
+
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::os::unix::fs::PermissionsExt as _;
+use std::process::{Command, ExitCode, Stdio};
+
+use anyhow::{Context as _, Result};
+use holo_config::{Config, Key};
+
+use crate::btrfs::{self, Health};
+
+const CREDENTIAL_NAMES: [&str; 5] = [
+    "GHCR_TOKEN",
+    "CLOUDFLARE_API_TOKEN",
+    "TUNNEL_TOKEN",
+    "PUSHOVER_APP_TOKEN",
+    "PUSHOVER_USER_KEY",
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Status {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+impl Status {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Warn => "warn",
+            Self::Fail => "fail",
+            Self::Skip => "skip",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Check {
+    status: Status,
+    name: &'static str,
+    detail: String,
+}
+
+impl Check {
+    fn new(status: Status, name: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            name,
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Runs every host diagnostic check and writes aligned rows to `out`.
+pub(crate) fn run(config: &Config, out: &mut impl Write) -> Result<ExitCode> {
+    let (docker, docker_present) = check_docker();
+    let checks = [
+        docker,
+        check_compose(docker_present),
+        check_config(config),
+        check_env(config),
+        check_data_dir(config),
+        check_btrfs(config),
+        check_stacks(config),
+        check_rclone(config),
+        check_credentials(|name| has_credential(config, name)),
+    ];
+    let has_fail = checks.iter().any(|check| check.status == Status::Fail);
+    let rows: Vec<Vec<String>> = checks
+        .into_iter()
+        .map(|check| {
+            vec![
+                check.status.as_str().to_owned(),
+                check.name.to_owned(),
+                check.detail,
+            ]
+        })
+        .collect();
+    holo_log::write_rows(out, &rows).context("write doctor report")?;
+    Ok(ExitCode::from(u8::from(has_fail)))
+}
+
+fn check_docker() -> (Check, bool) {
+    match run_probe("docker", &["version", "--format", "{{.Server.Version}}"]) {
+        Probe::Ok(output) => {
+            let version = output.trim();
+            let detail = if version.is_empty() {
+                "reachable".to_owned()
+            } else {
+                format!("daemon {version}")
+            };
+            (Check::new(Status::Ok, "docker", detail), true)
+        }
+        Probe::Failed => (
+            Check::new(Status::Fail, "docker", "cannot reach the Docker daemon"),
+            true,
+        ),
+        Probe::NotFound => (
+            Check::new(Status::Fail, "docker", "`docker` not found on PATH"),
+            false,
+        ),
+        Probe::Error(err) => (
+            Check::new(
+                Status::Fail,
+                "docker",
+                format!("failed to run docker: {err}"),
+            ),
+            false,
+        ),
+    }
+}
+
+fn check_compose(docker_present: bool) -> Check {
+    if !docker_present {
+        return Check::new(Status::Skip, "compose", "docker not found");
+    }
+    match run_probe("docker", &["compose", "version", "--short"]) {
+        Probe::Ok(output) => {
+            let version = output.trim();
+            let detail = if version.is_empty() {
+                "available".to_owned()
+            } else if version.starts_with('v') {
+                version.to_owned()
+            } else {
+                format!("v{version}")
+            };
+            Check::new(Status::Ok, "compose", detail)
+        }
+        Probe::Failed | Probe::NotFound | Probe::Error(_) => Check::new(
+            Status::Fail,
+            "compose",
+            "docker compose v2 plugin not available",
+        ),
+    }
+}
+
+fn check_config(config: &Config) -> Check {
+    let path = config.path();
+    if !path.is_file() {
+        return Check::new(
+            Status::Warn,
+            "config",
+            format!("{} (not created yet; using defaults)", path.display()),
+        );
+    }
+    if config.get(Key::Uid).is_none() || config.get(Key::Gid).is_none() {
+        return Check::new(
+            Status::Warn,
+            "config",
+            format!(
+                "{} (uid or gid unset; run `holo config set uid <uid>` and `holo config set gid \
+                 <gid>`)",
+                path.display()
+            ),
+        );
+    }
+    Check::new(Status::Ok, "config", path.display().to_string())
+}
+
+fn check_env(config: &Config) -> Check {
+    let path = config.env_path();
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            return Check::new(
+                Status::Skip,
+                "env",
+                format!("not created ({})", path.display()),
+            );
+        }
+        Err(err) => {
+            return Check::new(
+                Status::Warn,
+                "env",
+                format!("cannot inspect {}: {err}", path.display()),
+            );
+        }
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if mode & 0o077 != 0 {
+        return Check::new(
+            Status::Warn,
+            "env",
+            format!(
+                "{} has mode {mode:04o}; run `chmod 600 {}`",
+                path.display(),
+                path.display()
+            ),
+        );
+    }
+    let count = config.variable_names().count();
+    let noun = if count == 1 { "variable" } else { "variables" };
+    Check::new(
+        Status::Ok,
+        "env",
+        format!("{} (mode {mode:04o}, {count} {noun})", path.display()),
+    )
+}
+
+fn check_data_dir(config: &Config) -> Check {
+    let dir = config.data_dir();
+    match fs::metadata(&dir) {
+        Ok(meta) if meta.is_dir() => Check::new(Status::Ok, "data_dir", dir.display().to_string()),
+        Ok(_) => Check::new(
+            Status::Fail,
+            "data_dir",
+            format!("{} is not a directory", dir.display()),
+        ),
+        Err(err) if err.kind() == ErrorKind::NotFound => Check::new(
+            Status::Warn,
+            "data_dir",
+            format!("{} does not exist yet", dir.display()),
+        ),
+        Err(err) => Check::new(
+            Status::Fail,
+            "data_dir",
+            format!("cannot read {}: {err}", dir.display()),
+        ),
+    }
+}
+
+fn check_btrfs(config: &Config) -> Check {
+    match btrfs::check_dir(&config.data_dir()) {
+        Health::Ok { mount, verdict } => Check::new(
+            Status::Ok,
+            "btrfs",
+            format!("{} ({verdict})", mount.display()),
+        ),
+        Health::LowSpace { mount, verdict } => Check::new(
+            Status::Warn,
+            "btrfs",
+            format!("{} ({verdict})", mount.display()),
+        ),
+        Health::Unreadable { mount } => Check::new(
+            Status::Warn,
+            "btrfs",
+            format!("{} (could not read sysfs allocation)", mount.display()),
+        ),
+        Health::NotBtrfs(fstype) => Check::new(
+            Status::Skip,
+            "btrfs",
+            format!("not on btrfs ({fstype}; backups stop containers per app)"),
+        ),
+        Health::Unavailable => Check::new(Status::Skip, "btrfs", "data_dir unavailable"),
+    }
+}
+
+fn check_stacks(config: &Config) -> Check {
+    let stacks = config.stacks();
+    if stacks.is_empty() {
+        return Check::new(
+            Status::Warn,
+            "stacks",
+            "no stacks registered (run `holo stack new <name>` or `holo stack add <path>`)",
+        );
+    }
+    let mut missing = Vec::new();
+    let mut disabled = 0_usize;
+    for (name, path) in stacks {
+        if !path.is_dir() {
+            missing.push(name.as_str());
+        } else if !holo_config::is_stack_enabled(path) {
+            disabled += 1;
+        }
+    }
+    let total = stacks.len();
+    if !missing.is_empty() {
+        let available = total - missing.len();
+        return Check::new(
+            Status::Fail,
+            "stacks",
+            format!(
+                "{} missing or not a directory ({available}/{total} available)",
+                missing.join(", ")
+            ),
+        );
+    }
+    if disabled > 0 {
+        let enabled = total - disabled;
+        return Check::new(
+            Status::Ok,
+            "stacks",
+            format!("{total} registered ({enabled} enabled, {disabled} disabled)"),
+        );
+    }
+    Check::new(Status::Ok, "stacks", format!("{total} registered"))
+}
+
+fn check_rclone(config: &Config) -> Check {
+    if config.get(Key::BackupRemote).is_none() {
+        return Check::new(Status::Skip, "rclone", "backup_remote is not set");
+    }
+    match run_probe("rclone", &["version"]) {
+        Probe::Ok(output) => {
+            let detail = output
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .unwrap_or("available");
+            Check::new(Status::Ok, "rclone", detail)
+        }
+        Probe::NotFound => Check::new(
+            Status::Fail,
+            "rclone",
+            "`rclone` not found on PATH (required for backup_remote)",
+        ),
+        Probe::Failed | Probe::Error(_) => {
+            Check::new(Status::Fail, "rclone", "`rclone version` failed")
+        }
+    }
+}
+
+fn has_credential(config: &Config, name: &str) -> bool {
+    has_credential_with(config, name, |var| {
+        std::env::var_os(var).is_some_and(|value| !value.is_empty())
+    })
+}
+
+/// Checks whether a known credential is available where holo actually reads
+/// it: Pushover keys are read only from `holo env` (`env.toml`), while the
+/// others also read the process environment.
+fn has_credential_with(config: &Config, name: &str, in_env: impl FnOnce(&str) -> bool) -> bool {
+    if config.variable(name).is_some() {
+        return true;
+    }
+    !matches!(name, "PUSHOVER_APP_TOKEN" | "PUSHOVER_USER_KEY") && in_env(name)
+}
+
+fn check_credentials(present: impl Fn(&str) -> bool) -> Check {
+    let found: Vec<&str> = CREDENTIAL_NAMES
+        .into_iter()
+        .filter(|name| present(name))
+        .collect();
+    if found.is_empty() {
+        return Check::new(Status::Skip, "credentials", "none configured (optional)");
+    }
+    let has_app = found.contains(&"PUSHOVER_APP_TOKEN");
+    let has_user = found.contains(&"PUSHOVER_USER_KEY");
+    if has_app != has_user {
+        return Check::new(
+            Status::Warn,
+            "credentials",
+            format!(
+                "set: {} (Pushover needs both PUSHOVER_APP_TOKEN and PUSHOVER_USER_KEY)",
+                found.join(", ")
+            ),
+        );
+    }
+    Check::new(
+        Status::Ok,
+        "credentials",
+        format!("set: {}", found.join(", ")),
+    )
+}
+
+enum Probe {
+    Ok(String),
+    Failed,
+    NotFound,
+    Error(String),
+}
+
+/// Runs a diagnostic command without forwarding stored `holo env` secrets and
+/// discards stderr so host diagnostics cannot leak sensitive context text.
+fn run_probe(program: &str, args: &[&str]) -> Probe {
+    let output = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            Probe::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        }
+        Ok(_) => Probe::Failed,
+        Err(err) if err.kind() == ErrorKind::NotFound => Probe::NotFound,
+        Err(err) => Probe::Error(err.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn credentials_check_reports_only_names_and_warns_on_half_pushover() {
+        assert_eq!(
+            check_credentials(|_| false),
+            Check::new(Status::Skip, "credentials", "none configured (optional)")
+        );
+        assert_eq!(
+            check_credentials(|name| matches!(name, "GHCR_TOKEN" | "CLOUDFLARE_API_TOKEN")),
+            Check::new(
+                Status::Ok,
+                "credentials",
+                "set: GHCR_TOKEN, CLOUDFLARE_API_TOKEN"
+            )
+        );
+        let half = check_credentials(|name| name == "PUSHOVER_APP_TOKEN");
+        assert_eq!(half.status, Status::Warn);
+        assert!(half.detail.contains("PUSHOVER_USER_KEY"), "{}", half.detail);
+
+        // Pushover keys must be stored in `env.toml`; shell-only env vars do not count.
+        let tmp = TempDir::new().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert!(!has_credential_with(&config, "PUSHOVER_APP_TOKEN", |_| {
+            true
+        }));
+        assert!(!has_credential_with(&config, "PUSHOVER_USER_KEY", |_| true));
+        assert!(has_credential_with(&config, "CLOUDFLARE_API_TOKEN", |_| {
+            true
+        }));
+    }
+
+    #[test]
+    fn stacks_check_reports_empty_missing_and_disabled() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert_eq!(check_stacks(&config).status, Status::Warn);
+
+        let apps = tmp.path().join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let infra = tmp.path().join("infra");
+        fs::create_dir_all(&infra).unwrap();
+        fs::write(infra.join(".disabled"), "").unwrap();
+        config.add_stack("apps", &apps).unwrap();
+        config.add_stack("infra", &infra).unwrap();
+        assert_eq!(
+            check_stacks(&config),
+            Check::new(Status::Ok, "stacks", "2 registered (1 enabled, 1 disabled)")
+        );
+
+        fs::remove_dir_all(&apps).unwrap();
+        let broken = check_stacks(&config);
+        assert_eq!(broken.status, Status::Fail);
+        assert!(broken.detail.contains("apps missing"), "{}", broken.detail);
+    }
+
+    #[test]
+    fn env_check_flags_world_readable_mode_without_printing_values() {
+        let tmp = TempDir::new().unwrap();
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert_eq!(check_env(&config).status, Status::Skip);
+
+        config.set_variable("TUNNEL_TOKEN", "s3cret-value").unwrap();
+        let ok = check_env(&config);
+        assert_eq!(ok.status, Status::Ok);
+        assert!(ok.detail.contains("mode 0600, 1 variable"), "{}", ok.detail);
+        assert!(!ok.detail.contains("s3cret"));
+
+        fs::set_permissions(config.env_path(), fs::Permissions::from_mode(0o644)).unwrap();
+        let warn = check_env(&config);
+        assert_eq!(warn.status, Status::Warn);
+        assert!(warn.detail.contains("mode 0644"), "{}", warn.detail);
+        assert!(warn.detail.contains("chmod 600"), "{}", warn.detail);
+    }
+}
