@@ -13,9 +13,10 @@ Cargo workspace; run commands from the repository root.
   defaults that depend on `HOME`, `stacks_dir` and `backup_dir`, come from
   `src/lib.rs` when the config loads. `src/env.rs`
   stores the variables of `holo env` in `env.toml` (mode 0600) and masks their
-  values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` is
-  the lock that makes changes to both files run one at a time, and
-  `src/save.rs` saves either file through a new temporary file.
+  values, and `src/env_cli.rs` is the `holo env` command. `src/lock.rs` wraps
+  `holo-sys`'s advisory locks for config and env changes plus the backup lock,
+  and `src/save.rs` saves either file through `holo-sys`'s durable atomic
+  writer.
 - `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
   the registered stacks a command acts on (named as words, or every one),
   `address.rs` finds a service by its address (`name` or `stack/name`)
@@ -51,8 +52,8 @@ Cargo workspace; run commands from the repository root.
   `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
   runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
-  atomically and safely replaces the user's files in a service directory
-  (no links followed, owner, mode and ACL kept), `overrides.rs` is
+  atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
+  file operations (`Dir`, `Entry`, `Version`), `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and
   `environment` of a `compose.local.yml` line by line, `dns.rs` creates and deletes the DNS records
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
@@ -93,6 +94,12 @@ Cargo workspace; run commands from the repository root.
   in them and in the guidance block. Update a topic in the same branch as
   the behaviour it describes. `holo agent init` calls `holo-docker`'s
   `guidance.rs`.
+- `crates/holo-sys`: shared OS-level primitives with no dependencies on
+  holo's domain crates: `fs.rs` (unique symlink-safe atomic writes, `parent_dir`,
+  `sync_dir`, `shell_path`), `dir.rs` (directory-relative fd operations keeping
+  owner, mode and ACL), `lock.rs` (symlink-safe `0600` advisory locks),
+  `process.rs` (PID-reserving `waitid(NOWAIT)` and process-group signalling),
+  and `signals.rs` (once-only conditional default signal registration).
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
