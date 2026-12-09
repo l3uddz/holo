@@ -61,6 +61,9 @@ DNS records, preferences, key settings, backups and restores.
 - `holo docker ls`: services and whether they are enabled.
 - `holo config list`: preferences, their `HOLO_*` variables and values.
 - `holo env list`: key settings, with masked values.
+- `holo system doctor`: read-only host diagnostic checks (Docker, Compose,
+  config, `env.toml` mode, `data_dir`, btrfs, stacks, `rclone`, and
+  credential presence).
 
 ## Topics
 

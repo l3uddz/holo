@@ -434,6 +434,21 @@ holo uses `/opt` as `data_dir` by default, so you do not need to set it.
 
 ## Check the host
 
+Run read-only diagnostic checks across Docker, Compose, configuration,
+`env.toml` permissions, `data_dir`, btrfs, registered stacks, `rclone`,
+and credential presence:
+
+```sh
+holo system doctor
+```
+
+holo prints one line per check (`ok`, `warn`, `fail`, or `skip`) and exits
+with `0` when no check fails (`1` when one or more checks fail). If
+`config.toml` or `env.toml` is invalid, holo prints the load error on stderr
+and exits with `1` before the checks run, so no check rows are printed. It
+prints only credential variable names, never values, and changes nothing on the
+host.
+
 Check the btrfs filesystem of `data_dir`:
 
 ```sh
