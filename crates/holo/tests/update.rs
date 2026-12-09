@@ -2037,3 +2037,35 @@ fn update_never_writes_through_a_linked_agents_md() {
     );
     assert!(agents.is_symlink());
 }
+
+#[test]
+fn plugin_ls_outputs_valid_json_when_empty_and_populated() {
+    let fx = Fixture::new();
+    let empty = fx.holo().args(["plugin", "ls", "--json"]).output().unwrap();
+    assert!(empty.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&empty.stdout).unwrap(),
+        serde_json::json!([])
+    );
+
+    fx.github.publish(
+        "owner/holo-hello",
+        "v1.2.3",
+        "holo-hello",
+        &[("holo-hello", b"#!/bin/sh\n")],
+        Sums::Good,
+        false,
+    );
+    fx.holo()
+        .args(["plugin", "add", "hello", "owner/holo-hello"])
+        .assert()
+        .success();
+    let populated = fx.holo().args(["plugin", "ls", "--json"]).output().unwrap();
+    assert!(populated.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&populated.stdout).unwrap();
+    assert_eq!(json.as_array().unwrap().len(), 1);
+    assert_eq!(json[0]["name"], "hello");
+    assert_eq!(json[0]["state"], "installed");
+    assert_eq!(json[0]["repo"], "owner/holo-hello");
+    assert_eq!(json[0]["version"], "1.2.3");
+}

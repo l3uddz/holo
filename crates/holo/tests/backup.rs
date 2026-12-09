@@ -6631,3 +6631,96 @@ fn backup_rm_refuses_bad_names_links_locks_and_protected_folders() {
         .stderr(predicate::str::contains("is inside the run folder"));
     assert!(seeded.is_dir());
 }
+
+#[test]
+fn backup_ls_outputs_valid_json_for_local_remote_and_all() {
+    let fx = Fixture::with_rclone();
+    fx.app("alpha");
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.create().arg("--live").assert().success();
+    let name = fx.run().file_name().unwrap().to_str().unwrap().to_owned();
+
+    let local = fx.holo().args(["backup", "ls", "--json"]).output().unwrap();
+    assert!(local.status.success());
+    let local_json: serde_json::Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(
+        (
+            &local_json["runs"][0]["name"],
+            &local_json["runs"][0]["place"],
+            &local_json["runs"][0]["modes"]
+        ),
+        (
+            &serde_json::json!(name),
+            &serde_json::json!("local"),
+            &serde_json::json!(["live"])
+        )
+    );
+
+    let remote = fx
+        .remote()
+        .args(["backup", "ls", "--remote", "--json"])
+        .output()
+        .unwrap();
+    assert!(remote.status.success());
+    let remote_json: serde_json::Value = serde_json::from_slice(&remote.stdout).unwrap();
+    assert_eq!(
+        (
+            &remote_json["runs"][0]["name"],
+            &remote_json["runs"][0]["place"]
+        ),
+        (&serde_json::json!(FIRST_RUN), &serde_json::json!("remote"))
+    );
+
+    let all = fx
+        .remote()
+        .args(["backup", "ls", "--all", "--json"])
+        .output()
+        .unwrap();
+    assert!(all.status.success());
+    let all_json: serde_json::Value = serde_json::from_slice(&all.stdout).unwrap();
+    assert_eq!(all_json["runs"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn backup_show_outputs_valid_json_and_masks_stored_env_values() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    let secret = "s3cr3t-json-exclude-token";
+    fx.holo()
+        .args(["env", "set", "JSON_EXCLUDE_SECRET", secret])
+        .assert()
+        .success();
+    fs::write(
+        fx.path("stack/alpha/backup.toml"),
+        format!("exclude = [\"/tokens/{secret}/cache\"]\n"),
+    )
+    .unwrap();
+    fx.create().arg("--live").assert().success();
+    let name = fx.run().file_name().unwrap().to_str().unwrap().to_owned();
+
+    let show = fx
+        .holo()
+        .args(["backup", "show", "--json"])
+        .output()
+        .unwrap();
+    assert!(show.status.success());
+    let stdout = String::from_utf8(show.stdout).unwrap();
+    assert!(!stdout.contains(secret), "{stdout}");
+    let show_json: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(
+        (&show_json["run"], &show_json["time"], &show_json["state"]),
+        (
+            &serde_json::json!(name),
+            &serde_json::json!(name),
+            &serde_json::json!("complete")
+        )
+    );
+    let alpha = show_json["archives"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|archive| archive["target"] == "media/alpha")
+        .unwrap();
+    assert_eq!(alpha["rules"][0]["pattern"], "/tokens/********/cache");
+}

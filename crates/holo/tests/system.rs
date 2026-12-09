@@ -390,3 +390,78 @@ fn doctor_exits_nonzero_on_failures_and_zero_on_warnings_only() {
         .code(1)
         .stdout(predicate::str::contains("fail  stacks       apps missing"));
 }
+
+#[test]
+fn system_btrfs_status_outputs_valid_json() {
+    let host = Host::new();
+    let opt = host.path("opt");
+    let out = host
+        .sandbox
+        .holo(&[])
+        .env("HOLO_CONFIG", host.path("config.toml"))
+        .env("HOLO_DATA_DIR", &opt)
+        .env("HOLO_TEST_SYSFS", host.path("sys"))
+        .env("HOLO_TEST_MOUNTINFO", host.path("mountinfo"))
+        .args(["system", "btrfs", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let btrfs: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(
+        (&btrfs["uuid"], &btrfs["size_bytes"], &btrfs["verdict"]),
+        (
+            &serde_json::json!(UUID),
+            &serde_json::json!(256 * GIB),
+            &serde_json::json!("no balance needed")
+        )
+    );
+}
+
+#[test]
+fn system_doctor_outputs_valid_json_with_exit_codes() {
+    let host = Host::new();
+    let opt = host.path("opt");
+    let healthy = doctor_bin("healthy");
+    let broken = doctor_bin("broken");
+    let secret = "s3cr3t-doctor-json-token";
+    host.sandbox
+        .holo(&[])
+        .args(["config", "set", "data_dir", opt.to_str().unwrap()])
+        .assert()
+        .success();
+    host.sandbox
+        .holo(&[])
+        .args(["env", "set", "GHCR_TOKEN", secret])
+        .assert()
+        .success();
+
+    let mut ok_cmd = doctor_cmd(&host, &healthy);
+    ok_cmd.arg("--json");
+    let ok_out = ok_cmd.output().unwrap();
+    assert!(ok_out.status.success());
+    let ok_text = String::from_utf8(ok_out.stdout).unwrap();
+    assert!(!ok_text.contains(secret), "{ok_text}");
+    let ok_json: serde_json::Value = serde_json::from_str(&ok_text).unwrap();
+    assert_eq!(
+        (&ok_json["ok"], ok_json["checks"].as_array().unwrap().len()),
+        (&serde_json::json!(true), 9)
+    );
+
+    let mut fail_cmd = doctor_cmd(&host, &broken);
+    fail_cmd.arg("--json");
+    let fail_out = fail_cmd.output().unwrap();
+    assert_eq!(fail_out.status.code(), Some(1));
+    let fail_json: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    assert_eq!(
+        (
+            &fail_json["ok"],
+            &fail_json["checks"][0]["name"],
+            &fail_json["checks"][0]["status"]
+        ),
+        (
+            &serde_json::json!(false),
+            &serde_json::json!("docker"),
+            &serde_json::json!("fail")
+        )
+    );
+}
