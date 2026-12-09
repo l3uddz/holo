@@ -101,12 +101,18 @@ enum DockerCommand {
         /// Registered stacks, in this order [default: every registered stack]
         #[arg(value_name = "STACK")]
         stacks: Vec<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show managed containers and their status
     Ps {
         /// Registered stacks, in this order [default: every registered stack]
         #[arg(value_name = "STACK")]
         stacks: Vec<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Show logs of a service's container
     Logs(ops::LogsArgs),
@@ -247,12 +253,18 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
             )
         })
         .map(ok),
-        DockerCommand::Ls { stacks } => {
-            list(&target::select(&config, stacks, Order::InfraFirst)?).map(ok)
+        DockerCommand::Ls { stacks, json } => {
+            let selected = target::select(&config, stacks, Order::InfraFirst)?;
+            if *json {
+                list_json(&selected).map(ok)
+            } else {
+                list(&selected).map(ok)
+            }
         }
-        DockerCommand::Ps { stacks } => ops::ps(
+        DockerCommand::Ps { stacks, json } => ops::ps(
             &config,
             &target::select(&config, stacks, Order::InfraFirst)?,
+            *json,
         )
         .map(ok),
         DockerCommand::Logs(opts) => ops::logs(&config, opts),
@@ -616,6 +628,39 @@ fn each(
         }
         step(name, &opened).with_context(|| format!("stack {name}"))?;
     }
+    Ok(())
+}
+
+#[derive(serde::Serialize)]
+struct ServiceListEntry {
+    stack: String,
+    service: String,
+    address: String,
+    enabled: bool,
+    stack_enabled: bool,
+    service_enabled: bool,
+}
+
+fn list_json(selected: &[Selected]) -> Result<()> {
+    let mut entries = Vec::new();
+    for stack in selected {
+        let stack_enabled = stack.is_enabled();
+        for service in stack.open()?.services()? {
+            let service_enabled = service.is_enabled();
+            let id = service.id().clone();
+            entries.push(ServiceListEntry {
+                stack: stack.name.clone(),
+                service: id.clone(),
+                address: format!("{}/{id}", stack.name),
+                enabled: stack_enabled && service_enabled,
+                stack_enabled,
+                service_enabled,
+            });
+        }
+    }
+    let mut out = io::stdout().lock();
+    serde_json::to_writer_pretty(&mut out, &entries).context("failed to write JSON to stdout")?;
+    writeln!(out)?;
     Ok(())
 }
 
