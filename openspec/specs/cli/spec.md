@@ -8,7 +8,7 @@ Define how the `holo` binary dispatches commands, reports progress, and runs ext
 
 ### Requirement: Built-in commands and plugins
 
-holo SHALL provide the built-in commands `agent`, `backup`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, `system`, `tui`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments. It SHALL use the managed plugin if installed, or the program from `PATH` otherwise. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
+holo SHALL provide the built-in commands `agent`, `backup`, `completions`, `config`, `docker`, `env`, `plugin`, `restore`, `stack`, `system`, `tui`, and `update`. For any other command name, holo SHALL run `holo-<name>` with the remaining arguments. It SHALL use the managed plugin if installed, or the program from `PATH` otherwise. It SHALL exit with that program's exit code. The help text SHALL say that other commands run a managed plugin or a `holo-<name>` from `PATH`.
 
 #### Scenario: Plugin receives its arguments
 
@@ -192,3 +192,17 @@ holo SHALL keep the hidden command `__helper`, which only holo's backup helper c
 
 - **WHEN** the user runs `holo --help`
 - **THEN** the help lists `backup` and `restore`, and doesn't list `__helper`
+
+### Requirement: Shell completions
+
+`holo completions <shell>` SHALL write a completion script for `holo` to stdout for `bash`, `elvish`, `fish`, `powershell`, or `zsh`, and exit with 0. It SHALL omit hidden commands such as `__helper` and SHALL reject unknown shells with a usage error.
+
+#### Scenario: Generate completions for each supported shell
+
+- **WHEN** the user runs `holo completions <shell>` for `bash`, `elvish`, `fish`, `powershell`, or `zsh`
+- **THEN** stdout contains a non-empty completion script for `holo` without `__helper`, stderr is empty, and holo exits with 0
+
+#### Scenario: Unknown shell
+
+- **WHEN** the user runs `holo completions tcsh`
+- **THEN** holo fails with a usage error listing the supported shells

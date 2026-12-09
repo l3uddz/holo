@@ -7,10 +7,12 @@
 mod plugin;
 
 use std::ffi::OsString;
+use std::io::{self, Write as _};
 use std::process::ExitCode;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use clap::{CommandFactory as _, Parser, Subcommand};
+use clap_complete::Shell;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
 use holo_config::Config;
 use tracing::error;
@@ -41,6 +43,13 @@ enum Command {
 
     #[command(name = "__helper", hide = true)]
     Helper(holo_backup::HelperArgs),
+
+    /// Generate shell completion scripts for bash, zsh, fish, elvish, or PowerShell
+    Completions {
+        /// Shell to generate completions for
+        #[arg(value_enum)]
+        shell: Shell,
+    },
 
     /// Show or change host preferences exported as HOLO_* variables
     Config(holo_config::ConfigArgs),
@@ -133,15 +142,20 @@ fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {
 }
 
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
-    if let Command::Helper(args) = command {
-        return holo_backup::run_helper(args);
+    let success = |()| ExitCode::SUCCESS;
+    match command {
+        Command::Helper(args) => holo_backup::run_helper(args),
+        Command::Completions { shell } => write_completions(shell).map(success),
+        other => run_with_config(other, Config::load()?, level),
     }
-    let config = Config::load()?;
+}
+
+fn run_with_config(command: Command, config: Config, level: LevelFilter) -> Result<ExitCode> {
     let success = |()| ExitCode::SUCCESS;
     match command {
         Command::Agent(args) => holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
-        Command::Helper(_) => Ok(ExitCode::FAILURE),
+        Command::Helper(_) | Command::Completions { .. } => Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config).map(success),
         Command::Docker(args) => holo_docker::run(&args, config),
         Command::Env(args) => holo_config::run_env(&args, config).map(success),
@@ -162,6 +176,85 @@ fn command_tree() -> clap::Command {
     let mut command = Cli::command();
     command.build();
     command
+}
+
+fn write_completions(shell: Shell) -> Result<()> {
+    let mut buf = Vec::new();
+    let mut command = without_hidden(&Cli::command());
+    command.build();
+    clap_complete::generate(shell, &mut command, "holo", &mut buf);
+    io::stdout()
+        .lock()
+        .write_all(&buf)
+        .context("failed to write completions to stdout")
+}
+
+/// Rebuilds `source` without hidden subcommands (such as `__helper`) or hidden
+/// arguments so AOT shell completion scripts never expose internal items.
+fn without_hidden(source: &clap::Command) -> clap::Command {
+    let args: Vec<_> = source
+        .get_arguments()
+        .filter(|arg| !arg.is_hide_set())
+        .cloned()
+        .collect();
+    let visible: std::collections::HashSet<_> = args.iter().map(clap::Arg::get_id).collect();
+    let groups: Vec<_> = source
+        .get_groups()
+        .filter_map(|group| filter_group(group, &visible))
+        .collect();
+    let mut cmd = clap::Command::new(source.get_name().to_owned())
+        .aliases(
+            source
+                .get_visible_aliases()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+        )
+        .args(args)
+        .groups(groups)
+        .subcommands(
+            source
+                .get_subcommands()
+                .filter(|sub| !sub.is_hide_set())
+                .map(without_hidden),
+        )
+        .disable_help_subcommand(source.is_disable_help_subcommand_set())
+        .disable_help_flag(source.is_disable_help_flag_set())
+        .disable_version_flag(source.is_disable_version_flag_set())
+        .args_conflicts_with_subcommands(source.is_args_conflicts_with_subcommands_set())
+        .subcommand_required(source.is_subcommand_required_set())
+        .allow_external_subcommands(source.is_allow_external_subcommands_set())
+        .propagate_version(source.is_propagate_version_set());
+    if let Some(about) = source.get_about() {
+        cmd = cmd.about(about.clone());
+    }
+    if let Some(long_about) = source.get_long_about() {
+        cmd = cmd.long_about(long_about.clone());
+    }
+    if let Some(version) = source.get_version() {
+        cmd = cmd.version(version.to_owned());
+    }
+    cmd
+}
+
+fn filter_group(
+    group: &clap::ArgGroup,
+    visible: &std::collections::HashSet<&clap::Id>,
+) -> Option<clap::ArgGroup> {
+    let args: Vec<_> = group
+        .get_args()
+        .filter(|id| visible.contains(id))
+        .cloned()
+        .collect();
+    if args.is_empty() {
+        return None;
+    }
+    let mut copy = group.clone();
+    Some(
+        clap::ArgGroup::new(group.get_id().clone())
+            .args(args)
+            .multiple(copy.is_multiple())
+            .required(group.is_required_set()),
+    )
 }
 
 /// The names of the built-in commands, including clap's `help`, which a

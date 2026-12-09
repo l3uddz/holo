@@ -7917,3 +7917,49 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
             .contains("restart infra-redis-helper\n")
     );
 }
+
+#[test]
+fn completions_writes_scripts_for_each_shell_without_hidden_commands() {
+    let fx = Fixture::new();
+    // Corrupt the config file to prove `holo completions` never reads it.
+    fx.write("config.toml", "not = = toml\n");
+    for shell in ["bash", "elvish", "fish", "powershell", "zsh"] {
+        let out = fx
+            .holo()
+            .args(["completions", shell])
+            .assert()
+            .success()
+            .stderr("")
+            .stdout(
+                predicate::str::contains("holo")
+                    .and(predicate::str::contains("docker"))
+                    .and(predicate::str::contains("__helper").not())
+                    .and(predicate::str::contains("--scheduled").not()),
+            )
+            .get_output()
+            .stdout
+            .clone();
+        if shell == "fish" {
+            let stdout = String::from_utf8_lossy(&out);
+            assert!(
+                stdout.lines().any(|line| {
+                    line.contains("__fish_holo_using_subcommand agent")
+                        && line.contains("-a \"init\"")
+                }),
+                "fish completions should include `agent init`"
+            );
+            assert!(
+                !stdout.lines().any(|line| {
+                    line.contains("__fish_holo_using_subcommand agent")
+                        && line.contains("-a \"help\"")
+                }),
+                "fish completions must not offer `agent help` when help subcommand is disabled"
+            );
+        }
+    }
+    fx.holo()
+        .args(["completions", "tcsh"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("bash").and(predicate::str::contains("zsh")));
+}
