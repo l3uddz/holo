@@ -186,7 +186,11 @@ enum StackCommand {
         name: Option<String>,
     },
     /// List registered stacks
-    Ls,
+    Ls {
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Unregister a stack; its files are left alone
     Rm {
         /// Registered name
@@ -217,7 +221,12 @@ pub fn run_stack(args: &StackArgs, mut config: Config) -> Result<()> {
     match &args.command {
         StackCommand::New { name } => new_stack(&mut config, name),
         StackCommand::Add { target, name } => add(&mut config, target, name.as_deref()),
-        StackCommand::Ls => holo_config::write_stacks(&config, &mut io::stdout().lock()),
+        StackCommand::Ls { json: true } => {
+            holo_config::write_stacks_json(&config, &mut io::stdout().lock())
+        }
+        StackCommand::Ls { json: false } => {
+            holo_config::write_stacks(&config, &mut io::stdout().lock())
+        }
         StackCommand::Rm { name } => remove(&mut config, name),
         StackCommand::Enable { name } => set_enabled(&config, name, true),
         StackCommand::Disable { name } => set_enabled(&config, name, false),

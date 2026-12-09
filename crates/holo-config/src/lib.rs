@@ -26,6 +26,7 @@ use tracing::debug;
 
 pub use crate::cli::{
     ConfigArgs, STACK_DISABLED_MARKER, is_stack_enabled, run, write_preferences, write_stacks,
+    write_stacks_json,
 };
 pub use crate::env::{FILE_NAME as ENV_FILE_NAME, mask, shown};
 pub use crate::env_cli::{EnvArgs, run_env};
