@@ -196,8 +196,13 @@ of icons. Trace output masks the value of every variable that is not a
 Generate tab completions for `bash`, `zsh`, `fish`, `elvish`, or `powershell`:
 
 ```sh
+mkdir -p ~/.local/share/bash-completion/completions
 holo completions bash > ~/.local/share/bash-completion/completions/holo
+
+mkdir -p ~/.zfunc
 holo completions zsh > ~/.zfunc/_holo
+
+mkdir -p ~/.config/fish/completions
 holo completions fish > ~/.config/fish/completions/holo.fish
 ```
 
