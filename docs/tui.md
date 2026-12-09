@@ -239,7 +239,7 @@ These commands run in the Output pane:
 - `holo stack`: every command.
 - `holo docker`: `up`, `down`, `config`, `ls`, `ps`, `restart`, `enable`,
   `disable`, and `new`.
-- `holo backup`: `ls`, `verify`, and `schedule show`.
+- `holo backup`: `ls`, `show`, `rm`, `verify`, and `schedule show`.
 - `holo plugin`: every command.
 - `holo system btrfs status`.
 - `holo update --check`.
@@ -286,7 +286,7 @@ The screen shows the full command and asks before it runs one of these:
 - `holo plugin rm`.
 - `holo env unset`.
 - `holo backup create` and `holo restore`, without `--dry-run`.
-- `holo backup upload` and `holo backup schedule off`.
+- `holo backup rm`, `holo backup upload`, and `holo backup schedule off`.
 - `holo update`, without `--check`.
 
 Press `y` to run the command. Press `n`, Esc, or Ctrl-C to cancel. Enter

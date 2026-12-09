@@ -104,11 +104,43 @@ pub fn shown(name: &str, value: &str) -> String {
     }
 }
 
+/// Replaces every occurrence of any non-empty secret in `text` with `STARS`.
+/// Overlapping matches stay redacted across their full union.
+pub(crate) fn mask_in_text(text: &str, secrets: &[&str]) -> String {
+    if secrets.is_empty() {
+        return text.to_owned();
+    }
+    let mut masked = String::with_capacity(text.len());
+    let mut hidden_until = 0;
+    for (start, ch) in text.char_indices() {
+        let length = secrets
+            .iter()
+            .copied()
+            .filter(|secret| !secret.is_empty() && text[start..].starts_with(*secret))
+            .map(str::len)
+            .max()
+            .unwrap_or_default();
+        if start >= hidden_until {
+            if length == 0 {
+                masked.push(ch);
+            } else {
+                masked.push_str(STARS);
+            }
+        }
+        hidden_until = hidden_until.max(start + length);
+    }
+    masked
+}
+
 pub(super) struct VariableValues(BTreeMap<String, String>);
 
 impl VariableValues {
     pub(super) fn get(&self, name: &str) -> Option<&str> {
         self.0.get(name).map(String::as_str)
+    }
+
+    pub(super) fn values(&self) -> impl Iterator<Item = &str> {
+        self.0.values().map(String::as_str)
     }
 }
 
@@ -452,5 +484,18 @@ mod tests {
         let debug = format!("{:?}", result.unwrap());
         assert!(debug.contains("a********z"), "{debug}");
         assert!(!debug.contains("abc123xyz"), "{debug}");
+    }
+
+    #[test]
+    fn masks_embedded_and_overlapping_secrets() {
+        assert_eq!(
+            mask_in_text("/a/secret123/cache", &["secret123"]),
+            "/a/********/cache"
+        );
+        assert_eq!(
+            mask_in_text("prefix-abcd-suffix", &["abc", "bcd", ""]),
+            "prefix-********-suffix"
+        );
+        assert_eq!(mask_in_text("/cache/", &[]), "/cache/");
     }
 }

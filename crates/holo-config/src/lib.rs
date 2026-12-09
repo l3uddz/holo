@@ -341,6 +341,20 @@ impl Config {
         self.variables.iter().map(|(name, _)| name)
     }
 
+    /// Replaces occurrences of stored `holo env` values (and their active
+    /// environment overrides) in `text` with eight `*`, keeping surrounding
+    /// text visible.
+    #[must_use]
+    pub fn mask_stored_values(&self, text: &str) -> String {
+        let secrets: Vec<&str> = self
+            .variables
+            .iter()
+            .map(|(_, value)| value)
+            .chain(self.variable_overrides.values())
+            .collect();
+        env::mask_in_text(text, &secrets)
+    }
+
     /// Stores `value` as `name` after checking both, and saves `env.toml`
     /// with mode 0600 under the lock.
     ///
