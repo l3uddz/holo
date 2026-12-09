@@ -1,52 +1,135 @@
 //! Symlink-safe advisory file locking (`flock`).
 
 use std::fs::{self, File, TryLockError};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
-use anyhow::{Context as _, Result, bail};
-use rustix::fs::{Mode, OFlags};
+use anyhow::{Context as _, Result, bail, ensure};
+use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
-use crate::fs::parent;
+use crate::fs::{hidden_sibling, parent, parent_dir};
 
-/// Opens or creates a private (`0600`) lock file at `path` without following a
-/// symbolic link, creating missing parent directories first. Newly created
-/// lock files are explicitly chmodded to `0600` regardless of process umask,
-/// without replacing an existing lock inode.
+static LOCK_TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Opens or creates a private (`0600`) regular lock file at `path` without
+/// following a symbolic link, creating missing parent directories first.
+///
+/// Newly created lock files are initialized to mode `0600` via `fchmod` before
+/// being published atomically without replacing any existing lock inode.
+/// Existing paths are opened with `O_NONBLOCK` and checked to be regular files,
+/// so FIFOs and other special files are refused without blocking.
 ///
 /// # Errors
 ///
 /// Fails when parent directories cannot be created or `path` cannot be opened
-/// as a non-symlink file.
+/// as a regular, non-symlink file.
 pub fn open_lock(path: &Path) -> Result<File> {
     const ATTEMPTS: u32 = 8;
     if let Some(dir) = parent(path) {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
     }
-    let open_existing = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let create_new = open_existing | OFlags::CREATE | OFlags::EXCL;
-    let private = Mode::from_raw_mode(0o600);
+    let open_existing = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
     for _ in 0..ATTEMPTS {
         match rustix::fs::open(path, open_existing, Mode::empty()) {
-            Ok(fd) => return Ok(File::from(fd)),
+            Ok(fd) => return regular_lock_file(File::from(fd), path),
             Err(Errno::NOENT) => {}
             Err(err) => return Err(open_lock_error(path, err)),
         }
-        match rustix::fs::open(path, create_new, private) {
-            Ok(fd) => {
-                rustix::fs::fchmod(&fd, private)
-                    .map_err(std::io::Error::from)
-                    .with_context(|| format!("failed to restrict {}", path.display()))?;
-                return Ok(File::from(fd));
-            }
-            Err(Errno::EXIST) => {}
-            Err(err) => return Err(open_lock_error(path, err)),
+        if let Some(file) = create_private_lock(path)? {
+            return Ok(file);
         }
     }
     bail!(
         "failed to open the lock file {} after concurrent updates",
         path.display()
     )
+}
+
+fn regular_lock_file(file: File, path: &Path) -> Result<File> {
+    let meta = file
+        .metadata()
+        .with_context(|| format!("failed to inspect the lock file {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "failed to open the lock file {}, which must be a regular file and not a link",
+        path.display()
+    );
+    Ok(file)
+}
+
+/// Creates a private (`0600`) temporary sibling, applies `fchmod(0600)` before
+/// making it visible, and publishes it at `path` only if `path` does not yet
+/// exist. Returns `Ok(None)` when another process created `path` first.
+fn create_private_lock(path: &Path) -> Result<Option<File>> {
+    let private = Mode::from_raw_mode(0o600);
+    let (tmp, fd) = create_temp_lock(path, private)?;
+    if let Err(err) = rustix::fs::fchmod(&fd, private) {
+        let _ = fs::remove_file(&tmp);
+        return Err(std::io::Error::from(err))
+            .with_context(|| format!("failed to restrict {}", path.display()));
+    }
+    match publish_new_lock(&tmp, path) {
+        Ok(true) => Ok(Some(File::from(fd))),
+        Ok(false) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn create_temp_lock(path: &Path, mode: Mode) -> Result<(PathBuf, rustix::fd::OwnedFd)> {
+    const ATTEMPTS: u32 = 100;
+    const NAME_MAX: usize = 255;
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    for _ in 0..ATTEMPTS {
+        let n = LOCK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!(".{}.{n}.tmp", std::process::id());
+        let candidate = hidden_sibling(path, &suffix)?;
+        let tmp = if candidate
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
+        {
+            parent_dir(path).join(format!(".holo-lock{suffix}"))
+        } else {
+            candidate
+        };
+        match rustix::fs::open(&tmp, flags, mode) {
+            Ok(fd) => return Ok((tmp, fd)),
+            Err(Errno::EXIST) => {}
+            Err(err) => {
+                return Err(std::io::Error::from(err))
+                    .with_context(|| format!("failed to create {}", tmp.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to create a temporary lock file next to {}",
+        path.display()
+    )
+}
+
+/// Publishes `tmp` at `path` without overwriting an existing entry, cleaning up
+/// `tmp` whenever it was not moved away. Returns `Ok(true)` if published or
+/// `Ok(false)` if `path` already exists.
+fn publish_new_lock(tmp: &Path, path: &Path) -> Result<bool> {
+    match rustix::fs::renameat_with(CWD, tmp, CWD, path, RenameFlags::NOREPLACE) {
+        Ok(()) => return Ok(true),
+        Err(Errno::EXIST) => {
+            let _ = fs::remove_file(tmp);
+            return Ok(false);
+        }
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {}
+        Err(err) => {
+            let _ = fs::remove_file(tmp);
+            return Err(open_lock_error(path, err));
+        }
+    }
+    let linked = rustix::fs::linkat(CWD, tmp, CWD, path, AtFlags::empty());
+    let _ = fs::remove_file(tmp);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(Errno::EXIST) => Ok(false),
+        Err(err) => Err(open_lock_error(path, err)),
+    }
 }
 
 fn open_lock_error(path: &Path, err: Errno) -> anyhow::Error {
@@ -127,6 +210,23 @@ mod tests {
 
         let err = open_lock(&link).unwrap_err();
         assert!(err.to_string().contains("not a link"), "{err}");
+    }
+
+    #[test]
+    fn refuses_a_fifo_lock_file_without_blocking() {
+        let tmp = TempDir::new().unwrap();
+        let fifo = tmp.path().join("fifo.lock");
+        rustix::fs::mknodat(
+            CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
+
+        let err = open_lock(&fifo).unwrap_err();
+        assert!(err.to_string().contains("regular file"), "{err}");
     }
 
     #[test]
