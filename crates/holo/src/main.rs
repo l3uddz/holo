@@ -165,7 +165,7 @@ fn run_with_config(command: Command, config: Config, level: LevelFilter) -> Resu
         }
         Command::Restore(args) => holo_backup::run_restore(&args, &config),
         Command::Stack(args) => holo_docker::run_stack(&args, config).map(success),
-        Command::System(args) => holo_system::run(&args, &config).map(success),
+        Command::System(args) => holo_system::run(&args, &config),
         Command::Tui => holo_tui::run(command_tree()).map(success),
         Command::Update(args) => holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::External(command_line) => plugin::run(&command_line, &config, level),

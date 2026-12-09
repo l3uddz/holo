@@ -36,6 +36,7 @@ const PANE_COMMANDS: &[&str] = &[
     "plugin add",
     "plugin rm",
     "system btrfs status",
+    "system doctor",
 ];
 
 const TERMINAL_COMMANDS: &[&str] = &[
@@ -221,6 +222,7 @@ mod tests {
             ("backup schedule off", &[], Terminal, true),
             ("backup schedule show", &[], Pane, false),
             ("system btrfs status", &[], Pane, false),
+            ("system doctor", &[], Pane, false),
             ("restore", &[], Terminal, true),
             ("restore", &["--dry-run"], Terminal, false),
             ("update", &[], Restart, true),

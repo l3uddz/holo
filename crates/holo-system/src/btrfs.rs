@@ -56,6 +56,61 @@ struct Report {
     operation: Option<String>,
 }
 
+/// Summary of the btrfs filesystem check for `holo system doctor`.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Health {
+    /// `data_dir` is on btrfs and unallocated space is not low.
+    Ok { mount: PathBuf, verdict: String },
+    /// `data_dir` is on btrfs and unallocated space is below 10%.
+    LowSpace { mount: PathBuf, verdict: String },
+    /// `data_dir` is on btrfs, but `/sys/fs/btrfs` could not be read.
+    Unreadable { mount: PathBuf },
+    /// `data_dir` is on a non-btrfs filesystem.
+    NotBtrfs(String),
+    /// `data_dir` does not exist or its mount could not be determined.
+    Unavailable,
+}
+
+/// Checks whether `data_dir` sits on btrfs and whether a balance would help.
+pub(crate) fn check_dir(data_dir: &Path) -> Health {
+    let Ok(canonical) = fs::canonicalize(data_dir) else {
+        return Health::Unavailable;
+    };
+    if !canonical.is_dir() {
+        return Health::Unavailable;
+    }
+    let Ok(raw) = mountinfo::read() else {
+        return Health::Unavailable;
+    };
+    let mounts = mountinfo::parse(&raw);
+    let Some(mount) = mountinfo::containing(&mounts, &canonical) else {
+        return Health::Unavailable;
+    };
+    if mount.fstype != "btrfs" {
+        return Health::NotBtrfs(mount.fstype.clone());
+    }
+    match read(&canonical) {
+        Ok(report) => {
+            let free = unallocated(&report);
+            let text = verdict(report.size, free, report.data);
+            if is_low(report.size, free) {
+                Health::LowSpace {
+                    mount: report.mount.path,
+                    verdict: text,
+                }
+            } else {
+                Health::Ok {
+                    mount: report.mount.path,
+                    verdict: text,
+                }
+            }
+        }
+        Err(_) => Health::Unreadable {
+            mount: mount.path.clone(),
+        },
+    }
+}
+
 /// Prints the report for the filesystem that holds `data_dir`.
 ///
 /// # Errors
@@ -307,13 +362,16 @@ fn reclaim_line(reclaim: Reclaim) -> String {
     }
 }
 
+fn is_low(size_bytes: u64, unallocated: u64) -> bool {
+    u128::from(unallocated) * 10 < u128::from(size_bytes)
+}
+
 /// Whether a balance would help: only when unallocated space is below
 /// 10 % of the size, since unused space in chunks costs no disk space once
 /// it is trimmed, and only with at least 1 GiB of unused data chunks.
 fn verdict(size_bytes: u64, unallocated: u64, data: Space) -> String {
     let slack = data.allocated.saturating_sub(data.used);
-    let low = u128::from(unallocated) * 10 < u128::from(size_bytes);
-    if !low {
+    if !is_low(size_bytes, unallocated) {
         "no balance needed".to_owned()
     } else if slack >= GIB {
         format!(
