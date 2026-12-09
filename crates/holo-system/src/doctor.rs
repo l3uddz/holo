@@ -358,7 +358,10 @@ fn has_credential(config: &Config, name: &str) -> bool {
 /// it: Pushover keys are read only from `holo env` (`env.toml`), while the
 /// others also read the process environment.
 fn has_credential_with(config: &Config, name: &str, in_env: impl FnOnce(&str) -> bool) -> bool {
-    if config.variable(name).is_some() {
+    if config
+        .variable(name)
+        .is_some_and(|(value, _)| !value.is_empty())
+    {
         return true;
     }
     !matches!(name, "PUSHOVER_APP_TOKEN" | "PUSHOVER_USER_KEY") && in_env(name)
@@ -494,5 +497,20 @@ mod tests {
         assert_eq!(warn.status, Status::Warn);
         assert!(warn.detail.contains("mode 0644"), "{}", warn.detail);
         assert!(warn.detail.contains("chmod 600"), "{}", warn.detail);
+    }
+
+    #[test]
+    fn empty_stored_credentials_are_not_counted_as_available() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("env.toml"), "CLOUDFLARE_API_TOKEN = \"\"\n").unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert!(!has_credential_with(
+            &config,
+            "CLOUDFLARE_API_TOKEN",
+            |_| false
+        ));
+        assert!(has_credential_with(&config, "CLOUDFLARE_API_TOKEN", |_| {
+            true
+        }));
     }
 }
