@@ -16,8 +16,9 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["string"] }
 clap-verbosity-flag.workspace = true
+clap_complete.workspace = true
 holo-agent.workspace = true
 holo-backup.workspace = true
 holo-config.workspace = true

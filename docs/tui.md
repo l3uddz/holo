@@ -246,6 +246,7 @@ itself.
 These commands run in the Output pane:
 
 - `holo agent`: every command.
+- `holo completions`.
 - `holo config`: `list`, `get`, `set`, `unset`, and `path`.
 - `holo env`: `list`, `unset`, and `path`.
 - `holo stack`: every command.
