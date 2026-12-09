@@ -8,7 +8,7 @@ use ratatui::layout::{Position, Rect};
 use ratatui::widgets::{ListState, TableState};
 
 use crate::action::{Action, CHECK_ID, Destination};
-use crate::backups::Backups;
+use crate::backups::{Backups, RunRow};
 use crate::form::{FieldValue, Form, edit_text};
 use crate::menu::{self, Menu, RunAction};
 use crate::output::Output;
@@ -122,10 +122,18 @@ impl PaneAreas {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PaneFilter {
+    pub(crate) pane: Pane,
+    pub(crate) query: String,
+    pub(crate) editing: bool,
+}
+
 #[derive(Default)]
 pub(crate) struct App {
     pub(crate) catalog: Catalog,
     pub(crate) overlay: Option<Overlay>,
+    pub(crate) filter: Option<PaneFilter>,
     pub(crate) view: Option<Overview>,
     pub(crate) backups: Backups,
     pub(crate) show_backups: bool,
@@ -145,11 +153,17 @@ impl App {
             Ok(snapshot) => {
                 self.refresh(Ok(snapshot.stacks));
                 if let Some(facts) = snapshot.backups {
-                    self.backups.refresh(facts);
+                    let filter = self.filter_query(Pane::Backups).map(str::to_owned);
+                    self.backups.refresh(facts, filter.as_deref());
                 }
             }
             Err(err) => self.refresh(Err(err)),
         }
+    }
+
+    pub(crate) fn poll_remote(&mut self) {
+        let filter = self.filter_query(Pane::Backups).map(str::to_owned);
+        self.backups.poll_remote_with(filter.as_deref());
     }
 
     pub(crate) fn refresh(&mut self, view: Result<Overview, String>) {
@@ -159,7 +173,55 @@ impl App {
         }
     }
 
+    pub(crate) fn filter_query(&self, pane: Pane) -> Option<&str> {
+        self.active_filter(pane)
+            .map(|filter| filter.query.as_str())
+            .filter(|query| !query.is_empty())
+    }
+
+    pub(crate) fn active_filter(&self, pane: Pane) -> Option<&PaneFilter> {
+        self.filter.as_ref().filter(|filter| filter.pane == pane)
+    }
+
+    pub(crate) fn is_editing_filter(&self) -> bool {
+        self.filter.as_ref().is_some_and(|filter| filter.editing)
+    }
+
+    pub(crate) fn visible_stacks(&self) -> Vec<&StackOverview> {
+        let Some(view) = &self.view else {
+            return Vec::new();
+        };
+        let Some(query) = self.filter_query(Pane::Stacks) else {
+            return view.stacks.iter().collect();
+        };
+        let needle = query.to_lowercase();
+        view.stacks
+            .iter()
+            .filter(|stack| stack.name.to_lowercase().contains(&needle))
+            .collect()
+    }
+
+    pub(crate) fn visible_services(&self) -> Vec<&ServiceRow> {
+        let Some(stack) = self.selected_stack() else {
+            return Vec::new();
+        };
+        let Some(query) = self.filter_query(Pane::Services) else {
+            return stack.rows.iter().collect();
+        };
+        let needle = query.to_lowercase();
+        stack
+            .rows
+            .iter()
+            .filter(|row| service_matches(row, &needle))
+            .collect()
+    }
+
+    pub(crate) fn visible_backups(&self) -> Vec<&RunRow> {
+        self.backups.visible_rows(self.filter_query(Pane::Backups))
+    }
+
     fn toggle_backups(&mut self) -> Effect {
+        self.clear_filter();
         self.show_backups = !self.show_backups;
         self.focus = if self.show_backups {
             self.backups.open(Instant::now());
@@ -188,36 +250,32 @@ impl App {
     }
 
     fn replace_view(&mut self, view: Overview) {
-        let selected_stack = self.selected_stack();
-        let previous_name = selected_stack.map(|stack| stack.name.as_str());
-        let found =
-            previous_name.and_then(|name| view.stacks.iter().position(|stack| stack.name == name));
-        let stack_index = found.or_else(|| clamp(self.stacks.selected(), view.stacks.len()));
-        let service_index = stack_index
-            .and_then(|index| view.stacks.get(index))
-            .and_then(|stack| self.retain_service(found.and(selected_stack), stack));
-        self.stacks.select(stack_index);
-        self.services.select(service_index);
+        let previous_stack = self.selected_stack().map(|stack| stack.name.clone());
+        let previous_service = self.selected_row().map(|row| row.name.clone());
+        let old_stack_index = self.stacks.selected();
+        let old_service_index = self.services.selected();
         self.view = Some(view);
         self.config_error = None;
+        let visible_stacks = self.visible_stacks();
+        let found_stack = previous_stack
+            .as_deref()
+            .and_then(|name| visible_stacks.iter().position(|stack| stack.name == name));
+        let stack_index = found_stack.or_else(|| clamp(old_stack_index, visible_stacks.len()));
+        self.stacks.select(stack_index);
+        let visible_services = self.visible_services();
+        let service_index = if found_stack.is_some() {
+            previous_service
+                .as_deref()
+                .and_then(|name| visible_services.iter().position(|row| row.name == name))
+                .or_else(|| clamp(old_service_index, visible_services.len()))
+        } else {
+            clamp(None, visible_services.len())
+        };
+        self.services.select(service_index);
     }
 
-    fn retain_service(
-        &self,
-        previous: Option<&StackOverview>,
-        next: &StackOverview,
-    ) -> Option<usize> {
-        let old_index = previous.and(self.services.selected());
-        let old_name = old_index
-            .and_then(|index| previous?.rows.get(index))
-            .map(|row| &row.name);
-        old_name
-            .and_then(|name| next.rows.iter().position(|row| row.name == *name))
-            .or_else(|| clamp(old_index, next.rows.len()))
-    }
-
-    fn selected_stack(&self) -> Option<&StackOverview> {
-        self.view.as_ref()?.stacks.get(self.stacks.selected()?)
+    pub(crate) fn selected_stack(&self) -> Option<&StackOverview> {
+        self.visible_stacks().get(self.stacks.selected()?).copied()
     }
 
     fn selected_service(&self) -> Option<&ServiceRow> {
@@ -228,7 +286,105 @@ impl App {
     }
 
     fn selected_row(&self) -> Option<&ServiceRow> {
-        self.selected_stack()?.rows.get(self.services.selected()?)
+        self.visible_services()
+            .get(self.services.selected()?)
+            .copied()
+    }
+
+    fn selected_backup(&self) -> Option<&RunRow> {
+        self.backups.selected_with(self.filter_query(Pane::Backups))
+    }
+
+    fn selected_name_in(&self, pane: Pane) -> Option<String> {
+        match pane {
+            Pane::Stacks => self.selected_stack().map(|stack| stack.name.clone()),
+            Pane::Services => self.selected_row().map(|row| row.name.clone()),
+            Pane::Backups => self.selected_backup().map(|row| row.name.clone()),
+            Pane::Output => None,
+        }
+    }
+
+    fn reset_services(&mut self) {
+        let len = self.visible_services().len();
+        self.services = TableState::new().with_selected(clamp(None, len));
+    }
+
+    fn reselect_services(&mut self, previous_name: Option<&str>) {
+        let visible = self.visible_services();
+        let next = previous_name
+            .and_then(|name| visible.iter().position(|row| row.name == name))
+            .or_else(|| clamp(self.services.selected(), visible.len()));
+        self.services.select(next);
+    }
+
+    fn reselect_in(&mut self, pane: Pane, previous_name: Option<&str>) {
+        match pane {
+            Pane::Stacks => {
+                let old_service = self.selected_row().map(|row| row.name.clone());
+                let visible = self.visible_stacks();
+                let next = previous_name
+                    .and_then(|name| visible.iter().position(|stack| stack.name == name))
+                    .or_else(|| clamp(self.stacks.selected(), visible.len()));
+                let next_name = next
+                    .and_then(|index| visible.get(index))
+                    .map(|stack| stack.name.as_str());
+                let changed = next_name != previous_name;
+                self.stacks.select(next);
+                if changed {
+                    self.reset_services();
+                } else {
+                    self.reselect_services(old_service.as_deref());
+                }
+            }
+            Pane::Services => self.reselect_services(previous_name),
+            Pane::Backups => {
+                let filter = self.filter_query(Pane::Backups).map(str::to_owned);
+                self.backups
+                    .reselect_for_filter(previous_name, filter.as_deref());
+            }
+            Pane::Output => {}
+        }
+    }
+
+    fn start_filter(&mut self) {
+        if self.focus == Pane::Output {
+            return;
+        }
+        if let Some(filter) = &mut self.filter
+            && filter.pane == self.focus
+        {
+            filter.editing = true;
+            self.hint = None;
+            return;
+        }
+        self.clear_filter();
+        self.filter = Some(PaneFilter {
+            pane: self.focus,
+            query: String::new(),
+            editing: true,
+        });
+        self.hint = None;
+    }
+
+    fn finish_filter_edit(&mut self) {
+        if let Some(filter) = &mut self.filter
+            && filter.editing
+        {
+            if filter.query.is_empty() {
+                self.clear_filter();
+            } else {
+                filter.editing = false;
+            }
+        }
+    }
+
+    fn clear_filter(&mut self) {
+        let Some(pane) = self.filter.as_ref().map(|filter| filter.pane) else {
+            return;
+        };
+        let previous = self.selected_name_in(pane);
+        self.filter = None;
+        self.reselect_in(pane, previous.as_deref());
     }
 
     fn make_form(&self, index: usize) -> Option<Form> {
@@ -317,30 +473,32 @@ impl App {
 
     fn select_stack(&mut self, next: Option<usize>) {
         if next != self.stacks.selected() {
+            if self.active_filter(Pane::Services).is_some() {
+                self.filter = None;
+            }
             self.stacks.select(next);
-            self.services = TableState::new().with_selected(clamp(
-                None,
-                self.selected_stack().map_or(0, |stack| stack.rows.len()),
-            ));
+            self.reset_services();
         }
     }
 
     fn move_selection(&mut self, pane: Pane, movement: Move) {
         match pane {
             Pane::Stacks => {
-                let len = self.view.as_ref().map_or(0, |view| view.stacks.len());
+                let len = self.visible_stacks().len();
                 let next = movement.index(self.stacks.selected(), len);
                 self.select_stack(next);
             }
             Pane::Services => {
-                let len = self.selected_stack().map_or(0, |stack| stack.rows.len());
+                let len = self.visible_services().len();
                 self.services
                     .select(movement.index(self.services.selected(), len));
             }
-            Pane::Backups => self
-                .backups
-                .selection
-                .select(movement.index(self.backups.selection.selected(), self.backups.rows.len())),
+            Pane::Backups => {
+                let len = self.visible_backups().len();
+                self.backups
+                    .selection
+                    .select(movement.index(self.backups.selection.selected(), len));
+            }
             Pane::Output => match movement {
                 Move::Up => self.output.scroll(-1),
                 Move::Down => self.output.scroll(1),
@@ -349,6 +507,25 @@ impl App {
             },
         }
     }
+}
+
+fn service_matches(row: &ServiceRow, needle: &str) -> bool {
+    if row.name.to_lowercase().contains(needle) {
+        return true;
+    }
+    if let Some(route) = row
+        .containers
+        .as_ref()
+        .and_then(|containers| containers.route.as_ref())
+        && (route.hostname.to_lowercase().contains(needle)
+            || route.kind.to_lowercase().contains(needle))
+    {
+        return true;
+    }
+    row.directory
+        .as_ref()
+        .and_then(|dir| dir.template.as_ref())
+        .is_some_and(|template| template.name.to_lowercase().contains(needle))
 }
 
 pub(crate) fn clamp(index: Option<usize>, len: usize) -> Option<usize> {
@@ -414,6 +591,9 @@ fn scroll_pane(app: &App, position: Position, movement: Move) -> MouseEffect {
 pub(crate) fn mouse(app: &mut App, event: MouseEvent) -> Effect {
     if app.too_small {
         return Effect::None;
+    }
+    if matches!(event.kind, MouseEventKind::Down(_)) && app.is_editing_filter() {
+        app.finish_filter_edit();
     }
     if matches!(app.overlay, Some(Overlay::Menu(_)))
         && matches!(event.kind, MouseEventKind::Down(_) | MouseEventKind::Moved)
@@ -487,7 +667,7 @@ fn open_selected_menu(app: &mut App) -> Effect {
             .services
             .selected()
             .and_then(|index| app.pane_areas.services.beside_row(index)),
-        Pane::Backups if app.backups.selected().is_none() => {
+        Pane::Backups if app.selected_backup().is_none() => {
             app.hint = Some(SELECT_RUN.into());
             None
         }
@@ -509,7 +689,7 @@ fn open_menu(app: &mut App, anchor: Position) {
         return;
     }
     let menu = match app.focus {
-        Pane::Backups => app.backups.selected().map(|row| Menu::for_run(row, anchor)),
+        Pane::Backups => app.selected_backup().map(|row| Menu::for_run(row, anchor)),
         Pane::Stacks | Pane::Services => stack_menu(app, anchor),
         Pane::Output => None,
     };
@@ -546,7 +726,13 @@ pub(crate) fn key(app: &mut App, key: KeyEvent) -> Effect {
     if app.too_small && (key.code != KeyCode::Esc || key.kind != KeyEventKind::Press) {
         return Effect::None;
     }
-    dialog_key(app, key).unwrap_or_else(|| navigate(app, key))
+    if let Some(effect) = dialog_key(app, key) {
+        return effect;
+    }
+    if app.is_editing_filter() {
+        return filter_key(app, key);
+    }
+    navigate(app, key)
 }
 
 fn ctrl_c(app: &mut App, kind: KeyEventKind) -> Effect {
@@ -556,6 +742,10 @@ fn ctrl_c(app: &mut App, kind: KeyEventKind) -> Effect {
     if let Some(effect) = dialog_key(app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)) {
         return effect;
     }
+    if app.is_editing_filter() {
+        app.clear_filter();
+        return Effect::None;
+    }
     if app.output.running() {
         Effect::Interrupt
     } else {
@@ -563,12 +753,12 @@ fn ctrl_c(app: &mut App, kind: KeyEventKind) -> Effect {
     }
 }
 
-const fn editing(app: &App) -> bool {
+fn editing(app: &App) -> bool {
     !app.too_small
-        && matches!(
+        && (matches!(
             app.overlay,
             Some(Overlay::Palette(_) | Overlay::Form { .. })
-        )
+        ) || app.is_editing_filter())
 }
 
 fn accepts_key(app: &App, key: KeyEvent) -> bool {
@@ -577,7 +767,39 @@ fn accepts_key(app: &App, key: KeyEvent) -> bool {
         || (key.code == KeyCode::Char('u')
             && key.modifiers == KeyModifiers::CONTROL
             && !app.too_small
-            && matches!(app.overlay, Some(Overlay::Form { .. })))
+            && (matches!(app.overlay, Some(Overlay::Form { .. })) || app.is_editing_filter()))
+}
+
+fn filter_key(app: &mut App, key: KeyEvent) -> Effect {
+    let Some(pane) = app
+        .filter
+        .as_ref()
+        .filter(|filter| filter.editing)
+        .map(|filter| filter.pane)
+    else {
+        return Effect::None;
+    };
+    match key.code {
+        KeyCode::Esc if key.kind == KeyEventKind::Press => app.clear_filter(),
+        KeyCode::Enter if key.kind == KeyEventKind::Press => app.finish_filter_edit(),
+        KeyCode::Up => app.move_selection(pane, Move::Up),
+        KeyCode::Down => app.move_selection(pane, Move::Down),
+        KeyCode::Home => app.move_selection(pane, Move::First),
+        KeyCode::End => app.move_selection(pane, Move::Last),
+        KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
+            edit_filter_query(app, pane, String::clear);
+        }
+        _ => edit_filter_query(app, pane, |query| edit_text(query, key)),
+    }
+    Effect::None
+}
+
+fn edit_filter_query(app: &mut App, pane: Pane, update: impl FnOnce(&mut String)) {
+    let previous = app.selected_name_in(pane);
+    if let Some(filter) = &mut app.filter {
+        update(&mut filter.query);
+    }
+    app.reselect_in(pane, previous.as_deref());
 }
 
 fn dialog_key(app: &mut App, key: KeyEvent) -> Option<Effect> {
@@ -743,8 +965,15 @@ fn navigate(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::End | KeyCode::Char('G') => app.move_selection(app.focus, Move::Last),
         KeyCode::PageUp => app.output.page(false),
         KeyCode::PageDown => app.output.page(true),
+        KeyCode::Char('/') if key.kind == KeyEventKind::Press => {
+            app.start_filter();
+            return Effect::None;
+        }
+        KeyCode::Esc if key.kind == KeyEventKind::Press && app.filter.is_some() => {
+            app.clear_filter();
+        }
         KeyCode::Enter if key.kind == KeyEventKind::Press => return open_selected_menu(app),
-        KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v'))
+        KeyCode::Char(code @ (':' | ' ' | 'c' | 'u' | 'd' | 'v' | 'i' | 'x'))
             if key.kind == KeyEventKind::Press =>
         {
             return request_shortcut(app, code);
@@ -819,8 +1048,10 @@ fn backup_shortcut(app: &App, code: char) -> Result<Option<Action>, &'static str
     match code {
         'c' => Ok(Some(Action::builtin("backup create", vec![], vec![]))),
         'u' => Ok(Some(Action::builtin("backup upload", vec![], vec![]))),
+        'i' => selected_run_action(app, RunAction::Show).map(Some),
         'v' => selected_run_action(app, RunAction::Verify).map(Some),
         'd' => selected_run_action(app, RunAction::Download).map(Some),
+        'x' => selected_run_action(app, RunAction::Remove).map(Some),
         _ => Ok(None),
     }
 }
@@ -829,7 +1060,7 @@ fn selected_run_action(app: &App, action: RunAction) -> Result<Action, &'static 
     if app.focus != Pane::Backups {
         return Err("Focus the Backups pane to choose a run.");
     }
-    action.action(app.backups.selected().ok_or(SELECT_RUN)?)
+    action.action(app.selected_backup().ok_or(SELECT_RUN)?)
 }
 
 fn stack_shortcut(app: &App, code: char) -> Option<Action> {
@@ -1121,11 +1352,14 @@ mod tests {
             bytes: 1024,
             modes: "snapshot".into(),
         });
-        app.backups.refresh(BackupFacts {
-            folder: Some("/srv/backups".into()),
-            local: Ok(runs.into()),
-            schedule: Ok(ScheduleStatus::Off),
-        });
+        app.backups.refresh(
+            BackupFacts {
+                folder: Some("/srv/backups".into()),
+                local: Ok(runs.into()),
+                schedule: Ok(ScheduleStatus::Off),
+            },
+            None,
+        );
         app.backups.request_remote();
         app.backups.wait_for_remote();
         app.pane_areas.backups = PaneArea {
@@ -1253,6 +1487,7 @@ mod tests {
                 &mut app,
                 name,
                 vec![
+                    ("Details", Some("i"), &format!("holo backup show {name}")),
                     ("Verify", Some("v"), &format!("holo backup verify {name}")),
                     (
                         "Restore dry run",
@@ -1260,9 +1495,21 @@ mod tests {
                         &format!("holo restore --dry-run {name}"),
                     ),
                     ("Restore", None, &format!("holo restore {name}")),
+                    ("Remove local", Some("x"), &format!("holo backup rm {name}")),
                 ],
             );
         }
+        select_run(&mut app, PARTIAL);
+        send(&mut app, KeyCode::Enter);
+        assert_open_menu(
+            &mut app,
+            PARTIAL,
+            vec![(
+                "Remove local",
+                Some("x"),
+                &format!("holo backup rm {PARTIAL}"),
+            )],
+        );
         select_run(&mut app, REMOTE);
         send(&mut app, KeyCode::Enter);
         assert_open_menu(
@@ -1281,6 +1528,7 @@ mod tests {
         let mut app = backup_example();
         send(&mut app, KeyCode::Enter);
         send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Down);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert_eq!(
             key(&mut app, enter),
@@ -1292,6 +1540,7 @@ mod tests {
         );
 
         send(&mut app, KeyCode::Enter);
+        send(&mut app, KeyCode::Down);
         send(&mut app, KeyCode::Down);
         send(&mut app, KeyCode::Down);
         send(&mut app, KeyCode::Enter);
@@ -1526,6 +1775,256 @@ mod tests {
             key(app, KeyEvent::new(code, KeyModifiers::NONE)),
             Effect::None
         );
+    }
+
+    #[test]
+    fn show_and_remove_backup_run_actions_follow_local_eligibility() {
+        let mut app = backup_example();
+        for name in [LOCAL, BOTH] {
+            select_run(&mut app, name);
+            assert_eq!(
+                key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE)
+                ),
+                Effect::Run(expected_action(
+                    &["backup", "show", name],
+                    Destination::Pane,
+                    false
+                ))
+            );
+        }
+        for name in [LOCAL, PARTIAL, UNREADABLE] {
+            select_run(&mut app, name);
+            send(&mut app, KeyCode::Char('x'));
+            assert_eq!(
+                app.pending(),
+                Some(&expected_action(
+                    &["backup", "rm", name],
+                    Destination::Pane,
+                    true
+                ))
+            );
+            assert_eq!(
+                key(
+                    &mut app,
+                    KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE)
+                ),
+                Effect::Run(expected_action(
+                    &["backup", "rm", name],
+                    Destination::Pane,
+                    true
+                ))
+            );
+        }
+        for (name, code, hint) in [
+            (REMOTE, 'i', "This run is not in backup_dir."),
+            (REMOTE, 'x', "This run is not in backup_dir."),
+            (PARTIAL, 'i', "This run is incomplete."),
+            (UNREADABLE, 'i', "This run cannot be read."),
+        ] {
+            select_run(&mut app, name);
+            send(&mut app, KeyCode::Char(code));
+            assert_eq!(app.hint.as_deref(), Some(hint), "{name} {code}");
+            assert!(app.pending().is_none());
+        }
+    }
+
+    fn type_text(app: &mut App, text: &str) {
+        for ch in text.chars() {
+            send(app, KeyCode::Char(ch));
+        }
+    }
+
+    fn filter_example() -> App {
+        let mut app = App {
+            focus: Pane::Services,
+            catalog: crate::palette::tests::fixture(),
+            ..App::default()
+        };
+        app.refresh(Ok(Overview {
+            docker_available: true,
+            stacks: vec![
+                StackOverview {
+                    name: "infra".into(),
+                    path: "/srv/infra".into(),
+                    enabled: true,
+                    issue: None,
+                    rows: vec![
+                        ServiceRow {
+                            name: "alpha".into(),
+                            directory: Some(Directory {
+                                enabled: true,
+                                local: false,
+                                template: None,
+                            }),
+                            containers: None,
+                        },
+                        ServiceRow {
+                            name: "plex".into(),
+                            directory: Some(Directory {
+                                enabled: true,
+                                local: false,
+                                template: None,
+                            }),
+                            containers: None,
+                        },
+                    ],
+                },
+                StackOverview {
+                    name: "media".into(),
+                    path: "/srv/media".into(),
+                    enabled: true,
+                    issue: None,
+                    rows: vec![ServiceRow {
+                        name: "jellyfin".into(),
+                        directory: None,
+                        containers: None,
+                    }],
+                },
+            ],
+        }));
+        app
+    }
+
+    #[test]
+    fn slash_filter_narrows_services_acts_on_match_and_restores_selection() {
+        let mut app = filter_example();
+        send(&mut app, KeyCode::Char('/'));
+        send(&mut app, KeyCode::Char('q'));
+        assert_eq!(app.filter_query(Pane::Services), Some("q"));
+        assert!(app.visible_services().is_empty());
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL)
+            ),
+            Effect::None
+        );
+        type_text(&mut app, "PLEX");
+        send(&mut app, KeyCode::Enter);
+        assert!(!app.is_editing_filter());
+        assert_eq!(app.visible_services().len(), 1);
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char(' '), KeyModifiers::NONE)
+            ),
+            Effect::Run(expected_action(
+                &["docker", "disable", "infra/plex"],
+                Destination::Pane,
+                false
+            ))
+        );
+        send(&mut app, KeyCode::Esc);
+        assert!(app.filter.is_none());
+        assert_eq!(app.services.selected(), Some(1));
+    }
+
+    #[test]
+    fn slash_filter_narrows_stacks_and_clears_on_ctrl_c() {
+        let mut app = filter_example();
+        app.focus = Pane::Stacks;
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "med");
+        assert_eq!(app.selected_stack().map(|s| s.name.as_str()), Some("media"));
+        assert_eq!(
+            app.selected_row().map(|r| r.name.as_str()),
+            Some("jellyfin")
+        );
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Effect::None
+        );
+        assert!(app.filter.is_none());
+        assert_eq!(app.selected_stack().map(|s| s.name.as_str()), Some("media"));
+    }
+
+    #[test]
+    fn slash_filter_narrows_backups_and_clears_on_view_switch() {
+        let mut backups_app = backup_example();
+        send(&mut backups_app, KeyCode::Char('/'));
+        type_text(&mut backups_app, "remote");
+        send(&mut backups_app, KeyCode::Enter);
+        let names: Vec<_> = backups_app
+            .visible_backups()
+            .into_iter()
+            .map(|row| row.name.as_str())
+            .collect();
+        assert_eq!(names, vec![REMOTE, NOT_UPLOADED]);
+        send(&mut backups_app, KeyCode::Down);
+        assert_eq!(
+            backups_app.selected_backup().map(|r| r.name.as_str()),
+            Some(NOT_UPLOADED)
+        );
+        // Refreshing while filtered retains the selected run inside the filtered list.
+        backups_app.apply_refresh(Ok(Snapshot {
+            stacks: view(&["media"]),
+            backups: Some(BackupFacts {
+                folder: Some("/srv/backups".into()),
+                local: Ok(vec![LocalRun {
+                    name: "20261204T030000Z".into(),
+                    state: LocalRunState::Complete,
+                    apps: 1,
+                    bytes: 1024,
+                    modes: "snapshot".into(),
+                }]),
+                schedule: Ok(ScheduleStatus::Off),
+            }),
+        }));
+        assert_eq!(
+            backups_app.selected_backup().map(|r| r.name.as_str()),
+            Some(NOT_UPLOADED)
+        );
+        assert_eq!(
+            key(
+                &mut backups_app,
+                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE)
+            ),
+            Effect::BackupsToggled
+        );
+        assert!(backups_app.filter.is_none());
+    }
+
+    #[test]
+    fn slash_filter_edge_cases_stack_change_output_pane_and_running_ctrl_c() {
+        let mut app = filter_example();
+        // Changing the selected stack clears an active Services filter.
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "plex");
+        send(&mut app, KeyCode::Enter);
+        assert_eq!(app.filter_query(Pane::Services), Some("plex"));
+        app.focus = Pane::Stacks;
+        send(&mut app, KeyCode::Down);
+        assert!(app.filter.is_none());
+        assert_eq!(app.selected_stack().map(|s| s.name.as_str()), Some("media"));
+
+        // Pressing `/` in the Output pane does nothing.
+        app.focus = Pane::Output;
+        send(&mut app, KeyCode::Char('/'));
+        assert!(app.filter.is_none());
+
+        // Ctrl-C while editing a filter does not interrupt a running command.
+        app.focus = Pane::Services;
+        app.output.start(expected_action(
+            &["docker", "up", "media"],
+            Destination::Pane,
+            false,
+        ));
+        send(&mut app, KeyCode::Char('/'));
+        type_text(&mut app, "jel");
+        assert_eq!(
+            key(
+                &mut app,
+                KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Effect::None
+        );
+        assert!(app.filter.is_none());
+        assert!(app.output.running());
     }
 
     fn view(names: &[&str]) -> Overview {
