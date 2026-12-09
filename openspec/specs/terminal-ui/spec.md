@@ -155,7 +155,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for `agent`, `agent init`, `config`, `stack`, `env` (`list`/`unset`/`path`), `docker` (`up`/`down`/`config`/`ls`/`ps`/`restart`/`enable`/`disable`/`new`), `backup` (`ls`/`verify`/`schedule show`), `plugin`, `system` (`btrfs status`/`doctor`), and `update --check`. It SHALL show the last 2,000 lines of merged output in order and final status, keeping `holo env` values and resolved Compose config out of the pane.
+The screen SHALL capture output only for `agent`, `agent init`, `config`, `stack`, `env` (`list`/`unset`/`path`), `docker` (`up`/`down`/`config`/`ls`/`ps`/`restart`/`enable`/`disable`/`new`), `backup` (`ls`/`show`/`rm`/`verify`/`schedule show`), `plugin`, `system` (`btrfs status`/`doctor`), and `update --check`. It SHALL show the last 2,000 lines of merged output in order and final status, keeping `holo env` values and resolved Compose config out of the pane.
 
 #### Scenario: Output from a new action
 
@@ -172,7 +172,7 @@ The screen SHALL capture output only for `agent`, `agent init`, `config`, `stack
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `agent`, `agent init`, `docker ps`, or `docker restart` from the command palette
+- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `docker ps`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
 - **AND** no stored `holo env` value appears in the output
 
@@ -297,7 +297,7 @@ Before it starts the command, holo SHALL print the command and its arguments in 
 
 ### Requirement: Confirm destructive commands
 
-The screen SHALL require `y` before running Docker up, down, or restart, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup upload, backup schedule off, restore without `--dry-run`, or update without `--check`.
+The screen SHALL require `y` before running Docker up, down, or restart, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup rm, backup upload, backup schedule off, restore without `--dry-run`, or update without `--check`.
 
 #### Scenario: Confirm a command
 

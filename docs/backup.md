@@ -22,7 +22,9 @@ holo backup create --dry-run
 holo backup create
 holo backup create media/plex --exclude '/cache/'
 holo backup ls
+holo backup show latest
 holo backup verify latest
+holo backup rm 20261201T030000Z
 holo restore latest media/plex --dry-run
 holo restore latest media/plex
 ```
@@ -120,8 +122,19 @@ the total.
 An interrupted run has a `.partial` suffix. `latest` selects the newest finished run, which can contain failed
 apps.
 
+`holo backup show` prints the manifest details of a finished run: its time,
+state, host, holo version, paths, stacks, total size, every archive's
+status, mode, size and file count, plus any errors, warnings, exclusion
+rules, and skipped files. It defaults to `latest`, takes no backup lock,
+and refuses `.partial` runs.
+
 `holo backup verify` compares the hash of each archive with the manifest,
 and reads every archive to its end.
+
+`holo backup rm <run>` removes one local run folder (`YYYYMMDDTHHMMSSZ` or
+`YYYYMMDDTHHMMSSZ.partial`) from `backup_dir` while holding the backup
+lock. It refuses `latest`, paths outside `backup_dir`, and symbolic links,
+and leaves any remote copy on `backup_remote` untouched.
 
 ## Keep the newest runs
 

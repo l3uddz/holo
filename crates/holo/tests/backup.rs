@@ -6464,3 +6464,170 @@ fn sha256_hex(bytes: &[u8]) -> String {
             hex
         })
 }
+
+#[test]
+fn backup_show_prints_manifest_details_and_refuses_partial_runs() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fs::write(
+        fx.path("stack/alpha/backup.toml"),
+        "exclude = [\"/cache/\"]\n",
+    )
+    .unwrap();
+    fx.create().arg("--live").assert().success();
+    let run = fx.run();
+    let name = run.file_name().unwrap().to_str().unwrap().to_owned();
+
+    // Default `latest`, explicit run name, and explicit path all work.
+    for args in [
+        vec!["backup", "show"],
+        vec!["backup", "show", &name],
+        vec!["backup", "show", run.to_str().unwrap()],
+    ] {
+        fx.holo().args(&args).assert().success().stdout(
+            predicate::str::contains(&name)
+                .and(predicate::str::contains("state"))
+                .and(predicate::str::contains("complete"))
+                .and(predicate::str::contains("config"))
+                .and(predicate::str::contains("media/alpha"))
+                .and(predicate::str::contains("media/alpha exclude: /cache/")),
+        );
+    }
+
+    // Works without taking the backup lock.
+    let lock = holo_config::BackupLock::take(&fx.path("config/config.toml")).unwrap();
+    fx.holo().args(["backup", "show"]).assert().success();
+    drop(lock);
+
+    // Copied run under a non-timestamp folder still shows `manifest.time`, and
+    // stored `holo env` values are masked in exclusion patterns.
+    let secret = "s3cr3t-exclude-token";
+    fx.holo()
+        .args(["env", "set", "TEST_EXCLUDE_SECRET", secret])
+        .assert()
+        .success();
+    let copied = fx.path("saved-run");
+    fs::create_dir_all(&copied).unwrap();
+    let manifest = fs::read_to_string(run.join("manifest.toml"))
+        .unwrap()
+        .replace("/cache/", &format!("/tokens/{secret}/cache"));
+    fs::write(copied.join("manifest.toml"), manifest).unwrap();
+    fx.holo()
+        .args(["backup", "show", copied.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("saved-run")
+                .and(predicate::str::contains(&name))
+                .and(predicate::str::contains("/tokens/********/cache"))
+                .and(predicate::str::contains(secret).not()),
+        );
+
+    // `.partial` run is refused as incomplete.
+    let partial = format!("{FIRST_RUN}.partial");
+    fs::create_dir_all(fx.path("backups").join(&partial)).unwrap();
+    fx.holo()
+        .args(["backup", "show", &partial])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is incomplete"));
+}
+
+#[test]
+fn backup_rm_removes_local_finished_and_partial_runs_without_touching_remote() {
+    let fx = Fixture::with_rclone();
+    let first = fx.seed_run(FIRST_RUN);
+    let remote_copy = fx.move_to_remote(FIRST_RUN, "host");
+    let local_first = fx.seed_run(FIRST_RUN);
+    assert_eq!(first, local_first);
+    let partial_name = format!("{SECOND_RUN}.partial");
+    let partial = fx.path("backups").join(&partial_name);
+    fs::create_dir_all(&partial).unwrap();
+
+    fx.remote()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "removed local run {FIRST_RUN}"
+        )));
+    assert!(!local_first.exists());
+    assert!(remote_copy.join("manifest.toml").is_file());
+    assert!(!fx.path("rclone.log").exists());
+
+    fx.holo()
+        .args(["backup", "rm", &partial_name])
+        .assert()
+        .success();
+    assert!(!partial.exists());
+}
+
+#[test]
+fn backup_rm_refuses_bad_names_links_locks_and_protected_folders() {
+    let fx = Fixture::new();
+    // Invalid names fail before taking the backup lock.
+    let lock = holo_config::BackupLock::take(&fx.path("config/config.toml")).unwrap();
+    for bad in ["latest", "../stack", "/tmp/20261201T030000Z"] {
+        fx.holo()
+            .args(["backup", "rm", bad])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains(
+                "expected a run name in backup_dir",
+            ));
+    }
+    drop(lock);
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no local backup run"));
+
+    let outside = fx.path("outside-target");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep"), "ok").unwrap();
+    let link = fx.path("backups").join(FIRST_RUN);
+    fs::create_dir_all(fx.path("backups")).unwrap();
+    std::os::unix::fs::symlink(&outside, &link).unwrap();
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is a symbolic link"));
+    assert!(link.is_symlink());
+    assert!(outside.join("keep").is_file());
+    fs::remove_file(&link).unwrap();
+
+    fs::write(&link, "not a dir").unwrap();
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is not a directory"));
+    assert!(link.is_file());
+    fs::remove_file(&link).unwrap();
+
+    let seeded = fx.seed_run(FIRST_RUN);
+    let lock = holo_config::BackupLock::take(&fx.path("config/config.toml")).unwrap();
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("holds the backup lock"));
+    assert!(seeded.is_dir());
+    drop(lock);
+
+    let nested_stack = seeded.join("nested");
+    fs::create_dir_all(nested_stack.join("svc")).unwrap();
+    fs::write(nested_stack.join("svc/compose.yml"), "services: {}\n").unwrap();
+    fx.holo()
+        .args(["stack", "add", nested_stack.to_str().unwrap()])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["backup", "rm", FIRST_RUN])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("is inside the run folder"));
+    assert!(seeded.is_dir());
+}
