@@ -23,6 +23,13 @@ order. If you name none, they act on every registered stack, with the
 [infra stack](stacks.md#the-infra-stack) first (last for `down`). See
 [Several stacks](stacks.md#several-stacks).
 
+`up`, `down`, and `config` take an exclusive lock for one stack at a time so
+two commands cannot change the same stack's generated files or containers at
+once. holo keeps each lock file at `locks/stack-<name>.lock` in the
+configuration directory (outside the stack folder). If another holo command
+already holds that stack's lock, holo fails right away without changing any
+file or running `docker`. `ls` takes no lock.
+
 A `<service>` is its address: its name, such as `plex`, or `media/plex`
 when two stacks have that name. holo finds it in the registered stack that
 has it.
@@ -391,6 +398,8 @@ branch in that folder.
 - If `up` fails with `no service selected`, the stack has no enabled
   service left, and its containers keep running. Run
   `holo docker down <stack>` to stop them.
+- If `up`, `down` or `config` says `another holo command is already running on
+  stack`, wait for the other command on that stack to finish and run it again.
 - If `up` or `down` says that containers of another folder also use the
   Compose project, two folders have the same project name. See
   [Shared hosts](stacks.md#shared-hosts).
