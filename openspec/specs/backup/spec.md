@@ -953,7 +953,7 @@ After the space check passes, if free space in `backup_dir` minus the estimate (
 
 ### Requirement: Show backup run details
 
-`holo backup show [RUN]` SHALL read the manifest of a finished backup run (defaulting to `latest`, accepting a run name, run folder path, or `latest`) without taking the backup lock, and SHALL print its metadata, archive rows, and any archive errors, warnings, exclusions, or skipped paths on stdout. It SHALL refuse `.partial` runs as incomplete.
+`holo backup show [RUN]` SHALL read a finished run's manifest (defaulting to `latest`, accepting a run name, folder path, or `latest`) without taking the backup lock, and SHALL print its metadata (including recorded run time independent of folder name), archive rows, errors, warnings, exclusions, and skipped paths on stdout. Stored `holo env` values SHALL be masked in displayed exclusion patterns and archive errors. It SHALL refuse `.partial` runs as incomplete.
 
 #### Scenario: Inspect latest run
 

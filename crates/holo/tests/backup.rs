@@ -6499,6 +6499,30 @@ fn backup_show_prints_manifest_details_and_refuses_partial_runs() {
     fx.holo().args(["backup", "show"]).assert().success();
     drop(lock);
 
+    // Copied run under a non-timestamp folder still shows `manifest.time`, and
+    // stored `holo env` values are masked in exclusion patterns.
+    let secret = "s3cr3t-exclude-token";
+    fx.holo()
+        .args(["env", "set", "TEST_EXCLUDE_SECRET", secret])
+        .assert()
+        .success();
+    let copied = fx.path("saved-run");
+    fs::create_dir_all(&copied).unwrap();
+    let manifest = fs::read_to_string(run.join("manifest.toml"))
+        .unwrap()
+        .replace("/cache/", &format!("/tokens/{secret}/cache"));
+    fs::write(copied.join("manifest.toml"), manifest).unwrap();
+    fx.holo()
+        .args(["backup", "show", copied.to_str().unwrap()])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("saved-run")
+                .and(predicate::str::contains(&name))
+                .and(predicate::str::contains("/tokens/********/cache"))
+                .and(predicate::str::contains(secret).not()),
+        );
+
     // `.partial` run is refused as incomplete.
     let partial = format!("{FIRST_RUN}.partial");
     fs::create_dir_all(fx.path("backups").join(&partial)).unwrap();

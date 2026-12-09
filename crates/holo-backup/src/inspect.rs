@@ -20,7 +20,10 @@ pub(crate) fn show(config: &Config, run: &str) -> Result<ExitCode> {
         .and_then(|name| name.to_str())
         .unwrap_or(&manifest.time);
     let mut out = io::stdout().lock();
-    write_run(&mut out, name, &manifest, table::now()).context("failed to write to stdout")?;
+    write_run(&mut out, name, &manifest, table::now(), |text| {
+        config.mask_stored_values(text)
+    })
+    .context("failed to write to stdout")?;
     Ok(ExitCode::SUCCESS)
 }
 
@@ -68,6 +71,7 @@ fn write_run(
     name: &str,
     manifest: &Manifest,
     now: u64,
+    mask: impl Fn(&str) -> String,
 ) -> io::Result<()> {
     let total = manifest
         .archives
@@ -75,7 +79,8 @@ fn write_run(
         .map(|archive| archive.size)
         .fold(0_u64, u64::saturating_add);
     let header = vec![
-        row("run", table::name_and_age(name, now)),
+        row("run", name.to_owned()),
+        row("time", table::name_and_age(&manifest.time, now)),
         row("state", run_state(manifest)),
         row("host", manifest.host.clone()),
         row(
@@ -94,7 +99,7 @@ fn write_run(
     writeln!(out)?;
     let archives: Vec<Vec<String>> = manifest.archives.iter().map(archive_row).collect();
     holo_log::write_rows(out, &archives)?;
-    write_details(out, &manifest.archives)
+    write_details(out, &manifest.archives, &mask)
 }
 
 fn row(key: &str, value: String) -> Vec<String> {
@@ -155,7 +160,11 @@ fn archive_row(archive: &Archive) -> Vec<String> {
     ]
 }
 
-fn write_details(out: &mut impl io::Write, archives: &[Archive]) -> io::Result<()> {
+fn write_details(
+    out: &mut impl io::Write,
+    archives: &[Archive],
+    mask: &impl Fn(&str) -> String,
+) -> io::Result<()> {
     let mut separated = false;
     for archive in archives {
         if !has_details(archive) {
@@ -167,13 +176,18 @@ fn write_details(out: &mut impl io::Write, archives: &[Archive]) -> io::Result<(
         }
         let target = archive_target(archive);
         if let Some(err) = &archive.error {
-            writeln!(out, "{target} error: {err}")?;
+            writeln!(out, "{target} error: {}", mask(err))?;
         }
         if archive.warnings > 0 {
             writeln!(out, "{target} warnings: {}", archive.warnings)?;
         }
         for rule in &archive.rules {
-            writeln!(out, "{target} exclude: {} ({})", rule.pattern, rule.source)?;
+            writeln!(
+                out,
+                "{target} exclude: {} ({})",
+                mask(&rule.pattern),
+                rule.source
+            )?;
         }
         for skipped in &archive.skipped {
             writeln!(out, "{target} skipped: {}", skipped.display())?;
@@ -282,12 +296,13 @@ mod tests {
         let manifest = sample_manifest();
         let now = run_seconds("20261201T030000Z").unwrap() + 7_200;
         let mut out = Vec::new();
-        write_run(&mut out, "20261201T030000Z", &manifest, now).unwrap();
+        write_run(&mut out, "20261201T030000Z", &manifest, now, str::to_owned).unwrap();
         let text = String::from_utf8(out).unwrap();
         assert_eq!(
             text,
             concat!(
-                "run       20261201T030000Z (2h ago)\n",
+                "run       20261201T030000Z\n",
+                "time      20261201T030000Z (2h ago)\n",
                 "state     failed: 1\n",
                 "host      example-host\n",
                 "holo      0.23.0 (format 1)\n",
@@ -306,6 +321,34 @@ mod tests {
                 "apps/broken error: container stop timed out\n",
             )
         );
+    }
+
+    #[test]
+    fn prints_manifest_time_for_renamed_folder_and_masks_stored_env_values() {
+        let mut manifest = sample_manifest();
+        manifest.archives[1].rules.push(Rule {
+            pattern: "/tokens/s3cr3t-value/cache".into(),
+            source: "holo.backup.exclude on plex".into(),
+        });
+        let now = run_seconds("20261201T030000Z").unwrap() + 3_600;
+        let mut out = Vec::new();
+        write_run(&mut out, "saved-run", &manifest, now, |text| {
+            text.replace("s3cr3t-value", "********")
+        })
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("run       saved-run\n"), "{text}");
+        assert!(
+            text.contains("time      20261201T030000Z (1h ago)\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "apps/plex exclude: /tokens/********/cache (holo.backup.exclude on plex)"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("s3cr3t-value"), "{text}");
     }
 
     #[test]
