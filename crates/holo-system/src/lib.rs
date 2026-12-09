@@ -2,7 +2,10 @@
 //! table that other crates read.
 
 mod btrfs;
+mod doctor;
 pub mod mountinfo;
+
+use std::process::ExitCode;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -19,6 +22,8 @@ pub struct SystemArgs {
 enum SystemCommand {
     /// Check the btrfs filesystem that holds `data_dir`
     Btrfs(BtrfsArgs),
+    /// Run read-only diagnostic checks of the host environment
+    Doctor,
 }
 
 #[derive(Debug, Args)]
@@ -38,12 +43,14 @@ enum BtrfsCommand {
 /// # Errors
 ///
 /// Fails when the command fails, such as when `data_dir` is not on btrfs.
-pub fn run(args: &SystemArgs, config: &Config) -> Result<()> {
+pub fn run(args: &SystemArgs, config: &Config) -> Result<ExitCode> {
     match &args.command {
         SystemCommand::Btrfs(btrfs) => match btrfs.command {
             BtrfsCommand::Status => {
-                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock())
+                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock())?;
+                Ok(ExitCode::SUCCESS)
             }
         },
+        SystemCommand::Doctor => doctor::run(config, &mut std::io::stdout().lock()),
     }
 }

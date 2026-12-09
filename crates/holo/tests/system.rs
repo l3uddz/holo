@@ -218,3 +218,175 @@ fn low_unallocated_space_with_unused_chunks_suggests_a_balance() {
             "verdict     unallocated space is low; a balance can return 6.0 GiB of unused data chunks\n",
         ));
 }
+
+fn doctor_bins() -> &'static Path {
+    static DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = common::process_bin_root("holo-system-bins");
+        common::write_executable(&root.join("healthy/docker"), HEALTHY_DOCKER);
+        common::write_executable(&root.join("healthy/rclone"), HEALTHY_RCLONE);
+        common::write_executable(&root.join("healthy-no-rclone/docker"), HEALTHY_DOCKER);
+        common::write_executable(&root.join("broken/docker"), BROKEN_DOCKER);
+        root
+    })
+}
+
+fn doctor_bin(name: &str) -> PathBuf {
+    doctor_bins().join(name)
+}
+
+const HEALTHY_DOCKER: &str = r#"#!/bin/sh
+if [ -n "${HOLO_DOCTOR_ENV_LOG:-}" ]; then
+  [ -n "${CLOUDFLARE_API_TOKEN:-}" ] && echo "CLOUDFLARE_API_TOKEN" >> "$HOLO_DOCTOR_ENV_LOG"
+  [ -n "${TUNNEL_TOKEN:-}" ] && echo "TUNNEL_TOKEN" >> "$HOLO_DOCTOR_ENV_LOG"
+fi
+case "$1" in
+  version) echo "28.1.0" ;;
+  compose) echo "2.35.1" ;;
+  *) exit 1 ;;
+esac
+"#;
+
+const BROKEN_DOCKER: &str = "#!/bin/sh\nexit 1\n";
+
+const HEALTHY_RCLONE: &str = r#"#!/bin/sh
+echo "rclone v1.69.0"
+"#;
+
+fn doctor_cmd(host: &Host, bin: &Path) -> assert_cmd::Command {
+    let mut cmd = host.sandbox.holo(&[]);
+    cmd.env("PATH", bin)
+        .env("HOLO_TEST_MOUNTINFO", host.path("mountinfo"))
+        .env("HOLO_TEST_SYSFS", host.path("sys"))
+        .env_remove("GHCR_TOKEN")
+        .env_remove("CLOUDFLARE_API_TOKEN")
+        .env_remove("TUNNEL_TOKEN")
+        .env_remove("PUSHOVER_APP_TOKEN")
+        .env_remove("PUSHOVER_USER_KEY")
+        .args(["system", "doctor"]);
+    cmd
+}
+
+#[test]
+fn doctor_passes_on_healthy_host_and_never_exposes_secrets() {
+    let host = Host::new();
+    let bin = doctor_bin("healthy");
+    let apps = host.path("stacks/apps");
+    fs::create_dir_all(apps.join("web")).unwrap();
+    fs::write(apps.join("web/compose.yml"), "services: {}\n").unwrap();
+
+    for args in [
+        vec!["config", "set", "uid", "1000"],
+        vec!["config", "set", "gid", "1000"],
+        vec![
+            "config",
+            "set",
+            "data_dir",
+            host.path("opt").to_str().unwrap(),
+        ],
+        vec!["config", "set", "backup_remote", "b2:holo-bucket"],
+        vec!["stack", "add", apps.to_str().unwrap()],
+    ] {
+        host.sandbox.holo(&[]).args(args).assert().success();
+    }
+    host.sandbox
+        .holo(&[])
+        .args([
+            "env",
+            "set",
+            "CLOUDFLARE_API_TOKEN",
+            "cf-super-secret-value",
+        ])
+        .assert()
+        .success();
+    host.sandbox
+        .holo(&[])
+        .args(["env", "set", "TUNNEL_TOKEN", "tunnel-super-secret-value"])
+        .assert()
+        .success();
+
+    let env_log = host.path("probe.env");
+    doctor_cmd(&host, &bin)
+        .env("HOLO_DOCTOR_ENV_LOG", &env_log)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("ok  docker       daemon 28.1.0\n")
+                .and(predicate::str::contains("ok  compose      v2.35.1\n"))
+                .and(predicate::str::contains("ok  config       "))
+                .and(predicate::str::contains("ok  env          "))
+                .and(predicate::str::contains("ok  data_dir     "))
+                .and(predicate::str::contains("ok  btrfs        "))
+                .and(predicate::str::contains("ok  stacks       1 registered\n"))
+                .and(predicate::str::contains(
+                    "ok  rclone       rclone v1.69.0\n",
+                ))
+                .and(predicate::str::contains(
+                    "ok  credentials  set: CLOUDFLARE_API_TOKEN, TUNNEL_TOKEN\n",
+                ))
+                .and(predicate::str::contains("cf-super-secret-value").not())
+                .and(predicate::str::contains("tunnel-super-secret-value").not()),
+        )
+        .stderr(
+            predicate::str::contains("cf-super-secret-value")
+                .not()
+                .and(predicate::str::contains("tunnel-super-secret-value").not()),
+        );
+    // Diagnostic subprocesses must not receive stored `holo env` secrets.
+    let seen = fs::read_to_string(&env_log).unwrap_or_default();
+    assert!(seen.trim().is_empty(), "probe saw secrets: {seen}");
+}
+
+#[test]
+fn doctor_exits_nonzero_on_failures_and_zero_on_warnings_only() {
+    let host = Host::new();
+    let broken = doctor_bin("broken");
+    let healthy = doctor_bin("healthy-no-rclone");
+    let apps = host.path("stacks/apps");
+    fs::create_dir_all(apps.join("web")).unwrap();
+    fs::write(apps.join("web/compose.yml"), "services: {}\n").unwrap();
+    host.sandbox
+        .holo(&[])
+        .args([
+            "config",
+            "set",
+            "data_dir",
+            host.path("opt").to_str().unwrap(),
+        ])
+        .assert()
+        .success();
+    host.sandbox
+        .holo(&[])
+        .args(["stack", "add", apps.to_str().unwrap()])
+        .assert()
+        .success();
+
+    // Unreachable Docker daemon -> exit 1.
+    doctor_cmd(&host, &broken).assert().code(1).stdout(
+        predicate::str::contains("fail  docker       cannot reach the Docker daemon\n").and(
+            predicate::str::contains("fail  compose      docker compose v2 plugin not available\n"),
+        ),
+    );
+
+    // Warnings only (uid/gid unset + half Pushover) -> exit 0.
+    host.sandbox
+        .holo(&[])
+        .args(["env", "set", "PUSHOVER_APP_TOKEN", "example-pushover-token"])
+        .assert()
+        .success();
+    doctor_cmd(&host, &healthy).assert().success().stdout(
+        predicate::str::contains("warn  config       ")
+            .and(predicate::str::contains("warn  credentials  "))
+            .and(predicate::str::contains(
+                "skip  rclone       backup_remote is not set\n",
+            ))
+            .and(predicate::str::contains("example-pushover-token").not()),
+    );
+
+    // Missing registered stack directory -> exit 1.
+    fs::remove_dir_all(&apps).unwrap();
+    doctor_cmd(&host, &healthy)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("fail  stacks       apps missing"));
+}
