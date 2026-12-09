@@ -232,13 +232,15 @@ itself.
 
 These commands run in the Output pane:
 
+- `holo agent`: every command.
 - `holo config`: `list`, `get`, `set`, `unset`, and `path`.
 - `holo env`: `list`, `unset`, and `path`.
 - `holo stack`: every command.
 - `holo docker`: `up`, `down`, `config`, `ls`, `enable`, `disable`, and
   `new`.
-- `holo backup`: `ls` and `verify`.
+- `holo backup`: `ls`, `verify`, and `schedule show`.
 - `holo plugin`: every command.
+- `holo system btrfs status`.
 - `holo update --check`.
 
 The pane clears, and its title shows the command. It shows the output as
