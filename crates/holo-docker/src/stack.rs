@@ -277,6 +277,24 @@ pub fn is_dns_label(name: &str) -> bool {
         && name.chars().all(|c| alphanumeric(c) || c == '-')
 }
 
+/// Compose service names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
+pub(crate) fn is_compose_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
+/// Validates a `--compose-service` argument.
+pub(crate) fn check_compose_name(name: &str) -> Result<()> {
+    ensure!(
+        is_compose_name(name),
+        "--compose-service needs a Compose service name: start with a letter or digit, \
+         then use letters, digits, '_', '.' and '-'"
+    );
+    Ok(())
+}
+
 fn same_dir(a: &Path, b: &Path) -> bool {
     matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
 }

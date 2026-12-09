@@ -155,7 +155,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for agent and agent init, config, stack, env list or unset or path, Docker up or down or config or ls or enable or disable or new, backup ls or verify or schedule show, plugin ls or add or rm, system btrfs status, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL keep stored `holo env` values and resolved Compose configuration out of the output pane.
+The screen SHALL capture output only for agent and agent init, config, stack, env list or unset or path, Docker up or down or config or ls or ps or restart or enable or disable or new, backup ls or verify or schedule show, plugin ls or add or rm, system btrfs status, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL keep stored `holo env` values and resolved Compose configuration out of the output pane.
 
 #### Scenario: Output from a new action
 
@@ -172,7 +172,7 @@ The screen SHALL capture output only for agent and agent init, config, stack, en
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `backup schedule show`, `agent`, or `agent init` from the command palette
+- **WHEN** the user runs `system btrfs status`, `backup schedule show`, `agent`, `agent init`, `docker ps`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
 - **AND** no stored `holo env` value appears in the output
 
@@ -279,8 +279,8 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 
 ### Requirement: Commands in the terminal
 
-The screen SHALL run prompts, editors, env get and set, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access.
-Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal.
+The screen SHALL run prompts, editors, env get and set, Docker logs and exec, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access.
+Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal, except the command arguments of `docker exec`, which SHALL be shown as `<command>`.
 
 #### Scenario: Return from a command
 
@@ -297,7 +297,7 @@ Before it starts the command, holo SHALL print the command and its arguments in 
 
 ### Requirement: Confirm destructive commands
 
-The screen SHALL require `y` before running Docker up or down, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup upload, backup schedule off, restore without `--dry-run`, or update without `--check`.
+The screen SHALL require `y` before running Docker up, down, or restart, stack removal, plugin removal, env unset, backup creation without `--dry-run`, backup upload, backup schedule off, restore without `--dry-run`, or update without `--check`.
 
 #### Scenario: Confirm a command
 

@@ -54,7 +54,8 @@ Cargo workspace; run commands from the repository root.
   runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
   atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
-  file operations (`Dir`, `Entry`, `Version`), `overrides.rs` is
+  file operations (`Dir`, `Entry`, `Version`), `ops.rs` is `holo docker ps`,
+  `logs`, `restart` and `exec`, `overrides.rs` is
   `holo docker override`, `local_yaml.rs` edits the `labels` and
   `environment` of a `compose.local.yml` line by line, `dns.rs` creates and deletes the DNS records
   of direct routes during `up` and `down`, `dns_plan.rs` holds its pure

@@ -295,6 +295,28 @@ case "$*" in
 esac
 "#;
 
+/// Fake `docker` for `ps`, `logs`, `restart`, and `exec`.
+const OPS_DOCKER: &str = r#"#!/bin/sh
+echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+case "$1" in
+  ps)
+    [ -e "$HOLO_TEST_DIR/ps-fails" ] && { echo "daemon down" >&2; exit 1; }
+    cat "$HOLO_TEST_DIR/ps-output" 2>/dev/null || true ;;
+  logs)
+    cat "$HOLO_TEST_DIR/logs-out" 2>/dev/null || true
+    cat "$HOLO_TEST_DIR/logs-err" >&2 2>/dev/null || true
+    exit "$(cat "$HOLO_TEST_DIR/logs-exit" 2>/dev/null || echo 0)" ;;
+  restart)
+    [ -e "$HOLO_TEST_DIR/restart-fails" ] && { echo "restart failed" >&2; exit 1; }
+    shift
+    printf '%s\n' "$@" ;;
+  exec)
+    cat "$HOLO_TEST_DIR/exec-out" 2>/dev/null || true
+    cat "$HOLO_TEST_DIR/exec-err" >&2 2>/dev/null || true
+    exit "$(cat "$HOLO_TEST_DIR/exec-exit" 2>/dev/null || echo 0)" ;;
+esac
+"#;
+
 /// `PATH` directories of fake programs, by name.
 const BINS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -315,6 +337,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
     ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
     ("slow-config", &[("docker", SLOW_CONFIG_DOCKER)]),
+    ("ops", &[("docker", OPS_DOCKER)]),
     (
         "override",
         &[
@@ -7582,4 +7605,315 @@ fn docker_override_reports_stack_lock_contention_without_claiming_invalid_config
     assert!(fx.path("stack/redis/compose.local.yml").is_file());
     assert!(!fx.path("docker.log").exists());
     drop(held);
+}
+
+#[test]
+fn docker_ps_lists_managed_containers_in_stack_order_without_generated_files() {
+    let fx = Fixture::new().with_bin("ops");
+    let infra = fx.path("infra");
+    fs::create_dir_all(infra.join("caddy")).unwrap();
+    fs::write(infra.join("caddy/compose.yml"), "services: {}\n").unwrap();
+    fx.holo()
+        .args(["stack", "add", infra.to_str().unwrap()])
+        .assert()
+        .success();
+
+    fx.write(
+        "ps-output",
+        concat!(
+            "stack\tweb\tweb\trunning\tUp 1 hour\n",
+            "stack\tredis\tredis\texited\tExited (0) 2 minutes ago\n",
+            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\n",
+            "unregistered\tother\tother\trunning\tUp 5 minutes\n",
+        ),
+    );
+
+    fx.holo()
+        .args(["docker", "ps"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "infra/caddy  caddy  running  Up 3 hours (healthy)\n",
+            "stack/redis  redis  exited   Exited (0) 2 minutes ago\n",
+            "stack/web    web    running  Up 1 hour\n",
+        ));
+
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout(concat!(
+            "redis  redis  exited   Exited (0) 2 minutes ago\n",
+            "web    web    running  Up 1 hour\n",
+        ));
+
+    assert!(!fx.path("stack/.compose.auto.yml").exists());
+    assert!(!fx.path("infra/.compose.auto.yml").exists());
+
+    fx.write("ps-output", "");
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no containers found"));
+}
+
+#[test]
+fn docker_logs_streams_output_forwards_flags_and_reports_errors() {
+    let fx = Fixture::new().with_bin("ops");
+    fx.write(
+        "ps-output",
+        concat!(
+            "stack\tredis\tredis\trunning\tUp 1 hour\n",
+            "stack\tredis-helper\tredis-helper\trunning\tUp 1 hour\n",
+        ),
+    );
+    fx.write("logs-out", "log line 1\n");
+    fx.write("logs-err", "warn line\n");
+    fx.write("logs-exit", "5");
+
+    fx.holo()
+        .args([
+            "docker", "logs", "redis", "--tail", "50", "--since", "10m", "-t", "-f",
+        ])
+        .assert()
+        .code(5)
+        .stdout("log line 1\n")
+        .stderr("warn line\n");
+    let log = fx.read("docker.log");
+    assert!(
+        log.contains("logs -f -t --tail=50 --since=10m redis\n"),
+        "{log}"
+    );
+
+    // Helper service via --compose-service.
+    fx.write("logs-exit", "0");
+    fx.holo()
+        .args([
+            "docker",
+            "logs",
+            "redis",
+            "--compose-service",
+            "redis-helper",
+        ])
+        .assert()
+        .success()
+        .stdout("log line 1\n");
+    assert!(fx.read("docker.log").contains("logs redis-helper\n"));
+
+    // Invalid --tail fails without calling docker.
+    let log_before_tail = fx.read("docker.log");
+    fx.holo()
+        .args(["docker", "logs", "redis", "--tail", "nope"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "--tail must be `all` or a non-negative number",
+        ));
+    assert_eq!(fx.read("docker.log"), log_before_tail);
+
+    // Missing container hints `holo docker up <stack>`.
+    fx.write("ps-output", "");
+    fx.holo()
+        .args(["docker", "logs", "redis"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("no container found for `stack/redis`")
+                .and(predicate::str::contains("holo docker up stack")),
+        );
+
+    // Multiple replicas fail with both container names.
+    fx.write(
+        "ps-output",
+        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+    );
+    fx.holo()
+        .args(["docker", "logs", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("redis-1, redis-2"));
+}
+
+#[test]
+fn docker_restart_restarts_matching_containers_and_handles_missing() {
+    let fx = Fixture::new().with_bin("ops");
+    fx.write(
+        "ps-output",
+        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+    );
+
+    fx.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("restarting stack/redis")
+                .and(predicate::str::contains("restarted stack/redis")),
+        );
+    assert!(
+        fx.read("docker.log").contains("restart redis-1 redis-2\n"),
+        "{}",
+        fx.read("docker.log")
+    );
+    assert!(!fx.path("stack/.compose.auto.yml").exists());
+
+    let log_before_missing = fx.read("docker.log");
+    fx.write("ps-output", "");
+    fx.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "no container found for `stack/redis`",
+        ));
+    assert!(
+        !fx.read("docker.log")[log_before_missing.len()..].contains("restart "),
+        "docker restart should not have been called when no container matches"
+    );
+}
+
+#[test]
+fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
+    let fx = Fixture::new().with_bin("ops");
+    fx.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\n");
+    fx.write("exec-out", "hello\n");
+    fx.write("exec-exit", "7");
+
+    fx.holo()
+        .args([
+            "-vv",
+            "docker",
+            "exec",
+            "-u",
+            "root",
+            "-w",
+            "/app",
+            "-T",
+            "redis",
+            "--",
+            "sh",
+            "-c",
+            "echo example-secret-arg",
+        ])
+        .assert()
+        .code(7)
+        .stdout("hello\n")
+        .stderr(predicate::str::contains("example-secret-arg").not());
+    let log = fx.read("docker.log");
+    assert!(
+        log.contains("exec -i --user=root --workdir=/app redis sh -c echo example-secret-arg\n"),
+        "{log}"
+    );
+
+    // Stopped container is refused before calling `docker exec`.
+    let log_before = log;
+    fx.write("ps-output", "stack\tredis\tredis\texited\tExited (0)\n");
+    fx.holo()
+        .args(["docker", "exec", "redis", "--", "sh"])
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains("container `redis` for `stack/redis` is not running")
+                .and(predicate::str::contains("holo docker up stack")),
+        );
+    assert!(
+        !fx.read("docker.log")[log_before.len()..].contains("exec "),
+        "docker exec should not have been called for a stopped container"
+    );
+}
+
+#[test]
+fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
+    let fx = Fixture::new().with_bin("ops");
+    let infra = fx.path("infra");
+    fs::create_dir_all(infra.join("dockflare")).unwrap();
+    fs::write(infra.join("dockflare/compose.yml"), "services: {}\n").unwrap();
+    fx.holo()
+        .args(["stack", "add", infra.to_str().unwrap()])
+        .assert()
+        .success();
+
+    fx.write(
+        "ps-output",
+        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\n",
+    );
+    fx.write("logs-out", "tunnel ok\n");
+
+    // Addressable directly by the bare helper name or `<stack>/<helper>` shown by `ps`.
+    fx.holo()
+        .args(["docker", "logs", "dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stdout("tunnel ok\n");
+    fx.holo()
+        .args(["docker", "logs", "infra/dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stdout("tunnel ok\n");
+    fx.holo()
+        .args(["docker", "restart", "infra/dockflare-cloudflared"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "restarted infra/dockflare-cloudflared",
+        ));
+    assert!(
+        fx.read("docker.log")
+            .contains("restart dockflare-cloudflared\n")
+    );
+
+    // Ambiguous helper name across two registered stacks fails with both qualified names.
+    fx.write(
+        "ps-output",
+        concat!(
+            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\n",
+            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\n",
+        ),
+    );
+    fx.holo()
+        .args(["docker", "logs", "socket-proxy"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`socket-proxy` is ambiguous: use one of infra/socket-proxy, stack/socket-proxy",
+        ));
+
+    // Unknown service with no matching container still reports `no service named`.
+    fx.holo()
+        .args(["docker", "logs", "nosuch"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("no service named `nosuch`"));
+
+    // Collision between a helper container in `infra` and a service folder in `stack`
+    // is reported as ambiguous for an unqualified name, and works when stack-qualified.
+    fx.write(
+        "ps-output",
+        concat!(
+            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\n",
+            "stack\tredis\tstack-redis\trunning\tUp 1 hour\n",
+        ),
+    );
+    let log_before = fx.read("docker.log");
+    fx.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "`redis` is ambiguous: use one of infra/redis, stack/redis",
+        ));
+    assert!(
+        !fx.read("docker.log")[log_before.len()..].contains("restart "),
+        "docker restart should not have been called on an ambiguous name"
+    );
+    fx.holo()
+        .args(["docker", "restart", "infra/redis"])
+        .assert()
+        .success();
+    assert!(
+        fx.read("docker.log")
+            .contains("restart infra-redis-helper\n")
+    );
 }

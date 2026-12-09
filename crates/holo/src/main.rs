@@ -143,7 +143,7 @@ fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
         Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
         Command::Helper(_) => Ok(ExitCode::FAILURE),
         Command::Config(args) => holo_config::run(&args, config).map(success),
-        Command::Docker(args) => holo_docker::run(&args, config).map(success),
+        Command::Docker(args) => holo_docker::run(&args, config),
         Command::Env(args) => holo_config::run_env(&args, config).map(success),
         Command::Plugin(args) => {
             holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())

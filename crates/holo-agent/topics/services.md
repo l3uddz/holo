@@ -73,6 +73,10 @@ Follow the next steps that holo prints.
 ## Check
 
 - `holo docker ls` lists services and their state.
+- `holo docker ps` shows managed containers and their status.
+- `holo docker logs <service>` shows container logs (add `--compose-service <name>` for a helper service).
+- `holo docker restart <service>` restarts a service's container.
+- `holo docker exec <service> -- <command>` runs a command inside a running container.
 - `holo docker config <stack>` must end with `configuration is valid` and
   show no warning.
 

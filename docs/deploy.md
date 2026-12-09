@@ -12,13 +12,17 @@ by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 | `holo docker down [<stack>…]` | Write the generated Compose files and run `down --remove-orphans` (keeps the network) |
 | `holo docker config [<stack>…]` | Write the generated Compose files and validate them with `docker compose config --quiet` |
 | `holo docker ls [<stack>…]` | List services and their enabled state |
+| `holo docker ps [<stack>…]` | Show managed containers and their status |
+| `holo docker logs <service> [--compose-service <name>] [-f] [--tail <n>] [--since <time>] [-t]` | Show or follow logs of a service's container |
+| `holo docker restart <service> [--compose-service <name>]` | Restart a service's container |
+| `holo docker exec <service> [--compose-service <name>] [-u <user>] [-w <dir>] [-T] -- <command…>` | Run a command inside a service's running container |
 | `holo docker enable <service>` | Remove the `.disabled` marker of the service |
 | `holo docker disable <service>` | Create the `.disabled` marker of the service |
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from the general template of holo. See [Services](services.md) |
 | `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template. See [Services](services.md) |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then validate the stack. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
 
-`up`, `down`, `config`, and `ls` act on the stacks that you name, in that
+`up`, `down`, `config`, `ls`, and `ps` act on the stacks that you name, in that
 order. If you name none, they act on every registered stack, with the
 [infra stack](stacks.md#the-infra-stack) first (last for `down`). See
 [Several stacks](stacks.md#several-stacks).
@@ -28,7 +32,8 @@ two commands cannot change the same stack's generated files or containers at
 once. holo keeps each lock file at `locks/stack-<name>.lock` in the
 configuration directory (outside the stack folder). If another holo command
 already holds that stack's lock, holo fails right away without changing any
-file or running `docker`. `ls` takes no lock.
+file or running `docker`. `ls`, `ps`, `logs`, `restart`, and `exec` take no
+lock.
 
 A `<service>` is its address: its name, such as `plex`, or `media/plex`
 when two stacks have that name. holo finds it in the registered stack that
@@ -78,6 +83,38 @@ holo docker ls
 
 `ls` shows one line for each service: `enabled` or `disabled`, then its
 name. With more than one stack, it shows each service as `<stack>/<name>`.
+
+## Check containers, logs, restart and exec
+
+```sh
+holo docker ps
+holo docker logs plex --tail 100 -f
+holo docker restart plex
+holo docker exec plex -- sh
+```
+
+`ps` lists the holo-managed containers of the selected stacks in columns:
+service address, container name, state, and status. It writes no generated
+files.
+
+`logs`, `restart`, and `exec` find the container by service address
+(`<name>` or `<stack>/<name>`). You can target a helper container either
+directly by the name shown in `holo docker ps` (such as
+`holo docker logs dockflare-cloudflared` or
+`holo docker logs infra/dockflare-cloudflared`) or with
+`--compose-service <name>` on its owning service (such as
+`holo docker logs dockflare --compose-service dockflare-cloudflared`).
+
+- `logs` streams directly from `docker logs` and exits with `docker`'s exit
+  code. Use `-f` (`--follow`), `--tail <n>`, `--since <time>`, and `-t`
+  (`--timestamps`).
+- `restart` restarts all matching containers of the service with `docker
+  restart`.
+- `exec` runs a command inside the service's running container with `docker
+  exec -i` and exits with `docker`'s exit code. holo adds `-t` when stdin
+  and stdout are terminals unless you pass `-T` (`--no-tty`). Use `-u`
+  (`--user`) and `-w` (`--workdir`) to pick the user or folder inside the
+  container. holo never logs the command arguments.
 
 ## Turn a service on or off
 

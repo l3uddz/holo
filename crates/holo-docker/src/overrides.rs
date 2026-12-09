@@ -33,7 +33,7 @@ use crate::deploy::Deployment;
 use crate::files::{self, Dir, Published, Version};
 use crate::local_yaml::{self, Applied, Edit, Map};
 use crate::lock::{StackLock, StackLockHeld};
-use crate::stack::{LOCAL_FILE, Service, Stack};
+use crate::stack::{LOCAL_FILE, Service, Stack, check_compose_name};
 
 /// What the user asked `override` to do.
 pub(crate) struct Request<'a> {
@@ -67,11 +67,7 @@ pub(crate) fn check<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
             !edits.is_empty(),
             "--compose-service needs --label, --env, --unset-label or --unset-env"
         );
-        ensure!(
-            is_compose_name(name),
-            "--compose-service needs a Compose service name: start with a letter or digit, \
-             then use letters, digits, '_', '.' and '-'"
-        );
+        check_compose_name(name)?;
     }
     Ok(edits)
 }
@@ -194,14 +190,6 @@ fn is_label_key(key: &str) -> bool {
         && key
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'/'))
-}
-
-/// Compose service names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
-fn is_compose_name(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
 }
 
 fn is_variable_name(key: &str) -> bool {

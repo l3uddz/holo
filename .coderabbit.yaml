@@ -71,7 +71,7 @@ reviews:
         the names other services use. A new image must keep the healthcheck
         working, and the Docker calls it makes must stay within the socket
         proxy's allow-list.
-    - path: "crates/holo-docker/src/guidance.md"
+    - path: "crates/holo-agent/src/guidance.md"
       instructions: >-
         holo writes this text as a block into AGENTS.md of stacks repositories,
         and holo update refreshes older blocks. A change must raise

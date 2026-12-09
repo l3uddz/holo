@@ -236,8 +236,8 @@ These commands run in the Output pane:
 - `holo config`: `list`, `get`, `set`, `unset`, and `path`.
 - `holo env`: `list`, `unset`, and `path`.
 - `holo stack`: every command.
-- `holo docker`: `up`, `down`, `config`, `ls`, `enable`, `disable`, and
-  `new`.
+- `holo docker`: `up`, `down`, `config`, `ls`, `ps`, `restart`, `enable`,
+  `disable`, and `new`.
 - `holo backup`: `ls`, `verify`, and `schedule show`.
 - `holo plugin`: every command.
 - `holo system btrfs status`.
@@ -259,7 +259,9 @@ in the terminal, so that a second Ctrl-C cannot kill it while it starts
 the containers that it stopped.
 
 The screen closes, and the terminal shows the command, its output, and
-then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. Press Enter to
+then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. For
+`holo docker exec`, the banner replaces the command arguments with
+`<command>` so they stay out of terminal scrollback. Press Enter to
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
@@ -277,7 +279,8 @@ the new holo with its own command list.
 
 The screen shows the full command and asks before it runs one of these:
 
-- `holo docker up` and `holo docker down`, including from `u` and `d`.
+- `holo docker up`, `holo docker down`, and `holo docker restart`, including
+  `u` and `d`.
 - `holo stack rm`.
 - `holo plugin rm`.
 - `holo env unset`.

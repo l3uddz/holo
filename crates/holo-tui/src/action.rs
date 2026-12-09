@@ -21,6 +21,8 @@ const PANE_COMMANDS: &[&str] = &[
     "docker down",
     "docker config",
     "docker ls",
+    "docker ps",
+    "docker restart",
     "docker enable",
     "docker disable",
     "docker new",
@@ -36,6 +38,8 @@ const PANE_COMMANDS: &[&str] = &[
 const TERMINAL_COMMANDS: &[&str] = &[
     "env get",
     "env set",
+    "docker logs",
+    "docker exec",
     "docker override",
     "backup create",
     "backup upload",
@@ -49,6 +53,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
 const CONFIRM_COMMANDS: &[&str] = &[
     "docker up",
     "docker down",
+    "docker restart",
     "stack rm",
     "plugin rm",
     "env unset",
@@ -93,6 +98,10 @@ pub(crate) struct Action {
     pub(crate) args: Vec<String>,
     pub(crate) destination: Destination,
     pub(crate) confirm: bool,
+    /// Index in `args` from which words are replaced with `<command>` in the
+    /// terminal banner (used for `docker exec` so command arguments stay out
+    /// of terminal scrollback).
+    pub(crate) redact_from: Option<usize>,
 }
 
 impl Action {
@@ -112,11 +121,13 @@ impl Action {
         if positionals.iter().any(|word| word.starts_with('-')) {
             args.push("--".into());
         }
+        let redact_from = (path == "docker exec" && positionals.len() > 1).then(|| args.len() + 1);
         args.extend(positionals);
         Self {
             args,
             destination,
             confirm,
+            redact_from,
         }
     }
 
@@ -125,8 +136,38 @@ impl Action {
             args,
             destination: Destination::Terminal,
             confirm: false,
+            redact_from: None,
         }
     }
+
+    /// The command line shown on the terminal before running this action.
+    /// Redacts `docker exec` command arguments so secrets stay out of
+    /// scrollback while keeping `self.args` unchanged for execution.
+    pub(crate) fn banner(&self) -> String {
+        let Some(index) = self.redact_from else {
+            return self.to_string();
+        };
+        let prefix = &self.args[..index.min(self.args.len())];
+        let mut out = format_words(prefix);
+        if !prefix.iter().any(|word| word == "--") {
+            out.push_str(" --");
+        }
+        out.push_str(" <command>");
+        out
+    }
+}
+
+fn format_words(words: &[String]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::from("holo");
+    for word in words {
+        if word.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+            let _ = write!(out, " {word:?}");
+        } else {
+            let _ = write!(out, " {word}");
+        }
+    }
+    out
 }
 
 fn has_flag(options: &[String], flag: &str) -> bool {
@@ -135,15 +176,7 @@ fn has_flag(options: &[String], flag: &str) -> bool {
 
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("holo")?;
-        for word in &self.args {
-            if word.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
-                write!(f, " {word:?}")?;
-            } else {
-                write!(f, " {word}")?;
-            }
-        }
-        Ok(())
+        f.write_str(&format_words(&self.args))
     }
 }
 
@@ -160,6 +193,10 @@ mod tests {
             ("docker up", &[], Pane, true),
             ("docker down", &[], Pane, true),
             ("docker config", &[], Pane, false),
+            ("docker ps", &[], Pane, false),
+            ("docker restart", &[], Pane, true),
+            ("docker logs", &[], Terminal, false),
+            ("docker exec", &[], Terminal, false),
             ("stack rm", &[], Pane, true),
             ("plugin rm", &[], Pane, true),
             ("env unset", &[], Pane, true),
@@ -195,5 +232,49 @@ mod tests {
                 "{path} {options:?}"
             );
         }
+    }
+
+    #[test]
+    fn redacts_exec_command_words_in_terminal_banner_without_changing_args() {
+        let plain = Action::builtin(
+            "docker exec",
+            vec!["--user=root".into()],
+            vec!["apps/web".into(), "env-check".into(), "secret-val".into()],
+        );
+        assert_eq!(
+            plain.args,
+            [
+                "docker",
+                "exec",
+                "--user=root",
+                "apps/web",
+                "env-check",
+                "secret-val"
+            ]
+        );
+        assert_eq!(
+            plain.banner(),
+            "holo docker exec --user=root apps/web -- <command>"
+        );
+        assert!(!plain.banner().contains("secret-val"));
+
+        let with_flag = Action::builtin(
+            "docker exec",
+            vec![],
+            vec!["apps/web".into(), "sh".into(), "-c".into(), "secret".into()],
+        );
+        assert_eq!(
+            with_flag.args,
+            ["docker", "exec", "--", "apps/web", "sh", "-c", "secret"]
+        );
+        assert_eq!(with_flag.banner(), "holo docker exec -- apps/web <command>");
+        assert!(!with_flag.banner().contains("secret"));
+
+        let logs = Action::builtin(
+            "docker logs",
+            vec!["--follow".into()],
+            vec!["apps/web".into()],
+        );
+        assert_eq!(logs.banner(), "holo docker logs --follow apps/web");
     }
 }
