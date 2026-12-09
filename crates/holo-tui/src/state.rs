@@ -1152,6 +1152,7 @@ mod tests {
             args: args.iter().map(|arg| (*arg).into()).collect(),
             destination,
             confirm,
+            redact_from: None,
         }
     }
 

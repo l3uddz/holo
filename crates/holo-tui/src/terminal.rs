@@ -178,7 +178,7 @@ fn run_in_terminal(
 ) -> Result<io::Result<ExitStatus>> {
     let stdin = io::stdin();
     let settings = tcgetattr(&stdin).context("failed to save terminal settings")?;
-    writeln!(io::stdout(), "{action}").context("failed to print the command")?;
+    writeln!(io::stdout(), "{}", action.banner()).context("failed to print the command")?;
     // The child keeps the terminal's foreground process group for job control.
     default_interrupts.suppress();
     let status = Command::new(program).args(&action.args).status();

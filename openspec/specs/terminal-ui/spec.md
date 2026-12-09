@@ -280,7 +280,7 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 ### Requirement: Commands in the terminal
 
 The screen SHALL run prompts, editors, env get and set, Docker logs and exec, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access.
-Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal.
+Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal, except the command arguments of `docker exec`, which SHALL be shown as `<command>`.
 
 #### Scenario: Return from a command
 

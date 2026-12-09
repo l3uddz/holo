@@ -259,7 +259,9 @@ in the terminal, so that a second Ctrl-C cannot kill it while it starts
 the containers that it stopped.
 
 The screen closes, and the terminal shows the command, its output, and
-then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. Press Enter to
+then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. For
+`holo docker exec`, the banner replaces the command arguments with
+`<command>` so they stay out of terminal scrollback. Press Enter to
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
