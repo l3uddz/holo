@@ -155,7 +155,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for agent and agent init, config, stack, env list or unset or path, Docker up or down or config or ls or ps or restart or enable or disable or new, backup ls or verify or schedule show, plugin ls or add or rm, system btrfs status, and update with `--check`. It SHALL show the last 2,000 lines of merged output in order and show the final exit or interrupt status. It SHALL keep stored `holo env` values and resolved Compose configuration out of the output pane.
+The screen SHALL capture output only for `agent`, `agent init`, `config`, `stack`, `env` (`list`/`unset`/`path`), `docker` (`up`/`down`/`config`/`ls`/`ps`/`restart`/`enable`/`disable`/`new`), `backup` (`ls`/`verify`/`schedule show`), `plugin`, `system` (`btrfs status`/`doctor`), and `update --check`. It SHALL show the last 2,000 lines of merged output in order and final status, keeping `holo env` values and resolved Compose config out of the pane.
 
 #### Scenario: Output from a new action
 
@@ -172,7 +172,7 @@ The screen SHALL capture output only for agent and agent init, config, stack, en
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `backup schedule show`, `agent`, `agent init`, `docker ps`, or `docker restart` from the command palette
+- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `agent`, `agent init`, `docker ps`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
 - **AND** no stored `holo env` value appears in the output
 

@@ -126,8 +126,10 @@ Cargo workspace; run commands from the repository root.
   `holo plugin`.
 - `crates/holo-system`: `holo system`. `btrfs.rs` is `holo system btrfs
   status`, which reads `/sys/fs/btrfs` and the mount table as the user and
-  reports the btrfs filesystem that holds `data_dir`. `mountinfo.rs` parses
-  `/proc/self/mountinfo` for this command and for `holo-backup`.
+  reports the btrfs filesystem that holds `data_dir`. `doctor.rs` is `holo
+  system doctor`, which runs read-only host diagnostic checks.
+  `mountinfo.rs` parses `/proc/self/mountinfo` for this command and for
+  `holo-backup`.
 - `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
   `refresh.rs` reloads configuration and reads the stacks, local backup runs
   and schedule in the background. `backups.rs` keeps the backup rows and
@@ -145,7 +147,7 @@ Cargo workspace; run commands from the repository root.
   `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
   `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`,
-  `agent-guide` and `agent-guidance-files`.
+  `system-doctor`, `agent-guide` and `agent-guidance-files`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
   artifact.

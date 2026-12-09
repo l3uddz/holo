@@ -240,7 +240,7 @@ These commands run in the Output pane:
   `disable`, and `new`.
 - `holo backup`: `ls`, `verify`, and `schedule show`.
 - `holo plugin`: every command.
-- `holo system btrfs status`.
+- `holo system`: `btrfs status` and `doctor`.
 - `holo update --check`.
 
 The pane clears, and its title shows the command. It shows the output as
