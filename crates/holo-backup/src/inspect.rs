@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::io::{self, ErrorKind};
-use std::path::PathBuf;
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, bail, ensure};
@@ -82,7 +81,7 @@ struct ShowJson<'a> {
     host: &'a str,
     version: &'a str,
     format: u32,
-    data_dir: &'a std::path::Path,
+    data_dir: String,
     uid: u32,
     gid: u32,
     stacks: Vec<&'a str>,
@@ -103,15 +102,15 @@ struct ArchiveJson<'a> {
     bytes_read: u64,
     files: u64,
     warnings: u64,
-    rules: Vec<RuleJson<'a>>,
-    skipped: &'a [PathBuf],
+    rules: Vec<RuleJson>,
+    skipped: Vec<String>,
     error: Option<String>,
 }
 
 #[derive(Serialize)]
-struct RuleJson<'a> {
+struct RuleJson {
     pattern: String,
-    source: &'a str,
+    source: String,
 }
 
 fn write_run_json(
@@ -145,10 +144,14 @@ fn write_run_json(
                 .iter()
                 .map(|rule| RuleJson {
                     pattern: mask(&rule.pattern),
-                    source: &rule.source,
+                    source: mask(&rule.source),
                 })
                 .collect(),
-            skipped: &archive.skipped,
+            skipped: archive
+                .skipped
+                .iter()
+                .map(|path| mask(&path.display().to_string()))
+                .collect(),
             error: archive.error.as_deref().map(&mask),
         })
         .collect();
@@ -159,7 +162,7 @@ fn write_run_json(
         host: &manifest.host,
         version: &manifest.version,
         format: manifest.format,
-        data_dir: &manifest.data_dir,
+        data_dir: mask(&manifest.data_dir.display().to_string()),
         uid: manifest.uid,
         gid: manifest.gid,
         stacks: manifest.stacks.iter().map(|s| s.name.as_str()).collect(),
@@ -454,6 +457,42 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("s3cr3t-value"), "{text}");
+    }
+
+    #[test]
+    fn write_run_json_masks_stored_values_across_metadata_before_serializing() {
+        let mut manifest = sample_manifest();
+        manifest.data_dir = PathBuf::from("/srv/s3cr3t-value/data");
+        manifest.archives[0]
+            .skipped
+            .push(PathBuf::from("apps/s3cr3t-value/unreadable"));
+        manifest.archives[1].rules.push(Rule {
+            pattern: "/tokens/s3cr3t-value/cache".into(),
+            source: "/srv/stacks/s3cr3t-value/plex/.backupignore".into(),
+        });
+        manifest.archives[2].error = Some("failed at /srv/s3cr3t-value/db".into());
+        let mut out = Vec::new();
+        write_run_json(&mut out, "20261201T030000Z", &manifest, |text| {
+            text.replace("s3cr3t-value", "********")
+        })
+        .unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(!text.contains("s3cr3t-value"), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(value["data_dir"], "/srv/********/data");
+        assert_eq!(
+            value["archives"][0]["skipped"][1],
+            "apps/********/unreadable"
+        );
+        assert_eq!(
+            value["archives"][1]["rules"][1]["pattern"],
+            "/tokens/********/cache"
+        );
+        assert_eq!(
+            value["archives"][1]["rules"][1]["source"],
+            "/srv/stacks/********/plex/.backupignore"
+        );
+        assert_eq!(value["archives"][2]["error"], "failed at /srv/********/db");
     }
 
     #[test]
