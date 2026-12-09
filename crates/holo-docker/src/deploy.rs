@@ -1,6 +1,6 @@
 //! `up`, `down` and `config`: the steps that run `docker` against a stack.
 
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 
@@ -24,6 +24,7 @@ use crate::infra;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::interrupt::{Interrupt, Interrupted};
 use crate::labels;
+use crate::lock::StackLock;
 use crate::managed;
 use crate::mounts;
 use crate::networks;
@@ -61,7 +62,7 @@ pub(crate) struct Deployment<'a> {
     /// Only the `up` and `down` commands turn it on.
     dns: bool,
     quiet: bool,
-    env: Vec<(String, String)>,
+    env: OnceCell<Vec<(String, String)>>,
     /// Service names that another registered stack also uses, each with
     /// the name of that stack.
     elsewhere: BTreeMap<String, String>,
@@ -107,24 +108,30 @@ impl<'a> Deployment<'a> {
         config: &'a Config,
         interrupt: &Interrupt,
     ) -> Self {
-        let mut env = config.exports();
-        // The preference, or its environment override, wins over detection.
-        if config.get(Key::DockerGid).is_none() {
-            env.extend(
-                socket::docker_gid(&env, stack.root(), interrupt)
-                    .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
-            );
-        }
         Self {
             name,
             stack,
             config,
             dns: false,
             quiet: false,
-            env,
+            env: OnceCell::new(),
             elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
             interrupt: interrupt.clone(),
         }
+    }
+
+    fn env(&self) -> &[(String, String)] {
+        self.env.get_or_init(|| {
+            let mut env = self.config.exports();
+            // The preference, or its environment override, wins over detection.
+            if self.config.get(Key::DockerGid).is_none() {
+                env.extend(
+                    socket::docker_gid(&env, self.stack.root(), &self.interrupt)
+                        .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
+                );
+            }
+            env
+        })
     }
 
     /// Makes `up` and `down` manage the DNS records of direct routes.
@@ -190,7 +197,7 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file, prepares the host, then pulls, starts and
     /// removes the images the stack replaced.
-    pub(crate) fn up(&self) -> Result<()> {
+    pub(crate) fn up(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
         self.interrupt.check()?;
         // A service folder holo can't check would drop out of the Compose
@@ -252,7 +259,7 @@ impl<'a> Deployment<'a> {
         }
 
         if let Some((project, before, config)) = images {
-            let docker = images::Docker::new(&self.env, self.stack.root(), &self.interrupt);
+            let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
             images::remove_replaced(&docker, &project, &before, config)?;
         }
 
@@ -268,6 +275,7 @@ impl<'a> Deployment<'a> {
     /// let Compose find the stack's containers, so the generate line is a
     /// debug line here.
     pub(crate) fn down(&self) -> Result<()> {
+        let _lock = StackLock::take(self.config, self.name)?;
         let before = self.generated_files()?;
         let changing = Cell::new(false);
         self.keep_files_on_interrupt(&before, &changing, || self.stop(&before, &changing))
@@ -303,7 +311,7 @@ impl<'a> Deployment<'a> {
     /// `project`, so that Compose never removes or stops them.
     pub(crate) fn check_project(&self, project: &str) -> Result<()> {
         project::check(
-            &self.env,
+            self.env(),
             self.stack.root(),
             self.name,
             project,
@@ -445,7 +453,7 @@ impl<'a> Deployment<'a> {
         let run = |args: &[&str]| {
             compose::command_for_view(self.stack, args.iter().copied())
                 .own_group(self.quiet)
-                .envs(&self.env)
+                .envs(self.env())
                 .output(self.stack.root())
         };
         let json = run_with_profile_fallback(&["config", "--format", "json"], run, |err| {
@@ -458,6 +466,13 @@ impl<'a> Deployment<'a> {
 
     /// Generates the Compose file and validates the combined configuration.
     pub(crate) fn config(&self) -> Result<()> {
+        let lock = StackLock::take(self.config, self.name)?;
+        self.config_with_lock(&lock)
+    }
+
+    /// Generates the Compose file and validates the combined configuration
+    /// while the caller already holds the stack lock.
+    pub(crate) fn config_with_lock(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
         self.interrupt.check()?;
         self.stack.services_checked()?;
@@ -695,7 +710,7 @@ impl<'a> Deployment<'a> {
         Controllers::new(
             self.config,
             self.name,
-            &self.env,
+            self.env(),
             self.stack.root(),
             &self.interrupt,
         )
@@ -796,7 +811,7 @@ impl<'a> Deployment<'a> {
                 return Ok(None);
             }
         };
-        let docker = images::Docker::new(&self.env, self.stack.root(), &self.interrupt);
+        let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
         let before = images::before(&docker, &project)?;
         Ok(before.map(|before| (project, before, config)))
     }
@@ -1088,7 +1103,7 @@ impl<'a> Deployment<'a> {
 
     /// The value holo passes to child processes as `name`, if any.
     fn exported(&self, name: &str) -> Option<String> {
-        self.env
+        self.env()
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.clone())
@@ -1104,13 +1119,13 @@ impl<'a> Deployment<'a> {
 
     fn run(&self, cmd: Cmd) -> Result<()> {
         cmd.interrupt(&self.interrupt)
-            .envs(&self.env)
+            .envs(self.env())
             .run(self.stack.root())
     }
 
     fn output(&self, cmd: Cmd) -> Result<String> {
         cmd.interrupt(&self.interrupt)
-            .envs(&self.env)
+            .envs(self.env())
             .output(self.stack.root())
     }
 }

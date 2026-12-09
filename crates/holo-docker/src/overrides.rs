@@ -32,6 +32,7 @@ use crate::address::Found;
 use crate::deploy::Deployment;
 use crate::files::{self, Dir, Published, Version};
 use crate::local_yaml::{self, Applied, Edit, Map};
+use crate::lock::{StackLock, StackLockHeld};
 use crate::stack::{LOCAL_FILE, Service, Stack};
 
 /// What the user asked `override` to do.
@@ -242,8 +243,13 @@ impl Override<'_> {
     }
 
     fn validated(&self) -> Result<()> {
+        let lock = StackLock::take(self.config, self.stack_name)?;
+        self.validated_with(&lock)
+    }
+
+    fn validated_with(&self, lock: &StackLock) -> Result<()> {
         self.warn_if_disabled();
-        Deployment::new(self.stack_name, self.stack, self.config).config()?;
+        Deployment::new(self.stack_name, self.stack, self.config).config_with_lock(lock)?;
         note!(
             "run `holo docker up {}` to apply the override of {}",
             self.stack_name,
@@ -287,8 +293,9 @@ impl Override<'_> {
             note!("no change to {}", self.path().display());
             return Ok(());
         }
+        let lock = StackLock::take(self.config, self.stack_name)?;
         let written = self.publish(&dir, old.as_ref(), &new)?;
-        let Err(err) = self.validated() else {
+        let Err(err) = self.validated_with(&lock) else {
             return Ok(());
         };
         let restored = self.restore(&dir, old.as_ref(), written.as_ref());
@@ -296,7 +303,7 @@ impl Override<'_> {
         // now, and tells whether the change caused the failure.
         step!("checking the stack again without the change");
         let clean = Deployment::new(self.stack_name, self.stack, self.config)
-            .config()
+            .config_with_lock(&lock)
             .is_ok();
         Err(err.context(self.rolled_back(restored, clean)))
     }
@@ -442,13 +449,21 @@ impl Override<'_> {
             note!("no change to {}", path.display());
             return Ok(());
         }
-        self.validated().with_context(|| {
-            format!(
+        match self.validated() {
+            Ok(()) => Ok(()),
+            Err(err) if err.is::<StackLockHeld>() => Err(err.context(format!(
+                "saved {}, but could not validate stack `{}` now; run `holo docker config {}` \
+                 when it ends",
+                path.display(),
+                self.stack_name,
+                self.stack_name
+            ))),
+            Err(err) => Err(err.context(format!(
                 "the stack's configuration is invalid; fix {} with `{}`, or remove it",
                 path.display(),
                 self.editor_hint()
-            )
-        })
+            ))),
+        }
     }
 }
 

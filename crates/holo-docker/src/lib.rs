@@ -28,6 +28,7 @@ mod ingress;
 mod interrupt;
 mod labels;
 mod local_yaml;
+mod lock;
 mod managed;
 mod mounts;
 mod networks;
@@ -490,6 +491,7 @@ fn up(
     config: &Config,
     interrupt: &interrupt::Interrupt,
 ) -> Result<bool> {
+    let stack_lock = lock::StackLock::take(config, name)?;
     infra::check(name, stack)?;
     if stack.has_base_file() || !stack.services_checked()?.is_empty() {
         if stack.mark()? {
@@ -504,7 +506,7 @@ fn up(
     }
     Deployment::with_interrupt(name, stack, config, interrupt)
         .with_dns()
-        .up()?;
+        .up(&stack_lock)?;
     Ok(true)
 }
 
