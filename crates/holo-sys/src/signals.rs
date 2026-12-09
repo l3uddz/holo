@@ -1,0 +1,142 @@
+//! Once-only conditional default signal registration with RAII restoration.
+//!
+//! `signal-hook` keeps its OS signal handler installed even after an action is
+//! unregistered. Registering a conditional default action once per signal
+//! ensures signals fall back to their default disposition whenever no active
+//! scope suppresses them.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use anyhow::{Context as _, Result};
+use signal_hook::flag;
+
+struct Entry {
+    signal: i32,
+    default_enabled: Arc<AtomicBool>,
+    suppressed: usize,
+}
+
+static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+
+/// Guard over a set of signals whose conditional default actions are registered
+/// once per process.
+///
+/// Call [`Self::suppress`] to disable default termination while custom signal
+/// handling or child handoff runs, and [`Self::restore`] (or drop the guard) to
+/// re-enable default handling once no active scope suppresses that signal.
+pub struct ConditionalDefaults {
+    signals: Vec<i32>,
+    suppressed: bool,
+}
+
+impl ConditionalDefaults {
+    /// Ensures a conditional default handler is registered once for each signal
+    /// in `signals`. Defaults remain enabled until [`Self::suppress`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `signal-hook` cannot register a signal handler.
+    pub fn register(signals: &[i32], context: &'static str) -> Result<Self> {
+        let mut unique = Vec::with_capacity(signals.len());
+        let mut registry = lock_registry();
+        for &signal in signals {
+            if unique.contains(&signal) {
+                continue;
+            }
+            if !registry.iter().any(|entry| entry.signal == signal) {
+                let default_enabled = Arc::new(AtomicBool::new(true));
+                flag::register_conditional_default(signal, Arc::clone(&default_enabled))
+                    .context(context)?;
+                registry.push(Entry {
+                    signal,
+                    default_enabled,
+                    suppressed: 0,
+                });
+            }
+            unique.push(signal);
+        }
+        Ok(Self {
+            signals: unique,
+            suppressed: false,
+        })
+    }
+
+    /// Suppresses default signal termination for this guard's signals.
+    pub fn suppress(&mut self) {
+        if self.suppressed {
+            return;
+        }
+        let mut registry = lock_registry();
+        for &signal in &self.signals {
+            if let Some(entry) = registry.iter_mut().find(|entry| entry.signal == signal) {
+                entry.suppressed += 1;
+                entry.default_enabled.store(false, Ordering::SeqCst);
+            }
+        }
+        self.suppressed = true;
+    }
+
+    /// Releases this guard's suppression, restoring default signal termination
+    /// once no other guard suppresses the same signal.
+    pub fn restore(&mut self) {
+        if !self.suppressed {
+            return;
+        }
+        let mut registry = lock_registry();
+        for &signal in &self.signals {
+            if let Some(entry) = registry.iter_mut().find(|entry| entry.signal == signal) {
+                entry.suppressed = entry.suppressed.saturating_sub(1);
+                if entry.suppressed == 0 {
+                    entry.default_enabled.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        self.suppressed = false;
+    }
+}
+
+impl Drop for ConditionalDefaults {
+    fn drop(&mut self) {
+        self.restore();
+    }
+}
+
+fn lock_registry() -> MutexGuard<'static, Vec<Entry>> {
+    REGISTRY
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use signal_hook::consts::SIGUSR2;
+
+    use super::*;
+
+    fn is_default_enabled(signal: i32) -> bool {
+        lock_registry()
+            .iter()
+            .find(|entry| entry.signal == signal)
+            .is_some_and(|entry| entry.default_enabled.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn nested_scopes_refcount_default_suppression() {
+        let mut outer = ConditionalDefaults::register(&[SIGUSR2], "register SIGUSR2").unwrap();
+        let mut inner = ConditionalDefaults::register(&[SIGUSR2], "register SIGUSR2").unwrap();
+        assert!(is_default_enabled(SIGUSR2));
+
+        outer.suppress();
+        assert!(!is_default_enabled(SIGUSR2));
+
+        inner.suppress();
+        assert!(!is_default_enabled(SIGUSR2));
+
+        drop(inner);
+        assert!(!is_default_enabled(SIGUSR2));
+
+        outer.restore();
+        assert!(is_default_enabled(SIGUSR2));
+    }
+}

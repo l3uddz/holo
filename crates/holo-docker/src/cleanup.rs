@@ -13,16 +13,20 @@ use tracing::{debug, warn};
 
 use crate::exec::Cmd;
 use crate::ingress::Net;
-use crate::interrupt;
+use crate::interrupt::Interrupt;
 use crate::labels;
 use crate::networks;
 
 /// Removes each unused network holo made, running `docker` from `dir`.
 /// A failed command warns and never fails the caller; only an interruption
 /// returns an error.
-pub(crate) fn remove_unused(config: &Config, dir: &Path) -> Result<()> {
+pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) -> Result<()> {
     let env = config.exports();
-    let docker = |args: &[&str]| Cmd::new("docker", args.iter().copied()).envs(&env);
+    let docker = |args: &[&str]| {
+        Cmd::new("docker", args.iter().copied())
+            .interrupt(interrupt)
+            .envs(&env)
+    };
     let managed = format!("label={}=true", labels::MANAGED);
     let format = format!(
         "{{{{.Name}}}}\t{{{{.Label \"{}\"}}}}\t{{{{.Label \"{}\"}}}}\t{{{{.Label \"{}\"}}}}",
@@ -31,6 +35,7 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path) -> Result<()> {
         networks::LINK_LABEL
     );
     let Some(rows) = recoverable(
+        interrupt,
         docker(&["network", "ls", "--filter", &managed, "--format", &format]).output(dir),
         "could not list the docker networks holo made",
     )?
@@ -43,6 +48,7 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path) -> Result<()> {
         return Ok(());
     }
     let Some(used) = recoverable(
+        interrupt,
         docker(&["ps", "-a", "--format", "{{.Networks}}"]).output(dir),
         "could not list the networks of containers",
     )?
@@ -52,6 +58,7 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path) -> Result<()> {
     for network in unused(candidates, &used) {
         step!("removing unused docker network {network}");
         recoverable(
+            interrupt,
             docker(&["network", "rm", &network]).output(dir),
             &format!("could not remove docker network {network}"),
         )?;
@@ -61,11 +68,11 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path) -> Result<()> {
 
 /// The value of `result`, or `None` after a warning that names `what`.
 /// An interruption stays an error.
-fn recoverable<T>(result: Result<T>, what: &str) -> Result<Option<T>> {
+fn recoverable<T>(interrupt: &Interrupt, result: Result<T>, what: &str) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),
         Err(err) => {
-            let err = interrupt::before_recovery(err)?;
+            let err = interrupt.before_recovery(err)?;
             warn!("{what}: {err:#}");
             Ok(None)
         }

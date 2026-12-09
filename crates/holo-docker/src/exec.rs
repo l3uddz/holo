@@ -10,7 +10,7 @@ use std::process::{Child, Command, Stdio};
 use anyhow::{Context as _, Result, anyhow, bail};
 use tracing::{debug, trace};
 
-use crate::interrupt;
+use crate::interrupt::Interrupt;
 
 /// A program invocation. `stdin` is never logged, so it can carry secrets.
 pub(crate) struct Cmd {
@@ -23,6 +23,7 @@ pub(crate) struct Cmd {
     own_group: bool,
     /// Output lines that [`Cmd::run`] does not show.
     hidden: fn(&[u8]) -> bool,
+    interrupt: Interrupt,
 }
 
 impl Cmd {
@@ -39,7 +40,13 @@ impl Cmd {
             secret_args: Vec::new(),
             own_group: false,
             hidden: |_| false,
+            interrupt: Interrupt::noop(),
         }
+    }
+
+    pub(crate) fn interrupt(mut self, interrupt: &Interrupt) -> Self {
+        self.interrupt = interrupt.clone();
+        self
     }
 
     pub(crate) fn envs(mut self, envs: &[(String, String)]) -> Self {
@@ -94,14 +101,13 @@ impl Cmd {
         // pipe only once they are closed.
         drop(command);
         let input = self.feed_stdin(&mut child);
-        copy_indented(
-            BufReader::new(reader),
-            out,
-            self.hidden,
-            interrupt::stopping,
-        );
-        let status =
-            interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
+        copy_indented(BufReader::new(reader), out, self.hidden, || {
+            self.interrupt.stopping()
+        });
+        let status = self
+            .interrupt
+            .wait(child)
+            .with_context(|| format!("failed to wait for `{self}`"))?;
         input?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
@@ -138,8 +144,10 @@ impl Cmd {
                 pipe.read_to_end(&mut stdout)
                     .context("failed to read child stdout")
             });
-        let status =
-            interrupt::wait(child).with_context(|| format!("failed to wait for `{self}`"))?;
+        let status = self
+            .interrupt
+            .wait(child)
+            .with_context(|| format!("failed to wait for `{self}`"))?;
         read?;
         debug!("`{self}` exited with {status}");
         if !status.success() {
@@ -150,10 +158,10 @@ impl Cmd {
 
     fn command(&self, dir: &Path) -> Command {
         let mut command = Command::new(self.program);
-        if self.own_group || interrupt::active() {
+        if self.own_group || self.interrupt.active() {
             command.process_group(0);
         }
-        if interrupt::active() {
+        if self.interrupt.active() {
             // Deployment steps are noninteractive. Login overrides this
             // with a pipe for its token.
             command.stdin(Stdio::null());
@@ -170,7 +178,7 @@ impl Cmd {
         for (name, value) in &self.envs {
             trace!("  with {name}={}", holo_config::shown(name, value));
         }
-        interrupt::spawn(command).map_err(|err| {
+        self.interrupt.spawn(command).map_err(|err| {
             if err
                 .downcast_ref::<io::Error>()
                 .is_some_and(|io| io.kind() == ErrorKind::NotFound)

@@ -8,8 +8,8 @@ use std::thread::JoinHandle;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
-use rustix::io::retry_on_intr;
-use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
+use holo_sys::process::{kill_group, wait_exited_nowait};
+use rustix::process::{Pid, Signal};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
 use tracing::warn;
@@ -191,7 +191,7 @@ fn cancel_rclone(state: &State, signal: i32) {
         && let Some(pid) = *tracked
         && let Some(signal) = Signal::from_named_raw(signal)
     {
-        let _ = kill_process_group(pid, signal);
+        kill_group(pid, signal);
     }
 }
 
@@ -204,7 +204,7 @@ fn cancel_helpers(env: &[(String, String)], state: &State) {
                 if let Ok(raw) = i32::try_from(pid)
                     && let Some(pid) = Pid::from_raw(raw)
                 {
-                    let _ = kill_process_group(pid, Signal::KILL);
+                    kill_group(pid, Signal::KILL);
                 }
             }
         }
@@ -258,12 +258,7 @@ impl Ticket<'_> {
         };
         // Keep the PID reserved until the signal handler releases the
         // tracker lock and this ticket removes the child.
-        let exited = retry_on_intr(|| {
-            waitid(
-                WaitId::Pid(Pid::from_child(&child)),
-                WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
-            )
-        });
+        let exited = wait_exited_nowait(&child);
         drop(self);
         let status = child.wait();
         exited.with_context(|| format!("wait for {name} to exit"))?;

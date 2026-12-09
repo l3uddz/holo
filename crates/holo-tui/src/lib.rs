@@ -49,17 +49,17 @@ pub fn run(command: clap::Command) -> Result<()> {
     );
     let program = std::env::current_exe().context("failed to find the holo executable")?;
     let _quiet = set_default(NoSubscriber::default());
-    let signals = terminal::register_signals()?;
+    let mut signals = terminal::register_signals()?;
     let catalog = palette::Catalog::new(&command);
     drop(command);
-    terminal::with_screen(|terminal| interact(terminal, &program, catalog, &signals))
+    terminal::with_screen(|terminal| interact(terminal, &program, catalog, &mut signals))
 }
 
 fn interact(
     terminal: &mut Screen,
     program: &Path,
     catalog: palette::Catalog,
-    signals: &SessionSignals,
+    signals: &mut SessionSignals,
 ) -> Result<()> {
     let refresh = Refresh::start()?;
     let theme = Theme::terminal();

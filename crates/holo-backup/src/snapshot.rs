@@ -252,9 +252,7 @@ fn expected(line: &str) -> bool {
     line.trim() == DEFAULT_SUBVOLUME_WARNING
 }
 
-fn shell_path(path: &Path) -> String {
-    format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
-}
+use holo_sys::fs::shell_path;
 
 fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<String> {
     let output = Command::new("btrfs")

@@ -210,16 +210,23 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<()> {
         }
         DockerCommand::Up { stacks } => deploy_and_offer(&config, stacks, git::Action::Up),
         DockerCommand::Down { stacks } => deploy_and_offer(&config, stacks, git::Action::Down),
-        DockerCommand::Config { stacks } => interrupt::run(|| {
+        DockerCommand::Config { stacks } => interrupt::run(|interrupt| {
             let rule = Disabled::for_names(stacks, Disabled::Skip, Disabled::Note);
-            each(&config, stacks, Order::InfraFirst, rule, |name, stack| {
-                // `config` still validates, so the user can see the stack
-                // before moving the service.
-                if let Some(message) = infra::misplaced_message(name, stack)? {
-                    warn!("{message}");
-                }
-                Deployment::new(name, stack, &config).config()
-            })
+            each(
+                &config,
+                stacks,
+                Order::InfraFirst,
+                rule,
+                interrupt,
+                |name, stack| {
+                    // `config` still validates, so the user can see the stack
+                    // before moving the service.
+                    if let Some(message) = infra::misplaced_message(name, stack)? {
+                        warn!("{message}");
+                    }
+                    Deployment::with_interrupt(name, stack, &config, interrupt).config()
+                },
+            )
         }),
         DockerCommand::Ls { stacks } => list(&target::select(&config, stacks, Order::InfraFirst)?),
     }
@@ -249,12 +256,14 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
     let mut acted_on = Vec::new();
     // The folder of the first stack that ran Docker, for the cleanup.
     let mut changed: Option<PathBuf> = None;
-    interrupt::run(|| {
-        each(config, stacks, order, disabled, |name, stack| {
+    interrupt::run(|interrupt| {
+        each(config, stacks, order, disabled, interrupt, |name, stack| {
             let ran_docker = match action {
-                git::Action::Up => up(name, stack, config)?,
+                git::Action::Up => up(name, stack, config, interrupt)?,
                 git::Action::Down => {
-                    Deployment::new(name, stack, config).with_dns().down()?;
+                    Deployment::with_interrupt(name, stack, config, interrupt)
+                        .with_dns()
+                        .down()?;
                     true
                 }
             };
@@ -266,9 +275,9 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
         })?;
         // Once per command, after `up` of infra detached the controllers
         // from the networks of removed stacks.
-        changed
-            .as_deref()
-            .map_or(Ok(()), |root| cleanup::remove_unused(config, root))
+        changed.as_deref().map_or(Ok(()), |root| {
+            cleanup::remove_unused(config, root, interrupt)
+        })
     })?;
     guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);
@@ -475,7 +484,12 @@ fn dockflare_next_steps(name: &str, stack: &str, domain: &str) {
 /// mount point that is down, has no marker, so `up` still fails there.
 /// A stack with a service or a base file gets the marker, so it stays a
 /// stack once its last service is gone. Returns whether it deployed.
-fn up(name: &str, stack: &Stack, config: &Config) -> Result<bool> {
+fn up(
+    name: &str,
+    stack: &Stack,
+    config: &Config,
+    interrupt: &interrupt::Interrupt,
+) -> Result<bool> {
     infra::check(name, stack)?;
     if stack.has_base_file() || !stack.services_checked()?.is_empty() {
         if stack.mark()? {
@@ -488,7 +502,9 @@ fn up(name: &str, stack: &Stack, config: &Config) -> Result<bool> {
         );
         return Ok(false);
     }
-    Deployment::new(name, stack, config).with_dns().up()?;
+    Deployment::with_interrupt(name, stack, config, interrupt)
+        .with_dns()
+        .up()?;
     Ok(true)
 }
 
@@ -544,6 +560,7 @@ fn each(
     names: &[String],
     order: Order,
     disabled: Disabled,
+    interrupt: &interrupt::Interrupt,
     mut step: impl FnMut(&str, &Stack) -> Result<()>,
 ) -> Result<()> {
     let selected = target::select(config, names, order)?;
@@ -554,7 +571,7 @@ fn each(
     }
     let several = selected.len() > 1;
     for stack in selected {
-        interrupt::check()?;
+        interrupt.check()?;
         let name = &stack.name;
         if disabled.skips(&stack, several) {
             continue;

@@ -3093,16 +3093,18 @@ fn docker_replaces_leftover_staging_and_drops_removed_services_from_both_files()
 }
 
 #[test]
-fn docker_cleans_up_staging_when_the_labels_write_fails() {
+fn docker_cleans_up_staging_when_preparing_labels_fails() {
     let fx = Fixture::new();
     fx.write(GENERATED[0], "# old auto\n");
-    fs::create_dir(fx.path("stack/..compose.auto.labels.yml.tmp")).unwrap();
+    fs::create_dir(fx.path(GENERATED[1])).unwrap();
 
     fx.holo()
         .args(["docker", "config"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("failed to write"));
+        .stderr(
+            predicate::str::contains("failed to read").and(predicate::str::contains(GENERATED[1])),
+        );
 
     assert_eq!(fx.read(GENERATED[0]), "# old auto\n");
     assert!(!fx.path(STAGED_AUTO).exists());
@@ -7386,4 +7388,29 @@ fn docker_commands_warn_in_another_worktree_of_a_stack_repository() {
         .assert()
         .success()
         .stderr(predicate::str::contains("another checkout").not());
+}
+
+#[test]
+fn docker_config_ignores_a_symlink_at_the_former_labels_tmp_path() {
+    let fx = Fixture::new();
+    let stack = fx.path("stack");
+    let target = fx.path("target.txt");
+    fs::write(&target, "untouched\n").unwrap();
+    std::os::unix::fs::symlink(&target, stack.join("..compose.auto.labels.yml.tmp")).unwrap();
+
+    fx.holo().args(["docker", "config"]).assert().success();
+
+    assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
+    assert!(stack.join(".compose.auto.labels.yml").is_file());
+    let leftovers: Vec<_> = fs::read_dir(&stack)
+        .unwrap()
+        .filter_map(|entry| {
+            let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+            Path::new(&name)
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+                .then_some(name)
+        })
+        .collect();
+    assert_eq!(leftovers, ["..compose.auto.labels.yml.tmp"]);
 }

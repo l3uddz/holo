@@ -23,6 +23,7 @@ holo-backup.workspace = true
 holo-config.workspace = true
 holo-docker.workspace = true
 holo-log.workspace = true
+holo-sys.workspace = true
 holo-update.workspace = true
 ratatui.workspace = true
 rustix = { workspace = true, features = ["event"] }

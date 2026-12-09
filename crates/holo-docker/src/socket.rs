@@ -15,7 +15,7 @@ use std::path::Path;
 use tracing::debug;
 
 use crate::exec::Cmd;
-use crate::interrupt::Interrupted;
+use crate::interrupt::{Interrupt, Interrupted};
 
 /// The socket that templates mount into containers.
 const MOUNTED: &str = "/var/run/docker.sock";
@@ -52,7 +52,11 @@ impl PathInfo {
 /// The GID of the socket that `docker` uses, when it is the root-owned
 /// `/var/run/docker.sock` with group access. Anything else gives `None`,
 /// logged at `debug` level, and never fails the command.
-pub(crate) fn docker_gid(env: &[(String, String)], dir: &Path) -> Option<u32> {
+pub(crate) fn docker_gid(
+    env: &[(String, String)],
+    dir: &Path,
+    interrupt: &Interrupt,
+) -> Option<u32> {
     let inspect = Cmd::new(
         "docker",
         [
@@ -62,7 +66,7 @@ pub(crate) fn docker_gid(env: &[(String, String)], dir: &Path) -> Option<u32> {
             "{{.Endpoints.docker.Host}}",
         ],
     );
-    let endpoint = match inspect.envs(env).output(dir) {
+    let endpoint = match inspect.interrupt(interrupt).envs(env).output(dir) {
         Ok(endpoint) => endpoint,
         Err(err) if err.is::<Interrupted>() => return None,
         Err(err) => {

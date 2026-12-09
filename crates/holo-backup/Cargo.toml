@@ -21,6 +21,7 @@ holo-config.workspace = true
 holo-docker.workspace = true
 holo-http.workspace = true
 holo-log.workspace = true
+holo-sys.workspace = true
 holo-system.workspace = true
 ignore.workspace = true
 rustix.workspace = true

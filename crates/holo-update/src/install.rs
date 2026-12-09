@@ -1,13 +1,13 @@
 //! Atomic file installs: a new temporary file in the target's directory,
 //! renamed over the target, so the target is always the old or the new file.
 
-use std::fs::{self, Permissions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
-use holo_config::{parent_dir, sync_dir};
+use holo_sys::fs::{AtomicWrite, parent_dir};
 
 /// Mode of an installed binary.
 pub(crate) const EXECUTABLE: u32 = 0o755;
@@ -19,18 +19,18 @@ pub(crate) const RECORD: u32 = 0o644;
 /// directory and a rename, and then syncs the directory.
 pub(crate) fn write(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
     let dir = parent_dir(path);
-    let mut tmp = tempfile::Builder::new()
-        .prefix(".holo-")
-        .tempfile_in(dir)
-        .with_context(|| not_writable(dir))?;
-    tmp.write_all(bytes)
-        .and_then(|()| tmp.as_file().set_permissions(Permissions::from_mode(mode)))
-        .and_then(|()| tmp.as_file().sync_all())
-        .with_context(|| format!("failed to write a new file in {}", dir.display()))?;
-    tmp.persist(path)
-        .map_err(|err| err.error)
-        .with_context(|| format!("failed to replace {}", path.display()))?;
-    sync_dir(dir)
+    holo_sys::fs::replace(path, bytes, AtomicWrite::exact(mode)).map_err(|err| {
+        let denied = err.chain().any(|cause| {
+            cause
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::PermissionDenied)
+        });
+        if denied {
+            err.context(not_writable(dir))
+        } else {
+            err
+        }
+    })
 }
 
 pub(crate) fn not_writable(dir: &Path) -> String {
@@ -94,7 +94,8 @@ fn check_exe(path: &Path, exists: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::File;
+    use std::fs::{File, Permissions};
+    use std::os::unix::fs::PermissionsExt as _;
 
     use super::*;
 

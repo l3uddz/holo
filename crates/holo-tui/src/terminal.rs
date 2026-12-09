@@ -15,6 +15,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
+use holo_sys::signals::ConditionalDefaults;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -28,7 +29,7 @@ pub(crate) const EVENT_WAIT: Duration = Duration::from_millis(100);
 pub(crate) type Screen = Terminal<CrosstermBackend<Box<dyn Write>>>;
 
 pub(crate) struct SessionSignals {
-    default_interrupts: Arc<AtomicBool>,
+    default_interrupts: ConditionalDefaults,
     /// Set by SIGHUP: the terminal hung up.
     hangup: Arc<AtomicBool>,
     /// Set by SIGTERM: something asked holo to stop while the terminal may still be open.
@@ -95,17 +96,13 @@ fn enable_event_input() -> Result<()> {
 
 pub(crate) fn register_signals() -> Result<SessionSignals> {
     let signals = SessionSignals {
-        default_interrupts: Arc::new(AtomicBool::new(true)),
+        default_interrupts: ConditionalDefaults::register(
+            &[SIGINT, SIGQUIT],
+            "failed to register terminal interrupt handler",
+        )?,
         hangup: Arc::new(AtomicBool::new(false)),
         terminated: Arc::new(AtomicBool::new(false)),
     };
-    for signal in [SIGINT, SIGQUIT] {
-        signal_hook::flag::register_conditional_default(
-            signal,
-            Arc::clone(&signals.default_interrupts),
-        )
-        .context("failed to register terminal interrupt handler")?;
-    }
     for (signal, flag) in [(SIGHUP, &signals.hangup), (SIGTERM, &signals.terminated)] {
         signal_hook::flag::register(signal, Arc::clone(flag))
             .context("failed to register terminal shutdown handler")?;
@@ -150,13 +147,13 @@ pub(crate) fn handoff(
     terminal: &mut Screen,
     program: &Path,
     action: &Action,
-    signals: &SessionSignals,
+    signals: &mut SessionSignals,
 ) -> Result<()> {
     terminal
         .show_cursor()
         .context("failed to show the terminal cursor")?;
     leave_screen()?;
-    let status = run_in_terminal(program, action, &signals.default_interrupts)?;
+    let status = run_in_terminal(program, action, &mut signals.default_interrupts)?;
     check_session(signals)?;
     enable_event_input()?;
     discard_pending_events(signals)?;
@@ -177,15 +174,15 @@ pub(crate) fn handoff(
 fn run_in_terminal(
     program: &Path,
     action: &Action,
-    default_interrupts: &AtomicBool,
+    default_interrupts: &mut ConditionalDefaults,
 ) -> Result<io::Result<ExitStatus>> {
     let stdin = io::stdin();
     let settings = tcgetattr(&stdin).context("failed to save terminal settings")?;
     writeln!(io::stdout(), "{action}").context("failed to print the command")?;
     // The child keeps the terminal's foreground process group for job control.
-    default_interrupts.store(false, Ordering::SeqCst);
+    default_interrupts.suppress();
     let status = Command::new(program).args(&action.args).status();
-    default_interrupts.store(true, Ordering::SeqCst);
+    default_interrupts.restore();
     tcsetattr(&stdin, OptionalActions::Flush, &settings)
         .context("failed to restore terminal settings")?;
     Ok(status)

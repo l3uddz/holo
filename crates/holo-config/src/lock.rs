@@ -8,14 +8,13 @@
 //! through a link. The kernel releases the lock when its process ends.
 
 use std::fmt;
-use std::fs::{self, File, TryLockError};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use holo_log::note;
-use rustix::fs::{Mode, OFlags};
-
-use crate::save;
+use holo_sys::fs::hidden_sibling;
+use holo_sys::lock::{lock_waiting, open_lock, try_lock};
 
 /// Exclusive lock shared by backups, restores, updates, and plugin changes.
 #[derive(Debug)]
@@ -32,13 +31,11 @@ impl BackupLock {
     /// the lock file cannot be opened or locked.
     pub fn take(config: &Path) -> Result<Self> {
         let path = config.with_file_name("backup.lock");
-        let file = open(&path)?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(BackupLockHeld.into()),
-            Err(TryLockError::Error(err)) => {
-                Err(err).with_context(|| format!("failed to lock {}", path.display()))
-            }
+        let file = open_lock(&path)?;
+        if try_lock(&file, &path)? {
+            Ok(Self { _file: file })
+        } else {
+            Err(BackupLockHeld.into())
         }
     }
 }
@@ -72,57 +69,30 @@ impl Lock {
     /// example because it is a link), or cannot be locked.
     pub(crate) fn take(config: &Path, changing: &Path) -> Result<Self> {
         let path = path_for(config)?;
-        let file = open(&path)?;
-        acquire(&file, &path, changing)?;
+        let file = open_lock(&path)?;
+        lock_waiting(&file, &path, || {
+            note!(
+                "waiting for another holo command to finish changing {}",
+                changing.display()
+            );
+        })?;
         Ok(Self { _file: file })
     }
 }
 
 /// `.<config file name>.lock` next to the config file.
 pub(crate) fn path_for(config: &Path) -> Result<PathBuf> {
-    save::hidden_sibling(config, ".lock")
-}
-
-/// Opens the lock file, creating it and its directory when missing. A link
-/// at its path fails.
-fn open(path: &Path) -> Result<File> {
-    if let Some(dir) = save::parent(path) {
-        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    }
-    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = rustix::fs::open(path, flags, Mode::from_raw_mode(0o600))
-        .map_err(std::io::Error::from)
-        .with_context(|| {
-            format!(
-                "failed to open the lock file {}, which must be a regular file and not a link",
-                path.display()
-            )
-        })?;
-    Ok(File::from(fd))
-}
-
-/// Locks `file`, and says so first when another process holds the lock.
-fn acquire(file: &File, path: &Path, changing: &Path) -> Result<()> {
-    match file.try_lock() {
-        Ok(()) => return Ok(()),
-        Err(TryLockError::WouldBlock) => note!(
-            "waiting for another holo command to finish changing {}",
-            changing.display()
-        ),
-        Err(TryLockError::Error(err)) => {
-            return Err(err).with_context(|| format!("failed to lock {}", path.display()));
-        }
-    }
-    file.lock()
-        .with_context(|| format!("failed to lock {}", path.display()))
+    hidden_sibling(config, ".lock")
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use std::fs;
     use std::sync::mpsc;
     use std::time::Duration;
     use tempfile::TempDir;
+
+    use super::*;
 
     #[test]
     fn a_second_lock_waits_until_the_first_is_released() {
@@ -161,13 +131,14 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn a_link_at_the_lock_path_fails() {
+    fn refuses_a_link_as_the_lock_file() {
+        use std::os::unix::fs::symlink;
         let tmp = TempDir::new().unwrap();
         let config = tmp.path().join("config.toml");
-        let target = tmp.path().join("target");
-        std::os::unix::fs::symlink(&target, tmp.path().join(".config.toml.lock")).unwrap();
+        let target = tmp.path().join("elsewhere");
+        fs::write(&target, "").unwrap();
+        symlink(&target, tmp.path().join(".config.toml.lock")).unwrap();
         let err = Lock::take(&config, &config).unwrap_err();
-        assert!(format!("{err:#}").contains(".config.toml.lock"), "{err:#}");
-        assert!(!target.exists());
+        assert!(format!("{err:#}").contains("not a link"), "{err:#}");
     }
 }

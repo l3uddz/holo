@@ -397,7 +397,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join(FILE_NAME);
         // A stale temporary file with the next name and a wide mode.
-        let next = save::TEMP_COUNTER.load(std::sync::atomic::Ordering::Relaxed);
+        let next = holo_sys::fs::next_temp_counter();
         let stale = tmp
             .path()
             .join(format!(".{FILE_NAME}.{}.{next}.tmp", std::process::id()));

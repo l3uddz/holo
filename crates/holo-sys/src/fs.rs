@@ -1,0 +1,375 @@
+//! Safe atomic file writes, path helpers, and shell path quoting.
+//!
+//! Atomic writes create a new temporary file next to the target with
+//! `create_new` (`O_CREAT | O_EXCL`), so they never open an existing file or
+//! follow a symbolic link, and the rename replaces any link at the target
+//! instead of writing through it.
+
+use std::ffi::OsString;
+use std::fs::{self, File, OpenOptions, Permissions};
+use std::io::{self, Write as _};
+use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use anyhow::{Context as _, Result, bail};
+
+/// Counter that keeps temporary file names unique within one process.
+static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the next counter value used for sibling temporary file names.
+#[doc(hidden)]
+#[must_use]
+pub fn next_temp_counter() -> u32 {
+    TEMP_COUNTER.load(Ordering::Relaxed)
+}
+
+/// Permissions for a file written by [`replace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Mode `0600`, regardless of umask.
+    Private,
+    /// The process umask applies.
+    Default,
+    /// An explicit permission bitmask such as `0o755` or `0o644`.
+    Exact(u32),
+}
+
+/// Options for [`replace`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AtomicWrite {
+    /// File permissions for the new file.
+    pub mode: Mode,
+    /// Create missing parent directories before writing.
+    pub create_parent: bool,
+    /// Sync the temporary file before renaming it into place.
+    pub sync_file: bool,
+    /// Sync the parent directory after the rename.
+    pub sync_parent: bool,
+}
+
+impl AtomicWrite {
+    /// Durable save with default permissions, creating parent directories and
+    /// syncing both file and parent directory.
+    #[must_use]
+    pub const fn durable() -> Self {
+        Self {
+            mode: Mode::Default,
+            create_parent: true,
+            sync_file: true,
+            sync_parent: true,
+        }
+    }
+
+    /// Durable private (`0600`) save, creating parent directories and syncing
+    /// both file and parent directory.
+    #[must_use]
+    pub const fn private() -> Self {
+        Self {
+            mode: Mode::Private,
+            ..Self::durable()
+        }
+    }
+
+    /// Atomic replacement of a generated file in an existing directory without
+    /// fsyncing.
+    #[must_use]
+    pub const fn ephemeral() -> Self {
+        Self {
+            mode: Mode::Default,
+            create_parent: false,
+            sync_file: false,
+            sync_parent: false,
+        }
+    }
+
+    /// Durable save with an explicit permission mode in an existing directory.
+    #[must_use]
+    pub const fn exact(mode: u32) -> Self {
+        Self {
+            mode: Mode::Exact(mode),
+            create_parent: false,
+            sync_file: true,
+            sync_parent: true,
+        }
+    }
+}
+
+/// Replaces `path` atomically with `contents`.
+///
+/// No temporary file remains after the call, also when writing or renaming
+/// fails.
+///
+/// # Errors
+///
+/// Fails when the directory, temporary file, write, sync, or rename fails, or
+/// when `path` has no file name.
+pub fn replace(path: &Path, contents: &[u8], options: AtomicWrite) -> Result<()> {
+    if options.create_parent
+        && let Some(dir) = parent(path)
+    {
+        fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    }
+    let (tmp, file) = create_temp(path, options.mode)?;
+    let written = write_new(file, &tmp, contents, options).and_then(|()| {
+        fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    written?;
+    if options.sync_parent {
+        sync_dir(parent_dir(path))?;
+    }
+    Ok(())
+}
+
+/// The directory of `path`, or `None` for a bare file name, which lives in
+/// the current directory.
+#[must_use]
+pub fn parent(path: &Path) -> Option<&Path> {
+    path.parent().filter(|dir| !dir.as_os_str().is_empty())
+}
+
+/// The directory of `path`, or `.` for a bare file name, which lives in the
+/// current directory.
+#[must_use]
+pub fn parent_dir(path: &Path) -> &Path {
+    parent(path).unwrap_or(Path::new("."))
+}
+
+/// Syncs `dir`, so a rename in it survives a power loss.
+///
+/// # Errors
+///
+/// Fails when `dir` cannot be opened or synced.
+pub fn sync_dir(dir: &Path) -> Result<()> {
+    File::open(dir)
+        .and_then(|dir| dir.sync_all())
+        .with_context(|| format!("failed to sync {}", dir.display()))
+}
+
+/// `path` with its file name changed to `.<file name><suffix>`.
+///
+/// # Errors
+///
+/// Fails when `path` has no file name.
+pub fn hidden_sibling(path: &Path, suffix: &str) -> Result<PathBuf> {
+    let name = path
+        .file_name()
+        .with_context(|| format!("{} has no file name", path.display()))?;
+    let mut hidden = OsString::from(".");
+    hidden.push(name);
+    hidden.push(suffix);
+    Ok(path.with_file_name(hidden))
+}
+
+/// Whether `path` exists as a regular file without following a symbolic link.
+///
+/// # Errors
+///
+/// Fails when inspecting `path` fails for a reason other than `NotFound`.
+pub fn is_regular(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => Ok(meta.is_file()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", path.display())),
+    }
+}
+
+/// Removes the file at `path` if it exists.
+///
+/// # Errors
+///
+/// Fails when removing `path` fails for a reason other than `NotFound`.
+pub fn remove_if_present(path: &Path) -> Result<()> {
+    remove_existing(path).map(drop)
+}
+
+/// Removes the file at `path` and returns whether one existed.
+///
+/// # Errors
+///
+/// Fails when removing `path` fails for a reason other than `NotFound`.
+pub fn remove_existing(path: &Path) -> Result<bool> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to remove {}", path.display())),
+    }
+}
+
+/// Formats `path` for copy-pasteable shell commands: leaves safe ASCII paths
+/// unquoted and single-quotes everything else.
+#[must_use]
+pub fn shell_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if !path.is_empty()
+        && path
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"/._-".contains(&byte))
+    {
+        path.into_owned()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
+/// names that a stale file already holds.
+fn create_temp(path: &Path, mode: Mode) -> Result<(PathBuf, File)> {
+    const ATTEMPTS: u32 = 100;
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    if mode != Mode::Default {
+        options.mode(0o600);
+    }
+    for _ in 0..ATTEMPTS {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp = hidden_sibling(path, &format!(".{}.{n}.tmp", std::process::id()))?;
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to create {}", tmp.display()));
+            }
+        }
+    }
+    bail!(
+        "failed to create a temporary file next to {}",
+        path.display()
+    )
+}
+
+fn write_new(mut file: File, tmp: &Path, contents: &[u8], options: AtomicWrite) -> Result<()> {
+    file.write_all(contents)
+        .with_context(|| format!("failed to write {}", tmp.display()))?;
+    apply_mode(&file, tmp, options.mode)?;
+    if options.sync_file {
+        file.sync_all()
+            .with_context(|| format!("failed to sync {}", tmp.display()))?;
+    }
+    Ok(())
+}
+
+fn apply_mode(file: &File, tmp: &Path, mode: Mode) -> Result<()> {
+    let raw = match mode {
+        Mode::Default => return Ok(()),
+        Mode::Private => 0o600,
+        Mode::Exact(raw) => raw,
+    };
+    file.set_permissions(Permissions::from_mode(raw))
+        .with_context(|| format!("failed to restrict {}", tmp.display()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn replaces_the_file_and_leaves_no_temporary_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("nested/config.toml");
+        replace(&path, b"a = \"1\"\n", AtomicWrite::durable()).unwrap();
+        replace(&path, b"a = \"2\"\n", AtomicWrite::durable()).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = \"2\"\n");
+        assert_eq!(names(&tmp.path().join("nested")), ["config.toml"]);
+    }
+
+    #[test]
+    fn a_failed_rename_leaves_no_temporary_file() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("keep"), "").unwrap();
+        let err = replace(&path, b"a = \"1\"\n", AtomicWrite::ephemeral()).unwrap_err();
+        assert!(format!("{err:#}").contains("failed to replace"), "{err:#}");
+        assert_eq!(names(tmp.path()), ["config.toml"]);
+    }
+
+    #[test]
+    fn never_writes_through_a_link() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("config.toml");
+        let target = tmp.path().join("target.toml");
+        let old_tmp = tmp.path().join("other.toml");
+        fs::write(&target, "kept\n").unwrap();
+        fs::write(&old_tmp, "kept\n").unwrap();
+        symlink(&target, &path).unwrap();
+        symlink(&old_tmp, tmp.path().join(".config.toml.tmp")).unwrap();
+        symlink(&old_tmp, tmp.path().join("config.toml.tmp")).unwrap();
+
+        replace(&path, b"a = \"1\"\n", AtomicWrite::durable()).unwrap();
+
+        let meta = fs::symlink_metadata(&path).unwrap();
+        assert!(meta.file_type().is_file());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "a = \"1\"\n");
+        assert_eq!(fs::read_to_string(&target).unwrap(), "kept\n");
+        assert_eq!(fs::read_to_string(&old_tmp).unwrap(), "kept\n");
+    }
+
+    #[test]
+    fn private_and_exact_modes_are_applied() {
+        let tmp = TempDir::new().unwrap();
+        let private = tmp.path().join("env.toml");
+        replace(&private, b"A = \"1\"\n", AtomicWrite::private()).unwrap();
+        assert_eq!(
+            fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        let bin = tmp.path().join("holo");
+        replace(&bin, b"elf", AtomicWrite::exact(0o755)).unwrap();
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+    }
+
+    #[test]
+    fn names_hidden_siblings_of_relative_paths() {
+        assert_eq!(parent(Path::new("holo.toml")), None);
+        assert_eq!(parent(Path::new("conf/holo.toml")), Some(Path::new("conf")));
+        assert_eq!(parent_dir(Path::new("holo.toml")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("conf/holo.toml")), Path::new("conf"));
+        assert_eq!(
+            hidden_sibling(Path::new("holo.toml"), ".lock").unwrap(),
+            Path::new(".holo.toml.lock")
+        );
+        assert_eq!(
+            hidden_sibling(Path::new("/etc/holo/config.toml"), ".1.2.tmp").unwrap(),
+            Path::new("/etc/holo/.config.toml.1.2.tmp")
+        );
+        assert!(hidden_sibling(Path::new("/"), ".lock").is_err());
+    }
+
+    #[test]
+    fn syncs_an_existing_directory() {
+        let tmp = TempDir::new().unwrap();
+        sync_dir(tmp.path()).unwrap();
+        assert!(sync_dir(&tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn shell_path_quotes_only_when_needed() {
+        assert_eq!(shell_path(Path::new("/opt/holo/apps")), "/opt/holo/apps");
+        assert_eq!(
+            shell_path(Path::new("/opt/my stacks/a'b")),
+            "'/opt/my stacks/a'\\''b'"
+        );
+        assert_eq!(shell_path(Path::new("")), "''");
+    }
+}

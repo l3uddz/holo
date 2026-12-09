@@ -19,7 +19,7 @@ use serde_json::Value;
 use tracing::{debug, warn};
 
 use crate::exec::Cmd;
-use crate::interrupt::{self, Interrupted};
+use crate::interrupt::{Interrupt, Interrupted};
 
 /// One line per container: ID, image ID, `oneoff` label and image
 /// reference.
@@ -43,10 +43,10 @@ enum Keep {
 }
 
 impl Keep {
-    fn report(self) -> Result<()> {
+    fn report(self, interrupt: &Interrupt) -> Result<()> {
         match self {
-            Self::Warn(why) => interrupt::step(|| warn!("not removing replaced images: {why}"))?,
-            Self::Info(why) => interrupt::step(|| note!("keeping the replaced images: {why}"))?,
+            Self::Warn(why) => interrupt.step(|| warn!("not removing replaced images: {why}"))?,
+            Self::Info(why) => interrupt.step(|| note!("keeping the replaced images: {why}"))?,
             Self::Interrupted(err) => return Err(err),
         }
         Ok(())
@@ -84,15 +84,21 @@ pub(crate) struct Before {
 pub(crate) struct Docker<'a> {
     env: &'a [(String, String)],
     root: &'a Path,
+    interrupt: Interrupt,
 }
 
 impl<'a> Docker<'a> {
-    pub(crate) fn new(env: &'a [(String, String)], root: &'a Path) -> Self {
-        Self { env, root }
+    pub(crate) fn new(env: &'a [(String, String)], root: &'a Path, interrupt: &Interrupt) -> Self {
+        Self {
+            env,
+            root,
+            interrupt: interrupt.clone(),
+        }
     }
 
     fn output(&self, args: &[&str]) -> Result<String> {
         Cmd::new("docker", args.iter().copied())
+            .interrupt(&self.interrupt)
             .envs(self.env)
             .output(self.root)
     }
@@ -104,6 +110,7 @@ impl<'a> Docker<'a> {
             "docker",
             ["image", "inspect", "--format", "{{.Id}}", reference],
         )
+        .interrupt(&self.interrupt)
         .secret_arg(4)
         .envs(self.env)
         .output(self.root)?;
@@ -159,7 +166,7 @@ pub(crate) fn before(docker: &Docker<'_>, project: &str) -> Result<Option<Before
             Ok((!before.images.is_empty()).then_some(before))
         }
         Err(err) => {
-            Keep::from(err).report()?;
+            Keep::from(err).report(&docker.interrupt)?;
             Ok(None)
         }
     }
@@ -173,14 +180,14 @@ pub(crate) fn remove_replaced(
     before: &Before,
     config: &Value,
 ) -> Result<()> {
-    interrupt::check()?;
+    docker.interrupt.check()?;
     step!("removing images the stack replaced");
     match choose(docker, project, before, config) {
         Ok(chosen) => match remove(docker, &chosen)? {
             0 => note!("no replaced images to remove"),
             removed => done!("removed {removed} replaced image(s)"),
         },
-        Err(keep) => keep.report()?,
+        Err(keep) => keep.report(&docker.interrupt)?,
     }
     Ok(())
 }
@@ -279,7 +286,9 @@ fn naming<'r>(
 ) -> Result<Vec<&'r String>, Keep> {
     let mut naming = Vec::new();
     for reference in references {
-        let resolved = docker.resolve(reference).map_err(lookup_failed)?;
+        let resolved = docker
+            .resolve(reference)
+            .map_err(|err| lookup_failed(&docker.interrupt, err))?;
         if resolved == id {
             naming.push(reference);
         }
@@ -287,8 +296,8 @@ fn naming<'r>(
     Ok(naming)
 }
 
-fn lookup_failed(err: anyhow::Error) -> Keep {
-    match interrupt::before_recovery(err) {
+fn lookup_failed(interrupt: &Interrupt, err: anyhow::Error) -> Keep {
+    match interrupt.before_recovery(err) {
         Ok(err) => Keep::Info(format!("an image name could not be looked up ({err:#})")),
         Err(err) => Keep::Interrupted(err),
     }
@@ -316,7 +325,7 @@ fn check_mounts(docker: &Docker<'_>) -> Result<(), Keep> {
     // A short-lived container can exit between `ps` and `inspect`: try once
     // more.
     if host_mounts().or_else(|err| {
-        interrupt::before_recovery(err)?;
+        docker.interrupt.before_recovery(err)?;
         host_mounts()
     })? {
         return Err(Keep::Info(
@@ -348,7 +357,7 @@ fn remove(docker: &Docker<'_>, chosen: &[String]) -> Result<usize> {
                 removed += 1;
             }
             Err(err) => {
-                let err = interrupt::before_recovery(err)?;
+                let err = docker.interrupt.before_recovery(err)?;
                 debug!(
                     "could not confirm the removal of image {}: {err:#}",
                     short(id)

@@ -19,6 +19,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note, step};
+use holo_sys::signals::ConditionalDefaults;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
@@ -463,7 +464,7 @@ fn editor() -> (&'static str, String) {
 
 /// Runs `editor`, which is shell text, on `path`, with the terminal.
 fn run_editor(editor: &str, path: &Path) -> Result<()> {
-    let signals = EditorSignals::new()?;
+    let mut signals = EditorSignals::new()?;
     let child = Command::new("sh")
         .arg("-c")
         .arg(format!("{editor} \"$1\""))
@@ -473,7 +474,7 @@ fn run_editor(editor: &str, path: &Path) -> Result<()> {
         .context("cannot start sh")?;
     let status = signals.wait(child).context("cannot wait for sh")?;
     // Restore defaults before inspecting the result and validating the stack.
-    signals.defaults.store(true, Ordering::SeqCst);
+    signals.defaults.restore();
     if let Some(signal) = signals.interruption(status) {
         bail!("the editor session was interrupted by {signal}");
     }
@@ -482,7 +483,7 @@ fn run_editor(editor: &str, path: &Path) -> Result<()> {
 }
 
 struct EditorSignals {
-    defaults: Arc<AtomicBool>,
+    defaults: ConditionalDefaults,
     hangup: Arc<AtomicBool>,
     terminate: Arc<AtomicBool>,
     recorders: Vec<SigId>,
@@ -491,22 +492,20 @@ struct EditorSignals {
 impl EditorSignals {
     fn new() -> Result<Self> {
         let mut signals = Self {
-            defaults: Arc::new(AtomicBool::new(true)),
+            defaults: ConditionalDefaults::register(
+                &[SIGINT, SIGQUIT, SIGHUP, SIGTERM],
+                "cannot set the default editor signal action",
+            )?,
             hangup: Arc::default(),
             terminate: Arc::default(),
             recorders: Vec::new(),
         };
-        // A caught signal returns to its default action in the exec'd shell.
-        for signal in [SIGINT, SIGQUIT, SIGHUP, SIGTERM] {
-            flag::register_conditional_default(signal, Arc::clone(&signals.defaults))
-                .context("cannot set the default editor signal action")?;
-        }
         for (signal, received) in [(SIGHUP, &signals.hangup), (SIGTERM, &signals.terminate)] {
             let id = flag::register(signal, Arc::clone(received))
                 .context("cannot record editor signals")?;
             signals.recorders.push(id);
         }
-        signals.defaults.store(false, Ordering::SeqCst);
+        signals.defaults.suppress();
         Ok(signals)
     }
 
@@ -541,9 +540,7 @@ impl EditorSignals {
 
 impl Drop for EditorSignals {
     fn drop(&mut self) {
-        self.defaults.store(true, Ordering::SeqCst);
-        // Keep the conditional defaults installed. Unregistering them would
-        // leave signal-hook's handler in place with no default action.
+        self.defaults.restore();
         for id in self.recorders.drain(..) {
             low_level::unregister(id);
         }
