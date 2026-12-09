@@ -6,6 +6,7 @@
 //! instead of writing through it.
 
 use std::ffi::OsString;
+use std::fmt;
 use std::fs::{self, File, OpenOptions, Permissions};
 use std::io::{self, Write as _};
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -35,6 +36,16 @@ pub enum Mode {
     Exact(u32),
 }
 
+/// Naming strategy for the temporary file written next to the target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TempName {
+    /// Always use `.<file name>.<pid>.<n>.tmp`.
+    Sibling,
+    /// Use `.<file name>.<pid>.<n>.tmp`, falling back to `.holo.<pid>.<n>.tmp`
+    /// if the sibling name would exceed the 255-byte basename limit.
+    Bounded,
+}
+
 /// Options for [`replace`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct AtomicWrite {
@@ -46,6 +57,29 @@ pub struct AtomicWrite {
     pub sync_file: bool,
     /// Sync the parent directory after the rename.
     pub sync_parent: bool,
+    /// Naming strategy for the sibling temporary file.
+    pub temp_name: TempName,
+}
+
+/// Returned by [`replace`] when the target file was renamed into place, but
+/// syncing its parent directory afterwards failed so crash durability is
+/// uncertain.
+#[derive(Debug)]
+pub struct ParentSyncError {
+    dir: PathBuf,
+    source: io::Error,
+}
+
+impl fmt::Display for ParentSyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "failed to sync {}", self.dir.display())
+    }
+}
+
+impl std::error::Error for ParentSyncError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.source)
+    }
 }
 
 impl AtomicWrite {
@@ -58,6 +92,7 @@ impl AtomicWrite {
             create_parent: true,
             sync_file: true,
             sync_parent: true,
+            temp_name: TempName::Sibling,
         }
     }
 
@@ -80,10 +115,12 @@ impl AtomicWrite {
             create_parent: false,
             sync_file: false,
             sync_parent: false,
+            temp_name: TempName::Sibling,
         }
     }
 
-    /// Durable save with an explicit permission mode in an existing directory.
+    /// Durable save with an explicit permission mode in an existing directory,
+    /// using a bounded temporary name fallback for long executable names.
     #[must_use]
     pub const fn exact(mode: u32) -> Self {
         Self {
@@ -91,6 +128,7 @@ impl AtomicWrite {
             create_parent: false,
             sync_file: true,
             sync_parent: true,
+            temp_name: TempName::Bounded,
         }
     }
 }
@@ -101,7 +139,8 @@ impl AtomicWrite {
 /// cleanup also fails (other than `NotFound`), the returned error names the
 /// leftover temporary path. When `options.sync_parent` is set, the parent
 /// directory is opened before writing so an unreadable directory fails before
-/// modifying `path`.
+/// modifying `path`. If `sync_all` fails after `path` is already renamed into
+/// place, the returned error is a [`ParentSyncError`].
 ///
 /// # Errors
 ///
@@ -122,7 +161,7 @@ pub fn replace(path: &Path, contents: &[u8], options: AtomicWrite) -> Result<()>
     } else {
         None
     };
-    let (tmp, file) = create_temp(path, options.mode)?;
+    let (tmp, file) = create_temp(path, options)?;
     let written = write_new(file, &tmp, contents, options).and_then(|()| {
         fs::rename(&tmp, path).with_context(|| format!("failed to replace {}", path.display()))
     });
@@ -130,9 +169,10 @@ pub fn replace(path: &Path, contents: &[u8], options: AtomicWrite) -> Result<()>
         return Err(cleanup_temp(&tmp, err));
     }
     if let Some((dir, handle)) = dir_to_sync {
-        handle
-            .sync_all()
-            .with_context(|| format!("failed to sync {}", dir.display()))?;
+        handle.sync_all().map_err(|source| ParentSyncError {
+            dir: dir.to_path_buf(),
+            source,
+        })?;
     }
     Ok(())
 }
@@ -240,24 +280,25 @@ pub fn shell_path(path: &Path) -> String {
 }
 
 /// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
-/// names that a stale file already holds. Falls back to a bounded
-/// `.holo.<pid>.<n>.tmp` name if the sibling name would exceed the 255-byte
-/// basename limit.
-fn create_temp(path: &Path, mode: Mode) -> Result<(PathBuf, File)> {
+/// names that a stale file already holds. When `options.bounded_temp_name` is
+/// set, falls back to a bounded `.holo.<pid>.<n>.tmp` name if the sibling name
+/// would exceed the 255-byte basename limit.
+fn create_temp(path: &Path, write_opts: AtomicWrite) -> Result<(PathBuf, File)> {
     const ATTEMPTS: u32 = 100;
     const NAME_MAX: usize = 255;
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
-    if mode != Mode::Default {
+    if write_opts.mode != Mode::Default {
         options.mode(0o600);
     }
     for _ in 0..ATTEMPTS {
         let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let suffix = format!(".{}.{n}.tmp", std::process::id());
         let candidate = hidden_sibling(path, &suffix)?;
-        let tmp = if candidate
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
+        let tmp = if write_opts.temp_name == TempName::Bounded
+            && candidate
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
         {
             parent_dir(path).join(format!(".holo{suffix}"))
         } else {
@@ -410,12 +451,15 @@ mod tests {
     }
 
     #[test]
-    fn handles_long_filenames_within_name_max() {
+    fn handles_long_filenames_only_when_bounded_temp_name_is_enabled() {
         let tmp = TempDir::new().unwrap();
         let long_name = "a".repeat(250);
-        let path = tmp.path().join(long_name);
-        replace(&path, b"binary", AtomicWrite::exact(0o755)).unwrap();
-        assert_eq!(fs::read(&path).unwrap(), b"binary");
+        let bin = tmp.path().join(&long_name);
+        replace(&bin, b"binary", AtomicWrite::exact(0o755)).unwrap();
+        assert_eq!(fs::read(&bin).unwrap(), b"binary");
+
+        let config = tmp.path().join(format!("b{}", "a".repeat(249)));
+        assert!(replace(&config, b"cfg", AtomicWrite::durable()).is_err());
     }
 
     #[test]

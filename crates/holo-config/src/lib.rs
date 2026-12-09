@@ -208,8 +208,16 @@ impl Config {
         let _lock = lock::Lock::take(&self.path, &self.path)?;
         let mut contents = file::read(&self.path)?;
         let changed = change(&mut contents)?;
-        if changed {
-            file::write(&self.path, &contents)?;
+        if changed && let Err(err) = file::write(&self.path, &contents) {
+            if err.is::<holo_sys::fs::ParentSyncError>() {
+                self.values = contents.values;
+                self.stacks = contents.stacks;
+                return Err(err.context(format!(
+                    "{} is in place, but its directory could not be synced",
+                    self.path.display()
+                )));
+            }
+            return Err(err);
         }
         self.values = contents.values;
         self.stacks = contents.stacks;
@@ -370,8 +378,16 @@ impl Config {
         let _lock = lock::Lock::take(&self.path, self.variables.path())?;
         let mut store = env::Store::read(self.variables.path().to_path_buf())?;
         let changed = change(&mut store)?;
-        if changed {
-            store.save()?;
+        if changed && let Err(err) = store.save() {
+            if err.is::<holo_sys::fs::ParentSyncError>() {
+                let path = store.path().to_path_buf();
+                self.variables = store;
+                return Err(err.context(format!(
+                    "{} is in place, but its directory could not be synced",
+                    path.display()
+                )));
+            }
+            return Err(err);
         }
         self.variables = store;
         Ok(changed)
