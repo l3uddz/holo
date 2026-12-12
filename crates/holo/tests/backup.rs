@@ -4344,6 +4344,25 @@ fn restore_protects_the_target_of_a_linked_env_file() {
 }
 
 #[test]
+fn restore_protects_an_intermediate_link_to_the_active_config() {
+    let fx = backed_up();
+    let config = fx.path("config/config.toml");
+    let link = fx.path("data/alpha/current");
+    fs::rename(&config, fx.path("config/actual.toml")).unwrap();
+    std::os::unix::fs::symlink("../../config/actual.toml", &link).unwrap();
+    std::os::unix::fs::symlink("../data/alpha/current", &config).unwrap();
+
+    restore(&fx)
+        .args(["alpha", "--discard-old"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app `alpha`"))
+        .stderr(predicate::str::contains(link.display().to_string()));
+    assert!(config.is_file());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
 fn restore_protects_stack_locks_and_journal_but_allows_sibling_apps() {
     let fx = Fixture::new();
     for name in ["locks", "backup-stopped", "alpha"] {

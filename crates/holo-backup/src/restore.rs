@@ -381,8 +381,6 @@ fn protect_config(paths: &[PathBuf], name: &str, live: &Path) -> Result<()> {
 /// Protect both the configuration folder (even a link out of the app)
 /// and the targets of individual links into the app.
 fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
-    let dir = std::path::absolute(holo_config::parent_dir(config.path()))?;
-    let resolved = manifest::existing_prefix(&dir)?;
     let mut paths = Vec::new();
     let [preferences, backup] = holo_config::lock_paths(config.path())?;
     for entry in [
@@ -393,22 +391,33 @@ fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
         &holo_docker::stack_locks_dir(config),
         &crate::stops::journal(config),
     ] {
-        let name = entry
-            .file_name()
-            .context("missing configuration file name")?;
-        let location = resolved.join(name);
-        let target = manifest::existing_prefix_or_dangling(entry)?;
-        if target != location {
-            paths.push(target);
-        }
-        paths.push(location);
-    }
-    // One link can lead into the app and a second back out of it.
-    // Resolving just the final folder would miss the link in the app.
-    for parent in dir.ancestors().skip(1) {
-        paths.push(manifest::existing_prefix(parent)?);
+        add_config_path(&mut paths, &std::path::absolute(entry)?)?;
     }
     Ok(paths)
+}
+
+/// A link can lead into an app and another back out. Keep each link
+/// along the way, including links in the target's parent folders.
+fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
+    for entry in path.ancestors() {
+        let resolved = manifest::existing_prefix_or_dangling(entry)?;
+        if !paths.contains(&resolved) {
+            paths.push(resolved);
+        }
+        if !entry.is_symlink() {
+            continue;
+        }
+        let parent = manifest::existing_prefix(holo_config::parent_dir(entry))?;
+        let name = entry.file_name().context("missing link name")?;
+        let location = parent.join(name);
+        if !paths.contains(&location) {
+            paths.push(location);
+            let target =
+                fs::read_link(entry).with_context(|| format!("read link {}", entry.display()))?;
+            add_config_path(paths, &parent.join(target))?;
+        }
+    }
+    Ok(())
 }
 
 fn plan_apps(
