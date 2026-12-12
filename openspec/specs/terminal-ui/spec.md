@@ -138,12 +138,12 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 - **WHEN** an action is running and the user presses Ctrl-C with no dialog open
 - **THEN** the screen sends SIGINT to the action's process group
 - **AND** a second Ctrl-C with no dialog open while the action still runs stops the action at once
-- **AND** for `holo docker up`, `down` or `config`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
+- **AND** for `holo docker up`, `down`, `config` or `restart`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
 - **AND** for other actions the screen sends SIGKILL to the action's process group
 
 #### Scenario: A deployment exits while another process holds its output pipe
 
-- **WHEN** `holo docker up`, `down` or `config` exits while another process keeps its output pipe open
+- **WHEN** `holo docker up`, `down`, `config` or `restart` exits while another process keeps its output pipe open
 - **THEN** the pane shows the final status once it reads the available output
 - **AND** if output keeps coming, Ctrl-C stops reading and shows the final status
 
@@ -152,6 +152,12 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 - **WHEN** no action runs
 - **AND** the user presses `q` outside text entry or Ctrl-C with no dialog open
 - **THEN** the screen closes
+
+#### Scenario: Interrupt a slow restart twice
+
+- **GIVEN** a restart runs in the Output pane and the Docker client ignores the first interrupt
+- **WHEN** the user presses Ctrl-C a second time
+- **THEN** holo stops the Docker client and the pane finishes without waiting for the restart timeout
 
 ### Requirement: Action output
 
@@ -438,6 +444,11 @@ While `holo tui` shows the screen or waits for Enter, it SHALL exit with a nonze
 - **WHEN** the TUI receives SIGTERM while the terminal remains open
 - **THEN** holo restores the terminal and exits with the error `received SIGTERM`
 - **AND** if a pane command runs, holo stops its process group
+
+#### Scenario: Terminal lost during restart
+
+- **WHEN** holo loses the terminal or receives SIGTERM during a restart in the Output pane
+- **THEN** holo stops the Docker client as well as the pane command
 
 ### Requirement: Backups view
 

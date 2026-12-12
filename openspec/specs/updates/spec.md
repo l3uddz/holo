@@ -100,6 +100,13 @@ holo SHALL write a new binary to a new temporary file in the target's directory,
 - **WHEN** the user runs `holo update` and a newer release exists
 - **THEN** holo fails with an error that names the directory, and leaves the binary and no temporary file behind
 
+#### Scenario: A plugin directory changes during another download
+
+- **GIVEN** holo has read the installed plugins `alpha` and `beta`
+- **AND** another program replaces the directory of `beta` with a plugin from another repository while `alpha` downloads
+- **WHEN** `holo update` tries to install an update for the original `beta`
+- **THEN** holo reports the replacement, asks the user to retry, leaves both replacement files intact and exits with 1
+
 ### Requirement: Versions
 
 A release tag SHALL be `v` followed by `MAJOR.MINOR.PATCH`, each a decimal number, compared by number. holo SHALL install a release only when its version is greater than the installed version. For any other tag, `holo update` SHALL log a warning that it skips the tag, and continue.
