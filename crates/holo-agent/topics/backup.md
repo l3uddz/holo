@@ -21,6 +21,8 @@ How to include a service in backups, and how to back up, verify and restore.
   `holo.backup.skip`, `holo.backup.exclude` (one pattern per line) and
   `holo.backup.stop: "false"` to keep a container running.
 - Patterns use `.gitignore` syntax, relative to the app folder.
+- The preview and debug log mask stored values in exclusions. The manifest
+  keeps the full patterns.
 
 ## Back up
 

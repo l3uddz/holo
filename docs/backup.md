@@ -530,6 +530,10 @@ Use `--exclude` more than once to add patterns for one run. Patterns use
 An excluded folder stays in the archive as an empty folder. So `!` cannot
 keep a file inside it.
 
+holo masks stored `holo env` values in the preview and debug log. The
+manifest keeps the full patterns. If holo cannot parse a pattern, the
+error names the source and the pattern number so you can find it.
+
 ## Restore on a new host
 
 1. Copy a finished run to the new host.

@@ -1143,6 +1143,67 @@ fn backup_reads_a_doubled_dollar_sign_in_labels_as_one() {
     assert!(!manifest.contains("$$"), "{manifest}");
 }
 
+fn with_exclusion_label(pattern: &str) -> Fixture {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({"services": {"web": {
+            "labels": {"holo.backup.exclude": pattern},
+            "volumes": [{"type": "bind", "source": fx.path("data/alpha")}]
+        }}})
+        .to_string(),
+    );
+    fx
+}
+
+#[test]
+fn backup_exclusion_preview_masks_stored_values() {
+    let fx = with_exclusion_label("/cache-sample-secret-value");
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains(
+            "exclude /cache-******** from holo.backup.exclude on web",
+        ));
+}
+
+#[test]
+fn backup_exclusion_is_masked_in_the_helper_log_but_still_applies() {
+    let fx = with_exclusion_label("/cache-sample-secret-value");
+    fx.write("data/alpha/cache-sample-secret-value", "excluded");
+    fx.write("data/alpha/cache-keep", "kept");
+    fx.holo()
+        .args(["-v", "backup", "create", "--live"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains("--exclude=/cache-********"));
+
+    let mut paths = members(&fx.run().join("apps/alpha.tar.zst"));
+    paths.sort();
+    assert_eq!(paths, ["./", "cache-keep", "data"].map(PathBuf::from));
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(manifest.contains("/cache-sample-secret-value"));
+}
+
+#[test]
+fn backup_exclusion_errors_name_the_source_without_the_stored_value() {
+    let fx = with_exclusion_label("*.tmp\n/cache-sample-secret-value/{invalid");
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("holo.backup.exclude on web"))
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains("pattern 2"));
+}
+
 #[test]
 fn backup_applies_skip_labels_from_inactive_profiles() {
     let fx = Fixture::new();
