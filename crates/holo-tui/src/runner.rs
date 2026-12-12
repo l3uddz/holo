@@ -25,7 +25,7 @@ pub(crate) struct Runner {
     /// The pane has finished reading the output pipe.
     drained: bool,
     interrupted: bool,
-    /// Docker deployment commands stop their own subprocess groups.
+    /// Deployments and restarts stop their own Docker process groups.
     docker_deployment: bool,
 }
 
@@ -105,7 +105,7 @@ impl Runner {
             docker_deployment: matches!(
                 args,
                 [docker, verb, ..]
-                if docker == "docker" && matches!(verb.as_str(), "up" | "down" | "config")
+                if docker == "docker" && matches!(verb.as_str(), "up" | "down" | "config" | "restart")
             ),
         })
     }

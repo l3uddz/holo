@@ -285,9 +285,10 @@ case "$*" in
 esac
 "#;
 
-const SLOW_CONFIG_DOCKER: &str = r#"#!/bin/sh
+const SLOW_PANE_DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-  *"config --quiet")
+  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\n' ;;
+  *"config --quiet"|"restart redis")
     trap '' INT TERM HUP
     printf '%s %s\n' "$PPID" "$$" > "$HOLO_TEST_DIR/pane-group"
     exec sleep 30 ;;
@@ -336,7 +337,7 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("ingress", &[("docker", INGRESS_DOCKER)]),
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
     ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
-    ("slow-config", &[("docker", SLOW_CONFIG_DOCKER)]),
+    ("slow-pane", &[("docker", SLOW_PANE_DOCKER)]),
     ("ops", &[("docker", OPS_DOCKER)]),
     (
         "override",
@@ -835,10 +836,14 @@ fn tui_hangup_exits_at_the_handoff_return_prompt() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tui_hangup_stops_the_pane_process_group() {
-    for controlling in [true, false] {
-        let fx = Fixture::new().with_bin("slow-config");
+    for (controlling, action) in [
+        (true, SlowPane::Config),
+        (false, SlowPane::Config),
+        (true, SlowPane::Restart),
+    ] {
+        let fx = Fixture::new().with_bin("slow-pane");
         let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
-        let groups = start_slow_tui_pane(&fx, &mut master);
+        let groups = start_slow_tui_pane(&fx, &mut master, action);
 
         drop(master);
         let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
@@ -855,9 +860,9 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::termios::{LocalModes, tcgetattr};
 
-    let fx = Fixture::new().with_bin("slow-config");
+    let fx = Fixture::new().with_bin("slow-pane");
     let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
-    let groups = start_slow_tui_pane(&fx, &mut master);
+    let groups = start_slow_tui_pane(&fx, &mut master, SlowPane::Config);
     let cooked = LocalModes::ICANON | LocalModes::ECHO;
     assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
 
@@ -881,24 +886,26 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tui_second_interrupt_stops_the_docker_process_group() {
-    let fx = Fixture::new().with_bin("slow-config");
-    let (mut master, _slave, mut tui) = start_tui_pty(&fx, true);
-    let groups = start_slow_tui_pane(&fx, &mut master);
+    for action in [SlowPane::Config, SlowPane::Restart] {
+        let fx = Fixture::new().with_bin("slow-pane");
+        let (mut master, _slave, mut tui) = start_tui_pty(&fx, true);
+        let groups = start_slow_tui_pane(&fx, &mut master, action);
 
-    master.write_all(b"\x03").unwrap();
-    read_pty_until(
-        &mut master,
-        b"Interrupt sent.",
-        Instant::now() + CHILD_TIMEOUT,
-    );
-    master.write_all(b"\x03").unwrap();
+        master.write_all(b"\x03").unwrap();
+        read_pty_until(
+            &mut master,
+            b"Interrupt sent.",
+            Instant::now() + CHILD_TIMEOUT,
+        );
+        master.write_all(b"\x03").unwrap();
 
-    let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
-    for group in groups {
-        group.assert_gone(deadline);
+        let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+        for group in groups {
+            group.assert_gone(deadline);
+        }
+        drop(master);
+        assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
     }
-    drop(master);
-    assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
 }
 
 #[cfg(target_os = "linux")]
@@ -915,10 +922,25 @@ fn assert_tui_exit_reason(tui: &mut Running, deadline: Instant, reason: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File) -> [PaneGroup; 2] {
+enum SlowPane {
+    Config,
+    Restart,
+}
+
+#[cfg(target_os = "linux")]
+fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File, action: SlowPane) -> [PaneGroup; 2] {
     let deadline = Instant::now() + CHILD_TIMEOUT;
     read_pty_until(master, b"SERVICE", deadline);
-    master.write_all(b"c").unwrap();
+    match action {
+        SlowPane::Config => master.write_all(b"c").unwrap(),
+        SlowPane::Restart => {
+            master.write_all(b":restart\r").unwrap();
+            read_pty_until(master, b"Usage: holo docker restart", deadline);
+            master.write_all(b"stack/redis\r").unwrap();
+            read_pty_until(master, b"y confirm", deadline);
+            master.write_all(b"y").unwrap();
+        }
+    }
     let group_file = fx.path("pane-group");
     loop {
         if let Ok(groups) = fs::read_to_string(&group_file)
