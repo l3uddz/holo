@@ -1116,25 +1116,39 @@ fn an_update_blocks_plugin_replacement_during_an_earlier_download() {
 
 #[test]
 fn a_plugin_replaced_during_the_download_is_left_alone() {
+    assert_beta_survives_replacement_during("beta");
+}
+
+#[test]
+fn a_plugin_replaced_during_an_earlier_download_is_left_alone() {
+    assert_beta_survives_replacement_during("alpha");
+}
+
+fn assert_beta_survives_replacement_during(download: &str) {
     let fx = Fixture::new();
     fx.github.publish_holo(&format!("v{VERSION}"));
-    fx.plugin("beta", "example/holo-beta", "1.0.0");
-    let files: &[(&str, &[u8])] = &[("holo-beta", b"#!/bin/sh\necho beta\n")];
-    fx.github.publish(
-        "example/holo-beta",
-        "v1.1.0",
-        "holo-beta",
-        files,
-        Sums::Good,
-        false,
-    );
+    let script = &b"#!/bin/sh\necho updated\n"[..];
+    for name in ["alpha", "beta"] {
+        let binary = format!("holo-{name}");
+        let repo = format!("example/{binary}");
+        fx.plugin(name, &repo, "1.0.0");
+        fx.github.publish(
+            &repo,
+            "v1.1.0",
+            &binary,
+            &[(&binary, script)],
+            Sums::Good,
+            false,
+        );
+    }
     // While holo downloads, the plugin is removed and installed again from
     // another repository: a new directory at the same path.
     let plugins = fx.plugins();
+    let binary = format!("holo-{download}");
     fx.github.on_download(
-        "example/holo-beta",
-        "holo-beta",
-        &archive(files),
+        &format!("example/{binary}"),
+        &binary,
+        &archive(&[(&binary, script)]),
         move || {
             let dir = plugins.join("beta");
             fs::rename(&dir, plugins.join(".beta.rm-x")).unwrap();
@@ -1154,7 +1168,10 @@ fn a_plugin_replaced_during_the_download_is_left_alone() {
         .stderr(predicate::str::contains(
             "plugin `beta` was replaced while this command ran",
         ));
-    assert!(fx.record("beta").contains("other/holo-beta"));
+    assert_eq!(
+        fx.record("beta"),
+        "repo = \"other/holo-beta\"\nversion = \"2.0.0\"\n"
+    );
     assert_eq!(
         fs::read_to_string(fx.plugins().join("beta/holo-beta")).unwrap(),
         "other\n"

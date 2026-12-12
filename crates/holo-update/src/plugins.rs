@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
 
+use crate::install::{self, FileId};
 use crate::release::Version;
 
 /// The record of an installed plugin.
@@ -114,7 +115,8 @@ impl Installed {
 /// A managed plugin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum State {
-    Installed(Installed),
+    /// The release and the directory we found it in, before any downloads.
+    Installed(Installed, FileId),
     /// Why it is broken.
     Broken(String),
 }
@@ -142,8 +144,9 @@ pub(crate) fn read(dir: &Path, name: &str) -> Result<Option<State>> {
         let reason = format!("{} is not a directory", plugin_dir.display());
         return Ok(Some(State::Broken(reason)));
     }
+    let id = install::identity(&meta);
     Ok(Some(match check(&plugin_dir, name) {
-        Ok(installed) => State::Installed(installed),
+        Ok(installed) => State::Installed(installed, id),
         Err(err) => State::Broken(format!("{err:#}")),
     }))
 }
@@ -221,7 +224,7 @@ pub fn plugin_path(name: &str) -> Result<Option<PathBuf>> {
     };
     match read(&dir, name)? {
         None => Ok(None),
-        Some(State::Installed(_)) => Ok(Some(binary(&dir.join(name), name))),
+        Some(State::Installed(..)) => Ok(Some(binary(&dir.join(name), name))),
         Some(State::Broken(reason)) => Err(broken(name, &reason)),
     }
 }
@@ -324,7 +327,7 @@ pub(crate) mod tests {
 
         assert!(matches!(
             read(dir, "good").unwrap(),
-            Some(State::Installed(_))
+            Some(State::Installed(..))
         ));
         assert_eq!(read(dir, "absent").unwrap(), None);
         let listed = list(dir).unwrap();
@@ -332,7 +335,7 @@ pub(crate) mod tests {
         assert_eq!(names, ["badrecord", "file", "good", "nobinary", "norecord"]);
         for (name, state) in &listed {
             assert_eq!(
-                matches!(state, State::Installed(_)),
+                matches!(state, State::Installed(..)),
                 name == "good",
                 "{name}: {state:?}"
             );

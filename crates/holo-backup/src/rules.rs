@@ -62,14 +62,20 @@ impl Rules {
 
 pub(crate) fn matcher<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result<Gitignore> {
     let mut builder = GitignoreBuilder::new(".");
-    for pattern in patterns {
+    // Parser errors can quote a resolved secret. The helper also uses
+    // this matcher and has no access to the stored values to mask them.
+    for (index, pattern) in patterns.into_iter().enumerate() {
         ensure!(
             !pattern.contains('\n'),
             "one exclude pattern is allowed per line"
         );
-        builder.add_line(None, pattern)?;
+        builder
+            .add_line(None, pattern)
+            .map_err(|_| anyhow::anyhow!("check pattern {}", index + 1))?;
     }
-    Ok(builder.build()?)
+    builder
+        .build()
+        .map_err(|_| anyhow::anyhow!("cannot compile the exclude patterns"))
 }
 
 pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [App]) -> Result<()> {
@@ -157,6 +163,14 @@ mod tests {
         ] {
             assert_eq!(rules.matched(path, is_dir).is_ignore(), excluded, "{path}");
         }
+    }
+
+    #[test]
+    fn invalid_exclusion_reports_its_position_without_echoing_the_pattern() {
+        let err = matcher(["*.tmp", "/private-token/{invalid"]).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(!message.contains("private-token"), "{message}");
+        assert!(message.contains("pattern 2"), "{message}");
     }
 
     #[test]

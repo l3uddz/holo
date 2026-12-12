@@ -13,6 +13,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use holo_config::Config;
 use holo_log::{done, note, step};
+use holo_sys::signals::ConditionalDefaults;
 use tracing::debug;
 
 use crate::address::{self, Address, Found, Lookup};
@@ -568,10 +569,13 @@ fn exec_args(container: &str, opts: &ExecArgs, tty: bool) -> Vec<String> {
 }
 
 fn run_passthrough(config: &Config, args: &[String], label: &str) -> Result<ExitCode> {
-    let status = Command::new("docker")
-        .args(args)
-        .envs(config.exports())
-        .status();
+    let status = {
+        let _signals = ConditionalDefaults::for_foreground_child()?;
+        Command::new("docker")
+            .args(args)
+            .envs(config.exports())
+            .status()
+    };
     match status {
         Ok(status) => {
             debug!("`{label}` exited with {status}");

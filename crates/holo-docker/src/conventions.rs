@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-use crate::scaffold;
+use crate::{compose, scaffold};
 
 /// The host facts the checks compare a service with.
 pub(crate) struct Host {
@@ -100,7 +100,7 @@ fn mounts(name: &str, service: &Value, host: &Host) -> Vec<String> {
         .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
         .filter(|volume| volume.get("read_only").and_then(Value::as_bool) != Some(true))
         .filter_map(|volume| volume.get("source").and_then(Value::as_str))
-        .map(Path::new)
+        .map(|source| PathBuf::from(compose::unescape(source)))
         .filter(|source| !source.starts_with(&host.data_dir) && !source.starts_with(&host.root))
         .filter(|source| !is_socket(source))
         .map(|source| {
@@ -299,13 +299,34 @@ mod tests {
     #[test]
     fn a_writable_socket_mount_gets_no_warning() {
         let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("docker.sock");
+        let socket = dir.path().join("docker$.sock");
         let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         let resolved = json!({"services": {"web": {
             "user": "1000:1000",
-            "volumes": [{"type": "bind", "source": socket, "target": "/var/run/docker.sock"}]
+            "volumes": [{
+                "type": "bind",
+                "source": dir.path().join("docker$$.sock"),
+                "target": "/var/run/docker.sock"
+            }]
         }}});
         assert_eq!(warnings(&resolved, &json!({})), Vec::<String>::new());
+    }
+
+    #[test]
+    fn checks_bind_paths_with_literal_dollars() {
+        let host = Host {
+            data_dir: PathBuf::from("/srv/da$ta"),
+            root: PathBuf::from("/srv/sta$ck"),
+            ..host()
+        };
+        let service = json!({"volumes": [
+            {"type":"bind", "source":"/srv/da$$ta/web"},
+            {"type":"bind", "source":"/srv/sta$$ck/web"},
+            {"type":"bind", "source":"/other/a$$$$b"}
+        ]});
+        let warnings = mounts("web", &service, &host);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("mounts /other/a$$b outside"));
     }
 
     #[test]

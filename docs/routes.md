@@ -202,8 +202,15 @@ Dockflare service's own labels. See
 
 ## If something goes wrong
 
-holo never fails a command because of a route. If `public_domain` is unset,
-holo logs one note per stack and skips the routes that need it.
+If a route needs a network key that your stack already declares,
+`holo docker config` and `holo docker up` stop and name the key. Rename it
+in the stack's `networks` section and in the services that use it. This
+applies to `holo_tunnel` for tunnel routes and `holo_direct` for direct
+routes only when holo would add that network. Check services in inactive
+Compose profiles too.
+
+If `public_domain` is unset, holo logs one note per stack and skips the
+routes that need it.
 
 holo skips the route and logs a warning in each case below.
 

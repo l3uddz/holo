@@ -21,6 +21,8 @@ How to include a service in backups, and how to back up, verify and restore.
   `holo.backup.skip`, `holo.backup.exclude` (one pattern per line) and
   `holo.backup.stop: "false"` to keep a container running.
 - Patterns use `.gitignore` syntax, relative to the app folder.
+- The preview and debug log mask stored values in exclusions. The manifest
+  keeps the full patterns.
 
 ## Back up
 
@@ -61,6 +63,9 @@ An app restore stops the app's containers and keeps the old data as
 `.<service>.replaced-<time>` in `data_dir`. Never add `--discard-old`,
 `--overwrite-config`, `--config` or `--apps` unless the user asks. A restore
 without an address also writes the configuration and stacks.
+
+Keep the active configuration, `env.toml`, locks and recovery journal outside
+the app folder. A restore checks both links and their targets.
 
 ## Schedule
 

@@ -285,14 +285,31 @@ case "$*" in
 esac
 "#;
 
-const SLOW_CONFIG_DOCKER: &str = r#"#!/bin/sh
+const SLOW_PANE_DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-  *"config --quiet")
+  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\n' ;;
+  *"config --quiet"|"restart redis")
     trap '' INT TERM HUP
     printf '%s %s\n' "$PPID" "$$" > "$HOLO_TEST_DIR/pane-group"
     exec sleep 30 ;;
   *) exec "$(dirname "$0")/../default/docker" "$@" ;;
 esac
+"#;
+
+/// A foreground plugin or Docker client that handles a terminal signal.
+const FOREGROUND_CHILD: &str = r#"#!/bin/sh
+case "$1" in
+  ps) printf 'stack\tredis\tredis\trunning\tUp\n'; exit 0 ;;
+  logs) code=0 ;;
+  *) code=7 ;;
+esac
+if [ -n "$HOLO_TEST_IGNORED" ]; then
+  kill -s "$HOLO_TEST_IGNORED" 0 || exit 2
+  echo survived
+fi
+trap 'echo cleaned; exit "$code"' INT QUIT
+kill -s "$HOLO_TEST_SIGNAL" 0
+exit 1
 "#;
 
 /// Fake `docker` for `ps`, `logs`, `restart`, and `exec`.
@@ -336,7 +353,14 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("ingress", &[("docker", INGRESS_DOCKER)]),
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
     ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
-    ("slow-config", &[("docker", SLOW_CONFIG_DOCKER)]),
+    ("slow-pane", &[("docker", SLOW_PANE_DOCKER)]),
+    (
+        "foreground",
+        &[
+            ("docker", FOREGROUND_CHILD),
+            ("holo-trap", FOREGROUND_CHILD),
+        ],
+    ),
     ("ops", &[("docker", OPS_DOCKER)]),
     (
         "override",
@@ -467,10 +491,15 @@ impl Fixture {
     /// [`Fixture::holo`] started by `sh` with `umask`, so only that process
     /// gets it.
     fn holo_with_umask(&self, umask: &str) -> Command {
+        Command::from_std(self.holo_after(&format!("umask {umask}")))
+    }
+
+    /// Apply shell settings just to the process about to run holo.
+    fn holo_after(&self, setup: &str) -> std::process::Command {
         let holo = self.std_holo();
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c")
-            .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+            .arg(format!("{setup} && exec \"$0\" \"$@\""))
             .arg(holo.get_program())
             .current_dir(holo.get_current_dir().unwrap())
             .env_clear()
@@ -478,7 +507,7 @@ impl Fixture {
                 holo.get_envs()
                     .filter_map(|(key, value)| Some((key, value?))),
             );
-        Command::from_std(cmd)
+        cmd
     }
 
     /// Starts `holo` with `args` and `stdin`, its stderr in a file.
@@ -835,10 +864,14 @@ fn tui_hangup_exits_at_the_handoff_return_prompt() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tui_hangup_stops_the_pane_process_group() {
-    for controlling in [true, false] {
-        let fx = Fixture::new().with_bin("slow-config");
+    for (controlling, action) in [
+        (true, SlowPane::Config),
+        (false, SlowPane::Config),
+        (true, SlowPane::Restart),
+    ] {
+        let fx = Fixture::new().with_bin("slow-pane");
         let (mut master, _slave, mut tui) = start_tui_pty(&fx, controlling);
-        let groups = start_slow_tui_pane(&fx, &mut master);
+        let groups = start_slow_tui_pane(&fx, &mut master, action);
 
         drop(master);
         let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
@@ -855,9 +888,9 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
     use rustix::process::{Pid, Signal, kill_process};
     use rustix::termios::{LocalModes, tcgetattr};
 
-    let fx = Fixture::new().with_bin("slow-config");
+    let fx = Fixture::new().with_bin("slow-pane");
     let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
-    let groups = start_slow_tui_pane(&fx, &mut master);
+    let groups = start_slow_tui_pane(&fx, &mut master, SlowPane::Config);
     let cooked = LocalModes::ICANON | LocalModes::ECHO;
     assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
 
@@ -881,24 +914,26 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
 #[cfg(target_os = "linux")]
 #[test]
 fn tui_second_interrupt_stops_the_docker_process_group() {
-    let fx = Fixture::new().with_bin("slow-config");
-    let (mut master, _slave, mut tui) = start_tui_pty(&fx, true);
-    let groups = start_slow_tui_pane(&fx, &mut master);
+    for action in [SlowPane::Config, SlowPane::Restart] {
+        let fx = Fixture::new().with_bin("slow-pane");
+        let (mut master, _slave, mut tui) = start_tui_pty(&fx, true);
+        let groups = start_slow_tui_pane(&fx, &mut master, action);
 
-    master.write_all(b"\x03").unwrap();
-    read_pty_until(
-        &mut master,
-        b"Interrupt sent.",
-        Instant::now() + CHILD_TIMEOUT,
-    );
-    master.write_all(b"\x03").unwrap();
+        master.write_all(b"\x03").unwrap();
+        read_pty_until(
+            &mut master,
+            b"Interrupt sent.",
+            Instant::now() + CHILD_TIMEOUT,
+        );
+        master.write_all(b"\x03").unwrap();
 
-    let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
-    for group in groups {
-        group.assert_gone(deadline);
+        let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+        for group in groups {
+            group.assert_gone(deadline);
+        }
+        drop(master);
+        assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
     }
-    drop(master);
-    assert_tui_shutdown(&mut tui, Instant::now() + TUI_EXIT_TIMEOUT);
 }
 
 #[cfg(target_os = "linux")]
@@ -915,10 +950,26 @@ fn assert_tui_exit_reason(tui: &mut Running, deadline: Instant, reason: &str) {
 }
 
 #[cfg(target_os = "linux")]
-fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File) -> [PaneGroup; 2] {
+#[derive(Clone, Copy)]
+enum SlowPane {
+    Config,
+    Restart,
+}
+
+#[cfg(target_os = "linux")]
+fn start_slow_tui_pane(fx: &Fixture, master: &mut fs::File, action: SlowPane) -> [PaneGroup; 2] {
     let deadline = Instant::now() + CHILD_TIMEOUT;
     read_pty_until(master, b"SERVICE", deadline);
-    master.write_all(b"c").unwrap();
+    match action {
+        SlowPane::Config => master.write_all(b"c").unwrap(),
+        SlowPane::Restart => {
+            master.write_all(b":restart\r").unwrap();
+            read_pty_until(master, b"Usage: holo docker restart", deadline);
+            master.write_all(b"stack/redis\r").unwrap();
+            read_pty_until(master, b"y confirm", deadline);
+            master.write_all(b"y").unwrap();
+        }
+    }
     let group_file = fx.path("pane-group");
     loop {
         if let Ok(groups) = fs::read_to_string(&group_file)
@@ -2134,6 +2185,56 @@ fn docker_up_and_config_refuse_a_service_folder_holo_cannot_enter() {
 }
 
 #[test]
+fn deployment_refuses_a_dangling_required_link_before_compose() {
+    let fx = Fixture::new();
+    let file = fx.path("stack/redis/compose.yml");
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("../../shared.yml", &file).unwrap();
+    fx.write("shared.yml", "services: {}\n");
+    fx.holo().args(["docker", "config"]).assert().success();
+    let auto = fx.read("stack/.compose.auto.yml");
+    assert!(auto.contains("redis/compose.yml"));
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fs::remove_file(fx.path("shared.yml")).unwrap();
+
+    for verb in ["up", "config"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "redis/compose.yml is a link to a missing target",
+            ));
+        assert_eq!(fx.read("stack/.compose.auto.yml"), auto);
+    }
+    assert!(!fx.sandbox.read_or_empty("docker.log").contains("compose"));
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
+}
+
+#[test]
+fn a_dangling_required_link_precedes_the_empty_stack_check() {
+    let fx = Fixture::new();
+    fx.write("solo/.holo-stack", "");
+    fx.register("solo");
+    fs::create_dir(fx.path("solo/redis")).unwrap();
+    std::os::unix::fs::symlink("missing", fx.path("solo/redis/compose.yml")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "redis/compose.yml is a link to a missing target",
+        ));
+    fx.write("solo/redis/.disabled", "");
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("nothing starts"));
+}
+
+#[test]
 fn docker_up_and_down_fail_when_the_folder_listing_fails() {
     let fx = Fixture::new();
     fx.write("project-ps-fails", "");
@@ -2702,6 +2803,59 @@ fn flags_after_the_plugin_name_go_to_the_plugin() {
 #[test]
 fn plugin_killed_by_a_signal_exits_with_128_plus_signal() {
     Fixture::new().holo().arg("killed").assert().code(128 + 15);
+}
+
+fn assert_foreground_exit(args: &[&str], code: i32) {
+    let fx = Fixture::new().with_bin("foreground");
+    for signal in ["INT", "QUIT"] {
+        // Keep the signal sent by the child inside this command's group.
+        let mut cmd = fx.std_holo();
+        cmd.process_group(0)
+            .env("HOLO_TEST_SIGNAL", signal)
+            .args(args);
+        Command::from_std(cmd)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .code(code)
+            .stdout("cleaned\n");
+    }
+}
+
+#[test]
+fn foreground_plugin_handles_terminal_interrupts() {
+    assert_foreground_exit(&["trap"], 7);
+}
+
+#[test]
+fn foreground_children_keep_inherited_ignores_per_signal() {
+    let fx = Fixture::new().with_bin("foreground");
+    for (ignored, handled) in [("INT", "QUIT"), ("QUIT", "INT")] {
+        for args in [
+            &["trap"][..],
+            &["docker", "exec", "-T", "redis", "--", "date"],
+        ] {
+            let mut cmd = fx.holo_after(&format!("ulimit -c 0 && trap '' {ignored}"));
+            cmd.process_group(0)
+                .env("HOLO_TEST_IGNORED", ignored)
+                .env("HOLO_TEST_SIGNAL", handled)
+                .args(args);
+            Command::from_std(cmd)
+                .timeout(Duration::from_secs(10))
+                .assert()
+                .code(7)
+                .stdout("survived\ncleaned\n");
+        }
+    }
+}
+
+#[test]
+fn foreground_logs_handles_terminal_interrupts() {
+    assert_foreground_exit(&["docker", "logs", "-f", "redis"], 0);
+}
+
+#[test]
+fn foreground_exec_handles_terminal_interrupts() {
+    assert_foreground_exit(&["docker", "exec", "-T", "redis", "--", "date"], 7);
 }
 
 #[test]
@@ -4086,6 +4240,65 @@ fn ingress_fixture(services: &str) -> Fixture {
 }
 
 const PUBLIC_REDIS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"hostname":"redis.internal","networks":{"default":null}}}"#;
+
+fn ingress_with_stack_network(services: &str, key: &str) -> Fixture {
+    let fx = ingress_fixture(services);
+    let mut config: serde_json::Value = serde_json::from_str(&fx.read("resolved.json")).unwrap();
+    config["networks"] = serde_json::json!({(key): {"name": "private"}});
+    config["services"]["db"] = serde_json::json!({"networks": {(key): null}});
+    fx.write("resolved.json", &config.to_string());
+    fx
+}
+
+fn check_ingress_collision(command: &str, services: &str, key: &str) {
+    let fx = ingress_with_stack_network(services, key);
+    fx.holo()
+        .args(["docker", command])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!("network key `{key}`")))
+        .stderr(predicate::str::contains("rename"));
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
+fn docker_config_refuses_a_tunnel_ingress_network_key_collision() {
+    check_ingress_collision("config", PUBLIC_REDIS, "holo_tunnel");
+}
+
+#[test]
+fn docker_up_refuses_a_direct_ingress_network_key_collision() {
+    check_ingress_collision("up", DIRECT_MEDIA, "holo_direct");
+}
+
+#[test]
+fn ingress_network_key_used_only_by_an_inactive_profile_is_protected() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write(
+        "raw.json",
+        r#"{"networks":{"holo_tunnel":{"name":"private"}},
+            "services":{"db":{"profiles":["extra"],"networks":["holo_tunnel"]}}}"#,
+    );
+    for verb in ["config", "up"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("network key `holo_tunnel`"));
+        assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    }
+    assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
+fn docker_leaves_an_unused_ingress_network_key_alone() {
+    let fx = ingress_with_stack_network(PUBLIC_REDIS, "holo_direct");
+    fx.holo().args(["docker", "config"]).assert().success();
+    let routes = fx.read("stack/.compose.auto.ingress.yml");
+    assert!(routes.contains("holo_tunnel:"), "{routes}");
+    assert!(!routes.contains("holo_direct:"), "{routes}");
+}
 
 #[test]
 fn docker_config_warns_about_an_own_dockflare_route_without_an_intent() {
@@ -7006,6 +7219,30 @@ fn override_keeps_an_invalid_editor_save() {
             "with `holo docker override stack/redis`, or remove it",
         ));
     assert!(fx.read(REDIS_LOCAL).ends_with("    image: [\n"));
+}
+
+#[test]
+fn docker_checks_bind_paths_with_literal_dollars() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.set("data_dir", fx.path("da$ta").to_str().unwrap());
+    let config = serde_json::json!({"name":"stack","services":{"web":{
+        "user":"1000:1000",
+        "volumes":[
+            {"type":"bind","source":fx.path("da$$ta/web"),"target":"/data"},
+            {"type":"bind","source":"/other/a$$b","target":"/other"}
+        ]
+    }}});
+    fx.write("resolved.json", &config.to_string());
+    for command in ["config", "up"] {
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("service web mounts ").count(1))
+            .stderr(predicate::str::contains(
+                "service web mounts /other/a$b outside",
+            ));
+    }
 }
 
 #[test]

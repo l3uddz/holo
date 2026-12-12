@@ -612,6 +612,7 @@ dependencies = [
  "holo-config",
  "holo-docker",
  "holo-log",
+ "holo-sys",
  "holo-system",
  "holo-tui",
  "holo-update",

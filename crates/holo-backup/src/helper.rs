@@ -89,11 +89,10 @@ impl<'a> Helper<'a> {
         Ok(())
     }
 
-    /// Starts a helper container and logs its full `docker run` line at
-    /// debug level. The arguments hold paths, app names and exclusions,
-    /// never a secret.
+    /// Exclusions can contain stored values from Compose labels. Mask
+    /// the log line while passing the original arguments to the helper.
     fn spawn<'s>(&'s self, name: &'s str, command: &mut Command) -> Result<(Child, Ticket<'s>)> {
-        debug!("run {}", shown(command));
+        debug!("run {}", self.config.mask_stored_values(&shown(command)));
         self.interrupt.spawn(name, command)
     }
 

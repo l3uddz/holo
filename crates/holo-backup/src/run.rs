@@ -686,7 +686,11 @@ fn preview(
     for (app, mode) in jobs {
         note!("{} ({}): {}", app.name, mode.as_str(), app.source.display());
         for rule in &app.rules.exclude {
-            detail!("exclude {} from {}", rule.pattern, rule.source);
+            detail!(
+                "exclude {} from {}",
+                config.mask_stored_values(&rule.pattern),
+                config.mask_stored_values(&rule.source)
+            );
         }
         if let Some(containers) = containers.as_ref().filter(|_| mode.stops()) {
             let selection = containers.for_backup(&app.source, host.data(), &mut warned)?;

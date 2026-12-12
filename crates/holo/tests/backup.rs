@@ -1143,6 +1143,67 @@ fn backup_reads_a_doubled_dollar_sign_in_labels_as_one() {
     assert!(!manifest.contains("$$"), "{manifest}");
 }
 
+fn with_exclusion_label(pattern: &str) -> Fixture {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({"services": {"web": {
+            "labels": {"holo.backup.exclude": pattern},
+            "volumes": [{"type": "bind", "source": fx.path("data/alpha")}]
+        }}})
+        .to_string(),
+    );
+    fx
+}
+
+#[test]
+fn backup_exclusion_preview_masks_stored_values() {
+    let fx = with_exclusion_label("/cache-sample-secret-value");
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains(
+            "exclude /cache-******** from holo.backup.exclude on web",
+        ));
+}
+
+#[test]
+fn backup_exclusion_is_masked_in_the_helper_log_but_still_applies() {
+    let fx = with_exclusion_label("/cache-sample-secret-value");
+    fx.write("data/alpha/cache-sample-secret-value", "excluded");
+    fx.write("data/alpha/cache-keep", "kept");
+    fx.holo()
+        .args(["-v", "backup", "create", "--live"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains("--exclude=/cache-********"));
+
+    let mut paths = members(&fx.run().join("apps/alpha.tar.zst"));
+    paths.sort();
+    assert_eq!(paths, ["./", "cache-keep", "data"].map(PathBuf::from));
+    let manifest = fs::read_to_string(fx.run().join("manifest.toml")).unwrap();
+    assert!(manifest.contains("/cache-sample-secret-value"));
+}
+
+#[test]
+fn backup_exclusion_errors_name_the_source_without_the_stored_value() {
+    let fx = with_exclusion_label("*.tmp\n/cache-sample-secret-value/{invalid");
+    fx.create()
+        .arg("--dry-run")
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("holo.backup.exclude on web"))
+        .stderr(predicate::str::contains("sample-secret-value").not())
+        .stderr(predicate::str::contains("pattern 2"));
+}
+
 #[test]
 fn backup_applies_skip_labels_from_inactive_profiles() {
     let fx = Fixture::new();
@@ -4228,6 +4289,155 @@ fn restore_refuses_a_run_inside_the_app_folder() {
         }
     }
     assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn restore_protects_live_configuration_even_when_a_full_restore_would_skip_it() {
+    let fx = backed_up();
+    let config = fx.path("data/alpha/config");
+    fs::rename(fx.path("config"), &config).unwrap();
+    fx.write("data/alpha/data", "keep");
+    let files = ["config.toml", "env.toml"].map(|name| fs::read(config.join(name)).unwrap());
+
+    for args in [
+        &["alpha", "--dry-run"][..],
+        &["alpha", "--discard-old"],
+        &[],
+    ] {
+        restore(&fx)
+            .env("HOLO_CONFIG", config.join("config.toml"))
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(config.display().to_string()));
+        assert_eq!(
+            ["config.toml", "env.toml"].map(|name| fs::read(config.join(name)).unwrap()),
+            files
+        );
+        assert_eq!(
+            fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+            "keep"
+        );
+    }
+    let log = fx.log();
+    assert!(!log.contains("__helper extract"));
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
+}
+
+#[test]
+fn restore_protects_the_target_of_a_linked_env_file() {
+    let fx = backed_up();
+    let env = fx.path("config/env.toml");
+    let target = fx.path("data/alpha/variables");
+    fs::rename(&env, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &env).unwrap();
+
+    restore(&fx)
+        .args(["alpha", "--discard-old"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app `alpha`"))
+        .stderr(predicate::str::contains(target.display().to_string()));
+    assert!(target.is_file());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn restore_protects_an_intermediate_link_to_the_active_config() {
+    let fx = backed_up();
+    let config = fx.path("config/config.toml");
+    let link = fx.path("data/alpha/current");
+    fs::rename(&config, fx.path("config/actual.toml")).unwrap();
+    std::os::unix::fs::symlink("../../config/actual.toml", &link).unwrap();
+    std::os::unix::fs::symlink("../data/alpha/current", &config).unwrap();
+
+    restore(&fx)
+        .args(["alpha", "--discard-old"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app `alpha`"))
+        .stderr(predicate::str::contains(link.display().to_string()));
+    assert!(config.is_file());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn restore_protects_a_missing_journal_target_inside_the_app() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().assert().success();
+    let journal = fx.path("config/backup-stopped");
+    let target = fx.path("data/alpha/data");
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink("../data/alpha/data", &journal).unwrap();
+
+    for preview in [true, false] {
+        restore(&fx)
+            .args(["alpha", "--discard-old"])
+            .args(preview.then_some("--dry-run"))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(target.display().to_string()));
+        assert!(journal.is_symlink());
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn restore_protects_directory_links_with_a_trailing_slash() {
+    let fx = backed_up();
+    let link = fx.path("data/alpha/current");
+    std::os::unix::fs::symlink("../../config", &link).unwrap();
+    std::os::unix::fs::symlink("data/alpha/current", fx.path("outside")).unwrap();
+    for (name, target) in [("first", "outside/"), ("second", "outside/.")] {
+        let dir = fx.path(name);
+        std::os::unix::fs::symlink(target, &dir).unwrap();
+        restore(&fx)
+            .env("HOLO_CONFIG", dir.join("config.toml"))
+            .args(["alpha", "--dry-run"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(link.display().to_string()));
+        assert!(dir.join("config.toml").is_file());
+    }
+}
+
+#[test]
+fn restore_protects_stack_locks_and_journal_but_allows_sibling_apps() {
+    let fx = Fixture::new();
+    for name in ["locks", "backup-stopped", "alpha"] {
+        fx.app(name);
+    }
+    fx.create().assert().success();
+    fx.write("config/locks/stack-media.lock", "keep");
+    for name in ["locks", "backup-stopped"] {
+        restore(&fx)
+            .env("HOLO_DATA_DIR", fx.path("config"))
+            .args([name, "--discard-old"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!("app `{name}`")))
+            .stderr(predicate::str::contains(
+                fx.path("config").join(name).display().to_string(),
+            ));
+    }
+    assert_eq!(
+        fs::read_to_string(fx.path("config/locks/stack-media.lock")).unwrap(),
+        "keep"
+    );
+    assert!(!fx.path("config/backup-stopped").exists());
+    restore(&fx)
+        .env("HOLO_DATA_DIR", fx.path("config"))
+        .arg("alpha")
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(fx.path("config/alpha/data")).unwrap(),
+        "app data\n"
+    );
 }
 
 #[test]

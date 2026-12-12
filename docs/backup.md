@@ -530,6 +530,10 @@ Use `--exclude` more than once to add patterns for one run. Patterns use
 An excluded folder stays in the archive as an empty folder. So `!` cannot
 keep a file inside it.
 
+holo masks stored `holo env` values in the preview and debug log. The
+manifest keeps the full patterns. If holo cannot parse a pattern, the
+error names the source and the pattern number so you can find it.
+
 ## Restore on a new host
 
 1. Copy a finished run to the new host.
@@ -602,6 +606,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   move that folder or change `backup_dir`. holo removes old run folders.
 - If holo reports that an app data folder overlaps a stack, set `data_dir`
   to a folder outside the stacks. Move the app data there.
+- If restoring an app would replace the active configuration, keep the
+  configuration file, `env.toml`, locks and recovery journal outside that
+  app folder. Check both the links and their targets, then preview again.
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.

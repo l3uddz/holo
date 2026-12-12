@@ -343,6 +343,7 @@ shows the resolved Compose configuration.
   in the Output pane. From the main screen, press Ctrl-C to interrupt it.
 - If a command does not stop after Ctrl-C, press Ctrl-C again from the
   main screen. holo then stops the command and the programs that it
-  started at once.
+  started at once. During a restart, this also stops the Docker client.
+  Docker can still finish a restart it has already accepted.
 - If `holo docker config` fails, the Output pane shows the Compose error
   under the step. See [Check a stack](deploy.md#check-a-stack).
