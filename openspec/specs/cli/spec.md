@@ -232,9 +232,9 @@ The commands `holo config list`, `holo stack ls`, `holo docker ls`, `holo docker
 
 ### Requirement: Terminal interrupts during plugin execution
 
-While a plugin runs, holo SHALL let the plugin handle SIGINT and SIGQUIT sent to the foreground process group and wait for it to finish. Holo SHALL return the plugin's exit code or 128 plus its terminating signal.
+When holo can read the inherited signal settings, it SHALL let the plugin handle SIGINT and SIGQUIT sent to the foreground process group and wait for it to finish. Holo SHALL return the plugin's exit code or 128 plus its terminating signal.
 
-If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the plugin.
+If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the plugin. If holo cannot determine the inherited settings, it SHALL leave both signals unchanged.
 
 #### Scenario: A plugin cleans up after Ctrl-C
 

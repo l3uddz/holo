@@ -120,6 +120,9 @@ directly by the name shown in `holo docker ps` (such as
 
 If you press `Ctrl-C` or `Ctrl-\` during `logs` or `exec`, holo
 waits for the Docker client to finish and returns its exit code.
+If holo can't read the signal settings from `/proc/self/status`, it keeps
+the shell's settings for both signals. An interrupt can then end holo
+before the Docker client finishes.
 
 ## Turn a service on or off
 

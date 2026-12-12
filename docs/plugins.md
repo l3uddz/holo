@@ -27,6 +27,10 @@ If you press `Ctrl-C` or `Ctrl-\`, holo waits for the plugin to finish handling
 the signal. holo returns the plugin's exit code. If a signal kills the plugin,
 holo returns 128 plus the signal number.
 
+If holo can't read the signal settings from `/proc/self/status`, it keeps
+the shell's settings for both signals. An interrupt can then end holo
+before the plugin finishes.
+
 A plugin gets the environment of holo, plus:
 
 - The `HOLO_*` preferences. See [Configuration](configuration.md#preferences).

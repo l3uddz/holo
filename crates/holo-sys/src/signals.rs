@@ -5,6 +5,7 @@
 //! ensures signals fall back to their default disposition whenever no active
 //! scope suppresses them.
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -22,8 +23,8 @@ static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 /// Linux numbers the bits of `SigIgn` from signal 1. Read just that field,
 /// since the process name elsewhere in the file need not be UTF-8.
-fn ignored_signals() -> Option<u64> {
-    let status = std::fs::read("/proc/self/status").ok()?;
+fn ignored_signals(path: &Path) -> Option<u64> {
+    let status = std::fs::read(path).ok()?;
     let mask = status
         .split(|&byte| byte == b'\n')
         .find_map(|line| line.strip_prefix(b"SigIgn:"))?;
@@ -44,17 +45,22 @@ pub struct ConditionalDefaults {
 impl ConditionalDefaults {
     /// Lets a foreground child handle terminal interrupts while its parent waits.
     /// Executing the child resets caught handlers but preserves ignored
-    /// signals. Leave inherited ignores alone in both processes.
+    /// signals. Leave inherited ignores alone in both processes. If the
+    /// kernel's signal mask is unavailable, preserve both dispositions.
     ///
     /// # Errors
     ///
     /// Fails when `signal-hook` cannot register a signal handler.
     pub fn for_foreground_child() -> Result<Self> {
-        // Without procfs, keep the usual foreground behaviour.
-        let ignored = ignored_signals().unwrap_or(0);
+        Self::foreground_with_status(Path::new("/proc/self/status"))
+    }
+
+    fn foreground_with_status(path: &Path) -> Result<Self> {
+        // Only install a handler when we know it won't replace an ignore.
+        let ignored = ignored_signals(path);
         let signals: Vec<_> = [SIGINT, SIGQUIT]
             .into_iter()
-            .filter(|&signal| ignored & (1 << (signal - 1)) == 0)
+            .filter(|&signal| ignored.is_some_and(|mask| mask & (1 << (signal - 1)) == 0))
             .collect();
         let mut guard = Self::register(&signals, "failed to handle terminal interrupts")?;
         guard.suppress();
@@ -155,6 +161,19 @@ mod tests {
             .iter()
             .find(|entry| entry.signal == signal)
             .is_some_and(|entry| entry.default_enabled.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn unknown_signal_dispositions_leave_both_terminal_signals_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        for input in [None, Some("Name:\tholo\n"), Some("SigIgn:\tinvalid\n")] {
+            if let Some(status) = input {
+                std::fs::write(&path, status).unwrap();
+            }
+            let guard = ConditionalDefaults::foreground_with_status(&path).unwrap();
+            assert!(guard.signals.is_empty(), "{input:?}: {:?}", guard.signals);
+        }
     }
 
     #[test]

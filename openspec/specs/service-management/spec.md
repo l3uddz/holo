@@ -1416,9 +1416,9 @@ editor exits.
 
 ### Requirement: Terminal interrupts while waiting for Docker
 
-During `holo docker logs` and `holo docker exec`, holo SHALL wait for the Docker client to finish after SIGINT or SIGQUIT reaches the foreground process group. Holo SHALL return the client's exit code or 128 plus its terminating signal.
+When holo can read the inherited signal settings, `holo docker logs` and `holo docker exec` SHALL wait for the Docker client to finish after SIGINT or SIGQUIT reaches the foreground process group. Holo SHALL return the client's exit code or 128 plus its terminating signal.
 
-If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the Docker client.
+If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the Docker client. If holo cannot determine the inherited settings, it SHALL leave both signals unchanged.
 
 #### Scenario: Stop following logs
 
