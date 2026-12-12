@@ -116,6 +116,9 @@ directly by the name shown in `holo docker ps` (such as
   (`--user`) and `-w` (`--workdir`) to pick the user or folder inside the
   container. holo never logs the command arguments.
 
+If you press `Ctrl-C` or `Ctrl-\` during `logs` or `exec`, holo
+waits for the Docker client to finish and returns its exit code.
+
 ## Turn a service on or off
 
 ```sh

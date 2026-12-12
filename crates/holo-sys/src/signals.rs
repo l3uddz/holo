@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{Context as _, Result, ensure};
-use signal_hook::consts::FORBIDDEN;
+use signal_hook::consts::{FORBIDDEN, SIGINT, SIGQUIT};
 use signal_hook::flag;
 
 struct Entry {
@@ -32,6 +32,19 @@ pub struct ConditionalDefaults {
 }
 
 impl ConditionalDefaults {
+    /// Lets a foreground child handle terminal interrupts while its parent waits.
+    /// Both receive the signals. Executing the child resets the handlers there,
+    /// and dropping this guard restores default handling in the parent.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `signal-hook` cannot register a signal handler.
+    pub fn for_foreground_child() -> Result<Self> {
+        let mut guard = Self::register(&[SIGINT, SIGQUIT], "failed to handle terminal interrupts")?;
+        guard.suppress();
+        Ok(guard)
+    }
+
     /// Ensures a conditional default handler is registered once for each signal
     /// in `signals`. Defaults remain enabled until [`Self::suppress`] is called.
     ///

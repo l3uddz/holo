@@ -296,6 +296,18 @@ case "$*" in
 esac
 "#;
 
+/// A foreground plugin or Docker client that handles a terminal signal.
+const FOREGROUND_CHILD: &str = r#"#!/bin/sh
+case "$1" in
+  ps) printf 'stack\tredis\tredis\trunning\tUp\n'; exit 0 ;;
+  logs) code=0 ;;
+  *) code=7 ;;
+esac
+trap 'echo cleaned; exit "$code"' INT QUIT
+kill -s "$HOLO_TEST_SIGNAL" 0
+exit 1
+"#;
+
 /// Fake `docker` for `ps`, `logs`, `restart`, and `exec`.
 const OPS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
@@ -338,6 +350,13 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
     ("no-daemon", &[("docker", NO_DAEMON_DOCKER)]),
     ("slow-pull", &[("docker", SLOW_PULL_DOCKER)]),
     ("slow-pane", &[("docker", SLOW_PANE_DOCKER)]),
+    (
+        "foreground",
+        &[
+            ("docker", FOREGROUND_CHILD),
+            ("holo-trap", FOREGROUND_CHILD),
+        ],
+    ),
     ("ops", &[("docker", OPS_DOCKER)]),
     (
         "override",
@@ -922,6 +941,7 @@ fn assert_tui_exit_reason(tui: &mut Running, deadline: Instant, reason: &str) {
 }
 
 #[cfg(target_os = "linux")]
+#[derive(Clone, Copy)]
 enum SlowPane {
     Config,
     Restart,
@@ -2774,6 +2794,37 @@ fn flags_after_the_plugin_name_go_to_the_plugin() {
 #[test]
 fn plugin_killed_by_a_signal_exits_with_128_plus_signal() {
     Fixture::new().holo().arg("killed").assert().code(128 + 15);
+}
+
+fn assert_foreground_exit(args: &[&str], code: i32) {
+    let fx = Fixture::new().with_bin("foreground");
+    for signal in ["INT", "QUIT"] {
+        // Keep the signal sent by the child inside this command's group.
+        let mut cmd = fx.std_holo();
+        cmd.process_group(0)
+            .env("HOLO_TEST_SIGNAL", signal)
+            .args(args);
+        Command::from_std(cmd)
+            .timeout(Duration::from_secs(10))
+            .assert()
+            .code(code)
+            .stdout("cleaned\n");
+    }
+}
+
+#[test]
+fn foreground_plugin_handles_terminal_interrupts() {
+    assert_foreground_exit(&["trap"], 7);
+}
+
+#[test]
+fn foreground_logs_handles_terminal_interrupts() {
+    assert_foreground_exit(&["docker", "logs", "-f", "redis"], 0);
+}
+
+#[test]
+fn foreground_exec_handles_terminal_interrupts() {
+    assert_foreground_exit(&["docker", "exec", "-T", "redis", "--", "date"], 7);
 }
 
 #[test]

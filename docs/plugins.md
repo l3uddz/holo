@@ -21,8 +21,11 @@ holo looks for the plugin in two places:
 1. A plugin that you installed with `holo plugin add`.
 2. If there is none, `holo-<name>` on `PATH`.
 
-holo exits with the exit code of the plugin. Plugin names can contain only
-ASCII letters, digits, `-`, and `_`.
+Plugin names can contain only ASCII letters, digits, `-`, and `_`.
+
+If you press `Ctrl-C` or `Ctrl-\`, holo waits for the plugin to finish handling
+the signal. holo returns the plugin's exit code. If a signal kills the plugin,
+holo returns 128 plus the signal number.
 
 A plugin gets the environment of holo, plus:
 
