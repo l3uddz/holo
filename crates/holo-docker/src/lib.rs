@@ -533,7 +533,9 @@ fn up(
 ) -> Result<bool> {
     let stack_lock = lock::StackLock::take(config, name)?;
     infra::check(name, stack)?;
-    if stack.has_base_file() || !stack.services_checked()?.is_empty() {
+    // A service we cannot check must not drop out of the Compose file:
+    // `--remove-orphans` would remove its containers.
+    if !stack.deployment_services()?.is_empty() || stack.has_base_file() {
         if stack.mark()? {
             debug!("wrote the stack marker of {name}");
         }

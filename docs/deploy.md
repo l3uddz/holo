@@ -427,6 +427,10 @@ branch in that folder.
   [What a stack holds](stacks.md#what-a-stack-holds).
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
+- If an enabled service's `compose.yml` links to a missing file, `up` and
+  `config` stop before running Compose. Restore the target. Remove the link
+  only if you want the next `up` to remove the service's containers.
+  A broken link for the optional `compose.local.yml` is skipped.
 - If `up` or `config` says `cannot check the services of stack folder`,
   holo cannot enter a folder in the stack to look for its `compose.yml`.
   Make that folder readable for holo, or move it out of the stack folder.

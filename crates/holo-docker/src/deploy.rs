@@ -200,9 +200,6 @@ impl<'a> Deployment<'a> {
     pub(crate) fn up(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
         self.interrupt.check()?;
-        // A service folder holo can't check would drop out of the Compose
-        // file, and `--remove-orphans` would remove its containers.
-        self.stack.services_checked()?;
         self.warn_about_duplicates()?;
         let dotenv = dotenv::read(&self.env_file())?;
         self.warn_about_env_conflicts(&dotenv);
@@ -475,7 +472,7 @@ impl<'a> Deployment<'a> {
     pub(crate) fn config_with_lock(&self, _lock: &StackLock) -> Result<()> {
         self.remove_leftover_staging()?;
         self.interrupt.check()?;
-        self.stack.services_checked()?;
+        self.stack.deployment_services()?;
         self.warn_about_duplicates()?;
         self.check_env_file();
         if !self.interrupt.active() {

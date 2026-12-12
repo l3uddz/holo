@@ -2156,6 +2156,56 @@ fn docker_up_and_config_refuse_a_service_folder_holo_cannot_enter() {
 }
 
 #[test]
+fn deployment_refuses_a_dangling_required_link_before_compose() {
+    let fx = Fixture::new();
+    let file = fx.path("stack/redis/compose.yml");
+    fs::remove_file(&file).unwrap();
+    std::os::unix::fs::symlink("../../shared.yml", &file).unwrap();
+    fx.write("shared.yml", "services: {}\n");
+    fx.holo().args(["docker", "config"]).assert().success();
+    let auto = fx.read("stack/.compose.auto.yml");
+    assert!(auto.contains("redis/compose.yml"));
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    fs::remove_file(fx.path("shared.yml")).unwrap();
+
+    for verb in ["up", "config"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "redis/compose.yml is a link to a missing target",
+            ));
+        assert_eq!(fx.read("stack/.compose.auto.yml"), auto);
+    }
+    assert!(!fx.sandbox.read_or_empty("docker.log").contains("compose"));
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
+}
+
+#[test]
+fn a_dangling_required_link_precedes_the_empty_stack_check() {
+    let fx = Fixture::new();
+    fx.write("solo/.holo-stack", "");
+    fx.register("solo");
+    fs::create_dir(fx.path("solo/redis")).unwrap();
+    std::os::unix::fs::symlink("missing", fx.path("solo/redis/compose.yml")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "redis/compose.yml is a link to a missing target",
+        ));
+    fx.write("solo/redis/.disabled", "");
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("nothing starts"));
+}
+
+#[test]
 fn docker_up_and_down_fail_when_the_folder_listing_fails() {
     let fx = Fixture::new();
     fx.write("project-ps-fails", "");
