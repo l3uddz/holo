@@ -400,20 +400,26 @@ fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
 /// along the way, including links in the target's parent folders.
 fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
     for entry in path.ancestors() {
-        let resolved = manifest::existing_prefix_or_dangling(entry)?;
-        if !paths.contains(&resolved) {
-            paths.push(resolved);
-        }
-        if !entry.is_symlink() {
+        let Some(name) = entry.file_name() else {
+            continue;
+        };
+        // Resolve the parent only. Rejoining the name drops a trailing
+        // slash and keeps the link itself visible even if its target is missing.
+        let parent = holo_config::parent_dir(entry);
+        let parent = match parent.canonicalize() {
+            Ok(dir) => dir,
+            // The walk will reach the missing folder or broken link next.
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err).with_context(|| format!("resolve {}", parent.display())),
+        };
+        let location = parent.join(name);
+        if paths.contains(&location) {
             continue;
         }
-        let parent = manifest::existing_prefix(holo_config::parent_dir(entry))?;
-        let name = entry.file_name().context("missing link name")?;
-        let location = parent.join(name);
-        if !paths.contains(&location) {
-            paths.push(location);
-            let target =
-                fs::read_link(entry).with_context(|| format!("read link {}", entry.display()))?;
+        paths.push(location.clone());
+        if location.is_symlink() {
+            let target = fs::read_link(&location)
+                .with_context(|| format!("read link {}", location.display()))?;
             add_config_path(paths, &parent.join(target))?;
         }
     }

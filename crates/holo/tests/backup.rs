@@ -4363,6 +4363,49 @@ fn restore_protects_an_intermediate_link_to_the_active_config() {
 }
 
 #[test]
+fn restore_protects_a_missing_journal_target_inside_the_app() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().assert().success();
+    let journal = fx.path("config/backup-stopped");
+    let target = fx.path("data/alpha/data");
+    fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink("../data/alpha/data", &journal).unwrap();
+
+    for preview in [true, false] {
+        restore(&fx)
+            .args(["alpha", "--discard-old"])
+            .args(preview.then_some("--dry-run"))
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(target.display().to_string()));
+        assert!(journal.is_symlink());
+        assert!(!target.exists());
+    }
+}
+
+#[test]
+fn restore_protects_directory_links_with_a_trailing_slash() {
+    let fx = backed_up();
+    let link = fx.path("data/alpha/current");
+    std::os::unix::fs::symlink("../../config", &link).unwrap();
+    std::os::unix::fs::symlink("data/alpha/current", fx.path("outside")).unwrap();
+    for (name, target) in [("first", "outside/"), ("second", "outside/.")] {
+        let dir = fx.path(name);
+        std::os::unix::fs::symlink(target, &dir).unwrap();
+        restore(&fx)
+            .env("HOLO_CONFIG", dir.join("config.toml"))
+            .args(["alpha", "--dry-run"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(link.display().to_string()));
+        assert!(dir.join("config.toml").is_file());
+    }
+}
+
+#[test]
 fn restore_protects_stack_locks_and_journal_but_allows_sibling_apps() {
     let fx = Fixture::new();
     for name in ["locks", "backup-stopped", "alpha"] {
