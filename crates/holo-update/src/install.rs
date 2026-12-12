@@ -56,10 +56,13 @@ pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
 /// Fails unless `path` is still the file or directory `id`, so holo never
 /// writes over something that another process put there meanwhile.
 pub(crate) fn check_unchanged(path: &Path, id: FileId, what: &str) -> Result<()> {
-    if file_id(path).ok() != Some(id) {
-        bail!("{what} was replaced while this command ran; run `holo update` again");
+    match file_id(path) {
+        Ok(current) if current == id => Ok(()),
+        Err(err) if err.kind() != io::ErrorKind::NotFound => {
+            Err(err).with_context(|| format!("cannot read {}", path.display()))
+        }
+        _ => bail!("{what} was replaced while this command ran; run `holo update` again"),
     }
-    Ok(())
 }
 
 /// The file holo runs from, which `holo update` replaces.
@@ -171,7 +174,33 @@ mod tests {
         let err = check_unchanged(&path, id, "holo").unwrap_err();
         assert!(err.to_string().contains("holo was replaced"), "{err}");
         fs::remove_file(&path).unwrap();
-        assert!(check_unchanged(&path, id, "holo").is_err());
+        let err = check_unchanged(&path, id, "holo").unwrap_err();
+        assert!(err.to_string().contains("holo was replaced"), "{err}");
+    }
+
+    #[test]
+    fn identity_check_reports_lost_search_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("beta");
+        fs::create_dir(&path).unwrap();
+        let id = file_id(&path).unwrap();
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o600)).unwrap();
+        let accessible = fs::symlink_metadata(&path).is_ok();
+        let result = check_unchanged(&path, id, "plugin `beta`");
+        fs::set_permissions(tmp.path(), Permissions::from_mode(0o700)).unwrap();
+        if accessible {
+            // Root can still enter the directory.
+            return;
+        }
+        let err = result.unwrap_err();
+        assert!(
+            err.to_string().contains(&path.display().to_string()),
+            "{err:#}"
+        );
+        assert_eq!(
+            err.downcast_ref::<io::Error>().unwrap().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
