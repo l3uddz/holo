@@ -1418,6 +1418,8 @@ editor exits.
 
 During `holo docker logs` and `holo docker exec`, holo SHALL wait for the Docker client to finish after SIGINT or SIGQUIT reaches the foreground process group. Holo SHALL return the client's exit code or 128 plus its terminating signal.
 
+If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the Docker client.
+
 #### Scenario: Stop following logs
 
 - **GIVEN** the Docker client handles SIGINT and exits successfully

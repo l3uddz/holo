@@ -20,6 +20,16 @@ struct Entry {
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
+/// Linux numbers the bits of `SigIgn` from signal 1. Read just that field,
+/// since the process name elsewhere in the file need not be UTF-8.
+fn ignored_signals() -> Option<u64> {
+    let status = std::fs::read("/proc/self/status").ok()?;
+    let mask = status
+        .split(|&byte| byte == b'\n')
+        .find_map(|line| line.strip_prefix(b"SigIgn:"))?;
+    u64::from_str_radix(std::str::from_utf8(mask).ok()?.trim(), 16).ok()
+}
+
 /// Guard over a set of signals whose conditional default actions are registered
 /// once per process.
 ///
@@ -33,14 +43,20 @@ pub struct ConditionalDefaults {
 
 impl ConditionalDefaults {
     /// Lets a foreground child handle terminal interrupts while its parent waits.
-    /// Both receive the signals. Executing the child resets the handlers there,
-    /// and dropping this guard restores default handling in the parent.
+    /// Executing the child resets caught handlers but preserves ignored
+    /// signals. Leave inherited ignores alone in both processes.
     ///
     /// # Errors
     ///
     /// Fails when `signal-hook` cannot register a signal handler.
     pub fn for_foreground_child() -> Result<Self> {
-        let mut guard = Self::register(&[SIGINT, SIGQUIT], "failed to handle terminal interrupts")?;
+        // Without procfs, keep the usual foreground behaviour.
+        let ignored = ignored_signals().unwrap_or(0);
+        let signals: Vec<_> = [SIGINT, SIGQUIT]
+            .into_iter()
+            .filter(|&signal| ignored & (1 << (signal - 1)) == 0)
+            .collect();
+        let mut guard = Self::register(&signals, "failed to handle terminal interrupts")?;
         guard.suppress();
         Ok(guard)
     }

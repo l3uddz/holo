@@ -303,6 +303,10 @@ case "$1" in
   logs) code=0 ;;
   *) code=7 ;;
 esac
+if [ -n "$HOLO_TEST_IGNORED" ]; then
+  kill -s "$HOLO_TEST_IGNORED" 0 || exit 2
+  echo survived
+fi
 trap 'echo cleaned; exit "$code"' INT QUIT
 kill -s "$HOLO_TEST_SIGNAL" 0
 exit 1
@@ -487,10 +491,15 @@ impl Fixture {
     /// [`Fixture::holo`] started by `sh` with `umask`, so only that process
     /// gets it.
     fn holo_with_umask(&self, umask: &str) -> Command {
+        Command::from_std(self.holo_after(&format!("umask {umask}")))
+    }
+
+    /// Apply shell settings just to the process about to run holo.
+    fn holo_after(&self, setup: &str) -> std::process::Command {
         let holo = self.std_holo();
         let mut cmd = std::process::Command::new("sh");
         cmd.arg("-c")
-            .arg(format!("umask {umask} && exec \"$0\" \"$@\""))
+            .arg(format!("{setup} && exec \"$0\" \"$@\""))
             .arg(holo.get_program())
             .current_dir(holo.get_current_dir().unwrap())
             .env_clear()
@@ -498,7 +507,7 @@ impl Fixture {
                 holo.get_envs()
                     .filter_map(|(key, value)| Some((key, value?))),
             );
-        Command::from_std(cmd)
+        cmd
     }
 
     /// Starts `holo` with `args` and `stdin`, its stderr in a file.
@@ -2815,6 +2824,28 @@ fn assert_foreground_exit(args: &[&str], code: i32) {
 #[test]
 fn foreground_plugin_handles_terminal_interrupts() {
     assert_foreground_exit(&["trap"], 7);
+}
+
+#[test]
+fn foreground_children_keep_inherited_ignores_per_signal() {
+    let fx = Fixture::new().with_bin("foreground");
+    for (ignored, handled) in [("INT", "QUIT"), ("QUIT", "INT")] {
+        for args in [
+            &["trap"][..],
+            &["docker", "exec", "-T", "redis", "--", "date"],
+        ] {
+            let mut cmd = fx.holo_after(&format!("ulimit -c 0 && trap '' {ignored}"));
+            cmd.process_group(0)
+                .env("HOLO_TEST_IGNORED", ignored)
+                .env("HOLO_TEST_SIGNAL", handled)
+                .args(args);
+            Command::from_std(cmd)
+                .timeout(Duration::from_secs(10))
+                .assert()
+                .code(7)
+                .stdout("survived\ncleaned\n");
+        }
+    }
 }
 
 #[test]
