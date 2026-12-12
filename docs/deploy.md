@@ -74,6 +74,8 @@ starts nothing. It logs `configuration is valid` when every check passes. If
 Compose finds a problem, holo shows the Compose error message, so that you
 can fix it. It also warns about services that break holo's
 [conventions](services.md#conventions-that-holo-checks), and so does `up`.
+Both commands check and show bind mounts using the path on the host.
+For example, if Compose reports `/other/a$$b`, the warning shows `/other/a$b`.
 
 ## List services
 

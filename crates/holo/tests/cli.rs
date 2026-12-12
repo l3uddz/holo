@@ -7172,6 +7172,30 @@ fn override_keeps_an_invalid_editor_save() {
 }
 
 #[test]
+fn docker_checks_bind_paths_with_literal_dollars() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.set("data_dir", fx.path("da$ta").to_str().unwrap());
+    let config = serde_json::json!({"name":"stack","services":{"web":{
+        "user":"1000:1000",
+        "volumes":[
+            {"type":"bind","source":fx.path("da$$ta/web"),"target":"/data"},
+            {"type":"bind","source":"/other/a$$b","target":"/other"}
+        ]
+    }}});
+    fx.write("resolved.json", &config.to_string());
+    for command in ["config", "up"] {
+        fx.holo()
+            .args(["docker", command])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("service web mounts ").count(1))
+            .stderr(predicate::str::contains(
+                "service web mounts /other/a$b outside",
+            ));
+    }
+}
+
+#[test]
 fn docker_config_warns_about_services_that_break_conventions() {
     let fx = Fixture::new().with_bin("ingress");
     fx.set("timezone", "Europe/London");
