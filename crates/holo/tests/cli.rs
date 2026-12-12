@@ -4242,6 +4242,25 @@ fn docker_up_refuses_a_direct_ingress_network_key_collision() {
 }
 
 #[test]
+fn ingress_network_key_used_only_by_an_inactive_profile_is_protected() {
+    let fx = ingress_fixture(PUBLIC_REDIS);
+    fx.write(
+        "raw.json",
+        r#"{"networks":{"holo_tunnel":{"name":"private"}},
+            "services":{"db":{"profiles":["extra"],"networks":["holo_tunnel"]}}}"#,
+    );
+    for verb in ["config", "up"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("network key `holo_tunnel`"));
+        assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    }
+    assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
 fn docker_leaves_an_unused_ingress_network_key_alone() {
     let fx = ingress_with_stack_network(PUBLIC_REDIS, "holo_direct");
     fx.holo().args(["docker", "config"]).assert().success();

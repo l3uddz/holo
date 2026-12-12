@@ -496,8 +496,10 @@ impl<'a> Deployment<'a> {
                     Ok(resolved)
                 }),
         )?;
-        self.check_conventions(&resolved)?;
-        let (wired, _) = self.clear_overrides_on_error(self.wire_overrides(&resolved))?;
+        let raw = self.raw_config()?;
+        self.check_conventions(&resolved, raw.as_ref());
+        let (wired, _) =
+            self.clear_overrides_on_error(self.wire_overrides(&resolved, raw.as_ref()))?;
         self.warn_outdated_caddy();
         if let Some(what) = revalidation_label(wired.overrides) {
             step!("validating configuration with {what}");
@@ -757,9 +759,11 @@ impl<'a> Deployment<'a> {
         self.check_project_keeping(&project, before)?;
         self.announce(generated);
         self.clear_overrides_on_error(compose::check_default_network(&config))?;
-        let (wired, plan) = self.clear_overrides_on_error(self.wire_overrides(&config))?;
+        let raw = self.raw_config()?;
+        let (wired, plan) =
+            self.clear_overrides_on_error(self.wire_overrides(&config, raw.as_ref()))?;
         self.warn_outdated_caddy();
-        self.check_conventions(&config)?;
+        self.check_conventions(&config, raw.as_ref());
         self.bind_mounts(&config)?;
         Ok(Prepared {
             wired,
@@ -889,7 +893,7 @@ impl<'a> Deployment<'a> {
 
     /// Validates link networks and network collisions, writes
     /// `.compose.auto.networks.yml`, and writes `.compose.auto.ingress.yml`.
-    fn wire_overrides(&self, config: &Value) -> Result<(Wired, Plan)> {
+    fn wire_overrides(&self, config: &Value, raw: Option<&Value>) -> Result<(Wired, Plan)> {
         let net_plan = networks::plan(config)?;
         networks::check_collisions(self.config, self.name, &net_plan.links)?;
         if !self.quiet {
@@ -906,7 +910,7 @@ impl<'a> Deployment<'a> {
                 note!("{removed}");
             }
         }
-        let plan = self.wire_ingress(config)?;
+        let plan = self.wire_ingress(config, raw)?;
         let wired = Wired {
             overrides: Overrides {
                 networks: !net_plan.is_empty(),
@@ -928,7 +932,7 @@ impl<'a> Deployment<'a> {
 
     /// Plans the routes from the resolved configuration, reports them, and
     /// writes the ingress file when there is anything to add.
-    fn wire_ingress(&self, config: &Value) -> Result<Plan> {
+    fn wire_ingress(&self, config: &Value, raw: Option<&Value>) -> Result<Plan> {
         let taken: BTreeSet<String> = self.elsewhere.keys().cloned().collect();
         let tunnel_network = networks::stack_ingress(self.config, self.name, Net::Tunnel);
         let direct_network = networks::stack_ingress(self.config, self.name, Net::Direct);
@@ -947,7 +951,7 @@ impl<'a> Deployment<'a> {
                 .unwrap_or_default(),
             taken: &taken,
         };
-        let plan = ingress::plan(config, &settings)?;
+        let plan = ingress::plan(config, raw, &settings)?;
         if !self.quiet {
             report(&plan);
         }
@@ -1008,12 +1012,11 @@ impl<'a> Deployment<'a> {
         })
     }
 
-    /// Warns about each service that breaks one of holo's conventions. It
-    /// reads the configuration once more without interpolation, to tell a
-    /// literal from a `${NAME}`; without it, holo skips those checks.
-    fn check_conventions(&self, resolved: &Value) -> Result<()> {
+    /// Without interpolation Compose also keeps network keys used only
+    /// by inactive profiles. Never log this configuration.
+    fn raw_config(&self) -> Result<Option<Value>> {
         if self.quiet {
-            return Ok(());
+            return Ok(None);
         }
         let raw = self
             .output(compose::command(
@@ -1022,16 +1025,23 @@ impl<'a> Deployment<'a> {
                 Overrides::NONE,
             ))
             .and_then(|json| compose::parse_config(&json));
-        let raw = match raw {
-            Ok(raw) => Some(raw),
+        match raw {
+            Ok(raw) => Ok(Some(raw)),
             Err(err) => {
                 debug!(
-                    "not checking literal values: {:#}",
+                    "cannot read the configuration without interpolation: {:#}",
                     self.interrupt.before_recovery(err)?
                 );
-                None
+                Ok(None)
             }
-        };
+        }
+    }
+
+    /// Use the raw configuration, when available, to tell a literal from a `${NAME}`.
+    fn check_conventions(&self, resolved: &Value, raw: Option<&Value>) {
+        if self.quiet {
+            return;
+        }
         let skip = infra::managed_names(self.stack).unwrap_or_else(|err| {
             debug!("not reading the managed template files: {err:#}");
             BTreeSet::new()
@@ -1047,10 +1057,9 @@ impl<'a> Deployment<'a> {
                 .services()
                 .map_or_default(|services| services.iter().map(|s| s.name().to_owned()).collect()),
         };
-        for warning in conventions::check(resolved, raw.as_ref(), &skip, &host) {
+        for warning in conventions::check(resolved, raw, &skip, &host) {
             warn!("{warning}");
         }
-        Ok(())
     }
 
     /// The resolved configuration. It may contain secrets, so it is never
