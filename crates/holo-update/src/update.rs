@@ -166,7 +166,7 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
     let mut failed = false;
     for (name, state) in plugins {
         let version = match &state {
-            State::Installed(installed) => installed.version.to_string(),
+            State::Installed(installed, _) => installed.version.to_string(),
             State::Broken(_) => String::new(),
         };
         match plugin_step(client, &dir, &name, state, check) {
@@ -226,14 +226,15 @@ fn plugin_step(
     state: State,
     check: bool,
 ) -> Result<Vec<String>> {
-    let installed = match state {
-        State::Installed(installed) => installed,
+    let (installed, id) = match state {
+        State::Installed(installed, id) => (installed, id),
         State::Broken(_) if check => return Ok(vec![name.to_owned(), "broken".to_owned()]),
         State::Broken(reason) => return Err(plugins::broken(name, &reason)),
     };
     let plugin_dir = dir.join(name);
-    let id = install::file_id(&plugin_dir)
-        .with_context(|| format!("cannot read {}", plugin_dir.display()))?;
+    // An earlier plugin's download may have outlived this installation.
+    // The installer checks the same identity again after our download.
+    install::check_unchanged(&plugin_dir, id, &format!("plugin `{name}`"))?;
     let target = Target {
         name,
         repo: &installed.repo,

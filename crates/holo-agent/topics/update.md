@@ -51,6 +51,8 @@ Update only when the user asks.
 
 ## Plugins
 
+- If holo reports a replaced plugin, check its repository with `holo plugin ls`
+  before retrying the update. The replacement stays in place.
 - `holo plugin ls`: installed plugins.
 - `holo plugin add <name> <repo>`: install one from a GitHub repository,
   given as owner/name. Only when the user asks.

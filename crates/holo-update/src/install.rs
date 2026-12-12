@@ -44,9 +44,13 @@ pub(crate) fn not_writable(dir: &Path) -> String {
 /// file doesn't.
 pub(crate) type FileId = (u64, u64);
 
+pub(crate) fn identity(meta: &fs::Metadata) -> FileId {
+    (meta.dev(), meta.ino())
+}
+
 /// The identity of `path` itself, without following a link.
 pub(crate) fn file_id(path: &Path) -> io::Result<FileId> {
-    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+    fs::symlink_metadata(path).map(|meta| identity(&meta))
 }
 
 /// Fails unless `path` is still the file or directory `id`, so holo never
@@ -73,7 +77,7 @@ pub(crate) fn current_exe() -> Result<Exe> {
     let id = file_id(&path).with_context(|| format!("cannot read {}", path.display()))?;
     // `/proc/self/exe` follows to the file this process runs, even after a
     // rename, so a different file at `path` means holo was replaced.
-    let running = fs::metadata("/proc/self/exe").map(|meta| (meta.dev(), meta.ino()));
+    let running = fs::metadata("/proc/self/exe").map(|meta| identity(&meta));
     if running.is_ok_and(|running| running != id) {
         bail!("holo was replaced while this command ran; run `holo update` again");
     }
