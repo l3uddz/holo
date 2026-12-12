@@ -947,7 +947,7 @@ impl<'a> Deployment<'a> {
                 .unwrap_or_default(),
             taken: &taken,
         };
-        let plan = ingress::plan(config, &settings);
+        let plan = ingress::plan(config, &settings)?;
         if !self.quiet {
             report(&plan);
         }

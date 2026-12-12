@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Map, Value};
 
 use crate::compose::{HEADER, yaml_string as quote};
@@ -322,7 +322,7 @@ fn controller_kind(service: &Value) -> Option<Net> {
 }
 
 /// Plans the ingress file from `docker compose config --format json` output.
-pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
+pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut controllers = Vec::new();
     let services = config.get("services").and_then(Value::as_object);
@@ -340,9 +340,9 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
             plan.warnings.push(warning);
         }
     }
-    declare_own_networks(&mut plan, settings);
+    declare_own_networks(&mut plan, settings, config)?;
     plan.wirings.sort_by(|a, b| a.service.cmp(&b.service));
-    plan
+    Ok(plan)
 }
 
 fn apply_service(plan: &mut Plan, name: &str, service: &Value, settings: &Settings<'_>) {
@@ -407,13 +407,21 @@ fn network_keys(service: &Value) -> impl Iterator<Item = &str> + Clone {
 /// Declares this stack's own ingress networks that its routed services join.
 /// Controllers get no entry: `up` attaches them with `docker network connect`,
 /// so a new routed stack never changes their Compose configuration.
-fn declare_own_networks(plan: &mut Plan, settings: &Settings<'_>) {
+fn declare_own_networks(plan: &mut Plan, settings: &Settings<'_>, config: &Value) -> Result<()> {
+    let declared = config.get("networks").and_then(Value::as_object);
     for net in Net::ALL {
         if plan.uses_own(net) {
+            let key = net.key();
+            ensure!(
+                !declared.is_some_and(|networks| networks.contains_key(key)),
+                "this stack already declares network key `{key}`, which holo needs for routes. \
+                 Please rename the stack's network key"
+            );
             plan.declared
-                .push((net.key().to_owned(), settings.network(net).to_owned()));
+                .push((key.to_owned(), settings.network(net).to_owned()));
         }
     }
+    Ok(())
 }
 
 /// A warning for a direct route whose service carries
@@ -776,7 +784,7 @@ mod tests {
         }
 
         fn plan(&self, services: &Value) -> Plan {
-            plan(&json!({ "services": services }), &self.settings())
+            plan(&json!({ "services": services }), &self.settings()).unwrap()
         }
 
         fn render(&self, services: &Value) -> String {
@@ -798,6 +806,23 @@ mod tests {
             "labels": {"holo.ingress": "public", "holo.port": "8080"},
             "networks": {"default": null}
         }})
+    }
+
+    #[test]
+    fn reserves_only_the_ingress_network_keys_the_plan_declares() {
+        let fx = Fixture::new();
+        let mut config = json!({"services": public_web(), "networks": {"holo_direct": {}}});
+        let routes = plan(&config, &fx.settings()).unwrap();
+        assert_eq!(
+            routes.declared,
+            [("holo_tunnel".to_owned(), "holo_tunnel_apps".to_owned())]
+        );
+        config["networks"]["holo_tunnel"] = json!({});
+        let error = plan(&config, &fx.settings()).unwrap_err();
+        assert!(error.to_string().contains("holo_tunnel"), "{error}");
+        config["services"]["web"]["labels"]["holo.ingress"] = json!("direct");
+        let error = plan(&config, &fx.settings()).unwrap_err();
+        assert!(error.to_string().contains("holo_direct"), "{error}");
     }
 
     #[test]

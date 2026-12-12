@@ -4210,6 +4210,46 @@ fn ingress_fixture(services: &str) -> Fixture {
 
 const PUBLIC_REDIS: &str = r#"{"redis":{"labels":{"holo.ingress":"public","holo.port":"6379"},"hostname":"redis.internal","networks":{"default":null}}}"#;
 
+fn ingress_with_stack_network(services: &str, key: &str) -> Fixture {
+    let fx = ingress_fixture(services);
+    let mut config: serde_json::Value = serde_json::from_str(&fx.read("resolved.json")).unwrap();
+    config["networks"] = serde_json::json!({(key): {"name": "private"}});
+    config["services"]["db"] = serde_json::json!({"networks": {(key): null}});
+    fx.write("resolved.json", &config.to_string());
+    fx
+}
+
+fn check_ingress_collision(command: &str, services: &str, key: &str) {
+    let fx = ingress_with_stack_network(services, key);
+    fx.holo()
+        .args(["docker", command])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!("network key `{key}`")))
+        .stderr(predicate::str::contains("rename"));
+    assert!(!fx.path("stack/.compose.auto.ingress.yml").exists());
+    assert!(!fx.read("docker.log").contains(" up -d"));
+}
+
+#[test]
+fn docker_config_refuses_a_tunnel_ingress_network_key_collision() {
+    check_ingress_collision("config", PUBLIC_REDIS, "holo_tunnel");
+}
+
+#[test]
+fn docker_up_refuses_a_direct_ingress_network_key_collision() {
+    check_ingress_collision("up", DIRECT_MEDIA, "holo_direct");
+}
+
+#[test]
+fn docker_leaves_an_unused_ingress_network_key_alone() {
+    let fx = ingress_with_stack_network(PUBLIC_REDIS, "holo_direct");
+    fx.holo().args(["docker", "config"]).assert().success();
+    let routes = fx.read("stack/.compose.auto.ingress.yml");
+    assert!(routes.contains("holo_tunnel:"), "{routes}");
+    assert!(!routes.contains("holo_direct:"), "{routes}");
+}
+
 #[test]
 fn docker_config_warns_about_an_own_dockflare_route_without_an_intent() {
     let fx = ingress_fixture(

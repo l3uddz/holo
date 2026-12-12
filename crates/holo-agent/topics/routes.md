@@ -80,8 +80,11 @@ https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
 
 ## Check
 
-- holo never fails a command because of a route. It warns and skips it, so
-  read every warning of `holo docker config <stack>`.
+- If a route needs a network key the stack already declares (`holo_tunnel`
+  or `holo_direct`), `config` and `up` stop. Rename that key in the stack
+  and the services that use it.
+- Read every warning of `holo docker config <stack>`. holo skips invalid
+  routes.
 - After `holo docker up`, a warning about no running container with
   `holo.ingress.controller` means the tunnel or Caddy is not running.
 - A private route is public if Dockflare cannot find its Access group.
