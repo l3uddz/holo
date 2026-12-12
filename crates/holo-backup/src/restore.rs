@@ -243,7 +243,7 @@ impl Plan {
                 .iter()
                 .chain(config.iter().flat_map(|cfg| &cfg.stacks))
                 .collect();
-            plan_apps(dir, &data, &names, selected, &stacks)?
+            plan_apps(dir, &data, &names, selected, &stacks, current)?
         };
         leftovers(&data)?;
         if remap.from != remap.to {
@@ -339,6 +339,7 @@ struct PlanContext<'a> {
     host: &'a Host,
     time: &'a str,
     stacks: &'a [(&'a String, &'a PathBuf)],
+    config_paths: Vec<PathBuf>,
 }
 
 impl PlanContext<'_> {
@@ -348,6 +349,7 @@ impl PlanContext<'_> {
         let paths = Paths::new(self.data, name, self.time);
         config_archive::protect_run(&manifest::existing_prefix(&paths.live)?, self.dir)?;
         crate::apps::protect_stacks(self.stacks.iter().copied(), name, &paths.live)?;
+        protect_config(&self.config_paths, name, &paths.live)?;
         let file = verify::checked_file(archive, &verify::archive_path(self.dir, archive))
             .with_context(|| format!("check app {name} in run {}", self.dir.display()))?;
         paths.check(self.host)?;
@@ -362,12 +364,60 @@ impl PlanContext<'_> {
     }
 }
 
+/// The configuration can sit beside the app. Only a path the exchange
+/// would take away or replace prevents the restore.
+fn protect_config(paths: &[PathBuf], name: &str, live: &Path) -> Result<()> {
+    for path in paths {
+        ensure!(
+            !path.starts_with(live),
+            "restoring app `{name}` would replace active configuration at {}. \
+             Keep the holo configuration and its locks outside the app folder",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Protect both the configuration folder (even a link out of the app)
+/// and the targets of individual links into the app.
+fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
+    let dir = std::path::absolute(holo_config::parent_dir(config.path()))?;
+    let resolved = manifest::existing_prefix(&dir)?;
+    let mut paths = Vec::new();
+    let [preferences, backup] = holo_config::lock_paths(config.path())?;
+    for entry in [
+        config.path(),
+        config.env_path(),
+        &preferences,
+        &backup,
+        &holo_docker::stack_locks_dir(config),
+        &crate::stops::journal(config),
+    ] {
+        let name = entry
+            .file_name()
+            .context("missing configuration file name")?;
+        let location = resolved.join(name);
+        let target = manifest::existing_prefix_or_dangling(entry)?;
+        if target != location {
+            paths.push(target);
+        }
+        paths.push(location);
+    }
+    // One link can lead into the app and a second back out of it.
+    // Resolving just the final folder would miss the link in the app.
+    for parent in dir.ancestors().skip(1) {
+        paths.push(manifest::existing_prefix(parent)?);
+    }
+    Ok(paths)
+}
+
 fn plan_apps(
     dir: &Path,
     data: &Path,
     names: &BTreeSet<String>,
     selected: Vec<&Archive>,
     stacks: &[(&String, &PathBuf)],
+    current: &Config,
 ) -> Result<Vec<AppRestore>> {
     let host = Host::read(data)?;
     let time = manifest::now()?;
@@ -382,6 +432,7 @@ fn plan_apps(
         host: &host,
         time: &time,
         stacks,
+        config_paths: active_config_paths(current)?,
     };
     let apps = selected
         .into_iter()
@@ -539,7 +590,39 @@ fn leftover_note(name: &str) -> Option<&'static str> {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::symlink;
+
     use super::*;
+
+    #[test]
+    fn restore_protects_the_link_to_the_config_folder_under_an_alias() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("real");
+        let app = data.join("alpha");
+        fs::create_dir_all(&app).unwrap();
+        symlink(&data, dir.path().join("alias")).unwrap();
+        symlink(dir.path(), app.join("config")).unwrap();
+        let path = dir.path().join("alias/alpha/config/config.toml");
+        let config = Config::load_from(path, |_| None).unwrap();
+        let paths = active_config_paths(&config).unwrap();
+        let err = protect_config(&paths, "alpha", &app).unwrap_err();
+        assert!(err.to_string().contains("app `alpha`"));
+        protect_config(&paths, "beta", &data.join("beta")).unwrap();
+    }
+
+    #[test]
+    fn restore_protects_both_ends_of_a_linked_stack_lock_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let app = dir.path().join("alpha");
+        fs::create_dir_all(app.join("stack-locks")).unwrap();
+        symlink(app.join("stack-locks"), dir.path().join("locks")).unwrap();
+        let paths = active_config_paths(&config).unwrap();
+        for name in ["locks", "alpha"] {
+            let err = protect_config(&paths, name, &dir.path().join(name)).unwrap_err();
+            assert!(err.to_string().contains(&format!("app `{name}`")));
+        }
+    }
 
     #[test]
     fn failed_apps_are_skipped_in_bulk_and_refused_by_address() {

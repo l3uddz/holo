@@ -30,7 +30,7 @@ impl BackupLock {
     /// Returns immediately if another operation holds the lock, or if
     /// the lock file cannot be opened or locked.
     pub fn take(config: &Path) -> Result<Self> {
-        let path = config.with_file_name("backup.lock");
+        let path = backup_path(config);
         let file = open_lock(&path)?;
         if try_lock(&file, &path)? {
             Ok(Self { _file: file })
@@ -38,6 +38,19 @@ impl BackupLock {
             Err(BackupLockHeld.into())
         }
     }
+}
+
+fn backup_path(config: &Path) -> PathBuf {
+    config.with_file_name("backup.lock")
+}
+
+/// The config and backup lock files that must stay in place during a restore.
+///
+/// # Errors
+///
+/// Fails when the configuration path has no file name.
+pub fn lock_paths(config: &Path) -> Result<[PathBuf; 2]> {
+    Ok([path_for(config)?, backup_path(config)])
 }
 
 /// Another command already holds the backup lock.

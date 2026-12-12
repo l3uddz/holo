@@ -4231,6 +4231,93 @@ fn restore_refuses_a_run_inside_the_app_folder() {
 }
 
 #[test]
+fn restore_protects_live_configuration_even_when_a_full_restore_would_skip_it() {
+    let fx = backed_up();
+    let config = fx.path("data/alpha/config");
+    fs::rename(fx.path("config"), &config).unwrap();
+    fx.write("data/alpha/data", "keep");
+    let files = ["config.toml", "env.toml"].map(|name| fs::read(config.join(name)).unwrap());
+
+    for args in [
+        &["alpha", "--dry-run"][..],
+        &["alpha", "--discard-old"],
+        &[],
+    ] {
+        restore(&fx)
+            .env("HOLO_CONFIG", config.join("config.toml"))
+            .args(args)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("app `alpha`"))
+            .stderr(predicate::str::contains(config.display().to_string()));
+        assert_eq!(
+            ["config.toml", "env.toml"].map(|name| fs::read(config.join(name)).unwrap()),
+            files
+        );
+        assert_eq!(
+            fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+            "keep"
+        );
+    }
+    let log = fx.log();
+    assert!(!log.contains("__helper extract"));
+    assert!(!log.lines().any(|line| line.starts_with("stop ")));
+}
+
+#[test]
+fn restore_protects_the_target_of_a_linked_env_file() {
+    let fx = backed_up();
+    let env = fx.path("config/env.toml");
+    let target = fx.path("data/alpha/variables");
+    fs::rename(&env, &target).unwrap();
+    std::os::unix::fs::symlink(&target, &env).unwrap();
+
+    restore(&fx)
+        .args(["alpha", "--discard-old"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("app `alpha`"))
+        .stderr(predicate::str::contains(target.display().to_string()));
+    assert!(target.is_file());
+    assert_eq!(fx.log(), "ps -q --filter label=holo.helper=1\n");
+}
+
+#[test]
+fn restore_protects_stack_locks_and_journal_but_allows_sibling_apps() {
+    let fx = Fixture::new();
+    for name in ["locks", "backup-stopped", "alpha"] {
+        fx.app(name);
+    }
+    fx.create().assert().success();
+    fx.write("config/locks/stack-media.lock", "keep");
+    for name in ["locks", "backup-stopped"] {
+        restore(&fx)
+            .env("HOLO_DATA_DIR", fx.path("config"))
+            .args([name, "--discard-old"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(format!("app `{name}`")))
+            .stderr(predicate::str::contains(
+                fx.path("config").join(name).display().to_string(),
+            ));
+    }
+    assert_eq!(
+        fs::read_to_string(fx.path("config/locks/stack-media.lock")).unwrap(),
+        "keep"
+    );
+    assert!(!fx.path("config/backup-stopped").exists());
+    restore(&fx)
+        .env("HOLO_DATA_DIR", fx.path("config"))
+        .arg("alpha")
+        .assert()
+        .success();
+    assert_eq!(
+        fs::read_to_string(fx.path("config/alpha/data")).unwrap(),
+        "app data\n"
+    );
+}
+
+#[test]
 fn restore_refuses_app_data_that_overlaps_a_stack() {
     let fx = backed_up();
     let compose = "services: {}\n# Edited after the backup\n";

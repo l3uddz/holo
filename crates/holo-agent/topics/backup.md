@@ -62,6 +62,9 @@ An app restore stops the app's containers and keeps the old data as
 `--overwrite-config`, `--config` or `--apps` unless the user asks. A restore
 without an address also writes the configuration and stacks.
 
+Keep the active configuration, `env.toml`, locks and recovery journal outside
+the app folder. A restore checks both links and their targets.
+
 ## Schedule
 
 - Show it: `holo backup schedule show`. Turn it off: `holo backup schedule off`.

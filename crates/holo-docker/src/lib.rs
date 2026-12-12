@@ -56,6 +56,7 @@ use tracing::{debug, warn};
 
 pub use crate::compose::{is_generated_compose_file, is_legacy_generated_compose_file};
 pub use crate::interrupt::Interrupted;
+pub use crate::lock::stack_locks_dir;
 pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
