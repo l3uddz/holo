@@ -433,9 +433,12 @@ branch in that folder.
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
 - If an enabled service's `compose.yml` links to a missing file, `up` and
-  `config` stop before running Compose. Restore the target. Remove the link
-  only if you want the next `up` to remove the service's containers.
-  A broken link for the optional `compose.local.yml` is skipped.
+  `config` stop before running Compose. Restore the target to keep the service.
+  To remove the service, delete the link. If it was the last service and
+  the stack has no base `compose.yml`, `up` says `nothing starts` and leaves
+  the containers running. Run `holo docker down <stack>` to stop them.
+  Otherwise, run `holo docker up <stack>` to remove the service's containers.
+  holo skips a broken link for the optional `compose.local.yml`.
 - If `up` or `config` says `cannot check the services of stack folder`,
   holo cannot enter a folder in the stack to look for its `compose.yml`.
   Make that folder readable for holo, or move it out of the stack folder.
