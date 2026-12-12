@@ -152,6 +152,20 @@ impl Stack {
         })
     }
 
+    /// A missing target looks like a removed service to Compose. Only
+    /// deployment must reject it: links out of a staged restore can dangle.
+    pub(crate) fn deployment_services(&self) -> Result<Vec<Service>> {
+        let services = self.services_checked()?;
+        for name in self.linked_services()? {
+            let dir = self.root.join(name);
+            let file = dir.join(SERVICE_FILE);
+            if file.is_symlink() && !dir.join(DISABLED_MARKER).is_file() {
+                return Err(holo_config::dangling_link_error(&file, "check it"));
+            }
+        }
+        Ok(services)
+    }
+
     pub(crate) fn dangling_link(&self) -> Result<Option<PathBuf>> {
         let read_error = || format!("failed to read {}", self.root.display());
         for entry in fs::read_dir(&self.root).with_context(read_error)? {
@@ -485,6 +499,19 @@ mod tests {
 
         fs::remove_file(target).unwrap();
         assert_eq!(stack.dangling_link().unwrap(), Some(link));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deployment_allows_removed_services_and_dangling_optional_overrides() {
+        let tmp = stack(&["removed", "enabled"]);
+        let root = tmp.path();
+        fs::remove_file(root.join("removed/compose.yml")).unwrap();
+        std::os::unix::fs::symlink("missing", root.join("enabled/compose.local.yml")).unwrap();
+        let services = Stack::open(root).unwrap().deployment_services().unwrap();
+        assert_eq!(services.len(), 1);
+        assert_eq!(services[0].name(), "enabled");
+        assert_eq!(services[0].local_path(), None);
     }
 
     #[cfg(unix)]

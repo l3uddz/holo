@@ -56,6 +56,7 @@ use tracing::{debug, warn};
 
 pub use crate::compose::{is_generated_compose_file, is_legacy_generated_compose_file};
 pub use crate::interrupt::Interrupted;
+pub use crate::lock::stack_locks_dir;
 pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
@@ -533,7 +534,9 @@ fn up(
 ) -> Result<bool> {
     let stack_lock = lock::StackLock::take(config, name)?;
     infra::check(name, stack)?;
-    if stack.has_base_file() || !stack.services_checked()?.is_empty() {
+    // A service we cannot check must not drop out of the Compose file:
+    // `--remove-orphans` would remove its containers.
+    if !stack.deployment_services()?.is_empty() || stack.has_base_file() {
         if stack.mark()? {
             debug!("wrote the stack marker of {name}");
         }

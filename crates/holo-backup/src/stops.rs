@@ -303,7 +303,7 @@ fn short(id: &str) -> &str {
     id.get(..12).unwrap_or(id)
 }
 
-fn journal(config: &Config) -> PathBuf {
+pub(crate) fn journal(config: &Config) -> PathBuf {
     config.path().with_file_name("backup-stopped")
 }
 

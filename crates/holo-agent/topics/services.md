@@ -80,4 +80,7 @@ Follow the next steps that holo prints.
 - `holo docker config <stack>` must end with `configuration is valid` and
   show no warning.
 
+For `logs` and `exec`, holo waits for Docker to handle terminal interrupts
+and returns Docker's exit code.
+
 Details: https://l3uddz.github.io/holo/services.html

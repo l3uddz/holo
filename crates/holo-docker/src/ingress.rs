@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Map, Value};
 
 use crate::compose::{HEADER, yaml_string as quote};
@@ -237,6 +237,19 @@ impl Plan {
         self.own_networks[net.index()]
     }
 
+    /// A stack key must keep its original network even if its only user
+    /// belongs to an inactive profile.
+    fn check_network_keys(&self, config: &Value) -> Result<()> {
+        for (key, _) in &self.declared {
+            ensure!(
+                config["networks"].get(key).is_none(),
+                "this stack already declares network key `{key}`, which holo needs for routes. \
+                 Please rename the stack's network key"
+            );
+        }
+        Ok(())
+    }
+
     /// The routes the plan wires.
     pub(crate) fn routes(&self) -> impl Iterator<Item = &Route> {
         self.wirings
@@ -322,7 +335,7 @@ fn controller_kind(service: &Value) -> Option<Net> {
 }
 
 /// Plans the ingress file from `docker compose config --format json` output.
-pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
+pub(crate) fn plan(config: &Value, raw: Option<&Value>, settings: &Settings<'_>) -> Result<Plan> {
     let mut plan = Plan::default();
     let mut controllers = Vec::new();
     let services = config.get("services").and_then(Value::as_object);
@@ -341,8 +354,12 @@ pub(crate) fn plan(config: &Value, settings: &Settings<'_>) -> Plan {
         }
     }
     declare_own_networks(&mut plan, settings);
+    plan.check_network_keys(config)?;
+    if let Some(raw) = raw {
+        plan.check_network_keys(raw)?;
+    }
     plan.wirings.sort_by(|a, b| a.service.cmp(&b.service));
-    plan
+    Ok(plan)
 }
 
 fn apply_service(plan: &mut Plan, name: &str, service: &Value, settings: &Settings<'_>) {
@@ -776,7 +793,7 @@ mod tests {
         }
 
         fn plan(&self, services: &Value) -> Plan {
-            plan(&json!({ "services": services }), &self.settings())
+            plan(&json!({ "services": services }), None, &self.settings()).unwrap()
         }
 
         fn render(&self, services: &Value) -> String {
@@ -798,6 +815,23 @@ mod tests {
             "labels": {"holo.ingress": "public", "holo.port": "8080"},
             "networks": {"default": null}
         }})
+    }
+
+    #[test]
+    fn reserves_only_the_ingress_network_keys_the_plan_declares() {
+        let fx = Fixture::new();
+        let mut config = json!({"services": public_web(), "networks": {"holo_direct": {}}});
+        let routes = plan(&config, None, &fx.settings()).unwrap();
+        assert_eq!(
+            routes.declared,
+            [("holo_tunnel".to_owned(), "holo_tunnel_apps".to_owned())]
+        );
+        config["networks"]["holo_tunnel"] = json!({});
+        let error = plan(&config, None, &fx.settings()).unwrap_err();
+        assert!(error.to_string().contains("holo_tunnel"), "{error}");
+        config["services"]["web"]["labels"]["holo.ingress"] = json!("direct");
+        let error = plan(&config, None, &fx.settings()).unwrap_err();
+        assert!(error.to_string().contains("holo_direct"), "{error}");
     }
 
     #[test]

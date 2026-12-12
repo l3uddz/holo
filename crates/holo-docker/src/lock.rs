@@ -68,14 +68,18 @@ impl fmt::Display for StackLockHeld {
 
 impl std::error::Error for StackLockHeld {}
 
+/// The per-stack lock folder beside the active configuration.
+#[must_use]
+pub fn stack_locks_dir(config: &Config) -> PathBuf {
+    parent_dir(config.path()).join("locks")
+}
+
 fn path_for(config: &Config, name: &str) -> Result<PathBuf> {
     ensure!(
         holo_config::is_stack_name(name),
         "invalid stack name `{name}`"
     );
-    Ok(parent_dir(config.path())
-        .join("locks")
-        .join(format!("stack-{name}.lock")))
+    Ok(stack_locks_dir(config).join(format!("stack-{name}.lock")))
 }
 
 fn ensure_locks_dir(dir: &Path) -> Result<()> {

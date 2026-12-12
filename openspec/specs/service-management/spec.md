@@ -1413,3 +1413,21 @@ editor exits.
 - **GIVEN** `apps/web` has a running managed container `web`
 - **WHEN** the user runs `holo -vv docker exec web -- env-check example-secret-arg`
 - **THEN** holo's own logs on stderr do not contain `example-secret-arg`
+
+### Requirement: Terminal interrupts while waiting for Docker
+
+When holo can read the inherited signal settings, `holo docker logs` and `holo docker exec` SHALL wait for the Docker client to finish after SIGINT or SIGQUIT reaches the foreground process group. Holo SHALL return the client's exit code or 128 plus its terminating signal.
+
+If the calling shell ignores SIGINT or SIGQUIT, holo SHALL preserve that choice for each signal when starting the Docker client. If holo cannot determine the inherited settings, it SHALL leave both signals unchanged.
+
+#### Scenario: Stop following logs
+
+- **GIVEN** the Docker client handles SIGINT and exits successfully
+- **WHEN** the user presses Ctrl-C while following logs
+- **THEN** holo waits for the client's final output and exits with 0
+
+#### Scenario: Interrupt exec without a terminal
+
+- **GIVEN** the Docker client handles SIGQUIT and exits with 7
+- **WHEN** the foreground group receives SIGQUIT during `holo docker exec -T web -- date`
+- **THEN** holo waits and exits with 7

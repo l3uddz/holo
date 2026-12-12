@@ -8,6 +8,7 @@ use std::process::{Command, ExitCode, ExitStatus};
 
 use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
+use holo_sys::signals::ConditionalDefaults;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, trace};
 
@@ -38,7 +39,10 @@ pub(crate) fn run(
     for (name, value) in &env {
         trace!("  with {name}={}", holo_config::shown(name, value));
     }
-    let status = Command::new(&path).args(plugin_args).envs(env).status();
+    let status = {
+        let _signals = ConditionalDefaults::for_foreground_child()?;
+        Command::new(&path).args(plugin_args).envs(env).status()
+    };
     match status {
         Ok(status) => {
             debug!("`{program}` exited with {status}");

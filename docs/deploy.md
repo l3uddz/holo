@@ -74,6 +74,8 @@ starts nothing. It logs `configuration is valid` when every check passes. If
 Compose finds a problem, holo shows the Compose error message, so that you
 can fix it. It also warns about services that break holo's
 [conventions](services.md#conventions-that-holo-checks), and so does `up`.
+Both commands check and show bind mounts using the path on the host.
+For example, if Compose reports `/other/a$$b`, the warning shows `/other/a$b`.
 
 ## List services
 
@@ -115,6 +117,12 @@ directly by the name shown in `holo docker ps` (such as
   and stdout are terminals unless you pass `-T` (`--no-tty`). Use `-u`
   (`--user`) and `-w` (`--workdir`) to pick the user or folder inside the
   container. holo never logs the command arguments.
+
+If you press `Ctrl-C` or `Ctrl-\` during `logs` or `exec`, holo
+waits for the Docker client to finish and returns its exit code.
+If holo can't read the signal settings from `/proc/self/status`, it keeps
+the shell's settings for both signals. An interrupt can then end holo
+before the Docker client finishes.
 
 ## Turn a service on or off
 
@@ -427,6 +435,13 @@ branch in that folder.
   [What a stack holds](stacks.md#what-a-stack-holds).
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
+- If an enabled service's `compose.yml` links to a missing file, `up` and
+  `config` stop before running Compose. Restore the target to keep the service.
+  To remove the service, delete the link. If it was the last service and
+  the stack has no base `compose.yml`, `up` says `nothing starts` and leaves
+  the containers running. Run `holo docker down <stack>` to stop them.
+  Otherwise, run `holo docker up <stack>` to remove the service's containers.
+  holo skips a broken link for the optional `compose.local.yml`.
 - If `up` or `config` says `cannot check the services of stack folder`,
   holo cannot enter a folder in the stack to look for its `compose.yml`.
   Make that folder readable for holo, or move it out of the stack folder.

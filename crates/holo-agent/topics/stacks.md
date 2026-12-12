@@ -5,7 +5,8 @@ How to create, register, park and remove stacks, and how the infra stack works.
 ## What a stack holds
 
 - One folder per service, each with a `compose.yml`. holo skips hidden
-  folders and `lost+found`.
+  folders and `lost+found`. If an enabled service's `compose.yml` is a
+  broken link, `up` and `config` stop. Restore its target before deploying.
 - `.holo-stack`: an empty marker file. Keep it.
 - `compose.yml` in the stack folder: optional shared settings, loaded first.
   It must not set any field of `networks.default` other than its name.

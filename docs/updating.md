@@ -168,6 +168,10 @@ download URL.
 
 ## If something goes wrong
 
+- If another program replaces a plugin folder after holo lists the
+  installed plugins, holo leaves the replacement alone and reports the
+  plugin name. Check the repository with `holo plugin ls` before you run
+  `holo update` again.
 - If holo leaves a template file alone with an error, somebody edited the
   file by hand at an older version. Copy the changes that you want to keep
   to `compose.local.yml` next to it. Then run `holo update --force`.

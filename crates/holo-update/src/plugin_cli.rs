@@ -113,7 +113,7 @@ pub(crate) fn ls(json: bool) -> Result<()> {
         let entries: Vec<_> = plugins
             .into_iter()
             .map(|(name, state)| match state {
-                State::Installed(installed) => PluginEntry {
+                State::Installed(installed, _) => PluginEntry {
                     name,
                     state: "installed",
                     repo: Some(installed.repo),
@@ -141,7 +141,7 @@ pub(crate) fn ls(json: bool) -> Result<()> {
     let rows: Vec<Vec<String>> = plugins
         .into_iter()
         .map(|(name, state)| match state {
-            State::Installed(installed) => {
+            State::Installed(installed, _) => {
                 vec![name, installed.repo, installed.version.to_string()]
             }
             State::Broken(_) => vec![name, "broken".to_owned()],
@@ -197,7 +197,10 @@ mod tests {
         place(&dir, "backup", b"#!/bin/sh\n", &installed()).unwrap();
         assert_eq!(
             plugins::read(&dir, "backup").unwrap(),
-            Some(State::Installed(installed()))
+            Some(State::Installed(
+                installed(),
+                install::file_id(&dir.join("backup")).unwrap()
+            ))
         );
         let names: Vec<_> = fs::read_dir(&dir)
             .unwrap()
