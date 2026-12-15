@@ -48,6 +48,7 @@ mod target;
 mod template_check;
 mod template_folder;
 mod upgrade;
+mod upgrade_repo;
 pub mod view;
 
 use std::io::{self, Write as _};

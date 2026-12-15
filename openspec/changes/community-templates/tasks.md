@@ -50,8 +50,8 @@
 
 ## 9. Update files from repositories (`feat(update): update community template files`)
 
-- [ ] 9.1 Extend `upgrade.rs` with the decision table of design.md. Pass one release client to the plugin and template steps. Unit tests for each row of the table.
-- [ ] 9.2 End-to-end tests in `crates/holo/tests/update.rs`: each scenario of the delta spec `updates`, including the number of requests, `--check`, `--force`, a rate limit, a hand-off from a self-update, a new question with and without a default, a choice that is gone, a renamed question, a `variable` question that is set and one that is not, and a template that fails for one answer.
+- [x] 9.1 Extend `upgrade.rs` with the decision table of design.md. Pass one release client to the plugin and template steps. A test for each row of the table.
+- [x] 9.2 End-to-end tests in `crates/holo/tests/templates.rs`: each scenario of the delta spec `updates`, including the number of requests, `--check`, `--force`, a rate limit, a hand-off from a self-update, a new question with and without a default, a choice that is gone, a renamed question, a `variable` question that is set and one that is not, and a template that fails for one answer.
 
 ## 10. Docs (`docs(docker): describe community templates`)
 

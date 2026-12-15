@@ -237,7 +237,7 @@ impl Draft {
 
 /// Whether Compose gets a value for `variable` from holo's environment,
 /// `holo env` or the stack's `.env`.
-fn is_set(config: &Config, env_file: &HashMap<String, String>, variable: &str) -> bool {
+pub(crate) fn is_set(config: &Config, env_file: &HashMap<String, String>, variable: &str) -> bool {
     let filled = |value: &String| !value.is_empty();
     std::env::var(variable).is_ok_and(|value| filled(&value))
         || config.variable(variable).is_some()

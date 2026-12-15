@@ -99,6 +99,19 @@ impl<'a> Repos<'a> {
         }
     }
 
+    /// Whether GitHub's rate limit stops new requests.
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
+    /// The tag of the latest release, without its archive.
+    pub(crate) fn tag(&mut self, repo: &'a str) -> Result<&str> {
+        let release = cached(&mut self.releases, &mut self.rate_limited, repo, || {
+            self.client.latest(repo)
+        })?;
+        Ok(&release.tag)
+    }
+
     fn read(&mut self, repo: &'a str) -> Result<(Version, &Templates)> {
         let release = cached(&mut self.releases, &mut self.rate_limited, repo, || {
             self.client.latest(repo)
@@ -148,22 +161,30 @@ impl<'a> Repos<'a> {
     }
 
     fn find_in(&mut self, repo: &'a str, name: &str) -> Result<Option<RepoTemplate>> {
-        let (version, templates) = self
-            .read(repo)
-            .with_context(|| format!("cannot read templates from {repo}"))?;
-        let Some(template) = templates.get(name) else {
-            return Ok(None);
-        };
-        match template {
-            Ok(contents) => Ok(Some(RepoTemplate {
+        self.template(repo, name)
+            .with_context(|| format!("cannot read templates from {repo}"))?
+            .transpose()
+            .map_err(|err| anyhow!("template `{name}` from {repo} is invalid: {err:#}"))
+    }
+
+    /// The template `name` of `repo`, or the rule that it breaks. The outer
+    /// error is a failure to read the repository.
+    pub(crate) fn template(
+        &mut self,
+        repo: &'a str,
+        name: &str,
+    ) -> Result<Option<Result<RepoTemplate>>> {
+        let (version, templates) = self.read(repo)?;
+        Ok(templates.get(name).map(|template| match template {
+            Ok(contents) => Ok(RepoTemplate {
                 repo: repo.to_owned(),
                 name: name.to_owned(),
                 version,
                 metadata: contents.metadata.clone(),
                 compose: contents.compose.clone(),
-            })),
-            Err(err) => bail!("template `{name}` from {repo} is invalid: {err:#}"),
-        }
+            }),
+            Err(err) => Err(anyhow!("{err:#}")),
+        }))
     }
 }
 

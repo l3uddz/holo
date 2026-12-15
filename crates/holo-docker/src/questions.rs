@@ -176,6 +176,51 @@ impl Questions {
         Ok(responses)
     }
 
+    /// The answers for a file of `service` after an update, from its
+    /// `stored` ones. holo never guesses: it uses a default only for a new
+    /// question, and not while a stored answer has lost its question, which
+    /// can be a renamed one.
+    pub(crate) fn update(
+        &self,
+        service: &str,
+        stored: &BTreeMap<String, Answer>,
+    ) -> Result<Update> {
+        let is_question = |name: &String| {
+            self.0
+                .iter()
+                .any(|q| q.name == *name && q.kind != Kind::Variable)
+        };
+        let gone = stored.keys().find(|name| !is_question(name));
+        let mut update = Update::default();
+        for question in &self.0 {
+            let name = &question.name;
+            if !question.applies(&update.answers) {
+                continue;
+            }
+            if question.kind == Kind::Variable {
+                update.variables.push(name.clone());
+                continue;
+            }
+            let answer = if let Some(answer) = stored.get(name) {
+                question
+                    .validate_answer(answer)
+                    .with_context(|| format!("it no longer takes the answer to `{name}`"))?;
+                answer.clone()
+            } else {
+                if let Some(gone) = gone {
+                    bail!("it has the new question `{name}`, and no longer asks `{gone}`");
+                }
+                let default = question
+                    .default_for(service, None)?
+                    .with_context(|| format!("it has the new question `{name}`"))?;
+                update.defaults.push((name.clone(), default.clone()));
+                default
+            };
+            update.answers.0.push((name.clone(), answer));
+        }
+        Ok(update)
+    }
+
     /// Every combination of answers to the `choice` and `yes-no` questions,
     /// with the default or the example of each `text` question, and whether
     /// there are more than `limit`.
@@ -559,6 +604,16 @@ impl Serialize for Answers {
 pub(crate) struct Responses {
     pub(crate) answers: Answers,
     pub(crate) variables: BTreeMap<String, String>,
+}
+
+/// What [`Questions::update`] found.
+#[derive(Default)]
+pub(crate) struct Update {
+    pub(crate) answers: Answers,
+    /// The new questions, with the default that each got.
+    pub(crate) defaults: Vec<(String, Answer)>,
+    /// The variables of the `variable` questions that apply.
+    pub(crate) variables: Vec<String>,
 }
 
 pub(crate) struct Prompts<'a> {

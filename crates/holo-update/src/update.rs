@@ -73,7 +73,7 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
     let client = Client::new(config, version)?;
     let mut rows = vec![holo_step(&client, installed, check)?];
     let plugins_failed = update_plugins(&client, check, &mut rows)?;
-    let templates = update_templates(config, check, force);
+    let templates = update_templates(config, &client, check, force);
     let guidance = guidance::refresh(config, check);
     let failed = plugins_failed || templates.failed || guidance.failed;
     if check {
@@ -194,6 +194,9 @@ fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> +
             TemplateStatus::Updated => "updated".to_owned(),
             TemplateStatus::Edited => "edited".to_owned(),
             TemplateStatus::Unknown => "unknown template".to_owned(),
+            TemplateStatus::NotListed => "repository not listed".to_owned(),
+            TemplateStatus::InvalidTag(tag) => format!("invalid tag {tag}"),
+            TemplateStatus::NeedsAnswers => "needs answers".to_owned(),
             TemplateStatus::Failed => return vec![id, "failed".to_owned()],
         };
         match &service.current {

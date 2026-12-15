@@ -235,6 +235,14 @@ impl Inspected {
         serde_json::from_str(text.lines().nth(2)?.strip_prefix(ANSWERS)?).ok()
     }
 
+    /// Whether `contents` has the text that holo wrote to this file, also
+    /// when the file was edited since.
+    pub(crate) fn was_written_as(&self, contents: &str) -> bool {
+        contents
+            .split_once('\n')
+            .is_some_and(|(_, body)| sha256(body.as_bytes()) == self.header.sha256)
+    }
+
     /// Whether the file is `contents` apart from the header, which can name
     /// an older release.
     pub(crate) fn has_body_of(&self, contents: &str) -> bool {

@@ -1298,3 +1298,404 @@ fn check_needs_a_template_and_stops_at_256_combinations() {
     // Every answer gives the same file.
     assert_eq!(fx.sandbox.read("docker.log").lines().count(), 1);
 }
+
+// ---------------------------------------------------------------- update
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+impl Fixture {
+    /// A host with `media/plex` from release 1.4.0, for the LAN, and an
+    /// up-to-date holo.
+    fn to_update() -> Self {
+        let fx = with_plex();
+        fx.github.publish_holo(&format!("v{VERSION}"));
+        fx
+    }
+
+    /// Publishes release 1.5.0 of `plex` with a changed text.
+    fn publish_change(&self, manifest: &str) {
+        let compose = PLEX.replace("read_only:", "init: true\n    read_only:");
+        self.publish("v1.5.0", "plex", &compose, manifest);
+    }
+
+    /// The last row of `holo update --check`, which must exit with `code`
+    /// and change nothing, and its stderr.
+    fn check_row(&self, code: i32) -> (String, String) {
+        let before = self.compose("media/plex");
+        let output = self
+            .holo()
+            .args(["update", "--check"])
+            .assert()
+            .code(code)
+            .get_output()
+            .clone();
+        assert_eq!(self.compose("media/plex"), before);
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let row = stdout.lines().last().unwrap();
+        (
+            row.split_whitespace().collect::<Vec<_>>().join(" "),
+            String::from_utf8(output.stderr).unwrap(),
+        )
+    }
+
+    /// Runs `holo update` with `args`, which must fail and change nothing.
+    fn update_keeps_the_file(&self, args: &[&str], code: i32) -> String {
+        let before = self.compose("media/plex");
+        let assert = self.holo().arg("update").args(args).assert().code(code);
+        assert_eq!(self.compose("media/plex"), before);
+        assert!(!self.docker_log().exists(), "holo ran docker");
+        String::from_utf8(assert.get_output().stderr.clone()).unwrap()
+    }
+
+    /// The requests for the files of template releases.
+    fn template_downloads(&self) -> usize {
+        let paths = self.github.api.paths();
+        paths
+            .iter()
+            .filter(|path| path.ends_with("/holo-templates.tar.gz"))
+            .count()
+    }
+}
+
+#[test]
+fn update_rewrites_a_file_whose_template_changed() {
+    let fx = Fixture::to_update();
+    fx.sandbox
+        .write("stacks/media/plex/compose.local.yml", "services: {}\n");
+    fx.publish_change(PLEX_TOML);
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 -> 1.5.0");
+    let stderr = fx.ok(&["update"]);
+    assert_has(
+        &stderr,
+        &[
+            "updated the plex template of media/plex from 1.4.0 to 1.5.0",
+            "media/plex needs MEDIA_DIR: run `holo env set MEDIA_DIR`",
+            "holo docker up media",
+        ],
+    );
+    assert_lacks(&stderr, &["new questions"]);
+    let compose = fx.compose("media/plex");
+    assert!(is_unedited(&compose));
+    assert_has(
+        &compose,
+        &["version=1.5.0", "init: true", "pms-docker:plexpass"],
+    );
+    assert_eq!(
+        fx.sandbox.read("stacks/media/plex/compose.local.yml"),
+        "services: {}\n"
+    );
+    assert!(!fx.docker_log().exists(), "holo ran docker");
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.5.0 up to date");
+}
+
+#[test]
+fn update_leaves_a_file_whose_template_did_not_change() {
+    let fx = Fixture::to_update();
+    let downloads = fx.template_downloads();
+    // The same release, an older one, then a newer one with the same text.
+    for (tag, more) in [("v1.4.0", 0), ("v1.3.0", 0), ("v1.5.0", 1)] {
+        fx.publish(tag, "plex", PLEX, PLEX_TOML);
+        let stderr = fx.update_keeps_the_file(&[], 0);
+        assert_has(&stderr, &["media/plex: plex 1.4.0 is up to date"]);
+        assert_lacks(&stderr, &["holo docker up"]);
+        assert_eq!(fx.template_downloads(), downloads + more, "{tag}");
+    }
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 up to date");
+    // An edited file counts as older only when the template changed.
+    let edited = format!("{}# mine\n", fx.compose("media/plex"));
+    fx.sandbox.write("stacks/media/plex/compose.yml", &edited);
+    fx.update_keeps_the_file(&[], 0);
+}
+
+#[test]
+fn an_edited_file_from_a_repository_needs_force() {
+    let fx = Fixture::to_update();
+    fx.publish_change(PLEX_TOML);
+    let edited = format!("{}# mine\n", fx.compose("media/plex"));
+    fx.sandbox.write("stacks/media/plex/compose.yml", &edited);
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 edited");
+    let stderr = fx.update_keeps_the_file(&[], 1);
+    assert_has(&stderr, &["changed by hand", "holo update --force"]);
+    fx.ok(&["update", "--force"]);
+    let compose = fx.compose("media/plex");
+    assert!(is_unedited(&compose));
+    assert_has(&compose, &["version=1.5.0", "pms-docker:plexpass"]);
+    assert_lacks(&compose, &["# mine"]);
+}
+
+#[test]
+fn damaged_answers_need_configure_also_with_force() {
+    let fx = Fixture::to_update();
+    let damaged = fx
+        .compose("media/plex")
+        .replace("# holo-answers: {", "# holo-answers: ");
+    fx.sandbox.write("stacks/media/plex/compose.yml", &damaged);
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 up to date");
+    fx.publish_change(PLEX_TOML);
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 edited");
+    for args in [&[][..], &["--force"]] {
+        let stderr = fx.update_keeps_the_file(args, 1);
+        assert_has(&stderr, &["holo docker configure --force media/plex"]);
+    }
+}
+
+#[test]
+fn a_new_question_gets_its_default_and_a_note() {
+    let fx = Fixture::to_update();
+    let gpu = "\n[[questions]]\nname = 'gpu'\nask = 'GPU?'\ntype = 'yes-no'\n";
+    fx.publish(
+        "v1.5.0",
+        "plex",
+        PLEX,
+        &format!("{PLEX_TOML}{gpu}default = false\n"),
+    );
+    // The Compose part stays the same, but the answers change.
+    assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 -> 1.5.0");
+    let stderr = fx.ok(&["update"]);
+    assert_has(
+        &stderr,
+        &[
+            "gpu: using its default, false",
+            "holo docker configure media/plex",
+        ],
+    );
+    assert_eq!(
+        answers(&fx.compose("media/plex")),
+        r#"# holo-answers: {"image":"plexpass","expose":"lan","media_read_only":true,"gpu":false}"#
+    );
+}
+
+#[test]
+fn an_update_that_needs_an_answer_never_guesses() {
+    let gpu = "\n[[questions]]\nname = 'gpu'\nask = 'GPU?'\ntype = 'yes-no'\n";
+    for (manifest, name) in [
+        // A choice that is gone.
+        (
+            PLEX_TOML.replace(r#"value = "plexpass""#, r#"value = "public""#),
+            "image",
+        ),
+        // A new question without a default.
+        (format!("{PLEX_TOML}{gpu}"), "gpu"),
+        // A renamed question, whose default could undo the choice.
+        (
+            PLEX_TOML.replace(r#"name = "image""#, r#"name = "edition""#),
+            "edition",
+        ),
+    ] {
+        let fx = Fixture::to_update();
+        fx.publish_change(&manifest);
+        assert_eq!(fx.check_row(0).0, "media/plex plex 1.4.0 needs answers");
+        for args in [&[][..], &["--force"]] {
+            let stderr = fx.update_keeps_the_file(args, 1);
+            assert_has(
+                &stderr,
+                &[&format!("`{name}`"), "holo docker configure media/plex"],
+            );
+        }
+    }
+}
+
+#[test]
+fn answers_to_questions_that_are_gone_are_dropped() {
+    let fx = Fixture::to_update();
+    let manifest = "description = 'Plex'\n\n[[questions]]\nname = 'expose'\nask = 'How?'\ntype = 'choice'\nchoices = [{ value = 'lan' }, { value = 'caddy' }]\n";
+    let compose = "services:\n  [[ name ]]:\n    image: [[ expose ]]\n";
+    fx.publish("v1.5.0", "plex", compose, manifest);
+    fx.ok(&["update"]);
+    assert_eq!(
+        answers(&fx.compose("media/plex")),
+        r#"# holo-answers: {"expose":"lan"}"#
+    );
+}
+
+#[test]
+fn a_template_that_holo_cannot_use_leaves_the_file_with_a_warning() {
+    let controller = format!("{PLEX}# holo.ingress.controller\n");
+    for (compose, template, expected) in [
+        (PLEX.replace("[[ image ]]", "[[ imge ]]"), "plex", "line 4"),
+        (
+            controller,
+            "plex",
+            "only built-in templates can be ingress controllers",
+        ),
+        (
+            PLEX.to_owned(),
+            "other",
+            "no longer has the template `plex`",
+        ),
+    ] {
+        let fx = Fixture::to_update();
+        fx.publish("v2.0.0", template, &compose, PLEX_TOML);
+        let (row, _) = fx.check_row(0);
+        assert_eq!(row, "media/plex plex 1.4.0 unknown template");
+        let stderr = fx.update_keeps_the_file(&["--force"], 0);
+        assert_has(&stderr, &["! ", "`plex`", DEFAULT_REPO, expected]);
+    }
+    let fx = Fixture::to_update();
+    fx.publish("nightly", "plex", PLEX, PLEX_TOML);
+    let (row, _) = fx.check_row(0);
+    assert_eq!(row, "media/plex plex 1.4.0 invalid tag nightly");
+    fx.update_keeps_the_file(&[], 0);
+}
+
+#[test]
+fn update_asks_only_listed_repositories_that_a_file_records() {
+    let fx = Fixture::to_update();
+    fx.publish_change(PLEX_TOML);
+    let before = fx.compose("media/plex");
+    let requests = fx.github.api.paths().len();
+    fx.holo()
+        .arg("update")
+        .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPOS)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "holo config set template_repos example/first,example/second,l3uddz/holo-templates",
+        ));
+    assert_eq!(fx.compose("media/plex"), before);
+    let output = fx
+        .holo()
+        .args(["update", "--check"])
+        .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPOS)
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .ends_with("  repository not listed\n")
+    );
+    assert_eq!(
+        fx.github.api.paths()[requests..],
+        ["/repos/l3uddz/holo/releases/latest"; 2]
+    );
+    // The case of the name does not matter, and the new header has the
+    // spelling of the list.
+    let repo = "L3uddz/Holo-Templates";
+    let compose = format!("{PLEX}# changed\n");
+    fx.publish_to(repo, "v1.5.0", "plex", &compose, PLEX_TOML);
+    fx.holo()
+        .arg("update")
+        .env("HOLO_TEMPLATE_REPOS", repo)
+        .assert()
+        .success();
+    assert_has(&fx.compose("media/plex"), &["repo=L3uddz/Holo-Templates "]);
+}
+
+/// What the new binary does after holo replaced itself.
+#[test]
+fn a_resumed_update_rewrites_files_from_repositories() {
+    let fx = Fixture::to_update();
+    fx.publish_change(PLEX_TOML);
+    fx.holo()
+        .arg("update")
+        .env("HOLO_UPDATE_HANDOFF", VERSION)
+        .env("MEDIA_DIR", "/srv/media")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("of media/plex from 1.4.0 to 1.5.0"))
+        // The variable is set.
+        .stderr(predicate::str::contains("needs MEDIA_DIR").not());
+}
+
+#[test]
+fn one_repository_is_read_once_for_all_its_files() {
+    let fx = Fixture::to_update();
+    fx.ok(&[
+        "docker",
+        "new",
+        "media/kids",
+        "--template",
+        "plex",
+        "--set",
+        "expose=lan",
+    ]);
+    fx.publish_change(PLEX_TOML);
+    let requests = fx.github.api.paths().len();
+    let stderr = fx.ok(&["update"]);
+    assert_has(
+        &stderr,
+        &["of media/kids from 1.4.0", "of media/plex from 1.4.0"],
+    );
+    // holo's release, and the release of the repository with its two files.
+    assert_eq!(fx.github.api.paths().len(), requests + 4);
+}
+
+/// Runs `holo update --check` on `infra/caddy`, `media/first`,
+/// `media/plex` and `media/second`, while the API answers `status` for the
+/// repository of `media/first`. Returns the status of each, the errors, and
+/// the number of requests.
+fn check_with_a_failed_repository(status: u16) -> (Vec<String>, Vec<String>, usize) {
+    let fx = Fixture::to_update();
+    fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    for (repo, target) in [
+        (TEMPLATE_REPO_FIRST, "media/first"),
+        (TEMPLATE_REPO_SECOND, "media/second"),
+    ] {
+        fx.publish_to(repo, "v1.0.0", "notes", NOTES, NOTES_TOML);
+        fx.holo()
+            .args(["docker", "new", target, "--template", "notes"])
+            .env("HOLO_TEMPLATE_REPOS", repo)
+            .assert()
+            .success();
+    }
+    fx.github.latest(TEMPLATE_REPO_FIRST, Reply::status(status));
+    let requests = fx.github.api.paths().len();
+    let output = fx
+        .holo()
+        .args(["update", "--check"])
+        .env(
+            "HOLO_TEMPLATE_REPOS",
+            format!("{DEFAULT_REPO},{TEMPLATE_REPOS}"),
+        )
+        .assert()
+        .code(1)
+        .get_output()
+        .clone();
+    let rows = String::from_utf8(output.stdout).unwrap();
+    let rows = rows.lines().skip(1).map(|row| {
+        let words: Vec<_> = row.split_whitespace().collect();
+        format!("{} {}", words[0], words.last().unwrap())
+    });
+    let errors = String::from_utf8(output.stderr).unwrap();
+    let errors = errors.lines().filter(|line| line.starts_with('✗'));
+    (
+        rows.collect(),
+        errors.map(str::to_owned).collect(),
+        fx.github.api.paths().len() - requests,
+    )
+}
+
+#[test]
+fn a_failed_repository_fails_only_its_own_files() {
+    let (rows, errors, requests) = check_with_a_failed_repository(404);
+    assert_eq!(
+        rows,
+        [
+            "infra/caddy date",
+            "media/first failed",
+            "media/plex date",
+            "media/second date"
+        ]
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_has(&errors[0], &[TEMPLATE_REPO_FIRST, "GitHub answered 404"]);
+    // One for holo and one for each repository.
+    assert_eq!(requests, 4);
+}
+
+#[test]
+fn a_rate_limit_fails_the_other_repositories_without_requests() {
+    let (rows, errors, requests) = check_with_a_failed_repository(429);
+    assert_eq!(
+        rows,
+        [
+            "infra/caddy date",
+            "media/first failed",
+            "media/plex failed",
+            "media/second failed"
+        ]
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert_has(&errors[0], &["rate limit is reached"]);
+    assert_eq!(requests, 2);
+}
