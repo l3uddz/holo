@@ -44,7 +44,8 @@ The stacks view has a header, three panes, and a footer:
     service that sets Dockflare's own labels, such as the Dockflare UI,
     shows the kind `tunnel`. See [Routes](routes.md).
   - TEMPLATE: for a managed template file, the template and its version.
-    `→ v6` means that `holo update` has a newer version. `edited` means
+    `→ v6` means that `holo update` has a newer version. holo does not
+    show this for a community template. `edited` means
     that somebody edited the file by hand. See
     [Managed template files](services.md#managed-template-files).
 - The Output pane shows the output of the last command that ran in it.

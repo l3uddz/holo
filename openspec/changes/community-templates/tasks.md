@@ -55,8 +55,8 @@
 
 ## 10. Docs (`docs(docker): describe community templates`)
 
-- [ ] 10.1 Add `docs/templates.md`: find a template, create a service, answer its questions, change the answers, override it, update it, add a repository and what that trust means, write and publish a template, and what to do if something goes wrong. Say to authors: text answers go between double quotes, secrets are `variable` questions, `[[` in other uses needs `raw`, a new helper service needs a major release, run `holo docker templates check` in CI, and controllers belong in holo. Add it to `docs/README.md` and `docs/SUMMARY.md`, with the new terms.
-- [ ] 10.2 Update `docs/services.md`, `docs/updating.md`, the README roadmap, the agent topics that name templates, and the layout and rules in `AGENTS.md`.
+- [x] 10.1 Add `docs/templates.md`: find a template, create a service, answer its questions, change the answers, override it, update it, add a repository and what that trust means, write and publish a template, and what to do if something goes wrong. Say to authors: text answers go between double quotes, secrets are `variable` questions, `[[` in other uses needs `raw`, a new helper service needs a major release, run `holo docker templates check` in CI, and controllers belong in holo. Add it to `docs/README.md` and `docs/SUMMARY.md`, with the new terms.
+- [x] 10.2 Update `docs/services.md`, `docs/updating.md`, the README roadmap, the agent topics that name templates, and the layout and rules in `AGENTS.md`.
 
 ## 11. Finish
 

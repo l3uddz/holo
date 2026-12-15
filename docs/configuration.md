@@ -65,7 +65,8 @@ The `autoheal_label` cannot start with `holo.` because holo reserves that
 prefix for its own labels.
 
 Set `template_repos` to a comma-separated list of GitHub repository names
-in `owner/name` form, with no spaces. Setting the key replaces the whole
+in `owner/name` form, with no spaces. See
+[Community templates](templates.md#add-a-repository). Setting the key replaces the whole
 list, so include the repositories you want to keep. Only list repositories
 you trust to provide Compose files that you deploy on this host.
 

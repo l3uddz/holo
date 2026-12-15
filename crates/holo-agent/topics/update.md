@@ -13,6 +13,11 @@ with holo's guidance block (`guidance <version>`), ending in:
 - `-> <version>`: `holo update` installs or rewrites it.
 - `edited`: a template file at an older version that someone edited by
   hand. `holo update` leaves it alone.
+- `needs answers`: the new release of a community template needs an answer.
+  Run `holo docker configure <service> --set <question>=<answer>` with the
+  answer of the user.
+- `repository not listed`: the repository of the file is not in the
+  preference `template_repos`. holo does not update the file. Tell the user.
 - `failed`, `broken`, `invalid tag` or `unknown template`: report it to the
   user.
 
@@ -48,6 +53,9 @@ Update only when the user asks.
 - For an `edited` file: copy the changes you want to keep into
   `compose.local.yml`, then run `holo update --force` when the user agrees.
   `--force` replaces every edited template file.
+- A file from a community template also records its repository and the answers
+  of the user. An update keeps the answers. It can add access, such as a port
+  or a host folder, so show the user the change before `holo docker up`.
 
 ## Plugins
 

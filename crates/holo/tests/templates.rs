@@ -46,7 +46,7 @@ done
 [ -n "$file" ] || exit 0
 [ "$(ls -A "$(dirname "$file")")" = compose.yml ] || { echo "not alone" >&2; exit 1; }
 if grep -q '# refuse' "$file"; then
-  echo "validating $file: services.web additional properties 'imge' not allowed" >&2
+  echo "validating $file: services.web additional properties 'picture' not allowed" >&2
   exit 1
 fi
 awk '
@@ -873,7 +873,7 @@ fn a_template_that_breaks_a_rule_creates_nothing() {
         (
             format!("{service}# refuse\n"),
             NOTES_TOML,
-            "validating compose.yml: services.web additional properties 'imge' not allowed",
+            "validating compose.yml: services.web additional properties 'picture' not allowed",
         ),
         (
             "services:\n  database:\n    image: x\n".to_owned(),
@@ -1264,7 +1264,7 @@ fn check_names_the_answers_of_each_problem_once() {
         &["✗", "\"half\"", "missing compose.yml"][..],
         &["✗", "\"plex\"", "image=latest, expose=caddy", "line 11"],
         &["✗", "\"traefik\"", "only built-in templates"],
-        &["✗", "\"video\"", "with gpu=true: ", "'imge' not allowed"],
+        &["✗", "\"video\"", "with gpu=true: ", "'picture' not allowed"],
         &["✓ template web is valid"],
     ]) {
         assert_has(line, expected);
@@ -1512,7 +1512,11 @@ fn answers_to_questions_that_are_gone_are_dropped() {
 fn a_template_that_holo_cannot_use_leaves_the_file_with_a_warning() {
     let controller = format!("{PLEX}# holo.ingress.controller\n");
     for (compose, template, expected) in [
-        (PLEX.replace("[[ image ]]", "[[ imge ]]"), "plex", "line 4"),
+        (
+            PLEX.replace("[[ image ]]", "[[ picture ]]"),
+            "plex",
+            "line 4",
+        ),
         (
             controller,
             "plex",

@@ -38,7 +38,7 @@ one host only, use a [local override](#local-overrides).
 A service name must be a lowercase DNS label: lowercase letters, digits,
 and `-`, 2 to 55 characters. It must start and end with a letter or digit,
 so `<name>.internal` is a valid hostname that Docker accepts. A service
-from a template has at most 50 characters, because its helper names, such
+from a built-in template has at most 50 characters, because its helper names, such
 as `<name>-socket-proxy`, must stay valid hostnames too. holo refuses the names `core` and
 `app`, because older holo versions used folders with those names. holo never
 overwrites a service that already exists. A template service also defines
@@ -85,6 +85,11 @@ These three are infra templates. Each creates a service for the whole host,
 which goes to the [infra stack](stacks.md#the-infra-stack). A template takes
 no `--public`, `--private`, or `--direct`. The same name rules apply.
 
+### Use a community template
+
+`--template` also takes the name of a community template. `holo docker
+templates` lists them. See [Community templates](templates.md).
+
 ## Conventions that holo checks
 
 `holo docker config` and `holo docker up` warn when a service breaks one of
@@ -106,8 +111,8 @@ labels:
   holo.check.user: "false"
 ```
 
-holo does not check the services of a managed template file, because holo
-writes them.
+holo does not check the services of its built-in templates, because holo
+writes them. It checks the services of community templates.
 
 ## Local overrides
 
@@ -217,6 +222,11 @@ rewrites the file. See [Updating holo](updating.md).
   that file.
 - If you remove the first line, the file is no longer managed, and
   `holo update` leaves it alone.
+
+The first line of a file from a [community template](templates.md) also
+records the repository, and its version is a release, such as `1.4.0`. The
+third line holds your answers to the questions of the template. To change
+them, run `holo docker configure <service>`.
 
 A service that an older holo created with `--template` has no first line of
 this kind. To make it managed, see

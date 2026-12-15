@@ -1338,7 +1338,7 @@ fn compose_reads_a_repository_template_for_each_answer() {
             ("media/template.toml", MEDIA_TOML.as_bytes()),
             (
                 "wrong/compose.yml",
-                b"services:\n  [[ name ]]:\n    imge: x\n",
+                b"services:\n  [[ name ]]:\n    picture: x\n",
             ),
             ("wrong/template.toml", b"description = 'Wrong'\n"),
         ],
@@ -1371,7 +1371,7 @@ fn compose_reads_a_repository_template_for_each_answer() {
 
     let stderr = fx.fails(&["docker", "new", "apps/wrong", "--template", "wrong"]);
     expect_line(&stderr, "compose.yml: services.wrong");
-    expect_line(&stderr, "imge");
+    expect_line(&stderr, "picture");
     assert!(!fx.sandbox.path("stacks/apps/wrong").exists());
 }
 

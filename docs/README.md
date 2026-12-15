@@ -15,6 +15,7 @@ that you have.
 | [Stacks](stacks.md) | Create, register, enable, and disable stacks, use the infra stack, share a host, and adopt a stack that you already have |
 | [Deploying stacks](deploy.md) | Start, stop, check and list stacks, and learn what `holo docker up` does |
 | [Services](services.md) | Add a service, change it on one host, and keep template files up to date |
+| [Community templates](templates.md) | Create a service from a community template, change its answers, add a repository, and publish your own templates |
 | [Networks](networks.md) | Understand per-stack network isolation and connect services across stacks with `holo.networks` |
 | [Routes](routes.md) | Make a service reachable from the internet through the tunnel or through Caddy |
 | [Dockflare](dockflare.md) | Set up the tunnel, reach its UI, and keep that UI safe |
@@ -45,12 +46,17 @@ These words have one meaning on every page.
 - Infra stack: the stack named `infra`. It holds the services that serve
   every stack on the host: Dockflare, Caddy and autoheal. See
   [Stacks](stacks.md#the-infra-stack).
-- Template: a built-in starting point for a service. `--image` uses
-  the general template of holo. `--template dockflare`, `caddy`, and `autoheal`
-  use a built-in template for that service.
-- Managed template file: a `compose.yml` that holo created from a built-in
-  template. Its first line starts with `# holo-template:`. `holo update`
-  rewrites it when the template changes.
+- Template: a starting point for a service. `--image` uses the general
+  template of holo. `--template dockflare`, `caddy`, and `autoheal` use a
+  built-in template for that service.
+- Community template: a template from a GitHub repository in your list
+  `template_repos`. `--template` uses it by its name. See
+  [Community templates](templates.md).
+- Question: something that a community template asks you, such as which
+  image to use. holo keeps your answers in the managed template file.
+- Managed template file: a `compose.yml` that `--template` created. Its first
+  line starts with `# holo-template:`. `holo update` rewrites it when the
+  template changes.
 - Local override: the file `compose.local.yml` next to the `compose.yml` of
   a service. It changes the service on this host only. holo never
   rewrites it.
