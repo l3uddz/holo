@@ -25,9 +25,9 @@
 
 ## 5. Questions and text of a template (`feat(docker): add template questions`)
 
-- [ ] 5.1 Add `crates/holo-docker/src/questions.rs`: the rules of `template.toml`, `when`, defaults, `--set`, and the prompts with input, output and terminal as arguments. Unit tests for each rule and scenario of the delta spec, such as a numeric choice value that wins over a number, an invalid answer, and the end of the input.
-- [ ] 5.2 Add `crates/holo-docker/src/render.rs` with `minijinja`: the tag rule, `true` and `false`, the limits. Unit tests: both branches, `${#LIST}` and `{# text #}` unchanged, the forbidden label from an answer, a missing name, an answer that holds `[[ name ]]`, `{{upstreams 32400}}`, `raw`, CRLF, each forbidden tag, text beside a tag, and a result over 1 MiB. Check `mise run deny`.
-- [ ] 5.3 Add `questions` to `holo docker templates --json`.
+- [x] 5.1 Add `crates/holo-docker/src/questions.rs`: the rules of `template.toml`, `when`, defaults, `--set`, and the prompts with input, output and terminal as arguments. Unit tests for each rule and scenario of the delta spec, such as a numeric choice value that wins over a number, an invalid answer, and the end of the input.
+- [x] 5.2 Add `crates/holo-docker/src/render.rs` with `minijinja`: the tag rule, `true` and `false`, the limits. Unit tests: both branches, `${#LIST}` and `{# text #}` unchanged, the forbidden label from an answer, a missing name, an answer that holds `[[ name ]]`, `{{upstreams 32400}}`, `raw`, CRLF, each forbidden tag, text beside a tag, and a result over 1 MiB. Check `mise run deny`.
+- [x] 5.3 Add `questions` to `holo docker templates --json`.
 
 ## 6. Create a service from a repository (`feat(docker): create services from community templates`)
 

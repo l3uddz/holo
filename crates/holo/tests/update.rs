@@ -2196,7 +2196,7 @@ fn docker_templates_orders_repositories_and_qualifies_shadowed_names() {
         rows[3],
         serde_json::json!({
             "template": "plex", "source": TEMPLATE_REPO_FIRST,
-            "version": "1.4.0", "description": "Example app",
+            "version": "1.4.0", "description": "Example app", "questions": [],
         })
     );
     assert_eq!(
@@ -2303,4 +2303,80 @@ fn docker_templates_rejects_a_bad_tag_or_checksum() {
             if tag == "latest" { 1 } else { 3 }
         );
     }
+}
+
+#[test]
+fn docker_templates_json_describes_questions_and_excludes_bad_syntax() {
+    let fx = Fixture::new();
+    let metadata = br#"
+description = "Media app"
+
+[[questions]]
+name = "expose"
+ask = "How should the app be reached?"
+type = "choice"
+choices = [{ value = "lan", label = "LAN" }, { value = "caddy" }]
+
+[[questions]]
+name = "hostname"
+ask = "Which hostname?"
+type = "text"
+example = "example.com"
+when = { expose = "caddy" }
+
+[[questions]]
+name = "gpu"
+ask = "Enable the GPU?"
+type = "yes-no"
+default = false
+
+[[questions]]
+name = "APP_CLAIM"
+ask = "Enter the claim"
+type = "variable"
+secret = true
+"#;
+    fx.github.publish_templates(
+        TEMPLATE_REPO_FIRST,
+        "v1.4.0",
+        &[
+            ("media/compose.yml", b"services:\n  [[ name ]]: {}\n"),
+            ("media/template.toml", metadata),
+            (
+                "bad/compose.yml",
+                b"[% for port in ports %]\n[% endfor %]\n",
+            ),
+            ("bad/template.toml", TEMPLATE_TOML),
+        ],
+        Sums::Good,
+    );
+    let result = templates_command(&fx)
+        .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPO_FIRST)
+        .arg("--json")
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("template \"bad\"").and(predicate::str::contains("line 1")),
+        );
+    let rows = template_list(&result.get_output().stdout);
+    assert_eq!(
+        template_names(&rows),
+        ["dockflare", "caddy", "autoheal", "media"]
+    );
+    assert_eq!(rows[0]["questions"], serde_json::json!([]));
+    assert_eq!(
+        rows[3]["questions"],
+        serde_json::json!([
+            {
+                "name": "expose", "ask": "How should the app be reached?", "type": "choice",
+                "choices": [{"value": "lan", "label": "LAN"}, {"value": "caddy"}]
+            },
+            {
+                "name": "hostname", "ask": "Which hostname?", "type": "text",
+                "example": "example.com", "when": {"expose": "caddy"}
+            },
+            {"name": "gpu", "ask": "Enable the GPU?", "type": "yes-no", "default": false},
+            {"name": "APP_CLAIM", "ask": "Enter the claim", "type": "variable", "secret": true}
+        ])
+    );
 }

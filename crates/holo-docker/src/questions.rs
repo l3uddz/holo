@@ -1,0 +1,1107 @@
+//! Template metadata, validation and collection of answers.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{self, BufRead, Write};
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_log::note;
+use serde::ser::SerializeMap as _;
+use serde::{Deserialize, Serialize, Serializer};
+use tracing::warn;
+
+#[derive(Clone, Debug)]
+pub(crate) struct Metadata {
+    pub(crate) description: String,
+    pub(crate) questions: Questions,
+}
+
+impl Metadata {
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Manifest {
+            description: String,
+            #[serde(default)]
+            questions: Vec<toml::Table>,
+        }
+
+        let manifest: Manifest = toml::from_str(text).map_err(|error| metadata_error(&error))?;
+        check_line(&manifest.description, 1, 100, "description")?;
+        let questions = Questions::parse(manifest.questions)?;
+        Ok(Self {
+            description: manifest.description,
+            questions,
+        })
+    }
+}
+
+fn metadata_error(error: &toml::de::Error) -> anyhow::Error {
+    anyhow!(
+        "invalid template.toml: {}; a newer holo may know more keys or types",
+        error.message()
+    )
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+#[serde(transparent)]
+pub(crate) struct Questions(Vec<Question>);
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Question {
+    name: String,
+    ask: String,
+    #[serde(rename = "type")]
+    kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<Answer>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    when: Option<BTreeMap<String, Answer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    choices: Option<Vec<Choice>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    example: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    secret: Option<bool>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum Kind {
+    Text,
+    Choice,
+    YesNo,
+    Variable,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Choice {
+    value: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub(crate) enum Answer {
+    Text(String),
+    Bool(bool),
+}
+
+impl fmt::Display for Answer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Text(text) => f.write_str(text),
+            Self::Bool(value) => value.fmt(f),
+        }
+    }
+}
+
+impl Questions {
+    fn parse(tables: Vec<toml::Table>) -> Result<Self> {
+        ensure!(
+            tables.len() <= 20,
+            "a template can ask at most 20 questions"
+        );
+        let mut questions: Vec<Question> = Vec::with_capacity(tables.len());
+        for (index, table) in tables.into_iter().enumerate() {
+            let label = table.get("name").and_then(toml::Value::as_str).map_or_else(
+                || format!("question {}", index + 1),
+                |name| format!("question {name:?}"),
+            );
+            let question: Question = table
+                .try_into()
+                .map_err(|error| metadata_error(&error))
+                .with_context(|| label.clone())?;
+            ensure!(
+                !questions
+                    .iter()
+                    .any(|earlier| earlier.name == question.name),
+                "duplicate {label}"
+            );
+            question.validate(&questions).with_context(|| label)?;
+            questions.push(question);
+        }
+        Ok(Self(questions))
+    }
+
+    /// Resolve answers in question order. Variable values stay separate from
+    /// the answers used to render or record the file.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "group 6 collects answers for docker new")
+    )]
+    pub(crate) fn ask(
+        &self,
+        service: &str,
+        cli: &[String],
+        stored: &BTreeMap<String, Answer>,
+        variable_is_set: impl Fn(&str) -> bool,
+        prompts: &mut Prompts<'_>,
+    ) -> Result<Responses> {
+        let mut provided = self.parse_set(cli)?;
+        let mut responses = Responses::default();
+        let mut missing = Vec::new();
+        for question in &self.0 {
+            let name = &question.name;
+            let supplied = provided.remove(name.as_str());
+            if !question.applies(&responses.answers) {
+                ensure!(
+                    supplied.is_none(),
+                    "--set cannot answer `{name}` because its condition is false"
+                );
+            } else if question.kind == Kind::Variable {
+                if let Some(value) = prompts.variable(question, &variable_is_set)? {
+                    responses.variables.insert(name.clone(), value);
+                }
+            } else {
+                let answer = match supplied {
+                    Some(answer) => Some(answer),
+                    None => prompts
+                        .answer(question, question.default_for(service, stored.get(name))?)?,
+                };
+                match answer {
+                    Some(answer) => responses.answers.0.push((name.clone(), answer)),
+                    None => missing.push(question.set_hint()),
+                }
+            }
+        }
+        ensure!(
+            missing.is_empty(),
+            "answer the required questions with {}",
+            missing.join(", ")
+        );
+        Ok(responses)
+    }
+
+    fn parse_set(&self, cli: &[String]) -> Result<BTreeMap<&str, Answer>> {
+        let mut answers = BTreeMap::new();
+        for arg in cli {
+            let (name, text) = arg.split_once('=').with_context(|| self.set_help())?;
+            let question = self
+                .0
+                .iter()
+                .find(|q| q.name == name)
+                .with_context(|| self.set_help())?;
+            ensure!(
+                question.kind != Kind::Variable,
+                "set `{name}` with `holo env set {name}`"
+            );
+            ensure!(
+                !answers.contains_key(name),
+                "--set answers `{name}` more than once"
+            );
+            let answer = question
+                .parse_answer(text, false)
+                .with_context(|| format!("invalid --set answer for `{name}`"))?;
+            answers.insert(question.name.as_str(), answer);
+        }
+        Ok(answers)
+    }
+
+    fn set_help(&self) -> String {
+        let names = self
+            .0
+            .iter()
+            .map(|q| q.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.is_empty() {
+            return "this template has no questions".to_owned();
+        }
+        format!("use --set <question>=<answer> with a question from this template: {names}")
+    }
+}
+
+impl Question {
+    fn validate(&self, earlier: &[Self]) -> Result<()> {
+        let valid_name = if self.kind == Kind::Variable {
+            holo_config::is_variable_name(&self.name)
+        } else {
+            is_answer_name(&self.name)
+        };
+        ensure!(valid_name, "invalid question name");
+        check_line(&self.ask, 1, 200, "ask")?;
+        self.validate_keys()?;
+        if let Some(default) = &self.default {
+            self.validate_answer(default).context("invalid default")?;
+        }
+        if let Some(example) = &self.example {
+            self.validate_text(example).context("invalid example")?;
+        }
+        self.validate_when(earlier)
+    }
+
+    fn validate_keys(&self) -> Result<()> {
+        for (present, allowed, field) in [
+            (self.choices.is_some(), Kind::Choice, "choices"),
+            (self.example.is_some(), Kind::Text, "example"),
+            (self.secret.is_some(), Kind::Variable, "secret"),
+        ] {
+            ensure!(
+                !present || self.kind == allowed,
+                "this question type does not take `{field}`"
+            );
+        }
+        match self.kind {
+            Kind::Choice => self.validate_choices(),
+            Kind::Text => {
+                ensure!(
+                    self.default.is_some() || self.example.is_some(),
+                    "a text question needs a default or an example"
+                );
+                Ok(())
+            }
+            Kind::Variable => {
+                ensure!(
+                    self.default.is_none(),
+                    "a variable question does not take a default"
+                );
+                Ok(())
+            }
+            Kind::YesNo => Ok(()),
+        }
+    }
+
+    fn validate_choices(&self) -> Result<()> {
+        let choices = self.choices.as_deref().unwrap_or_default();
+        ensure!(
+            (2..=20).contains(&choices.len()),
+            "a choice question needs 2 to 20 choices"
+        );
+        for choice in choices {
+            check_text(&choice.value, 1).context("invalid choice value")?;
+            if let Some(label) = &choice.label {
+                ensure!(
+                    label.chars().count() <= 100,
+                    "a choice label can have at most 100 characters"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_when(&self, earlier: &[Self]) -> Result<()> {
+        let Some(when) = &self.when else {
+            return Ok(());
+        };
+        ensure!(
+            !when.is_empty(),
+            "when needs at least one earlier choice or yes-no question"
+        );
+        for (name, answer) in when {
+            let question = earlier
+                .iter()
+                .find(|q| q.name == *name && matches!(q.kind, Kind::Choice | Kind::YesNo))
+                .with_context(|| {
+                    format!("when must refer to an earlier choice or yes-no question: {name:?}")
+                })?;
+            question
+                .validate_answer(answer)
+                .with_context(|| format!("invalid when answer for `{name}`"))?;
+        }
+        Ok(())
+    }
+
+    fn validate_answer(&self, answer: &Answer) -> Result<()> {
+        match (self.kind, answer) {
+            (Kind::Text, Answer::Text(text)) => self.validate_text(text),
+            (Kind::Text, Answer::Bool(_)) => bail!("a text answer must be text"),
+            (Kind::Choice, Answer::Text(text))
+                if self.choice_values().any(|value| value == text) =>
+            {
+                Ok(())
+            }
+            (Kind::Choice, _) => bail!(
+                "choose one of {}",
+                self.choice_values().collect::<Vec<_>>().join(", ")
+            ),
+            (Kind::YesNo, Answer::Bool(_)) => Ok(()),
+            (Kind::YesNo, _) => {
+                bail!("answer yes, no, true or false (use a boolean in template.toml)")
+            }
+            (Kind::Variable, _) => bail!("set the variable with `holo env set {}`", self.name),
+        }
+    }
+
+    fn validate_text(&self, text: &str) -> Result<()> {
+        let empty_default =
+            matches!(&self.default, Some(Answer::Text(default)) if default.is_empty());
+        check_text(text, usize::from(!empty_default))
+    }
+
+    fn choice_values(&self) -> impl Iterator<Item = &str> {
+        self.choices
+            .iter()
+            .flatten()
+            .map(|choice| choice.value.as_str())
+    }
+
+    fn applies(&self, answers: &Answers) -> bool {
+        self.when.as_ref().is_none_or(|when| {
+            when.iter()
+                .all(|(name, value)| answers.get(name) == Some(value))
+        })
+    }
+
+    fn default_for(&self, service: &str, stored: Option<&Answer>) -> Result<Option<Answer>> {
+        if let Some(stored) = stored {
+            if self.validate_answer(stored).is_ok() {
+                return Ok(Some(stored.clone()));
+            }
+            warn!("the stored answer to `{}` is no longer valid", self.name);
+            return Ok(None);
+        }
+        let default = match (&self.kind, &self.default) {
+            (Kind::Text, Some(Answer::Text(text))) => {
+                Some(Answer::Text(text.replace("[[ name ]]", service)))
+            }
+            (_, default) => default.clone(),
+        };
+        if let Some(answer) = &default {
+            self.validate_answer(answer)
+                .with_context(|| format!("invalid default for `{}`", self.name))?;
+        }
+        Ok(default)
+    }
+
+    fn parse_answer(&self, text: &str, interactive: bool) -> Result<Answer> {
+        let answer = match self.kind {
+            Kind::YesNo => match text {
+                "yes" | "true" => Answer::Bool(true),
+                "no" | "false" => Answer::Bool(false),
+                "y" if interactive => Answer::Bool(true),
+                "n" if interactive => Answer::Bool(false),
+                _ => bail!("answer yes, no, true or false"),
+            },
+            Kind::Choice if interactive => Answer::Text(self.choice_from_input(text).to_owned()),
+            _ => Answer::Text(text.to_owned()),
+        };
+        self.validate_answer(&answer)?;
+        Ok(answer)
+    }
+
+    fn choice_from_input<'a>(&'a self, input: &'a str) -> &'a str {
+        if self.choice_values().any(|value| value == input) {
+            return input;
+        }
+        input
+            .parse::<usize>()
+            .ok()
+            .and_then(|number| number.checked_sub(1))
+            .and_then(|index| self.choices.as_ref()?.get(index))
+            .map_or(input, |choice| &choice.value)
+    }
+
+    fn set_hint(&self) -> String {
+        let name = &self.name;
+        match self.kind {
+            Kind::Choice => format!(
+                "--set {name}=<answer> ({})",
+                self.choice_values().collect::<Vec<_>>().join(", ")
+            ),
+            Kind::YesNo => format!("--set {name}=<answer> (yes or no)"),
+            Kind::Text | Kind::Variable => format!("--set {name}=<answer>"),
+        }
+    }
+}
+
+fn check_line(text: &str, min: usize, max: usize, label: &str) -> Result<()> {
+    ensure!(
+        (min..=max).contains(&text.chars().count()) && !text.chars().any(char::is_control),
+        "{label} must be one line of {min} to {max} characters without control characters"
+    );
+    Ok(())
+}
+
+fn check_text(text: &str, min: usize) -> Result<()> {
+    check_line(text, min, 200, "answer")?;
+    ensure!(
+        !text.contains(['"', '\\']),
+        r#"an answer cannot hold `"` or `\`"#
+    );
+    Ok(())
+}
+
+fn is_answer_name(name: &str) -> bool {
+    (1..=32).contains(&name.len())
+        && name.as_bytes()[0].is_ascii_lowercase()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !matches!(
+            name,
+            "name"
+                | "true"
+                | "false"
+                | "none"
+                | "loop"
+                | "self"
+                | "if"
+                | "elif"
+                | "else"
+                | "endif"
+                | "raw"
+                | "endraw"
+                | "and"
+                | "or"
+                | "not"
+                | "in"
+                | "is"
+                | "for"
+                | "endfor"
+                | "recursive"
+                | "set"
+                | "endset"
+                | "with"
+                | "endwith"
+                | "macro"
+                | "endmacro"
+                | "call"
+                | "endcall"
+                | "include"
+                | "import"
+                | "from"
+                | "as"
+                | "block"
+                | "endblock"
+                | "extends"
+                | "filter"
+                | "endfilter"
+                | "autoescape"
+                | "endautoescape"
+                | "do"
+                | "break"
+                | "continue"
+        )
+}
+
+/// Answers are serialized as a JSON object in question order.
+#[derive(Default)]
+pub(crate) struct Answers(Vec<(String, Answer)>);
+
+impl Answers {
+    fn get(&self, name: &str) -> Option<&Answer> {
+        self.0
+            .iter()
+            .find_map(|(key, answer)| (key == name).then_some(answer))
+    }
+}
+
+impl Serialize for Answers {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(self.0.len()))?;
+        for (name, answer) in &self.0 {
+            map.serialize_entry(name, answer)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Responses {
+    pub(crate) answers: Answers,
+    pub(crate) variables: BTreeMap<String, String>,
+}
+
+pub(crate) struct Prompts<'a> {
+    pub(crate) terminal: bool,
+    pub(crate) input: &'a mut dyn BufRead,
+    pub(crate) output: &'a mut dyn Write,
+    pub(crate) secret_input: fn() -> io::Result<String>,
+}
+
+impl Prompts<'_> {
+    /// Reads from the terminal with echo disabled. The prompt itself goes to
+    /// the same writer as all other prompts.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "group 6 supplies the terminal reader")
+    )]
+    pub(crate) fn read_secret() -> io::Result<String> {
+        let config = rpassword::ConfigBuilder::new()
+            .input_file_path("/dev/stdin")
+            .output_discard()
+            .build();
+        rpassword::read_password_with_config(config)
+    }
+
+    fn answer(&mut self, question: &Question, default: Option<Answer>) -> Result<Option<Answer>> {
+        if !self.terminal {
+            if let Some(answer) = &default {
+                note!("{} uses its default: {answer}", question.name);
+            }
+            return Ok(default);
+        }
+        loop {
+            self.show(question, default.as_ref())?;
+            let input = self.read(false)?;
+            if input.is_empty() && default.is_some() {
+                return Ok(default);
+            }
+            match question.parse_answer(&input, true) {
+                Ok(answer) => return Ok(Some(answer)),
+                Err(err) => writeln!(self.output, "{err}")?,
+            }
+        }
+    }
+
+    fn variable(
+        &mut self,
+        question: &Question,
+        is_set: impl Fn(&str) -> bool,
+    ) -> Result<Option<String>> {
+        let name = &question.name;
+        if is_set(name) {
+            return Ok(None);
+        }
+        if self.terminal {
+            loop {
+                self.show(question, None)?;
+                let input = self.read(question.secret == Some(true))?;
+                if input.is_empty() {
+                    break;
+                }
+                if input.contains('\0') {
+                    writeln!(self.output, "a variable value cannot contain a NUL byte")?;
+                } else {
+                    return Ok(Some(input));
+                }
+            }
+        }
+        note!("run `holo env set {name}` to set {name}");
+        Ok(None)
+    }
+
+    fn show(&mut self, question: &Question, default: Option<&Answer>) -> Result<()> {
+        writeln!(self.output, "{}", question.ask)?;
+        for (index, choice) in question.choices.iter().flatten().enumerate() {
+            writeln!(
+                self.output,
+                "  {}. {}",
+                index + 1,
+                choice.label.as_deref().unwrap_or(&choice.value)
+            )?;
+        }
+        match (default, &question.example, question.kind) {
+            (Some(default), _, _) => write!(self.output, "[{default}] ")?,
+            (None, Some(example), _) => write!(self.output, "(for example {example}) ")?,
+            (None, None, Kind::YesNo) => write!(self.output, "[y/n] ")?,
+            (None, None, Kind::Variable) => write!(self.output, "[Enter to skip] ")?,
+            (None, None, Kind::Text | Kind::Choice) => {}
+        }
+        write!(self.output, "> ")?;
+        self.output.flush()?;
+        Ok(())
+    }
+
+    fn read(&mut self, secret: bool) -> Result<String> {
+        if secret {
+            let input = (self.secret_input)().context("failed to read the secret answer")?;
+            writeln!(self.output)?;
+            return Ok(input);
+        }
+        let mut input = String::new();
+        self.input
+            .read_line(&mut input)
+            .context("failed to read an answer")?;
+        ensure!(
+            input.ends_with('\n'),
+            "reached the end of input while reading an answer"
+        );
+        input.pop();
+        if input.ends_with('\r') {
+            input.pop();
+        }
+        Ok(input)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PICK: &str = r#"
+[[questions]]
+name = "access"
+ask = "How should the app be reached?"
+type = "choice"
+choices = [{ value = "1", label = "Local" }, { value = "caddy", label = "Through Caddy" }, { value = "2", label = "Isolated" }]
+default = "1"
+"#;
+    const TEXT: &str = r#"
+[[questions]]
+name = "hostname"
+ask = "Which hostname?"
+type = "text"
+default = "[[ name ]].${HOLO_PUBLIC_DOMAIN}"
+when = { access = "caddy" }
+"#;
+    const BOOL: &str = r#"
+[[questions]]
+name = "gpu"
+ask = "Enable the GPU?"
+type = "yes-no"
+default = false
+"#;
+    const VAR: &str = r#"
+[[questions]]
+name = "APP_CLAIM"
+ask = "Enter the claim"
+type = "variable"
+secret = true
+"#;
+
+    fn metadata(questions: &str) -> Result<Metadata> {
+        Metadata::parse(&format!("description = 'Example app'\n{questions}"))
+    }
+
+    fn ask_test(
+        questions: &str,
+        set: &[&str],
+        stored: &BTreeMap<String, Answer>,
+        terminal: bool,
+        input: &str,
+    ) -> (Result<Responses>, String) {
+        let mut input = input.as_bytes();
+        let mut output = Vec::new();
+        let mut prompts = Prompts {
+            terminal,
+            input: &mut input,
+            output: &mut output,
+            secret_input: Prompts::read_secret,
+        };
+        let set: Vec<_> = set.iter().map(ToString::to_string).collect();
+        let result = metadata(questions).unwrap().questions.ask(
+            "app-kids",
+            &set,
+            stored,
+            |_| false,
+            &mut prompts,
+        );
+        (result, String::from_utf8(output).unwrap())
+    }
+
+    fn assert_bad(questions: &str, message: &str) {
+        let error = metadata(questions).unwrap_err();
+        assert!(format!("{error:#}").contains(message), "{error:#}");
+    }
+
+    #[test]
+    fn rejects_unknown_metadata_and_question_keys_or_types() {
+        assert_bad("platforms = [\"linux\"]", "platforms");
+        assert_bad(&format!("{BOOL}\noptional = true"), "optional");
+        let bad_kind = BOOL.replace("yes-no", "number");
+        assert_bad(&bad_kind, "number");
+        assert_bad(&bad_kind, "gpu");
+        assert_bad(
+            &PICK.replace("label = \"Local\"", "colour = \"blue\""),
+            "colour",
+        );
+    }
+
+    #[test]
+    fn validates_question_names_counts_and_prompts() {
+        for invalid in [
+            "",
+            "_gpu",
+            "1gpu",
+            "GPU",
+            "a-b",
+            "name",
+            "not",
+            "true",
+            "for",
+            &"a".repeat(33),
+        ] {
+            assert_bad(
+                &BOOL.replace("name = \"gpu\"", &format!("name = \"{invalid}\"")),
+                "invalid question name",
+            );
+        }
+        assert_bad(&VAR.replace("APP_CLAIM", "HOLO_DATA_DIR"), "HOLO_DATA_DIR");
+        assert_bad(
+            &VAR.replace("APP_CLAIM", "lowercase"),
+            "invalid question name",
+        );
+        assert_bad(&format!("{BOOL}{BOOL}"), "duplicate question");
+        assert_bad(&BOOL.repeat(21), "at most 20 questions");
+
+        for invalid in ["", "One\\nTwo", "One\\tTwo", &"a".repeat(201)] {
+            assert_bad(
+                &BOOL.replace("Enable the GPU?", invalid),
+                "ask must be one line",
+            );
+        }
+        metadata(&BOOL.replace("Enable the GPU?", &"é".repeat(200))).unwrap();
+        let questions = (0..20)
+            .map(|index| BOOL.replace("name = \"gpu\"", &format!("name = \"gpu_{index}\"")))
+            .collect::<String>();
+        assert_eq!(metadata(&questions).unwrap().questions.0.len(), 20);
+    }
+
+    #[test]
+    fn validates_required_and_type_specific_keys() {
+        assert_bad(
+            &BOOL.replace("default = false", "default = 'false'"),
+            "invalid default",
+        );
+        assert_bad(
+            &BOOL.replace("default = false", "example = 'yes'"),
+            "does not take `example`",
+        );
+        assert_bad(&format!("{BOOL}\nchoices = []"), "does not take `choices`");
+        assert_bad(&format!("{BOOL}\nsecret = true"), "does not take `secret`");
+        assert_bad(
+            &format!("{VAR}\ndefault = 'claim'"),
+            "does not take a default",
+        );
+        assert_bad(&VAR.replace("secret = true", "secret = 'true'"), "boolean");
+        assert_bad(&PICK.replace("choices = [{ value = \"1\", label = \"Local\" }, { value = \"caddy\", label = \"Through Caddy\" }, { value = \"2\", label = \"Isolated\" }]\n", ""), "2 to 20 choices");
+        let no_default = TEXT
+            .lines()
+            .filter(|line| !line.starts_with("default") && !line.starts_with("when"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert_bad(&no_default, "needs a default or an example");
+        assert_bad(&format!("{no_default}\nexample = ''"), "invalid example");
+        metadata(&format!("{no_default}\nexample = 'example.com'")).unwrap();
+    }
+
+    #[test]
+    fn validates_choice_values_labels_and_defaults() {
+        for value in [
+            "''",
+            "'bad\"quote'",
+            "'bad\\slash'",
+            "\"bad\\nline\"",
+            &format!("'{}'", "a".repeat(201)),
+        ] {
+            assert_bad(
+                &PICK.replace("value = \"2\"", &format!("value = {value}")),
+                "invalid choice value",
+            );
+        }
+        assert_bad(
+            &PICK.replace("default = \"1\"", "default = 'unknown'"),
+            "invalid default",
+        );
+        assert_bad(&PICK.replace("Local", &"a".repeat(101)), "choice label");
+        let choices = vec!["{ value = 'example' }"; 21].join(", ");
+        let question = format!(
+            "[[questions]]\nname = 'access'\nask = 'Choose'\ntype = 'choice'\nchoices = [{choices}]"
+        );
+        assert_bad(&question, "2 to 20 choices");
+    }
+
+    #[test]
+    fn validates_conditions_against_earlier_eligible_answers() {
+        assert_bad(&format!("{TEXT}{PICK}"), "earlier choice or yes-no");
+        for (condition, reason) in [
+            ("{}", "at least one"),
+            ("{ access = 'unknown' }", "invalid when answer"),
+            ("{ access = false }", "invalid when answer"),
+            ("{ gpu = 'true' }", "invalid when answer"),
+            ("{ hostname = 'example.com' }", "earlier choice or yes-no"),
+            ("{ APP_CLAIM = 'example' }", "earlier choice or yes-no"),
+        ] {
+            let text = TEXT.replace("{ access = \"caddy\" }", condition);
+            assert_bad(&format!("{PICK}{BOOL}{VAR}{text}"), reason);
+        }
+        let text = TEXT.replace("{ access = \"caddy\" }", "{ access = 'caddy', gpu = true }");
+        let (result, _) = ask_test(
+            &format!("{PICK}{BOOL}{text}"),
+            &["access=caddy"],
+            &BTreeMap::new(),
+            false,
+            "",
+        );
+        let answers = result.unwrap().answers;
+        assert!(answers.get("hostname").is_none());
+        let (result, _) = ask_test(
+            &format!("{PICK}{BOOL}{text}"),
+            &["access=caddy", "gpu=true"],
+            &BTreeMap::new(),
+            false,
+            "",
+        );
+        assert_eq!(
+            result.unwrap().answers.get("hostname"),
+            Some(&Answer::Text("app-kids.${HOLO_PUBLIC_DOMAIN}".to_owned()))
+        );
+    }
+
+    #[test]
+    fn prompts_in_order_and_takes_defaults_and_choice_values_before_numbers() {
+        let questions = format!("{PICK}{TEXT}{BOOL}");
+        let (result, output) = ask_test(&questions, &[], &BTreeMap::new(), true, "2\nn\n");
+        let answers = result.unwrap().answers;
+        assert_eq!(
+            serde_json::to_string(&answers).unwrap(),
+            r#"{"access":"2","gpu":false}"#
+        );
+        assert!(
+            output.contains("1. Local\n  2. Through Caddy\n  3. Isolated"),
+            "{output}"
+        );
+        assert!(
+            output.contains("[1]") && !output.contains("Which hostname?"),
+            "{output}"
+        );
+
+        let (result, output) = ask_test(&questions, &[], &BTreeMap::new(), true, "\n\n");
+        assert_eq!(
+            serde_json::to_string(&result.unwrap().answers).unwrap(),
+            r#"{"access":"1","gpu":false}"#
+        );
+        assert!(output.contains("[false]"), "{output}");
+
+        let (result, _) = ask_test(&questions, &[], &BTreeMap::new(), true, "3\ny\n");
+        assert_eq!(
+            serde_json::to_string(&result.unwrap().answers).unwrap(),
+            r#"{"access":"2","gpu":true}"#
+        );
+    }
+
+    #[test]
+    fn invalid_text_prompts_again_and_eof_aborts() {
+        let text = TEXT
+            .replace(
+                "default = \"[[ name ]].${HOLO_PUBLIC_DOMAIN}\"",
+                "example = 'example.com'",
+            )
+            .replace("when = { access = \"caddy\" }", "");
+        let (result, output) =
+            ask_test(&text, &[], &BTreeMap::new(), true, "a\"b\nexample.com\r\n");
+        assert_eq!(
+            result.unwrap().answers.get("hostname"),
+            Some(&Answer::Text("example.com".to_owned()))
+        );
+        assert_eq!(output.matches("Which hostname?").count(), 2, "{output}");
+        assert!(
+            output.contains("for example example.com") && output.contains("cannot hold `\"`"),
+            "{output}"
+        );
+        assert!(!output.contains("a\"b"), "{output}");
+
+        for input in ["", "example.com"] {
+            let (result, _) = ask_test(&text, &[], &BTreeMap::new(), true, input);
+            assert!(result.err().unwrap().to_string().contains("end of input"));
+        }
+    }
+
+    #[test]
+    fn allows_an_empty_answer_only_with_an_empty_default() {
+        let questions = format!("{PICK}{TEXT}");
+        let (result, _) = ask_test(
+            &questions,
+            &["access=caddy", "hostname="],
+            &BTreeMap::new(),
+            false,
+            "",
+        );
+        assert!(format!("{:#}", result.err().unwrap()).contains("1 to 200"));
+        let questions = questions.replace("[[ name ]].${HOLO_PUBLIC_DOMAIN}", "");
+        let (result, _) = ask_test(
+            &questions,
+            &["access=caddy", "hostname="],
+            &BTreeMap::new(),
+            false,
+            "",
+        );
+        assert_eq!(
+            serde_json::to_string(&result.unwrap().answers).unwrap(),
+            r#"{"access":"caddy","hostname":""}"#
+        );
+    }
+
+    #[test]
+    fn invalid_set_arguments_expose_no_answer_and_ask_nothing() {
+        let questions = format!("{PICK}{TEXT}{BOOL}{VAR}");
+        for (set, reason) in [
+            (&["example-value"][..], "access, hostname, gpu, APP_CLAIM"),
+            (
+                &["example-value=example-value"],
+                "access, hostname, gpu, APP_CLAIM",
+            ),
+            (&["APP_CLAIM=example-value"], "holo env set APP_CLAIM"),
+            (&["access=caddy", "access=example-value"], "more than once"),
+            (&["access=example-value"], "choose one of"),
+            (&["access=3"], "choose one of"),
+            (&["gpu=y"], "yes, no, true or false"),
+            (
+                &["access=1", "hostname=example-value"],
+                "condition is false",
+            ),
+        ] {
+            let (result, output) = ask_test(&questions, set, &BTreeMap::new(), true, "unused\n");
+            let error = format!("{:#}", result.err().unwrap());
+            assert!(error.contains(reason), "{error}");
+            assert!(!error.contains("example-value"), "{error}");
+            assert!(output.is_empty(), "{output}");
+        }
+    }
+
+    #[test]
+    fn set_skips_questions_and_nonterminal_reports_every_missing_answer() {
+        let (result, output) = ask_test(
+            &format!("{PICK}{TEXT}{BOOL}"),
+            &["access=caddy", "gpu=yes"],
+            &BTreeMap::new(),
+            true,
+            "\n",
+        );
+        assert_eq!(
+            serde_json::to_string(&result.unwrap().answers).unwrap(),
+            r#"{"access":"caddy","hostname":"app-kids.${HOLO_PUBLIC_DOMAIN}","gpu":true}"#
+        );
+        assert!(output.contains("Which hostname?"), "{output}");
+        assert!(
+            !output.contains("How should") && !output.contains("Enable the GPU?"),
+            "{output}"
+        );
+
+        let no_default = format!("{PICK}{BOOL}")
+            .lines()
+            .filter(|line| !line.starts_with("default"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let (result, output) = ask_test(&no_default, &[], &BTreeMap::new(), false, "");
+        let error = result.err().unwrap().to_string();
+        assert!(
+            error.contains("--set access=<answer> (1, caddy, 2)")
+                && error.contains("--set gpu=<answer>"),
+            "{error}"
+        );
+        assert!(output.is_empty(), "{output}");
+    }
+
+    #[test]
+    fn stored_answers_become_defaults_without_guessing_for_a_removed_choice() {
+        let (result, _) = ask_test(
+            PICK,
+            &[],
+            &BTreeMap::from([("access".to_owned(), Answer::Text("caddy".to_owned()))]),
+            true,
+            "\n",
+        );
+        assert_eq!(
+            result.unwrap().answers.get("access"),
+            Some(&Answer::Text("caddy".to_owned()))
+        );
+        let (result, _) = ask_test(
+            PICK,
+            &[],
+            &BTreeMap::from([("access".to_owned(), Answer::Text("beta".to_owned()))]),
+            false,
+            "",
+        );
+        let error = result.err().unwrap().to_string();
+        assert!(error.contains("--set access=<answer>"), "{error}");
+    }
+
+    #[test]
+    fn variables_are_separate_and_secret_input_uses_the_hidden_reader() {
+        let questions = metadata(&format!("{BOOL}{VAR}")).unwrap().questions;
+        let mut input = &b"n\n"[..];
+        let mut output = Vec::new();
+        let mut prompts = Prompts {
+            terminal: true,
+            input: &mut input,
+            output: &mut output,
+            secret_input: || Ok("example-claim".to_owned()),
+        };
+        let responses = questions
+            .ask("app", &[], &BTreeMap::new(), |_| false, &mut prompts)
+            .unwrap();
+        assert_eq!(
+            responses.variables,
+            BTreeMap::from([("APP_CLAIM".to_owned(), "example-claim".to_owned())])
+        );
+        assert_eq!(
+            serde_json::to_string(&responses.answers).unwrap(),
+            r#"{"gpu":false}"#
+        );
+        let output = String::from_utf8(output).unwrap();
+        assert!(
+            output.contains("Enter the claim") && !output.contains("example-claim"),
+            "{output}"
+        );
+    }
+
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn nonterminal_reports_the_default_and_how_to_set_an_unset_variable() {
+        use std::sync::Mutex;
+
+        let logs = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogBuffer(std::sync::Arc::clone(&writer)))
+            .finish();
+        let (responses, _) = tracing::subscriber::with_default(subscriber, || {
+            ask_test(&format!("{BOOL}{VAR}"), &[], &BTreeMap::new(), false, "")
+        });
+        let responses = responses.unwrap();
+        assert_eq!(
+            serde_json::to_string(&responses.answers).unwrap(),
+            r#"{"gpu":false}"#
+        );
+        assert!(responses.variables.is_empty());
+        let logs = logs.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        assert!(logs.contains("gpu uses its default: false"), "{logs}");
+        assert!(logs.contains("holo env set APP_CLAIM"), "{logs}");
+    }
+
+    #[test]
+    fn skips_known_variables_and_allows_unset_variables_without_an_answer() {
+        let questions = metadata(VAR).unwrap().questions;
+        for (terminal, configured, prompted) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut input = io::empty();
+            let mut output = Vec::new();
+            let mut prompts = Prompts {
+                terminal,
+                input: &mut input,
+                output: &mut output,
+                secret_input: || Ok(String::new()),
+            };
+            let responses = questions
+                .ask(
+                    "app",
+                    &[],
+                    &BTreeMap::new(),
+                    |name| configured && name == "APP_CLAIM",
+                    &mut prompts,
+                )
+                .unwrap();
+            assert!(responses.variables.is_empty());
+            assert_eq!(serde_json::to_string(&responses.answers).unwrap(), "{}");
+            assert_eq!(
+                String::from_utf8(output)
+                    .unwrap()
+                    .contains("Enter the claim"),
+                prompted
+            );
+        }
+    }
+}

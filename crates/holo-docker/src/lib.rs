@@ -36,6 +36,8 @@ mod ops;
 mod overrides;
 pub mod overview;
 mod project;
+mod questions;
+mod render;
 mod repos;
 mod scaffold;
 mod socket;

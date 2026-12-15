@@ -1,0 +1,404 @@
+//! Expand the answers into a Compose template, without accessing the host.
+
+use std::io::{self, Write};
+
+use anyhow::{Context as _, Result, ensure};
+use minijinja::syntax::SyntaxConfig;
+use minijinja::value::{Value, ValueKind};
+use minijinja::{Environment, UndefinedBehavior, context, escape_formatter};
+
+use crate::questions::Answers;
+use crate::repos::check_controller;
+
+const RENDER_LIMIT: u64 = holo_sys::dir::FILE_LIMIT;
+const FUEL: u64 = 1_000_000;
+const BLOCK_START: &str = "[%";
+const BLOCK_END: &str = "%]";
+const TAGS: &str = "if, elif, else, endif, raw and endraw";
+
+fn environment<'a>() -> Result<Environment<'a>> {
+    let syntax = SyntaxConfig::builder()
+        .variable_delimiters("[[", "]]")
+        .block_delimiters(BLOCK_START, BLOCK_END)
+        .comment_delimiters("[%#", "#%]")
+        .build()?;
+    let mut env = Environment::empty();
+    env.set_syntax(syntax);
+    env.set_undefined_behavior(UndefinedBehavior::Strict);
+    env.set_trim_blocks(true);
+    env.set_lstrip_blocks(true);
+    env.set_keep_trailing_newline(true);
+    env.set_fuel(Some(FUEL));
+    env.set_formatter(|out, state, value| {
+        if value.kind() == ValueKind::Bool {
+            out.write_str(if value.is_true() { "true" } else { "false" })?;
+            return Ok(());
+        }
+        escape_formatter(out, state, value)
+    });
+    Ok(env)
+}
+
+/// Check every block and parse the template before offering it in a listing.
+pub(crate) fn validate(source: &str) -> Result<()> {
+    let source = checked_source(source)?;
+    environment()?.template_from_str(&source)?;
+    Ok(())
+}
+
+/// Render the Compose text. The caller checks the complete managed file,
+/// including its header and answers, before saving it.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "group 6 renders the chosen template")
+)]
+pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<String> {
+    let source = checked_source(source)?;
+    let env = environment()?;
+    let template = env.template_from_str(&source)?;
+    let mut output = Bounded(Vec::new());
+    template.render_captured_to(
+        context!(name => name, ..Value::from_serialize(answers)),
+        &mut output,
+    )?;
+    let rendered = String::from_utf8(output.0)?;
+    check_controller(&rendered)?;
+    Ok(rendered)
+}
+
+/// Give each accepted tag its own line without whitespace after the closing
+/// delimiter. the engine's `trim_blocks` option consumes the newline only at that spot.
+fn checked_source(source: &str) -> Result<String> {
+    let mut cleaned = String::with_capacity(source.len());
+    let mut raw = false;
+    let mut offset = 0;
+    for (line_index, line) in source.split_inclusive('\n').enumerate() {
+        let tail = &source[offset..];
+        offset += line.len();
+        let marker = if raw {
+            end_raw(line, tail)
+        } else {
+            line.find(BLOCK_START)
+        };
+        if let Some(marker) = marker {
+            raw = check_tag(line, marker, line_index + 1)? == "raw";
+            let (content, ending) = line_parts(line);
+            cleaned.push_str(content.trim_ascii_end());
+            cleaned.push_str(ending);
+        } else {
+            cleaned.push_str(line);
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Recognize a closing tag even if it uses a whitespace modifier or wraps
+/// across lines. The engine would close the raw block there, so the tag must
+/// pass the same line check before the engine sees it.
+fn end_raw(line: &str, tail: &str) -> Option<usize> {
+    line.match_indices(BLOCK_START).find_map(|(index, _)| {
+        let tag = &tail[index + BLOCK_START.len()..];
+        let tag = tag
+            .strip_prefix(['-', '+'])
+            .unwrap_or(tag)
+            .trim_ascii_start();
+        let end = tag.strip_prefix("endraw")?.trim_ascii_start();
+        end.strip_prefix(['-', '+'])
+            .unwrap_or(end)
+            .starts_with(BLOCK_END)
+            .then_some(index)
+    })
+}
+
+fn line_parts(line: &str) -> (&str, &str) {
+    for ending in ["\r\n", "\n"] {
+        if let Some(content) = line.strip_suffix(ending) {
+            return (content, ending);
+        }
+    }
+    (line, "")
+}
+
+fn check_tag(line: &str, marker: usize, number: usize) -> Result<&str> {
+    let (content, _) = line_parts(line);
+    let open = &content[marker + BLOCK_START.len()..];
+    ensure!(
+        !open.starts_with('#'),
+        "line {number}: template tags can only be {TAGS}"
+    );
+    let end = block_end(open)
+        .filter(|&end| open[end + BLOCK_END.len()..].trim_ascii().is_empty())
+        .filter(|_| content[..marker].trim_ascii().is_empty())
+        .with_context(|| format!("line {number}: a template tag must stand alone on one line"))?;
+    let body = &open[..end];
+    ensure!(
+        !body.starts_with(['-', '+']) && !body.ends_with(['-', '+']),
+        "line {number}: template tags cannot use whitespace modifiers"
+    );
+    let keyword = body
+        .trim_ascii_start()
+        .split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_')
+        .next()
+        .unwrap_or_default();
+    ensure!(
+        matches!(keyword, "if" | "elif" | "else" | "endif" | "raw" | "endraw"),
+        "line {number}: template tags can only be {TAGS}"
+    );
+    Ok(keyword)
+}
+
+/// The end delimiter may also occur in a quoted condition operand.
+fn block_end(text: &str) -> Option<usize> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        match (quote, escaped, ch) {
+            (Some(_), true, _) => escaped = false,
+            (Some(_), false, '\\') => escaped = true,
+            (Some(open), false, close) if open == close => quote = None,
+            (None, _, '\'' | '"') => quote = Some(ch),
+            (None, _, '%') if text[index..].starts_with(BLOCK_END) => return Some(index),
+            _ => {}
+        }
+    }
+    None
+}
+
+struct Bounded(Vec<u8>);
+
+impl Write for Bounded {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if u64::try_from(self.0.len().saturating_add(bytes.len())).unwrap_or(u64::MAX)
+            > RENDER_LIMIT
+        {
+            return Err(io::Error::other("rendered template is larger than 1 MiB"));
+        }
+        self.0.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::io;
+
+    use super::*;
+    use crate::questions::{Metadata, Prompts};
+
+    const META: &str = r#"
+description = "Render example"
+[[questions]]
+name = "mode"
+type = "choice"
+ask = "Choose a mode"
+choices = [{ value = "lan" }, { value = "caddy" }]
+[[questions]]
+name = "gpu"
+type = "yes-no"
+ask = "Enable the GPU?"
+[[questions]]
+name = "value"
+type = "text"
+ask = "Enter the value"
+default = "example"
+"#;
+
+    fn answers(set: &[&str]) -> Answers {
+        Metadata::parse(META)
+            .unwrap()
+            .questions
+            .ask(
+                "app-kids",
+                &set.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                &BTreeMap::new(),
+                |_| false,
+                &mut Prompts {
+                    terminal: false,
+                    input: &mut io::empty(),
+                    output: &mut io::sink(),
+                    secret_input: Prompts::read_secret,
+                },
+            )
+            .unwrap()
+            .answers
+    }
+
+    #[test]
+    fn renders_selected_blocks_names_and_lowercase_booleans() {
+        let template = concat!(
+            "services:\n",
+            "  [[ name ]]:\n",
+            "    [% if (mode == 'lan' and gpu) or mode == '%]' %]\n",
+            "    ports: [32400]\n",
+            "    [% elif mode != 'lan' and not gpu %]  \n",
+            "    labels: ['{{upstreams 32400}}']\n",
+            "    [% else %]\n",
+            "    image: example\n",
+            "    [% endif %]\n",
+            "    gpu: [[ gpu ]]\n",
+        );
+        for (mode, gpu, block) in [
+            ("lan", "true", "    ports: [32400]\n"),
+            ("caddy", "false", "    labels: ['{{upstreams 32400}}']\n"),
+            ("lan", "false", "    image: example\n"),
+        ] {
+            let answers = answers(&[&format!("mode={mode}"), &format!("gpu={gpu}")]);
+            assert_eq!(
+                render(template, "app-kids", &answers).unwrap(),
+                format!("services:\n  app-kids:\n{block}    gpu: {gpu}\n")
+            );
+        }
+    }
+
+    #[test]
+    fn preserves_literal_text_and_never_renders_an_answer_twice() {
+        let answers = answers(&["mode=lan", "gpu=no", "value=[[ name ]]"]);
+        let source =
+            "a: ${#LIST}\nb: {# text #}\nc: {{upstreams 32400}}\nd: ${MEDIA_DIR}\ne: [[ value ]]\n";
+        assert_eq!(
+            render(source, "app", &answers).unwrap(),
+            "a: ${#LIST}\nb: {# text #}\nc: {{upstreams 32400}}\nd: ${MEDIA_DIR}\ne: [[ name ]]\n"
+        );
+    }
+
+    #[test]
+    fn raw_preserves_shell_and_yaml_syntax_and_crlf() {
+        let template = "name: [[ name ]]\r\n  [% raw %] \r\n  command: [[ -f /x ]]\r\n  list: [[\"a\"]]\r\n  [% not_a_tag %]\r\n  [%# still text #%]\r\n  [% endraw %]\r\n";
+        let expected = "name: app\r\n  command: [[ -f /x ]]\r\n  list: [[\"a\"]]\r\n  [% not_a_tag %]\r\n  [%# still text #%]\r\n";
+        assert_eq!(
+            render(template, "app", &Answers::default()).unwrap(),
+            expected
+        );
+        assert_eq!(
+            render(
+                "a\r\n[% if true %]\r\nb\r\n[% endif %]\r\nc",
+                "app",
+                &Answers::default()
+            )
+            .unwrap(),
+            "a\r\nb\r\nc"
+        );
+    }
+
+    #[test]
+    fn reports_undefined_names_only_in_a_rendered_branch() {
+        let template = "[% if gpu %]\n[[ missing ]]\n[% else %]\noff\n[% endif %]\n";
+        validate(template).unwrap();
+        let off = answers(&["mode=lan", "gpu=false"]);
+        assert_eq!(render(template, "app", &off).unwrap(), "off\n");
+        let on = answers(&["mode=lan", "gpu=true"]);
+        let error = render(template, "app", &on).unwrap_err();
+        let error = error.downcast_ref::<minijinja::Error>().unwrap();
+        assert_eq!(error.kind(), minijinja::ErrorKind::UndefinedError);
+        assert_eq!(error.line(), Some(2));
+    }
+
+    #[test]
+    fn refuses_a_controller_label_introduced_by_an_answer() {
+        let answers = answers(&["mode=lan", "gpu=false", "value=holo.ingress.controller"]);
+        let source = "labels: ['[[ value ]]=direct']\n";
+        validate(source).unwrap();
+        let error = render(source, "app", &answers).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("only built-in templates can be ingress controllers"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_tags_and_comments() {
+        for tag in [
+            "for item in items",
+            "endfor",
+            "set x = 1",
+            "endset",
+            "include 'file'",
+            "import 'file' as module",
+            "from 'file' import something",
+            "extends 'file'",
+            "block name",
+            "endblock",
+            "macro m()",
+            "endmacro",
+            "call m()",
+            "endcall",
+            "filter safe",
+            "endfilter",
+            "with x = 1",
+            "endwith",
+            "autoescape true",
+            "endautoescape",
+            "do x()",
+            "break",
+            "continue",
+            "unknown",
+        ] {
+            let error = validate(&format!("a\n[% {tag} %]\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("line 2") && error.contains(TAGS),
+                "{tag}: {error}"
+            );
+        }
+        let error = validate("a\n[%# hidden #%]\n").unwrap_err().to_string();
+        assert!(error.contains("line 2") && error.contains(TAGS), "{error}");
+    }
+
+    #[test]
+    fn rejects_inline_multiline_and_unclosed_blocks() {
+        for source in [
+            "text [% if true %]\n[% endif %]\n",
+            "[% if true %] text\n[% endif %]\n",
+            "[% if true %] [% endif %]\n",
+            "[% if\n true %]\n[% endif %]\n",
+            "[% raw %]\ntext [% endraw %]\n",
+            "[% raw %]\n[% endraw\n%]\n",
+        ] {
+            let error = validate(source).unwrap_err().to_string();
+            assert!(
+                error.contains("must stand alone on one line"),
+                "{source}: {error}"
+            );
+        }
+        for source in ["[% if true %]\ntext\n", "[% raw %]\ntext\n"] {
+            assert!(validate(source).is_err(), "{source}");
+        }
+        for source in [
+            "[% if true -%]\ntext\n[% endif %]\n",
+            "[% raw %]\ntext\n[%+ endraw %]\n",
+        ] {
+            let error = validate(source).unwrap_err().to_string();
+            assert!(
+                error.contains("cannot use whitespace modifiers"),
+                "{source}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_no_globals_or_filters() {
+        let answers = Answers::default();
+        for text in ["[[ range(2) ]]", "[[ name|safe ]]"] {
+            assert!(render(text, "app", &answers).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn writer_rejects_output_that_displays_more_than_one_mib() {
+        let large = "a".repeat(200);
+        let answers = answers(&["mode=lan", "gpu=no", &format!("value={large}")]);
+        let template = "[[ value ]]".repeat(6_000);
+        let error = render(&template, "app", &answers).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("larger than 1 MiB"),
+            "{error:#}"
+        );
+    }
+}

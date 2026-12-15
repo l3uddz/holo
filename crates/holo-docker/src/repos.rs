@@ -8,10 +8,12 @@ use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use holo_config::Config;
 use holo_release::{Client, Limited, RateLimited, Release, SUMS_LIMIT, Version};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use tracing::{error, warn};
 
 use crate::managed::is_template_name;
+use crate::questions::{Metadata, Questions};
+use crate::render;
 use crate::scaffold::Template;
 
 const ARCHIVE: &str = "holo-templates.tar.gz";
@@ -21,20 +23,12 @@ const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
 const COMPOSE: &str = "compose.yml";
 const MANIFEST: &str = "template.toml";
 
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Metadata {
-    description: String,
-    #[serde(default, rename = "questions")]
-    _questions: Vec<toml::Table>,
-}
-
 #[derive(Clone, Debug)]
 pub(crate) struct RepoTemplate {
-    metadata: Metadata,
+    pub(crate) metadata: Metadata,
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "group 5 checks template syntax")
+        expect(dead_code, reason = "group 6 renders the chosen template")
     )]
     pub(crate) compose: String,
 }
@@ -280,17 +274,8 @@ fn read_template(name: &str, files: Files) -> Result<RepoTemplate> {
         "compose.yml already has a managed template header"
     );
     check_controller(&compose)?;
-    let metadata: Metadata = toml::from_str(&manifest).map_err(|err| {
-        anyhow!(
-            "invalid template.toml: {}; a newer holo may know more keys",
-            err.message()
-        )
-    })?;
-    ensure!(
-        (1..=100).contains(&metadata.description.chars().count())
-            && !metadata.description.chars().any(char::is_control),
-        "description must be one line of 1 to 100 characters without control characters"
-    );
+    let metadata = Metadata::parse(&manifest)?;
+    render::validate(&compose)?;
     Ok(RepoTemplate { metadata, compose })
 }
 
@@ -308,6 +293,7 @@ struct Row {
     source: String,
     version: String,
     description: String,
+    questions: Questions,
 }
 
 /// List usable names even if a repository fails. An earlier failure blocks
@@ -322,6 +308,7 @@ pub(crate) fn list(config: &Config, json: bool) -> Result<ExitCode> {
             source: "built-in".to_owned(),
             version: template.version().to_string(),
             description: template.description().to_owned(),
+            questions: Questions::default(),
         })
         .collect();
     let mut seen: BTreeSet<_> = Template::ALL
@@ -369,6 +356,7 @@ fn add_rows(
                 source: repo.to_owned(),
                 version: version.to_string(),
                 description: template.metadata.description.clone(),
+                questions: template.metadata.questions.clone(),
             }),
             Err(err) => warn!("template {name:?} from {repo} is invalid: {err:#}"),
         }

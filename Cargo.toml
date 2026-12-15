@@ -30,6 +30,11 @@ holo-system = { path = "crates/holo-system", version = "0.24.1" }
 holo-tui = { path = "crates/holo-tui", version = "0.24.1" }
 holo-update = { path = "crates/holo-update", version = "0.24.1" }
 ignore = "0.4.25"
+minijinja = { version = "2.24.0", default-features = false, features = [
+    "custom_syntax",
+    "fuel",
+    "serde",
+] }
 predicates = "3.1.4"
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 rpassword = "7.5.5"

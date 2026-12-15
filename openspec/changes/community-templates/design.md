@@ -321,13 +321,15 @@ showed:
   such as `[["a"]]` changes without one. The page for authors says to put both
   between `raw` tags.
 
-holo builds it without its default features and adds `custom_syntax`, `fuel` and
-`serde`. So there are no filters, functions or includes. holo sets the strict
-mode for undefined names, because the default prints nothing for them, and a limit
-on the engine's work. The docs for authors name `==`, `!=`, `and`, `or`, `not` and
-parentheses. holo has no second check of the conditions. The writer stops at 1 MiB, so the size
-limit also holds while it renders. holo parses each template when it reads the
-archive, so a syntax error makes only that template invalid.
+holo builds MiniJinja with `custom_syntax`, `fuel` and `serde` and disables its
+default features. MiniJinja's usual environment still adds filters with those
+features disabled. holo starts with an empty environment so templates have no
+filters, functions or includes. Strict undefined mode reports a missing name
+when the template uses it. Fuel limits the engine's work. The docs for authors
+name `==`, `!=`, `and`, `or`, `not` and parentheses. holo has no second check of
+the conditions. The writer stops at 1 MiB while it renders. holo parses each
+template when it reads the archive, so a syntax error makes only that template
+invalid.
 
 Alternative: our own replacement code with one form of `if`. It saves one small
 dependency, but `and`, `or` and `elif` would come next, with our own errors and
