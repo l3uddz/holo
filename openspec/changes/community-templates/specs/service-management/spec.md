@@ -77,6 +77,50 @@ holo SHALL treat a file as managed only when its first line, of at most 512 byte
 - **WHEN** the user runs `holo update`
 - **THEN** holo fails for that file with a fixed message that doesn't repeat `a$b`, and leaves it unchanged
 
+### Requirement: Service names on the command line
+
+`enable`, `disable`, `configure`, `override`, `logs`, `restart`, and `exec` SHALL take `<name>` or `<stack>/<name>`, searching the named stack or all registered stacks. Without `--compose-service`, `logs`, `restart`, and `exec` SHALL also match a managed helper container by Compose service name when no folder matches. Invalid forms SHALL name both forms; unknown stacks list registered names; ambiguous names list full ids; missing names point to `holo docker ls` and unread stacks.
+
+#### Scenario: Service in another stack
+
+- **GIVEN** the stacks `base` and `media` are registered, and `media` has `plex`
+- **WHEN** the user runs `holo docker disable plex` in any folder
+- **THEN** holo disables `plex` in `media`
+
+#### Scenario: Ambiguous name
+
+- **GIVEN** the stacks `base` and `media` both have the service `web`
+- **WHEN** the user runs `holo docker enable web`
+- **THEN** holo fails with an error that `web` is ambiguous and lists `base/web, media/web`
+
+#### Scenario: Full id
+
+- **GIVEN** the stacks `base` and `media` both have the service `web`
+- **WHEN** the user runs `holo docker enable media/web`
+- **THEN** holo enables `web` in `media`
+
+#### Scenario: Unknown stack
+
+- **GIVEN** the stacks `base` and `media` are registered
+- **WHEN** the user runs `holo docker enable nosuch/plex`
+- **THEN** holo fails with an error that no stack is named `nosuch`, lists `base, media`, and changes nothing
+
+#### Scenario: Service behind a missing stack
+
+- **GIVEN** the stacks `base` and `media` are registered, and the directory of `media` is missing
+- **WHEN** the user runs `holo docker disable plex`
+- **THEN** holo fails with an error that it found no service `plex` and could not read the stack `media`
+
+#### Scenario: Unknown service for an override
+
+- **WHEN** the user runs `holo docker override nosuch --label a=b`
+- **THEN** holo fails with an error that points to `holo docker ls`, and writes no file
+
+#### Scenario: Address with a group
+
+- **WHEN** the user runs `holo docker enable media/app/plex`
+- **THEN** holo fails with an error that names `<name>` and `<stack>/<name>`, and changes nothing
+
 ## ADDED Requirements
 
 ### Requirement: Managed files from a repository

@@ -104,7 +104,7 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 
 ### Requirement: Answers during an update
 
-`holo update` SHALL render a template with the answers in the file, and ask nothing. An answer stays when the template still has the question and the answer is valid. holo SHALL drop the answer of a question that is gone or that `when` now leaves out. For a question without an answer, it SHALL use the default, and log the question and that answer when it rewrites the file.
+`holo update` SHALL render a template with the answers in the file, and ask nothing. An answer stays when the template still has the question and the answer is valid. holo SHALL drop the answer of a question that is gone or that `when` now leaves out. For a new question, it SHALL use the default, and log the question and that answer when it rewrites the file.
 
 #### Scenario: New question with a default
 
@@ -114,13 +114,49 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 
 ### Requirement: Update that needs an answer
 
-When a newer template has a question without a default and without an answer, or no longer takes the stored answer, or when holo cannot read the stored answers, `holo update` SHALL leave the file unchanged, log an error that names `holo docker configure <stack>/<name>`, continue, and exit with 1. In `--check`, its row SHALL end in `needs answers`, without a failure. `--force` SHALL not change this.
+When a newer template has a new question without a default, no longer takes a stored answer, or has a new question while a stored one is gone, `holo update` SHALL leave the file unchanged, log an error that names `holo docker configure <stack>/<name>`, continue, and exit with 1. In `--check`, its row SHALL end in `needs answers`, without a failure. `--force` SHALL not change this.
 
 #### Scenario: Choice that is gone
 
 - **GIVEN** `media/plex` has the answer `beta` to `image`, and release `v1.5.0` no longer offers `beta`
 - **WHEN** the user runs `holo update`
 - **THEN** holo does not use another image, leaves the file unchanged, names `image` and `holo docker configure media/plex` in an error, and exits with 1
+
+#### Scenario: Renamed question
+
+- **GIVEN** `media/plex` has the answer `caddy` to `expose`, and release `v1.5.0` has the question `access` with the default `lan` in place of `expose`
+- **WHEN** the user runs `holo update`
+- **THEN** holo does not switch the service to `lan`, leaves the file unchanged, names `holo docker configure media/plex` in an error, and exits with 1
+
+### Requirement: Damaged answers in an update
+
+When holo cannot read the line `# holo-answers:` of a file, `holo update` SHALL treat the file as edited when a newer release exists, but not rewrite it with `--force`. Its error SHALL name `holo docker configure --force <stack>/<name>`.
+
+#### Scenario: Update with force
+
+- **GIVEN** the user broke the line `# holo-answers:` of `media/plex` by hand, and a newer release exists
+- **WHEN** the user runs `holo update --force`
+- **THEN** holo leaves the file unchanged, logs that error, and exits with 1
+
+### Requirement: Variables during an update
+
+A `variable` question SHALL never need an answer in `holo update` or `--check`. When holo rewrites a file and a variable of a question that applies is not set, it SHALL log a note that names `holo env set <name>`.
+
+#### Scenario: Variable that is set
+
+- **GIVEN** `plex` has the `variable` question `MEDIA_DIR`, `holo env` stores it, and release `v1.5.0` changes the text of `plex`
+- **WHEN** the user runs `holo update`
+- **THEN** holo rewrites the file, and exits with 0
+
+### Requirement: Template that fails with the user's answers
+
+When a newer template cannot be filled in with the answers of a file, or the result breaks a rule for the file, `holo update` SHALL treat the template as invalid for that file: log a warning with the reason, leave the file unchanged, show `unknown template` in `--check`, and not change the exit code.
+
+#### Scenario: Mistake in one branch
+
+- **GIVEN** `media/plex` has the answer `caddy`, and the `plex` of release `v1.5.0` uses a name without an answer for `caddy`
+- **WHEN** the user runs `holo update`
+- **THEN** holo warns with the template, the repository and the line, leaves the file unchanged, and exits with 0
 
 ### Requirement: Only listed repositories during an update
 

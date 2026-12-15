@@ -41,6 +41,9 @@ There is no GitHub issue for this change.
   a permission system: the list of repositories is the only trust decision.
 - **New command `holo docker templates [--json]`** lists every template that
   `--template` accepts.
+- **New command `holo docker templates check <folder>`** lets an author, or the
+  CI of a repository, test templates before a release. It fills in each template
+  with every combination of answers and checks the results with Compose.
 - A file from a repository is a managed template file. Its first line records
   the repository and the release that it came from. The user's changes go in
   `compose.local.yml`, as for a built-in template.
@@ -75,8 +78,6 @@ names. An unknown name fails with exit code 1 instead of the usage error 2.
   controller, such as Traefik, would be a built-in template.
 - A scripting language, loops, or hooks in a template.
 - Questions in the built-in templates.
-- A command for authors that checks a folder of templates before its release.
-  It is planned with the community repository, which needs it.
 - Signatures. The checksum detects a damaged download. It does not protect
   against a repository owner who publishes a harmful template.
 - A cache of downloaded templates.
@@ -87,20 +88,22 @@ names. An unknown name fails with exit code 1 instead of the usage error 2.
 
 - `community-templates`: the list of template repositories, their release
   format, how holo finds a template, the questions that it asks, what it checks
-  and shows, `holo docker configure`, and the list of templates.
+  and shows, `holo docker configure`, the list of templates, and the check for
+  authors.
 
 ### Modified Capabilities
 
 - `service-management`: `--template` also takes a template from a repository,
-  and a managed file can record a repository.
+  a managed file can record a repository, and `configure` takes a service address.
 - `updates`: `holo update` also rewrites template files that came from a
   repository, with the stored answers, and `--check` may download a template archive.
 - `stack-deployment`: the convention checks of `up` and `config` also cover
-  services from a repository template.
+  services from a repository template, and `configure` warns in another checkout.
 - `host-preferences`: the key `template_repos`, its default and its variable.
 - `cli`: `holo docker templates` has `--json` and can log several errors.
 - `terminal-ui`: the output pane runs `holo docker templates`. `docker new` with
-  a template, and `docker configure`, run in the terminal.
+  a template, and `docker configure`, run in the terminal. The forms leave out
+  `--set`.
 
 ## Impact
 

@@ -127,7 +127,7 @@ file from a repository records the release that it came from:
 | --- | --- |
 | The repository is not in the list | Warn, leave the file |
 | The latest release is R or older | Up to date, no download |
-| Newer, and the template is missing or invalid | Warn, leave the file |
+| Newer, and the template is missing, invalid, or fails with the answers | Warn, leave the file |
 | Newer, and a question needs an answer | Error, leave the file, also with `--force` |
 | Newer, and the rendered text has the checksum H | Up to date |
 | Newer, the text differs, the file is not edited | Rewrite at the new release |
@@ -167,8 +167,10 @@ names and the access from the JSON. The folder has two reasons:
   than the pipe's buffer. `Cmd::feed_stdin` is for a short token only.
 
 `tempfile`, today a dev-dependency of `holo-docker`, makes the folder. The
-command runs without the variables of `holo env`, so no secret can reach its
-output or its errors.
+command gets the variables of `holo env`, as every `docker` command does. With
+`--no-interpolate`, Compose does not put one in its output: the trial had a set
+variable under `environment` and in `secrets`, and the output held only its name.
+Compose also did not look for a missing `env_file`.
 
 A trial with Compose v5.8.1 showed that this works with unset required
 variables, and how it writes the fields:
@@ -199,8 +201,9 @@ is the guard there, and the user's git shows the change.
 Three rules keep infra out of the repositories: a repository template with the
 name of a built-in one is invalid, `new` refuses the stack `infra`, and a
 template whose text contains `holo.ingress.controller` is invalid. The last one
-is a search in the text of the template, not in the rendered file, so it covers
-every answer. `holo update` and the list use it too, without Docker.
+is a search in the text of the template, so it covers every answer, and in the
+rendered text, so an answer or a joined text cannot add it. `holo update` and the
+list use it too, without Docker.
 
 A user can still put that label on a service of their own, as today.
 
@@ -261,7 +264,8 @@ type = "variable"
 
 `crates/holo-docker/src/questions.rs` owns the rules, the prompts and `--set`.
 It gets the input, the output and whether there is a terminal as arguments, so
-unit tests need no terminal. It has three sources of answers: `--set`, the
+unit tests need no terminal. It accepts only a template's own names from `--set`,
+and no error repeats another argument, because it could be a secret. It has three sources of answers: `--set`, the
 stored answers and the defaults. `new`, `configure` and `update` differ only in
 which of them they use, and whether they may prompt.
 
@@ -285,9 +289,11 @@ it as `${MEDIA_DIR:?run holo env set MEDIA_DIR}`.
 Alternative: every answer is a variable. Then two services of one template could
 not have different answers, and an answer could not add or remove a port.
 
-holo stores the values only after it created the service, so a refusal leaves no
-variable behind. When that fails, the service stays, and the error names the
-command. `--set` refuses such a question, because a value on the command line is
+holo stores all values in one write of `env.toml`, under its lock, after every
+check and before it writes the service's file. `holo-config` gets a function that
+sets several variables at once. So a refusal leaves no variable behind, and a full
+disk leaves no service without its variables. When only the last write fails, the
+values stay, which is what the user asked for. `--set` refuses such a question, because a value on the command line is
 visible to other processes. No error or debug line holds the value.
 
 ### 11. The text of a template
@@ -299,6 +305,9 @@ showed:
 
 - Both answers of `expose` gave valid Compose files from one template, and the
   text `{{upstreams 32400}}` and `${MEDIA_DIR}` stayed.
+- Its default comment marks `{# #}` removed text such as `{# text #}`, without an
+  error. The engine refuses empty marks. holo sets `[%#` and `#%]`, which its own
+  check of the tags refuses before the engine sees them.
 - It prints a boolean as `True`, so holo sets a formatter that prints `true` and
   `false`.
 - The options that remove the line of a block also remove the line end after a
@@ -312,8 +321,11 @@ showed:
   such as `[["a"]]` changes without one. The page for authors says to put both
   between `raw` tags.
 
-holo builds it without its default features, so there are no filters, functions
-or includes, and adds a limit on its work. The writer stops at 1 MiB, so the size
+holo builds it without its default features and adds `custom_syntax`, `fuel` and
+`serde`. So there are no filters, functions or includes. holo sets the strict
+mode for undefined names, because the default prints nothing for them, and a limit
+on the engine's work. The docs for authors name `==`, `!=`, `and`, `or`, `not` and
+parentheses. holo has no second check of the conditions. The writer stops at 1 MiB, so the size
 limit also holds while it renders. holo parses each template when it reads the
 archive, so a syntax error makes only that template invalid.
 
@@ -332,23 +344,44 @@ file, and `# holo-answers: {"image":"plexpass","expose":"lan"}`.
 `holo update` and `configure` read them from there. One file means one atomic
 write, and the answers move with the service folder and its git history. They are
 part of the text that the checksum covers. So a changed answers line counts as an
-edit, as for any other line, and a new question changes the text even when the
+edit, as for any other line. The line is always there, also as `{}`, so a missing
+one means an edit. A new question changes the text even when the
 Compose part stays the same.
 
 Alternative: a second file beside `compose.yml`. A failure between two writes
 could then leave answers that do not match the file.
 
-An update never guesses. It uses a default only for a question that the file has
-no answer for. When a stored answer is no longer valid, such as a choice that is
+An update never guesses. It uses a default only for a new question. When a stored answer is no longer valid, such as a choice that is
 gone, it stops for that file, because the default could be another image or a
-published port.
+published port. It also stops when a question is gone while another is new: that
+can be a renamed question, and its default could undo the user's choice.
 
 `configure` renders the latest release, because holo keeps no old one. So it also
 updates the file, and says so. It uses the checks and the safe rewrite of
 `holo update`, plus the Compose check, because new answers can add a helper
-service.
+service. `check_compose_names` then leaves out the service itself, or its own
+helpers would count as taken. It compares the new text with the file on disk, not
+with the checksum, so `--force` also restores an edited file with the same answers.
 
-### 13. Conventions and other features
+### 13. A check for authors
+
+An author cannot run Compose on a file with `[[ ]]` and `[% %]`. An update also
+goes to hosts without a Compose check. So the release process of a repository
+needs a test, and `holo docker templates check <folder>` is that test. It takes a
+folder, never the current one, as other holo commands do.
+
+It uses the reader of `repos.rs` on files from a folder in place of an archive,
+the code of `questions.rs` and `render.rs`, and `template_check.rs` for each
+different result. It sends no request. `docker compose config` needs no daemon, so
+it runs in a normal CI job.
+
+Every combination is the simple rule that finds a mistake in any branch. Equal
+results run through Compose once. 256 combinations are eight yes-no questions,
+which is more than a template should ask. A warning says when some are left out.
+A `text` question has no list of answers, so it needs a default or an `example`,
+such as a port. The user sees the example as a hint.
+
+### 14. Conventions and other features
 
 `up` and `config` skip the convention checks for built-in templates, because
 holo writes them. They run for a repository template. An author who needs an

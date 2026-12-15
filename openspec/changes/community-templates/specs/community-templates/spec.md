@@ -66,7 +66,7 @@ A template's folder name SHALL be 1 to 32 lowercase letters, digits and `-`, and
 
 ### Requirement: Ingress controllers stay built in
 
-Ingress controllers come only from holo's built-in templates. A template whose `compose.yml` contains the text `holo.ingress.controller`, anywhere in the file, SHALL be invalid.
+Ingress controllers come only from holo's built-in templates. A template whose `compose.yml` contains the text `holo.ingress.controller`, anywhere in the file, SHALL be invalid. holo SHALL also refuse a file that contains it once the answers are filled in.
 
 #### Scenario: Template for a controller
 
@@ -163,7 +163,7 @@ A template that breaks a rule SHALL not affect the other templates. holo SHALL l
 
 ### Requirement: Questions of a template
 
-`template.toml` MAY hold up to 20 `[[questions]]`. Each SHALL have a unique `name`, the text `ask` (one line of 1 to 200 characters, without control characters) and a `type`: `text`, `choice`, `yes-no` or `variable`. It MAY have `default` and `when`. Only a `choice` SHALL have `choices`: 2 to 20 entries with a `value` and an optional `label` of up to 100 characters. Only a `variable` MAY have `secret`, and it SHALL have no `default`. A question that breaks a rule makes the template invalid.
+`template.toml` MAY hold up to 20 `[[questions]]`. Each SHALL have a unique `name`, the text `ask` (one line of 1 to 200 characters, without control characters) and a `type`: `text`, `choice`, `yes-no` or `variable`. It MAY have `when` and, except a `variable`, `default`. A question that breaks a rule, or has a key that its type does not have, makes the template invalid.
 
 #### Scenario: Unknown type
 
@@ -171,9 +171,19 @@ A template that breaks a rule SHALL not affect the other templates. holo SHALL l
 - **WHEN** the user runs `holo docker new apps/notes --template notes`
 - **THEN** holo fails with an error that names the question and the type, and creates nothing
 
+### Requirement: Keys of a question type
+
+A `choice` SHALL have `choices`: 2 to 20 entries with a `value` and an optional `label` of up to 100 characters. A `text` question without a `default` SHALL have `example`, a valid answer that holo shows as a hint and that `holo docker templates check` uses. A `variable` MAY have `secret`, which is `true` or `false`.
+
+#### Scenario: Text without a default or an example
+
+- **GIVEN** a template `notes` with a `text` question `port` that has neither `default` nor `example`
+- **WHEN** the user runs `holo docker new apps/notes --template notes`
+- **THEN** holo fails with an error that `port` needs one of them, and creates nothing
+
 ### Requirement: Names of questions
 
-The name of a question SHALL be 1 to 32 lowercase letters, digits and `_`, start with a letter, and not be `name` or a word of the block syntax, such as `if` or `not`. The name of a `variable` question SHALL be one that `holo env set` accepts.
+The name of a `variable` question SHALL be one that `holo env set` accepts. The name of any other question SHALL be 1 to 32 lowercase letters, digits and `_`, start with a letter, and not be `name` or a word of the block syntax, such as `if` or `not`.
 
 #### Scenario: Reserved variable
 
@@ -202,7 +212,7 @@ A `default` SHALL be a valid answer, and in `template.toml` a `yes-no` default S
 
 ### Requirement: Conditional questions
 
-`when` SHALL name one or more earlier `choice` or `yes-no` questions, each with one of its answers. holo SHALL ask the question only when all of them have that answer. A question that it does not ask has no answer, also when it has a default.
+`when` SHALL name one or more earlier `choice` or `yes-no` questions, each with one of its answers: the `value` of a choice as text, or `true` or `false`. holo SHALL ask the question only when all of them have that answer. A question that it does not ask has no answer, also when it has a default.
 
 #### Scenario: Hostname only for Caddy
 
@@ -212,7 +222,7 @@ A `default` SHALL be a valid answer, and in `template.toml` a `yes-no` default S
 
 ### Requirement: Placeholders in a template
 
-holo SHALL replace `[[ name ]]` in a template's `compose.yml` with the service name, and `[[ <question> ]]` with the answer as it was given, or `true` or `false` for `yes-no`. It SHALL not read placeholders in an answer. It SHALL leave all other text as it is, such as `${MEDIA_DIR}` and `{{upstreams 32400}}`. A name without an answer SHALL be an error.
+holo SHALL replace `[[ name ]]` in a template's `compose.yml` with the service name, and `[[ <question> ]]` with the answer as it was given, or `true` or `false` for `yes-no`. It SHALL not read placeholders in an answer. It SHALL leave all other text as it is, such as `${MEDIA_DIR}`, `${#LIST}` and `{{upstreams 32400}}`. A name without an answer SHALL be an error.
 
 #### Scenario: Image and read-only mount
 
@@ -244,7 +254,7 @@ A template SHALL choose between lines with `[% if <condition> %]`, `[% elif <con
 
 ### Requirement: Ask for answers
 
-When stdin and stderr are terminals, `holo docker new` SHALL ask the questions in order on stderr, after its other checks and before it creates anything. It SHALL show the default, which Enter takes, and the choices with their numbers and labels. It SHALL take the value of a choice or its number, where a value wins. After an invalid answer, it SHALL say why and ask again. At the end of the input, it SHALL fail and create nothing.
+When stdin and stderr are terminals, `holo docker new` SHALL ask the questions in order on stderr, after its other checks and before it creates anything. It SHALL show the default, which Enter takes, and the choices with their numbers and labels. It SHALL take the value of a choice or its number, where a value wins, and also `y` and `n`. After an invalid answer, it SHALL say why and ask again. At the end of the input, it SHALL fail and create nothing.
 
 #### Scenario: Take the defaults
 
@@ -259,7 +269,7 @@ When stdin and stderr are terminals, `holo docker new` SHALL ask the questions i
 
 ### Requirement: Answers on the command line
 
-`--set <question>=<answer>`, which can repeat, SHALL answer a question that holo then does not ask. It needs `--template` with a template from a repository. holo SHALL fail and create nothing for a question that the template does not have or that its `when` leaves out, a question named twice, an invalid answer, or a `variable` question, for which the error names `holo env set`.
+`--set <question>=<answer>`, which can repeat, SHALL answer a question that holo then does not ask. It needs `--template` with a template from a repository. holo SHALL fail and create nothing for a question that the template does not have or that its `when` leaves out, a question named twice, an invalid answer, or a `variable` question, for which the error names `holo env set`. No error SHALL repeat the answer, or an argument that names no question of the template.
 
 #### Scenario: Answer one question
 
@@ -270,6 +280,12 @@ When stdin and stderr are terminals, `holo docker new` SHALL ask the questions i
 
 - **WHEN** the user runs `holo docker new media/plex --template plex --set colour=red`
 - **THEN** holo fails with an error that lists the questions of `plex`, asks nothing, and creates nothing
+
+#### Scenario: Secret on the command line
+
+- **GIVEN** `plex` has the `variable` question `PLEX_CLAIM`
+- **WHEN** the user runs `holo docker new media/plex --template plex` with `--set PLEX_CLAIM=example-value` or `--set example-value`
+- **THEN** holo fails, creates nothing, and stderr holds no `example-value`, also with `-vv`
 
 ### Requirement: Answers without a terminal
 
@@ -283,7 +299,7 @@ Without a terminal, holo SHALL use the default of each question that `--set` doe
 
 ### Requirement: Questions for a variable
 
-A `variable` question asks for a value that the whole host shares, such as `MEDIA_DIR`. holo SHALL ask it only when neither its environment, `holo env` nor the stack's `.env` sets that variable. After it creates the service, holo SHALL store the value as `holo env set` does. It SHALL not show the input of a question with `secret = true`. It SHALL never write the value to the service's file or a log line.
+A `variable` question asks for a value that the whole host shares, such as `MEDIA_DIR`. holo SHALL ask it only when neither its environment, `holo env` nor the stack's `.env` sets that variable. It SHALL not show the input of a question with `secret = true`. It SHALL never write the value to the service's file or a log line.
 
 #### Scenario: Variable not set yet
 
@@ -297,6 +313,16 @@ A `variable` question asks for a value that the whole host shares, such as `MEDI
 - **WHEN** the user creates a second service from `plex`
 - **THEN** holo does not ask for `MEDIA_DIR`
 
+### Requirement: Store the variables
+
+After every other check and before it writes the service's file, holo SHALL store all values of `variable` questions in one write of the env file. When that fails, holo SHALL fail, and neither store a value nor write the service's file. When writing the service's file then fails, the values stay, and the next run does not ask for them.
+
+#### Scenario: Env file that holo cannot write
+
+- **GIVEN** `plex` has two `variable` questions that are not set, and holo cannot write `env.toml`
+- **WHEN** the user runs `holo docker new media/plex --template plex` in a terminal and answers both
+- **THEN** holo fails with an error that names the file, stores neither value, and creates no service
+
 ### Requirement: Variable without a value
 
 When the user gives no value for a `variable` question, or when there is no terminal, holo SHALL create the service, and log a note that names `holo env set <name>`.
@@ -309,12 +335,17 @@ When the user gives no value for a `variable` question, or when there is no term
 
 ### Requirement: Stored answers
 
-After the header, a file from a repository SHALL have a comment line that says that holo manages the file and that changes belong in `compose.local.yml`. When the template asked questions, the next line SHALL be `# holo-answers: ` and a JSON object of the answers, in the order of the questions. Answers of `variable` questions SHALL not be in it. Both lines count for the checksum.
+After the header, a file from a repository SHALL have a comment line that says that holo manages the file and that changes belong in `compose.local.yml`. The next line SHALL be `# holo-answers: ` and a JSON object of the answers on one line, in the order of the questions. Values of `variable` questions SHALL not be in it. Both lines count for the checksum.
 
 #### Scenario: Answers in the file
 
 - **WHEN** the user creates `media/plex` with the answers `plexpass` to `image`, `lan` to `expose` and yes to `media_read_only`
 - **THEN** the third line of `plex/compose.yml` is `# holo-answers: {"image":"plexpass","expose":"lan","media_read_only":true}`
+
+#### Scenario: Template without questions
+
+- **WHEN** the user creates a service from a template without questions
+- **THEN** the third line of its `compose.yml` is `# holo-answers: {}`
 
 ### Requirement: Change the answers of a service
 
@@ -332,9 +363,29 @@ After the header, a file from a repository SHALL have a comment line that says t
 - **WHEN** the user runs `holo docker configure media/plex` and presses Enter at each question
 - **THEN** holo leaves the file unchanged, and says that nothing changed
 
+### Requirement: Stored answers that are not valid any more
+
+When the latest template no longer takes a stored answer, `holo docker configure` SHALL say so and ask that question without a default. Without a terminal, that question SHALL need `--set`. It SHALL drop the answer of a question that is gone.
+
+#### Scenario: Choice that is gone
+
+- **GIVEN** `media/plex` has the answer `beta` to `image`, and the latest release no longer offers `beta`
+- **WHEN** a script runs `holo docker configure media/plex` without `--set`
+- **THEN** holo leaves the file unchanged, and fails with an error that names `--set image=<answer>` and the choices
+
+### Requirement: Variables when configuring
+
+`holo docker configure` SHALL ask a `variable` question that applies and that is not set, and store its value also when the file does not change. It SHALL not ask for a variable that is set.
+
+#### Scenario: Service made by a script
+
+- **GIVEN** a script created `media/plex`, and `MEDIA_DIR` is not set
+- **WHEN** the user runs `holo docker configure media/plex` in a terminal, keeps every answer, and gives `/srv/media` for `MEDIA_DIR`
+- **THEN** holo stores `MEDIA_DIR`, and leaves `plex/compose.yml` unchanged
+
 ### Requirement: Services that cannot be configured
 
-`holo docker configure` SHALL fail and change nothing for a file that does not come from a repository in `template_repos`, a template without questions, a latest release that is older than the one in the header, and stored answers that holo cannot read. It SHALL also refuse an edited file, unless the user gives `--force`.
+`holo docker configure` SHALL fail and change nothing for a file that does not come from a repository in `template_repos`, a template without questions, and a latest release that is older than the one in the header. It SHALL also refuse an edited file, unless the user gives `--force`. With `--force`, it SHALL replace the file also when the answers stay the same, and ask without stored answers when it cannot read their line.
 
 #### Scenario: Built-in template
 
@@ -346,6 +397,12 @@ After the header, a file from a repository SHALL have a comment line that says t
 - **GIVEN** the user edited `plex/compose.yml` by hand
 - **WHEN** the user runs `holo docker configure media/plex`
 - **THEN** holo asks nothing, leaves the file unchanged, and fails with an error that names `compose.local.yml` and `--force`
+
+#### Scenario: Damaged answers
+
+- **GIVEN** the user broke the line `# holo-answers:` by hand
+- **WHEN** the user runs `holo docker configure media/plex --force` in a terminal
+- **THEN** holo says that it cannot read the old answers, asks the questions with the defaults of the template, and rewrites the file
 
 ### Requirement: Check a template with Compose
 
@@ -371,7 +428,7 @@ Before it creates a service from a repository template, holo SHALL read the rend
 
 ### Requirement: Compose names of repository templates
 
-`holo docker new` SHALL refuse a Compose service name of a repository template that the stack already uses, for a service folder or in another template file. It SHALL also refuse a new service, from any source, with a name that an existing file from a repository defines in that stack. When Compose cannot read such an existing file, holo SHALL log a warning that names its service, and skip it.
+`holo docker new` and `configure` SHALL refuse a Compose service name of a repository template that the stack already uses, for a service folder or in another template file. It SHALL also refuse a new service, from any source, with a name that an existing file from a repository defines in that stack. When Compose cannot read such an existing file, holo SHALL log a warning that names its service, and skip it.
 
 #### Scenario: Helper name in use
 
@@ -390,6 +447,12 @@ Before it creates a service from a repository template, holo SHALL read the rend
 - **GIVEN** `apps/notes` comes from that template, and its `compose.yml` is no longer valid
 - **WHEN** the user runs `holo docker new apps/web --image nginx:1.27`
 - **THEN** holo warns that it did not check the names of `notes`, and creates `web`
+
+#### Scenario: Configure a service with a helper
+
+- **GIVEN** `apps/notes` comes from that template
+- **WHEN** the user runs `holo docker configure apps/notes`
+- **THEN** holo does not count `notes` and `notes-db` of that service as names in use
 
 ### Requirement: Show the access of a template
 
@@ -451,7 +514,7 @@ When holo cannot read a repository, `holo docker templates` SHALL log an error t
 
 ### Requirement: List templates as JSON
 
-`holo docker templates --json` SHALL print an array of objects with the text fields `template`, `source`, `version` and `description`, in the order of the plain list. `source` is `built-in` or the repository. `version` is the version of a built-in template or the release of the repository. The array `questions` SHALL hold each question with the fields of its `template.toml`, and be empty for a template without questions.
+`holo docker templates --json` SHALL print an array of objects with the text fields `template`, `source`, `version` and `description`, in the order of the plain list. `source` is `built-in` or the repository. `version` is the version of a built-in template or the release of the repository. The array `questions` SHALL hold each question with the keys of its `template.toml`.
 
 #### Scenario: JSON
 
@@ -464,3 +527,35 @@ When holo cannot read a repository, `holo docker templates` SHALL log an error t
 - **GIVEN** `plex` asks `expose` with the choices `lan` and `caddy`
 - **WHEN** the user runs `holo docker templates --json`
 - **THEN** the `questions` of `plex` hold an object with `"name": "expose"`, `"type": "choice"` and both choices, so a script knows what `--set` takes
+
+### Requirement: Check a folder of templates
+
+`holo docker templates check <folder>` SHALL let an author test templates before a release. Each direct subfolder that holds a `compose.yml` or a `template.toml` is a template. holo SHALL check it by the rules for a template of a release, and SHALL log one line for each valid template and one error for each problem. It SHALL exit with 1 after an error, or when the folder has no template. It SHALL change nothing, send no request, and need no running Docker daemon.
+
+#### Scenario: Folder of the community repository
+
+- **GIVEN** a folder with `README.md`, `.github/`, and the valid templates `plex` and `notes`
+- **WHEN** an author runs `holo docker templates check` on it
+- **THEN** stderr has one line for `plex` and one for `notes`, and holo exits with 0
+
+#### Scenario: Template for a controller
+
+- **GIVEN** a folder with the valid template `plex` and a template `traefik` that holds `holo.ingress.controller`
+- **WHEN** an author runs `holo docker templates check` on it
+- **THEN** holo reports `plex` as valid, logs an error that names `traefik` and the rule, and exits with 1
+
+### Requirement: Check each combination of answers
+
+For each template, `holo docker templates check` SHALL fill in every combination of `choice` and `yes-no` answers that `when` allows, with the default or else the `example` of each `text` question, and the template's name as the service name. It SHALL check each different result with Compose, as `holo docker new` does. An error SHALL name the answers. Above 256 combinations, it SHALL check the first 256 and warn how many it left out.
+
+#### Scenario: Mistake in one branch
+
+- **GIVEN** a template `plex` that is valid for `expose=lan`, and uses the unknown name `[[ hostnme ]]` for `expose=caddy`
+- **WHEN** an author runs `holo docker templates check` on its folder
+- **THEN** holo logs an error that names `plex`, `expose=caddy` and the line, and exits with 1
+
+#### Scenario: Result that Compose refuses
+
+- **GIVEN** a template that has a wrong Compose key only when `gpu` is yes
+- **WHEN** an author runs `holo docker templates check` on its folder
+- **THEN** holo logs the message of Compose with `gpu=true`, and exits with 1

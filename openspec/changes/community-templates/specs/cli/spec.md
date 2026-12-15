@@ -2,7 +2,7 @@
 
 ### Requirement: Errors and exit codes
 
-holo SHALL report a failed command as one error line on stderr, with its context, and SHALL exit with a failure code. The exceptions are `holo update` and `holo docker templates`, with one error line for each item that failed. A successful built-in command SHALL exit with 0. holo SHALL load the configuration and the env file before it runs any command, so an invalid config file, env file or `HOLO_*` override stops every command.
+holo SHALL report a failed command as one error line on stderr, with its context, and SHALL exit with a failure code. The exceptions are `holo update` and `holo docker templates`, also with `check`, with one error line for each item that failed. A successful built-in command SHALL exit with 0. holo SHALL load the configuration and the env file before it runs any command, so an invalid config file, env file or `HOLO_*` override stops every command.
 
 #### Scenario: Invalid config file
 
