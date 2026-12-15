@@ -26,6 +26,42 @@ After the plugins, `holo update` SHALL check each service of each registered sta
 - **WHEN** the user runs `holo update`
 - **THEN** holo leaves the file unchanged and prints no row for it in `--check`
 
+### Requirement: Continue after a failed plugin
+
+When checking or installing one plugin fails, `holo update` SHALL log an error that names the plugin, continue with the next one, and exit with 1 at the end. A failure for holo itself, or a rate limit in the holo or plugin step, SHALL stop the command.
+
+#### Scenario: One plugin's repository is missing
+
+- **GIVEN** the managed plugins `alpha` and `beta`, and the repository of `alpha` returns 404
+- **WHEN** the user runs `holo update`
+- **THEN** holo logs an error for `alpha`, still updates `beta`, and exits with 1
+
+### Requirement: Check template files
+
+In `holo update --check`, the line of a file from a built-in template SHALL be `<stack>/<name>`, `<template> <version>`, and then `-> <version>`, `up to date`, `edited`, or `unknown template`. Any managed file that failed its check SHALL be `<stack>/<name>  failed`, with no value from its header, and a stack that holo couldn't scan SHALL be `<stack>  failed`. `--check` SHALL exit with 1 for a failed line, and SHALL refuse `--force` as a usage error.
+
+#### Scenario: Edited file in a check
+
+- **GIVEN** a stack registered as `main` with a managed Dockflare file at version 0 with hand edits
+- **WHEN** the user runs `holo update --check`
+- **THEN** stdout ends with the line `main/dockflare  dockflare 0  edited`, in aligned columns, no file changes, and holo exits with 0
+
+#### Scenario: Check when holo's release cannot be read
+
+- **GIVEN** the GitHub API cannot be reached
+- **WHEN** the user runs `holo update --check`
+- **THEN** holo prints the error, prints no table, and exits with 1
+
+### Requirement: Rate limit
+
+When GitHub answers 429, or 403 with `x-ratelimit-remaining: 0`, a `retry-after` header or a rate-limit message, holo SHALL stop sending requests and report an error that the rate limit is reached and when to try again, by default in a minute. Without a token, the error SHALL suggest setting `GITHUB_TOKEN` for the higher limit.
+
+#### Scenario: Anonymous limit used up
+
+- **GIVEN** no token is available, and the API answers 403 with `x-ratelimit-remaining: 0`
+- **WHEN** the user runs `holo update`
+- **THEN** holo fails with an error about the rate limit and its reset time that suggests setting `GITHUB_TOKEN`, and checks no plugin
+
 ## ADDED Requirements
 
 ### Requirement: Update template files from repositories
@@ -68,7 +104,7 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 
 ### Requirement: Only listed repositories during an update
 
-`holo update` SHALL read only repositories that a managed file records and that are in `template_repos`, each at most once per run. For a file whose repository is not in the list, it SHALL send no request, log a warning that says how to add the repository, leave the file alone, and not change the exit code.
+`holo update` SHALL read only repositories that a managed file records and that are in `template_repos`, each at most once per run. It SHALL compare their names without regard to ASCII case. For a file whose repository is not in the list, it SHALL send no request, log a warning that says how to add the repository, leave the file alone, and not change the exit code.
 
 #### Scenario: Repository removed from the list
 
@@ -84,7 +120,7 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 
 ### Requirement: Template repository problems during an update
 
-When holo cannot read a repository, `holo update` SHALL log one error, count each of its files as failed, continue, and exit with 1. After a rate limit in the template step, it SHALL send no more requests and fail the remaining files from repositories, but still check the files from built-in templates. When the repository has no valid template of that name any more, or its latest tag is not `vMAJOR.MINOR.PATCH`, holo SHALL log a warning, leave the file alone, and not change the exit code.
+When holo cannot read a repository, `holo update` SHALL log one error, count each of its files as failed, continue, and exit with 1. When the repository has no valid template of that name any more, or its latest tag is not `vMAJOR.MINOR.PATCH`, holo SHALL log a warning, leave the file alone, and not change the exit code.
 
 #### Scenario: Unreachable repository
 
@@ -98,9 +134,19 @@ When holo cannot read a repository, `holo update` SHALL log one error, count eac
 - **WHEN** the user runs `holo update`
 - **THEN** holo warns that the repository no longer has the template `plex`, leaves the file unchanged, and exits with 0
 
+### Requirement: Rate limit in the template step
+
+After a rate limit in the template step, `holo update` SHALL send no more requests, log that error once, and fail the remaining files from repositories. It SHALL still check the files from built-in templates, finish the command, and exit with 1.
+
+#### Scenario: Rate limit in a check
+
+- **GIVEN** `media/plex` comes from `l3uddz/holo-templates`, for which the API answers 429, and `infra/caddy` is up to date
+- **WHEN** the user runs `holo update --check`
+- **THEN** stdout has the rows `infra/caddy  caddy <version>  up to date` and `media/plex  failed`, stderr has one error about the rate limit, and holo exits with 1
+
 ### Requirement: Check template files from repositories
 
-In `holo update --check`, a file from a repository SHALL have a line in the form of the other template files, with releases as versions: `<stack>/<name>`, `<template> <release>`, and then `-> <release>`, `up to date`, `edited`, `unknown template`, `repository not listed`, or `invalid tag <tag>`. holo may download the template archive of a repository that has a newer release, to compare the text.
+In `holo update --check`, a file from a repository SHALL have a line in the form of the other template files, with releases as versions: `<stack>/<name>`, `<template> <release>`, and then `-> <release>`, `up to date`, `edited`, `unknown template`, `repository not listed`, or `invalid tag <tag>`. A template that is missing or invalid in the newer release is an `unknown template`. holo may download the template archive of a repository that has a newer release, to compare the text.
 
 #### Scenario: File from a repository in a check
 

@@ -65,12 +65,16 @@ would break a command that worked before.
 `holo-docker` needs the GitHub client, and `holo-update` depends on
 `holo-docker`, so the client can't stay in `holo-update`. A new crate,
 `crates/holo-release`, takes `github.rs` unchanged, and from `release.rs` the
-version, the release and asset types, the checksum check, the size-limited
-reader and the fixed limits. The binary-specific parts (`check_target`,
-`archive_name`, `extract`) stay in `holo-update`.
+version, the release and asset types, the checksum check and the size-limited
+reader. That reader gets its limit as a field, because its error names a fixed
+256 MiB today. The binary-specific parts (`check_target`, `archive_name`,
+`extract`) stay in `holo-update`. `holo update` keeps its platform check, so
+only `holo docker` works with templates on other platforms.
 
-The crate depends on `holo-config` (for the stored token), `holo-http` and
-`holo-log`. `HOLO_GITHUB_API` keeps working in debug builds only.
+The crate depends on `holo-config` (for the stored token) and `holo-http`.
+The client keeps following the API redirect that GitHub gives for a renamed
+repository, as it does for plugins. `HOLO_GITHUB_API` keeps working in debug
+builds only.
 
 Alternative: a trait that `holo-docker` defines and `holo-update` implements.
 `holo docker new` runs without `holo-update`, so the binary would have to pass
@@ -91,11 +95,15 @@ plex/
 repository, reads the entries in memory, and keeps each template or the
 reason why it is invalid. It matches paths exactly, after it drops a leading
 `./`. Two entries with the same path make that template invalid. Limits:
-5 MiB for the archive, 32 MiB inflated, 256 KiB for each file.
+5 MiB for the archive and 32 MiB inflated, which fail the repository, and
+256 KiB for each file, which makes only that template invalid. The rendered
+file with its header must fit `FILE_LIMIT` of `holo-sys` (1 MiB), or a later
+`holo update` could not read it. Both `new` and `update` check that.
 
 A `Repos` value lives for one command and holds the result for each
-repository, so a command reads each one at most once. It keeps errors too. A
-rate limit sets a flag that stops all later requests.
+repository, so a command reads each one at most once. It compares names without
+regard to ASCII case, and uses the spelling of `template_repos`. It keeps
+errors too. A rate limit sets a flag that stops all later requests.
 
 Alternative: the source archive that GitHub makes for a tag. It has no
 checksum file, and GitHub does not promise stable bytes.
@@ -131,40 +139,52 @@ release of the repository.
 repository with a release. Every place that asks "which built-in template is
 this" (`infra.rs`, `networks.rs`, `deploy.rs`, `overview.rs`) goes through one
 function that returns nothing for a repository. So a repository template
-called `caddy` can never act as the controller.
+called `caddy` never counts as the built-in one.
 
 An older holo reports such a file as malformed in `holo update`, and still
-deploys it. A downgrade is not supported.
+deploys it.
 
 ### 6. Check and report with Compose
 
 `crates/holo-docker/src/template_check.rs` runs
 
 ```sh
-docker compose --project-name holo --project-directory <stack> -f - \
-  config --no-interpolate --format json
+docker compose --project-name holo --project-directory <tmp> -f <tmp>/compose.yml \
+  config --no-interpolate --no-path-resolution --format json
 ```
 
-with the rendered text on stdin, and reads the service names, the labels and
-the access from the JSON. A trial with Compose v5.8.1 showed that this works
-with unset required variables, and how it writes the fields:
+on a copy of the text, alone in a new temporary folder, and reads the service
+names, the labels and the access from the JSON. The folder has two reasons:
 
-- A short port stays a string. A long port is an object.
-- A short volume whose source starts with `${` gets the type `volume`. A long
-  one gets the project folder as a prefix: `<stack>/${HOLO_DATA_DIR}/plex`.
+- Compose reads `.env` from the project folder, and its errors can quote a line
+  of it. The new folder has none, so holo can show the errors of Compose.
+  `Cmd::output` drops stderr today, so this read needs its own variant.
+- A pipe to stdin can block both sides when the text and the output are larger
+  than the pipe's buffer. `Cmd::feed_stdin` is for a short token only.
 
-So the code removes the `<stack>/` prefix before a `${`, and treats a source
-that starts with `${`, `/` or `.` as a path on the host. A bind mount counts
-as inside the data folder only when its source starts with
-`${HOLO_DATA_DIR}/` and has no `..` part.
+A trial with Compose v5.8.1 showed that this works with unset required
+variables, and how it writes the fields:
+
+- A port is a string or an object, also for the short form.
+- `labels` stays a list when the file has a list. Both forms count.
+- With `--no-path-resolution`, every path stays as the file writes it.
+- A short volume whose source is a variable gets the type `volume`, with the
+  variable as its source.
+
+So a volume is a path on the host when its type is `bind`, or when its source
+starts with `$`. It counts as inside the data folder only when its source
+starts with `${HOLO_DATA_DIR}/` and has no `..` part.
 
 The output holds only the template's own text, never a resolved variable, so
 holo may print values from it. It prints them without control characters.
 
 The list is information, not a permission system. The user chose to trust the
-repository, and reviews the file before `holo docker up`. A template can't
-hide a port or a mount by leaving it out of its metadata, because the list
-comes from the file.
+repository, and reviews the file before `holo docker up`. For the same reason,
+holo lists the label `holo.ingress.controller` and does not refuse it. Any
+Compose file can use that label today, for example to adopt a cloudflared that
+the user set up, and a check at creation only would not cover an update.
+A template can't hide a port or a mount by leaving it out of its metadata,
+because the list comes from the file.
 
 `holo update` does not run this check. It runs no `docker` command today, and
 an update must work while Docker is down. The release process of a repository
@@ -176,7 +196,11 @@ The built-in templates list their helpers in code. For a repository template
 they come from the check above. `check_compose_names` in `infra.rs` takes the
 list of names that the new service defines. For the existing files from a
 repository in the same stack, it runs the same Compose read and adds their
-names. It does so only when the stack has such a file.
+names. It does so only when the stack has such a file. When Compose fails for
+one, holo warns and skips it, so a broken service never blocks a new one.
+
+`managed_names` in the same file stays limited to built-in templates. `up` and
+`config` use it to skip the convention checks, and must not run this read.
 
 ### 8. Conventions and other features
 
@@ -212,6 +236,7 @@ file from a repository.
 ## Migration Plan
 
 Nothing to migrate: files from built-in templates keep their header, and the
-new preference has a default. To roll back, install the previous holo.
-Services from a repository keep deploying, and that holo reports their header
-as malformed in `holo update`.
+new preference has a default. To roll back, run `holo config unset
+template_repos` first, because an older holo refuses a config file with an
+unknown key. Then install the previous holo. Services from a repository keep
+deploying, and that holo reports their header as malformed in `holo update`.

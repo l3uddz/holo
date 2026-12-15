@@ -26,7 +26,8 @@ There is no GitHub issue for this change.
   `--template <owner>/<repo>/<template>` picks one repository of the list.
 - holo reads the new file with Docker Compose before it writes it, and shows
   the access that it asks for, such as published ports, devices, the Docker
-  socket and folders outside `data_dir`.
+  socket and folders outside `data_dir`. This is information for the user, not
+  a permission system: the list of repositories is the only trust decision.
 - **New command `holo docker templates [--json]`** lists every template that
   `--template` accepts.
 - A file from a repository is a managed template file. Its first line records
@@ -77,7 +78,9 @@ names. An unknown name fails with exit code 1 instead of the usage error 2.
   repository, and `--check` may download a template archive.
 - `stack-deployment`: the convention checks of `up` and `config` also cover
   services from a repository template.
-- `host-preferences`: the key `template_repos`.
+- `host-preferences`: the key `template_repos`, its default and its variable.
+- `cli`: `holo docker templates` has `--json` and can log several errors.
+- `terminal-ui`: the output pane runs `holo docker templates`.
 
 ## Impact
 
@@ -92,7 +95,9 @@ names. An unknown name fails with exit code 1 instead of the usage error 2.
   `holo plugin add` then shares.
 - `crates/holo-update` and `crates/holo-tui`: template versions become text.
 - `holo docker new` with a repository template and `holo docker templates`
-  need the network. `holo docker new` then also needs Docker Compose.
+  need the network. `holo docker new` with a repository template needs Docker
+  Compose. With `--image` or a built-in template, it uses Compose only when the
+  stack already has a service from a repository, and goes on without it.
 - Docs: `docs/services.md`, `docs/updating.md`, `docs/configuration.md`,
-  `docs/README.md`, the README roadmap, the agent topics and `AGENTS.md`. A
+  `docs/README.md`, `docs/SUMMARY.md`, the README roadmap, the agent topics and `AGENTS.md`. A
   new page, `docs/templates.md`, says how to use and publish templates.
