@@ -1,5 +1,5 @@
-//! End-to-end tests of `holo update` and `holo plugin` against local
-//! servers that stand in for the GitHub API and its asset storage.
+//! End-to-end tests against local servers that stand in for the GitHub API
+//! and its asset storage.
 //!
 //! Only debug builds read `HOLO_GITHUB_API`, so these tests would reach the
 //! real GitHub in a release build and are compiled only in debug builds.
@@ -278,14 +278,36 @@ impl Github {
         sums: Sums,
         direct: bool,
     ) {
-        let archive_name = format!("{binary}-{TARGET}.tar.gz");
+        self.publish_archive(
+            repo,
+            tag,
+            &format!("{binary}-{TARGET}.tar.gz"),
+            files,
+            sums,
+            direct,
+        );
+    }
+
+    fn publish_templates(&self, repo: &str, tag: &str, files: &[(&str, &[u8])], sums: Sums) {
+        self.publish_archive(repo, tag, "holo-templates.tar.gz", files, sums, true);
+    }
+
+    fn publish_archive(
+        &self,
+        repo: &str,
+        tag: &str,
+        archive_name: &str,
+        files: &[(&str, &[u8])],
+        sums: Sums,
+        direct: bool,
+    ) {
         let archive = archive(files);
         let sums_text = match sums {
             Sums::Good => Some(format!("{}  {archive_name}\n", hex(&archive))),
             Sums::Wrong => Some(format!("{}  {archive_name}\n", hex(b"other"))),
             Sums::Missing => None,
         };
-        let mut assets = vec![(archive_name, archive)];
+        let mut assets = vec![(archive_name.to_owned(), archive)];
         if let Some(text) = sums_text {
             assets.push(("SHA256SUMS".to_owned(), text.into_bytes()));
         }
@@ -2085,4 +2107,200 @@ fn plugin_ls_outputs_valid_json_when_empty_and_populated() {
     assert_eq!(json[0]["state"], "installed");
     assert_eq!(json[0]["repo"], "owner/holo-hello");
     assert_eq!(json[0]["version"], "1.2.3");
+}
+
+const TEMPLATE_REPOS: &str = "example/first,example/second";
+const TEMPLATE_REPO_FIRST: &str = "example/first";
+const TEMPLATE_REPO_SECOND: &str = "example/second";
+const TEMPLATE_COMPOSE: &[u8] = b"services: {}\n";
+const TEMPLATE_TOML: &[u8] = b"description = 'Example app'\n";
+
+fn templates_command(fx: &Fixture) -> Command {
+    let mut cmd = fx.holo();
+    cmd.env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPOS)
+        .args(["docker", "templates"]);
+    cmd
+}
+
+fn template_list(output: &[u8]) -> Vec<serde_json::Value> {
+    serde_json::from_slice(output).unwrap()
+}
+
+fn template_names(rows: &[serde_json::Value]) -> Vec<&str> {
+    rows.iter()
+        .map(|row| row["template"].as_str().unwrap())
+        .collect()
+}
+
+#[test]
+fn docker_templates_orders_repositories_and_qualifies_shadowed_names() {
+    let fx = Fixture::new();
+    fx.github.publish_templates(
+        TEMPLATE_REPO_FIRST,
+        "v1.4.0",
+        &[
+            ("plex/compose.yml", TEMPLATE_COMPOSE),
+            ("plex/template.toml", TEMPLATE_TOML),
+            ("notes/compose.yml", TEMPLATE_COMPOSE),
+        ],
+        Sums::Good,
+    );
+    fx.github.publish_templates(
+        TEMPLATE_REPO_SECOND,
+        "v2.0.0",
+        &[
+            ("plex/compose.yml", TEMPLATE_COMPOSE),
+            ("plex/template.toml", TEMPLATE_TOML),
+            ("notes/compose.yml", TEMPLATE_COMPOSE),
+            ("notes/template.toml", TEMPLATE_TOML),
+            ("blog/compose.yml", TEMPLATE_COMPOSE),
+            ("blog/template.toml", TEMPLATE_TOML),
+        ],
+        Sums::Good,
+    );
+    // The release exists, but no listing should read it.
+    fx.github.publish_templates(
+        "example/unlisted",
+        "v2.0.0",
+        &[
+            ("unlisted/compose.yml", TEMPLATE_COMPOSE),
+            ("unlisted/template.toml", TEMPLATE_TOML),
+        ],
+        Sums::Good,
+    );
+
+    let result = templates_command(&fx)
+        .arg("--json")
+        .assert()
+        .success()
+        .stderr(
+            predicate::str::contains("notes")
+                .and(predicate::str::contains(TEMPLATE_REPO_FIRST))
+                .and(predicate::str::contains("missing template.toml")),
+        );
+    let rows = template_list(&result.get_output().stdout);
+    assert_eq!(
+        template_names(&rows),
+        [
+            "dockflare",
+            "caddy",
+            "autoheal",
+            "plex",
+            "blog",
+            "example/second/notes",
+            "example/second/plex",
+        ]
+    );
+    assert_eq!(rows[0]["source"], "built-in");
+    assert_eq!(
+        rows[3],
+        serde_json::json!({
+            "template": "plex", "source": TEMPLATE_REPO_FIRST,
+            "version": "1.4.0", "description": "Example app",
+        })
+    );
+    assert_eq!(
+        (rows[6]["source"].as_str(), rows[6]["version"].as_str()),
+        (Some(TEMPLATE_REPO_SECOND), Some("2.0.0"))
+    );
+    assert_eq!(
+        fx.github.api.paths(),
+        [
+            "/repos/example/first/releases/latest",
+            "/assets/example/first/holo-templates.tar.gz",
+            "/assets/example/first/SHA256SUMS",
+            "/repos/example/second/releases/latest",
+            "/assets/example/second/holo-templates.tar.gz",
+            "/assets/example/second/SHA256SUMS",
+        ]
+    );
+    assert!(!fx.docker_log().exists());
+}
+
+#[test]
+fn docker_templates_prints_other_repositories_after_a_failure() {
+    let fx = Fixture::new();
+    fx.github.publish_templates(
+        TEMPLATE_REPO_SECOND,
+        "v1.4.0",
+        &[
+            ("notes/compose.yml", TEMPLATE_COMPOSE),
+            ("notes/template.toml", TEMPLATE_TOML),
+        ],
+        Sums::Good,
+    );
+    let result = templates_command(&fx)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "GitHub answered 404 for example/first",
+        ));
+    let out = std::str::from_utf8(&result.get_output().stdout).unwrap();
+    let names: Vec<_> = out
+        .lines()
+        .map(|line| line.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["dockflare", "caddy", "autoheal", "example/second/notes"]
+    );
+    assert!(
+        out.lines()
+            .last()
+            .unwrap()
+            .contains("example/second  Example app"),
+        "{out}"
+    );
+}
+
+#[test]
+fn docker_templates_makes_no_further_requests_after_a_rate_limit() {
+    let fx = Fixture::new();
+    fx.github.latest(TEMPLATE_REPO_FIRST, Reply::status(429));
+    let result = templates_command(&fx)
+        .arg("--json")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("GitHub's rate limit is reached"));
+    let rows = template_list(&result.get_output().stdout);
+    assert_eq!(template_names(&rows), ["dockflare", "caddy", "autoheal"]);
+    assert_eq!(
+        fx.github.api.paths(),
+        ["/repos/example/first/releases/latest"]
+    );
+}
+
+#[test]
+fn docker_templates_rejects_a_bad_tag_or_checksum() {
+    for (tag, sums, reason) in [
+        ("latest", Sums::Good, "not vMAJOR.MINOR.PATCH"),
+        (
+            "v1.4.0",
+            Sums::Wrong,
+            "checksum of `holo-templates.tar.gz` does not match",
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.github.publish_templates(
+            TEMPLATE_REPO_FIRST,
+            tag,
+            &[
+                ("notes/compose.yml", TEMPLATE_COMPOSE),
+                ("notes/template.toml", TEMPLATE_TOML),
+            ],
+            sums,
+        );
+        let result = templates_command(&fx)
+            .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPO_FIRST)
+            .arg("--json")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(reason));
+        let rows = template_list(&result.get_output().stdout);
+        assert_eq!(template_names(&rows), ["dockflare", "caddy", "autoheal"]);
+        assert_eq!(
+            fx.github.api.paths().len(),
+            if tag == "latest" { 1 } else { 3 }
+        );
+    }
 }

@@ -19,9 +19,9 @@
 
 ## 4. Read template repositories (`feat(docker): read templates from repositories`)
 
-- [ ] 4.1 Add `crates/holo-docker/src/repos.rs` as design.md describes, with unit tests: an archive with other files, a path with `..`, a link, a duplicate entry, a file over 256 KiB that leaves the other templates valid, text that is not UTF-8, a missing or bad `template.toml`, an unknown key, a built-in name, the text `holo.ingress.controller`, a damaged gzip stream. Add `tar`, `flate2` and `toml` to the crate.
-- [ ] 4.2 Add the lookup: built-in first, list order, stop on a failure, `<owner>/<repo>/<template>`, and the error for a repository that is not listed.
-- [ ] 4.3 Add `holo docker templates` with `--json`, and add it to `PANE_COMMANDS` in `crates/holo-tui/src/action.rs`, which `palette_covers_the_cli` checks. End-to-end tests against a local server: the order, a template hidden by a valid and by an invalid one, a failed first repository with exit code 1, and no request for a repository outside the list.
+- [x] 4.1 Add `crates/holo-docker/src/repos.rs` as design.md describes, with unit tests: an archive with other files, a path with `..`, a link, a duplicate entry, a file over 256 KiB that leaves the other templates valid, text that is not UTF-8, a missing or bad `template.toml`, an unknown key, a built-in name, the text `holo.ingress.controller`, a damaged gzip stream. Add `tar`, `flate2` and `toml` to the crate.
+- [x] 4.2 Add the lookup: built-in first, list order, stop on a failure, `<owner>/<repo>/<template>`, and the error for a repository that is not listed.
+- [x] 4.3 Add `holo docker templates` with `--json`, and add it to `PANE_COMMANDS` in `crates/holo-tui/src/action.rs`, which `palette_covers_the_cli` checks. End-to-end tests against a local server: the order, a template hidden by a valid and by an invalid one, a failed first repository with exit code 1, and no request for a repository outside the list.
 
 ## 5. Questions and text of a template (`feat(docker): add template questions`)
 

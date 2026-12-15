@@ -27,6 +27,7 @@ const PANE_COMMANDS: &[&str] = &[
     "docker enable",
     "docker disable",
     "docker new",
+    "docker templates",
     "backup ls",
     "backup show",
     "backup rm",

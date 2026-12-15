@@ -51,6 +51,15 @@ impl Template {
         }
     }
 
+    /// Description for the template list.
+    pub(crate) const fn description(self) -> &'static str {
+        match self {
+            Self::Dockflare => "Manage Cloudflare tunnel routes",
+            Self::Caddy => "Serve direct routes through Caddy",
+            Self::Autoheal => "Restart unhealthy containers",
+        }
+    }
+
     /// The template named `name`, if this holo has it.
     pub(crate) fn from_name(name: &str) -> Option<Self> {
         Self::ALL

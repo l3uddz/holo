@@ -118,7 +118,7 @@ impl Header {
     }
 }
 
-fn is_template_name(name: &str) -> bool {
+pub(crate) fn is_template_name(name: &str) -> bool {
     (1..=TEMPLATE_NAME_LIMIT).contains(&name.len())
         && name
             .bytes()

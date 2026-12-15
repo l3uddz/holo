@@ -702,6 +702,7 @@ dependencies = [
  "anyhow",
  "clap",
  "dotenvy",
+ "flate2",
  "holo-agent",
  "holo-cloudflare",
  "holo-config",
@@ -713,7 +714,9 @@ dependencies = [
  "serde_json",
  "sha2",
  "signal-hook 0.4.6",
+ "tar",
  "tempfile",
+ "toml",
  "tracing",
 ]
 

@@ -36,6 +36,7 @@ mod ops;
 mod overrides;
 pub mod overview;
 mod project;
+mod repos;
 mod scaffold;
 mod socket;
 mod stack;
@@ -102,6 +103,12 @@ enum DockerCommand {
         /// Registered stacks, in this order [default: every registered stack]
         #[arg(value_name = "STACK")]
         stacks: Vec<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List built-in and repository templates
+    Templates {
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -262,6 +269,7 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
                 list(&selected).map(ok)
             }
         }
+        DockerCommand::Templates { json } => repos::list(&config, *json),
         DockerCommand::Ps { stacks, json } => ops::ps(
             &config,
             &target::select(&config, stacks, Order::InfraFirst)?,
