@@ -102,6 +102,26 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 - **WHEN** the user runs `holo update`
 - **THEN** holo leaves the file unchanged, logs that it is up to date, and exits with 0
 
+### Requirement: Answers during an update
+
+`holo update` SHALL render a template with the answers in the file, and ask nothing. An answer stays when the template still has the question and the answer is valid. holo SHALL drop the answer of a question that is gone or that `when` now leaves out. For a question without an answer, it SHALL use the default, and log the question and that answer when it rewrites the file.
+
+#### Scenario: New question with a default
+
+- **GIVEN** `media/plex` has the answers `plexpass` and `lan`, and release `v1.5.0` adds the question `gpu` with the default no
+- **WHEN** the user runs `holo update`
+- **THEN** holo rewrites the file with `plexpass`, `lan` and no GPU, and logs that `gpu` uses its default and that `holo docker configure media/plex` changes it
+
+### Requirement: Update that needs an answer
+
+When a newer template has a question without a default and without an answer, or no longer takes the stored answer, or when holo cannot read the stored answers, `holo update` SHALL leave the file unchanged, log an error that names `holo docker configure <stack>/<name>`, continue, and exit with 1. In `--check`, its row SHALL end in `needs answers`, without a failure. `--force` SHALL not change this.
+
+#### Scenario: Choice that is gone
+
+- **GIVEN** `media/plex` has the answer `beta` to `image`, and release `v1.5.0` no longer offers `beta`
+- **WHEN** the user runs `holo update`
+- **THEN** holo does not use another image, leaves the file unchanged, names `image` and `holo docker configure media/plex` in an error, and exits with 1
+
 ### Requirement: Only listed repositories during an update
 
 `holo update` SHALL read only repositories that a managed file records and that are in `template_repos`, each at most once per run. It SHALL compare their names without regard to ASCII case. For a file whose repository is not in the list, it SHALL send no request, log a warning that says how to add the repository, leave the file alone, and not change the exit code.
@@ -146,7 +166,7 @@ After a rate limit in the template step, `holo update` SHALL send no more reques
 
 ### Requirement: Check template files from repositories
 
-In `holo update --check`, a file from a repository SHALL have a line in the form of the other template files, with releases as versions: `<stack>/<name>`, `<template> <release>`, and then `-> <release>`, `up to date`, `edited`, `unknown template`, `repository not listed`, or `invalid tag <tag>`. A template that is missing or invalid in the newer release is an `unknown template`. holo may download the template archive of a repository that has a newer release, to compare the text.
+In `holo update --check`, a file from a repository SHALL have a line in the form of the other template files, with releases as versions: `<stack>/<name>`, `<template> <release>`, and then `-> <release>`, `up to date`, `edited`, `unknown template`, `needs answers`, `repository not listed`, or `invalid tag <tag>`. A template that is missing or invalid in the newer release is an `unknown template`. holo may download the template archive of a repository that has a newer release, to compare the text.
 
 #### Scenario: File from a repository in a check
 

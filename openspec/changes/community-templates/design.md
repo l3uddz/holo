@@ -21,6 +21,8 @@ The maintainer decided:
 - The community repository is the first entry of a list. Users add only
   repositories that they trust.
 - `holo update` updates files from repositories too.
+- A template can ask questions, so that the file suits the host.
+- Infra stays in holo: its names and the ingress controller role are reserved.
 
 ## Goals / Non-Goals
 
@@ -93,7 +95,8 @@ plex/
 
 `crates/holo-docker/src/repos.rs` owns this: it downloads the archive of a
 repository, reads the entries in memory, and keeps each template or the
-reason why it is invalid. It matches paths exactly, after it drops a leading
+reason why it is invalid. `tar`, `flate2` and `toml` become dependencies of
+`holo-docker`. It matches paths exactly, after it drops a leading
 `./`. Two entries with the same path make that template invalid. Limits:
 5 MiB for the archive and 32 MiB inflated, which fail the repository, and
 256 KiB for each file, which makes only that template invalid. The rendered
@@ -125,6 +128,7 @@ file from a repository records the release that it came from:
 | The repository is not in the list | Warn, leave the file |
 | The latest release is R or older | Up to date, no download |
 | Newer, and the template is missing or invalid | Warn, leave the file |
+| Newer, and a question needs an answer | Error, leave the file, also with `--force` |
 | Newer, and the rendered text has the checksum H | Up to date |
 | Newer, the text differs, the file is not edited | Rewrite at the new release |
 | Newer, the text differs, the file is edited | Error, or rewrite with `--force` |
@@ -154,7 +158,7 @@ docker compose --project-name holo --project-directory <tmp> -f <tmp>/compose.ym
 ```
 
 on a copy of the text, alone in a new temporary folder, and reads the service
-names, the labels and the access from the JSON. The folder has two reasons:
+names and the access from the JSON. The folder has two reasons:
 
 - Compose reads `.env` from the project folder, and its errors can quote a line
   of it. The new folder has none, so holo can show the errors of Compose.
@@ -162,11 +166,14 @@ names, the labels and the access from the JSON. The folder has two reasons:
 - A pipe to stdin can block both sides when the text and the output are larger
   than the pipe's buffer. `Cmd::feed_stdin` is for a short token only.
 
+`tempfile`, today a dev-dependency of `holo-docker`, makes the folder. The
+command runs without the variables of `holo env`, so no secret can reach its
+output or its errors.
+
 A trial with Compose v5.8.1 showed that this works with unset required
 variables, and how it writes the fields:
 
 - A port is a string or an object, also for the short form.
-- `labels` stays a list when the file has a list. Both forms count.
 - With `--no-path-resolution`, every path stays as the file writes it.
 - A short volume whose source is a variable gets the type `volume`, with the
   variable as its source.
@@ -179,10 +186,7 @@ The output holds only the template's own text, never a resolved variable, so
 holo may print values from it. It prints them without control characters.
 
 The list is information, not a permission system. The user chose to trust the
-repository, and reviews the file before `holo docker up`. For the same reason,
-holo lists the label `holo.ingress.controller` and does not refuse it. Any
-Compose file can use that label today, for example to adopt a cloudflared that
-the user set up, and a check at creation only would not cover an update.
+repository, and reviews the file before `holo docker up`.
 A template can't hide a port or a mount by leaving it out of its metadata,
 because the list comes from the file.
 
@@ -190,7 +194,25 @@ because the list comes from the file.
 an update must work while Docker is down. The release process of a repository
 is the guard there, and the user's git shows the change.
 
-### 7. Compose service names
+### 7. Infra stays in holo
+
+Three rules keep infra out of the repositories: a repository template with the
+name of a built-in one is invalid, `new` refuses the stack `infra`, and a
+template whose text contains `holo.ingress.controller` is invalid. The last one
+is a search in the text of the template, not in the rendered file, so it covers
+every answer. `holo update` and the list use it too, without Docker.
+
+A user can still put that label on a service of their own, as today.
+
+The search stops a template that takes the role by mistake or by design in the
+open. An author could hide the label with a YAML escape. That author could as
+well mount the Docker socket, so holo does not look for it.
+
+When a later holo gets a built-in template, such as `traefik`, that name wins
+over a repository template. Files that came from the repository keep working,
+and `holo update` reports their template as invalid.
+
+### 8. Compose service names
 
 The built-in templates list their helpers in code. For a repository template
 they come from the check above. `check_compose_names` in `infra.rs` takes the
@@ -202,7 +224,131 @@ one, holo warns and skips it, so a broken service never blocks a new one.
 `managed_names` in the same file stays limited to built-in templates. `up` and
 `config` use it to skip the convention checks, and must not run this read.
 
-### 8. Conventions and other features
+### 9. Questions are data, not code
+
+`template.toml` describes the questions:
+
+```toml
+description = "Plex Media Server"
+
+[[questions]]
+name = "expose"
+ask = "How do you want to reach Plex?"
+type = "choice"
+choices = [
+  { value = "lan", label = "On my LAN" },
+  { value = "caddy", label = "Remotely, through Caddy" },
+]
+
+[[questions]]
+name = "hostname"
+ask = "Which hostname?"
+type = "text"
+default = "[[ name ]].${HOLO_PUBLIC_DOMAIN:?run holo config set public_domain <domain>}"
+when = { expose = "caddy" }
+
+[[questions]]
+name = "media_read_only"
+ask = "Mount your media read-only?"
+type = "yes-no"
+default = true
+
+[[questions]]
+name = "MEDIA_DIR"
+ask = "Which folder holds your media?"
+type = "variable"
+```
+
+`crates/holo-docker/src/questions.rs` owns the rules, the prompts and `--set`.
+It gets the input, the output and whether there is a terminal as arguments, so
+unit tests need no terminal. It has three sources of answers: `--set`, the
+stored answers and the defaults. `new`, `configure` and `update` differ only in
+which of them they use, and whether they may prompt.
+
+holo refuses a key or a type that it does not know. If it ignored one, a template
+for a newer holo would give a wrong file. The other
+templates of the repository still work.
+
+Alternative: a script in the template, or an embedded language such as Lua or
+Rhai. A script would run on the host when the user creates a service and on each
+update, before the user can read the result. Questions can only change the text
+of one Compose file, which the user reviews before `up`.
+
+### 10. `variable` questions fill `holo env`
+
+Two kinds of values exist. An answer belongs to one service and can change which
+lines the file has. A variable belongs to the host: two Plex services share
+`MEDIA_DIR`, and a secret must not be in a file that the user commits. So a
+`variable` question stores its value with `holo env`, and the Compose file reads
+it as `${MEDIA_DIR:?run holo env set MEDIA_DIR}`.
+
+Alternative: every answer is a variable. Then two services of one template could
+not have different answers, and an answer could not add or remove a port.
+
+holo stores the values only after it created the service, so a refusal leaves no
+variable behind. When that fails, the service stays, and the error names the
+command. `--set` refuses such a question, because a value on the command line is
+visible to other processes. No error or debug line holds the value.
+
+### 11. The text of a template
+
+`crates/holo-docker/src/render.rs` uses `minijinja` with `[[ ]]` for values and
+`[% %]` for blocks. Its default `{{ }}` would collide with the labels of
+caddy-docker-proxy, such as `{{upstreams 32400}}`. A trial with version 2.24
+showed:
+
+- Both answers of `expose` gave valid Compose files from one template, and the
+  text `{{upstreams 32400}}` and `${MEDIA_DIR}` stayed.
+- It prints a boolean as `True`, so holo sets a formatter that prints `true` and
+  `false`.
+- The options that remove the line of a block also remove the line end after a
+  tag at the end of a line with text, which would join two lines. So a tag must
+  stand alone on its line. holo checks that itself, line by line, and at the same
+  place refuses every tag except `if`, `elif`, `else`, `endif`, `raw` and
+  `endraw`.
+- A name without a value is an error only in a branch that runs. So a mistake in
+  one branch shows only for that answer. It never gives a wrong file.
+- `[[` in a shell test such as `[[ -f /x ]]` is an error, and a nested YAML list
+  such as `[["a"]]` changes without one. The page for authors says to put both
+  between `raw` tags.
+
+holo builds it without its default features, so there are no filters, functions
+or includes, and adds a limit on its work. The writer stops at 1 MiB, so the size
+limit also holds while it renders. holo parses each template when it reads the
+archive, so a syntax error makes only that template invalid.
+
+Alternative: our own replacement code with one form of `if`. It saves one small
+dependency, but `and`, `or` and `elif` would come next, with our own errors and
+docs. The syntax of Jinja is known from Ansible and Home Assistant.
+
+A template for a repository uses `[[ name ]]`. The built-in ones keep `__NAME__`,
+so their text and version do not change.
+
+### 12. The answers are in the file
+
+The file starts with three lines: the header, a comment that holo manages the
+file, and `# holo-answers: {"image":"plexpass","expose":"lan"}`.
+
+`holo update` and `configure` read them from there. One file means one atomic
+write, and the answers move with the service folder and its git history. They are
+part of the text that the checksum covers. So a changed answers line counts as an
+edit, as for any other line, and a new question changes the text even when the
+Compose part stays the same.
+
+Alternative: a second file beside `compose.yml`. A failure between two writes
+could then leave answers that do not match the file.
+
+An update never guesses. It uses a default only for a question that the file has
+no answer for. When a stored answer is no longer valid, such as a choice that is
+gone, it stops for that file, because the default could be another image or a
+published port.
+
+`configure` renders the latest release, because holo keeps no old one. So it also
+updates the file, and says so. It uses the checks and the safe rewrite of
+`holo update`, plus the Compose check, because new answers can add a helper
+service.
+
+### 13. Conventions and other features
 
 `up` and `config` skip the convention checks for built-in templates, because
 holo writes them. They run for a repository template. An author who needs an
@@ -232,6 +378,14 @@ file from a repository.
   workflow runs one template through the current Compose.
 - [The TUI form and completions lose the three names] → `holo docker
   templates` lists them, and the error for an unknown name points to it.
+- [An update adds a helper service whose name the stack already uses] → The check
+  of names needs Compose, so it runs only for `new` and `configure`. Compose
+  would merge both definitions without an error. The page for authors says to
+  add a helper only in a major release, and the user's git shows it.
+- [An answer is wrong for YAML] → The author puts a text answer between double
+  quotes, and holo refuses `"` and `\` in it. Compose checks the new file.
+- [A user puts a secret in a text answer] → It would be in the file. Authors use
+  a `variable` question for a secret. The docs say so.
 
 ## Migration Plan
 
