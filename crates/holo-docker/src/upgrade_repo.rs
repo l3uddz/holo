@@ -108,10 +108,13 @@ impl<'a> RepoUpdates<'a> {
             warn!("template of {id}: not updated, because {err:#}");
             TemplateStatus::NotListed
         })?;
-        let limited = self.repos.rate_limited();
+        // The error of the repository that met the limit covers this file.
+        if self.repos.rate_limited() {
+            return Err(TemplateStatus::Failed);
+        }
         let tag = match self.repos.tag(repo) {
             Ok(tag) => tag.to_owned(),
-            Err(err) => return Err(self.fail(repo, &err, limited)),
+            Err(err) => return Err(self.fail(repo, &err)),
         };
         let Some(latest) = Version::from_tag(&tag) else {
             warn!(
@@ -125,7 +128,7 @@ impl<'a> RepoUpdates<'a> {
         }
         let template = match self.repos.template(repo, name) {
             Ok(template) => template,
-            Err(err) => return Err(self.fail(repo, &err, limited)),
+            Err(err) => return Err(self.fail(repo, &err)),
         };
         match template {
             Some(Ok(template)) => Ok(template),
@@ -145,11 +148,9 @@ impl<'a> RepoUpdates<'a> {
         }
     }
 
-    /// Logs that holo cannot read `repo`, once for all its files. After a
-    /// rate limit, which `limited` says holo met before this file, the
-    /// error of the first repository covers the others.
-    fn fail(&mut self, repo: &'a str, err: &anyhow::Error, limited: bool) -> TemplateStatus {
-        if self.failed.insert(repo) && !limited {
+    /// Logs that holo cannot read `repo`, once for all its files.
+    fn fail(&mut self, repo: &'a str, err: &anyhow::Error) -> TemplateStatus {
+        if self.failed.insert(repo) {
             error!("cannot read templates from {repo}: {err:#}");
         }
         TemplateStatus::Failed

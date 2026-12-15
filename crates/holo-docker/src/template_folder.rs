@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{ErrorKind, Read as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -12,6 +12,7 @@ use holo_config::Config;
 use holo_log::done;
 use tracing::{error, warn};
 
+use crate::managed::{self, FIRST_LINE_LIMIT};
 use crate::questions::Answers;
 use crate::render;
 use crate::repos::{COMPOSE, Contents, Files, MANIFEST, TEMPLATE_FILE_LIMIT, read_template};
@@ -76,8 +77,12 @@ fn subfolders(folder: &Path) -> Result<BTreeSet<String>> {
 /// `None` when the folder has no such file.
 fn read_file(dir: &Path, name: &str) -> Option<Result<String>> {
     let path = dir.join(name);
-    let meta = path.symlink_metadata().ok()?;
+    let meta = match path.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => return None,
+        meta => meta,
+    };
     let read = || {
+        let meta = meta.with_context(|| format!("cannot read `{name}`"))?;
         ensure!(meta.is_file(), "`{name}` must be a regular file");
         ensure!(
             meta.len() <= TEMPLATE_FILE_LIMIT,
@@ -134,6 +139,13 @@ fn check_result(
     seen: &mut BTreeSet<String>,
 ) -> Result<()> {
     let text = render::render(&template.compose, name, answers)?;
+    // holo adds its own first lines, and their length depends on the host.
+    let added = managed::repository_comments(answers)?.len();
+    ensure!(
+        u64::try_from(text.len() + added)
+            .is_ok_and(|len| len + FIRST_LINE_LIMIT <= holo_sys::dir::FILE_LIMIT),
+        "the file would be larger than 1 MiB"
+    );
     if !seen.insert(text.clone()) {
         return Ok(());
     }

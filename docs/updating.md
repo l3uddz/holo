@@ -66,8 +66,8 @@ The line of a guidance block shows the path of its `AGENTS.md`,
 `--check` exits with 1 for a `failed` line. It also exits with 1 when holo
 cannot read its own latest release; then it prints the error and no table.
 It does not take `--force`.
-It compares the files with the templates of the holo that runs it. So after
-an update of holo, `holo update` can still rewrite files that `--check`
+It compares the files from built-in templates with the templates of the holo
+that runs it. So after an update of holo, `holo update` can still rewrite files that `--check`
 showed as `up to date`. For a file from a community template, it reads the
 latest release of the repository.
 
@@ -203,8 +203,9 @@ download URL.
 - If an error says that a template file was edited by hand at an older
   version, holo left it alone. Copy the changes that you want to keep
   to `compose.local.yml` next to it. Then run `holo update --force`.
-  `--force` replaces every edited template file, so save the changes of each
-  file first.
+  `--force` replaces every edited file whose template changed, so save the
+  changes of each file first. If the error names `holo docker configure`, run
+  that command, because `--force` does not help there.
 - If a file is broken, holo reports an error, even with `--force`. A file is
   broken when its first line is malformed, when it is behind a link, or when
   `compose.yml` is not a regular file.

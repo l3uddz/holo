@@ -50,7 +50,7 @@ Each template SHALL be a top-level folder of the archive that holds the regular 
 
 ### Requirement: Valid templates
 
-A template's folder name SHALL be 1 to 32 lowercase letters, digits and `-`, and not the name of a built-in template. Its `template.toml` SHALL hold the string `description`: one line of 1 to 100 characters, without control characters. It MAY hold `questions`, and no other key. Its `compose.yml` SHALL be non-empty UTF-8 text that does not start with `# holo-template:`. Each of the two files SHALL be at most 256 KiB.
+A template's folder name SHALL be 1 to 32 lowercase letters, digits and `-`, not start with `-`, and not be the name of a built-in template. Its `template.toml` SHALL hold the string `description`: one line of 1 to 100 characters, without control characters. It MAY hold `questions`, and no other key. Its `compose.yml` SHALL be non-empty UTF-8 text that does not start with `# holo-template:`. Each of the two files SHALL be at most 256 KiB.
 
 #### Scenario: Name of a built-in template
 

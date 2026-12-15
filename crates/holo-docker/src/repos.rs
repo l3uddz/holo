@@ -297,8 +297,8 @@ fn read_entry(entry: &mut tar::Entry<'_, impl io::Read>, file: &str) -> Result<R
 /// answers.
 pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
     ensure!(
-        is_template_name(name),
-        "a template name needs 1 to 32 lowercase letters, digits or '-'"
+        is_template_name(name) && !name.starts_with('-'),
+        "a template name needs 1 to 32 lowercase letters, digits or '-', and no '-' at the start"
     );
     ensure!(
         Template::from_name(name).is_none(),
@@ -504,7 +504,7 @@ mod tests {
     #[test]
     fn bad_templates_do_not_hide_a_valid_one() {
         let large = vec![b'x'; usize::try_from(TEMPLATE_FILE_LIMIT).unwrap() + 1];
-        let cases: [(&str, &[u8], &[u8], &str); 10] = [
+        let cases: [(&str, &[u8], &[u8], &str); 11] = [
             ("large", &large, VALID, "larger than 256 KiB"),
             ("bad-text", b"\xff", VALID, "compose.yml` is not UTF-8"),
             (
@@ -527,6 +527,7 @@ mod tests {
                 "only built-in templates can be ingress controllers",
             ),
             ("Notes", BODY, VALID, "lowercase letters"),
+            ("-notes", BODY, VALID, "no '-' at the start"),
             ("empty", b"  \n", VALID, "compose.yml is empty"),
             (
                 "managed",

@@ -14,13 +14,20 @@ use crate::stack::{SERVICE_FILE, is_dns_label};
 /// How a path below the data folder starts in a template.
 const DATA_DIR: &str = "${HOLO_DATA_DIR}/";
 
+/// Keeps Compose from reading an env file, which can also be one that the
+/// user's environment names. Its errors can quote a line of it.
+fn no_env_files() -> [(String, String); 2] {
+    [("COMPOSE_DISABLE_ENV_FILE", "1"), ("COMPOSE_ENV_FILES", "")]
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+}
+
 /// A Compose file as Compose reads it, with every variable unresolved.
 pub(crate) struct ComposeFile(Value);
 
 impl ComposeFile {
-    /// Reads `text` alone in a new folder, so no other file changes the
-    /// result: Compose finds no `.env` there, and its error holds only text
-    /// of the file itself. Variables stay as the file writes them, so the
+    /// Reads `text` alone in a new folder and without env files, so no other
+    /// file changes the result, and an error of Compose holds only text of
+    /// the file itself. Variables stay as the file writes them, so the
     /// result holds no value of one, and a variable that is not set does
     /// not matter.
     pub(crate) fn read(text: &str, envs: &[(String, String)]) -> Result<Self> {
@@ -50,6 +57,7 @@ impl ComposeFile {
             ],
         )
         .envs(envs)
+        .envs(&no_env_files())
         .output_or_message(dir.path())
         // The folder is gone once the user reads this.
         .map_err(|err| anyhow!(printable(&format!("{err:#}").replace(&file, SERVICE_FILE))))?;

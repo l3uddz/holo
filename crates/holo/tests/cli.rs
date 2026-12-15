@@ -7674,6 +7674,13 @@ fn docker_commands_warn_in_another_worktree_of_a_stack_repository() {
             .success()
             .stderr(predicate::str::contains(&warning));
     }
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .current_dir(&feature)
+        .args(["docker", "configure", "web"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(&warning));
 
     let unrelated = fx.path("unrelated");
     fs::create_dir_all(&unrelated).unwrap();

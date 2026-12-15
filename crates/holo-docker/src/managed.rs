@@ -40,7 +40,7 @@ use crate::stack::{SERVICE_FILE, is_dns_label};
 const MARKER: &[u8] = b"# holo-template:";
 
 /// The most holo reads of a first line.
-const FIRST_LINE_LIMIT: u64 = 512;
+pub(crate) const FIRST_LINE_LIMIT: u64 = 512;
 
 /// The longest template name.
 const TEMPLATE_NAME_LIMIT: usize = 32;
@@ -183,6 +183,12 @@ const MANAGED_COMMENT: &str = "# Managed by holo: `holo update` rewrites this fi
 /// answers follow as one JSON object.
 const ANSWERS: &str = "# holo-answers: ";
 
+/// The lines between the header and the rendered template.
+pub(crate) fn repository_comments(answers: &Answers) -> Result<String> {
+    let stored = serde_json::to_string(answers).context("failed to write the answers")?;
+    Ok(format!("{MANAGED_COMMENT}\n{ANSWERS}{stored}\n"))
+}
+
 /// The managed file for the service `name` from a repository template: its
 /// header, the comment, the answers, then the rendered template.
 pub(crate) fn from_repository(
@@ -190,9 +196,11 @@ pub(crate) fn from_repository(
     name: &str,
     answers: &Answers,
 ) -> Result<String> {
-    let compose = render::render(&template.compose, name, answers)?;
-    let stored = serde_json::to_string(answers).context("failed to write the answers")?;
-    let body = format!("{MANAGED_COMMENT}\n{ANSWERS}{stored}\n{compose}");
+    let body = [
+        repository_comments(answers)?,
+        render::render(&template.compose, name, answers)?,
+    ]
+    .concat();
     let header = Header {
         template: template.name.clone(),
         origin: Origin::Repository {
@@ -231,8 +239,8 @@ impl Inspected {
     /// The answers that the file records, or `None` when its third line is
     /// not a valid answers line.
     pub(crate) fn answers(&self) -> Option<BTreeMap<String, Answer>> {
-        let text = self.text();
-        serde_json::from_str(text.lines().nth(2)?.strip_prefix(ANSWERS)?).ok()
+        let line = self.version.bytes.split(|&byte| byte == b'\n').nth(2)?;
+        serde_json::from_slice(line.strip_prefix(ANSWERS.as_bytes())?).ok()
     }
 
     /// Whether `contents` has the text that holo wrote to this file, also

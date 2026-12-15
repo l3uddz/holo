@@ -5,7 +5,7 @@ use clap::{Arg, ArgAction, Command};
 use crate::action;
 use crate::form::Field;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Prefill {
     Stack,
     Target,
@@ -628,6 +628,34 @@ pub(crate) mod tests {
             "Edit compose.local.yml in your editor, then validate the stack"
         );
         assert_eq!(entry("restore").about, "Restore a backup run");
+    }
+
+    #[test]
+    fn template_commands_leave_out_answers_and_fill_the_service() {
+        let set = || Arg::new("set").long("set").action(ArgAction::Append);
+        let required = |id| Arg::new(id).required(true);
+        let mut cli = Command::new("holo").subcommand(
+            Command::new("docker")
+                .subcommand(Command::new("new").arg(required("target")).arg(set()))
+                .subcommand(
+                    Command::new("configure")
+                        .arg(required("service"))
+                        .arg(set()),
+                ),
+        );
+        cli.build();
+        let catalog = Catalog::new(&cli);
+        for (path, field, prefill) in [
+            ("docker new", "target", Prefill::Target),
+            ("docker configure", "service", Prefill::Service),
+        ] {
+            let (_, entry) = catalog.matching(path).next().unwrap();
+            assert_eq!(entry.path, path);
+            let ids: Vec<_> = entry.fields.iter().map(|field| field.id.as_str()).collect();
+            assert_eq!(ids, [field]);
+            assert!(!entry.usage.contains("--set"), "{}", entry.usage);
+            assert_eq!(entry.prefill(field), Some(prefill));
+        }
     }
 
     #[test]

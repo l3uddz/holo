@@ -152,20 +152,21 @@ impl Fixture {
             }
             std::io::Write::write_all(&mut keys, answer.as_bytes()).unwrap();
         }
+        let mut timed_out = false;
         let status = loop {
             if let Some(status) = child.try_wait().unwrap() {
                 break status;
             }
             if Instant::now() > deadline {
                 child.kill().unwrap();
+                timed_out = true;
             }
             std::thread::sleep(Duration::from_millis(10));
         };
         drop(keys);
-        (
-            status.success(),
-            fs::read_to_string(&transcript).unwrap().replace('\r', ""),
-        )
+        let text = String::from_utf8_lossy(&fs::read(&transcript).unwrap()).replace('\r', "");
+        assert!(!timed_out, "holo did not end: {text}");
+        (status.success(), text)
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -962,6 +963,46 @@ fn an_unwritable_env_file_stores_nothing_and_creates_no_service() {
 }
 
 #[test]
+fn a_failed_service_write_keeps_the_variables_for_the_next_run() {
+    let fx = Fixture::new();
+    fx.publish("v1.4.0", "plex", PLEX, PLEX_TOML);
+    let dir = fx.path("stacks/media");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
+    let (success, output) = fx.in_terminal(
+        &with(&NEW_PLEX, &LAN),
+        &[
+            ("Mount your media read-only?", "\n"),
+            ("Which folder holds your media?", "/srv/media\n"),
+            ("Which claim token?", ""),
+            ("[Enter to skip] >", "claim-s3cret\n"),
+        ],
+    );
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!success, "{output}");
+    assert_has(&output, &["stored MEDIA_DIR, PLEX_CLAIM"]);
+    assert_lacks(&output, &["created ", "claim-s3cret"]);
+    assert!(!fx.path("stacks/media/plex").exists());
+    fx.holo()
+        .args(["env", "get", "MEDIA_DIR"])
+        .assert()
+        .success()
+        .stdout("/srv/media\n");
+
+    let (success, output) = fx.in_terminal(&with(&NEW_PLEX, &LAN), &[("read-only?", "\n")]);
+    assert!(success, "{output}");
+    assert_lacks(&output, &["Which folder", "Which claim"]);
+}
+
+#[test]
+fn a_missing_answer_is_named_before_the_answer_that_depends_on_it() {
+    let fx = Fixture::new();
+    fx.publish("v1.4.0", "plex", PLEX, PLEX_TOML);
+    let stderr = fx.fails(&with(&NEW_PLEX, &["--set", "hostname=plex.example.com"]));
+    assert_has(&stderr, &["--set expose=<answer> (lan, caddy)"]);
+    fx.assert_not_created("media/plex");
+}
+
+#[test]
 fn names_of_helper_services_are_unique_in_a_stack() {
     let fx = Fixture::new();
     fx.publish("v1.0.0", "notes", NOTES, NOTES_TOML);
@@ -1104,6 +1145,39 @@ fn a_stored_answer_that_is_gone_needs_a_new_one() {
         &fx.compose("media/plex"),
         &["version=1.5.0", "pms-docker:public"],
     );
+}
+
+#[test]
+fn configure_refuses_a_service_whose_name_another_file_defines() {
+    let fx = Fixture::new();
+    let gpu = "description = 'Wiki'\n[[questions]]\nname = 'gpu'\nask = 'GPU?'\ntype = 'yes-no'\ndefault = false\n";
+    let wiki = "services:\n  [[ name ]]:\n    image: wiki\n";
+    fx.publish("v1.0.0", "wiki", wiki, gpu);
+    for target in ["media/wiki", "media/wiki-db"] {
+        fx.ok(&["docker", "new", target, "--template", "wiki"]);
+    }
+    // An update runs no docker command, so it does not see the clash.
+    fx.github.publish_holo(&format!("v{VERSION}"));
+    let helper = format!("{wiki}  [[ name ]]-db:\n    image: postgres\n");
+    fx.publish("v2.0.0", "wiki", &helper, gpu);
+    fx.ok(&["update"]);
+    let before = fx.compose("media/wiki-db");
+    let stderr = fx.fails(&["docker", "configure", "media/wiki-db", "--set", "gpu=true"]);
+    assert_has(&stderr, &["service name wiki-db is taken"]);
+    assert_eq!(fx.compose("media/wiki-db"), before);
+}
+
+#[test]
+fn configure_with_force_restores_a_file_with_a_changed_header() {
+    let fx = with_plex();
+    let before = fx.compose("media/plex");
+    let (header, body) = before.split_once('\n').unwrap();
+    let (fields, _) = header.split_once("sha256=").unwrap();
+    let changed = format!("{fields}sha256={}\n{body}", "0".repeat(64));
+    fx.sandbox.write("stacks/media/plex/compose.yml", &changed);
+    fx.ok(&with(&CONFIGURE, &["--force"]));
+    assert_eq!(fx.compose("media/plex"), before);
+    fx.ok(&CONFIGURE);
 }
 
 #[test]
@@ -1287,16 +1361,59 @@ fn check_needs_a_template_and_stops_at_256_combinations() {
         )
         .unwrap();
     }
-    fx.template(
-        "many",
-        "services:\n  [[ name ]]:\n    image: many\n",
-        &manifest,
-    );
+    // Only the answers after the first 256 give the wrong file.
+    let compose =
+        "services:\n  [[ name ]]:\n    image: many\n[% if not q0 %]\n    # refuse\n[% endif %]\n";
+    fx.template("many", compose, &manifest);
     fx.check().success().stderr(predicate::str::contains(
         "more than 256 combinations of answers",
     ));
-    // Every answer gives the same file.
+    // Every other answer gives the same file.
     assert_eq!(fx.sandbox.read("docker.log").lines().count(), 1);
+
+    // The last of the first 256.
+    let others: Vec<_> = (1..9).map(|index| format!("q{index}")).collect();
+    let compose = compose.replace("not q0", &format!("not ({})", others.join(" or ")));
+    fx.template("many", &compose, &manifest);
+    fx.check()
+        .code(1)
+        .stderr(predicate::str::contains("with q0=true, q1=false"));
+}
+
+#[test]
+fn check_fails_for_a_template_that_it_cannot_read() {
+    let fx = Fixture::empty();
+    fx.template("notes", NOTES, NOTES_TOML);
+    fx.template("plex", PLEX, PLEX_TOML);
+    let dir = fx.path("folder/plex");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let assert = fx.check();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert.code(1).stderr(
+        predicate::str::contains("template notes is valid")
+            .and(predicate::str::contains("\"plex\": cannot read")),
+    );
+}
+
+#[test]
+fn check_counts_the_lines_that_holo_adds_to_the_size() {
+    let fx = Fixture::empty();
+    let name = "services:\n  [[ name ]]:\n    image: notes\n";
+    // Below 1 MiB without the answers line, and above it with that line.
+    let room = (1 << 20) - name.len() - 600;
+    let compose = format!(
+        "{name}# {}{}\n",
+        "[[ text ]]".repeat(room / 200),
+        "x".repeat(room % 200)
+    );
+    let text = "x".repeat(200);
+    let manifest = format!(
+        "description = 'Notes'\n[[questions]]\nname = 'text'\nask = 'Text?'\ntype = 'text'\ndefault = '{text}'\n"
+    );
+    fx.template("notes", &compose, &manifest);
+    fx.check()
+        .code(1)
+        .stderr(predicate::str::contains("larger than 1 MiB"));
 }
 
 // ---------------------------------------------------------------- update
@@ -1437,6 +1554,25 @@ fn damaged_answers_need_configure_also_with_force() {
         let stderr = fx.update_keeps_the_file(args, 1);
         assert_has(&stderr, &["holo docker configure --force media/plex"]);
     }
+}
+
+#[test]
+fn an_answer_that_is_not_text_is_damaged() {
+    let fx = Fixture::to_update();
+    fx.ok(&with(
+        &CONFIGURE,
+        &["--set", "expose=caddy", "--set", "hostname=yup"],
+    ));
+    fs::remove_file(fx.docker_log()).unwrap();
+    let path = fx.path("stacks/media/plex/compose.yml");
+    let mut damaged = fs::read(&path).unwrap();
+    let index = damaged.windows(3).position(|text| text == b"yup").unwrap();
+    damaged[index + 1] = 0xff;
+    fs::write(&path, &damaged).unwrap();
+    fx.publish_change(PLEX_TOML);
+    let stderr = fx.fails(&["update", "--force"]);
+    assert_has(&stderr, &["holo docker configure --force media/plex"]);
+    assert_eq!(fs::read(&path).unwrap(), damaged);
 }
 
 #[test]
@@ -1624,15 +1760,18 @@ fn one_repository_is_read_once_for_all_its_files() {
     assert_eq!(fx.github.api.paths().len(), requests + 4);
 }
 
-/// Runs `holo update --check` on `infra/caddy`, `media/first`,
+/// Runs `holo update --check` on `apps/aa`, `apps/first`, `infra/caddy`,
 /// `media/plex` and `media/second`, while the API answers `status` for the
-/// repository of `media/first`. Returns the status of each, the errors, and
+/// repository of `apps/first`. `apps/aa` and `media/plex` share a repository. Returns the status of each, the errors, and
 /// the number of requests.
 fn check_with_a_failed_repository(status: u16) -> (Vec<String>, Vec<String>, usize) {
     let fx = Fixture::to_update();
     fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    fx.ok(&["stack", "new", "apps"]);
+    let app = ["docker", "new", "apps/aa", "--template", "plex"];
+    fx.ok(&with(&app, &LAN));
     for (repo, target) in [
-        (TEMPLATE_REPO_FIRST, "media/first"),
+        (TEMPLATE_REPO_FIRST, "apps/first"),
         (TEMPLATE_REPO_SECOND, "media/second"),
     ] {
         fx.publish_to(repo, "v1.0.0", "notes", NOTES, NOTES_TOML);
@@ -1675,8 +1814,9 @@ fn a_failed_repository_fails_only_its_own_files() {
     assert_eq!(
         rows,
         [
+            "apps/aa date",
+            "apps/first failed",
             "infra/caddy date",
-            "media/first failed",
             "media/plex date",
             "media/second date"
         ]
@@ -1693,13 +1833,15 @@ fn a_rate_limit_fails_the_other_repositories_without_requests() {
     assert_eq!(
         rows,
         [
+            "apps/aa date",
+            "apps/first failed",
             "infra/caddy date",
-            "media/first failed",
             "media/plex failed",
             "media/second failed"
         ]
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert_has(&errors[0], &["rate limit is reached"]);
-    assert_eq!(requests, 2);
+    // One for holo, one for `apps/aa` and one that met the limit.
+    assert_eq!(requests, 3);
 }

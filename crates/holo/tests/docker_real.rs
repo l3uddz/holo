@@ -1255,8 +1255,10 @@ struct Templates {
 #[cfg(debug_assertions)]
 impl Templates {
     fn new() -> Self {
+        let sandbox = common::Sandbox::new();
+        sandbox.write("broken.env", "APP_SECRET=\"s3cret\n");
         Self {
-            sandbox: common::Sandbox::new(),
+            sandbox,
             github: common::github::Github::new(),
         }
     }
@@ -1271,6 +1273,8 @@ impl Templates {
             .env("HOLO_GITHUB_API", self.github.api.base())
             .env("HOLO_STACKS_DIR", self.sandbox.path("stacks"))
             .env("APP_SECRET", "s3cret")
+            // Compose quotes this broken file in an error if it reads it.
+            .env("COMPOSE_ENV_FILES", self.sandbox.path("broken.env"))
             .args(args)
             .output()
             .unwrap();

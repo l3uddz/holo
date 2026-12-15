@@ -20,7 +20,7 @@ The list on stdout has one line for each template: the name to give to
 `--template`, where it comes from, and what it is. This is an example:
 
 ```text
-dockflare                built-in                 Cloudflare Tunnel and its controller
+dockflare                built-in                 Manage Cloudflare tunnel routes
 plex                     l3uddz/holo-templates    Plex Media Server
 example/templates/plex   example/templates        Plex with my defaults
 ```
@@ -65,8 +65,8 @@ socket. holo starts nothing. So do this next:
 You can create more than one service from a template. Give each one its own
 name, such as `media/plex-kids`.
 
-A community template cannot go to the [infra stack](stacks.md#the-infra-stack).
-That stack holds only built-in templates.
+A community template cannot go to the [infra stack](stacks.md#the-infra-stack),
+because that stack is for services that serve the whole host.
 
 ### Questions about a variable
 
@@ -94,7 +94,8 @@ Use `holo env set <name>` for it.
 
 In a script, where there is no terminal, holo takes the default of each other
 question and logs it. If a question has no default, holo fails and names each
-`--set` that is missing.
+`--set` that is missing. A variable without a value is no failure: holo
+creates the service and tells you to run `holo env set <name>`.
 
 ## Change the answers: `holo docker configure`
 
@@ -150,7 +151,8 @@ If you remove a repository from the list, its services keep running, but
 ## Write a template
 
 A template is a folder with two files. The name of the folder is the name of
-the template: 1 to 32 lowercase letters, digits and `-`.
+the template: 1 to 32 lowercase letters, digits and `-`, with no `-` at the
+start.
 
 ```text
 notes/
@@ -252,8 +254,8 @@ services:
   inside an `if` for the same answers.
 - If the file needs `[[` for something else, such as a shell test or a nested
   list, put those lines between `[% raw %]` and `[% endraw %]`.
-- One service must have the name `[[ name ]]`. Start the name of each other
-  service with it, such as `[[ name ]]-db`.
+- One service must have the name `[[ name ]]`. The name of each other service
+  must start with `[[ name ]]-`, such as `[[ name ]]-db`.
 - Follow [the conventions that holo checks](services.md#conventions-that-holo-checks).
 - If you add another service to a template, publish a major release and say so
   in its notes. `holo update` does not check that the new service name is free

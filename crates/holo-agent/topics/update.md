@@ -21,9 +21,10 @@ with holo's guidance block (`guidance <version>`), ending in:
 - `failed`, `broken`, `invalid tag` or `unknown template`: report it to the
   user.
 
-`--check` compares template files with the templates of the installed holo.
-So when the holo line shows `-> <version>`, `holo update` can still rewrite
-a template file shown as `up to date`.
+`--check` compares files from built-in templates with the templates of the
+installed holo, and files from community templates with the latest release of
+their repository. So when the holo line shows `-> <version>`, `holo update` can still rewrite
+a built-in template file shown as `up to date`.
 
 ## Update
 
@@ -52,7 +53,9 @@ Update only when the user asks.
   `# holo-template:` first line.
 - For an `edited` file: copy the changes you want to keep into
   `compose.local.yml`, then run `holo update --force` when the user agrees.
-  `--force` replaces every edited template file.
+  `--force` replaces every edited file whose template changed.
+- When the error names `holo docker configure <service>`, `--force` does not
+  help. Run the command that the error shows.
 - A file from a community template also records its repository and the answers
   of the user. An update keeps the answers. It can add access, such as a port
   or a host folder, so show the user the change before `holo docker up`.

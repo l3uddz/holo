@@ -148,8 +148,9 @@ impl Questions {
             let name = &question.name;
             let supplied = provided.remove(name.as_str());
             if !question.applies(&responses.answers) {
+                // A missing answer can be the reason, so that error comes first.
                 ensure!(
-                    supplied.is_none(),
+                    supplied.is_none() || !missing.is_empty(),
                     "--set cannot answer `{name}` because its condition is false"
                 );
             } else if question.kind == Kind::Variable {

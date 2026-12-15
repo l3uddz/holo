@@ -215,7 +215,9 @@ text field. If the text is too wide, the input scrolls to show its end.
 
 The form shows the command usage, one field for each argument and flag, and
 the help for the selected field. It also shows the full command that will
-run.
+run. Some forms leave out an argument. For example, `holo docker new` has no
+field for `--set`, because holo asks the questions of a template in the
+terminal.
 
 - A field with `*` is required. You cannot run the command until it has a
   value.
@@ -252,7 +254,7 @@ These commands run in the Output pane:
 - `holo env`: `list`, `unset`, and `path`.
 - `holo stack`: every command.
 - `holo docker`: `up`, `down`, `config`, `ls`, `ps`, `restart`, `enable`,
-  `disable`, and `new`.
+  `disable`, `templates`, and `new` without a template.
 - `holo backup`: `ls`, `show`, `rm`, `verify`, and `schedule show`.
 - `holo plugin`: every command.
 - `holo system`: `btrfs status` and `doctor`.
@@ -268,7 +270,8 @@ Every other command runs in the terminal itself, with your keyboard. Only
 the commands in the list above run in the Output pane. A command that asks
 you something, opens an editor, or prints a secret always gets the
 terminal. Examples are `holo env get`, `holo env set`,
-`holo docker override`, `holo backup create`,
+`holo docker override`, `holo docker configure`, `holo docker new` with
+`--template`, `holo backup create`,
 `holo restore`, `holo update`, and every plugin. `holo backup create` runs
 in the terminal, so that a second Ctrl-C cannot kill it while it starts
 the containers that it stopped.

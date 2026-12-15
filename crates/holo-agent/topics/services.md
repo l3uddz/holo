@@ -33,19 +33,21 @@ Follow the next steps that holo prints.
 1. Run `holo docker templates` to list the templates, and
    `holo docker templates --json` to see the questions of each one.
 2. Ask the user each question that has no default, and tell them the defaults
-   that you use.
+   that you use. Skip a question whose `when` does not match the answers, and
+   the questions of the type `variable`.
 3. Run `holo docker new <stack>/<name> --template <template>`, with one
    `--set <question>=<answer>` for each answer. Without a terminal, holo uses
    the default of each other question and fails when one has none.
-4. A question of the type `variable` is not for `--set`. Ask the user to run
-   `holo env set <NAME>` for a secret.
+4. `--set` refuses a question of the type `variable`. holo creates the service
+   without a value and names each variable that is missing. Ask the user to run
+   `holo env set <NAME>`.
 5. Show the user the access that holo lists, such as ports, host folders and
    the Docker socket. Then read the new `compose.yml`. The comments at its
    top hold the next steps.
 
 - To change an answer, run
   `holo docker configure <service> --set <question>=<answer>`. Every other
-  answer stays. It also updates the file to the latest release.
+  answer stays while its question still applies. It also updates the file to the latest release.
 - The file is a managed template file: never edit it or its
   `# holo-answers:` line. Use an override for everything else.
 - Never add a repository to the preference `template_repos` unless the user
