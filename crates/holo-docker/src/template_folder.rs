@@ -84,8 +84,17 @@ fn subfolders(folder: &Path) -> Result<BTreeSet<OsString>> {
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(folder).with_context(cannot_read)? {
         let entry = entry.with_context(cannot_read)?;
-        if entry.path().is_dir() {
-            names.insert(entry.file_name());
+        let path = entry.path();
+        match path.metadata() {
+            Ok(meta) if meta.is_dir() => {
+                names.insert(entry.file_name());
+            }
+            Ok(_) => {}
+            // A link to nothing holds no template.
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot read {}", path.display()));
+            }
         }
     }
     Ok(names)

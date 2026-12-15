@@ -1460,6 +1460,19 @@ fn check_refuses_a_link_and_a_name_that_is_not_text() {
 }
 
 #[test]
+fn check_fails_for_an_entry_that_it_cannot_read() {
+    let fx = Fixture::empty();
+    fx.template("notes", NOTES, NOTES_TOML);
+    let folder = fx.path("folder");
+    std::os::unix::fs::symlink("nothing", folder.join("dangling")).unwrap();
+    fx.check().success().stderr("✓ template notes is valid\n");
+    std::os::unix::fs::symlink("loop", folder.join("loop")).unwrap();
+    fx.check().code(1).stderr(
+        predicate::str::contains("cannot read").and(predicate::str::contains("folder/loop")),
+    );
+}
+
+#[test]
 fn check_counts_the_lines_that_holo_adds_to_the_size() {
     let fx = Fixture::empty();
     let name = "services:\n  [[ name ]]:\n    image: notes\n";

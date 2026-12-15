@@ -556,7 +556,7 @@ When holo cannot read a repository, `holo docker templates` SHALL log an error t
 
 ### Requirement: Links in a folder of templates
 
-`holo docker templates check` SHALL report a link to a folder with a template as a problem of that name, because the archive of a release holds only the link.
+`holo docker templates check` SHALL report a link to a folder with a template as a problem of that name, because the archive of a release holds only the link. It SHALL fail and name an entry of the folder that it cannot read. It SHALL ignore a link to nothing.
 
 #### Scenario: Linked template
 
