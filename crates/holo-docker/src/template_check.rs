@@ -190,13 +190,12 @@ fn source(device: &Value) -> String {
     device.get("source").map_or_else(|| scalar(device), scalar)
 }
 
-/// The host path that a named volume binds with the options of its driver.
-fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<&'a str> {
-    let options = volumes.get(name)?.get("driver_opts")?;
-    text(options, "o")
-        .split(',')
-        .any(|option| matches!(option, "bind" | "rbind"))
-        .then(|| text(options, "device"))
+/// The host path that a named volume binds with the options of its driver,
+/// and whether those options make it read-only.
+fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<(&'a str, bool)> {
+    let driver = volumes.get(name)?.get("driver_opts")?;
+    let has = |wanted: &[&str]| text(driver, "o").split(',').any(|o| wanted.contains(&o));
+    has(&["bind", "rbind"]).then(|| (text(driver, "device"), has(&["ro"])))
 }
 
 /// A mount of a host path outside the data folder. A source that is a
@@ -206,7 +205,7 @@ fn mount(volume: &Value, volumes: &Value) -> Option<String> {
     let source = text(volume, "source");
     let bound = bound_path(volumes, source);
     let on_host = text(volume, "type") == "bind" || source.starts_with('$') || bound.is_some();
-    let source = bound.unwrap_or(source);
+    let (source, bound_read_only) = bound.unwrap_or((source, false));
     let in_data_dir = source
         .strip_prefix(DATA_DIR)
         .is_some_and(|path| !path.split('/').any(|part| part == ".."));
@@ -218,7 +217,8 @@ fn mount(volume: &Value, volumes: &Value) -> Option<String> {
             "gets the Docker socket ({source}), which can control the host"
         ));
     }
-    let read_only = volume.get("read_only").and_then(Value::as_bool) == Some(true);
+    let read_only =
+        bound_read_only || volume.get("read_only").and_then(Value::as_bool) == Some(true);
     let mode = if read_only { " (read-only)" } else { "" };
     Some(format!("mounts {source}{mode}"))
 }
@@ -329,14 +329,23 @@ mod tests {
         let file = file(
             r#"{"services": {"notes": {"user": "1", "volumes": [
                 {"source": "media", "target": "/media", "type": "volume", "volume": {}},
+                {"source": "films", "target": "/films", "type": "volume", "volume": {}},
                 {"source": "share", "target": "/share", "type": "volume", "volume": {}},
                 {"source": "plain", "target": "/plain", "type": "volume", "volume": {}}]}},
                 "volumes": {"plain": {"name": "holo_plain"},
                 "share": {"driver_opts": {"type": "nfs", "o": "addr=192.0.2.1,ro", "device": ":/share"}},
+                "films": {"driver": "local", "driver_opts":
+                    {"type": "none", "o": "bind", "device": "/srv/films"}},
                 "media": {"driver": "local", "driver_opts":
                     {"type": "none", "o": "ro,bind", "device": "${MEDIA_DIR}"}}}}"#,
         );
-        assert_eq!(file.access(), ["notes: mounts ${MEDIA_DIR}"]);
+        assert_eq!(
+            file.access(),
+            [
+                "notes: mounts ${MEDIA_DIR} (read-only)",
+                "notes: mounts /srv/films",
+            ]
+        );
     }
 
     #[test]
