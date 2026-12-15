@@ -8,8 +8,8 @@
 
 ## 2. Add the preference (`feat(config): add template_repos`)
 
-- [ ] 2.1 Add `template_repos` to `key.rs` with its default and validation, and `Config::template_repos()`. Unit tests: the default, two repositories, an empty part, a URL, a duplicate in another case, a name over 140 characters.
-- [ ] 2.2 Add the key to `docs/configuration.md`, and the new default to the tests that pin every export: `environment_overrides_file_and_default` in `crates/holo-config/src/lib.rs` and `docker_receives_preferences_and_environment_overrides_them` in `crates/holo/tests/cli.rs`.
+- [x] 2.1 Add `template_repos` to `key.rs` with its default and validation, and `Config::template_repos()`. Unit tests: the default, two repositories, an empty part, a URL, a duplicate in another case, a name over 140 characters.
+- [x] 2.2 Add the key to `docs/configuration.md`, and the new default to the tests that pin every export: `environment_overrides_file_and_default` in `crates/holo-config/src/lib.rs` and `docker_receives_preferences_and_environment_overrides_them` in `crates/holo/tests/cli.rs`.
 
 ## 3. Record a repository in the header (`refactor(docker): record where a managed file comes from`)
 

@@ -55,6 +55,7 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `dockflare_public_group` | `HOLO_DOCKFLARE_PUBLIC_GROUP` | `public-default-bypass` | Dockflare Access group for public tunnel routes |
 | `dockflare_private_group` | `HOLO_DOCKFLARE_PRIVATE_GROUP` | `authenticated-default` | Dockflare Access group for private tunnel routes |
 | `autoheal_label` | `HOLO_AUTOHEAL_LABEL` | | Label that holo adds to each service for [autoheal](autoheal.md) |
+| `template_repos` | `HOLO_TEMPLATE_REPOS` | `l3uddz/holo-templates` | GitHub repositories that provide community templates, in lookup order |
 
 Use only the digits `0` to `9` for `uid`, `gid`, and `docker_gid`. Each ID
 must be in the range `0` to `4294967294`. On Linux, `4294967295` means
@@ -62,6 +63,11 @@ must be in the range `0` to `4294967294`. On Linux, `4294967295` means
 
 The `autoheal_label` cannot start with `holo.` because holo reserves that
 prefix for its own labels.
+
+Set `template_repos` to a comma-separated list of GitHub repository names
+in `owner/name` form, with no spaces. Setting the key replaces the whole
+list, so include the repositories you want to keep. Only list repositories
+you trust to provide Compose files that you deploy on this host.
 
 `docker_network`, `tunnel_network`, and `direct_network` must all be distinct.
 See [Networks](networks.md).

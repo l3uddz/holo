@@ -2613,7 +2613,7 @@ fn docker_receives_preferences_and_environment_overrides_them() {
                HOLO_DOCKFLARE_PRIVATE_GROUP=authenticated-default\n\
                HOLO_DOCKFLARE_PUBLIC_GROUP=public-default-bypass\n\
                HOLO_LAN_IP=192.0.2.10\nHOLO_PUBLIC_DOMAIN=example.com\n\
-               HOLO_TUNNEL_NETWORK=holo_tunnel\n"
+               HOLO_TEMPLATE_REPOS=l3uddz/holo-templates\nHOLO_TUNNEL_NETWORK=holo_tunnel\n"
     );
     fx.holo()
         .env("HOLO_PUBLIC_DOMAIN", "override.test")

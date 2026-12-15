@@ -55,6 +55,14 @@ pub fn is_stack_name(name: &str) -> bool {
 ///
 /// Returns an error if the repository name has another form.
 pub fn check_repository(repo: &str) -> Result<()> {
+    ensure!(
+        is_repository_name(repo),
+        "repository `{repo}` must be `owner/name`"
+    );
+    Ok(())
+}
+
+fn is_repository_name(repo: &str) -> bool {
     let part = |part: &str| {
         !part.is_empty()
             && part != "."
@@ -63,11 +71,8 @@ pub fn check_repository(repo: &str) -> Result<()> {
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
-    let valid = repo
-        .split_once('/')
-        .is_some_and(|(owner, name)| part(owner) && part(name));
-    ensure!(valid, "repository `{repo}` must be `owner/name`");
-    Ok(())
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name))
 }
 
 /// Where a key's effective value comes from.
@@ -322,6 +327,13 @@ impl Config {
     #[must_use]
     pub fn docker_network(&self) -> &str {
         self.get(Key::DockerNetwork).unwrap_or_default()
+    }
+
+    /// GitHub repositories for community templates, in lookup order.
+    pub fn template_repos(&self) -> impl Iterator<Item = &str> {
+        self.get(Key::TemplateRepos)
+            .unwrap_or(key::DEFAULT_TEMPLATE_REPOS)
+            .split(',')
     }
 
     /// Variables for child processes: every `HOLO_*` preference with a value,
@@ -585,6 +597,35 @@ mod tests {
     }
 
     #[test]
+    fn template_repos_use_the_effective_list_in_order() {
+        let (_tmp, path) = config_file("");
+        let default = Config::load_from(path, no_env).unwrap();
+        assert_eq!(
+            default.template_repos().collect::<Vec<_>>(),
+            ["l3uddz/holo-templates"]
+        );
+
+        let (_tmp, path) = config_file(
+            "template_repos = \"first/templates,Second/Templates\"
+",
+        );
+        let from_file = Config::load_from(path.clone(), no_env).unwrap();
+        assert_eq!(
+            from_file.template_repos().collect::<Vec<_>>(),
+            ["first/templates", "Second/Templates"]
+        );
+
+        let overridden = Config::load_from(path, |name| {
+            (name == "HOLO_TEMPLATE_REPOS").then(|| "example/other".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            overridden.template_repos().collect::<Vec<_>>(),
+            ["example/other"]
+        );
+    }
+
+    #[test]
     fn environment_overrides_file_and_default() {
         let (_tmp, path) = config_file("public_domain = \"file.example\"\nuid = 1000\n");
         let env = |name: &str| match name {
@@ -617,6 +658,10 @@ mod tests {
                 (
                     "HOLO_DOCKFLARE_PRIVATE_GROUP".to_owned(),
                     "authenticated-default".to_owned()
+                ),
+                (
+                    "HOLO_TEMPLATE_REPOS".to_owned(),
+                    "l3uddz/holo-templates".to_owned()
                 ),
             ]
         );
