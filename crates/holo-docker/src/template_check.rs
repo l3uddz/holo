@@ -33,7 +33,8 @@ pub(crate) struct ComposeFile(Value);
 impl ComposeFile {
     /// Reads `text` in a new folder, without remote files and without the
     /// env files that Compose loads by itself. Only a local file that the
-    /// text names can add to the result or to an error of Compose.
+    /// text names can add to the result or to an error of Compose, and
+    /// [`Cmd::output_or_message`] hides the values of an env file.
     /// Variables stay as the file writes them, so the result holds no value
     /// of one, and a variable that is not set does not matter.
     pub(crate) fn read(text: &str, envs: &[(String, String)]) -> Result<Self> {

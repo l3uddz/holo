@@ -157,8 +157,8 @@ impl Cmd {
     }
 
     /// Runs, and returns stdout. On failure, the error is what the command
-    /// wrote to stderr, so use this only when the command reads nothing that
-    /// can hold a secret.
+    /// wrote to stderr, without the values that Compose quotes from an env
+    /// file. Use this only when nothing else that it reads can hold a secret.
     pub(crate) fn output_or_message(&self, dir: &Path) -> Result<String> {
         let mut command = self.command(dir);
         command
@@ -172,7 +172,7 @@ impl Cmd {
             .with_context(|| format!("failed to wait for `{self}`"))?;
         debug!("`{self}` exited with {}", output.status);
         if !output.status.success() {
-            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message_without_values(&output.stderr);
             let message = message.trim();
             if message.is_empty() {
                 bail!("`{self}` failed ({})", output.status);
@@ -258,10 +258,26 @@ fn copy_indented(
         if writable && !dropping && !hidden(&line) {
             writable = write_indented(&mut output, &without_value(&line)).is_ok();
         }
-        // The rest of the message can quote a value on the next lines, and
-        // the error ends Compose's output anyway.
-        dropping |= line.starts_with(ENV_ERROR) || find(&line, INTERPOLATION_ERROR).is_some();
+        dropping |= value_can_follow(&line);
     }
+}
+
+/// Whether Compose's error in `line` can quote a value on the next lines.
+/// Such an error ends Compose's output.
+fn value_can_follow(line: &[u8]) -> bool {
+    line.starts_with(ENV_ERROR) || find(line, INTERPOLATION_ERROR).is_some()
+}
+
+/// The text of `output`, without the values that [`copy_indented`] hides.
+fn message_without_values(output: &[u8]) -> String {
+    let mut shown = Vec::new();
+    for line in output.split_inclusive(|byte| *byte == b'\n') {
+        shown.extend_from_slice(&without_value(line));
+        if value_can_follow(line) {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&shown).into_owned()
 }
 
 /// A progress line of one image layer in Compose's plain output, such as
@@ -396,6 +412,19 @@ mod tests {
         assert_eq!(run("1").unwrap_err().to_string().len(), 200_000);
         let silent = Cmd::new("sh", ["-c", "exit 3"]).output_or_message(dir.path());
         assert!(silent.unwrap_err().to_string().contains("exit status: 3"));
+    }
+
+    #[test]
+    fn output_or_message_hides_a_value_of_an_env_file() {
+        let dir = TempDir::new().unwrap();
+        let script = "echo 'a warning' >&2
+            printf 'failed to read /srv/.env: line 2: unterminated quoted value \"s3cret\\ns3cret\\n' >&2
+            exit 1";
+        let err = Cmd::new("sh", ["-c", script]).output_or_message(dir.path());
+        assert_eq!(
+            err.unwrap_err().to_string(),
+            "a warning\nfailed to read /srv/.env: line 2 (holo hides the rest: it can quote a value)"
+        );
     }
 
     #[test]

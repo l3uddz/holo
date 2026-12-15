@@ -1396,6 +1396,15 @@ fn compose_checks_a_folder_of_templates() {
     );
     expect_line(&fx.fails(&check), "remote resource is disabled");
 
+    // `fails` checks that no error quotes the secret in this broken file.
+    let env = fx.sandbox.path("broken.env");
+    let include = format!(
+        "\"include\":\n  - path: other.yml\n    env_file: {}\n{MEDIA}",
+        env.display()
+    );
+    fx.sandbox.write("folder/media/compose.yml", &include);
+    expect_line(&fx.fails(&check), "holo hides the rest");
+
     let broken = MEDIA.replace("    privileged:", "    privilege:");
     fx.sandbox.write("folder/media/compose.yml", &broken);
     let stderr = fx.fails(&check);
