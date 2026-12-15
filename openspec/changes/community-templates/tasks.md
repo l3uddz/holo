@@ -45,8 +45,8 @@
 
 ## 8. Check for authors (`feat(docker): add a check for template authors`)
 
-- [ ] 8.1 Add `holo docker templates check <folder>` and the combinations of answers, and add it to `PANE_COMMANDS`. Unit tests for the combinations: `when`, equal results, and the limit of 256. End-to-end tests with a fake `docker`: each scenario of the delta spec.
-- [ ] 8.2 Extend the test in `docker_real.rs`: check the folder of the test templates with the real Compose.
+- [x] 8.1 Add `holo docker templates check <folder>` and the combinations of answers, and add it to `PANE_COMMANDS`. Unit tests for the combinations: `when`, equal results, and the limit of 256. End-to-end tests with a fake `docker`: each scenario of the delta spec.
+- [x] 8.2 Extend the test in `docker_real.rs`: check the folder of the test templates with the real Compose.
 
 ## 9. Update files from repositories (`feat(update): update community template files`)
 

@@ -1195,3 +1195,106 @@ fn configure_counts_only_the_helpers_of_other_services() {
     fx.ok(&configure);
     assert_has(&fx.compose("media/notes"), &["  notes-search:\n"]);
 }
+
+// ---------------------------------------------------------------- check
+
+impl Fixture {
+    /// Writes a template below `folder`, for `holo docker templates check`.
+    fn template(&self, name: &str, compose: &str, manifest: &str) {
+        self.sandbox
+            .write(&format!("folder/{name}/compose.yml"), compose);
+        self.sandbox
+            .write(&format!("folder/{name}/template.toml"), manifest);
+    }
+
+    fn check(&self) -> assert_cmd::assert::Assert {
+        self.holo()
+            .args(["docker", "templates", "check"])
+            .arg(self.path("folder"))
+            .assert()
+            .stdout("")
+    }
+}
+
+#[test]
+fn check_tries_each_combination_of_a_folder_once() {
+    let fx = Fixture::empty();
+    fx.sandbox.write("folder/README.md", "Templates\n");
+    fx.sandbox.write("folder/.github/ci.yml", "jobs: {}\n");
+    fx.template("plex", PLEX, PLEX_TOML);
+    fx.template("notes", NOTES, NOTES_TOML);
+    fx.check()
+        .success()
+        .stderr("✓ template notes is valid\n✓ template plex is valid\n");
+    // 2 images, 2 ways to reach it and 2 kinds of mount, and one for notes.
+    assert_eq!(fx.sandbox.read("docker.log").lines().count(), 9);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+}
+
+#[test]
+fn check_names_the_answers_of_each_problem_once() {
+    let fx = Fixture::empty();
+    fx.template(
+        "plex",
+        &PLEX.replace("[[ hostname ]]", "[[ hostnme ]]"),
+        PLEX_TOML,
+    );
+    let gpu = "[[questions]]\nname = 'gpu'\nask = 'GPU?'\ntype = 'yes-no'\n";
+    fx.template(
+        "video",
+        "services:\n  [[ name ]]:\n    image: video\n[% if gpu %]\n    # refuse\n[% endif %]\n",
+        &format!("description = 'Video'\n{gpu}"),
+    );
+    fx.template(
+        "traefik",
+        "services:\n  [[ name ]]:\n    labels: [holo.ingress.controller=direct]\n",
+        NOTES_TOML,
+    );
+    fx.sandbox.write("folder/half/template.toml", NOTES_TOML);
+    fx.template(
+        "web",
+        "services:\n  [[ name ]]:\n    image: web\n",
+        NOTES_TOML,
+    );
+    let assert = fx.check().code(1);
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    let lines: Vec<_> = stderr.lines().collect();
+    assert_eq!(lines.len(), 5, "{stderr}");
+    for (line, expected) in lines.iter().zip([
+        &["✗", "\"half\"", "missing compose.yml"][..],
+        &["✗", "\"plex\"", "image=latest, expose=caddy", "line 11"],
+        &["✗", "\"traefik\"", "only built-in templates"],
+        &["✗", "\"video\"", "with gpu=true: ", "'imge' not allowed"],
+        &["✓ template web is valid"],
+    ]) {
+        assert_has(line, expected);
+    }
+}
+
+#[test]
+fn check_needs_a_template_and_stops_at_256_combinations() {
+    let fx = Fixture::empty();
+    fs::create_dir_all(fx.path("folder/.github")).unwrap();
+    fx.check()
+        .code(1)
+        .stderr(predicate::str::contains("has no template"));
+
+    let mut manifest = "description = 'Many'\n".to_owned();
+    for index in 0..9 {
+        write!(
+            manifest,
+            "[[questions]]\nname = 'q{index}'\nask = 'Q?'\ntype = 'yes-no'\n"
+        )
+        .unwrap();
+    }
+    fx.template(
+        "many",
+        "services:\n  [[ name ]]:\n    image: many\n",
+        &manifest,
+    );
+    fx.check().success().stderr(predicate::str::contains(
+        "more than 256 combinations of answers",
+    ));
+    // Every answer gives the same file.
+    assert_eq!(fx.sandbox.read("docker.log").lines().count(), 1);
+}

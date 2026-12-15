@@ -46,6 +46,7 @@ mod stack;
 mod stacks;
 mod target;
 mod template_check;
+mod template_folder;
 mod upgrade;
 pub mod view;
 
@@ -114,7 +115,10 @@ enum DockerCommand {
         json: bool,
     },
     /// List built-in and repository templates
+    #[command(args_conflicts_with_subcommands = true)]
     Templates {
+        #[command(subcommand)]
+        command: Option<TemplatesCommand>,
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -221,6 +225,16 @@ enum DockerCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+enum TemplatesCommand {
+    /// Check a folder of templates before a release, with every combination
+    /// of answers
+    Check {
+        /// The folder that holds one folder for each template
+        folder: PathBuf,
+    },
+}
+
 /// A container port: 1 to 65535.
 fn port() -> clap::builder::RangedI64ValueParser<u16> {
     clap::value_parser!(u16).range(1..)
@@ -303,7 +317,14 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
                 list(&selected).map(ok)
             }
         }
-        DockerCommand::Templates { json } => repos::list(&config, *json),
+        DockerCommand::Templates {
+            command: Some(TemplatesCommand::Check { folder }),
+            ..
+        } => template_folder::check(folder, &config),
+        DockerCommand::Templates {
+            command: None,
+            json,
+        } => repos::list(&config, *json),
         DockerCommand::Ps { stacks, json } => ops::ps(
             &config,
             &target::select(&config, stacks, Order::InfraFirst)?,

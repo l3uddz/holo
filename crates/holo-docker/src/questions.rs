@@ -176,6 +176,34 @@ impl Questions {
         Ok(responses)
     }
 
+    /// Every combination of answers to the `choice` and `yes-no` questions,
+    /// with the default or the example of each `text` question, and whether
+    /// there are more than `limit`.
+    pub(crate) fn combinations(&self, service: &str, limit: usize) -> Result<(Vec<Answers>, bool)> {
+        let mut complete = Vec::new();
+        let mut pending = vec![(0, Answers::default())];
+        while let Some((index, answers)) = pending.pop() {
+            let Some(question) = self.0.get(index) else {
+                if complete.len() == limit {
+                    return Ok((complete, true));
+                }
+                complete.push(answers);
+                continue;
+            };
+            if question.kind == Kind::Variable || !question.applies(&answers) {
+                pending.push((index + 1, answers));
+                continue;
+            }
+            // The last one pushed comes first.
+            for answer in question.samples(service)?.into_iter().rev() {
+                let mut answers = answers.clone();
+                answers.0.push((question.name.clone(), answer));
+                pending.push((index + 1, answers));
+            }
+        }
+        Ok((complete, false))
+    }
+
     fn parse_set(&self, cli: &[String]) -> Result<BTreeMap<&str, Answer>> {
         let mut answers = BTreeMap::new();
         for arg in cli {
@@ -364,6 +392,22 @@ impl Question {
         Ok(default)
     }
 
+    /// The answers that a check of the template tries.
+    fn samples(&self, service: &str) -> Result<Vec<Answer>> {
+        Ok(match self.kind {
+            Kind::Choice => self
+                .choice_values()
+                .map(|value| Answer::Text(value.to_owned()))
+                .collect(),
+            Kind::YesNo => vec![Answer::Bool(true), Answer::Bool(false)],
+            Kind::Text | Kind::Variable => self
+                .default_for(service, None)?
+                .or_else(|| self.example.clone().map(Answer::Text))
+                .into_iter()
+                .collect(),
+        })
+    }
+
     fn parse_answer(&self, text: &str, interactive: bool) -> Result<Answer> {
         let answer = match self.kind {
             Kind::YesNo => match text.to_ascii_lowercase().as_str() {
@@ -476,14 +520,28 @@ fn is_answer_name(name: &str) -> bool {
 }
 
 /// Answers are serialized as a JSON object in question order.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Answers(Vec<(String, Answer)>);
 
 impl Answers {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn get(&self, name: &str) -> Option<&Answer> {
         self.0
             .iter()
             .find_map(|(key, answer)| (key == name).then_some(answer))
+    }
+}
+
+impl fmt::Display for Answers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, (name, answer)) in self.0.iter().enumerate() {
+            let separator = if index == 0 { "" } else { ", " };
+            write!(f, "{separator}{name}={answer}")?;
+        }
+        Ok(())
     }
 }
 

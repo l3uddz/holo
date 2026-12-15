@@ -20,9 +20,9 @@ use crate::scaffold::Template;
 const ARCHIVE: &str = "holo-templates.tar.gz";
 const ARCHIVE_LIMIT: u64 = 5 * 1024 * 1024;
 const INFLATED_LIMIT: u64 = 32 * 1024 * 1024;
-const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
-const COMPOSE: &str = "compose.yml";
-const MANIFEST: &str = "template.toml";
+pub(crate) const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
+pub(crate) const COMPOSE: &str = "compose.yml";
+pub(crate) const MANIFEST: &str = "template.toml";
 
 /// What `--template` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,9 +70,9 @@ impl fmt::Display for RepoTemplate {
 
 /// The files of a template, after their checks.
 #[derive(Clone, Debug)]
-struct Contents {
-    metadata: Metadata,
-    compose: String,
+pub(crate) struct Contents {
+    pub(crate) metadata: Metadata,
+    pub(crate) compose: String,
 }
 
 type Templates = BTreeMap<String, Result<Contents>>;
@@ -199,9 +199,9 @@ fn download(client: &Client, repo: &str, release: &Release) -> Result<Templates>
 }
 
 #[derive(Default)]
-struct Files {
-    compose: Option<Result<String>>,
-    manifest: Option<Result<String>>,
+pub(crate) struct Files {
+    pub(crate) compose: Option<Result<String>>,
+    pub(crate) manifest: Option<Result<String>>,
 }
 
 fn read_archive(bytes: &[u8]) -> Result<Templates> {
@@ -272,7 +272,9 @@ fn read_entry(entry: &mut tar::Entry<'_, impl io::Read>, file: &str) -> Result<R
     Ok(String::from_utf8(bytes).map_err(|_| anyhow!("`{file}` is not UTF-8 text")))
 }
 
-fn read_template(name: &str, files: Files) -> Result<Contents> {
+/// Checks the files of the template `name` by every rule that needs no
+/// answers.
+pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
     ensure!(
         is_template_name(name),
         "a template name needs 1 to 32 lowercase letters, digits or '-'"

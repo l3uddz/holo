@@ -1,0 +1,141 @@
+//! `holo docker templates check`: checks a folder of templates before its
+//! repository releases them.
+
+use std::collections::BTreeSet;
+use std::fs::{self, File};
+use std::io::Read as _;
+use std::path::Path;
+use std::process::ExitCode;
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
+use holo_log::done;
+use tracing::{error, warn};
+
+use crate::questions::Answers;
+use crate::render;
+use crate::repos::{COMPOSE, Contents, Files, MANIFEST, TEMPLATE_FILE_LIMIT, read_template};
+use crate::template_check::ComposeFile;
+
+/// The most combinations of answers that holo checks for one template.
+const COMBINATIONS: usize = 256;
+
+/// Checks each template in `folder` by the rules for a release, and logs
+/// one line for a valid template and one error for each problem.
+pub(crate) fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
+    let envs = config.exports();
+    let mut found = false;
+    let mut failed = false;
+    for name in subfolders(folder)? {
+        let dir = folder.join(&name);
+        let files = Files {
+            compose: read_file(&dir, COMPOSE),
+            manifest: read_file(&dir, MANIFEST),
+        };
+        if files.compose.is_none() && files.manifest.is_none() {
+            continue;
+        }
+        found = true;
+        let problems = read_template(&name, files)
+            .and_then(|template| problems(&name, &template, &envs))
+            .unwrap_or_else(|err| vec![format!("{err:#}")]);
+        for problem in &problems {
+            error!("template {name:?}: {problem}");
+        }
+        if problems.is_empty() {
+            done!("template {name} is valid");
+        }
+        failed |= !problems.is_empty();
+    }
+    ensure!(
+        found,
+        "{} has no template: a folder with a {COMPOSE} and a {MANIFEST}",
+        folder.display()
+    );
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+/// The names of the direct subfolders, in byte order.
+fn subfolders(folder: &Path) -> Result<BTreeSet<String>> {
+    let cannot_read = || format!("cannot read {}", folder.display());
+    let mut names = BTreeSet::new();
+    for entry in fs::read_dir(folder).with_context(cannot_read)? {
+        let entry = entry.with_context(cannot_read)?;
+        if entry.path().is_dir() {
+            names.insert(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    Ok(names)
+}
+
+/// The text of a template's file, by the rules for a file of an archive, or
+/// `None` when the folder has no such file.
+fn read_file(dir: &Path, name: &str) -> Option<Result<String>> {
+    let path = dir.join(name);
+    let meta = path.symlink_metadata().ok()?;
+    let read = || {
+        ensure!(meta.is_file(), "`{name}` must be a regular file");
+        ensure!(
+            meta.len() <= TEMPLATE_FILE_LIMIT,
+            "`{name}` is larger than 256 KiB"
+        );
+        let mut text = String::new();
+        File::open(&path)
+            .and_then(|mut file| file.read_to_string(&mut text))
+            .with_context(|| format!("cannot read `{name}` as UTF-8 text"))?;
+        Ok(text)
+    };
+    Some(read())
+}
+
+/// Fills in each combination of answers, and checks each different result
+/// with Compose. The same problem counts once, for the first combination
+/// that has it.
+fn problems(name: &str, template: &Contents, envs: &[(String, String)]) -> Result<Vec<String>> {
+    let (combinations, more) = template
+        .metadata
+        .questions
+        .combinations(name, COMBINATIONS)?;
+    if more {
+        warn!(
+            "template {name} has more than {COMBINATIONS} combinations of answers; checked only \
+             the first {COMBINATIONS}"
+        );
+    }
+    let mut seen = BTreeSet::new();
+    let mut messages = BTreeSet::new();
+    let mut problems = Vec::new();
+    for answers in combinations {
+        let Err(err) = check_result(name, template, &answers, envs, &mut seen) else {
+            continue;
+        };
+        let message = format!("{err:#}");
+        if messages.insert(message.clone()) {
+            problems.push(if answers.is_empty() {
+                message
+            } else {
+                format!("with {answers}: {message}")
+            });
+        }
+    }
+    Ok(problems)
+}
+
+/// Checks the file for `answers`, unless it is one of `seen`.
+fn check_result(
+    name: &str,
+    template: &Contents,
+    answers: &Answers,
+    envs: &[(String, String)],
+    seen: &mut BTreeSet<String>,
+) -> Result<()> {
+    let text = render::render(&template.compose, name, answers)?;
+    if !seen.insert(text.clone()) {
+        return Ok(());
+    }
+    ComposeFile::read(&text, envs)?.check_names(name)
+}

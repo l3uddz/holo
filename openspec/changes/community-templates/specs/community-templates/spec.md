@@ -546,7 +546,7 @@ When holo cannot read a repository, `holo docker templates` SHALL log an error t
 
 ### Requirement: Check each combination of answers
 
-For each template, `holo docker templates check` SHALL fill in every combination of `choice` and `yes-no` answers that `when` allows, with the default or else the `example` of each `text` question, and the template's name as the service name. It SHALL check each different result with Compose, as `holo docker new` does. An error SHALL name the answers. Above 256 combinations, it SHALL check the first 256 and warn how many it left out.
+For each template, `holo docker templates check` SHALL fill in every combination of `choice` and `yes-no` answers that `when` allows, with the default or else the `example` of each `text` question, and the template's name as the service name. It SHALL check each different result with Compose, as `holo docker new` does. An error SHALL name the answers. Above 256 combinations, it SHALL check the first 256 and warn that there are more.
 
 #### Scenario: Mistake in one branch
 

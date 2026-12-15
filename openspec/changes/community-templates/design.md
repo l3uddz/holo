@@ -379,7 +379,7 @@ it runs in a normal CI job.
 
 Every combination is the simple rule that finds a mistake in any branch. Equal
 results run through Compose once. 256 combinations are eight yes-no questions,
-which is more than a template should ask. A warning says when some are left out.
+which is more than a template should ask. A warning says when there are more.
 A `text` question has no list of answers, so it needs a default or an `example`,
 such as a port. The user sees the example as a hint.
 
