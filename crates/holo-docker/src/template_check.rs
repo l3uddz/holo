@@ -31,11 +31,11 @@ fn no_other_files() -> [(String, String); 4] {
 pub(crate) struct ComposeFile(Value);
 
 impl ComposeFile {
-    /// Reads `text` alone in a new folder, without env files and remote
-    /// files, so no other file changes the result, and an error of Compose
-    /// holds only text of the file itself. Variables stay as the file writes them, so the
-    /// result holds no value of one, and a variable that is not set does
-    /// not matter.
+    /// Reads `text` in a new folder, without remote files and without the
+    /// env files that Compose loads by itself. Only a local file that the
+    /// text names can add to the result or to an error of Compose.
+    /// Variables stay as the file writes them, so the result holds no value
+    /// of one, and a variable that is not set does not matter.
     pub(crate) fn read(text: &str, envs: &[(String, String)]) -> Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("holo-template-")

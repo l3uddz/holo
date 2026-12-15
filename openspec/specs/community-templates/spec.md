@@ -66,7 +66,7 @@ A template's folder name SHALL be 1 to 32 lowercase letters, digits and `-`, not
 
 ### Requirement: A template is one file
 
-A template whose `compose.yml` has a line that starts with `include:` SHALL be invalid. When holo checks a file with Compose, Compose SHALL read no env file and fetch no remote file.
+A template whose `compose.yml` has a line that starts with `include:` SHALL be invalid. holo looks only for that text, not for another spelling of the key. When holo checks a file with Compose, Compose SHALL read neither a `.env` file nor the files of `COMPOSE_ENV_FILES`, and SHALL fetch no remote file.
 
 #### Scenario: File from a URL
 
