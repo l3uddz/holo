@@ -121,8 +121,8 @@ Do not edit it. Put your changes in `compose.local.yml` next to it. See
 ## Update the files
 
 `holo update` also updates the files from community templates, with your
-answers. It rewrites a file only when the text of its template changed, and
-never starts a container.
+answers. It rewrites a file only when the result or the list of answers
+changed, and never starts a container.
 
 Read the change before you deploy it, because a new release can ask for more
 access. If your stacks are in a git repository, use `git diff`. Then run
@@ -254,6 +254,7 @@ services:
   inside an `if` for the same answers.
 - If the file needs `[[` for something else, such as a shell test or a nested
   list, put those lines between `[% raw %]` and `[% endraw %]`.
+- A template is one file, so it cannot use `include`.
 - One service must have the name `[[ name ]]`. The name of each other service
   must start with `[[ name ]]-`, such as `[[ name ]]-db`.
 - Follow [the conventions that holo checks](services.md#conventions-that-holo-checks).
@@ -295,9 +296,9 @@ everything else. holo reads the latest release of the repository, which needs:
 With the GitHub CLI, in the folder of the repository:
 
 ```sh
-holo docker templates check .
-tar -czf holo-templates.tar.gz */
-sha256sum holo-templates.tar.gz > SHA256SUMS
+holo docker templates check . &&
+tar -czf holo-templates.tar.gz */ &&
+sha256sum holo-templates.tar.gz > SHA256SUMS &&
 gh release create v1.0.0 holo-templates.tar.gz SHA256SUMS
 ```
 

@@ -2,6 +2,7 @@
 //! repository releases them.
 
 use std::collections::BTreeSet;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read as _};
 use std::path::Path;
@@ -29,17 +30,12 @@ pub(crate) fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
     let mut failed = false;
     for name in subfolders(folder)? {
         let dir = folder.join(&name);
-        let files = Files {
-            compose: read_file(&dir, COMPOSE),
-            manifest: read_file(&dir, MANIFEST),
-        };
-        if files.compose.is_none() && files.manifest.is_none() {
+        // A name that is not UTF-8 is invalid, also after this.
+        let name = name.to_string_lossy();
+        let Some(problems) = check_folder(&dir, &name, &envs) else {
             continue;
-        }
+        };
         found = true;
-        let problems = read_template(&name, files)
-            .and_then(|template| problems(&name, &template, &envs))
-            .unwrap_or_else(|err| vec![format!("{err:#}")]);
         for problem in &problems {
             error!("template {name:?}: {problem}");
         }
@@ -60,14 +56,36 @@ pub(crate) fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
     })
 }
 
-/// The names of the direct subfolders, in byte order.
-fn subfolders(folder: &Path) -> Result<BTreeSet<String>> {
+/// The problems of the template in `dir`, or `None` when it holds no
+/// template.
+fn check_folder(dir: &Path, name: &str, envs: &[(String, String)]) -> Option<Vec<String>> {
+    let files = Files {
+        compose: read_file(dir, COMPOSE),
+        manifest: read_file(dir, MANIFEST),
+    };
+    if files.compose.is_none() && files.manifest.is_none() {
+        return None;
+    }
+    if dir.is_symlink() {
+        return Some(vec![
+            "it is a link, and a release holds only the link; use a folder".to_owned(),
+        ]);
+    }
+    Some(
+        read_template(name, files)
+            .and_then(|template| problems(name, &template, envs))
+            .unwrap_or_else(|err| vec![format!("{err:#}")]),
+    )
+}
+
+/// The names of the direct subfolders, in byte order, also of links to one.
+fn subfolders(folder: &Path) -> Result<BTreeSet<OsString>> {
     let cannot_read = || format!("cannot read {}", folder.display());
     let mut names = BTreeSet::new();
     for entry in fs::read_dir(folder).with_context(cannot_read)? {
         let entry = entry.with_context(cannot_read)?;
         if entry.path().is_dir() {
-            names.insert(entry.file_name().to_string_lossy().into_owned());
+            names.insert(entry.file_name());
         }
     }
     Ok(names)

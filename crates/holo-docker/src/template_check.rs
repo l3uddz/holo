@@ -15,19 +15,25 @@ use crate::stack::{SERVICE_FILE, is_dns_label};
 const DATA_DIR: &str = "${HOLO_DATA_DIR}/";
 
 /// Keeps Compose from reading an env file, which can also be one that the
-/// user's environment names. Its errors can quote a line of it.
-fn no_env_files() -> [(String, String); 2] {
-    [("COMPOSE_DISABLE_ENV_FILE", "1"), ("COMPOSE_ENV_FILES", "")]
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+/// user's environment names, because its errors can quote a line of it. Also
+/// keeps it from fetching a file that the template names by its URL.
+fn no_other_files() -> [(String, String); 4] {
+    [
+        ("COMPOSE_DISABLE_ENV_FILE", "1"),
+        ("COMPOSE_ENV_FILES", ""),
+        ("COMPOSE_EXPERIMENTAL_GIT_REMOTE", "false"),
+        ("COMPOSE_EXPERIMENTAL_OCI_REMOTE", "false"),
+    ]
+    .map(|(name, value)| (name.to_owned(), value.to_owned()))
 }
 
 /// A Compose file as Compose reads it, with every variable unresolved.
 pub(crate) struct ComposeFile(Value);
 
 impl ComposeFile {
-    /// Reads `text` alone in a new folder and without env files, so no other
-    /// file changes the result, and an error of Compose holds only text of
-    /// the file itself. Variables stay as the file writes them, so the
+    /// Reads `text` alone in a new folder, without env files and remote
+    /// files, so no other file changes the result, and an error of Compose
+    /// holds only text of the file itself. Variables stay as the file writes them, so the
     /// result holds no value of one, and a variable that is not set does
     /// not matter.
     pub(crate) fn read(text: &str, envs: &[(String, String)]) -> Result<Self> {
@@ -57,7 +63,7 @@ impl ComposeFile {
             ],
         )
         .envs(envs)
-        .envs(&no_env_files())
+        .envs(&no_other_files())
         .output_or_message(dir.path())
         // The folder is gone once the user reads this.
         .map_err(|err| anyhow!(printable(&format!("{err:#}").replace(&file, SERVICE_FILE))))?;
@@ -109,7 +115,7 @@ impl ComposeFile {
     pub(crate) fn access(&self) -> Vec<String> {
         self.services()
             .flat_map(|(name, service)| {
-                access(service)
+                access(service, &self.0["volumes"])
                     .into_iter()
                     .map(move |access| printable(&format!("{name}: {access}")))
             })
@@ -117,11 +123,12 @@ impl ComposeFile {
     }
 }
 
-fn access(service: &Value) -> Vec<String> {
+/// The access of `service`, with the named `volumes` of the file.
+fn access(service: &Value, volumes: &Value) -> Vec<String> {
     let mut found = Vec::new();
     found.extend(list(service, "ports").map(|port| format!("publishes port {}", show_port(port))));
     found.extend(list(service, "devices").map(|device| format!("uses device {}", source(device))));
-    found.extend(list(service, "volumes").filter_map(mount));
+    found.extend(list(service, "volumes").filter_map(|volume| mount(volume, volumes)));
     found.extend(privileged(service));
     found
         .extend(list(service, "cap_add").map(|cap| format!("adds the capability {}", scalar(cap))));
@@ -182,12 +189,23 @@ fn source(device: &Value) -> String {
     device.get("source").map_or_else(|| scalar(device), scalar)
 }
 
+/// The host path that a named volume binds with the options of its driver.
+fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<&'a str> {
+    let options = volumes.get(name)?.get("driver_opts")?;
+    text(options, "o")
+        .split(',')
+        .any(|option| matches!(option, "bind" | "rbind"))
+        .then(|| text(options, "device"))
+}
+
 /// A mount of a host path outside the data folder. A source that is a
 /// variable has the type `volume` here, because Compose does not know that
 /// it is a path.
-fn mount(volume: &Value) -> Option<String> {
+fn mount(volume: &Value, volumes: &Value) -> Option<String> {
     let source = text(volume, "source");
-    let on_host = text(volume, "type") == "bind" || source.starts_with('$');
+    let bound = bound_path(volumes, source);
+    let on_host = text(volume, "type") == "bind" || source.starts_with('$') || bound.is_some();
+    let source = bound.unwrap_or(source);
     let in_data_dir = source
         .strip_prefix(DATA_DIR)
         .is_some_and(|path| !path.split('/').any(|part| part == ".."));
@@ -303,6 +321,21 @@ mod tests {
                 {"source": "${HOLO_DATA_DIR}/notes", "target": "/data", "type": "bind"}]}}}"#,
         );
         assert_eq!(contained.access(), [] as [String; 0]);
+    }
+
+    #[test]
+    fn a_named_volume_that_binds_a_host_path_counts_as_a_mount() {
+        let file = file(
+            r#"{"services": {"notes": {"user": "1", "volumes": [
+                {"source": "media", "target": "/media", "type": "volume", "volume": {}},
+                {"source": "share", "target": "/share", "type": "volume", "volume": {}},
+                {"source": "plain", "target": "/plain", "type": "volume", "volume": {}}]}},
+                "volumes": {"plain": {"name": "holo_plain"},
+                "share": {"driver_opts": {"type": "nfs", "o": "addr=192.0.2.1,ro", "device": ":/share"}},
+                "media": {"driver": "local", "driver_opts":
+                    {"type": "none", "o": "ro,bind", "device": "${MEDIA_DIR}"}}}}"#,
+        );
+        assert_eq!(file.access(), ["notes: mounts ${MEDIA_DIR}"]);
     }
 
     #[test]

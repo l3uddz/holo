@@ -312,6 +312,10 @@ pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
         "compose.yml already has a managed template header"
     );
     check_controller(&compose)?;
+    ensure!(
+        !compose.lines().any(|line| line.starts_with("include:")),
+        "compose.yml uses `include`, but a template is one file"
+    );
     let metadata = Metadata::parse(&manifest)?;
     render::validate(&compose)?;
     Ok(Contents { metadata, compose })
@@ -504,7 +508,7 @@ mod tests {
     #[test]
     fn bad_templates_do_not_hide_a_valid_one() {
         let large = vec![b'x'; usize::try_from(TEMPLATE_FILE_LIMIT).unwrap() + 1];
-        let cases: [(&str, &[u8], &[u8], &str); 11] = [
+        let cases: [(&str, &[u8], &[u8], &str); 12] = [
             ("large", &large, VALID, "larger than 256 KiB"),
             ("bad-text", b"\xff", VALID, "compose.yml` is not UTF-8"),
             (
@@ -528,6 +532,12 @@ mod tests {
             ),
             ("Notes", BODY, VALID, "lowercase letters"),
             ("-notes", BODY, VALID, "no '-' at the start"),
+            (
+                "include",
+                b"include:\n  - other.yml\nservices: {}\n",
+                VALID,
+                "a template is one file",
+            ),
             ("empty", b"  \n", VALID, "compose.yml is empty"),
             (
                 "managed",

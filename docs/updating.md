@@ -126,13 +126,16 @@ holo never rewrites a file at the current version, edited or not.
 For a file from a [community template](templates.md), holo reads the latest
 release of the repository that the first line names. The repository must be in
 `template_repos`. holo fills in the new template with the answers in your
-file. If the text did not change, the file stays as it is, also its version.
+file. If the text and the list of answers did not change, the file stays as it is,
+also its version.
 
 holo asks nothing during an update, and it never guesses:
 
 - If the template has a new question with a default, holo uses the default and
   tells you. To change it, run `holo docker configure <stack>/<name>`.
-- If a new question has no default, your choice is gone, or a question was
+- If the template needs a new variable, holo rewrites the file and tells you to
+  run `holo env set <name>`.
+- If any other new question has no default, your choice is gone, or a question was
   replaced by another one, holo leaves the file alone and fails for it, also
   with `--force`. Run `holo docker configure <stack>/<name>`.
 

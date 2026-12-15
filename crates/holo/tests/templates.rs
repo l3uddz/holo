@@ -29,6 +29,10 @@ const TEMPLATE_REPO_SECOND: &str = "example/second";
 const TEMPLATE_COMPOSE: &[u8] = b"services: {}\n";
 const TEMPLATE_TOML: &[u8] = b"description = 'Example app'\n";
 
+/// The end of the prompt for a secret, the last text before holo turns off
+/// the echo of the terminal.
+const SECRET: &str = "[Enter to skip] >";
+
 /// The only repository in the default list.
 const DEFAULT_REPO: &str = "l3uddz/holo-templates";
 
@@ -122,7 +126,7 @@ impl Fixture {
         let holo = self.std_holo();
         let transcript = self.path("terminal.log");
         let output = fs::File::create(&transcript).unwrap();
-        let mut command = "exec \"$HOLO_TEST_EXE\"".to_owned();
+        let mut command = "tty > \"$HOLO_TEST_TTY\"; exec \"$HOLO_TEST_EXE\"".to_owned();
         for arg in args {
             assert!(!arg.contains('\''), "{arg}");
             write!(command, " '{arg}'").unwrap();
@@ -132,6 +136,7 @@ impl Fixture {
             .env_clear()
             .envs(holo.get_envs().map(|(key, value)| (key, value.unwrap())))
             .env("HOLO_TEST_EXE", holo.get_program())
+            .env("HOLO_TEST_TTY", self.path("tty"))
             .stdin(Stdio::piped())
             .stdout(output.try_clone().unwrap())
             .stderr(output)
@@ -141,15 +146,7 @@ impl Fixture {
         let mut keys = child.stdin.take().unwrap();
         let mut seen = 0;
         for (prompt, answer) in steps {
-            loop {
-                let text = String::from_utf8_lossy(&fs::read(&transcript).unwrap()).into_owned();
-                if let Some(index) = text[seen..].find(prompt) {
-                    seen += index + prompt.len();
-                    break;
-                }
-                assert!(Instant::now() < deadline, "no {prompt:?} in {text}");
-                std::thread::sleep(Duration::from_millis(10));
-            }
+            seen = self.wait_for(prompt, seen, deadline);
             std::io::Write::write_all(&mut keys, answer.as_bytes()).unwrap();
         }
         let mut timed_out = false;
@@ -167,6 +164,34 @@ impl Fixture {
         let text = String::from_utf8_lossy(&fs::read(&transcript).unwrap()).replace('\r', "");
         assert!(!timed_out, "holo did not end: {text}");
         (status.success(), text)
+    }
+
+    /// Waits until the output of [`Self::in_terminal`] has `prompt` after
+    /// the byte `seen`, and for a secret, until the terminal hides what is
+    /// typed. Returns where the prompt ends.
+    fn wait_for(&self, prompt: &str, seen: usize, deadline: Instant) -> usize {
+        loop {
+            let bytes = fs::read(self.path("terminal.log")).unwrap();
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            if let Some(index) = text[seen..].find(prompt)
+                && (prompt != SECRET || !self.echoes())
+            {
+                return seen + index + prompt.len();
+            }
+            assert!(Instant::now() < deadline, "no {prompt:?} in {text}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Whether the terminal of [`Self::in_terminal`] shows what is typed.
+    fn echoes(&self) -> bool {
+        let output = std::process::Command::new("stty")
+            .args(["-a", "-F", self.sandbox.read("tty").trim()])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let settings = String::from_utf8(output.stdout).unwrap();
+        settings.split_whitespace().any(|setting| setting == "echo")
     }
 
     fn path(&self, relative: &str) -> PathBuf {
@@ -647,7 +672,7 @@ fn a_terminal_asks_the_questions_and_stores_the_variables() {
             ("Mount your media read-only?", "n\n"),
             ("Which folder holds your media?", "/srv/media\n"),
             ("Which claim token?", ""),
-            ("[Enter to skip] >", "claim-s3cret\n"),
+            (SECRET, "claim-s3cret\n"),
         ],
     );
     assert!(success, "{output}");
@@ -701,7 +726,7 @@ fn ending_the_input_or_interrupting_creates_and_stores_nothing() {
                 ("Mount your media read-only?", "\n"),
                 ("Which folder holds your media?", "/srv/media\n"),
                 ("Which claim token?", ""),
-                ("[Enter to skip] >", key),
+                (SECRET, key),
             ],
         );
         assert!(!success, "{output}");
@@ -724,6 +749,13 @@ fn a_variable_in_the_environment_or_the_stack_is_not_asked() {
     fx.sandbox.write("stacks/media/.env", "MEDIA_DIR=/srv\n");
     let stderr = fx.ok(&["docker", "new", "media/more", "--template", "notes"]);
     assert_lacks(&stderr, &["MEDIA_DIR"]);
+    // Compose prefers the environment to `.env`, also when it is empty.
+    fx.holo()
+        .args(["docker", "new", "media/many", "--template", "notes"])
+        .env("MEDIA_DIR", "")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo env set MEDIA_DIR"));
     fx.sandbox.write("stacks/media/.env", "MEDIA_DIR=\n");
     let stderr = fx.ok(&["docker", "new", "media/most", "--template", "notes"]);
     assert_has(&stderr, &["holo env set MEDIA_DIR"]);
@@ -939,8 +971,16 @@ fn a_rendered_file_above_the_limit_is_refused() {
     fx.assert_not_created("media/notes");
 }
 
+/// Root can write to a folder with mode 555 and enter one with mode 000.
+fn is_root() -> bool {
+    rustix::process::geteuid().as_raw() == 0
+}
+
 #[test]
 fn an_unwritable_env_file_stores_nothing_and_creates_no_service() {
+    if is_root() {
+        return;
+    }
     let fx = Fixture::new();
     fx.publish("v1.4.0", "plex", PLEX, PLEX_TOML);
     let dir = fx.path("conf");
@@ -952,7 +992,7 @@ fn an_unwritable_env_file_stores_nothing_and_creates_no_service() {
             ("Mount your media read-only?", "\n"),
             ("Which folder holds your media?", "/srv/media\n"),
             ("Which claim token?", ""),
-            ("[Enter to skip] >", "claim-s3cret\n"),
+            (SECRET, "claim-s3cret\n"),
         ],
     );
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -964,6 +1004,9 @@ fn an_unwritable_env_file_stores_nothing_and_creates_no_service() {
 
 #[test]
 fn a_failed_service_write_keeps_the_variables_for_the_next_run() {
+    if is_root() {
+        return;
+    }
     let fx = Fixture::new();
     fx.publish("v1.4.0", "plex", PLEX, PLEX_TOML);
     let dir = fx.path("stacks/media");
@@ -974,7 +1017,7 @@ fn a_failed_service_write_keeps_the_variables_for_the_next_run() {
             ("Mount your media read-only?", "\n"),
             ("Which folder holds your media?", "/srv/media\n"),
             ("Which claim token?", ""),
-            ("[Enter to skip] >", "claim-s3cret\n"),
+            (SECRET, "claim-s3cret\n"),
         ],
     );
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1382,6 +1425,9 @@ fn check_needs_a_template_and_stops_at_256_combinations() {
 
 #[test]
 fn check_fails_for_a_template_that_it_cannot_read() {
+    if is_root() {
+        return;
+    }
     let fx = Fixture::empty();
     fx.template("notes", NOTES, NOTES_TOML);
     fx.template("plex", PLEX, PLEX_TOML);
@@ -1392,6 +1438,24 @@ fn check_fails_for_a_template_that_it_cannot_read() {
     assert.code(1).stderr(
         predicate::str::contains("template notes is valid")
             .and(predicate::str::contains("\"plex\": cannot read")),
+    );
+}
+
+#[test]
+fn check_refuses_a_link_and_a_name_that_is_not_text() {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Fixture::empty();
+    fx.template("notes", NOTES, NOTES_TOML);
+    let folder = fx.path("folder");
+    std::os::unix::fs::symlink("notes", folder.join("linked")).unwrap();
+    let odd = folder.join(std::ffi::OsStr::from_bytes(b"odd\xff"));
+    fs::create_dir(&odd).unwrap();
+    fs::write(odd.join("template.toml"), NOTES_TOML).unwrap();
+    fx.check().code(1).stderr(
+        predicate::str::contains("template notes is valid")
+            .and(predicate::str::contains("\"linked\": it is a link"))
+            .and(predicate::str::contains("a template name needs")),
     );
 }
 
@@ -1735,6 +1799,9 @@ fn a_resumed_update_rewrites_files_from_repositories() {
         .stderr(predicate::str::contains("of media/plex from 1.4.0 to 1.5.0"))
         // The variable is set.
         .stderr(predicate::str::contains("needs MEDIA_DIR").not());
+    let compose = fx.compose("media/plex");
+    assert!(is_unedited(&compose));
+    assert_has(&compose, &["version=1.5.0", "init: true"]);
 }
 
 #[test]

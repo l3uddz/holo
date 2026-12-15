@@ -64,6 +64,16 @@ A template's folder name SHALL be 1 to 32 lowercase letters, digits and `-`, not
 - **WHEN** the user runs `holo docker new apps/notes --template notes`
 - **THEN** holo fails with an error that names `platforms` and says that a newer holo may know it, and creates nothing
 
+### Requirement: A template is one file
+
+A template whose `compose.yml` has a line that starts with `include:` SHALL be invalid. When holo checks a file with Compose, Compose SHALL read no env file and fetch no remote file.
+
+#### Scenario: File from a URL
+
+- **GIVEN** a template whose service has `extends` with the `file` `https://example.com/app.git`
+- **WHEN** an author runs `holo docker templates check` on its folder
+- **THEN** holo sends no request, logs the message of Compose, and exits with 1
+
 ### Requirement: Ingress controllers stay built in
 
 Ingress controllers come only from holo's built-in templates. A template whose `compose.yml` contains the text `holo.ingress.controller`, anywhere in the file, SHALL be invalid. holo SHALL also refuse a file that contains it once the answers are filled in.
@@ -456,7 +466,7 @@ Before it creates a service from a repository template, holo SHALL read the rend
 
 ### Requirement: Show the access of a template
 
-After it creates a service from a repository template, holo SHALL log one note that lists the access that each Compose service in the file asks for, with the values as the file writes them. With nothing to list, it SHALL log no note. The kinds of access are: published ports; devices; the Docker socket; bind mounts from outside `${HOLO_DATA_DIR}/`, marked when read-only; `privileged`; added capabilities; the host's network, PID or IPC namespace; and no `user`.
+After it creates a service from a repository template, holo SHALL log one note that lists the access that each Compose service in the file asks for, with the values as the file writes them. With nothing to list, it SHALL log no note. The kinds of access are: published ports; devices; the Docker socket; bind mounts, also through a named volume, from outside `${HOLO_DATA_DIR}/`, marked when read-only; `privileged`; added capabilities; the host's network, PID or IPC namespace; and no `user`.
 
 #### Scenario: Port, media folder and no user
 
@@ -543,6 +553,16 @@ When holo cannot read a repository, `holo docker templates` SHALL log an error t
 - **GIVEN** a folder with the valid template `plex` and a template `traefik` that holds `holo.ingress.controller`
 - **WHEN** an author runs `holo docker templates check` on it
 - **THEN** holo reports `plex` as valid, logs an error that names `traefik` and the rule, and exits with 1
+
+### Requirement: Links in a folder of templates
+
+`holo docker templates check` SHALL report a link to a folder with a template as a problem of that name, because the archive of a release holds only the link.
+
+#### Scenario: Linked template
+
+- **GIVEN** a folder with the valid template `notes` and a link `linked` to it
+- **WHEN** an author runs `holo docker templates check` on the folder
+- **THEN** holo reports `notes` as valid, logs an error that names `linked`, and exits with 1
 
 ### Requirement: Check each combination of answers
 

@@ -1390,6 +1390,12 @@ fn compose_checks_a_folder_of_templates() {
     let check = ["docker", "templates", "check", folder.to_str().unwrap()];
     expect_line(&fx.ok(&check), "template media is valid");
 
+    fx.sandbox.write(
+        "folder/media/compose.yml",
+        "services:\n  [[ name ]]:\n    extends:\n      file: https://example.com/app.git\n      service: app\n",
+    );
+    expect_line(&fx.fails(&check), "remote resource is disabled");
+
     let broken = MEDIA.replace("    privileged:", "    privilege:");
     fx.sandbox.write("folder/media/compose.yml", &broken);
     let stderr = fx.fails(&check);

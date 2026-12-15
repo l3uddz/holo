@@ -53,7 +53,8 @@ These words have one meaning on every page.
   `template_repos`. `--template` uses it by its name. See
   [Community templates](templates.md).
 - Question: something that a community template asks you, such as which
-  image to use. holo keeps your answers in the managed template file.
+  image to use. holo keeps your answers in the managed template file. The
+  value of a variable, such as a secret, goes to `holo env` instead.
 - Managed template file: a `compose.yml` that `--template` created. Its first
   line starts with `# holo-template:`. `holo update` rewrites it when the
   template changes.
