@@ -10,7 +10,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 
 use crate::compose::yaml_string;
 use crate::files;
@@ -135,15 +135,16 @@ const HOSTNAME_SUFFIX: &str = ".internal";
 const MAX_NAME: usize = 64 - HOSTNAME_SUFFIX.len();
 
 /// The longest DNS label, which a template's helper name must stay.
-const MAX_LABEL: usize = 63;
+pub(crate) const MAX_LABEL: usize = 63;
 
-/// The longest name of a service made from `source`. An image service's
-/// hostname is the name and [`HOSTNAME_SUFFIX`]; a template service's
-/// helpers reach each other at the name and their suffix, one DNS label.
-fn max_name(source: Source<'_>) -> usize {
-    match source {
-        Source::Image { .. } => MAX_NAME,
-        Source::Template(template) => {
+/// The longest name of a service from `template`, or from an image or a
+/// repository template. An image service's hostname is the name and
+/// [`HOSTNAME_SUFFIX`]; a built-in template's helpers reach each other at
+/// the name and their suffix, one DNS label.
+fn max_name(template: Option<Template>) -> usize {
+    match template {
+        None => MAX_NAME,
+        Some(template) => {
             let suffix = template
                 .helpers()
                 .iter()
@@ -156,19 +157,19 @@ fn max_name(source: Source<'_>) -> usize {
 }
 
 /// Refuses a service name that is no lowercase DNS label, that is too long
-/// for the names a service made from `source` derives from it, or that is
-/// the name of a folder of the old layout.
-pub(crate) fn check_name(name: &str, source: Source<'_>) -> Result<()> {
-    let max = max_name(source);
+/// for the names a service from the built-in `template`, if any, derives
+/// from it, or that is the name of a folder of the old layout.
+pub(crate) fn check_name(name: &str, template: Option<Template>) -> Result<()> {
+    let max = max_name(template);
     // Compose needs at least two characters in `container_name`, which
     // every template sets to the name.
     ensure!(
         is_dns_label(name) && (2..=max).contains(&name.len()),
         "service name `{name}` must be a lowercase DNS label: 2 to {max} lowercase \
          letters, digits and '-', starting and ending with a letter or digit{why}",
-        why = match source {
-            Source::Image { .. } => "",
-            Source::Template(_) => "; the template's helper names add a suffix to it",
+        why = match template {
+            None => "",
+            Some(_) => "; the template's helper names add a suffix to it",
         }
     );
     ensure!(
@@ -179,9 +180,18 @@ pub(crate) fn check_name(name: &str, source: Source<'_>) -> Result<()> {
     Ok(())
 }
 
+impl Source<'_> {
+    pub(crate) fn template(self) -> Option<Template> {
+        match self {
+            Self::Image { .. } => None,
+            Self::Template(template) => Some(template),
+        }
+    }
+}
+
 /// Creates `<name>/compose.yml` in `stack` and returns its path.
 pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> {
-    check_name(name, source)?;
+    check_name(name, source.template())?;
     if let Source::Image { image, .. } = source {
         ensure!(
             is_image_reference(image),
@@ -189,17 +199,27 @@ pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<Pa
              ghcr.io/owner/app:v1 or registry:5000/app@sha256:<digest>"
         );
     }
-    let dir = stack.root().join(name);
-    if dir.exists() {
-        bail!("{} already exists", dir.display());
-    }
-
-    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    let path = dir.join(SERVICE_FILE);
     let contents = match source {
         Source::Image { image, ingress } => render(name, image, ingress),
         Source::Template(template) => managed::managed(template, name),
     };
+    write(stack, name, &contents)
+}
+
+/// Refuses the name of a folder or file that `stack` already has.
+pub(crate) fn check_free(stack: &Stack, name: &str) -> Result<()> {
+    let dir = stack.root().join(name);
+    ensure!(!dir.exists(), "{} already exists", dir.display());
+    Ok(())
+}
+
+/// Creates `<name>/compose.yml` in `stack` with `contents` and returns its
+/// path.
+pub(crate) fn write(stack: &Stack, name: &str, contents: &str) -> Result<PathBuf> {
+    check_free(stack, name)?;
+    let dir = stack.root().join(name);
+    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    let path = dir.join(SERVICE_FILE);
     files::write_durable(&path, contents)?;
     Ok(path)
 }
@@ -876,11 +896,14 @@ mod tests {
     #[test]
     fn caps_a_template_name_so_each_helper_name_is_a_label() {
         for template in Template::ALL {
-            let source = Source::Template(template);
             let longest = "a".repeat(50);
-            assert!(check_name(&longest, source).is_ok(), "{}", template.name());
             assert!(
-                check_name(&"a".repeat(51), source).is_err(),
+                check_name(&longest, Some(template)).is_ok(),
+                "{}",
+                template.name()
+            );
+            assert!(
+                check_name(&"a".repeat(51), Some(template)).is_err(),
                 "{}",
                 template.name()
             );

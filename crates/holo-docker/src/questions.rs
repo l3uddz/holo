@@ -129,10 +129,6 @@ impl Questions {
 
     /// Resolve answers in question order. Variable values stay separate from
     /// the answers used to render or record the file.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "group 6 collects answers for docker new")
-    )]
     pub(crate) fn ask(
         &self,
         service: &str,
@@ -513,10 +509,6 @@ pub(crate) struct Prompts<'a> {
 impl Prompts<'_> {
     /// Reads from the terminal with echo disabled. The prompt itself goes to
     /// the same writer as all other prompts.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "group 6 supplies the terminal reader")
-    )]
     pub(crate) fn read_secret() -> io::Result<String> {
         let config = rpassword::ConfigBuilder::new()
             .input_file_path("/dev/stdin")

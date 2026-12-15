@@ -5722,7 +5722,7 @@ fn docker_new_creates_a_service_from_the_dockflare_template() {
 #[test]
 fn docker_new_needs_exactly_one_of_image_and_template() {
     let fx = Fixture::new();
-    let cases: [(&[&str], &[&str]); 6] = [
+    let cases: [(&[&str], &[&str]); 5] = [
         (&[], &["--image", "--template"]),
         (
             &["--template", "dockflare", "--image", "nginx:1.27"],
@@ -5739,10 +5739,6 @@ fn docker_new_needs_exactly_one_of_image_and_template() {
         (
             &["--template", "caddy", "--direct", "5000"],
             &["--template", "--direct"],
-        ),
-        (
-            &["--template", "traefik"],
-            &["dockflare", "caddy", "autoheal"],
         ),
     ];
     for (extra, names) in cases {
@@ -7318,6 +7314,31 @@ fn docker_config_warns_about_services_that_break_conventions() {
         "{stderr}"
     );
     assert!(stderr.ends_with("✓ configuration is valid\n"), "{stderr}");
+}
+
+/// Holo's own templates are not checked, and neither the name nor the header
+/// of a repository template makes a service one of those.
+#[test]
+fn a_repository_template_called_caddy_is_not_the_built_in_one() {
+    let fx = Fixture::new().with_bin("ingress");
+    let header = format!(
+        "# holo-template: repo=example/templates template=caddy version=1.0.0 service=web \
+         sha256={}",
+        "0".repeat(64)
+    );
+    fx.write(
+        "stack/web/compose.yml",
+        &format!("{header}\nservices:\n  web:\n    image: web\n"),
+    );
+    fx.write("resolved.json", r#"{"name":"stack","services":{"web":{}}}"#);
+    for command in ["config", "up"] {
+        fx.holo()
+            .args(["docker", command, "stack"])
+            .assert()
+            .success()
+            .stderr(predicate::str::contains("service web sets no `user:`"))
+            .stderr(predicate::str::contains("infra").not());
+    }
 }
 
 #[test]

@@ -6,6 +6,15 @@
 //! # holo-template: template=dockflare version=1 service=dockflare sha256=<hex>
 //! ```
 //!
+//! A file from a repository template also records the repository and its
+//! release, and the answers to the template's questions:
+//!
+//! ```text
+//! # holo-template: repo=example/templates template=plex version=1.4.0 service=plex sha256=<hex>
+//! # Managed by holo: …
+//! # holo-answers: {"expose":"lan"}
+//! ```
+//!
 //! `holo update` rewrites such a file when this holo has a newer version of
 //! its template, unless the checksum shows a hand edit. Header values are
 //! checked before use, and never appear in an error unless they passed.
@@ -20,6 +29,9 @@ use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
 use crate::files::{self, Dir, Entry, Version, cannot_read};
+use crate::questions::Answers;
+use crate::render;
+use crate::repos::RepoTemplate;
 use crate::scaffold::Template;
 use crate::stack::{SERVICE_FILE, is_dns_label};
 
@@ -162,6 +174,41 @@ pub(crate) fn managed(template: Template, name: &str) -> String {
     format!("{}\n{body}", header.render())
 }
 
+/// The second line of a file from a repository template.
+const MANAGED_COMMENT: &str = "# Managed by holo: `holo update` rewrites this file. Put your own \
+                               changes in compose.local.yml next to it.";
+
+/// How the third line of a file from a repository template starts. The
+/// answers follow as one JSON object.
+const ANSWERS: &str = "# holo-answers: ";
+
+/// The managed file for the service `name` from a repository template: its
+/// header, the comment, the answers, then the rendered template.
+pub(crate) fn from_repository(
+    template: &RepoTemplate,
+    name: &str,
+    answers: &Answers,
+) -> Result<String> {
+    let compose = render::render(&template.compose, name, answers)?;
+    let stored = serde_json::to_string(answers).context("failed to write the answers")?;
+    let body = format!("{MANAGED_COMMENT}\n{ANSWERS}{stored}\n{compose}");
+    let header = Header {
+        template: template.name.clone(),
+        origin: Origin::Repository {
+            repo: template.repo.clone(),
+            version: template.version,
+        },
+        service: name.to_owned(),
+        sha256: sha256(body.as_bytes()),
+    };
+    let contents = format!("{}\n{body}", header.render());
+    ensure!(
+        u64::try_from(contents.len()).is_ok_and(|len| len <= holo_sys::dir::FILE_LIMIT),
+        "the file would be larger than 1 MiB"
+    );
+    Ok(contents)
+}
+
 /// A managed file as read, with the service directory it was found in, so a
 /// later write goes to that directory and can tell whether the file changed.
 #[derive(Debug)]
@@ -172,6 +219,13 @@ pub(crate) struct Inspected {
     /// The service directory, opened without following a link.
     dir: Dir,
     version: Version,
+}
+
+impl Inspected {
+    /// The whole file as text.
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.version.bytes)
+    }
 }
 
 /// Reads the `compose.yml` in `dir`, a service directory. Gives `None` for a

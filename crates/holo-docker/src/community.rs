@@ -1,0 +1,173 @@
+//! Services from the templates of the repositories in `template_repos`:
+//! `holo docker new --template` for a template that is not built in.
+
+use std::collections::{BTreeMap, HashMap};
+use std::io::{self, IsTerminal as _};
+
+use anyhow::{Context as _, Result, ensure};
+use holo_config::Config;
+use holo_log::{detail, done, note};
+use holo_release::Client;
+
+use crate::address::Address;
+use crate::infra::{self, Names};
+use crate::questions::{Answer, Prompts};
+use crate::repos::{RepoTemplate, Repos};
+use crate::stack::Stack;
+use crate::template_check::ComposeFile;
+use crate::{check_new_name, dotenv, managed, registered_stack, scaffold};
+
+/// Creates the service at `target` from the template `name` of `repo`, or
+/// of the first repository that has it. Every check that needs no template
+/// comes before the first request, and holo stores and writes nothing
+/// before the last check.
+pub(crate) fn create(
+    config: &mut Config,
+    target: &str,
+    repo: Option<&str>,
+    name: &str,
+    set: &[String],
+) -> Result<()> {
+    let address = Address::parse(target)?;
+    let client = Client::new(config, env!("CARGO_PKG_VERSION"))?;
+    let mut repos = Repos::new(config, &client);
+    if let Some(repo) = repo {
+        repos.listed(repo)?;
+    }
+    let stack_name = app_stack(config, &address)?;
+    let service = address.name;
+    check_new_name(config, &stack_name, service, None)?;
+    let root = config
+        .stacks()
+        .get(&stack_name)
+        .context("the stack is not registered")?;
+    let stack = Stack::open_registered(&stack_name, root)?;
+    scaffold::check_free(&stack, service)?;
+    let names = Names::read(&stack, config, None)?;
+    names.check_service(&stack_name, service)?;
+
+    let template = repos.find(repo, name)?;
+    let draft = Draft::new(config, &stack, &template, service, set, &BTreeMap::new())?;
+    draft.check_helpers(&names, &stack_name, &template, service)?;
+    draft.store_variables(config)?;
+    let path = scaffold::write(&stack, service, &draft.contents)?;
+    done!(
+        "created {} from the template {} of {} {}; review it, then run `holo docker up \
+         {stack_name}`",
+        path.display(),
+        template.name,
+        template.repo,
+        template.version
+    );
+    draft.note_access();
+    note!("the comments at the top of the file hold the next steps");
+    Ok(())
+}
+
+/// The stack for a service from a repository template, which is never
+/// `infra`.
+fn app_stack(config: &Config, address: &Address<'_>) -> Result<String> {
+    ensure!(
+        address.stack != Some(infra::NAME),
+        "the infra stack holds only holo's built-in templates; a template from a repository needs \
+         a stack for apps: `holo docker new <stack>/{}`",
+        address.name
+    );
+    registered_stack(config, address, "")
+}
+
+/// A managed file that passed every check of its own, and the variables to
+/// store before holo writes it.
+struct Draft {
+    contents: String,
+    compose: ComposeFile,
+    variables: BTreeMap<String, String>,
+}
+
+impl Draft {
+    /// Asks the questions of `template`, with the `stored` answers as
+    /// defaults, and reads the result with Compose.
+    fn new(
+        config: &Config,
+        stack: &Stack,
+        template: &RepoTemplate,
+        service: &str,
+        set: &[String],
+        stored: &BTreeMap<String, Answer>,
+    ) -> Result<Self> {
+        let env_file = dotenv::read(&stack.root().join(".env"))?;
+        let responses = template.metadata.questions.ask(
+            service,
+            set,
+            stored,
+            |variable| is_set(config, &env_file, variable),
+            &mut Prompts {
+                terminal: io::stdin().is_terminal() && io::stderr().is_terminal(),
+                input: &mut io::stdin().lock(),
+                output: &mut io::stderr(),
+                secret_input: Prompts::read_secret,
+            },
+        )?;
+        let contents = managed::from_repository(template, service, &responses.answers)
+            .with_context(|| format!("cannot use the {template}"))?;
+        let compose = ComposeFile::read(&contents, &config.exports())
+            .with_context(|| format!("Compose refuses the {template}"))?;
+        compose
+            .check_names(service)
+            .with_context(|| format!("cannot use the {template}"))?;
+        Ok(Self {
+            contents,
+            compose,
+            variables: responses.variables,
+        })
+    }
+
+    fn check_helpers(
+        &self,
+        names: &Names,
+        stack_name: &str,
+        template: &RepoTemplate,
+        service: &str,
+    ) -> Result<()> {
+        self.compose
+            .names()
+            .filter(|name| *name != service)
+            .try_for_each(|helper| names.check_helper(stack_name, &template.name, helper))
+    }
+
+    /// Stores the answers to the `variable` questions, as `holo env` does.
+    fn store_variables(&self, config: &mut Config) -> Result<()> {
+        if self.variables.is_empty() {
+            return Ok(());
+        }
+        let variables: Vec<_> = self
+            .variables
+            .iter()
+            .map(|(name, value)| (name.as_str(), value.as_str()))
+            .collect();
+        config.set_variables(&variables)?;
+        let names: Vec<_> = self.variables.keys().map(String::as_str).collect();
+        done!("stored {} with `holo env`", names.join(", "));
+        Ok(())
+    }
+
+    fn note_access(&self) {
+        let access = self.compose.access();
+        if access.is_empty() {
+            return;
+        }
+        note!("the template asks for this access:");
+        for line in access {
+            detail!("{line}");
+        }
+    }
+}
+
+/// Whether Compose gets a value for `variable` from holo's environment,
+/// `holo env` or the stack's `.env`.
+fn is_set(config: &Config, env_file: &HashMap<String, String>, variable: &str) -> bool {
+    let filled = |value: &String| !value.is_empty();
+    std::env::var(variable).is_ok_and(|value| filled(&value))
+        || config.variable(variable).is_some()
+        || env_file.get(variable).is_some_and(filled)
+}

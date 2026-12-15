@@ -18,6 +18,8 @@
 // Test helpers outside #[test] functions also unwrap.
 #![allow(clippy::unwrap_used)]
 
+mod common;
+
 use std::cell::Cell;
 use std::collections::hash_map::RandomState;
 use std::fmt::Write as _;
@@ -1187,4 +1189,158 @@ fn running_container_from_prior_network_moves_to_per_stack_network() {
         container_networks(&cid),
         vec![format!("{}_{stack}", fx.prefix)]
     );
+}
+
+// ---------------------------------------------------------------- templates
+
+/// A template that uses each form that the access list reads. Compose prints
+/// them in different ways.
+#[cfg(debug_assertions)]
+const MEDIA: &str = r#"services:
+  [[ name ]]:
+    image: "example/media:1"
+    user: "1000:1000"
+[% if expose == "lan" %]
+    ports:
+      - "127.0.0.1:32400:32400"
+      - target: 1900
+        published: "${DLNA_PORT:-1900}"
+        protocol: udp
+    devices: ["/dev/dri:/dev/dri"]
+    network_mode: host
+    privileged: ${DEBUG:-false}
+[% else %]
+    labels:
+      caddy.reverse_proxy: "{{upstreams 32400}}"
+[% endif %]
+    environment:
+      SECRET: "${APP_SECRET:?run holo env set APP_SECRET}"
+    env_file: missing.env
+    volumes:
+      - "${HOLO_DATA_DIR}/[[ name ]]:/config"
+      - "${MEDIA_DIR:?run holo env set MEDIA_DIR}:/media:ro"
+      - "$MEDIA_DIR:/write"
+      - "~/data:/data"
+      - "cache:/cache"
+      - type: bind
+        source: ${HOLO_DATA_DIR}/../other
+        target: /other
+  [[ name ]]-proxy:
+    image: "example/proxy:1"
+    profiles: ["debug"]
+    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]
+volumes:
+  cache: {}
+"#;
+
+#[cfg(debug_assertions)]
+const MEDIA_TOML: &str = r#"description = "Media"
+
+[[questions]]
+name = "expose"
+ask = "How do you want to reach it?"
+type = "choice"
+choices = [{ value = "lan" }, { value = "caddy" }]
+"#;
+
+/// Only `docker compose config` runs here, which changes nothing, so this
+/// test does not need `HOLO_TEST_REAL_DOCKER`.
+#[cfg(debug_assertions)]
+#[test]
+#[ignore = "needs a real `docker compose`; run `mise run test:docker`"]
+fn compose_reads_a_repository_template_for_each_answer() {
+    use common::github::{Github, Sums};
+
+    let sandbox = common::Sandbox::new();
+    let github = Github::new();
+    github.publish_templates(
+        "l3uddz/holo-templates",
+        "v1.0.0",
+        &[
+            ("media/compose.yml", MEDIA.as_bytes()),
+            ("media/template.toml", MEDIA_TOML.as_bytes()),
+            (
+                "wrong/compose.yml",
+                b"services:\n  [[ name ]]:\n    imge: x\n",
+            ),
+            ("wrong/template.toml", b"description = 'Wrong'\n"),
+        ],
+        Sums::Good,
+    );
+    let holo = |args: &[&str]| {
+        let mut cmd = sandbox.std_holo(&[]);
+        let out = cmd
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+            .env("HOLO_GITHUB_API", github.api.base())
+            .env("HOLO_STACKS_DIR", sandbox.path("stacks"))
+            .env("APP_SECRET", "s3cret")
+            .args(args)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!stderr.contains("s3cret"), "{stderr}");
+        (out.status.success(), stderr)
+    };
+    let new = |name: &str, template: &str, set: &[&str]| {
+        let target = format!("apps/{name}");
+        holo(&[&["docker", "new", &target, "--template", template], set].concat())
+    };
+    assert!(holo(&["stack", "new", "apps"]).0);
+
+    let shared = |name: &str| {
+        [
+            "mounts ${MEDIA_DIR:?run holo env set MEDIA_DIR} (read-only)",
+            "mounts $MEDIA_DIR",
+            "mounts ~/data",
+            "mounts ${HOLO_DATA_DIR}/../other",
+        ]
+        .map(|access| format!("{name}: {access}"))
+    };
+    let proxy = |name: &str| {
+        [
+            "gets the Docker socket (/var/run/docker.sock), which can control the host",
+            "sets no user, so the image chooses it, often root",
+        ]
+        .map(|access| format!("{name}-proxy: {access}"))
+    };
+    let lan = [
+        "publishes port 127.0.0.1:32400:32400",
+        "publishes port ${DLNA_PORT:-1900}:1900/udp",
+        "uses device /dev/dri",
+    ]
+    .map(|access| format!("lan: {access}"));
+    let host = [
+        "runs privileged when ${DEBUG:-false} is true",
+        "uses the host's network",
+    ]
+    .map(|access| format!("lan: {access}"));
+    for (name, expected) in [
+        (
+            "lan",
+            [&lan[..], &shared("lan"), &host, &proxy("lan")].concat(),
+        ),
+        ("caddy", [&shared("caddy")[..], &proxy("caddy")].concat()),
+    ] {
+        let (created, stderr) = new(name, "media", &["--set", &format!("expose={name}")]);
+        assert!(created, "{stderr}");
+        let access: Vec<_> = stderr
+            .lines()
+            .filter_map(|line| line.strip_prefix("    "))
+            .collect();
+        assert_eq!(access, expected, "{stderr}");
+    }
+    let caddy = sandbox.read("stacks/apps/caddy/compose.yml");
+    expect_line(&caddy, "caddy.reverse_proxy: \"{{upstreams 32400}}\"");
+
+    // The helper of `lan` is a name in use now.
+    let (created, stderr) = holo(&["docker", "new", "apps/lan-proxy", "--image", "nginx"]);
+    assert!(!created, "{stderr}");
+    expect_line(&stderr, "service name lan-proxy is taken");
+
+    let (created, stderr) = new("wrong", "wrong", &[]);
+    assert!(!created, "{stderr}");
+    expect_line(&stderr, "compose.yml: services.wrong");
+    expect_line(&stderr, "imge");
+    assert!(!sandbox.path("stacks/apps/wrong").exists());
 }

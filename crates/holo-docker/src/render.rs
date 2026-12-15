@@ -2,10 +2,10 @@
 
 use std::io::{self, Write};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, anyhow, ensure};
 use minijinja::syntax::SyntaxConfig;
 use minijinja::value::{Value, ValueKind};
-use minijinja::{Environment, UndefinedBehavior, context, escape_formatter};
+use minijinja::{Environment, ErrorKind, UndefinedBehavior, context, escape_formatter};
 
 use crate::questions::Answers;
 use crate::repos::check_controller;
@@ -42,28 +42,45 @@ fn environment<'a>() -> Result<Environment<'a>> {
 /// Check every block and parse the template before offering it in a listing.
 pub(crate) fn validate(source: &str) -> Result<()> {
     let source = checked_source(source)?;
-    environment()?.template_from_str(&source)?;
+    environment()?
+        .template_from_str(&source)
+        .map_err(|err| error(&err))?;
     Ok(())
 }
 
 /// Render the Compose text. The caller checks the complete managed file,
 /// including its header and answers, before saving it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "group 6 renders the chosen template")
-)]
 pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<String> {
     let source = checked_source(source)?;
     let env = environment()?;
-    let template = env.template_from_str(&source)?;
+    let template = env.template_from_str(&source).map_err(|err| error(&err))?;
     let mut output = Bounded(Vec::new());
-    template.render_captured_to(
-        context!(name => name, ..Value::from_serialize(answers)),
-        &mut output,
-    )?;
+    template
+        .render_captured_to(
+            context!(name => name, ..Value::from_serialize(answers)),
+            &mut output,
+        )
+        .map_err(|err| error(&err))?;
     let rendered = String::from_utf8(output.0)?;
     check_controller(&rendered)?;
     Ok(rendered)
+}
+
+/// The engine's error with the line in front, as in holo's own errors. The
+/// engine gives templates from text the name `<string>`, which says nothing.
+fn error(err: &minijinja::Error) -> anyhow::Error {
+    let what = match (err.kind(), err.detail()) {
+        (ErrorKind::UndefinedError, _) => {
+            "it uses a name that has no answer here; put it in a block with the same condition as \
+             its question"
+                .to_owned()
+        }
+        (ErrorKind::WriteFailure, _) => "the file would be larger than 1 MiB".to_owned(),
+        (kind, Some(detail)) => format!("{kind}: {detail}"),
+        (kind, None) => kind.to_string(),
+    };
+    err.line()
+        .map_or_else(|| anyhow!("{what}"), |line| anyhow!("line {line}: {what}"))
 }
 
 /// Give each accepted tag its own line without whitespace after the closing
@@ -291,10 +308,11 @@ default = "example"
         let off = answers(&["mode=lan", "gpu=false"]);
         assert_eq!(render(template, "app", &off).unwrap(), "off\n");
         let on = answers(&["mode=lan", "gpu=true"]);
-        let error = render(template, "app", &on).unwrap_err();
-        let error = error.downcast_ref::<minijinja::Error>().unwrap();
-        assert_eq!(error.kind(), minijinja::ErrorKind::UndefinedError);
-        assert_eq!(error.line(), Some(2));
+        let error = render(template, "app", &on).unwrap_err().to_string();
+        assert!(
+            error.starts_with("line 2: it uses a name that has no answer"),
+            "{error}"
+        );
     }
 
     #[test]

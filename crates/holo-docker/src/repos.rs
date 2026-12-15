@@ -1,6 +1,7 @@
 //! Read and list templates from the GitHub repositories in `template_repos`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::io::{self, Read as _, Write as _};
 use std::process::ExitCode;
 
@@ -23,17 +24,58 @@ const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
 const COMPOSE: &str = "compose.yml";
 const MANIFEST: &str = "template.toml";
 
+/// What `--template` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Selector<'a> {
+    BuiltIn(Template),
+    /// A template of one repository, or of the first one that has it.
+    Repository {
+        repo: Option<&'a str>,
+        name: &'a str,
+    },
+}
+
+impl<'a> Selector<'a> {
+    pub(crate) fn parse(text: &'a str) -> Result<Self> {
+        if let Some(template) = Template::from_name(text) {
+            return Ok(Self::BuiltIn(template));
+        }
+        let (repo, name) = text
+            .rsplit_once('/')
+            .map_or((None, text), |(repo, name)| (Some(repo), name));
+        ensure!(
+            is_template_name(name)
+                && repo.is_none_or(|repo| holo_config::check_repository(repo).is_ok()),
+            "--template takes <template> or <owner>/<repo>/<template>"
+        );
+        Ok(Self::Repository { repo, name })
+    }
+}
+
+/// A valid template of a repository's latest release.
 #[derive(Clone, Debug)]
 pub(crate) struct RepoTemplate {
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) version: Version,
     pub(crate) metadata: Metadata,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "group 6 renders the chosen template")
-    )]
     pub(crate) compose: String,
 }
 
-type Templates = BTreeMap<String, Result<RepoTemplate>>;
+impl fmt::Display for RepoTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "template `{}` from {}", self.name, self.repo)
+    }
+}
+
+/// The files of a template, after their checks.
+#[derive(Clone, Debug)]
+struct Contents {
+    metadata: Metadata,
+    compose: String,
+}
+
+type Templates = BTreeMap<String, Result<Contents>>;
 type Cache<'a, T> = BTreeMap<&'a str, Result<T, String>>;
 
 /// The releases and archives read for this command. A failed request is cached
@@ -73,23 +115,9 @@ impl<'a> Repos<'a> {
         Ok((version, templates))
     }
 
-    /// Finds the template a short or qualified name selects.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "group 6 wires lookup into docker new")
-    )]
-    pub(crate) fn find(&mut self, selector: &str) -> Result<Found> {
-        if let Some(template) = Template::from_name(selector) {
-            return Ok(Found::BuiltIn(template));
-        }
-        let (repo, name) = selector
-            .rsplit_once('/')
-            .map_or((None, selector), |(repo, name)| (Some(repo), name));
-        ensure!(
-            is_template_name(name)
-                && repo.is_none_or(|repo| holo_config::check_repository(repo).is_ok()),
-            "--template takes <template> or <owner>/<repo>/<template>"
-        );
+    /// Finds the template `name` of `repo`, or of the first repository that
+    /// has it.
+    pub(crate) fn find(&mut self, repo: Option<&str>, name: &str) -> Result<RepoTemplate> {
         if let Some(repo) = repo {
             let repo = self.listed(repo)?;
             return self
@@ -104,7 +132,8 @@ impl<'a> Repos<'a> {
         bail!("no template is called `{name}`; run `holo docker templates` to list templates")
     }
 
-    fn listed(&self, repo: &str) -> Result<&'a str> {
+    /// The name of `repo` as `template_repos` spells it. Sends no request.
+    pub(crate) fn listed(&self, repo: &str) -> Result<&'a str> {
         self.list
             .iter()
             .copied()
@@ -118,7 +147,7 @@ impl<'a> Repos<'a> {
             })
     }
 
-    fn find_in(&mut self, repo: &'a str, name: &str) -> Result<Option<Found>> {
+    fn find_in(&mut self, repo: &'a str, name: &str) -> Result<Option<RepoTemplate>> {
         let (version, templates) = self
             .read(repo)
             .with_context(|| format!("cannot read templates from {repo}"))?;
@@ -126,30 +155,16 @@ impl<'a> Repos<'a> {
             return Ok(None);
         };
         match template {
-            Ok(template) => Ok(Some(Found::Repository {
+            Ok(contents) => Ok(Some(RepoTemplate {
                 repo: repo.to_owned(),
                 name: name.to_owned(),
                 version,
-                template: template.clone(),
+                metadata: contents.metadata.clone(),
+                compose: contents.compose.clone(),
             })),
             Err(err) => bail!("template `{name}` from {repo} is invalid: {err:#}"),
         }
     }
-}
-
-#[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "group 6 consumes the selected template")
-)]
-pub(crate) enum Found {
-    BuiltIn(Template),
-    Repository {
-        repo: String,
-        name: String,
-        version: Version,
-        template: RepoTemplate,
-    },
 }
 
 fn cached<'a, 'cache, T>(
@@ -257,7 +272,7 @@ fn read_entry(entry: &mut tar::Entry<'_, impl io::Read>, file: &str) -> Result<R
     Ok(String::from_utf8(bytes).map_err(|_| anyhow!("`{file}` is not UTF-8 text")))
 }
 
-fn read_template(name: &str, files: Files) -> Result<RepoTemplate> {
+fn read_template(name: &str, files: Files) -> Result<Contents> {
     ensure!(
         is_template_name(name),
         "a template name needs 1 to 32 lowercase letters, digits or '-'"
@@ -276,7 +291,7 @@ fn read_template(name: &str, files: Files) -> Result<RepoTemplate> {
     check_controller(&compose)?;
     let metadata = Metadata::parse(&manifest)?;
     render::validate(&compose)?;
-    Ok(RepoTemplate { metadata, compose })
+    Ok(Contents { metadata, compose })
 }
 
 pub(crate) fn check_controller(text: &str) -> Result<()> {
@@ -561,6 +576,13 @@ mod tests {
         .unwrap()
     }
 
+    fn find(repos: &mut Repos<'_>, selector: &str) -> Result<RepoTemplate> {
+        match Selector::parse(selector)? {
+            Selector::Repository { repo, name } => repos.find(repo, name),
+            Selector::BuiltIn(template) => panic!("{selector} is the built-in {template:?}"),
+        }
+    }
+
     fn release() -> Release {
         Release {
             tag: "v1.4.0".to_owned(),
@@ -574,18 +596,20 @@ mod tests {
         let config = config(&tmp);
         let client = Client::new(&config, "test").unwrap();
         let mut repos = Repos::new(&config, &client);
-        assert!(matches!(
-            repos.find("caddy"),
-            Ok(Found::BuiltIn(Template::Caddy))
-        ));
-        let error = repos.find("example/other/notes").unwrap_err().to_string();
+        assert_eq!(
+            Selector::parse("caddy").unwrap(),
+            Selector::BuiltIn(Template::Caddy)
+        );
+        let error = find(&mut repos, "example/other/notes")
+            .unwrap_err()
+            .to_string();
         assert!(
             error.contains(
                 "run `holo config set template_repos Example/First,example/second,example/other`"
             ),
             "{error}"
         );
-        let error = repos.find("../notes").unwrap_err().to_string();
+        let error = find(&mut repos, "../notes").unwrap_err().to_string();
         assert!(
             error.contains("<template> or <owner>/<repo>/<template>"),
             "{error}"
@@ -620,22 +644,11 @@ mod tests {
             ("notes", "Example/First"),
             ("EXAMPLE/SECOND/notes", "example/second"),
         ] {
-            match repos.find(selector).unwrap() {
-                Found::Repository {
-                    repo,
-                    name,
-                    version,
-                    template,
-                } => {
-                    assert_eq!(repo, expected);
-                    assert_eq!(name, "notes");
-                    assert_eq!(version.to_string(), "1.4.0");
-                    assert_eq!(template.compose.as_bytes(), BODY);
-                }
-                other @ Found::BuiltIn(_) => {
-                    panic!("expected a repository template, got {other:?}")
-                }
-            }
+            let template = find(&mut repos, selector).unwrap();
+            assert_eq!(template.repo, expected);
+            assert_eq!(template.name, "notes");
+            assert_eq!(template.version.to_string(), "1.4.0");
+            assert_eq!(template.compose.as_bytes(), BODY);
         }
     }
 
@@ -652,7 +665,7 @@ mod tests {
             .as_mut()
             .unwrap()
             .insert("notes".to_owned(), Err(anyhow!("missing template.toml")));
-        let error = repos.find("notes").unwrap_err().to_string();
+        let error = find(&mut repos, "notes").unwrap_err().to_string();
         assert!(
             error.contains("Example/First") && error.contains("missing template.toml"),
             "{error}"
@@ -661,7 +674,7 @@ mod tests {
             "Example/First",
             Err("GitHub answered 404 for Example/First".to_owned()),
         );
-        let error = format!("{:#}", repos.find("notes").unwrap_err());
+        let error = format!("{:#}", find(&mut repos, "notes").unwrap_err());
         assert!(error.contains("404 for Example/First"), "{error}");
     }
 }

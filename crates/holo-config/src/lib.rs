@@ -398,11 +398,27 @@ impl Config {
     /// a NUL character, or when the file cannot be locked, read or saved.
     /// The error never contains the value.
     pub fn set_variable(&mut self, name: &str, value: &str) -> Result<()> {
-        env::check_variable(name, value)?;
+        self.set_variables(&[(name, value)])
+    }
+
+    /// Stores every name and value in `variables` as [`Config::set_variable`]
+    /// does, in one write: either all of them are stored, or none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::set_variable`], for the first name or value that is
+    /// invalid.
+    pub fn set_variables(&mut self, variables: &[(&str, &str)]) -> Result<()> {
+        for (name, value) in variables {
+            env::check_variable(name, value)?;
+        }
         self.change_variables(|store| {
-            let old = store.get(name).map(str::to_owned);
-            store.set(name, value)?;
-            Ok(old.as_deref() != Some(value))
+            let mut changed = false;
+            for (name, value) in variables {
+                changed |= store.get(name) != Some(*value);
+                store.set(name, value)?;
+            }
+            Ok(changed)
         })?;
         Ok(())
     }
@@ -684,6 +700,29 @@ mod tests {
         );
         assert_eq!(config.variable("MISSING"), None);
         assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn several_variables_are_stored_together_or_not_at_all() {
+        let (_tmp, path) = config_file("");
+        let env_file = path.with_file_name("env.toml");
+        let mut config = Config::load_from(path, |_| None).unwrap();
+        let error = config
+            .set_variables(&[("MEDIA_DIR", "/srv/media"), ("APP_CLAIM", "bad\0value")])
+            .unwrap_err();
+        assert!(error.to_string().contains("APP_CLAIM"), "{error}");
+        assert!(!format!("{error:#}").contains("bad"));
+        assert!(!env_file.exists());
+        assert_eq!(config.variable("MEDIA_DIR"), None);
+
+        config
+            .set_variables(&[("MEDIA_DIR", "/srv/media"), ("APP_CLAIM", "claim")])
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env_file).unwrap(),
+            "APP_CLAIM = \"claim\"\nMEDIA_DIR = \"/srv/media\"\n"
+        );
+        assert_eq!(config.variable("APP_CLAIM"), Some(("claim", Source::File)));
     }
 
     #[test]

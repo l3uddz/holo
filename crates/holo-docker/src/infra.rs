@@ -4,16 +4,17 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::done;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::address::Address;
-use crate::managed;
+use crate::managed::{self, Inspected, Origin};
 use crate::scaffold::Template;
 use crate::stack::{Service, Stack};
 use crate::stacks;
+use crate::template_check::ComposeFile;
 
 /// The fixed name of the infra stack.
 pub(crate) const NAME: &str = "infra";
@@ -37,109 +38,147 @@ pub(crate) fn target(address: &Address<'_>, template: Template) -> Result<&'stat
 /// file without the header, with an unknown template, or that holo cannot
 /// inspect, such as a broken header, counts as none, with a debug line.
 fn template_of(service: &Service) -> Option<Template> {
-    managed_of(service).map(|(template, _)| template)
+    let (template, _) = inspect(service)?.header.built_in()?;
+    Some(template)
 }
 
-/// The template that `service` comes from, as [`template_of`] finds it,
-/// with the service name its header records, which names the Compose
-/// services of the file even after the folder is renamed.
-fn managed_of(service: &Service) -> Option<(Template, String)> {
-    match managed::inspect(service.dir()) {
-        Ok(found) => found.and_then(|found| {
-            found
-                .header
-                .built_in()
-                .map(|(template, _)| (template, found.header.service))
-        }),
-        Err(err) => {
-            debug!("not reading the template of {}: {err:#}", service.name());
-            None
-        }
-    }
+/// The managed file of `service`, or `None` when it has none that holo can
+/// inspect.
+fn inspect(service: &Service) -> Option<Inspected> {
+    managed::inspect(service.dir()).unwrap_or_else(|err| {
+        debug!("not reading the template of {}: {err:#}", service.name());
+        None
+    })
 }
 
 /// A Compose service name that a template service defines, with the folder
 /// of that service and its template.
-type Defined = (String, String, Template);
-
-/// The Compose service names of `stack` that holo knows: each folder, and
-/// for a template service the names its file defines. Those follow both
-/// the folder and the name the header records, which differ after a rename
-/// by hand. Returns the names that template services define, and every
-/// name in use.
-fn compose_names(stack: &Stack) -> Result<(Vec<Defined>, Vec<String>)> {
-    let mut defined = Vec::new();
-    let mut taken = Vec::new();
-    for service in stack.services()? {
-        let owner = service.name().to_owned();
-        if let Some((template, recorded)) = managed_of(&service) {
-            let mut bases = vec![owner.clone()];
-            if recorded != owner {
-                defined.push((recorded.clone(), owner.clone(), template));
-                taken.push(recorded.clone());
-                bases.push(recorded);
-            }
-            for base in bases {
-                for suffix in template.helpers() {
-                    defined.push((format!("{base}{suffix}"), owner.clone(), template));
-                }
-            }
-        }
-        taken.push(owner);
-    }
-    Ok((defined, taken))
+struct Defined {
+    name: String,
+    owner: String,
+    template: String,
 }
 
-/// The Compose service names that the managed template files of `stack`
-/// define: each template service and its helpers.
-pub(crate) fn managed_names(stack: &Stack) -> Result<BTreeSet<String>> {
-    let mut names = compose_names(stack)?
-        .0
-        .into_iter()
-        .map(|(name, _, _)| name)
-        .collect::<BTreeSet<_>>();
-    for service in stack.services()? {
-        if managed_of(&service).is_some() {
-            names.insert(service.name().to_owned());
-        }
-    }
-    Ok(names)
+/// The Compose service names of a stack that holo knows: each folder, and
+/// the names that the file of a template service defines.
+#[derive(Default)]
+pub(crate) struct Names {
+    defined: Vec<Defined>,
+    folders: Vec<String>,
 }
 
-/// Refuses a new service `name` of `stack`, registered as `stack_name`,
-/// whose Compose service names clash with the ones a template service of
-/// that stack defines: the new name against a template's helper, or a new
-/// template's helper against a name in use. `template` is the new service's
-/// template, if it has one. Compose would merge the two definitions without
-/// a word.
-pub(crate) fn check_compose_names(
-    stack: &Stack,
-    stack_name: &str,
-    name: &str,
-    template: Option<Template>,
-) -> Result<()> {
-    let (helpers, taken) = compose_names(stack)?;
-    if let Some((_, owner, owner_template)) = helpers.iter().find(|(helper, ..)| helper == name) {
-        bail!(
-            "service name {name} is taken in the stack {stack_name}: the {t} service {owner} \
-             defines a Compose service of that name; choose another name",
-            t = owner_template.name()
+impl Names {
+    /// Reads the names of `stack`, except those of the service folder
+    /// `skip`. It reads each file from a repository template with Compose,
+    /// and warns about one that Compose refuses.
+    pub(crate) fn read(stack: &Stack, config: &Config, skip: Option<&str>) -> Result<Self> {
+        let mut names = Self::default();
+        for service in stack.services()? {
+            if skip == Some(service.name()) {
+                continue;
+            }
+            if let Some(file) = inspect(&service) {
+                names.add_file(service.name(), &file, config);
+            }
+            names.folders.push(service.name().to_owned());
+        }
+        Ok(names)
+    }
+
+    fn add_file(&mut self, owner: &str, file: &Inspected, config: &Config) {
+        let defined = if let Some((template, _)) = file.header.built_in() {
+            built_in_names(template, owner, &file.header.service)
+        } else if matches!(file.header.origin, Origin::Repository { .. }) {
+            let Ok(compose) = ComposeFile::read(&file.text(), &config.exports()) else {
+                // The user can have edited the file, so the message of
+                // Compose could quote a value of theirs.
+                warn!(
+                    "did not check the Compose service names of `{owner}`, because Compose cannot \
+                     read its compose.yml"
+                );
+                return;
+            };
+            compose.names().map(str::to_owned).collect()
+        } else {
+            return;
+        };
+        self.defined.extend(
+            defined
+                .into_iter()
+                // The folder covers this one.
+                .filter(|name| name != owner)
+                .map(|name| Defined {
+                    name,
+                    owner: owner.to_owned(),
+                    template: file.header.template.clone(),
+                }),
         );
     }
-    let Some(template) = template else {
-        return Ok(());
-    };
-    for suffix in template.helpers() {
-        let helper = format!("{name}{suffix}");
-        if taken.contains(&helper) || helpers.iter().any(|(other, ..)| *other == helper) {
+
+    /// Refuses the new service `name` of the stack registered as
+    /// `stack_name` when a template service of that stack defines a Compose
+    /// service of that name. Compose would merge the two definitions
+    /// without a word.
+    pub(crate) fn check_service(&self, stack_name: &str, name: &str) -> Result<()> {
+        if let Some(Defined {
+            owner, template, ..
+        }) = self.defined.iter().find(|defined| defined.name == name)
+        {
             bail!(
-                "the {t} template defines the Compose service {helper}, which the stack \
-                 {stack_name} already uses; choose another name for the template service",
-                t = template.name()
+                "service name {name} is taken in the stack {stack_name}: the {template} service \
+                 {owner} defines a Compose service of that name; choose another name"
             );
         }
+        Ok(())
     }
-    Ok(())
+
+    /// Refuses a `helper` that the template called `template` defines when
+    /// the stack registered as `stack_name` already uses that name.
+    pub(crate) fn check_helper(
+        &self,
+        stack_name: &str,
+        template: &str,
+        helper: &str,
+    ) -> Result<()> {
+        ensure!(
+            !self.folders.iter().any(|folder| folder == helper)
+                && !self.defined.iter().any(|defined| defined.name == helper),
+            "the {template} template defines the Compose service {helper}, which the stack \
+             {stack_name} already uses; choose another name for the template service"
+        );
+        Ok(())
+    }
+}
+
+/// The names that a service from the built-in `template` defines. They
+/// follow both the folder `owner` and the name that the header records,
+/// which differ after a rename by hand.
+fn built_in_names(template: Template, owner: &str, recorded: &str) -> Vec<String> {
+    let bases = BTreeSet::from([owner, recorded]);
+    bases
+        .into_iter()
+        .flat_map(|base| {
+            let helpers = template.helpers().iter();
+            std::iter::once(base.to_owned())
+                .chain(helpers.map(move |suffix| format!("{base}{suffix}")))
+        })
+        .collect()
+}
+
+/// The Compose service names that the files of `stack` from built-in
+/// templates define: each template service and its helpers. Runs no
+/// `docker` command.
+pub(crate) fn managed_names(stack: &Stack) -> Result<BTreeSet<String>> {
+    Ok(stack
+        .services()?
+        .iter()
+        .filter_map(|service| {
+            let header = inspect(service)?.header;
+            let (template, _) = header.built_in()?;
+            Some(built_in_names(template, service.name(), &header.service))
+        })
+        .flatten()
+        .collect())
 }
 
 /// The id `<stack>/<name>` of the first service of any registered stack,

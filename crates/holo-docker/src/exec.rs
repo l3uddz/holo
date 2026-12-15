@@ -156,6 +156,32 @@ impl Cmd {
         String::from_utf8(stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
     }
 
+    /// Runs, and returns stdout. On failure, the error is what the command
+    /// wrote to stderr, so use this only when the command reads nothing that
+    /// can hold a secret.
+    pub(crate) fn output_or_message(&self, dir: &Path) -> Result<String> {
+        let mut command = self.command(dir);
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Reads both pipes at once, so neither can fill up and block.
+        let output = self
+            .spawn(&mut command)?
+            .wait_with_output()
+            .with_context(|| format!("failed to wait for `{self}`"))?;
+        debug!("`{self}` exited with {}", output.status);
+        if !output.status.success() {
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message.trim();
+            if message.is_empty() {
+                bail!("`{self}` failed ({})", output.status);
+            }
+            bail!("{message}");
+        }
+        String::from_utf8(output.stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
+    }
+
     fn command(&self, dir: &Path) -> Command {
         let mut command = Command::new(self.program);
         if self.own_group || self.interrupt.active() {
@@ -356,6 +382,21 @@ mod tests {
         Usage:  docker [OPTIONS] COMMAND [ARG...]\n\
         \n\
         Run 'docker --help' for more information\n";
+
+    #[test]
+    fn output_or_message_reads_both_streams_and_fails_with_stderr() {
+        let dir = TempDir::new().unwrap();
+        // Each stream is larger than a pipe's buffer.
+        let fill = "head -c 200000 /dev/zero | tr '\\0' x";
+        let script = format!("{fill} >&2; {fill}; exit \"$1\"");
+        let run = |status: &str| {
+            Cmd::new("sh", ["-c", script.as_str(), "sh", status]).output_or_message(dir.path())
+        };
+        assert_eq!(run("0").unwrap().len(), 200_000);
+        assert_eq!(run("1").unwrap_err().to_string().len(), 200_000);
+        let silent = Cmd::new("sh", ["-c", "exit 3"]).output_or_message(dir.path());
+        assert!(silent.unwrap_err().to_string().contains("exit status: 3"));
+    }
 
     #[test]
     fn interpolation_errors_keep_the_field_but_not_the_value() {
