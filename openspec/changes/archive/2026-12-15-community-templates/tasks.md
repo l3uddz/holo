@@ -60,5 +60,5 @@
 
 ## 11. Finish
 
-- [ ] 11.1 Sync the delta specs into `openspec/specs/`, archive the change, and run `openspec validate --all --strict`.
-- [ ] 11.2 Run `mise run ci`.
+- [x] 11.1 Sync the delta specs into `openspec/specs/`, archive the change, and run `openspec validate --all --strict`.
+- [x] 11.2 Run `mise run ci`.

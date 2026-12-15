@@ -58,7 +58,7 @@ Cargo workspace; run commands from the repository root.
   for those three CLI commands and stops their child process groups,
   `git.rs` offers to commit and push repository changes after a successful
   `up` or `down`,
-  `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
+  `checkout.rs` warns when `new`, `configure`, `override`, `config`, `up` or `down`
   runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
   atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
@@ -155,7 +155,7 @@ Cargo workspace; run commands from the repository root.
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
+  `community-templates`, `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
   `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`,
   `system-doctor`, `agent-guide` and `agent-guidance-files`.
