@@ -19,6 +19,7 @@
 //! its template, unless the checksum shows a hand edit. Header values are
 //! checked before use, and never appear in an error unless they passed.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
@@ -29,7 +30,7 @@ use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
 use crate::files::{self, Dir, Entry, Version, cannot_read};
-use crate::questions::Answers;
+use crate::questions::{Answer, Answers};
 use crate::render;
 use crate::repos::RepoTemplate;
 use crate::scaffold::Template;
@@ -225,6 +226,20 @@ impl Inspected {
     /// The whole file as text.
     pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
         String::from_utf8_lossy(&self.version.bytes)
+    }
+
+    /// The answers that the file records, or `None` when its third line is
+    /// not a valid answers line.
+    pub(crate) fn answers(&self) -> Option<BTreeMap<String, Answer>> {
+        let text = self.text();
+        serde_json::from_str(text.lines().nth(2)?.strip_prefix(ANSWERS)?).ok()
+    }
+
+    /// Whether the file is `contents` apart from the header, which can name
+    /// an older release.
+    pub(crate) fn has_body_of(&self, contents: &str) -> bool {
+        let body = |text: &str| text.split_once('\n').map(|(_, body)| body.to_owned());
+        body(&self.text()) == body(contents)
     }
 }
 

@@ -1,21 +1,24 @@
 //! Services from the templates of the repositories in `template_repos`:
-//! `holo docker new --template` for a template that is not built in.
+//! `holo docker new --template` for a template that is not built in, and
+//! `holo docker configure`.
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, IsTerminal as _};
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{detail, done, note};
 use holo_release::Client;
+use tracing::warn;
 
-use crate::address::Address;
+use crate::address::{self, Address};
 use crate::infra::{self, Names};
+use crate::managed::{self, Origin};
 use crate::questions::{Answer, Prompts};
 use crate::repos::{RepoTemplate, Repos};
-use crate::stack::Stack;
+use crate::stack::{LOCAL_FILE, SERVICE_FILE, Stack};
 use crate::template_check::ComposeFile;
-use crate::{check_new_name, dotenv, managed, registered_stack, scaffold};
+use crate::{check_new_name, dotenv, registered_stack, scaffold};
 
 /// Creates the service at `target` from the template `name` of `repo`, or
 /// of the first repository that has it. Every check that needs no template
@@ -61,6 +64,75 @@ pub(crate) fn create(
     );
     draft.note_access();
     note!("the comments at the top of the file hold the next steps");
+    Ok(())
+}
+
+/// Asks the questions of the service at `address` again, with the latest
+/// release of its template, and rewrites its file. `force` also replaces a
+/// file that was edited by hand.
+pub(crate) fn configure(
+    config: &mut Config,
+    address: &str,
+    set: &[String],
+    force: bool,
+) -> Result<()> {
+    let found = address::find(config, &Address::parse(address)?)?;
+    let id = found.id();
+    let file = managed::inspect(found.service.dir())?;
+    let Some((file, repo, installed)) = file.as_ref().and_then(|file| {
+        let Origin::Repository { repo, version } = &file.header.origin else {
+            return None;
+        };
+        Some((file, repo, *version))
+    }) else {
+        bail!(
+            "{id} does not come from a repository template, so it has no questions; change it \
+             with `holo docker override {id}`"
+        );
+    };
+    ensure!(
+        force || !file.edited,
+        "{} was changed by hand; copy the changes you want to keep to {}, then run `holo docker \
+         configure --force {id}`, which replaces the file",
+        found.service.dir().join(SERVICE_FILE).display(),
+        found.service.dir().join(LOCAL_FILE).display(),
+    );
+    let client = Client::new(config, env!("CARGO_PKG_VERSION"))?;
+    let mut repos = Repos::new(config, &client);
+    repos.listed(repo)?;
+    let names = Names::read(&found.stack, config, Some(found.service.name()))?;
+
+    let template = repos.find(Some(repo), &file.header.template)?;
+    ensure!(
+        template.version >= installed,
+        "{id} comes from {repo} {installed}, but its latest release is {}, which is older",
+        template.version
+    );
+    ensure!(
+        !template.metadata.questions.is_empty(),
+        "the {template} has no questions; change {id} with `holo docker override {id}`"
+    );
+    let stored = file.answers().unwrap_or_else(|| {
+        warn!("cannot read the old answers of {id}, so the questions start from their defaults");
+        BTreeMap::new()
+    });
+    let service = &file.header.service;
+    let draft = Draft::new(config, &found.stack, &template, service, set, &stored)?;
+    draft.check_helpers(&names, &found.stack_name, &template, service)?;
+    draft.store_variables(config)?;
+    if file.has_body_of(&draft.contents) {
+        note!("nothing changed in {id}");
+        return Ok(());
+    }
+    managed::replace(file, &draft.contents)?;
+    done!(
+        "configured {id} with the template {} of {} {}; review it, then run `holo docker up {}`",
+        template.name,
+        template.repo,
+        template.version,
+        found.stack_name
+    );
+    draft.note_access();
     Ok(())
 }
 

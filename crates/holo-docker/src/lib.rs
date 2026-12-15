@@ -171,6 +171,18 @@ enum DockerCommand {
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
+    /// Change the answers to the questions of a service's template, and
+    /// render its file again from the latest release
+    Configure {
+        /// Service: `name` or `stack/name`
+        service: String,
+        /// Answer a question of the template (repeatable)
+        #[arg(long, value_name = "QUESTION=ANSWER", allow_hyphen_values = true)]
+        set: Vec<String>,
+        /// Replace a file that was edited by hand
+        #[arg(long)]
+        force: bool,
+    },
     /// Create a service from an image or a template
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
@@ -235,6 +247,11 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
             let found = address::find(&config, &Address::parse(request.service)?)?;
             overrides::run(&found, &config, &request, &edits).map(ok)
         }
+        DockerCommand::Configure {
+            service,
+            set,
+            force,
+        } => community::configure(&mut config, service, set, *force).map(ok),
         DockerCommand::New {
             target,
             image,
@@ -305,6 +322,7 @@ const fn acts_on_stack_files(command: &DockerCommand) -> bool {
     matches!(
         command,
         DockerCommand::New { .. }
+            | DockerCommand::Configure { .. }
             | DockerCommand::Override { .. }
             | DockerCommand::Config { .. }
             | DockerCommand::Up { .. }

@@ -601,8 +601,8 @@ services:
     assert_has(
         &stderr,
         &[
-            "image uses its default: latest",
-            "media_read_only uses its default: true",
+            "image: using latest",
+            "media_read_only: using true",
             "run `holo env set MEDIA_DIR`",
             "from the template plex of l3uddz/holo-templates 1.4.0",
             "holo docker up media",
@@ -995,4 +995,203 @@ fn names_of_helper_services_are_unique_in_a_stack() {
         "{stderr}"
     );
     assert!(fx.path("stacks/media/web/compose.yml").exists());
+}
+
+// ---------------------------------------------------------------- configure
+
+const LAN: [&str; 4] = ["--set", "expose=lan", "--set", "image=plexpass"];
+
+/// A host with `media/plex` from release 1.4.0, for the LAN.
+fn with_plex() -> Fixture {
+    let fx = Fixture::new();
+    fx.publish("v1.4.0", "plex", PLEX, PLEX_TOML);
+    fx.ok(&with(&NEW_PLEX, &LAN));
+    fs::remove_file(fx.docker_log()).unwrap();
+    fx
+}
+
+const CONFIGURE: [&str; 3] = ["docker", "configure", "media/plex"];
+
+#[test]
+fn configure_offers_the_answers_of_the_file_and_rewrites_it() {
+    let fx = with_plex();
+    fx.sandbox
+        .write("stacks/media/plex/compose.local.yml", "services: {}\n");
+    let (success, output) = fx.in_terminal(
+        &with(&CONFIGURE, &["--set", "expose=caddy"]),
+        &[
+            ("[plexpass] >", "\n"),
+            ("[plex.${HOLO_PUBLIC_DOMAIN}] >", "plex.example.com\n"),
+            ("[Y/n] >", "\n"),
+            ("Which folder holds your media?", "/srv/media\n"),
+            ("Which claim token?", "\n"),
+        ],
+    );
+    assert!(success, "{output}");
+    assert_has(
+        &output,
+        &["configured media/plex", "run `holo docker up media`"],
+    );
+    assert_lacks(&output, &["How do you want"]);
+    let compose = fx.compose("media/plex");
+    assert!(is_unedited(&compose));
+    assert_eq!(
+        answers(&compose),
+        r#"# holo-answers: {"image":"plexpass","expose":"caddy","hostname":"plex.example.com","media_read_only":true}"#
+    );
+    assert_has(&compose, &["caddy: \"plex.example.com\""]);
+    assert_eq!(
+        fx.sandbox.read("stacks/media/plex/compose.local.yml"),
+        "services: {}\n"
+    );
+    let calls = fx.sandbox.read("docker.log");
+    assert_eq!(calls.lines().count(), 1, "{calls}");
+
+    // Going back drops the answer to the question that no longer applies.
+    fx.ok(&with(&CONFIGURE, &["--set", "expose=lan"]));
+    assert_eq!(
+        answers(&fx.compose("media/plex")),
+        r#"# holo-answers: {"image":"plexpass","expose":"lan","media_read_only":true}"#
+    );
+}
+
+#[test]
+fn the_same_answers_change_no_file_but_store_a_variable() {
+    let fx = with_plex();
+    // A new release that does not change this template.
+    fx.publish("v1.5.0", "plex", PLEX, PLEX_TOML);
+    let before = fx.compose("media/plex");
+    let (success, output) = fx.in_terminal(
+        &CONFIGURE,
+        &[
+            ("[plexpass] >", "\n"),
+            ("[lan] >", "\n"),
+            ("[Y/n] >", "\n"),
+            ("Which folder holds your media?", "/srv/media\n"),
+            ("Which claim token?", "\n"),
+        ],
+    );
+    assert!(success, "{output}");
+    assert_has(&output, &["stored MEDIA_DIR", "nothing changed"]);
+    assert_lacks(&output, &["holo docker up"]);
+    assert_eq!(fx.compose("media/plex"), before);
+    fx.holo()
+        .args(["env", "get", "MEDIA_DIR"])
+        .assert()
+        .success()
+        .stdout("/srv/media\n");
+    let stderr = fx.ok(&CONFIGURE);
+    assert_lacks(&stderr, &["holo env set MEDIA_DIR"]);
+}
+
+#[test]
+fn a_stored_answer_that_is_gone_needs_a_new_one() {
+    let fx = with_plex();
+    let manifest = PLEX_TOML.replace(r#"value = "plexpass""#, r#"value = "public""#);
+    fx.publish("v1.5.0", "plex", PLEX, &manifest);
+    let before = fx.compose("media/plex");
+    let stderr = fx.fails(&CONFIGURE);
+    assert_has(
+        &stderr,
+        &[
+            "the stored answer to `image` is no longer valid",
+            "--set image=<answer> (latest, public)",
+        ],
+    );
+    assert_eq!(fx.compose("media/plex"), before);
+    fx.ok(&with(&CONFIGURE, &["--set", "image=public"]));
+    assert_has(
+        &fx.compose("media/plex"),
+        &["version=1.5.0", "pms-docker:public"],
+    );
+}
+
+#[test]
+fn services_that_holo_cannot_configure_stay_as_they_are() {
+    let fx = Fixture::new();
+    fx.publish("v1.4.0", "notes", NOTES, NOTES_TOML);
+    fx.ok(&["docker", "new", "media/notes", "--template", "notes"]);
+    fx.ok(&["docker", "new", "media/web", "--image", "nginx:1.27"]);
+    fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    let requests = fx.github.api.paths().len();
+    for id in ["media/web", "infra/caddy"] {
+        let stderr = fx.fails(&["docker", "configure", id]);
+        assert_has(
+            &stderr,
+            &["no questions", &format!("holo docker override {id}")],
+        );
+    }
+    fx.holo()
+        .args(["docker", "configure", "media/notes"])
+        .env("HOLO_TEMPLATE_REPOS", TEMPLATE_REPO_FIRST)
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "holo config set template_repos example/first,l3uddz/holo-templates",
+        ));
+    assert_eq!(fx.github.api.paths().len(), requests);
+
+    let before = fx.compose("media/notes");
+    let configure = ["docker", "configure", "notes", "--force"];
+    let stderr = fx.fails(&configure);
+    assert_has(
+        &stderr,
+        &["no questions", "holo docker override media/notes"],
+    );
+    fx.publish("v1.3.0", "notes", NOTES, NOTES_TOML);
+    assert_has(&fx.fails(&configure), &["1.4.0", "1.3.0", "older"]);
+    assert_eq!(fx.compose("media/notes"), before);
+}
+
+#[test]
+fn an_edited_file_needs_force_even_for_the_same_answers() {
+    let fx = with_plex();
+    let written = fx.compose("media/plex");
+    let edited = written.replace("plex:\n", "plex:\n    hostname: mine\n");
+    fx.sandbox.write("stacks/media/plex/compose.yml", &edited);
+    let requests = fx.github.api.paths().len();
+    let stderr = fx.fails(&CONFIGURE);
+    assert_has(&stderr, &["compose.local.yml", "--force"]);
+    assert_eq!(fx.compose("media/plex"), edited);
+    assert_eq!(fx.github.api.paths().len(), requests);
+    fx.ok(&with(&CONFIGURE, &["--force"]));
+    assert_eq!(fx.compose("media/plex"), written);
+
+    let damaged = written.replace("# holo-answers: {", "# holo-answers: ");
+    fx.sandbox.write("stacks/media/plex/compose.yml", &damaged);
+    let stderr = fx.ok(&with(&CONFIGURE, &["--force", "--set", "expose=lan"]));
+    assert_has(&stderr, &["cannot read the old answers of media/plex"]);
+    // The default of the template, and not the old answer.
+    assert_has(&fx.compose("media/plex"), &["pms-docker:latest"]);
+}
+
+#[test]
+fn configure_counts_only_the_helpers_of_other_services() {
+    let compose =
+        format!("{NOTES}[% if search %]\n  [[ name ]]-search:\n    image: search\n[% endif %]\n");
+    let manifest = format!(
+        "{NOTES_TOML}\n[[questions]]\nname = 'search'\nask = 'Search?'\ntype = 'yes-no'\ndefault = false\n"
+    );
+    let fx = Fixture::new();
+    fx.publish("v1.0.0", "notes", &compose, &manifest);
+    fx.ok(&["docker", "new", "media/notes", "--template", "notes"]);
+    fx.ok(&[
+        "docker",
+        "new",
+        "media/notes-search",
+        "--image",
+        "nginx:1.27",
+    ]);
+    let before = fx.compose("media/notes");
+    let configure = ["docker", "configure", "media/notes", "--set", "search=yes"];
+    let stderr = fx.fails(&configure);
+    assert_has(
+        &stderr,
+        &["notes-search, which the stack media already uses"],
+    );
+    assert_eq!(fx.compose("media/notes"), before);
+    fs::remove_dir_all(fx.path("stacks/media/notes-search")).unwrap();
+    // `notes` and `notes-db` are its own names.
+    fx.ok(&configure);
+    assert_has(&fx.compose("media/notes"), &["  notes-search:\n"]);
 }

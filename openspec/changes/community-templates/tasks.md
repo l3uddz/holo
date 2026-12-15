@@ -40,8 +40,8 @@
 
 ## 7. Change answers (`feat(docker): add configure for template answers`)
 
-- [ ] 7.1 Add `holo docker configure` with `--set` and `--force`, from the code of `new` and the safe rewrite of `managed.rs`. End-to-end tests: each scenario of the delta spec, and that a refusal changes no file. Leave the service itself out of `check_compose_names`, and test a kept, a new and a conflicting helper. Add the command to `acts_on_stack_files`.
-- [ ] 7.2 In `crates/holo-tui/src/action.rs`, run `docker new` with a template and `docker configure` in the terminal. The form gives `--template=<value>` as one word. In `palette.rs`, prefill the service of `docker configure`, and leave `--set` out of both forms. Unit tests for each, and for `docker new --image` in the pane.
+- [x] 7.1 Add `holo docker configure` with `--set` and `--force`, from the code of `new` and the safe rewrite of `managed.rs`. End-to-end tests: each scenario of the delta spec, and that a refusal changes no file. Leave the service itself out of `check_compose_names`, and test a kept, a new and a conflicting helper. Add the command to `acts_on_stack_files`.
+- [x] 7.2 In `crates/holo-tui/src/action.rs`, run `docker new` with a template and `docker configure` in the terminal. The form gives `--template=<value>` as one word. In `palette.rs`, prefill the service of `docker configure`, and leave `--set` out of both forms. Unit tests for each, and for `docker new --image` in the pane.
 
 ## 8. Check for authors (`feat(docker): add a check for template authors`)
 

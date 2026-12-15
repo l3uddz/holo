@@ -100,6 +100,10 @@ impl fmt::Display for Answer {
 }
 
 impl Questions {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     fn parse(tables: Vec<toml::Table>) -> Result<Self> {
         ensure!(
             tables.len() <= 20,
@@ -520,7 +524,7 @@ impl Prompts<'_> {
     fn answer(&mut self, question: &Question, default: Option<Answer>) -> Result<Option<Answer>> {
         if !self.terminal {
             if let Some(answer) = &default {
-                note!("{} uses its default: {answer}", question.name);
+                note!("{}: using {answer}", question.name);
             }
             return Ok(default);
         }
@@ -1055,7 +1059,7 @@ secret = true
         assert!(responses.variables.is_empty());
         let logs = logs.lock().unwrap();
         let logs = std::str::from_utf8(&logs).unwrap();
-        assert!(logs.contains("gpu uses its default: false"), "{logs}");
+        assert!(logs.contains("gpu: using false"), "{logs}");
         assert!(logs.contains("holo env set APP_CLAIM"), "{logs}");
     }
 

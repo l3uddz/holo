@@ -27,11 +27,14 @@ const PREFILLS: &[(&str, &str, Prefill)] = &[
     ("docker exec", "service", Prefill::Service),
     ("docker enable", "service", Prefill::Service),
     ("docker disable", "service", Prefill::Service),
+    ("docker configure", "service", Prefill::Service),
     ("docker override", "service", Prefill::Service),
 ];
 
 const EXCLUDED: &[(&str, &str)] = &[
     ("env set", "value"),
+    ("docker new", "set"),
+    ("docker configure", "set"),
     ("docker override", "labels"),
     ("docker override", "envs"),
     ("docker override", "unset_labels"),
