@@ -104,7 +104,7 @@ The rules for safe rewrites, hand-edited files and `--force` SHALL apply to a fi
 
 ### Requirement: Answers during an update
 
-`holo update` SHALL render a template with the answers in the file, and ask nothing. An answer stays when the template still has the question and the answer is valid. holo SHALL drop the answer of a question that is gone or that `when` now leaves out. For a new question, it SHALL use the default, and log the question and that answer when it rewrites the file.
+`holo update` SHALL render a template with the answers in the file, and ask nothing. An answer stays when the template still has the question and the answer is valid. holo SHALL drop the answer of a question that is gone or that `when` now leaves out. A new question is one that applies and has no answer in the file. For it, holo SHALL use the default, and log the question and that answer when it rewrites the file.
 
 #### Scenario: New question with a default
 

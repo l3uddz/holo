@@ -289,7 +289,7 @@ When stdin and stderr are terminals, `holo docker new` SHALL ask the questions i
 
 ### Requirement: Answers without a terminal
 
-Without a terminal, holo SHALL use the default of each question that `--set` does not answer, and log each such question with its answer. When a question has no default, it SHALL fail with one error that names each question that needs an answer, its choices and the form `--set <question>=<answer>`, and create nothing.
+Without a terminal, holo SHALL use the default of each question that `--set` does not answer, and log each such question with its answer. When a question other than a `variable` has no default, it SHALL fail with one error that names each such question, its choices and the form `--set <question>=<answer>`, and create nothing.
 
 #### Scenario: Missing answer
 
@@ -385,7 +385,7 @@ When the latest template no longer takes a stored answer, `holo docker configure
 
 ### Requirement: Services that cannot be configured
 
-`holo docker configure` SHALL fail and change nothing for a file that does not come from a repository in `template_repos`, a template without questions, and a latest release that is older than the one in the header. It SHALL also refuse an edited file, unless the user gives `--force`. With `--force`, it SHALL replace the file also when the answers stay the same, and ask without stored answers when it cannot read their line.
+`holo docker configure` SHALL fail and change nothing for a file that does not come from a repository in `template_repos`, a template without any question, and a latest release that is older than the one in the header. It SHALL also refuse an edited file, unless the user gives `--force`. With `--force`, it SHALL replace the file also when the answers stay the same, and ask without stored answers when it cannot read their line.
 
 #### Scenario: Built-in template
 
