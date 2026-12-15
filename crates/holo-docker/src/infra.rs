@@ -46,7 +46,10 @@ fn template_of(service: &Service) -> Option<Template> {
 fn managed_of(service: &Service) -> Option<(Template, String)> {
     match managed::inspect(service.dir()) {
         Ok(found) => found.and_then(|found| {
-            Template::from_name(&found.header.template).map(|t| (t, found.header.service))
+            found
+                .header
+                .built_in()
+                .map(|(template, _)| (template, found.header.service))
         }),
         Err(err) => {
             debug!("not reading the template of {}: {err:#}", service.name());

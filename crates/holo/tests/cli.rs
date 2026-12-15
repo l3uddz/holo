@@ -5021,6 +5021,31 @@ fn docker_warns_about_outdated_managed_caddy_template() {
 }
 
 #[test]
+fn repository_caddy_is_not_the_built_in_caddy() {
+    let fx = ingress_fixture(r#"{"caddy":{}}"#);
+    fx.write(
+        "stack/caddy/compose.yml",
+        &format!(
+            "# holo-template: repo=example/templates template=caddy version=1.4.0 service=caddy sha256={}\nservices: {{}}\n",
+            "0".repeat(64)
+        ),
+    );
+    // A built-in Caddy would reserve holo_caddy_internal for itself.
+    fx.write("caddy_internal/web/compose.yml", "services: {}\n");
+    fx.register("caddy_internal");
+    fx.holo()
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("Caddy template version").not());
+    assert_eq!(fx.read("docker.log").matches(" up -d").count(), 1);
+    fx.holo()
+        .args(["docker", "config", "caddy_internal"])
+        .assert()
+        .success();
+}
+
+#[test]
 fn docker_down_removes_the_ingress_file() {
     let fx = ingress_fixture(PUBLIC_REDIS);
     fx.holo().args(["docker", "config"]).assert().success();

@@ -13,9 +13,9 @@
 
 ## 3. Record a repository in the header (`refactor(docker): record where a managed file comes from`)
 
-- [ ] 3.1 Give `Header` an origin, built-in or repository, and parse and render both forms. Built-in headers stay byte for byte the same. Unit tests: a round trip of both forms, and each malformed form, such as `repo=` with an integer version.
-- [ ] 3.2 Route every check for a built-in template in `infra.rs`, `networks.rs`, `deploy.rs`, `overview.rs` and `upgrade.rs` through one function. Test that a file with `repo=… template=caddy` is no infra template, adds no template network and gets no Caddy version warning.
-- [ ] 3.3 Make template versions text in `TemplateReport`, the overview and `holo tui`. The screen stays the same for built-in templates.
+- [x] 3.1 Give `Header` an origin, built-in or repository, and parse and render both forms. Built-in headers stay byte for byte the same. Unit tests: a round trip of both forms, and each malformed form, such as `repo=` with an integer version.
+- [x] 3.2 Route every check for a built-in template in `infra.rs`, `networks.rs`, `deploy.rs`, `overview.rs` and `upgrade.rs` through one function. Test that a file with `repo=… template=caddy` is no infra template, adds no template network and gets no Caddy version warning.
+- [x] 3.3 Make template versions text in `TemplateReport`, the overview and `holo tui`. The screen stays the same for built-in templates.
 
 ## 4. Read template repositories (`feat(docker): read templates from repositories`)
 

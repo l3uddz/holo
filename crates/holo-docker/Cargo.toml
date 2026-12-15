@@ -22,6 +22,7 @@ holo-agent.workspace = true
 holo-cloudflare.workspace = true
 holo-config.workspace = true
 holo-log.workspace = true
+holo-release.workspace = true
 holo-sys.workspace = true
 rustix.workspace = true
 serde.workspace = true

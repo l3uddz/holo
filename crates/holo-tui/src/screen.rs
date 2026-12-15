@@ -811,7 +811,7 @@ fn template_text(template: &Template) -> String {
     let current = format!("{} v{}", template.name, template.version);
     if template.edited {
         format!("{current} edited")
-    } else if let Some(update) = template.update {
+    } else if let Some(update) = &template.update {
         format!("{current} → v{update}")
     } else {
         current
@@ -1196,7 +1196,7 @@ mod tests {
             let directory = dockflare.directory.as_mut().unwrap();
             directory.local = true;
             let template = directory.template.as_mut().unwrap();
-            template.update = Some(8);
+            template.update = Some("8".into());
             template.edited = edited;
             let containers = dockflare.containers.as_mut().unwrap();
             containers.state = ContainerState::Running;
@@ -1270,7 +1270,7 @@ mod tests {
                 local: false,
                 template: Some(Template {
                     name: name.into(),
-                    version,
+                    version: version.to_string(),
                     update: None,
                     edited: false,
                 }),
@@ -1899,8 +1899,8 @@ mod tests {
                         local: true,
                         template: Some(Template {
                             name: "caddy".into(),
-                            version: 5,
-                            update: Some(6),
+                            version: "5".into(),
+                            update: Some("6".into()),
                             edited: false,
                         }),
                     }),

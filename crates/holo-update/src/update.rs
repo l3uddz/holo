@@ -188,7 +188,7 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
 fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> + '_ {
     report.services.iter().map(|service| {
         let id = service.id.clone();
-        let status = match service.status {
+        let status = match &service.status {
             TemplateStatus::UpToDate => "up to date".to_owned(),
             TemplateStatus::Update(to) => format!("-> {to}"),
             TemplateStatus::Updated => "updated".to_owned(),

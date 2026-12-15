@@ -1,4 +1,4 @@
-//! Managed template files: a `compose.yml` made from a built-in template,
+//! Managed template files: a `compose.yml` made from a template,
 //! whose first line records the template, its version, the service name, and
 //! the SHA-256 of the rest of the file:
 //!
@@ -15,6 +15,7 @@ use std::io::{self, Read as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_release::Version as ReleaseVersion;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
@@ -35,22 +36,50 @@ const TEMPLATE_NAME_LIMIT: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) template: String,
-    pub(crate) version: u32,
+    pub(crate) origin: Origin,
     pub(crate) service: String,
     pub(crate) sha256: String,
+}
+
+/// The source of a managed template and its version there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    BuiltIn(u32),
+    Repository {
+        repo: String,
+        version: ReleaseVersion,
+    },
 }
 
 impl Header {
     /// Parses a first line, without its line end. Any deviation from the
     /// exact format gives `None`.
     pub(crate) fn parse(line: &str) -> Option<Self> {
-        let mut fields = line.strip_prefix("# holo-template: ")?.split(' ');
+        let mut fields = line
+            .strip_prefix("# holo-template: ")?
+            .split(' ')
+            .peekable();
+        let repo = fields
+            .next_if(|field| field.starts_with("repo="))
+            .and_then(|field| field.strip_prefix("repo="));
         let mut field = |key: &str| fields.next()?.strip_prefix(key);
+        let template = field("template=")
+            .filter(|name| is_template_name(name))?
+            .to_owned();
+        let version = field("version=")?;
+        let origin = match repo {
+            Some(repo) => {
+                holo_config::check_repository(repo).ok()?;
+                Origin::Repository {
+                    repo: repo.to_owned(),
+                    version: ReleaseVersion::parse(version)?,
+                }
+            }
+            None => Origin::BuiltIn(decimal(version)?),
+        };
         let header = Self {
-            template: field("template=")
-                .filter(|name| is_template_name(name))?
-                .to_owned(),
-            version: field("version=").and_then(decimal)?,
+            template,
+            origin,
             service: field("service=")
                 .filter(|name| is_dns_label(name))?
                 .to_owned(),
@@ -59,10 +88,32 @@ impl Header {
         fields.next().is_none().then_some(header)
     }
 
+    /// The built-in template and integer version, if this file uses one.
+    pub(crate) fn built_in(&self) -> Option<(Template, u32)> {
+        let Origin::BuiltIn(version) = self.origin else {
+            return None;
+        };
+        Template::from_name(&self.template).map(|template| (template, version))
+    }
+
+    pub(crate) fn version(&self) -> String {
+        match &self.origin {
+            Origin::BuiltIn(version) => version.to_string(),
+            Origin::Repository { version, .. } => version.to_string(),
+        }
+    }
+
     pub(crate) fn render(&self) -> String {
+        let repo = match &self.origin {
+            Origin::BuiltIn(_) => String::new(),
+            Origin::Repository { repo, .. } => format!("repo={repo} "),
+        };
         format!(
-            "# holo-template: template={} version={} service={} sha256={}",
-            self.template, self.version, self.service, self.sha256
+            "# holo-template: {repo}template={} version={} service={} sha256={}",
+            self.template,
+            self.version(),
+            self.service,
+            self.sha256
         )
     }
 }
@@ -104,7 +155,7 @@ pub(crate) fn managed(template: Template, name: &str) -> String {
     let body = template.render(name);
     let header = Header {
         template: template.name().to_owned(),
-        version: template.version(),
+        origin: Origin::BuiltIn(template.version()),
         service: name.to_owned(),
         sha256: sha256(body.as_bytes()),
     };
@@ -216,11 +267,11 @@ pub(crate) enum Action {
 
 /// What to do with a managed file with `header`, `edited` or not.
 pub(crate) fn plan(header: &Header, edited: bool) -> Action {
-    let Some(template) = Template::from_name(&header.template) else {
+    let Some((template, version)) = header.built_in() else {
         return Action::Unknown;
     };
     let to = template.version();
-    if header.version >= to {
+    if version >= to {
         Action::Current
     } else if edited {
         Action::Edited { template, to }
@@ -280,8 +331,54 @@ mod tests {
         let line = header(7, HEX);
         let parsed = Header::parse(&line).unwrap();
         assert_eq!(parsed.render(), line);
-        assert_eq!((parsed.version, parsed.service.as_str()), (7, "dockflare"));
-        assert_eq!(Header::parse(&header(0, HEX)).unwrap().version, 0);
+        assert_eq!(parsed.built_in(), Some((Template::Dockflare, 7)));
+        assert_eq!(parsed.service, "dockflare");
+        assert_eq!(
+            Header::parse(&header(0, HEX)).unwrap().origin,
+            Origin::BuiltIn(0)
+        );
+    }
+
+    fn repository_header() -> String {
+        format!(
+            "# holo-template: repo=Example/templates template=caddy version=1.4.0 service=proxy sha256={HEX}"
+        )
+    }
+
+    #[test]
+    fn round_trips_a_repository_header_with_a_built_in_name() {
+        let header = Header::parse(&repository_header()).unwrap();
+        assert_eq!(header.render(), repository_header());
+        assert_eq!(header.version(), "1.4.0");
+        assert_eq!(header.built_in(), None);
+        assert_eq!(plan(&header, false), Action::Unknown);
+    }
+
+    #[test]
+    fn refuses_malformed_repository_headers() {
+        let good = repository_header();
+        for bad in [
+            good.replace("1.4.0", "7"),
+            good.replace("1.4.0", "v1.4.0"),
+            good.replace("1.4.0", "1.4.0-rc.1"),
+            good.replace("Example/templates", ""),
+            good.replace("Example/templates", "../templates"),
+            good.replace("Example/templates", "https://example.com/repo"),
+            good.replace(
+                "repo=Example/templates template=caddy",
+                "template=caddy repo=Example/templates",
+            ),
+            good.replace(
+                "repo=Example/templates",
+                "repo=Example/templates repo=example/other",
+            ),
+            good.replace("template=caddy", "template=Caddy"),
+            good.replace("service=proxy", "service=a$b"),
+            good.replace(HEX, &HEX.to_ascii_uppercase()),
+            format!("{good} extra=1"),
+        ] {
+            assert_eq!(Header::parse(&bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -339,7 +436,7 @@ mod tests {
         let body = Template::Dockflare.render("dockflare");
         let at = |version: u32| Header {
             template: "dockflare".to_owned(),
-            version,
+            origin: Origin::BuiltIn(version),
             service: "dockflare".to_owned(),
             sha256: sha256(body.as_bytes()),
         };

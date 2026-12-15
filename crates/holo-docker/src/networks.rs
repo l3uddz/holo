@@ -226,7 +226,7 @@ fn collect_service_template_nets(service: &crate::stack::Service, nets: &mut BTr
     let Ok(Some(found)) = managed::inspect(service.dir()) else {
         return;
     };
-    let Some(template) = Template::from_name(&found.header.template) else {
+    let Some((template, _)) = found.header.built_in() else {
         return;
     };
     let svc = &found.header.service;

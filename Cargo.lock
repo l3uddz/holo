@@ -706,6 +706,7 @@ dependencies = [
  "holo-cloudflare",
  "holo-config",
  "holo-log",
+ "holo-release",
  "holo-sys",
  "rustix",
  "serde",

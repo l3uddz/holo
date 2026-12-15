@@ -31,18 +31,18 @@ pub struct TemplateService {
     /// `<stack>/<name>`, or `<stack>` for a stack that failed.
     pub id: String,
     /// The template and version its header records; `None` when it failed.
-    pub current: Option<(String, u32)>,
+    pub current: Option<(String, String)>,
     /// What holo found or did.
     pub status: TemplateStatus,
 }
 
 /// What happened to a managed file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TemplateStatus {
     /// Its version is this holo's, or newer.
     UpToDate,
     /// `--check`: it would be rewritten at this version.
-    Update(u32),
+    Update(String),
     /// It was rewritten.
     Updated,
     /// It was edited by hand.
@@ -138,9 +138,10 @@ fn update_service(stack: &str, service: &Service, mode: Mode) -> Option<Template
     };
     let status = act(&id, service.dir(), &file, mode);
     let header = file.header;
+    let version = header.version();
     Some(TemplateService {
         id,
-        current: Some((header.template, header.version)),
+        current: Some((header.template, version)),
         status,
     })
 }
@@ -156,7 +157,7 @@ fn note_current(mode: Mode, message: &str) {
 }
 
 fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
-    let (template, version) = (&file.header.template, file.header.version);
+    let (template, version) = (&file.header.template, file.header.version());
     match managed::plan(&file.header, file.edited) {
         Action::Current => {
             note_current(
@@ -169,7 +170,7 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
             warn!("template of {id}: this holo has no template `{template}`; leaving it alone");
             TemplateStatus::Unknown
         }
-        Action::Update { to, .. } if mode.check => TemplateStatus::Update(to),
+        Action::Update { to, .. } if mode.check => TemplateStatus::Update(to.to_string()),
         Action::Edited { .. } if mode.check => TemplateStatus::Edited,
         Action::Edited { .. } if !mode.force => {
             error!(
@@ -193,7 +194,7 @@ fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateS
             done!(
                 "updated the {} template of {id} from {} to {to}",
                 template.name(),
-                file.header.version
+                file.header.version()
             );
             TemplateStatus::Updated
         }
