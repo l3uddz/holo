@@ -1,12 +1,15 @@
 //! The set of supported preferences: names, defaults, validation and the
 //! `HOLO_*` variable each one is exported as.
 
+use std::collections::HashSet;
 use std::net::IpAddr;
 use std::path::{Component, Path};
 
 use anyhow::{Result, ensure};
 use clap::ValueEnum;
 use clap::builder::PossibleValue;
+
+pub(crate) const DEFAULT_TEMPLATE_REPOS: &str = "l3uddz/holo-templates";
 
 /// A host preference.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -57,11 +60,13 @@ pub enum Key {
     DockflarePrivateGroup,
     /// Label that holo adds for autoheal; unset turns the label off.
     AutohealLabel,
+    /// Ordered GitHub repositories that provide community templates.
+    TemplateRepos,
 }
 
 impl Key {
     /// Every key, in display order.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 24] = [
         Self::DataDir,
         Self::StacksDir,
         Self::BackupDir,
@@ -85,6 +90,7 @@ impl Key {
         Self::DockflarePublicGroup,
         Self::DockflarePrivateGroup,
         Self::AutohealLabel,
+        Self::TemplateRepos,
     ];
 
     /// Name in the config file and on the command line.
@@ -114,6 +120,7 @@ impl Key {
             Self::DockflarePublicGroup => "dockflare_public_group",
             Self::DockflarePrivateGroup => "dockflare_private_group",
             Self::AutohealLabel => "autoheal_label",
+            Self::TemplateRepos => "template_repos",
         }
     }
 
@@ -142,6 +149,7 @@ impl Key {
             Self::DockflarePublicGroup => "Dockflare Access group for public tunnel routes",
             Self::DockflarePrivateGroup => "Dockflare Access group for private tunnel routes",
             Self::AutohealLabel => "Label that holo adds to each service for autoheal",
+            Self::TemplateRepos => "Ordered GitHub repositories for community templates",
         }
     }
 
@@ -164,6 +172,7 @@ impl Key {
             // Dockflare's built-in Access policies.
             Self::DockflarePublicGroup => Some("public-default-bypass"),
             Self::DockflarePrivateGroup => Some("authenticated-default"),
+            Self::TemplateRepos => Some(DEFAULT_TEMPLATE_REPOS),
             _ => None,
         }
     }
@@ -205,6 +214,7 @@ impl Key {
             ),
             Self::BackupNotify => ensure!(value == "pushover", "{name} only supports pushover"),
             Self::AutohealLabel => check_autoheal_label(name, value)?,
+            Self::TemplateRepos => check_template_repos(value)?,
             Self::DockerNetwork | Self::TunnelNetwork | Self::DirectNetwork => {
                 check_simple_name(name, value)?;
             }
@@ -230,6 +240,25 @@ impl Key {
         }
         Ok(())
     }
+}
+
+fn check_template_repos(value: &str) -> Result<()> {
+    let mut seen = HashSet::new();
+    for repo in value.split(',') {
+        ensure!(
+            crate::is_repository_name(repo),
+            "each repository in template_repos must be `owner/name`"
+        );
+        ensure!(
+            repo.len() <= 140,
+            "each repository in template_repos must be at most 140 characters"
+        );
+        ensure!(
+            seen.insert(repo.to_ascii_lowercase()),
+            "template_repos lists `{repo}` more than once"
+        );
+    }
+    Ok(())
 }
 
 fn check_backup_keep(name: &str, value: &str) -> Result<()> {
@@ -374,6 +403,26 @@ mod tests {
         assert_eq!(Key::AutohealLabel.env_var(), "HOLO_AUTOHEAL_LABEL");
         assert_eq!(Key::AutohealLabel.default_value(), None);
         assert_eq!(Key::from_name("nope"), None);
+    }
+
+    #[test]
+    fn template_repos_rejects_invalid_lists() {
+        let key = Key::TemplateRepos;
+        for (value, reason) in [
+            ("example/templates,", "must be `owner/name`"),
+            (
+                "https://github.com/example/templates",
+                "must be `owner/name`",
+            ),
+            ("a/repo,A/Repo", "more than once"),
+            ("a/repo, b/repo", "whitespace"),
+            ("", "cannot be empty"),
+            (&format!("a/{}", "b".repeat(139)), "at most 140 characters"),
+        ] {
+            let error = key.validate(value).unwrap_err().to_string();
+            assert!(error.contains(reason), "{error}");
+        }
+        key.validate(&format!("a/{}", "b".repeat(138))).unwrap();
     }
 
     #[test]

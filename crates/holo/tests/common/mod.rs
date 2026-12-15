@@ -4,6 +4,8 @@
 // the helpers it needs.
 #![allow(dead_code, clippy::unwrap_used)]
 
+pub(crate) mod github;
+
 use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;

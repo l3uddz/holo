@@ -48,6 +48,7 @@ in plain English and lists the words holo uses.
 - [Stacks](docs/stacks.md): create, register, enable, and disable stacks, and use the infra stack.
 - [Deploying stacks](docs/deploy.md): use `holo docker up`, `down`, `config`, and `ls`, and learn what `up` does.
 - [Services](docs/services.md): add a service, change it on one host, and keep managed template files up to date.
+- [Community templates](docs/templates.md): create a service from a community template, change its answers, and publish your own templates.
 - [Networks](docs/networks.md): understand per-stack network isolation and connect services across stacks with `holo.networks`.
 - [Routes](docs/routes.md): reach a service through the tunnel or through Caddy.
 - [Dockflare](docs/dockflare.md): set up the tunnel, reach its UI, and keep that UI safe.
@@ -63,8 +64,6 @@ in plain English and lists the words holo uses.
 ## Roadmap
 
 - `holo server up`: host maintenance such as package updates.
-- Community templates for `holo docker new`, for services that need more
-  than the built-in template.
 
 For encrypted backup copies, use an [rclone `crypt` remote](docs/backup.md#copy-runs-to-another-place).
 

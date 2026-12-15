@@ -21,7 +21,7 @@ mod save;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use tracing::debug;
 
 pub use crate::cli::{
@@ -47,6 +47,32 @@ pub fn is_variable_name(name: &str) -> bool {
 #[must_use]
 pub fn is_stack_name(name: &str) -> bool {
     key::is_simple_name(name)
+}
+
+/// Checks a GitHub repository as `owner/name`.
+///
+/// # Errors
+///
+/// Returns an error if the repository name has another form.
+pub fn check_repository(repo: &str) -> Result<()> {
+    ensure!(
+        is_repository_name(repo),
+        "repository `{repo}` must be `owner/name`"
+    );
+    Ok(())
+}
+
+fn is_repository_name(repo: &str) -> bool {
+    let part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    repo.split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name))
 }
 
 /// Where a key's effective value comes from.
@@ -303,6 +329,13 @@ impl Config {
         self.get(Key::DockerNetwork).unwrap_or_default()
     }
 
+    /// GitHub repositories for community templates, in lookup order.
+    pub fn template_repos(&self) -> impl Iterator<Item = &str> {
+        self.get(Key::TemplateRepos)
+            .unwrap_or(key::DEFAULT_TEMPLATE_REPOS)
+            .split(',')
+    }
+
     /// Variables for child processes: every `HOLO_*` preference with a value,
     /// then each stored variable that the environment does not override (a
     /// child inherits holo's own value for those).
@@ -365,11 +398,27 @@ impl Config {
     /// a NUL character, or when the file cannot be locked, read or saved.
     /// The error never contains the value.
     pub fn set_variable(&mut self, name: &str, value: &str) -> Result<()> {
-        env::check_variable(name, value)?;
+        self.set_variables(&[(name, value)])
+    }
+
+    /// Stores every name and value in `variables` as [`Config::set_variable`]
+    /// does, in one write: either all of them are stored, or none.
+    ///
+    /// # Errors
+    ///
+    /// As [`Config::set_variable`], for the first name or value that is
+    /// invalid.
+    pub fn set_variables(&mut self, variables: &[(&str, &str)]) -> Result<()> {
+        for (name, value) in variables {
+            env::check_variable(name, value)?;
+        }
         self.change_variables(|store| {
-            let old = store.get(name).map(str::to_owned);
-            store.set(name, value)?;
-            Ok(old.as_deref() != Some(value))
+            let mut changed = false;
+            for (name, value) in variables {
+                changed |= store.get(name) != Some(*value);
+                store.set(name, value)?;
+            }
+            Ok(changed)
         })?;
         Ok(())
     }
@@ -427,6 +476,18 @@ mod tests {
     use super::*;
     use std::fs;
     use tempfile::TempDir;
+
+    #[test]
+    fn checks_repositories() {
+        for repo in ["example/holo-backup", "a.b/c_d", "l3uddz/holo"] {
+            check_repository(repo).unwrap();
+        }
+        for repo in [
+            "example", "a/b/c", "../x", "./x", "a b/c", "/x", "x/", "a/..",
+        ] {
+            assert!(check_repository(repo).is_err(), "{repo}");
+        }
+    }
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -552,6 +613,32 @@ mod tests {
     }
 
     #[test]
+    fn template_repos_use_the_effective_list_in_order() {
+        let (_tmp, path) = config_file("");
+        let default = Config::load_from(path, no_env).unwrap();
+        assert_eq!(
+            default.template_repos().collect::<Vec<_>>(),
+            ["l3uddz/holo-templates"]
+        );
+
+        let (_tmp, path) = config_file("template_repos = \"first/templates,Second/Templates\"\n");
+        let from_file = Config::load_from(path.clone(), no_env).unwrap();
+        assert_eq!(
+            from_file.template_repos().collect::<Vec<_>>(),
+            ["first/templates", "Second/Templates"]
+        );
+
+        let overridden = Config::load_from(path, |name| {
+            (name == "HOLO_TEMPLATE_REPOS").then(|| "example/other".to_owned())
+        })
+        .unwrap();
+        assert_eq!(
+            overridden.template_repos().collect::<Vec<_>>(),
+            ["example/other"]
+        );
+    }
+
+    #[test]
     fn environment_overrides_file_and_default() {
         let (_tmp, path) = config_file("public_domain = \"file.example\"\nuid = 1000\n");
         let env = |name: &str| match name {
@@ -585,6 +672,10 @@ mod tests {
                     "HOLO_DOCKFLARE_PRIVATE_GROUP".to_owned(),
                     "authenticated-default".to_owned()
                 ),
+                (
+                    "HOLO_TEMPLATE_REPOS".to_owned(),
+                    "l3uddz/holo-templates".to_owned()
+                ),
             ]
         );
     }
@@ -609,6 +700,29 @@ mod tests {
         );
         assert_eq!(config.variable("MISSING"), None);
         assert_eq!(config.env_path(), env_file);
+    }
+
+    #[test]
+    fn several_variables_are_stored_together_or_not_at_all() {
+        let (_tmp, path) = config_file("");
+        let env_file = path.with_file_name("env.toml");
+        let mut config = Config::load_from(path, |_| None).unwrap();
+        let error = config
+            .set_variables(&[("MEDIA_DIR", "/srv/media"), ("APP_CLAIM", "bad\0value")])
+            .unwrap_err();
+        assert!(error.to_string().contains("APP_CLAIM"), "{error}");
+        assert!(!format!("{error:#}").contains("bad"));
+        assert!(!env_file.exists());
+        assert_eq!(config.variable("MEDIA_DIR"), None);
+
+        config
+            .set_variables(&[("MEDIA_DIR", "/srv/media"), ("APP_CLAIM", "claim")])
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(env_file).unwrap(),
+            "APP_CLAIM = \"claim\"\nMEDIA_DIR = \"/srv/media\"\n"
+        );
+        assert_eq!(config.variable("APP_CLAIM"), Some(("claim", Source::File)));
     }
 
     #[test]

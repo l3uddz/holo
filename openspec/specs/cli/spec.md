@@ -106,7 +106,7 @@ holo SHALL write logs to stderr and only command results to stdout. The default 
 
 ### Requirement: Errors and exit codes
 
-holo SHALL report a failed command as one error line on stderr, with its context, and SHALL exit with a failure code. `holo update` is the exception: it logs one error line for each plugin that failed. A successful built-in command SHALL exit with 0. holo SHALL load the configuration and the env file before it runs any command, so an invalid config file, env file or `HOLO_*` override stops every command.
+holo SHALL report a failed command as one error line on stderr, with its context, and SHALL exit with a failure code. `holo update` and `holo docker templates` SHALL log one error line for each failure, which items can share, and `templates check` one for each problem. A successful built-in command SHALL exit with 0. holo SHALL load the configuration and the env file before it runs any command, so an invalid config file, env file or `HOLO_*` override stops every command.
 
 #### Scenario: Invalid config file
 
@@ -209,7 +209,7 @@ holo SHALL keep the hidden command `__helper`, which only holo's backup helper c
 
 ### Requirement: JSON output for read-only listing and status commands
 
-The commands `holo config list`, `holo stack ls`, `holo docker ls`, `holo docker ps`, `holo backup ls` (local, `--remote`, and `--all`), `holo backup show`, `holo system btrfs status`, `holo system doctor`, and `holo plugin ls` SHALL accept `--json` and write valid JSON to stdout. They SHALL preserve their exit codes, keep stored `holo env` values out of JSON output (masking them in `backup show` rules and errors), and leave `holo env` without a `--json` flag.
+The commands `holo config list`, `holo stack ls`, `holo docker ls`, `holo docker ps`, `holo docker templates`, `holo backup ls` (local, `--remote`, and `--all`), `holo backup show`, `holo system btrfs status`, `holo system doctor`, and `holo plugin ls` SHALL accept `--json` and write valid JSON to stdout. They SHALL preserve their exit codes, keep stored `holo env` values out of JSON output (masking them in `backup show` rules and errors), and leave `holo env` without a `--json` flag.
 
 #### Scenario: Machine-readable listings and empty arrays
 

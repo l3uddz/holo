@@ -27,6 +27,8 @@ const PANE_COMMANDS: &[&str] = &[
     "docker enable",
     "docker disable",
     "docker new",
+    "docker templates",
+    "docker templates check",
     "backup ls",
     "backup show",
     "backup rm",
@@ -44,6 +46,7 @@ const TERMINAL_COMMANDS: &[&str] = &[
     "env set",
     "docker logs",
     "docker exec",
+    "docker configure",
     "docker override",
     "backup create",
     "backup upload",
@@ -70,6 +73,9 @@ const UPDATE: &str = "update";
 pub(crate) const CHECK_ID: &str = "check";
 const CHECK: &str = "--check";
 const DRY_RUN: &str = "--dry-run";
+/// A template can ask questions, so `docker new` needs the terminal then.
+const NEW: &str = "docker new";
+const TEMPLATE: &str = "--template";
 const DRY_RUN_COMMANDS: &[&str] = &["backup create", "restore"];
 
 pub(crate) fn routed_paths() -> impl Iterator<Item = &'static str> {
@@ -114,6 +120,7 @@ impl Action {
         let checks_update = path == UPDATE && has_flag(&options, CHECK);
         let destination = match path {
             UPDATE if !checks_update => Destination::Restart,
+            NEW if has_option(&options, TEMPLATE) => Destination::Terminal,
             _ if checks_update || PANE_COMMANDS.contains(&path) => Destination::Pane,
             _ => Destination::Terminal,
         };
@@ -179,6 +186,14 @@ fn has_flag(options: &[String], flag: &str) -> bool {
     options.iter().any(|word| word == flag)
 }
 
+/// Whether `options` sets `option`, as `--option value` or `--option=value`.
+fn has_option(options: &[String], option: &str) -> bool {
+    options.iter().any(|word| {
+        word.strip_prefix(option)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with('='))
+    })
+}
+
 impl fmt::Display for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&format_words(&self.args))
@@ -209,6 +224,11 @@ mod tests {
             ("env get", &[], Terminal, false),
             ("env set", &[], Terminal, false),
             ("docker override", &[], Terminal, false),
+            ("docker templates check", &[], Pane, false),
+            ("docker configure", &[], Terminal, false),
+            ("docker new", &["--image=nginx:1.27"], Pane, false),
+            ("docker new", &["--template=plex"], Terminal, false),
+            ("docker new", &["--template", "plex"], Terminal, false),
             ("backup create", &[], Terminal, true),
             ("backup create", &["--dry-run"], Terminal, false),
             ("backup upload", &[], Terminal, true),

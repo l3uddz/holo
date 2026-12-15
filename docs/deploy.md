@@ -19,7 +19,10 @@ by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 | `holo docker enable <service>` | Remove the `.disabled` marker of the service |
 | `holo docker disable <service>` | Create the `.disabled` marker of the service |
 | `holo docker new [<stack>/]<name> --image <image> [--public <port> \| --private <port> \| --direct <port>]` | Create a service from the general template of holo. See [Services](services.md) |
-| `holo docker new [<stack>/]<name> --template <template>` | Create a service from a built-in template. See [Services](services.md) |
+| `holo docker new [<stack>/]<name> --template <template> [--set <question>=<answer>]` | Create a service from a built-in template, see [Services](services.md), or from a [community template](templates.md) |
+| `holo docker configure <service> [--set <question>=<answer>] [--force]` | Change the answers of a service from a [community template](templates.md) |
+| `holo docker templates [--json]` | List the templates |
+| `holo docker templates check <folder>` | Check a folder of templates before you publish them |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then validate the stack. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
 
 `up`, `down`, `config`, `ls`, and `ps` act on the stacks that you name, in that

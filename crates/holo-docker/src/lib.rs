@@ -11,6 +11,7 @@
 mod address;
 mod checkout;
 mod cleanup;
+mod community;
 mod compose;
 mod controllers;
 mod conventions;
@@ -36,19 +37,25 @@ mod ops;
 mod overrides;
 pub mod overview;
 mod project;
+mod questions;
+mod render;
+mod repos;
 mod scaffold;
 mod socket;
 mod stack;
 mod stacks;
 mod target;
+mod template_check;
+mod template_folder;
 mod upgrade;
+mod upgrade_repo;
 pub mod view;
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result, bail, ensure};
 use clap::{Args, Subcommand};
 use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
@@ -63,7 +70,9 @@ pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update
 
 use crate::address::Address;
 use crate::deploy::Deployment;
+use crate::infra::Names;
 use crate::ingress::Kind;
+use crate::repos::Selector;
 use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::Stack;
 use crate::target::{Order, Selected};
@@ -102,6 +111,15 @@ enum DockerCommand {
         /// Registered stacks, in this order [default: every registered stack]
         #[arg(value_name = "STACK")]
         stacks: Vec<String>,
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// List built-in and repository templates
+    #[command(args_conflicts_with_subcommands = true)]
+    Templates {
+        #[command(subcommand)]
+        command: Option<TemplatesCommand>,
         /// Output as JSON
         #[arg(long)]
         json: bool,
@@ -158,7 +176,19 @@ enum DockerCommand {
         #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
         extra: Vec<String>,
     },
-    /// Create a service from holo's template or a built-in one
+    /// Change the answers to the questions of a service's template, and
+    /// render its file again from the latest release
+    Configure {
+        /// Service: `name` or `stack/name`
+        service: String,
+        /// Answer a question of the template (repeatable)
+        #[arg(long, value_name = "QUESTION=ANSWER", allow_hyphen_values = true)]
+        set: Vec<String>,
+        /// Replace a file that was edited by hand
+        #[arg(long)]
+        force: bool,
+    },
+    /// Create a service from an image or a template
     #[command(group = clap::ArgGroup::new("source").required(true).args(["image", "template"]))]
     New {
         /// `[<stack>/]<name>`: the stack, needed when more than one is
@@ -169,9 +199,19 @@ enum DockerCommand {
         /// Container image, such as nginx:1.27
         #[arg(long)]
         image: Option<String>,
-        /// Create it from a built-in template
-        #[arg(long, value_enum, conflicts_with_all = ["public", "private", "direct"])]
-        template: Option<Template>,
+        /// Create it from a template: `<template>`, or
+        /// `<owner>/<repo>/<template>` to name the repository; see `holo
+        /// docker templates`
+        #[arg(long, conflicts_with_all = ["public", "private", "direct"])]
+        template: Option<String>,
+        /// Answer a question of a repository template (repeatable)
+        #[arg(
+            long,
+            value_name = "QUESTION=ANSWER",
+            conflicts_with = "image",
+            allow_hyphen_values = true
+        )]
+        set: Vec<String>,
         /// Route this container port publicly through the Cloudflare tunnel
         #[arg(long, value_name = "PORT", conflicts_with_all = ["private", "direct"], value_parser = port())]
         public: Option<u16>,
@@ -183,6 +223,16 @@ enum DockerCommand {
         /// Cloudflare
         #[arg(long, value_name = "PORT", value_parser = port())]
         direct: Option<u16>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum TemplatesCommand {
+    /// Check a folder of templates before a release, with every combination
+    /// of answers
+    Check {
+        /// The folder that holds one folder for each template
+        folder: PathBuf,
     },
 }
 
@@ -212,24 +262,30 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
             let found = address::find(&config, &Address::parse(request.service)?)?;
             overrides::run(&found, &config, &request, &edits).map(ok)
         }
+        DockerCommand::Configure {
+            service,
+            set,
+            force,
+        } => community::configure(&mut config, service, set, *force).map(ok),
         DockerCommand::New {
             target,
             image,
             template,
+            set,
             public,
             private,
             direct,
         } => {
-            let source = match (image, template) {
-                (Some(image), _) => Source::Image {
-                    image,
-                    ingress: ingress_option(*public, *private, *direct),
-                },
-                (None, Some(template)) => Source::Template(*template),
+            let ingress = ingress_option(*public, *private, *direct);
+            match (image, template) {
+                (Some(image), _) => {
+                    new_service(&mut config, target, Source::Image { image, ingress })
+                }
+                (None, Some(template)) => new_from_template(&mut config, target, template, set),
                 // clap requires one of them.
                 (None, None) => bail!("holo docker new needs --image or --template"),
-            };
-            new_service(&mut config, target, source).map(ok)
+            }
+            .map(ok)
         }
         DockerCommand::Up { stacks } => deploy_and_offer(&config, stacks, git::Action::Up).map(ok),
         DockerCommand::Down { stacks } => {
@@ -262,6 +318,14 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
                 list(&selected).map(ok)
             }
         }
+        DockerCommand::Templates {
+            command: Some(TemplatesCommand::Check { folder }),
+            ..
+        } => template_folder::check(folder, &config),
+        DockerCommand::Templates {
+            command: None,
+            json,
+        } => repos::list(&config, *json),
         DockerCommand::Ps { stacks, json } => ops::ps(
             &config,
             &target::select(&config, stacks, Order::InfraFirst)?,
@@ -280,6 +344,7 @@ const fn acts_on_stack_files(command: &DockerCommand) -> bool {
     matches!(
         command,
         DockerCommand::New { .. }
+            | DockerCommand::Configure { .. }
             | DockerCommand::Override { .. }
             | DockerCommand::Config { .. }
             | DockerCommand::Up { .. }
@@ -379,16 +444,27 @@ fn new_stack_name(config: &Config, address: &Address<'_>, source: Source<'_>) ->
         infra::check_unique(config, template)?;
         return Ok(stack.to_owned());
     }
+    let infra_hint = format!(
+        ", or name it: `holo docker new {}/{}`",
+        infra::NAME,
+        address.name
+    );
+    registered_stack(config, address, &infra_hint)
+}
+
+/// The stack in `address`, or the only registered stack other than
+/// `infra`. `infra_hint` ends the error when `infra` is the only one.
+fn registered_stack(config: &Config, address: &Address<'_>, infra_hint: &str) -> Result<String> {
     match address.stack {
         Some(stack) if config.stacks().contains_key(stack) => Ok(stack.to_owned()),
         Some(stack) => Err(target::unknown(config, stack)),
-        None => only_stack(config, address.name),
+        None => only_stack(config, address.name, infra_hint),
     }
 }
 
 /// The one registered stack other than `infra`, for a `new` target without
 /// a stack.
-fn only_stack(config: &Config, name: &str) -> Result<String> {
+fn only_stack(config: &Config, name: &str, infra_hint: &str) -> Result<String> {
     target::ensure_registered(config)?;
     let names: Vec<&str> = config
         .stacks()
@@ -400,12 +476,31 @@ fn only_stack(config: &Config, name: &str) -> Result<String> {
         [only] => Ok(only.to_owned()),
         [] => bail!(
             "the infra stack holds the host-wide services; create a stack for apps with \
-             `holo stack new <name>`, or name it: `holo docker new infra/{name}`"
+             `holo stack new <name>`{infra_hint}"
         ),
         _ => bail!(
             "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
             names.join(", ")
         ),
+    }
+}
+
+fn new_from_template(
+    config: &mut Config,
+    text: &str,
+    template: &str,
+    set: &[String],
+) -> Result<()> {
+    match Selector::parse(template)? {
+        Selector::BuiltIn(template) => {
+            ensure!(
+                set.is_empty(),
+                "the built-in template {} has no questions, so it takes no --set",
+                template.name()
+            );
+            new_service(config, text, Source::Template(template))
+        }
+        Selector::Repository { repo, name } => community::create(config, text, repo, name, set),
     }
 }
 
@@ -418,11 +513,13 @@ fn new_service(config: &mut Config, text: &str, source: Source<'_>) -> Result<()
         Some(path) => Stack::open_registered(&stack_name, path)?,
         None => infra::ensure(config)?,
     };
-    let template = match source {
-        Source::Template(template) => Some(template),
-        Source::Image { .. } => None,
-    };
-    infra::check_compose_names(&stack, &stack_name, name, template)?;
+    let names = Names::read(&stack, config, None)?;
+    names.check_service(&stack_name, name)?;
+    if let Some(template) = source.template() {
+        for suffix in template.helpers() {
+            names.check_helper(&stack_name, template.name(), &format!("{name}{suffix}"))?;
+        }
+    }
     let path = scaffold::create(&stack, name, source)?;
     done!(
         "created {}; review it, then run `holo docker up {stack_name}`",
@@ -454,7 +551,19 @@ fn check_new(
              first: `holo config set public_domain <domain>`"
         );
     }
-    scaffold::check_name(name, source)?;
+    check_new_name(config, stack_name, name, source.template())?;
+    Ok(domain)
+}
+
+/// Refuses a service name that is invalid for `template`, if any, or that
+/// another registered stack uses.
+fn check_new_name(
+    config: &Config,
+    stack_name: &str,
+    name: &str,
+    template: Option<Template>,
+) -> Result<()> {
+    scaffold::check_name(name, template)?;
     let here = config.stacks().get(stack_name).map(PathBuf::as_path);
     if let Some(other) = stacks::services_elsewhere(config, here).get(name) {
         bail!(
@@ -462,7 +571,7 @@ fn check_new(
              unique across registered stacks"
         );
     }
-    Ok(domain)
+    Ok(())
 }
 
 /// What the user does after creating an autoheal service.

@@ -884,7 +884,7 @@ holo SHALL never put back the staged auto file `.compose.auto.next.yml`. `up` an
 
 ### Requirement: Convention warnings
 
-After it reads the resolved configuration, `holo docker config` and `up` SHALL warn about each service that breaks a convention, and never fail because of one: no `user:`; a writable non-socket bind source outside `data_dir` and the stack; a literal `environment` value, map or list, for a key that names a secret; a literal `TZ` or `user:` equal to the preference. A warning SHALL never show a value. `holo.check.<check>: "false"` SHALL turn a check off. Managed template services SHALL be skipped.
+With the resolved configuration, `holo docker config` and `up` SHALL warn about each service that breaks a convention, and never fail because of one: no `user:`; a writable non-socket bind source outside `data_dir` and the stack; a literal `environment` value, map or list, for a key that names a secret; a literal `TZ` or `user:` equal to the preference. A warning SHALL never show a value. `holo.check.<check>: "false"` SHALL turn a check off. Services from built-in templates SHALL be skipped.
 
 #### Scenario: Service without user
 
@@ -939,6 +939,12 @@ After it reads the resolved configuration, `holo docker config` and `up` SHALL w
 - **GIVEN** the service folder `web` whose `compose.yml` also defines a helper `web-db` with a writable bind mount outside `data_dir` and the stack
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo warns about the mount of `web-db` and names `${HOLO_DATA_DIR}/<service folder>`, not `${HOLO_DATA_DIR}/web-db`, which no backup covers
+
+#### Scenario: Service from a repository template
+
+- **GIVEN** `plex/compose.yml` comes from a repository template, sets no `user:`, and has no `holo.check.user` label
+- **WHEN** the user runs `holo docker config media`
+- **THEN** holo warns that the service plex sets no `user:`
 
 ### Requirement: Offer to commit stack changes
 
@@ -1034,7 +1040,7 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 
 ### Requirement: Warn inside another checkout of a stack's repository
 
-`holo docker new`, `override`, `config`, `up` and `down` SHALL warn when the current folder is in another work tree of a registered stack's git repository, such as one made with `git worktree add`. The warning SHALL name the stack, the top folder of the current work tree, and the top folder that holo acts on. holo SHALL warn once for each such top folder, before it acts, and SHALL change neither what it acts on nor its exit code.
+`holo docker new`, `configure`, `override`, `config`, `up` and `down` SHALL warn when the current folder is in another work tree of a registered stack's git repository, such as one made with `git worktree add`. The warning SHALL name the stack, the top folder of the current work tree, and the top folder that holo acts on. holo SHALL warn once for each such top folder, before it acts, and SHALL change neither what it acts on nor its exit code.
 
 #### Scenario: Worktree of the stacks repository
 

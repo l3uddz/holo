@@ -48,7 +48,14 @@ version, and then one of these:
   hand. `holo update` leaves it alone. See
   [If something goes wrong](#if-something-goes-wrong).
 - `unknown template`: this holo does not know the template that the file
-  names.
+  names, or the newer release of the repository has no valid template of that
+  name.
+- `needs answers`: the new release needs an answer from you. Run
+  `holo docker configure <stack>/<name>`.
+- `repository not listed`: the repository of the file is not in
+  `template_repos`.
+- `invalid tag <tag>`: the latest release of the repository has a tag that is
+  not `vMAJOR.MINOR.PATCH`.
 - `failed`: the check of the file failed. A stack that holo cannot scan
   shows as `<stack>  failed`.
 
@@ -59,9 +66,10 @@ The line of a guidance block shows the path of its `AGENTS.md`,
 `--check` exits with 1 for a `failed` line. It also exits with 1 when holo
 cannot read its own latest release; then it prints the error and no table.
 It does not take `--force`.
-It compares the files with the templates of the holo that runs it. So after
-an update of holo, `holo update` can still rewrite files that `--check`
-showed as `up to date`.
+It compares the files from built-in templates with the templates of the holo
+that runs it. So after an update of holo, `holo update` can still rewrite files that `--check`
+showed as `up to date`. For a file from a community template, it reads the
+latest release of the repository.
 
 ## How holo installs a release
 
@@ -112,6 +120,29 @@ filesystems, cannot swap two files in one step. There, a program that saves
 the file at that moment can still lose its save.
 
 holo never rewrites a file at the current version, edited or not.
+
+### Files from community templates
+
+For a file from a [community template](templates.md), holo reads the latest
+release of the repository that the first line names. The repository must be in
+`template_repos`. holo fills in the new template with the answers in your
+file. If the text and the list of answers did not change, the file stays as it is,
+also its version.
+
+holo asks nothing during an update, and it never guesses:
+
+- If the template has a new question with a default, holo uses the default and
+  tells you. To change it, run `holo docker configure <stack>/<name>`.
+- If holo rewrites the file and a variable that the template asks for has no
+  value, holo tells you to run `holo env set <name>`.
+- If any other new question has no default, your choice is gone, or a question was
+  replaced by another one, holo leaves the file alone and fails for it, also
+  with `--force`. Run `holo docker configure <stack>/<name>`.
+
+An update can add access, such as a port or a mount. Read the change before
+you run `holo docker up`.
+
+### After an update
 
 If you keep your stacks in a git repository, commit the files that
 `holo update` rewrote. holo does not commit them. Until you do, a
@@ -172,19 +203,26 @@ download URL.
   installed plugins, holo leaves the replacement alone and reports the
   plugin name. Check the repository with `holo plugin ls` before you run
   `holo update` again.
-- If holo leaves a template file alone with an error, somebody edited the
-  file by hand at an older version. Copy the changes that you want to keep
+- If an error says that a template file was edited by hand at an older
+  version, holo left it alone. Copy the changes that you want to keep
   to `compose.local.yml` next to it. Then run `holo update --force`.
-  `--force` replaces every edited template file, so save the changes of each
-  file first.
+  `--force` replaces every edited file whose template changed, so save the
+  changes of each file first. If the error names `holo docker configure`, run
+  that command, because `--force` does not help there.
 - If a file is broken, holo reports an error, even with `--force`. A file is
   broken when its first line is malformed, when it is behind a link, or when
   `compose.yml` is not a regular file.
 - If holo cannot scan a stack, such as one with a service folder that holo
   cannot enter, holo reports an error for that stack. A registered stack
   whose folder is missing gives a warning only.
+- If holo cannot read a repository of community templates, it reports one
+  error and fails for each file from it.
 - In each of these cases, holo continues with the other services and stacks.
   At the end, it exits with 1.
+- If holo warns about the repository of a file, holo left the file alone, and
+  the service keeps running. Add the repository to `template_repos` again, or
+  tell its owner what the warning says. The
+  warning does not change the exit code.
 - If holo stops because of the GitHub rate limit, wait until the time that
   holo names, or give a token. See [The GitHub token](#the-github-token).
 - If the update exits because another command holds the backup lock, run

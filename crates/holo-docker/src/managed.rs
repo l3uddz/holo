@@ -1,4 +1,4 @@
-//! Managed template files: a `compose.yml` made from a built-in template,
+//! Managed template files: a `compose.yml` made from a template,
 //! whose first line records the template, its version, the service name, and
 //! the SHA-256 of the rest of the file:
 //!
@@ -6,19 +6,33 @@
 //! # holo-template: template=dockflare version=1 service=dockflare sha256=<hex>
 //! ```
 //!
+//! A file from a repository template also records the repository and its
+//! release, and the answers to the template's questions:
+//!
+//! ```text
+//! # holo-template: repo=example/templates template=plex version=1.4.0 service=plex sha256=<hex>
+//! # Managed by holo: …
+//! # holo-answers: {"expose":"lan"}
+//! ```
+//!
 //! `holo update` rewrites such a file when this holo has a newer version of
 //! its template, unless the checksum shows a hand edit. Header values are
 //! checked before use, and never appear in an error unless they passed.
 
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_release::Version as ReleaseVersion;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
 use crate::files::{self, Dir, Entry, Version, cannot_read};
+use crate::questions::{Answer, Answers};
+use crate::render;
+use crate::repos::RepoTemplate;
 use crate::scaffold::Template;
 use crate::stack::{SERVICE_FILE, is_dns_label};
 
@@ -26,7 +40,7 @@ use crate::stack::{SERVICE_FILE, is_dns_label};
 const MARKER: &[u8] = b"# holo-template:";
 
 /// The most holo reads of a first line.
-const FIRST_LINE_LIMIT: u64 = 512;
+pub(crate) const FIRST_LINE_LIMIT: u64 = 512;
 
 /// The longest template name.
 const TEMPLATE_NAME_LIMIT: usize = 32;
@@ -35,22 +49,50 @@ const TEMPLATE_NAME_LIMIT: usize = 32;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Header {
     pub(crate) template: String,
-    pub(crate) version: u32,
+    pub(crate) origin: Origin,
     pub(crate) service: String,
     pub(crate) sha256: String,
+}
+
+/// The source of a managed template and its version there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Origin {
+    BuiltIn(u32),
+    Repository {
+        repo: String,
+        version: ReleaseVersion,
+    },
 }
 
 impl Header {
     /// Parses a first line, without its line end. Any deviation from the
     /// exact format gives `None`.
     pub(crate) fn parse(line: &str) -> Option<Self> {
-        let mut fields = line.strip_prefix("# holo-template: ")?.split(' ');
+        let mut fields = line
+            .strip_prefix("# holo-template: ")?
+            .split(' ')
+            .peekable();
+        let repo = fields
+            .next_if(|field| field.starts_with("repo="))
+            .and_then(|field| field.strip_prefix("repo="));
         let mut field = |key: &str| fields.next()?.strip_prefix(key);
+        let template = field("template=")
+            .filter(|name| is_template_name(name))?
+            .to_owned();
+        let version = field("version=")?;
+        let origin = match repo {
+            Some(repo) => {
+                holo_config::check_repository(repo).ok()?;
+                Origin::Repository {
+                    repo: repo.to_owned(),
+                    version: ReleaseVersion::parse(version)?,
+                }
+            }
+            None => Origin::BuiltIn(decimal(version)?),
+        };
         let header = Self {
-            template: field("template=")
-                .filter(|name| is_template_name(name))?
-                .to_owned(),
-            version: field("version=").and_then(decimal)?,
+            template,
+            origin,
             service: field("service=")
                 .filter(|name| is_dns_label(name))?
                 .to_owned(),
@@ -59,15 +101,37 @@ impl Header {
         fields.next().is_none().then_some(header)
     }
 
+    /// The built-in template and integer version, if this file uses one.
+    pub(crate) fn built_in(&self) -> Option<(Template, u32)> {
+        let Origin::BuiltIn(version) = self.origin else {
+            return None;
+        };
+        Template::from_name(&self.template).map(|template| (template, version))
+    }
+
+    pub(crate) fn version(&self) -> String {
+        match &self.origin {
+            Origin::BuiltIn(version) => version.to_string(),
+            Origin::Repository { version, .. } => version.to_string(),
+        }
+    }
+
     pub(crate) fn render(&self) -> String {
+        let repo = match &self.origin {
+            Origin::BuiltIn(_) => String::new(),
+            Origin::Repository { repo, .. } => format!("repo={repo} "),
+        };
         format!(
-            "# holo-template: template={} version={} service={} sha256={}",
-            self.template, self.version, self.service, self.sha256
+            "# holo-template: {repo}template={} version={} service={} sha256={}",
+            self.template,
+            self.version(),
+            self.service,
+            self.sha256
         )
     }
 }
 
-fn is_template_name(name: &str) -> bool {
+pub(crate) fn is_template_name(name: &str) -> bool {
     (1..=TEMPLATE_NAME_LIMIT).contains(&name.len())
         && name
             .bytes()
@@ -104,11 +168,54 @@ pub(crate) fn managed(template: Template, name: &str) -> String {
     let body = template.render(name);
     let header = Header {
         template: template.name().to_owned(),
-        version: template.version(),
+        origin: Origin::BuiltIn(template.version()),
         service: name.to_owned(),
         sha256: sha256(body.as_bytes()),
     };
     format!("{}\n{body}", header.render())
+}
+
+/// The second line of a file from a repository template.
+const MANAGED_COMMENT: &str = "# Managed by holo: `holo update` rewrites this file. Put your own \
+                               changes in compose.local.yml next to it.";
+
+/// How the third line of a file from a repository template starts. The
+/// answers follow as one JSON object.
+const ANSWERS: &str = "# holo-answers: ";
+
+/// The lines between the header and the rendered template.
+pub(crate) fn repository_comments(answers: &Answers) -> Result<String> {
+    let stored = serde_json::to_string(answers).context("failed to write the answers")?;
+    Ok(format!("{MANAGED_COMMENT}\n{ANSWERS}{stored}\n"))
+}
+
+/// The managed file for the service `name` from a repository template: its
+/// header, the comment, the answers, then the rendered template.
+pub(crate) fn from_repository(
+    template: &RepoTemplate,
+    name: &str,
+    answers: &Answers,
+) -> Result<String> {
+    let body = [
+        repository_comments(answers)?,
+        render::render(&template.compose, name, answers)?,
+    ]
+    .concat();
+    let header = Header {
+        template: template.name.clone(),
+        origin: Origin::Repository {
+            repo: template.repo.clone(),
+            version: template.version,
+        },
+        service: name.to_owned(),
+        sha256: sha256(body.as_bytes()),
+    };
+    let contents = format!("{}\n{body}", header.render());
+    ensure!(
+        u64::try_from(contents.len()).is_ok_and(|len| len <= holo_sys::dir::FILE_LIMIT),
+        "the file would be larger than 1 MiB"
+    );
+    Ok(contents)
 }
 
 /// A managed file as read, with the service directory it was found in, so a
@@ -121,6 +228,35 @@ pub(crate) struct Inspected {
     /// The service directory, opened without following a link.
     dir: Dir,
     version: Version,
+}
+
+impl Inspected {
+    /// The whole file as text.
+    pub(crate) fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.version.bytes)
+    }
+
+    /// The answers that the file records, or `None` when its third line is
+    /// not a valid answers line.
+    pub(crate) fn answers(&self) -> Option<BTreeMap<String, Answer>> {
+        let line = self.version.bytes.split(|&byte| byte == b'\n').nth(2)?;
+        serde_json::from_slice(line.strip_prefix(ANSWERS.as_bytes())?).ok()
+    }
+
+    /// Whether `contents` has the text that holo wrote to this file, also
+    /// when the file was edited since.
+    pub(crate) fn was_written_as(&self, contents: &str) -> bool {
+        contents
+            .split_once('\n')
+            .is_some_and(|(_, body)| sha256(body.as_bytes()) == self.header.sha256)
+    }
+
+    /// Whether the file is `contents` apart from the header, which can name
+    /// an older release.
+    pub(crate) fn has_body_of(&self, contents: &str) -> bool {
+        let body = |text: &str| text.split_once('\n').map(|(_, body)| body.to_owned());
+        body(&self.text()) == body(contents)
+    }
 }
 
 /// Reads the `compose.yml` in `dir`, a service directory. Gives `None` for a
@@ -216,11 +352,11 @@ pub(crate) enum Action {
 
 /// What to do with a managed file with `header`, `edited` or not.
 pub(crate) fn plan(header: &Header, edited: bool) -> Action {
-    let Some(template) = Template::from_name(&header.template) else {
+    let Some((template, version)) = header.built_in() else {
         return Action::Unknown;
     };
     let to = template.version();
-    if header.version >= to {
+    if version >= to {
         Action::Current
     } else if edited {
         Action::Edited { template, to }
@@ -280,8 +416,54 @@ mod tests {
         let line = header(7, HEX);
         let parsed = Header::parse(&line).unwrap();
         assert_eq!(parsed.render(), line);
-        assert_eq!((parsed.version, parsed.service.as_str()), (7, "dockflare"));
-        assert_eq!(Header::parse(&header(0, HEX)).unwrap().version, 0);
+        assert_eq!(parsed.built_in(), Some((Template::Dockflare, 7)));
+        assert_eq!(parsed.service, "dockflare");
+        assert_eq!(
+            Header::parse(&header(0, HEX)).unwrap().origin,
+            Origin::BuiltIn(0)
+        );
+    }
+
+    fn repository_header() -> String {
+        format!(
+            "# holo-template: repo=Example/templates template=caddy version=1.4.0 service=proxy sha256={HEX}"
+        )
+    }
+
+    #[test]
+    fn round_trips_a_repository_header_with_a_built_in_name() {
+        let header = Header::parse(&repository_header()).unwrap();
+        assert_eq!(header.render(), repository_header());
+        assert_eq!(header.version(), "1.4.0");
+        assert_eq!(header.built_in(), None);
+        assert_eq!(plan(&header, false), Action::Unknown);
+    }
+
+    #[test]
+    fn refuses_malformed_repository_headers() {
+        let good = repository_header();
+        for bad in [
+            good.replace("1.4.0", "7"),
+            good.replace("1.4.0", "v1.4.0"),
+            good.replace("1.4.0", "1.4.0-rc.1"),
+            good.replace("Example/templates", ""),
+            good.replace("Example/templates", "../templates"),
+            good.replace("Example/templates", "https://example.com/repo"),
+            good.replace(
+                "repo=Example/templates template=caddy",
+                "template=caddy repo=Example/templates",
+            ),
+            good.replace(
+                "repo=Example/templates",
+                "repo=Example/templates repo=example/other",
+            ),
+            good.replace("template=caddy", "template=Caddy"),
+            good.replace("service=proxy", "service=a$b"),
+            good.replace(HEX, &HEX.to_ascii_uppercase()),
+            format!("{good} extra=1"),
+        ] {
+            assert_eq!(Header::parse(&bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -339,7 +521,7 @@ mod tests {
         let body = Template::Dockflare.render("dockflare");
         let at = |version: u32| Header {
             template: "dockflare".to_owned(),
-            version,
+            origin: Origin::BuiltIn(version),
             service: "dockflare".to_owned(),
             sha256: sha256(body.as_bytes()),
         };

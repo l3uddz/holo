@@ -1,0 +1,714 @@
+//! Read and list templates from the GitHub repositories in `template_repos`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::io::{self, Read as _, Write as _};
+use std::process::ExitCode;
+
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use flate2::read::MultiGzDecoder;
+use holo_config::Config;
+use holo_release::{Client, Limited, RateLimited, Release, SUMS_LIMIT, Version};
+use serde::Serialize;
+use tracing::{error, warn};
+
+use crate::managed::is_template_name;
+use crate::questions::{Metadata, Questions};
+use crate::render;
+use crate::scaffold::Template;
+
+const ARCHIVE: &str = "holo-templates.tar.gz";
+const ARCHIVE_LIMIT: u64 = 5 * 1024 * 1024;
+const INFLATED_LIMIT: u64 = 32 * 1024 * 1024;
+pub(crate) const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
+pub(crate) const COMPOSE: &str = "compose.yml";
+pub(crate) const MANIFEST: &str = "template.toml";
+
+/// What `--template` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Selector<'a> {
+    BuiltIn(Template),
+    /// A template of one repository, or of the first one that has it.
+    Repository {
+        repo: Option<&'a str>,
+        name: &'a str,
+    },
+}
+
+impl<'a> Selector<'a> {
+    pub(crate) fn parse(text: &'a str) -> Result<Self> {
+        if let Some(template) = Template::from_name(text) {
+            return Ok(Self::BuiltIn(template));
+        }
+        let (repo, name) = text
+            .rsplit_once('/')
+            .map_or((None, text), |(repo, name)| (Some(repo), name));
+        ensure!(
+            is_template_name(name)
+                && repo.is_none_or(|repo| holo_config::check_repository(repo).is_ok()),
+            "--template takes <template> or <owner>/<repo>/<template>"
+        );
+        Ok(Self::Repository { repo, name })
+    }
+}
+
+/// A valid template of a repository's latest release.
+#[derive(Clone, Debug)]
+pub(crate) struct RepoTemplate {
+    pub(crate) repo: String,
+    pub(crate) name: String,
+    pub(crate) version: Version,
+    pub(crate) metadata: Metadata,
+    pub(crate) compose: String,
+}
+
+impl fmt::Display for RepoTemplate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "template `{}` from {}", self.name, self.repo)
+    }
+}
+
+/// The files of a template, after their checks.
+#[derive(Clone, Debug)]
+pub(crate) struct Contents {
+    pub(crate) metadata: Metadata,
+    pub(crate) compose: String,
+}
+
+type Templates = BTreeMap<String, Result<Contents>>;
+type Cache<'a, T> = BTreeMap<&'a str, Result<T, String>>;
+
+/// The releases and archives read for this command. A failed request is cached
+/// too, and a rate limit stops new requests.
+pub(crate) struct Repos<'a> {
+    list: Vec<&'a str>,
+    client: &'a Client,
+    releases: Cache<'a, Release>,
+    archives: Cache<'a, Templates>,
+    rate_limited: bool,
+}
+
+impl<'a> Repos<'a> {
+    pub(crate) fn new(config: &'a Config, client: &'a Client) -> Self {
+        Self {
+            list: config.template_repos().collect(),
+            client,
+            releases: BTreeMap::new(),
+            archives: BTreeMap::new(),
+            rate_limited: false,
+        }
+    }
+
+    /// Whether GitHub's rate limit stops new requests.
+    pub(crate) fn rate_limited(&self) -> bool {
+        self.rate_limited
+    }
+
+    /// The tag of the latest release, without its archive.
+    pub(crate) fn tag(&mut self, repo: &'a str) -> Result<&str> {
+        let release = cached(&mut self.releases, &mut self.rate_limited, repo, || {
+            self.client.latest(repo)
+        })?;
+        Ok(&release.tag)
+    }
+
+    fn read(&mut self, repo: &'a str) -> Result<(Version, &Templates)> {
+        let release = cached(&mut self.releases, &mut self.rate_limited, repo, || {
+            self.client.latest(repo)
+        })?;
+        let version = Version::from_tag(&release.tag).with_context(|| {
+            format!(
+                "the latest release of {repo} has the tag `{}`, which is not vMAJOR.MINOR.PATCH",
+                release.tag
+            )
+        })?;
+        let templates = cached(&mut self.archives, &mut self.rate_limited, repo, || {
+            download(self.client, repo, release)
+        })?;
+        Ok((version, templates))
+    }
+
+    /// Finds the template `name` of `repo`, or of the first repository that
+    /// has it.
+    pub(crate) fn find(&mut self, repo: Option<&str>, name: &str) -> Result<RepoTemplate> {
+        if let Some(repo) = repo {
+            let repo = self.listed(repo)?;
+            return self
+                .find_in(repo, name)?
+                .with_context(|| format!("{repo} has no template `{name}`"));
+        }
+        for index in 0..self.list.len() {
+            if let Some(template) = self.find_in(self.list[index], name)? {
+                return Ok(template);
+            }
+        }
+        bail!("no template is called `{name}`; run `holo docker templates` to list templates")
+    }
+
+    /// The name of `repo` as `template_repos` spells it. Sends no request.
+    pub(crate) fn listed(&self, repo: &str) -> Result<&'a str> {
+        self.list
+            .iter()
+            .copied()
+            .find(|listed| listed.eq_ignore_ascii_case(repo))
+            .with_context(|| {
+                format!(
+                    "repository {repo} is not in template_repos; if you trust it, run \
+                     `holo config set template_repos {},{repo}`",
+                    self.list.join(",")
+                )
+            })
+    }
+
+    fn find_in(&mut self, repo: &'a str, name: &str) -> Result<Option<RepoTemplate>> {
+        self.template(repo, name)
+            .with_context(|| format!("cannot read templates from {repo}"))?
+            .transpose()
+            .map_err(|err| anyhow!("template `{name}` from {repo} is invalid: {err:#}"))
+    }
+
+    /// The template `name` of `repo`, or the rule that it breaks. The outer
+    /// error is a failure to read the repository.
+    pub(crate) fn template(
+        &mut self,
+        repo: &'a str,
+        name: &str,
+    ) -> Result<Option<Result<RepoTemplate>>> {
+        let (version, templates) = self.read(repo)?;
+        Ok(templates.get(name).map(|template| match template {
+            Ok(contents) => Ok(RepoTemplate {
+                repo: repo.to_owned(),
+                name: name.to_owned(),
+                version,
+                metadata: contents.metadata.clone(),
+                compose: contents.compose.clone(),
+            }),
+            Err(err) => Err(anyhow!("{err:#}")),
+        }))
+    }
+}
+
+fn cached<'a, 'cache, T>(
+    cache: &'cache mut Cache<'a, T>,
+    rate_limited: &mut bool,
+    repo: &'a str,
+    load: impl FnOnce() -> Result<T>,
+) -> Result<&'cache T> {
+    cache
+        .entry(repo)
+        .or_insert_with(|| {
+            if *rate_limited {
+                return Err(format!(
+                    "cannot read {repo} after reaching GitHub's rate limit"
+                ));
+            }
+            load().map_err(|err| {
+                *rate_limited = err.is::<RateLimited>();
+                format!("{err:#}")
+            })
+        })
+        .as_ref()
+        .map_err(|err| anyhow!("{err}"))
+}
+
+fn download(client: &Client, repo: &str, release: &Release) -> Result<Templates> {
+    let assets = holo_release::assets(release, ARCHIVE)?;
+    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
+    let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
+    holo_release::check_sum(&sums, ARCHIVE, &archive)?;
+    read_archive(&archive)
+}
+
+#[derive(Default)]
+pub(crate) struct Files {
+    pub(crate) compose: Option<Result<String>>,
+    pub(crate) manifest: Option<Result<String>>,
+}
+
+fn read_archive(bytes: &[u8]) -> Result<Templates> {
+    let archive = Limited::new(MultiGzDecoder::new(bytes), INFLATED_LIMIT);
+    let mut tar = tar::Archive::new(archive);
+    let mut folders = BTreeMap::<String, Files>::new();
+    for entry in tar
+        .entries()
+        .context("failed to read the template archive")?
+    {
+        let mut entry = entry.context("failed to read the template archive")?;
+        let path = entry.path_bytes();
+        let Some((name, file)) = template_path(&path) else {
+            continue;
+        };
+        let files = folders.entry(name.to_owned()).or_default();
+        let slot = if file == COMPOSE {
+            &mut files.compose
+        } else {
+            &mut files.manifest
+        };
+        if slot.is_some() {
+            *slot = Some(Err(anyhow!("the archive has more than one `{file}`")));
+        } else {
+            *slot = Some(read_entry(&mut entry, file)?);
+        }
+    }
+    // tar stops at its end marker. Read through the gzip trailer and count
+    // bytes after that marker towards the inflated limit too.
+    io::copy(&mut tar.into_inner(), &mut io::sink())
+        .context("failed to read the template archive")?;
+    Ok(folders
+        .into_iter()
+        .map(|(name, files)| {
+            let template = read_template(&name, files);
+            (name, template)
+        })
+        .collect())
+}
+
+fn template_path(path: &[u8]) -> Option<(&str, &'static str)> {
+    let path = std::str::from_utf8(path).ok()?;
+    let path = path.strip_prefix("./").unwrap_or(path);
+    let (name, file) = path.split_once('/')?;
+    if matches!(name, "" | "." | "..") {
+        return None;
+    }
+    match file {
+        COMPOSE => Some((name, COMPOSE)),
+        MANIFEST => Some((name, MANIFEST)),
+        _ => None,
+    }
+}
+
+/// An archive read error affects the repository. A bad file affects only its
+/// template.
+fn read_entry(entry: &mut tar::Entry<'_, impl io::Read>, file: &str) -> Result<Result<String>> {
+    if !entry.header().entry_type().is_file() {
+        return Ok(Err(anyhow!("`{file}` must be a regular file")));
+    }
+    if entry.size() > TEMPLATE_FILE_LIMIT {
+        return Ok(Err(anyhow!("`{file}` is larger than 256 KiB")));
+    }
+    let mut bytes = Vec::new();
+    entry
+        .read_to_end(&mut bytes)
+        .context("failed to read the template archive")?;
+    Ok(String::from_utf8(bytes).map_err(|_| anyhow!("`{file}` is not UTF-8 text")))
+}
+
+/// Checks the files of the template `name` by every rule that needs no
+/// answers.
+pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
+    ensure!(
+        is_template_name(name) && !name.starts_with('-'),
+        "a template name needs 1 to 32 lowercase letters, digits or '-', and no '-' at the start"
+    );
+    ensure!(
+        Template::from_name(name).is_none(),
+        "built-in template names are reserved"
+    );
+    let compose = files.compose.context("missing compose.yml")??;
+    let manifest = files.manifest.context("missing template.toml")??;
+    ensure!(!compose.trim().is_empty(), "compose.yml is empty");
+    ensure!(
+        !compose.starts_with("# holo-template:"),
+        "compose.yml already has a managed template header"
+    );
+    check_controller(&compose)?;
+    ensure!(
+        !compose.lines().any(|line| line.starts_with("include:")),
+        "compose.yml uses `include`, but a template is one file"
+    );
+    let metadata = Metadata::parse(&manifest)?;
+    render::validate(&compose)?;
+    Ok(Contents { metadata, compose })
+}
+
+pub(crate) fn check_controller(text: &str) -> Result<()> {
+    ensure!(
+        !text.contains("holo.ingress.controller"),
+        "only built-in templates can be ingress controllers (holo.ingress.controller)"
+    );
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct Row {
+    template: String,
+    source: String,
+    version: String,
+    description: String,
+    questions: Questions,
+}
+
+/// List usable names even if a repository fails. An earlier failure blocks
+/// all short names underneath it, just as it blocks lookup.
+pub(crate) fn list(config: &Config, json: bool) -> Result<ExitCode> {
+    let client = Client::new(config, env!("CARGO_PKG_VERSION"))?;
+    let mut repos = Repos::new(config, &client);
+    let mut rows: Vec<_> = Template::ALL
+        .into_iter()
+        .map(|template| Row {
+            template: template.name().to_owned(),
+            source: "built-in".to_owned(),
+            version: template.version().to_string(),
+            description: template.description().to_owned(),
+            questions: Questions::default(),
+        })
+        .collect();
+    let mut seen: BTreeSet<_> = Template::ALL
+        .into_iter()
+        .map(|template| template.name().to_owned())
+        .collect();
+    let mut failed = false;
+    for index in 0..repos.list.len() {
+        let repo = repos.list[index];
+        match repos.read(repo) {
+            Ok((version, templates)) => {
+                add_rows(&mut rows, &mut seen, failed, repo, version, templates);
+            }
+            Err(err) => {
+                error!("cannot list templates from {repo}: {err:#}");
+                failed = true;
+            }
+        }
+    }
+    write_rows(rows, json)?;
+    Ok(if failed {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn add_rows(
+    rows: &mut Vec<Row>,
+    seen: &mut BTreeSet<String>,
+    failed: bool,
+    repo: &str,
+    version: Version,
+    templates: &Templates,
+) {
+    for (name, template) in templates {
+        let first = seen.insert(name.clone());
+        match template {
+            Ok(template) => rows.push(Row {
+                template: if first && !failed {
+                    name.clone()
+                } else {
+                    format!("{repo}/{name}")
+                },
+                source: repo.to_owned(),
+                version: version.to_string(),
+                description: template.metadata.description.clone(),
+                questions: template.metadata.questions.clone(),
+            }),
+            Err(err) => warn!("template {name:?} from {repo} is invalid: {err:#}"),
+        }
+    }
+}
+
+fn write_rows(rows: Vec<Row>, json: bool) -> Result<()> {
+    let mut out = io::stdout().lock();
+    if json {
+        serde_json::to_writer_pretty(&mut out, &rows).context("failed to write JSON to stdout")?;
+        writeln!(out).context("failed to write to stdout")
+    } else {
+        let cells: Vec<_> = rows
+            .into_iter()
+            .map(|row| vec![row.template, row.source, row.description])
+            .collect();
+        holo_log::write_rows(&mut out, &cells).context("failed to write to stdout")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &[u8] = b"description = 'Example app'\n";
+    const BODY: &[u8] = b"services: {}\n";
+
+    fn archive(files: &[(&str, &[u8])], links: &[&str]) -> Vec<u8> {
+        let mut builder = tar::Builder::new(Vec::new());
+        for (path, body) in files {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o644);
+            header.set_entry_type(tar::EntryType::Regular);
+            // Include paths that append_data would reject or normalize.
+            header.as_gnu_mut().unwrap().name[..path.len()].copy_from_slice(path.as_bytes());
+            header.set_cksum();
+            builder.append(&header, *body).unwrap();
+        }
+        for path in links {
+            let mut header = tar::Header::new_gnu();
+            header.set_entry_type(tar::EntryType::Symlink);
+            header.set_size(0);
+            builder.append_link(&mut header, path, "extra").unwrap();
+        }
+        gzip(&builder.into_inner().unwrap())
+    }
+
+    fn gzip(tar: &[u8]) -> Vec<u8> {
+        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gzip.write_all(tar).unwrap();
+        gzip.finish().unwrap()
+    }
+
+    #[test]
+    fn reads_only_the_two_regular_files_under_each_template() {
+        let archive = archive(
+            &[
+                ("./notes/compose.yml", BODY),
+                ("notes/template.toml", VALID),
+                ("README.md", b"foo"),
+                ("notes/README.md", b"foo"),
+                ("../notes/compose.yml", b"foo"),
+                ("notes//compose.yml", b"foo"),
+                ("notes/./compose.yml", b"foo"),
+                ("/notes/template.toml", b"foo"),
+                ("other/nested/template.toml", b"foo"),
+            ],
+            &["notes/extra"],
+        );
+        let templates = read_archive(&archive).unwrap();
+        assert_eq!(templates.keys().collect::<Vec<_>>(), ["notes"]);
+        let notes = templates["notes"].as_ref().unwrap();
+        assert_eq!(notes.metadata.description, "Example app");
+        assert_eq!(notes.compose.as_bytes(), BODY);
+    }
+
+    #[test]
+    fn rejects_duplicate_and_non_regular_template_files() {
+        let archive = archive(
+            &[
+                ("notes/compose.yml", BODY),
+                ("./notes/compose.yml", BODY),
+                ("notes/template.toml", VALID),
+                ("linked/template.toml", VALID),
+            ],
+            &["linked/compose.yml"],
+        );
+        let templates = read_archive(&archive).unwrap();
+        assert_eq!(templates.keys().collect::<Vec<_>>(), ["linked", "notes"]);
+        assert!(
+            templates["notes"]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("more than one `compose.yml`")
+        );
+        assert!(
+            templates["linked"]
+                .as_ref()
+                .unwrap_err()
+                .to_string()
+                .contains("`compose.yml` must be a regular file")
+        );
+    }
+
+    #[test]
+    fn bad_templates_do_not_hide_a_valid_one() {
+        let large = vec![b'x'; usize::try_from(TEMPLATE_FILE_LIMIT).unwrap() + 1];
+        let cases: [(&str, &[u8], &[u8], &str); 12] = [
+            ("large", &large, VALID, "larger than 256 KiB"),
+            ("bad-text", b"\xff", VALID, "compose.yml` is not UTF-8"),
+            (
+                "bad-toml",
+                BODY,
+                b"description = {",
+                "invalid template.toml",
+            ),
+            (
+                "unknown",
+                BODY,
+                b"description = 'Example'\nplatforms = []",
+                "platforms",
+            ),
+            ("caddy", BODY, VALID, "built-in template names are reserved"),
+            (
+                "controller",
+                b"# holo.ingress.controller\nservices: {}\n",
+                VALID,
+                "only built-in templates can be ingress controllers",
+            ),
+            ("Notes", BODY, VALID, "lowercase letters"),
+            ("-notes", BODY, VALID, "no '-' at the start"),
+            (
+                "include",
+                b"include:\n  - other.yml\nservices: {}\n",
+                VALID,
+                "a template is one file",
+            ),
+            ("empty", b"  \n", VALID, "compose.yml is empty"),
+            (
+                "managed",
+                b"# holo-template:\n",
+                VALID,
+                "already has a managed template header",
+            ),
+            (
+                "description",
+                BODY,
+                b"description = \"line\\nline\"",
+                "description must be one line",
+            ),
+        ];
+        let mut files = vec![
+            ("valid/compose.yml".to_owned(), BODY),
+            ("valid/template.toml".to_owned(), VALID),
+            ("missing/compose.yml".to_owned(), BODY),
+        ];
+        for (name, body, metadata, _) in cases {
+            files.push((format!("{name}/compose.yml"), body));
+            files.push((format!("{name}/template.toml"), metadata));
+        }
+        let files: Vec<_> = files
+            .iter()
+            .map(|(path, body)| (path.as_str(), *body))
+            .collect();
+        let templates = read_archive(&archive(&files, &[])).unwrap();
+        assert_eq!(templates.len(), cases.len() + 2);
+        assert_eq!(
+            templates["valid"].as_ref().unwrap().compose.as_bytes(),
+            BODY
+        );
+        assert_eq!(
+            templates["missing"].as_ref().unwrap_err().to_string(),
+            "missing template.toml"
+        );
+        for (name, _, _, reason) in cases {
+            let error = templates[name].as_ref().unwrap_err().to_string();
+            assert!(error.contains(reason), "{name}: {error}");
+        }
+        let unknown = templates["unknown"].as_ref().unwrap_err().to_string();
+        assert!(
+            unknown.contains("a newer holo may know more keys"),
+            "{unknown}"
+        );
+    }
+
+    #[test]
+    fn reads_through_the_gzip_trailer_and_counts_bytes_after_tar() {
+        let mut valid = archive(
+            &[("notes/compose.yml", BODY), ("notes/template.toml", VALID)],
+            &[],
+        );
+        let mut truncated = valid.clone();
+        truncated.truncate(truncated.len() - 8);
+        assert!(read_archive(&truncated).is_err());
+        valid.extend(gzip(&vec![0; usize::try_from(INFLATED_LIMIT).unwrap()]));
+        let error = read_archive(&valid).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("inflates to more than"),
+            "{error:#}"
+        );
+    }
+
+    fn config(tmp: &tempfile::TempDir) -> Config {
+        Config::load_from(tmp.path().join("config.toml"), |key| {
+            (key == "HOLO_TEMPLATE_REPOS").then(|| "Example/First,example/second".to_owned())
+        })
+        .unwrap()
+    }
+
+    fn find(repos: &mut Repos<'_>, selector: &str) -> Result<RepoTemplate> {
+        match Selector::parse(selector)? {
+            Selector::Repository { repo, name } => repos.find(repo, name),
+            Selector::BuiltIn(template) => panic!("{selector} is the built-in {template:?}"),
+        }
+    }
+
+    fn release() -> Release {
+        Release {
+            tag: "v1.4.0".to_owned(),
+            assets: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rejects_an_unlisted_or_malformed_selector_before_loading_a_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(&tmp);
+        let client = Client::new(&config, "test").unwrap();
+        let mut repos = Repos::new(&config, &client);
+        assert_eq!(
+            Selector::parse("caddy").unwrap(),
+            Selector::BuiltIn(Template::Caddy)
+        );
+        let error = find(&mut repos, "example/other/notes")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains(
+                "run `holo config set template_repos Example/First,example/second,example/other`"
+            ),
+            "{error}"
+        );
+        let error = find(&mut repos, "../notes").unwrap_err().to_string();
+        assert!(
+            error.contains("<template> or <owner>/<repo>/<template>"),
+            "{error}"
+        );
+        assert!(repos.releases.is_empty());
+        assert!(repos.archives.is_empty());
+    }
+
+    fn test_repos<'a>(config: &'a Config, client: &'a Client) -> Repos<'a> {
+        let mut repos = Repos::new(config, client);
+        for repo in ["Example/First", "example/second"] {
+            repos.releases.insert(repo, Ok(release()));
+            repos.archives.insert(
+                repo,
+                Ok(read_archive(&archive(
+                    &[("notes/compose.yml", BODY), ("notes/template.toml", VALID)],
+                    &[],
+                ))
+                .unwrap()),
+            );
+        }
+        repos
+    }
+
+    #[test]
+    fn finds_a_template_in_order_or_in_the_named_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(&tmp);
+        let client = Client::new(&config, "test").unwrap();
+        let mut repos = test_repos(&config, &client);
+        for (selector, expected) in [
+            ("notes", "Example/First"),
+            ("EXAMPLE/SECOND/notes", "example/second"),
+        ] {
+            let template = find(&mut repos, selector).unwrap();
+            assert_eq!(template.repo, expected);
+            assert_eq!(template.name, "notes");
+            assert_eq!(template.version.to_string(), "1.4.0");
+            assert_eq!(template.compose.as_bytes(), BODY);
+        }
+    }
+
+    #[test]
+    fn lookup_stops_at_an_invalid_template_or_failed_repository() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = config(&tmp);
+        let client = Client::new(&config, "test").unwrap();
+        let mut repos = test_repos(&config, &client);
+        repos
+            .archives
+            .get_mut("Example/First")
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .insert("notes".to_owned(), Err(anyhow!("missing template.toml")));
+        let error = find(&mut repos, "notes").unwrap_err().to_string();
+        assert!(
+            error.contains("Example/First") && error.contains("missing template.toml"),
+            "{error}"
+        );
+        repos.releases.insert(
+            "Example/First",
+            Err("GitHub answered 404 for Example/First".to_owned()),
+        );
+        let error = format!("{:#}", find(&mut repos, "notes").unwrap_err());
+        assert!(error.contains("404 for Example/First"), "{error}");
+    }
+}

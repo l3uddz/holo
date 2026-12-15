@@ -981,8 +981,8 @@ impl<'a> Deployment<'a> {
             let Ok(Some(found)) = managed::inspect(service.dir()) else {
                 continue;
             };
-            if found.header.template == Template::Caddy.name()
-                && found.header.version < MIN_CADDY_TEMPLATE_VERSION
+            if let Some((Template::Caddy, version)) = found.header.built_in()
+                && version < MIN_CADDY_TEMPLATE_VERSION
             {
                 warn!(
                     "{}/{}: Caddy template version {} is outdated; version {} adds the egress \
@@ -990,7 +990,7 @@ impl<'a> Deployment<'a> {
                      edits to compose.local.yml and run `holo update --force`",
                     self.name,
                     service.name(),
-                    found.header.version,
+                    version,
                     MIN_CADDY_TEMPLATE_VERSION
                 );
             }

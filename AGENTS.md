@@ -24,9 +24,17 @@ Cargo workspace; run commands from the repository root.
   `infra` for the infra templates: where `new` puts them, one per host, and
   the refusal of `up` outside it), `stacks.rs` is
   the `holo stack` registry command (`new` creates a stack in `stacks_dir`), `scaffold.rs` is `holo docker new`, with its built-in templates (`dockflare`, `caddy` and `autoheal`) in `templates/`,
-  `managed.rs` reads and checks the managed files those
-  templates make (the `# holo-template:` header), `upgrade.rs` is the
-  template step of `holo update`,
+  `managed.rs` reads and checks the managed files that
+  templates make (the `# holo-template:` header and the `# holo-answers:`
+  line), `upgrade.rs` is the template step of `holo update`, with
+  `upgrade_repo.rs` for files from repositories,
+  `community.rs` creates and configures services from the templates of the
+  repositories in `template_repos`, `repos.rs` finds and reads their release
+  archives, `questions.rs` checks `template.toml` and collects the answers,
+  `render.rs` fills in the `[[ ]]` and `[% %]` of a template,
+  `template_check.rs` reads a rendered file with Compose for its service names
+  and the access it asks for, `template_folder.rs` is
+  `holo docker templates check`,
   `stack.rs` opens a stack and finds its services, `compose.rs` writes `.compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `project.rs` refuses a Compose project whose containers
   come from another folder, `images.rs` removes the images that `up` replaced,
@@ -50,7 +58,7 @@ Cargo workspace; run commands from the repository root.
   for those three CLI commands and stops their child process groups,
   `git.rs` offers to commit and push repository changes after a successful
   `up` or `down`,
-  `checkout.rs` warns when `new`, `override`, `config`, `up` or `down`
+  `checkout.rs` warns when `new`, `configure`, `override`, `config`, `up` or `down`
   runs in another work tree of a registered stack's repository,
   `files.rs` writes generated files
   atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
@@ -117,9 +125,11 @@ Cargo workspace; run commands from the repository root.
   permissions, `client.rs` sends requests and reads every page of a list,
   `zones.rs` finds the zone, and `dns.rs` lists,
   reads, creates and deletes DNS records.
-- `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
-  releases from the GitHub API and follows redirects itself, `release.rs`
-  parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
+- `crates/holo-release`: reads GitHub releases, follows redirects, parses
+  versions and checks asset checksums, for `holo-update` and for the template
+  repositories of `holo-docker`.
+- `crates/holo-update`: `holo update` and `holo plugin`. `release.rs`
+  extracts the binary from its archive, `install.rs` writes
   files atomically, `plugins.rs` reads the managed plugins directory
   (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
   `update.rs` is `holo update` (holo, then plugins, then templates, with a
@@ -145,7 +155,7 @@ Cargo workspace; run commands from the repository root.
   [Specs](#specs)). `specs/<capability>/spec.md` describes the current
   behaviour of each capability: `cli`, `host-preferences`, `stack-selection`,
   `compose-generation`, `stack-deployment`, `service-management`,
-  `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
+  `community-templates`, `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
   `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`,
   `system-doctor`, `agent-guide` and `agent-guidance-files`.
@@ -202,6 +212,16 @@ not in hard-coded values.
 Every template states in `Template::is_infra` whether it makes a host-wide
 service, which goes to the infra stack once per host. A new template must
 choose, and only a host-wide controller is an infra template.
+
+Only infra is built in. An app is a template in a community repository, not in
+holo. Ingress controllers stay in holo: no template from a repository can have
+the name of a built-in one, go to `infra`, or hold the label
+`holo.ingress.controller`.
+
+The format of a template repository is a public interface: the asset names, the
+keys of `template.toml`, the question types, and the `[[ ]]` and `[% %]`
+syntax. Published templates and the files they made must keep working. A
+template can only change the text of one Compose file. It never runs code.
 
 `holo update` rewrites managed template files on every host. Any change to a
 file in `crates/holo-docker/src/templates/` must raise that template's
@@ -317,6 +337,10 @@ needs no Docker:
   `holo docker up` and `down` against the same kind of fake, and in
   `crates/holo/tests/update.rs`, which run `holo update` and `holo plugin`
   against local servers in place of the GitHub API, in
+  `crates/holo/tests/templates.rs`, which run `holo docker templates`, `new`
+  and `configure`, and `holo update` against the same kind of server
+  (`tests/common/github.rs`) and a fake `docker` that answers
+  `compose config`, in
   `crates/holo/tests/system.rs`, which run `holo system btrfs status`
   against a fake sysfs tree and mount table, and in
   `crates/holo/tests/backup.rs`, which use a fake Docker that runs the
@@ -346,6 +370,9 @@ the ignored tests in `crates/holo/tests/docker_real.rs`, which drive the
 `holo` binary with real Compose and a test registry. They change Docker on
 the host, so each fails at once unless `HOLO_TEST_REAL_DOCKER=1`, which
 only the workflow sets. Never run them on a machine with real containers.
+The exceptions are the two tests named `compose_…`: they run only
+`docker compose config` in a temporary folder, so they need neither the
+variable nor a daemon.
 Every name they make starts with `holo-it-<random>`, and they remove only
 such names.
 

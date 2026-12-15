@@ -77,9 +77,9 @@ pub struct Template {
     /// The template recorded in the header.
     pub name: String,
     /// The version recorded in the header.
-    pub version: u32,
+    pub version: String,
     /// A newer version that can replace this file without force.
-    pub update: Option<u32>,
+    pub update: Option<String>,
     /// Whether the file body differs from its recorded checksum.
     pub edited: bool,
 }
@@ -239,12 +239,12 @@ fn join(services: Vec<Service>, containers: Option<&Services>) -> Vec<ServiceRow
 fn template(service: &Service) -> Option<Template> {
     let file = managed::inspect(service.dir()).ok()??;
     let update = match managed::plan(&file.header, file.edited) {
-        Action::Update { to, .. } => Some(to),
+        Action::Update { to, .. } => Some(to.to_string()),
         _ => None,
     };
     Some(Template {
+        version: file.header.version(),
         name: file.header.template,
-        version: file.header.version,
         update,
         edited: file.edited,
     })
@@ -468,8 +468,14 @@ mod tests {
         let directory = view.rows[0].directory.as_ref().unwrap();
         assert_eq!((directory.enabled, directory.local), (false, true));
         let template = directory.template.as_ref().unwrap();
-        assert_eq!((template.name.as_str(), template.version), ("caddy", older));
-        assert_eq!((template.update, template.edited), (Some(current), false));
+        assert_eq!(
+            (template.name.as_str(), &template.version),
+            ("caddy", &older.to_string())
+        );
+        assert_eq!(
+            (&template.update, template.edited),
+            (&Some(current.to_string()), false)
+        );
         assert_eq!(fs::read_to_string(&compose).unwrap(), managed);
         assert!(!root.join(".compose.auto.yml").exists());
 
@@ -482,7 +488,7 @@ mod tests {
             .template
             .as_ref()
             .unwrap();
-        assert_eq!((template.update, template.edited), (None, true));
+        assert_eq!((&template.update, template.edited), (&None, true));
     }
 
     #[test]

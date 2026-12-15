@@ -161,7 +161,7 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 ### Requirement: Action output
 
-The screen SHALL capture output only for agent, agent init, completions, config, stack, env (list, unset, path), Docker (up, down, config, ls, ps, restart, enable, disable, new), backup (ls, show, rm, verify, schedule show), plugin (ls, add, rm), system (btrfs status, doctor), and update --check. It SHALL show the last 2,000 lines of merged output in order and the final exit or interrupt status, keeping stored `holo env` values and resolved Compose configuration out of the output pane.
+The screen SHALL capture output only for agent, agent init, completions, config, stack, env (list, unset, path), Docker (up, down, config, ls, ps, restart, enable, disable, new --image, templates), backup (ls, show, rm, verify, schedule show), plugin (ls, add, rm), system (btrfs status, doctor), update --check. It SHALL show the last 2,000 lines of merged output in order and the final exit or interrupt status, keeping stored `holo env` values and resolved Compose configuration out of the pane.
 
 #### Scenario: Output from a new action
 
@@ -178,7 +178,7 @@ The screen SHALL capture output only for agent, agent init, completions, config,
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `completions`, `docker ps`, or `docker restart` from the command palette
+- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `completions`, `docker ps`, `docker templates check`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
 - **AND** no stored `holo env` value appears in the output
 
@@ -257,7 +257,7 @@ The screen SHALL open a command palette with `:` while idle. It SHALL list every
 
 ### Requirement: Argument forms
 
-The screen SHALL show a command's usage, editable fields, focused help, and a preview. It SHALL omit hidden arguments, help and version actions, the env set value, and override edit arguments. The usage line SHALL leave out the arguments that the form omits. The `docker override` form SHALL describe itself as `Edit compose.local.yml in your editor, then validate the stack`.
+The screen SHALL show a command's usage, editable fields, focused help, and a preview. It SHALL omit hidden arguments, help and version actions, the env set value, `--set`, and override edit arguments. The usage line SHALL leave out the arguments that the form omits. The `docker override` form SHALL describe itself as `Edit compose.local.yml in your editor, then validate the stack`.
 
 #### Scenario: Edit arguments
 
@@ -282,6 +282,11 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 
 - **WHEN** the user opens the `env set` form
 - **THEN** the usage line names `<NAME>` and does not name `VALUE`
+
+#### Scenario: Answers stay out of the form
+
+- **WHEN** the user opens the form of `docker new` or `docker configure`
+- **THEN** the form has no field for `--set`, and the questions appear in the terminal
 
 ### Requirement: Commands in the terminal
 
@@ -592,3 +597,13 @@ In the backups view, `c` SHALL run `holo backup create` and `u` SHALL run `holo 
 - **GIVEN** an uploaded remote run and `<run>.partial` in `backup_dir`, left by an interrupted download
 - **WHEN** the user selects the remote run and presses `d`
 - **THEN** the footer says `An unfinished copy is in backup_dir. Remove it first.`, and no command runs
+
+### Requirement: Template questions from the screen
+
+The screen SHALL run `docker new` with `--template`, and `docker configure`, with direct terminal access, so holo can ask the questions of a template.
+
+#### Scenario: New service from a template
+
+- **WHEN** the user runs `docker new` from the command palette with `media/plex` and the template `plex`
+- **THEN** the command runs in the terminal and asks the questions
+- **AND** the screen waits for Enter before it returns and refreshes

@@ -11,12 +11,12 @@ use holo_agent::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_config::{BackupLock, Config};
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
+use holo_release::{Client, RateLimited, Release, SUMS_LIMIT, Version};
 use tracing::{debug, error, warn};
 
-use crate::github::{Client, RateLimited};
 use crate::install::{self, EXECUTABLE, Exe, FileId};
 use crate::plugins::{self, Installed, State};
-use crate::release::{self, ARCHIVE_LIMIT, Release, SUMS_LIMIT, Version};
+use crate::release::{self, ARCHIVE_LIMIT};
 
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
@@ -73,7 +73,7 @@ pub(crate) fn run(config: &Config, version: &str, check: bool, force: bool) -> R
     let client = Client::new(config, version)?;
     let mut rows = vec![holo_step(&client, installed, check)?];
     let plugins_failed = update_plugins(&client, check, &mut rows)?;
-    let templates = update_templates(config, check, force);
+    let templates = update_templates(config, &client, check, force);
     let guidance = guidance::refresh(config, check);
     let failed = plugins_failed || templates.failed || guidance.failed;
     if check {
@@ -188,12 +188,15 @@ fn update_plugins(client: &Client, check: bool, rows: &mut Vec<Vec<String>>) -> 
 fn template_rows(report: &TemplateReport) -> impl Iterator<Item = Vec<String>> + '_ {
     report.services.iter().map(|service| {
         let id = service.id.clone();
-        let status = match service.status {
+        let status = match &service.status {
             TemplateStatus::UpToDate => "up to date".to_owned(),
             TemplateStatus::Update(to) => format!("-> {to}"),
             TemplateStatus::Updated => "updated".to_owned(),
             TemplateStatus::Edited => "edited".to_owned(),
             TemplateStatus::Unknown => "unknown template".to_owned(),
+            TemplateStatus::NotListed => "repository not listed".to_owned(),
+            TemplateStatus::InvalidTag(tag) => format!("invalid tag {tag}"),
+            TemplateStatus::NeedsAnswers => "needs answers".to_owned(),
             TemplateStatus::Failed => return vec![id, "failed".to_owned()],
         };
         match &service.current {
@@ -324,10 +327,10 @@ pub(crate) fn fetch(
     release: &Release,
     binary: &str,
 ) -> Result<Vec<u8>> {
-    let assets = release::assets(release, binary)?;
+    let assets = holo_release::assets(release, &release::archive_name(binary))?;
     let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
     let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    release::check_sum(&sums, &assets.archive.name, &archive)?;
+    holo_release::check_sum(&sums, &assets.archive.name, &archive)?;
     release::extract(&archive, binary)
 }
 
