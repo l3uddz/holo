@@ -2,9 +2,9 @@
 
 ## 1. Share the release code (`refactor(update): move the release client to its own crate`)
 
-- [ ] 1.1 Create `crates/holo-release` with `github.rs` and the general parts of `release.rs` (version, release and assets, checksum, size-limited reader, which gets its limit as a field), with their tests. Keep the binary-specific parts in `holo-update`. No behaviour changes: `crates/holo/tests/update.rs` passes unchanged.
-- [ ] 1.2 Move the `owner/name` check from `plugins.rs` to `holo-config`, and use it in `holo plugin add` and in the reader of `release.toml`.
-- [ ] 1.3 Add the crate to the layout in `AGENTS.md`.
+- [x] 1.1 Create `crates/holo-release` with `github.rs` and the general parts of `release.rs` (version, release and assets, checksum, size-limited reader, which gets its limit as a field), with their tests. Keep the binary-specific parts in `holo-update`. No behaviour changes: `crates/holo/tests/update.rs` passes unchanged.
+- [x] 1.2 Move the `owner/name` check from `plugins.rs` to `holo-config`, and use it in `holo plugin add` and in the reader of `release.toml`.
+- [x] 1.3 Add the crate to the layout in `AGENTS.md`.
 
 ## 2. Add the preference (`feat(config): add template_repos`)
 

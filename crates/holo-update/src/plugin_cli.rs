@@ -8,14 +8,14 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config};
 use holo_log::{done, note};
+use holo_release::{Client, Version};
 use rustix::fs::{CWD, RenameFlags, renameat_with};
 use rustix::io::Errno;
 use serde::Serialize;
 
-use crate::github::Client;
 use crate::install::{self, EXECUTABLE, RECORD};
 use crate::plugins::{self, Installed, State};
-use crate::release::{self, Version};
+use crate::release;
 use crate::update;
 
 /// Installs the latest release of `holo-<name>` from `repo`.
@@ -28,7 +28,7 @@ pub(crate) fn add(
 ) -> Result<()> {
     release::check_target()?;
     check_name(name, builtins)?;
-    plugins::check_repo(repo)?;
+    holo_config::check_repository(repo)?;
     let dir = plugins::require_dir()?;
     let _lock = BackupLock::take(config.path())?;
     let target = dir.join(name);

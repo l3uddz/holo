@@ -11,12 +11,12 @@ use holo_agent::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_config::{BackupLock, Config};
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
+use holo_release::{Client, RateLimited, Release, SUMS_LIMIT, Version};
 use tracing::{debug, error, warn};
 
-use crate::github::{Client, RateLimited};
 use crate::install::{self, EXECUTABLE, Exe, FileId};
 use crate::plugins::{self, Installed, State};
-use crate::release::{self, ARCHIVE_LIMIT, Release, SUMS_LIMIT, Version};
+use crate::release::{self, ARCHIVE_LIMIT};
 
 /// The repository of holo itself.
 const HOLO_REPO: &str = "l3uddz/holo";
@@ -324,10 +324,10 @@ pub(crate) fn fetch(
     release: &Release,
     binary: &str,
 ) -> Result<Vec<u8>> {
-    let assets = release::assets(release, binary)?;
+    let assets = holo_release::assets(release, &release::archive_name(binary))?;
     let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
     let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    release::check_sum(&sums, &assets.archive.name, &archive)?;
+    holo_release::check_sum(&sums, &assets.archive.name, &archive)?;
     release::extract(&archive, binary)
 }
 

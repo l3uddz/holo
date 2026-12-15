@@ -117,9 +117,10 @@ Cargo workspace; run commands from the repository root.
   permissions, `client.rs` sends requests and reads every page of a list,
   `zones.rs` finds the zone, and `dns.rs` lists,
   reads, creates and deletes DNS records.
-- `crates/holo-update`: `holo update` and `holo plugin`. `github.rs` reads
-  releases from the GitHub API and follows redirects itself, `release.rs`
-  parses tags and checks `SHA256SUMS` and the archive, `install.rs` writes
+- `crates/holo-release`: reads GitHub releases, follows redirects, parses
+  versions and checks asset checksums.
+- `crates/holo-update`: `holo update` and `holo plugin`. `release.rs`
+  extracts the binary from its archive, `install.rs` writes
   files atomically, `plugins.rs` reads the managed plugins directory
   (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
   `update.rs` is `holo update` (holo, then plugins, then templates, with a

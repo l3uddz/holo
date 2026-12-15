@@ -7,7 +7,6 @@
 //! the old one, so a binary is never partly written. `holo update` then
 //! rewrites the managed template files of the registered stacks.
 
-mod github;
 mod install;
 mod plugin_cli;
 mod plugins;

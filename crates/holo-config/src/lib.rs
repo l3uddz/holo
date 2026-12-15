@@ -21,7 +21,7 @@ mod save;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use tracing::debug;
 
 pub use crate::cli::{
@@ -47,6 +47,27 @@ pub fn is_variable_name(name: &str) -> bool {
 #[must_use]
 pub fn is_stack_name(name: &str) -> bool {
     key::is_simple_name(name)
+}
+
+/// Checks a GitHub repository as `owner/name`.
+///
+/// # Errors
+///
+/// Returns an error if the repository name has another form.
+pub fn check_repository(repo: &str) -> Result<()> {
+    let part = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    let valid = repo
+        .split_once('/')
+        .is_some_and(|(owner, name)| part(owner) && part(name));
+    ensure!(valid, "repository `{repo}` must be `owner/name`");
+    Ok(())
 }
 
 /// Where a key's effective value comes from.
@@ -424,6 +445,18 @@ fn home_default(home: Option<&str>, key: Key, folder: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn checks_repositories() {
+        for repo in ["example/holo-backup", "a.b/c_d", "l3uddz/holo"] {
+            check_repository(repo).unwrap();
+        }
+        for repo in [
+            "example", "a/b/c", "../x", "./x", "a b/c", "/x", "x/", "a/..",
+        ] {
+            assert!(check_repository(repo).is_err(), "{repo}");
+        }
+    }
+
     use super::*;
     use std::fs;
     use tempfile::TempDir;

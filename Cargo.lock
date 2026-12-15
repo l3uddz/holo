@@ -737,6 +737,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-release"
+version = "0.24.1"
+dependencies = [
+ "anyhow",
+ "holo-config",
+ "holo-http",
+ "serde_json",
+ "sha2",
+ "tracing",
+ "ureq",
+]
+
+[[package]]
 name = "holo-sys"
 version = "0.24.1"
 dependencies = [
@@ -790,18 +803,16 @@ dependencies = [
  "holo-agent",
  "holo-config",
  "holo-docker",
- "holo-http",
  "holo-log",
+ "holo-release",
  "holo-sys",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "tar",
  "tempfile",
  "toml",
  "tracing",
- "ureq",
 ]
 
 [[package]]

@@ -15,9 +15,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
+use holo_release::Version;
 
 use crate::install::{self, FileId};
-use crate::release::Version;
 
 /// The record of an installed plugin.
 pub(crate) const RECORD: &str = "release.toml";
@@ -58,23 +58,6 @@ pub fn is_plugin_name(name: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-/// Checks a repository as `owner/name`.
-pub(crate) fn check_repo(repo: &str) -> Result<()> {
-    let part = |part: &str| {
-        !part.is_empty()
-            && part != "."
-            && part != ".."
-            && part
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-    };
-    let valid = repo
-        .split_once('/')
-        .is_some_and(|(owner, name)| part(owner) && part(name));
-    ensure!(valid, "repository `{repo}` must be `owner/name`");
-    Ok(())
-}
-
 /// Where an installed plugin came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Installed {
@@ -101,7 +84,7 @@ impl Installed {
                 .with_context(|| format!("`{key}` is missing or not a string"))
         };
         let repo = field("repo")?;
-        check_repo(repo)?;
+        holo_config::check_repository(repo)?;
         let version = field("version")?;
         let version =
             Version::parse(version).with_context(|| format!("invalid version `{version}`"))?;
@@ -287,18 +270,6 @@ pub(crate) mod tests {
         }
         for name in ["", "-x", "../x", "a/b", "a b", "a.b", "é", ".hidden"] {
             assert!(!is_plugin_name(name), "{name}");
-        }
-    }
-
-    #[test]
-    fn checks_repositories() {
-        for repo in ["example/holo-backup", "a.b/c_d", "l3uddz/holo"] {
-            check_repo(repo).unwrap();
-        }
-        for repo in [
-            "example", "a/b/c", "../x", "./x", "a b/c", "/x", "x/", "a/..",
-        ] {
-            assert!(check_repo(repo).is_err(), "{repo}");
         }
     }
 

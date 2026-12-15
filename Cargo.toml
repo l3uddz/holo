@@ -24,6 +24,7 @@ holo-config = { path = "crates/holo-config", version = "0.24.1" }
 holo-docker = { path = "crates/holo-docker", version = "0.24.1" }
 holo-http = { path = "crates/holo-http", version = "0.24.1" }
 holo-log = { path = "crates/holo-log", version = "0.24.1" }
+holo-release = { path = "crates/holo-release", version = "0.24.1" }
 holo-sys = { path = "crates/holo-sys", version = "0.24.1" }
 holo-system = { path = "crates/holo-system", version = "0.24.1" }
 holo-tui = { path = "crates/holo-tui", version = "0.24.1" }

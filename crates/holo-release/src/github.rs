@@ -42,7 +42,7 @@ const JSON_LIMIT: u64 = 1024 * 1024;
 
 /// GitHub's rate limit stopped a request, so later requests would fail too.
 #[derive(Debug)]
-pub(crate) struct RateLimited(String);
+pub struct RateLimited(String);
 
 impl fmt::Display for RateLimited {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -77,7 +77,7 @@ enum Hop {
 }
 
 /// A client for one command.
-pub(crate) struct Client {
+pub struct Client {
     agent: Agent,
     base: String,
     api: Origin,
@@ -87,7 +87,11 @@ pub(crate) struct Client {
 
 impl Client {
     /// A client with the token from the environment or `holo env`.
-    pub(crate) fn new(config: &Config, version: &str) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the API address or the HTTP client is invalid.
+    pub fn new(config: &Config, version: &str) -> Result<Self> {
         let base = api_base(|name| std::env::var(name).ok())?;
         let api = Origin::of(&parse(&base)?).context("invalid API address")?;
         let token = token(|name| std::env::var(name).ok(), config);
@@ -110,7 +114,11 @@ impl Client {
     }
 
     /// The latest release of `repo`, as `owner/name`.
-    pub(crate) fn latest(&self, repo: &str) -> Result<Release> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the release request fails or the response is invalid.
+    pub fn latest(&self, repo: &str) -> Result<Release> {
         debug!("reading the latest release of {repo}");
         let url = format!("{}/repos/{repo}/releases/latest", self.base);
         let json = self.get(&url, Accept::Json, JSON_LIMIT, repo, "the latest release")?;
@@ -118,7 +126,11 @@ impl Client {
     }
 
     /// The contents of `asset`, at most `limit` bytes.
-    pub(crate) fn download(&self, repo: &str, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the asset cannot be downloaded within the limit.
+    pub fn download(&self, repo: &str, asset: &Asset, limit: u64) -> Result<Vec<u8>> {
         debug!("downloading `{}` from {repo}", asset.name);
         let what = format!("`{}`", asset.name);
         self.get(&asset.url, Accept::Binary, limit, repo, &what)
