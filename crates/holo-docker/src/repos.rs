@@ -111,7 +111,7 @@ impl<'a> Repos<'a> {
             .find(|listed| listed.eq_ignore_ascii_case(repo))
             .with_context(|| {
                 format!(
-                    "repository {repo} is not in template_repos; if you trust it, run \\
+                    "repository {repo} is not in template_repos; if you trust it, run \
                      `holo config set template_repos {},{repo}`",
                     self.list.join(",")
                 )
@@ -581,7 +581,7 @@ mod tests {
         let error = repos.find("example/other/notes").unwrap_err().to_string();
         assert!(
             error.contains(
-                "holo config set template_repos Example/First,example/second,example/other"
+                "run `holo config set template_repos Example/First,example/second,example/other`"
             ),
             "{error}"
         );

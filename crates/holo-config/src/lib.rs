@@ -457,6 +457,10 @@ fn home_default(home: Option<&str>, key: Key, folder: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
     #[test]
     fn checks_repositories() {
         for repo in ["example/holo-backup", "a.b/c_d", "l3uddz/holo"] {
@@ -468,10 +472,6 @@ mod tests {
             assert!(check_repository(repo).is_err(), "{repo}");
         }
     }
-
-    use super::*;
-    use std::fs;
-    use tempfile::TempDir;
 
     fn no_env(_: &str) -> Option<String> {
         None
@@ -605,10 +605,7 @@ mod tests {
             ["l3uddz/holo-templates"]
         );
 
-        let (_tmp, path) = config_file(
-            "template_repos = \"first/templates,Second/Templates\"
-",
-        );
+        let (_tmp, path) = config_file("template_repos = \"first/templates,Second/Templates\"\n");
         let from_file = Config::load_from(path.clone(), no_env).unwrap();
         assert_eq!(
             from_file.template_repos().collect::<Vec<_>>(),

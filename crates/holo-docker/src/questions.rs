@@ -274,10 +274,7 @@ impl Question {
         for choice in choices {
             check_text(&choice.value, 1).context("invalid choice value")?;
             if let Some(label) = &choice.label {
-                ensure!(
-                    label.chars().count() <= 100,
-                    "a choice label can have at most 100 characters"
-                );
+                check_line(label, 0, 100, "a choice label")?;
             }
         }
         Ok(())
@@ -369,7 +366,7 @@ impl Question {
 
     fn parse_answer(&self, text: &str, interactive: bool) -> Result<Answer> {
         let answer = match self.kind {
-            Kind::YesNo => match text {
+            Kind::YesNo => match text.to_ascii_lowercase().as_str() {
                 "yes" | "true" => Answer::Bool(true),
                 "no" | "false" => Answer::Bool(false),
                 "y" if interactive => Answer::Bool(true),
@@ -578,14 +575,15 @@ impl Prompts<'_> {
     fn show(&mut self, question: &Question, default: Option<&Answer>) -> Result<()> {
         writeln!(self.output, "{}", question.ask)?;
         for (index, choice) in question.choices.iter().flatten().enumerate() {
-            writeln!(
-                self.output,
-                "  {}. {}",
-                index + 1,
-                choice.label.as_deref().unwrap_or(&choice.value)
-            )?;
+            write!(self.output, "  {}. {}", index + 1, choice.value)?;
+            if let Some(label) = &choice.label {
+                write!(self.output, " ({label})")?;
+            }
+            writeln!(self.output)?;
         }
         match (default, &question.example, question.kind) {
+            (Some(Answer::Bool(true)), _, _) => write!(self.output, "[Y/n] ")?,
+            (Some(Answer::Bool(false)), _, _) => write!(self.output, "[y/N] ")?,
             (Some(default), _, _) => write!(self.output, "[{default}] ")?,
             (None, Some(example), _) => write!(self.output, "(for example {example}) ")?,
             (None, None, Kind::YesNo) => write!(self.output, "[y/n] ")?,
@@ -843,7 +841,7 @@ secret = true
             r#"{"access":"2","gpu":false}"#
         );
         assert!(
-            output.contains("1. Local\n  2. Through Caddy\n  3. Isolated"),
+            output.contains("1. 1 (Local)\n  2. caddy (Through Caddy)\n  3. 2 (Isolated)"),
             "{output}"
         );
         assert!(
@@ -856,9 +854,9 @@ secret = true
             serde_json::to_string(&result.unwrap().answers).unwrap(),
             r#"{"access":"1","gpu":false}"#
         );
-        assert!(output.contains("[false]"), "{output}");
+        assert!(output.contains("[y/N]"), "{output}");
 
-        let (result, _) = ask_test(&questions, &[], &BTreeMap::new(), true, "3\ny\n");
+        let (result, _) = ask_test(&questions, &[], &BTreeMap::new(), true, "3\nY\n");
         assert_eq!(
             serde_json::to_string(&result.unwrap().answers).unwrap(),
             r#"{"access":"2","gpu":true}"#

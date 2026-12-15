@@ -67,7 +67,7 @@ pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<Stri
 }
 
 /// Give each accepted tag its own line without whitespace after the closing
-/// delimiter. the engine's `trim_blocks` option consumes the newline only at that spot.
+/// delimiter. The engine's `trim_blocks` option consumes the newline only at that spot.
 fn checked_source(source: &str) -> Result<String> {
     let mut cleaned = String::with_capacity(source.len());
     let mut raw = false;
