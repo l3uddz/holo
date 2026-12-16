@@ -85,7 +85,7 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
         return Ok(());
     }
     let sources = bind_sources(service, data)?;
-    let (mut supported, unsupported): (Vec<_>, Vec<_>) = apps
+    let (supported, unsupported): (Vec<_>, Vec<_>) = apps
         .iter_mut()
         .filter(|app| sources.iter().any(|source| source.starts_with(&app.source)))
         .partition(|app| name_error(&app.name).is_none());
@@ -98,11 +98,23 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
         }
         return Ok(());
     }
-    let [app] = supported.as_mut_slice() else {
-        anyhow::bail!(
-            "backup labels of Compose service `{}` must bind exactly one app folder",
+    anyhow::ensure!(
+        !supported.is_empty(),
+        "backup labels of Compose service `{}` must bind an app folder",
+        service.name
+    );
+    // An app can also read the folder of another one, such as its downloads.
+    let own = match supported.len() {
+        1 => Some(0),
+        _ => supported.iter().position(|app| app.name == service.name),
+    };
+    let Some(app) = own.and_then(|own| supported.into_iter().nth(own)) else {
+        warn!(
+            "ignoring backup labels of Compose service `{}`: it binds more than one app folder, \
+             and none has its name; use backup.toml",
             service.name
         );
+        return Ok(());
     };
     app.rules.skip |= skip.is_some_and(|value| value == "true");
     if let Some(exclude) = exclude {

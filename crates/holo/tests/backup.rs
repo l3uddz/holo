@@ -1382,7 +1382,7 @@ fn an_unattributable_label_names_the_compose_service() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(
-            "Compose service `web` must bind exactly one app folder",
+            "Compose service `web` must bind an app folder",
         ));
     assert!(!fx.path("backups").exists());
 }
