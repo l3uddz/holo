@@ -209,7 +209,9 @@ fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<(&'a str, bool)> {
     let options = text(driver, "o");
     let has = |wanted: &[&str]| options.split(',').any(|o| wanted.contains(&o));
     let variable = options.contains('$');
-    let read_only = has(&["ro"]) && !has(&["rw"]) && !variable;
+    // Docker uses the last one.
+    let mode = options.rsplit(',').find(|o| matches!(*o, "ro" | "rw"));
+    let read_only = mode == Some("ro") && !variable;
     (has(&["bind", "rbind"]) || variable).then(|| (text(driver, "device"), read_only))
 }
 
@@ -409,6 +411,7 @@ mod tests {
             ("bind,ro", " (read-only)"),
             ("ro,${O:-bind,rw}", ""),
             ("ro,bind,rw", ""),
+            ("rw,bind,ro", " (read-only)"),
         ] {
             let file = ComposeFile(serde_json::json!({
                 "services": {"notes": {"user": "1", "volumes": [
