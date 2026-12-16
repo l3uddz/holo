@@ -202,13 +202,15 @@ fn source(device: &Value) -> String {
 
 /// The host path that a named volume binds with the options of its driver,
 /// and whether those options make it read-only. A variable in the options
-/// counts as a bind, because its value can be `bind`.
+/// counts as a bind and never as read-only, because its value can be `bind`
+/// or `rw`.
 fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<(&'a str, bool)> {
     let driver = volumes.get(name)?.get("driver_opts")?;
     let options = text(driver, "o");
     let has = |wanted: &[&str]| options.split(',').any(|o| wanted.contains(&o));
-    (has(&["bind", "rbind"]) || options.contains('$'))
-        .then(|| (text(driver, "device"), has(&["ro"])))
+    let variable = options.contains('$');
+    let read_only = has(&["ro"]) && !has(&["rw"]) && !variable;
+    (has(&["bind", "rbind"]) || variable).then(|| (text(driver, "device"), read_only))
 }
 
 /// Whether `source` always names something below the data folder. A variable
@@ -398,6 +400,23 @@ mod tests {
                 "notes: uses the host's process list (PID namespace) when ho${P:-st} is host",
             ]
         );
+    }
+
+    /// Docker uses the last of `ro` and `rw`, and a variable can hold `rw`.
+    #[test]
+    fn a_volume_is_read_only_only_when_its_options_always_say_so() {
+        for (options, mode) in [
+            ("bind,ro", " (read-only)"),
+            ("ro,${O:-bind,rw}", ""),
+            ("ro,bind,rw", ""),
+        ] {
+            let file = ComposeFile(serde_json::json!({
+                "services": {"notes": {"user": "1", "volumes": [
+                    {"source": "etc", "target": "/etc", "type": "volume"}]}},
+                "volumes": {"etc": {"driver_opts": {"o": options, "device": "/etc"}}},
+            }));
+            assert_eq!(file.access(), [format!("notes: mounts /etc{mode}")]);
+        }
     }
 
     #[test]
