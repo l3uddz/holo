@@ -486,6 +486,16 @@ After it creates a service from a repository template, holo SHALL log one note t
 - **WHEN** the user creates a service from it
 - **THEN** stderr lists the three mounts as the file writes them
 
+### Requirement: Access behind a variable
+
+The list SHALL include what another variable in the file can cause: a mount below `${HOLO_DATA_DIR}/` with a variable in the rest of its path, a named volume with a variable in its options, and a network, PID or IPC setting that a variable can make `host`. It SHALL also include a mount of the whole data folder.
+
+#### Scenario: Socket and host network
+
+- **GIVEN** a template that mounts `${HOLO_DATA_DIR}/${SUB:-..}/var/run/docker.sock` and sets `network_mode: "${NET:-host}"`
+- **WHEN** the user creates a service from it
+- **THEN** stderr says that the service gets the Docker socket, and that it uses the host's network when `${NET:-host}` is `host`
+
 ### Requirement: List templates
 
 `holo docker templates` SHALL print one line for each template on stdout, in aligned columns: the value for `--template`, the source and the description. The built-in templates SHALL come first, with the source `built-in`, then the templates of each repository in list order, and by name within one.
