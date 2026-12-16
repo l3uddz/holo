@@ -8,9 +8,10 @@
 //! the template and version, and `holo update` rewrites it.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Result, anyhow, ensure};
 
 use crate::compose::yaml_string;
 use crate::files;
@@ -216,9 +217,13 @@ pub(crate) fn check_free(stack: &Stack, name: &str) -> Result<()> {
 /// Creates `<name>/compose.yml` in `stack` with `contents` and returns its
 /// path.
 pub(crate) fn write(stack: &Stack, name: &str, contents: &str) -> Result<PathBuf> {
-    check_free(stack, name)?;
     let dir = stack.root().join(name);
-    fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    // Another holo can create the folder at the same time, so this step also
+    // checks that the name is free.
+    fs::create_dir(&dir).map_err(|err| match err.kind() {
+        ErrorKind::AlreadyExists => anyhow!("{} already exists", dir.display()),
+        _ => anyhow!(err).context(format!("failed to create {}", dir.display())),
+    })?;
     let path = dir.join(SERVICE_FILE);
     files::write_durable(&path, contents)?;
     Ok(path)
@@ -380,6 +385,30 @@ mod tests {
         create(&stack, "redis", image("redis:7", None)).unwrap();
         let err = create(&stack, "redis", image("redis:8", None)).unwrap_err();
         assert!(err.to_string().contains("already exists"), "{err}");
+    }
+
+    #[test]
+    fn only_one_of_several_writers_creates_a_service() {
+        let (_tmp, stack) = empty_stack();
+        for round in 0..50 {
+            let name = format!("web-{round}");
+            let start = std::sync::Barrier::new(4);
+            let created = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..4)
+                    .map(|_| {
+                        scope.spawn(|| {
+                            start.wait();
+                            write(&stack, &name, "services: {}\n").is_ok()
+                        })
+                    })
+                    .collect();
+                writers
+                    .into_iter()
+                    .map(|writer| usize::from(writer.join().unwrap()))
+                    .sum::<usize>()
+            });
+            assert_eq!(created, 1, "{name}");
+        }
     }
 
     #[test]
