@@ -12,13 +12,15 @@ use crate::repos::check_controller;
 
 const RENDER_LIMIT: u64 = holo_sys::dir::FILE_LIMIT;
 const FUEL: u64 = 1_000_000;
+const NAME_START: &str = "[[";
+const NAME_END: &str = "]]";
 const BLOCK_START: &str = "[%";
 const BLOCK_END: &str = "%]";
 const TAGS: &str = "if, elif, else, endif, raw and endraw";
 
 fn environment<'a>() -> Result<Environment<'a>> {
     let syntax = SyntaxConfig::builder()
-        .variable_delimiters("[[", "]]")
+        .variable_delimiters(NAME_START, NAME_END)
         .block_delimiters(BLOCK_START, BLOCK_END)
         .comment_delimiters("[%#", "#%]")
         .build()?;
@@ -95,7 +97,7 @@ fn checked_source(source: &str) -> Result<String> {
         let marker = if raw {
             end_raw(line, tail)
         } else {
-            line.find(BLOCK_START)
+            find_tag(line, line_index + 1)?
         };
         if let Some(marker) = marker {
             raw = check_tag(line, marker, line_index + 1)? == "raw";
@@ -107,6 +109,39 @@ fn checked_source(source: &str) -> Result<String> {
         }
     }
     Ok(cleaned)
+}
+
+/// Find the first tag of `line` outside a raw block. Each placeholder before
+/// it can only hold one name: the engine would read a string or a bracket in
+/// one past the end of the line, and the tags there would pass unchecked.
+fn find_tag(line: &str, number: usize) -> Result<Option<usize>> {
+    let mut rest = line;
+    loop {
+        let tag = rest.find(BLOCK_START);
+        let placeholder = rest
+            .find(NAME_START)
+            .filter(|&start| tag.is_none_or(|tag| start < tag));
+        let Some(start) = placeholder else {
+            return Ok(tag.map(|tag| line.len() - rest.len() + tag));
+        };
+        rest = after_name(&rest[start + NAME_START.len()..]).with_context(|| {
+            format!(
+                "line {number}: `[[ ]]` must hold one name, on one line; put other text with \
+                 `[[` between `[% raw %]` and `[% endraw %]`"
+            )
+        })?;
+    }
+}
+
+/// The text after a placeholder, when `text` starts with its name.
+fn after_name(text: &str) -> Option<&str> {
+    let (name, rest) = text.split_once(NAME_END)?;
+    let name = name.trim_ascii();
+    let is_name = name.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+        && name
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_');
+    is_name.then_some(rest)
 }
 
 /// Recognize a closing tag even if it uses a whitespace modifier or wraps
@@ -397,6 +432,32 @@ default = "example"
                 error.contains("cannot use whitespace modifiers"),
                 "{source}: {error}"
             );
+        }
+    }
+
+    /// The engine reads a string across lines, so a `[% raw %]` in one would
+    /// hide the tags after it from the check.
+    #[test]
+    fn a_placeholder_cannot_hide_a_tag() {
+        let hidden = "[% raw %]\n\" ]]\n[% set x = 1 %]\n[[ \"\n[% endraw %]\n\" ]]\n";
+        for open in ["a: [[ \"\n", "a: [[ [[0]] ~ \"\n"] {
+            let error = validate(&format!("{open}{hidden}"))
+                .unwrap_err()
+                .to_string();
+            assert!(error.starts_with("line 1: `[[ ]]`"), "{error}");
+        }
+    }
+
+    #[test]
+    fn a_placeholder_holds_one_name() {
+        let source = "a: [[name]]-[[ name ]]\n[% if '[[' == '[[' %]\nb\n[% endif %]\n";
+        assert_eq!(
+            render(source, "app", &Answers::default()).unwrap(),
+            "a: app-app\nb\n"
+        );
+        for source in ["[[ ]]", "[[ name", "[[\nname ]]", "[[ 'a' ]]", "[[ 1 ]]"] {
+            let error = validate(source).unwrap_err().to_string();
+            assert!(error.starts_with("line 1: `[[ ]]`"), "{source}: {error}");
         }
     }
 

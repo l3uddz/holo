@@ -792,6 +792,27 @@ fn a_rejected_answer_creates_nothing_and_is_not_repeated() {
 }
 
 #[test]
+fn an_answer_after_a_space_is_not_repeated() {
+    let fx = with_plex();
+    for command in [&NEW_PLEX[..], &CONFIGURE[..]] {
+        for set in [
+            &["--set", "hostname", "s3cret"][..],
+            &["--set=hostname", "s3cret"],
+            &["--set", "hostname", "--help=s3cret"],
+        ] {
+            fx.holo()
+                .args(command)
+                .args(set)
+                .arg("-vv")
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("--set <question>=<answer>"))
+                .stderr(predicate::str::contains("s3cret").not());
+        }
+    }
+}
+
+#[test]
 fn set_needs_a_template_with_questions() {
     let fx = Fixture::new();
     let stderr = fx.fails(&[
@@ -1208,6 +1229,29 @@ fn configure_refuses_a_service_whose_name_another_file_defines() {
     let stderr = fx.fails(&["docker", "configure", "media/wiki-db", "--set", "gpu=true"]);
     assert_has(&stderr, &["service name wiki-db is taken"]);
     assert_eq!(fx.compose("media/wiki-db"), before);
+}
+
+#[test]
+fn configure_refuses_a_renamed_service_whose_name_another_folder_has() {
+    let fx = with_plex();
+    fs::rename(
+        fx.path("stacks/media/plex"),
+        fx.path("stacks/media/plex-old"),
+    )
+    .unwrap();
+    let configure = ["docker", "configure", "media/plex-old"];
+    let again = with(&configure, &["--set", "image=latest"]);
+    fx.sandbox.write(
+        "stacks/media/plex/compose.yml",
+        "services:\n  plex:\n    image: other\n",
+    );
+    let before = fx.compose("media/plex-old");
+    let stderr = fx.fails(&again);
+    assert_has(&stderr, &["service name plex is taken in the stack media"]);
+    assert_eq!(fx.compose("media/plex-old"), before);
+    fs::remove_dir_all(fx.path("stacks/media/plex")).unwrap();
+    fx.ok(&again);
+    assert_has(&fx.compose("media/plex-old"), &["pms-docker:latest"]);
 }
 
 #[test]

@@ -236,7 +236,7 @@ fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manif
         match stack.compose {
             Ok(services) => {
                 for service in &services {
-                    rules::apply_labels(service, data, apps)?;
+                    rules::apply_labels(service, &stack.name, data, apps)?;
                     warnings.inspect(service, data, apps)?;
                 }
             }
@@ -356,22 +356,20 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn labels_add_to_file_rules_only_for_the_bound_app() {
-        let root = Path::new("/data");
-        let mut apps = ["alpha", "beta"].map(|name| App {
+    fn media_apps(root: &Path) -> [App; 2] {
+        ["alpha", "beta"].map(|name| App {
             name: name.to_owned(),
             stack: "media".to_owned(),
             source: root.join(name),
             rules: Rules::default(),
             explicit: false,
-        });
-        apps[0]
-            .rules
-            .add(["cache".to_owned()], "backup.toml")
-            .unwrap();
-        let mut service = ComposeService {
-            name: "worker".to_owned(),
+        })
+    }
+
+    /// A Compose service with both backup labels that binds `folders`.
+    fn labelled(name: &str, root: &Path, folders: &[&str]) -> ComposeService {
+        ComposeService {
+            name: name.to_owned(),
             backup_labels: BTreeMap::from([
                 ("holo.backup.skip".to_owned(), "true".to_owned()),
                 (
@@ -379,29 +377,60 @@ mod tests {
                     "logs\n!logs/current".to_owned(),
                 ),
             ]),
-            binds: vec![Bind {
-                source: root.join("alpha/cache"),
-            }],
-            volumes: Vec::new(),
-        };
-        rules::apply_labels(&service, root, &mut apps).unwrap();
-        assert_eq!(
-            apps[0]
-                .rules
-                .exclude
+            binds: folders
                 .iter()
-                .map(|rule| rule.pattern.as_str())
-                .collect::<Vec<_>>(),
-            ["cache", "logs", "!logs/current"]
-        );
-        assert!(apps[0].rules.skip);
-        assert!(!apps[1].rules.skip);
-        assert_eq!(apps[1].rules.exclude.len(), 0);
+                .map(|folder| Bind {
+                    source: root.join(folder),
+                })
+                .collect(),
+            volumes: Vec::new(),
+        }
+    }
 
-        service.binds.push(Bind {
-            source: root.join("beta"),
-        });
-        let error = rules::apply_labels(&service, root, &mut apps).unwrap_err();
-        assert!(error.to_string().contains("worker"));
+    /// Whether `app` is skipped, and its exclude patterns.
+    fn rules_of(app: &App) -> (bool, Vec<&str>) {
+        let patterns = app.rules.exclude.iter();
+        (
+            app.rules.skip,
+            patterns.map(|rule| rule.pattern.as_str()).collect(),
+        )
+    }
+
+    #[test]
+    fn labels_add_to_file_rules_only_for_the_bound_app() {
+        let root = Path::new("/data");
+        let mut apps = media_apps(root);
+        apps[0]
+            .rules
+            .add(["cache".to_owned()], "backup.toml")
+            .unwrap();
+        let service = labelled("worker", root, &["alpha/cache"]);
+        rules::apply_labels(&service, "media", root, &mut apps).unwrap();
+        assert_eq!(
+            rules_of(&apps[0]),
+            (true, vec!["cache", "logs", "!logs/current"])
+        );
+        assert_eq!(rules_of(&apps[1]), (false, vec![]));
+    }
+
+    #[test]
+    fn the_name_of_a_service_with_two_app_folders_chooses_the_app() {
+        let root = Path::new("/data");
+        let folders = ["alpha/downloads", "beta"];
+        let mut apps = media_apps(root);
+        let service = labelled("beta", root, &folders);
+        rules::apply_labels(&service, "media", root, &mut apps).unwrap();
+        assert_eq!(rules_of(&apps[0]), (false, vec![]));
+        assert_eq!(rules_of(&apps[1]), (true, vec!["logs", "!logs/current"]));
+
+        // holo cannot know whose labels these are, so it uses them for none.
+        for (name, stack) in [("worker", "media"), ("beta", "other")] {
+            let mut apps = media_apps(root);
+            let service = labelled(name, root, &folders);
+            rules::apply_labels(&service, stack, root, &mut apps).unwrap();
+            for app in &apps {
+                assert_eq!(rules_of(app), (false, vec![]), "{stack}/{name}");
+            }
+        }
     }
 }

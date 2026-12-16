@@ -246,6 +246,16 @@ holo SHALL replace `[[ name ]]` in a template's `compose.yml` with the service n
 - **WHEN** the user runs `holo docker new` with it and answers `lan`
 - **THEN** holo fails with an error that names the template, the repository and the line, and creates nothing
 
+### Requirement: A placeholder holds one name
+
+Outside `[% raw %]`, a `[[` that does not start one name and its `]]` on the same line SHALL make the template invalid.
+
+#### Scenario: Text across lines in a placeholder
+
+- **GIVEN** a template where `[[ "` starts a text that ends on a later line, with `[% raw %]` in between
+- **WHEN** the user runs `holo docker new` with it
+- **THEN** holo fails with an error that names the line and says that `[[ ]]` must hold one name, and creates nothing
+
 ### Requirement: Blocks in a template
 
 A template SHALL choose between lines with `[% if <condition> %]`, `[% elif <condition> %]`, `[% else %]` and `[% endif %]`. A condition can compare an answer with `==` and `!=`, and use `and`, `or`, `not` and parentheses. Between `[% raw %]` and `[% endraw %]`, holo SHALL change nothing. Each tag SHALL stand alone on its line, which holo SHALL leave out of the file. Any other tag, and a block without its end, SHALL make the template invalid.
@@ -294,7 +304,7 @@ When stdin and stderr are terminals, `holo docker new` SHALL ask the questions i
 #### Scenario: Secret on the command line
 
 - **GIVEN** `plex` has the `variable` question `PLEX_CLAIM`
-- **WHEN** the user runs `holo docker new media/plex --template plex` with `--set PLEX_CLAIM=example-value` or `--set example-value`
+- **WHEN** the user runs `holo docker new media/plex --template plex` with `--set PLEX_CLAIM=example-value`, `--set example-value` or `--set PLEX_CLAIM example-value`
 - **THEN** holo fails, creates nothing, and stderr holds no `example-value`, also with `-vv`
 
 ### Requirement: Answers without a terminal
@@ -464,6 +474,16 @@ Before it creates a service from a repository template, holo SHALL read the rend
 - **WHEN** the user runs `holo docker configure apps/notes`
 - **THEN** holo does not count `notes` and `notes-db` of that service as names in use
 
+### Requirement: Configure a service with a renamed folder
+
+When a user renamed the folder of a service by hand, `holo docker configure` SHALL refuse the service name that the file records if another service folder of that stack has that name.
+
+#### Scenario: Folder with the old name
+
+- **GIVEN** the user renamed the folder `apps/notes` to `apps/notes-old` by hand, and the stack has a new folder `apps/notes`
+- **WHEN** the user runs `holo docker configure apps/notes-old`
+- **THEN** holo fails with an error that the service name `notes` is taken, and leaves the file unchanged
+
 ### Requirement: Show the access of a template
 
 After it creates a service from a repository template, holo SHALL log one note that lists the access that each Compose service in the file asks for, with the values as the file writes them. With nothing to list, it SHALL log no note. The kinds of access are: published ports; devices; the Docker socket; bind mounts, also through a named volume, from outside `${HOLO_DATA_DIR}/`, marked when read-only; `privileged`; added capabilities; the host's network, PID or IPC namespace; and no `user`.
@@ -485,6 +505,16 @@ After it creates a service from a repository template, holo SHALL log one note t
 - **GIVEN** a template that mounts `$MEDIA_DIR:/media`, `~/data:/data` and `${HOLO_DATA_DIR}/../other:/other`
 - **WHEN** the user creates a service from it
 - **THEN** stderr lists the three mounts as the file writes them
+
+### Requirement: Access behind a variable
+
+The list SHALL include what another variable in the file can cause: a mount below `${HOLO_DATA_DIR}/` with a variable in the rest of its path, a named volume with a variable in its options, and a network, PID or IPC setting that a variable can make `host`. It SHALL also include a mount of the whole data folder.
+
+#### Scenario: Socket and host network
+
+- **GIVEN** a template that mounts `${HOLO_DATA_DIR}/${SUB:-..}/var/run/docker.sock` and sets `network_mode: "${NET:-host}"`
+- **WHEN** the user creates a service from it
+- **THEN** stderr says that the service gets the Docker socket, and that it uses the host's network when `${NET:-host}` is `host`
 
 ### Requirement: List templates
 

@@ -78,14 +78,21 @@ pub(crate) fn matcher<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result
         .map_err(|_| anyhow::anyhow!("cannot compile the exclude patterns"))
 }
 
-pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [App]) -> Result<()> {
+/// Adds the backup labels of `service`, which is in the stack `stack`, to the
+/// rules of its app.
+pub(crate) fn apply_labels(
+    service: &ComposeService,
+    stack: &str,
+    data: &Path,
+    apps: &mut [App],
+) -> Result<()> {
     let skip = service.backup_labels.get("holo.backup.skip");
     let exclude = service.backup_labels.get("holo.backup.exclude");
     if skip.is_none() && exclude.is_none() {
         return Ok(());
     }
     let sources = bind_sources(service, data)?;
-    let (mut supported, unsupported): (Vec<_>, Vec<_>) = apps
+    let (supported, unsupported): (Vec<_>, Vec<_>) = apps
         .iter_mut()
         .filter(|app| sources.iter().any(|source| source.starts_with(&app.source)))
         .partition(|app| name_error(&app.name).is_none());
@@ -98,11 +105,25 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
         }
         return Ok(());
     }
-    let [app] = supported.as_mut_slice() else {
-        anyhow::bail!(
-            "backup labels of Compose service `{}` must bind exactly one app folder",
+    anyhow::ensure!(
+        !supported.is_empty(),
+        "backup labels of Compose service `{}` must bind an app folder",
+        service.name
+    );
+    // An app can also read the folder of another one, such as its downloads.
+    let own = match supported.len() {
+        1 => Some(0),
+        _ => supported
+            .iter()
+            .position(|app| app.stack == stack && app.name == service.name),
+    };
+    let Some(app) = own.and_then(|own| supported.into_iter().nth(own)) else {
+        warn!(
+            "ignoring backup labels of Compose service `{}`: it binds more than one app folder, \
+             and no app of its stack has its name; use backup.toml",
             service.name
         );
+        return Ok(());
     };
     app.rules.skip |= skip.is_some_and(|value| value == "true");
     if let Some(exclude) = exclude {

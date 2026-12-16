@@ -138,14 +138,24 @@ fn access(service: &Value, volumes: &Value) -> Vec<String> {
         ("pid", "process list (PID namespace)"),
         ("ipc", "shared memory (IPC namespace)"),
     ] {
-        if text(service, field) == "host" {
+        let value = text(service, field);
+        if value == "host" {
             found.push(format!("uses the host's {what}"));
+        } else if can_be_host(value) {
+            found.push(format!("uses the host's {what} when {value} is host"));
         }
     }
     if text(service, "user").is_empty() {
         found.push("sets no user, so the image chooses it, often root".to_owned());
     }
     found
+}
+
+/// Whether the variables in `value` can make it `host`.
+fn can_be_host(value: &str) -> bool {
+    value
+        .split_once('$')
+        .is_some_and(|(start, _)| "host".starts_with(start))
 }
 
 /// Compose gives the items of `ports`, `devices` and `volumes` as text or
@@ -191,11 +201,28 @@ fn source(device: &Value) -> String {
 }
 
 /// The host path that a named volume binds with the options of its driver,
-/// and whether those options make it read-only.
+/// and whether those options make it read-only. A variable in the options
+/// counts as a bind and never as read-only, because its value can be `bind`
+/// or `rw`.
 fn bound_path<'a>(volumes: &'a Value, name: &str) -> Option<(&'a str, bool)> {
     let driver = volumes.get(name)?.get("driver_opts")?;
-    let has = |wanted: &[&str]| text(driver, "o").split(',').any(|o| wanted.contains(&o));
-    has(&["bind", "rbind"]).then(|| (text(driver, "device"), has(&["ro"])))
+    let options = text(driver, "o");
+    let has = |wanted: &[&str]| options.split(',').any(|o| wanted.contains(&o));
+    let variable = options.contains('$');
+    // Docker uses the last one.
+    let mode = options.rsplit(',').find(|o| matches!(*o, "ro" | "rw"));
+    let read_only = mode == Some("ro") && !variable;
+    (has(&["bind", "rbind"]) || variable).then(|| (text(driver, "device"), read_only))
+}
+
+/// Whether `source` always names something below the data folder. A variable
+/// can hold `..`, and without a name the path is the data folder itself.
+fn in_data_dir(source: &str) -> bool {
+    source.strip_prefix(DATA_DIR).is_some_and(|path| {
+        !path.contains('$')
+            && !path.split('/').any(|part| part == "..")
+            && path.split('/').any(|part| !matches!(part, "" | "."))
+    })
 }
 
 /// A mount of a host path outside the data folder. A source that is a
@@ -206,10 +233,7 @@ fn mount(volume: &Value, volumes: &Value) -> Option<String> {
     let bound = bound_path(volumes, source);
     let on_host = text(volume, "type") == "bind" || source.starts_with('$') || bound.is_some();
     let (source, bound_read_only) = bound.unwrap_or((source, false));
-    let in_data_dir = source
-        .strip_prefix(DATA_DIR)
-        .is_some_and(|path| !path.split('/').any(|part| part == ".."));
-    if !on_host || in_data_dir {
+    if !on_host || in_data_dir(source) {
         return None;
     }
     if source.contains("docker.sock") {
@@ -346,6 +370,56 @@ mod tests {
                 "notes: mounts /srv/films",
             ]
         );
+    }
+
+    /// Compose 5.8.1 resolves each of these to the host, or to the Docker
+    /// socket, when the variable is not set.
+    #[test]
+    fn a_variable_never_hides_access() {
+        let file = file(
+            r#"{"services": {"notes": {"user": "1",
+                "network_mode": "${NET:-host}", "pid": "ho${P:-st}", "ipc": "service:${OTHER}",
+                "volumes": [
+                {"source": "${HOLO_DATA_DIR}/${X:-..}/var/run/docker.sock", "target": "/a", "type": "bind"},
+                {"source": "${HOLO_DATA_DIR}/", "target": "/b", "type": "bind"},
+                {"source": "${HOLO_DATA_DIR}/./", "target": "/c", "type": "bind"},
+                {"source": "${HOLO_DATA_DIR}/notes/$SUB", "target": "/d", "type": "bind"},
+                {"source": "${HOLO_DATA_DIR}/./notes", "target": "/e", "type": "bind"},
+                {"source": "etc", "target": "/f", "type": "volume", "volume": {}}]}},
+                "volumes": {"etc": {"driver_opts":
+                    {"type": "none", "o": "${O:-bind}", "device": "/etc"}}}}"#,
+        );
+        assert_eq!(
+            file.access(),
+            [
+                "notes: gets the Docker socket (${HOLO_DATA_DIR}/${X:-..}/var/run/docker.sock), \
+                 which can control the host",
+                "notes: mounts ${HOLO_DATA_DIR}/",
+                "notes: mounts ${HOLO_DATA_DIR}/./",
+                "notes: mounts ${HOLO_DATA_DIR}/notes/$SUB",
+                "notes: mounts /etc",
+                "notes: uses the host's network when ${NET:-host} is host",
+                "notes: uses the host's process list (PID namespace) when ho${P:-st} is host",
+            ]
+        );
+    }
+
+    /// Docker uses the last of `ro` and `rw`, and a variable can hold `rw`.
+    #[test]
+    fn a_volume_is_read_only_only_when_its_options_always_say_so() {
+        for (options, mode) in [
+            ("bind,ro", " (read-only)"),
+            ("ro,${O:-bind,rw}", ""),
+            ("ro,bind,rw", ""),
+            ("rw,bind,ro", " (read-only)"),
+        ] {
+            let file = ComposeFile(serde_json::json!({
+                "services": {"notes": {"user": "1", "volumes": [
+                    {"source": "etc", "target": "/etc", "type": "volume"}]}},
+                "volumes": {"etc": {"driver_opts": {"o": options, "device": "/etc"}}},
+            }));
+            assert_eq!(file.access(), [format!("notes: mounts /etc{mode}")]);
+        }
     }
 
     #[test]

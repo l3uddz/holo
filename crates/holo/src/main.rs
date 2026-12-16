@@ -11,6 +11,7 @@ use std::io::{self, Write as _};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result};
+use clap::error::ErrorKind;
 use clap::{CommandFactory as _, Parser, Subcommand};
 use clap_complete::Shell;
 use clap_verbosity_flag::{InfoLevel, Verbosity};
@@ -106,15 +107,28 @@ fn main() -> ExitCode {
     })
 }
 
-/// Prints clap's error and returns its exit code, except for `holo env
-/// set`, whose arguments may be secrets: clap's text can repeat one, so a
-/// fixed message replaces it.
+/// Prints clap's error and returns its exit code. clap's text can repeat an
+/// argument, so a fixed message replaces it where one may be a secret: for
+/// `holo env set`, and for a command with `--set <question>=<answer>`, unless
+/// clap's text names only options.
 fn parse_error(err: &clap::Error) -> ExitCode {
     if err.use_stderr() && is_env_set(std::env::args_os().skip(1)) {
         eprintln!(
             "error: holo env set could not read its arguments; put a value that starts \
              with `-` after `--`, as in `holo env set NAME -- VALUE`, or leave the value \
              out to give it on stdin"
+        );
+        return ExitCode::from(2);
+    }
+    let names_only_options = matches!(
+        err.kind(),
+        ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+    );
+    if err.use_stderr() && !names_only_options && has_set(std::env::args_os().skip(1)) {
+        eprintln!(
+            "error: holo could not read an argument; write each answer as `--set \
+             <question>=<answer>`, without a space around `=`, and check the other options with \
+             `--help`"
         );
         return ExitCode::from(2);
     }
@@ -127,6 +141,11 @@ fn parse_error(err: &clap::Error) -> ExitCode {
 fn is_env_set(args: impl Iterator<Item = OsString>) -> bool {
     let mut words = args.filter(|arg| !arg.as_encoded_bytes().starts_with(b"-"));
     words.next().is_some_and(|word| word == "env") && words.next().is_some_and(|word| word == "set")
+}
+
+/// Whether an argument is `--set`, also with its value after `=`.
+fn has_set(mut args: impl Iterator<Item = OsString>) -> bool {
+    args.any(|arg| arg == "--set" || arg.as_encoded_bytes().starts_with(b"--set="))
 }
 
 fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {

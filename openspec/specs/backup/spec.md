@@ -472,13 +472,23 @@ For a supported app name, holo SHALL use the default rules if the file is absent
 
 ### Requirement: Labels belong to the app their service binds
 
-The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supported app whose folder the service binds. If the service binds no app folder or more than one supported app folder, holo SHALL fail the run before any snapshot or stop and name the service. If it binds an unsupported app folder and at most one supported app folder, holo SHALL ignore the labels. It SHALL warn if one supported app is affected. Disabled services SHALL use only file rules.
+The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supported app whose folder the service binds. If the service binds no app folder, holo SHALL fail the run before any snapshot or stop and name the service. If it binds an unsupported app folder and at most one supported app folder, holo SHALL ignore the labels. It SHALL warn if one supported app is affected. Disabled services SHALL use only file rules.
 
 #### Scenario: Label on a service without data
 
 - **GIVEN** the Compose service `proxy` has `holo.backup.skip: "true"` and binds no folder in `data_dir`
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo fails and names `proxy`
+
+### Requirement: Labels of a service that binds several apps
+
+If a service binds more than one supported app folder, the labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the app of the same stack that has the name of the Compose service. Without such an app, holo SHALL ignore them with a warning that names the service.
+
+#### Scenario: Service that reads the folder of another app
+
+- **GIVEN** the Compose service `plex` has `holo.backup.exclude: "/transcode/"` and binds `plex/config` and `downloader/films` in `data_dir`
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo leaves `/transcode/` out of the archive of `plex`, and the rules of `downloader` stay as they are
 
 ### Requirement: Reading the stacks
 
