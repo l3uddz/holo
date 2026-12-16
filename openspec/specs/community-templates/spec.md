@@ -474,6 +474,16 @@ Before it creates a service from a repository template, holo SHALL read the rend
 - **WHEN** the user runs `holo docker configure apps/notes`
 - **THEN** holo does not count `notes` and `notes-db` of that service as names in use
 
+### Requirement: Configure a service with a renamed folder
+
+When a user renamed the folder of a service by hand, `holo docker configure` SHALL refuse the service name that the file records if another service folder of that stack has that name.
+
+#### Scenario: Folder with the old name
+
+- **GIVEN** the user renamed the folder `apps/notes` to `apps/notes-old` by hand, and the stack has a new folder `apps/notes`
+- **WHEN** the user runs `holo docker configure apps/notes-old`
+- **THEN** holo fails with an error that the service name `notes` is taken, and leaves the file unchanged
+
 ### Requirement: Show the access of a template
 
 After it creates a service from a repository template, holo SHALL log one note that lists the access that each Compose service in the file asks for, with the values as the file writes them. With nothing to list, it SHALL log no note. The kinds of access are: published ports; devices; the Docker socket; bind mounts, also through a named volume, from outside `${HOLO_DATA_DIR}/`, marked when read-only; `privileged`; added capabilities; the host's network, PID or IPC namespace; and no `user`.

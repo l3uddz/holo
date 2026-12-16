@@ -1211,6 +1211,29 @@ fn configure_refuses_a_service_whose_name_another_file_defines() {
 }
 
 #[test]
+fn configure_refuses_a_renamed_service_whose_name_another_folder_has() {
+    let fx = with_plex();
+    fs::rename(
+        fx.path("stacks/media/plex"),
+        fx.path("stacks/media/plex-old"),
+    )
+    .unwrap();
+    let configure = ["docker", "configure", "media/plex-old"];
+    let again = with(&configure, &["--set", "image=latest"]);
+    fx.sandbox.write(
+        "stacks/media/plex/compose.yml",
+        "services:\n  plex:\n    image: other\n",
+    );
+    let before = fx.compose("media/plex-old");
+    let stderr = fx.fails(&again);
+    assert_has(&stderr, &["service name plex is taken in the stack media"]);
+    assert_eq!(fx.compose("media/plex-old"), before);
+    fs::remove_dir_all(fx.path("stacks/media/plex")).unwrap();
+    fx.ok(&again);
+    assert_has(&fx.compose("media/plex-old"), &["pms-docker:latest"]);
+}
+
+#[test]
 fn configure_with_force_restores_a_file_with_a_changed_header() {
     let fx = with_plex();
     let before = fx.compose("media/plex");

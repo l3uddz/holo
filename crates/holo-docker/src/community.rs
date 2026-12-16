@@ -118,6 +118,7 @@ pub(crate) fn configure(
     });
     let service = &file.header.service;
     let draft = Draft::new(config, &found.stack, &template, service, set, &stored)?;
+    names.check_folder(&found.stack_name, service)?;
     names.check_service(&found.stack_name, service)?;
     draft.check_helpers(&names, &found.stack_name, &template, service)?;
     draft.store_variables(config)?;

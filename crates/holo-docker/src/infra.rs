@@ -132,6 +132,17 @@ impl Names {
         Ok(())
     }
 
+    /// Refuses the recorded service `name` of a file when another folder of
+    /// the stack has that name, which a rename by hand can cause.
+    pub(crate) fn check_folder(&self, stack_name: &str, name: &str) -> Result<()> {
+        ensure!(
+            !self.folders.iter().any(|folder| folder == name),
+            "service name {name} is taken in the stack {stack_name}: another service folder has \
+             that name; rename that folder, or create this service again under a new name"
+        );
+        Ok(())
+    }
+
     /// Refuses a `helper` that the template called `template` defines when
     /// the stack registered as `stack_name` already uses that name.
     pub(crate) fn check_helper(
