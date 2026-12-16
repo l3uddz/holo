@@ -84,7 +84,7 @@ Give `--set <question>=<answer>` once for each question that you want to
 answer on the command line:
 
 ```sh
-holo docker new media/plex --template plex --set expose=lan --set port=8080
+holo docker new media/plex --template plex --set expose=lan --set gpu=yes
 ```
 
 `holo docker templates --json` shows the names of the questions and their
