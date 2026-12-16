@@ -203,6 +203,10 @@ up to 20 questions. Each question has a `name`, the text `ask` and a `type`:
 | `yes-no` | Yes or no | |
 | `variable` | A value that holo stores with `holo env` | `secret = true` hides what the user types |
 
+- The `name` of a question has 1 to 32 lowercase letters, digits and `_`, and
+  starts with a letter. It cannot be `name` or a word of the template syntax,
+  such as `if`, `set` or `filter`. The name of a `variable` question follows the
+  [rules of `holo env`](configuration.md#names) instead.
 - `default` is the answer that the user gets with Enter. A `variable` cannot
   have one. In the default of a `text` question, `[[ name ]]` is the service
   name. Leave `default` out when you cannot know the right answer.
