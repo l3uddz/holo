@@ -246,6 +246,16 @@ holo SHALL replace `[[ name ]]` in a template's `compose.yml` with the service n
 - **WHEN** the user runs `holo docker new` with it and answers `lan`
 - **THEN** holo fails with an error that names the template, the repository and the line, and creates nothing
 
+### Requirement: A placeholder holds one name
+
+Outside `[% raw %]`, a `[[` that does not start one name and its `]]` on the same line SHALL make the template invalid.
+
+#### Scenario: Text across lines in a placeholder
+
+- **GIVEN** a template where `[[ "` starts a text that ends on a later line, with `[% raw %]` in between
+- **WHEN** the user runs `holo docker new` with it
+- **THEN** holo fails with an error that names the line and says that `[[ ]]` must hold one name, and creates nothing
+
 ### Requirement: Blocks in a template
 
 A template SHALL choose between lines with `[% if <condition> %]`, `[% elif <condition> %]`, `[% else %]` and `[% endif %]`. A condition can compare an answer with `==` and `!=`, and use `and`, `or`, `not` and parentheses. Between `[% raw %]` and `[% endraw %]`, holo SHALL change nothing. Each tag SHALL stand alone on its line, which holo SHALL leave out of the file. Any other tag, and a block without its end, SHALL make the template invalid.

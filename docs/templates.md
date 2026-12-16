@@ -245,6 +245,7 @@ services:
 
 - `[[ name ]]` is the service name, and `[[ <question> ]]` is an answer. holo
   leaves `${NAME}` and `{{ … }}` as they are.
+- `[[ ]]` can hold only one name, on one line.
 - Put the answer to a `text` question between double quotes. An answer cannot
   hold `"` or `\`, so it can then never break the file.
 - `[% if … %]`, `[% elif … %]`, `[% else %]` and `[% endif %]` choose between
