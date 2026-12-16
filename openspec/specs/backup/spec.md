@@ -482,7 +482,7 @@ The labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the supp
 
 ### Requirement: Labels of a service that binds several apps
 
-If a service binds more than one supported app folder, the labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the app that has the name of the Compose service. Without such an app, holo SHALL ignore the labels with a warning that names the service.
+If a service binds more than one supported app folder, the labels `holo.backup.skip` and `holo.backup.exclude` SHALL count for the app of the same stack that has the name of the Compose service. Without such an app, holo SHALL ignore them with a warning that names the service.
 
 #### Scenario: Service that reads the folder of another app
 

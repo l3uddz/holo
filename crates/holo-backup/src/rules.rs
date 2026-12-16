@@ -78,7 +78,14 @@ pub(crate) fn matcher<'a>(patterns: impl IntoIterator<Item = &'a str>) -> Result
         .map_err(|_| anyhow::anyhow!("cannot compile the exclude patterns"))
 }
 
-pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [App]) -> Result<()> {
+/// Adds the backup labels of `service`, which is in the stack `stack`, to the
+/// rules of its app.
+pub(crate) fn apply_labels(
+    service: &ComposeService,
+    stack: &str,
+    data: &Path,
+    apps: &mut [App],
+) -> Result<()> {
     let skip = service.backup_labels.get("holo.backup.skip");
     let exclude = service.backup_labels.get("holo.backup.exclude");
     if skip.is_none() && exclude.is_none() {
@@ -106,12 +113,14 @@ pub(crate) fn apply_labels(service: &ComposeService, data: &Path, apps: &mut [Ap
     // An app can also read the folder of another one, such as its downloads.
     let own = match supported.len() {
         1 => Some(0),
-        _ => supported.iter().position(|app| app.name == service.name),
+        _ => supported
+            .iter()
+            .position(|app| app.stack == stack && app.name == service.name),
     };
     let Some(app) = own.and_then(|own| supported.into_iter().nth(own)) else {
         warn!(
             "ignoring backup labels of Compose service `{}`: it binds more than one app folder, \
-             and none has its name; use backup.toml",
+             and no app of its stack has its name; use backup.toml",
             service.name
         );
         return Ok(());

@@ -511,9 +511,10 @@ reads the label as the container gets it, so `/$$RECYCLE.BIN/` excludes
 holo reads labels from every Compose profile and retries with only the
 active profiles if Compose cannot read them all.
 
-- If a service binds the folders of more than one app, its labels count for
-  the app that has the name of the service. If there is none, holo warns and
-  ignores them. Use `backup.toml` for that app.
+- If a service binds the folders of more than one app, its labels
+  `holo.backup.skip` and `holo.backup.exclude` count for the app of the same
+  stack that has the name of the service. If there is none, holo warns and
+  ignores both labels. Use `backup.toml` for that app.
 - The file and the labels can set `skip` to true. An app address on the
   command line overrides that choice.
 - Use `holo.backup.stop: "false"` to keep a container running during a

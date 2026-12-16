@@ -236,7 +236,7 @@ fn coverage(config: &Config, data: &Path, apps: &mut [App], manifest: &mut Manif
         match stack.compose {
             Ok(services) => {
                 for service in &services {
-                    rules::apply_labels(service, data, apps)?;
+                    rules::apply_labels(service, &stack.name, data, apps)?;
                     warnings.inspect(service, data, apps)?;
                 }
             }
@@ -405,7 +405,7 @@ mod tests {
             .add(["cache".to_owned()], "backup.toml")
             .unwrap();
         let service = labelled("worker", root, &["alpha/cache"]);
-        rules::apply_labels(&service, root, &mut apps).unwrap();
+        rules::apply_labels(&service, "media", root, &mut apps).unwrap();
         assert_eq!(
             rules_of(&apps[0]),
             (true, vec!["cache", "logs", "!logs/current"])
@@ -419,16 +419,18 @@ mod tests {
         let folders = ["alpha/downloads", "beta"];
         let mut apps = media_apps(root);
         let service = labelled("beta", root, &folders);
-        rules::apply_labels(&service, root, &mut apps).unwrap();
+        rules::apply_labels(&service, "media", root, &mut apps).unwrap();
         assert_eq!(rules_of(&apps[0]), (false, vec![]));
         assert_eq!(rules_of(&apps[1]), (true, vec!["logs", "!logs/current"]));
 
         // holo cannot know whose labels these are, so it uses them for none.
-        let mut apps = media_apps(root);
-        let service = labelled("worker", root, &folders);
-        rules::apply_labels(&service, root, &mut apps).unwrap();
-        for app in &apps {
-            assert_eq!(rules_of(app), (false, vec![]));
+        for (name, stack) in [("worker", "media"), ("beta", "other")] {
+            let mut apps = media_apps(root);
+            let service = labelled(name, root, &folders);
+            rules::apply_labels(&service, stack, root, &mut apps).unwrap();
+            for app in &apps {
+                assert_eq!(rules_of(app), (false, vec![]), "{stack}/{name}");
+            }
         }
     }
 }
