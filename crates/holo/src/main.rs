@@ -109,7 +109,8 @@ fn main() -> ExitCode {
 
 /// Prints clap's error and returns its exit code. clap's text can repeat an
 /// argument, so a fixed message replaces it where one may be a secret: for
-/// `holo env set`, and for the word after `--set <question>`.
+/// `holo env set`, and for a command with `--set <question>=<answer>`, unless
+/// clap's text names only options.
 fn parse_error(err: &clap::Error) -> ExitCode {
     if err.use_stderr() && is_env_set(std::env::args_os().skip(1)) {
         eprintln!(
@@ -119,7 +120,11 @@ fn parse_error(err: &clap::Error) -> ExitCode {
         );
         return ExitCode::from(2);
     }
-    if err.kind() == ErrorKind::UnknownArgument && has_set(std::env::args_os().skip(1)) {
+    let names_only_options = matches!(
+        err.kind(),
+        ErrorKind::ArgumentConflict | ErrorKind::MissingRequiredArgument
+    );
+    if err.use_stderr() && !names_only_options && has_set(std::env::args_os().skip(1)) {
         eprintln!(
             "error: holo could not read an argument; write each answer as `--set \
              <question>=<answer>`, without a space around `=`, and check the other options with \

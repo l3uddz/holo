@@ -795,11 +795,15 @@ fn a_rejected_answer_creates_nothing_and_is_not_repeated() {
 fn an_answer_after_a_space_is_not_repeated() {
     let fx = with_plex();
     for command in [&NEW_PLEX[..], &CONFIGURE[..]] {
-        for name in [&["--set", "hostname"][..], &["--set=hostname"]] {
+        for set in [
+            &["--set", "hostname", "s3cret"][..],
+            &["--set=hostname", "s3cret"],
+            &["--set", "hostname", "--help=s3cret"],
+        ] {
             fx.holo()
                 .args(command)
-                .args(name)
-                .args(["s3cret", "-vv"])
+                .args(set)
+                .arg("-vv")
                 .assert()
                 .code(2)
                 .stderr(predicate::str::contains("--set <question>=<answer>"))
