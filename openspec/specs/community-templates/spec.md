@@ -304,7 +304,7 @@ When stdin and stderr are terminals, `holo docker new` SHALL ask the questions i
 #### Scenario: Secret on the command line
 
 - **GIVEN** `plex` has the `variable` question `PLEX_CLAIM`
-- **WHEN** the user runs `holo docker new media/plex --template plex` with `--set PLEX_CLAIM=example-value` or `--set example-value`
+- **WHEN** the user runs `holo docker new media/plex --template plex` with `--set PLEX_CLAIM=example-value`, `--set example-value` or `--set PLEX_CLAIM example-value`
 - **THEN** holo fails, creates nothing, and stderr holds no `example-value`, also with `-vv`
 
 ### Requirement: Answers without a terminal

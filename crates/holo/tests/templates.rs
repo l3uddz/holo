@@ -792,6 +792,23 @@ fn a_rejected_answer_creates_nothing_and_is_not_repeated() {
 }
 
 #[test]
+fn an_answer_after_a_space_is_not_repeated() {
+    let fx = with_plex();
+    for command in [&NEW_PLEX[..], &CONFIGURE[..]] {
+        for name in [&["--set", "hostname"][..], &["--set=hostname"]] {
+            fx.holo()
+                .args(command)
+                .args(name)
+                .args(["s3cret", "-vv"])
+                .assert()
+                .code(2)
+                .stderr(predicate::str::contains("--set <question>=<answer>"))
+                .stderr(predicate::str::contains("s3cret").not());
+        }
+    }
+}
+
+#[test]
 fn set_needs_a_template_with_questions() {
     let fx = Fixture::new();
     let stderr = fx.fails(&[
