@@ -53,7 +53,9 @@ version, and then one of these:
 - `needs answers`: the new release needs an answer from you. Run
   `holo docker configure <stack>/<name>`.
 - `repository not listed`: the repository of the file is not in
-  `template_repos`.
+  `template_repos`, or the file was rendered locally with
+  `holo docker templates render` (`holo.local/templates`, which holo never
+  fetches from GitHub).
 - `invalid tag <tag>`: the latest release of the repository has a tag that is
   not `vMAJOR.MINOR.PATCH`.
 - `failed`: the check of the file failed. A stack that holo cannot scan

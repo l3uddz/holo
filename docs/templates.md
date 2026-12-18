@@ -289,6 +289,32 @@ An error names the template, the answers and the problem, and holo exits with
 1. Run this command in the CI of your repository, because `holo update` does
 not run the check with Compose on the hosts of your users.
 
+### Render a template locally
+
+```sh
+holo docker templates render ./notes --service notes-test --set expose=lan --set port=8080
+holo docker templates render ./notes --service smoke-notes --answers answers.toml --output /tmp/compose.yml
+```
+
+`holo docker templates render <template-folder>` renders one local template
+folder without prompts, network access, or Docker, and writes the managed
+`compose.yml` to stdout or `--output <file>`. It uses the same rules, defaults,
+and managed header format as `holo docker new`, recording
+`repo=holo.local/templates` and `version=0.0.0` so `holo update` and
+`holo docker configure` never fetch it from GitHub.
+
+- `--service <name>` sets `[[ name ]]` and the header service name (default:
+  the template folder name).
+- `--answers <file>` reads a flat TOML file with top-level
+  `<question> = <answer>` entries (strings for `text` and `choice`, booleans
+  for `yes-no`). For CI smoke fixtures that also hold `[env]` or timeouts,
+  extract `[answers]` into a flat file first.
+- `--set <question>=<answer>` (repeatable) overrides matching keys from
+  `--answers`.
+- `--output <file>` writes the file atomically, creates missing parent
+  directories, and refuses to overwrite `compose.yml`, `template.toml`, or
+  `--answers`.
+
 ## Publish templates
 
 Each top-level folder that holds both files is a template. holo ignores

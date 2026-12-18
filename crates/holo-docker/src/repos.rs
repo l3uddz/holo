@@ -23,6 +23,17 @@ const INFLATED_LIMIT: u64 = 32 * 1024 * 1024;
 pub(crate) const TEMPLATE_FILE_LIMIT: u64 = 256 * 1024;
 pub(crate) const COMPOSE: &str = "compose.yml";
 pub(crate) const MANIFEST: &str = "template.toml";
+/// Sentinel repository recorded in files written by `holo docker templates render`.
+/// GitHub forbids `.` in owner names, so no GitHub repository can share this name.
+pub(crate) const LOCAL_REPO: &str = "holo.local/templates";
+
+fn reject_local_repo(repo: &str) -> Result<()> {
+    ensure!(
+        !repo.eq_ignore_ascii_case(LOCAL_REPO),
+        "repository {LOCAL_REPO} is a local template render, not a GitHub repository"
+    );
+    Ok(())
+}
 
 /// What `--template` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,6 +124,7 @@ impl<'a> Repos<'a> {
     }
 
     fn read(&mut self, repo: &'a str) -> Result<(Version, &Templates)> {
+        reject_local_repo(repo)?;
         let release = cached(&mut self.releases, &mut self.rate_limited, repo, || {
             self.client.latest(repo)
         })?;
@@ -147,6 +159,7 @@ impl<'a> Repos<'a> {
 
     /// The name of `repo` as `template_repos` spells it. Sends no request.
     pub(crate) fn listed(&self, repo: &str) -> Result<&'a str> {
+        reject_local_repo(repo)?;
         self.list
             .iter()
             .copied()
@@ -710,5 +723,29 @@ mod tests {
         );
         let error = format!("{:#}", find(&mut repos, "notes").unwrap_err());
         assert!(error.contains("404 for Example/First"), "{error}");
+    }
+
+    #[test]
+    fn local_sentinel_is_rejected_by_listed_read_and_bare_lookup_even_when_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |key| {
+            (key == "HOLO_TEMPLATE_REPOS").then(|| "Holo.Local/Templates,example/second".to_owned())
+        })
+        .unwrap();
+        let client = Client::new(&config, "test").unwrap();
+        let mut repos = Repos::new(&config, &client);
+        let assert_local = |err: anyhow::Error| {
+            let text = format!("{err:#}");
+            assert!(
+                text.contains("local template render") && !text.contains("template_repos"),
+                "{text}"
+            );
+        };
+
+        assert_local(repos.listed(LOCAL_REPO).unwrap_err());
+        assert_local(repos.listed("HOLO.LOCAL/TEMPLATES").unwrap_err());
+        assert_local(repos.read("Holo.Local/Templates").unwrap_err());
+        assert_local(repos.find(None, "notes").unwrap_err());
+        assert!(repos.releases.is_empty() && repos.archives.is_empty());
     }
 }

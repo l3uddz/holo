@@ -141,32 +141,64 @@ impl Questions {
         variable_is_set: impl Fn(&str) -> bool,
         prompts: &mut Prompts<'_>,
     ) -> Result<Responses> {
-        let mut provided = self.parse_set(cli)?;
+        let provided = self.parse_set(cli)?;
+        self.resolve_provided(service, provided, stored, Some(&variable_is_set), prompts)
+    }
+
+    /// Resolve answers non-interactively from an optional flat TOML answers
+    /// text and `--set` flags, skipping `variable` questions without inspecting
+    /// host env.
+    pub(crate) fn resolve_answers(
+        &self,
+        service: &str,
+        toml_answers: Option<&str>,
+        cli: &[String],
+    ) -> Result<Answers> {
+        let mut provided = match toml_answers {
+            Some(text) => self.parse_toml(text)?,
+            None => BTreeMap::new(),
+        };
+        provided.extend(self.parse_set(cli)?);
+        let mut input = io::empty();
+        let mut output = io::sink();
+        let mut prompts = Prompts {
+            terminal: false,
+            input: &mut input,
+            output: &mut output,
+            secret_input: Prompts::read_secret,
+        };
+        let responses =
+            self.resolve_provided(service, provided, &BTreeMap::new(), None, &mut prompts)?;
+        Ok(responses.answers)
+    }
+
+    fn resolve_provided(
+        &self,
+        service: &str,
+        mut provided: BTreeMap<&str, Answer>,
+        stored: &BTreeMap<String, Answer>,
+        variable_is_set: Option<&dyn Fn(&str) -> bool>,
+        prompts: &mut Prompts<'_>,
+    ) -> Result<Responses> {
         let mut responses = Responses::default();
         let mut missing = Vec::new();
         for question in &self.0 {
-            let name = &question.name;
-            let supplied = provided.remove(name.as_str());
+            let supplied = provided.remove(question.name.as_str());
             if !question.applies(&responses.answers) {
                 // A missing answer can be the reason, so that error comes first.
                 ensure!(
                     supplied.is_none() || !missing.is_empty(),
-                    "--set cannot answer `{name}` because its condition is false"
+                    "`{}` cannot be answered because its condition is false",
+                    question.name
                 );
             } else if question.kind == Kind::Variable {
-                if let Some(value) = prompts.variable(question, &variable_is_set)? {
-                    responses.variables.insert(name.clone(), value);
-                }
+                collect_variable(question, variable_is_set, prompts, &mut responses.variables)?;
+            } else if let Some(answer) =
+                question.resolve_answer(service, supplied, stored.get(&question.name), prompts)?
+            {
+                responses.answers.0.push((question.name.clone(), answer));
             } else {
-                let answer = match supplied {
-                    Some(answer) => Some(answer),
-                    None => prompts
-                        .answer(question, question.default_for(service, stored.get(name))?)?,
-                };
-                match answer {
-                    Some(answer) => responses.answers.0.push((name.clone(), answer)),
-                    None => missing.push(question.set_hint()),
-                }
+                missing.push(question.set_hint());
             }
         }
         ensure!(
@@ -250,6 +282,37 @@ impl Questions {
         Ok((complete, false))
     }
 
+    /// Parses a flat TOML answers file into validated answers without echoing
+    /// values, unknown keys, or source lines on error.
+    pub(crate) fn parse_toml(&self, text: &str) -> Result<BTreeMap<&str, Answer>> {
+        let table: toml::Table =
+            toml::from_str(text).map_err(|err| toml_parse_error(text, &err))?;
+        let mut answers = BTreeMap::new();
+        for (key, value) in table {
+            let (name, answer) = self.parse_toml_entry(&key, value)?;
+            answers.insert(name, answer);
+        }
+        Ok(answers)
+    }
+
+    fn parse_toml_entry(&self, key: &str, value: toml::Value) -> Result<(&str, Answer)> {
+        let question = self
+            .0
+            .iter()
+            .find(|q| q.name == key)
+            .with_context(|| self.answers_help())?;
+        let name = question.name.as_str();
+        ensure!(
+            question.kind != Kind::Variable,
+            "set `{name}` with `holo env set {name}`"
+        );
+        let answer = toml_value_to_answer(name, value)?;
+        question
+            .validate_answer(&answer)
+            .with_context(|| format!("invalid answer for `{name}`"))?;
+        Ok((name, answer))
+    }
+
     fn parse_set(&self, cli: &[String]) -> Result<BTreeMap<&str, Answer>> {
         let mut answers = BTreeMap::new();
         for arg in cli {
@@ -275,13 +338,24 @@ impl Questions {
         Ok(answers)
     }
 
-    fn set_help(&self) -> String {
-        let names = self
-            .0
+    fn question_names(&self) -> String {
+        self.0
             .iter()
             .map(|q| q.name.as_str())
             .collect::<Vec<_>>()
-            .join(", ");
+            .join(", ")
+    }
+
+    fn answers_help(&self) -> String {
+        let names = self.question_names();
+        if names.is_empty() {
+            return "this template has no questions".to_owned();
+        }
+        format!("answers must name a question from this template: {names}")
+    }
+
+    fn set_help(&self) -> String {
+        let names = self.question_names();
         if names.is_empty() {
             return "this template has no questions".to_owned();
         }
@@ -391,10 +465,23 @@ impl Question {
             ),
             (Kind::YesNo, Answer::Bool(_)) => Ok(()),
             (Kind::YesNo, _) => {
-                bail!("answer yes, no, true or false (use a boolean in template.toml)")
+                bail!("answer yes, no, true or false (use a boolean in TOML)")
             }
             (Kind::Variable, _) => bail!("set the variable with `holo env set {}`", self.name),
         }
+    }
+
+    fn resolve_answer(
+        &self,
+        service: &str,
+        supplied: Option<Answer>,
+        stored: Option<&Answer>,
+        prompts: &mut Prompts<'_>,
+    ) -> Result<Option<Answer>> {
+        if let Some(answer) = supplied {
+            return Ok(Some(answer));
+        }
+        prompts.answer(self, self.default_for(service, stored)?)
     }
 
     fn validate_text(&self, text: &str) -> Result<()> {
@@ -492,6 +579,44 @@ impl Question {
             Kind::YesNo => format!("--set {name}=<answer> (yes or no)"),
             Kind::Text | Kind::Variable => format!("--set {name}=<answer>"),
         }
+    }
+}
+
+fn collect_variable(
+    question: &Question,
+    variable_is_set: Option<&dyn Fn(&str) -> bool>,
+    prompts: &mut Prompts<'_>,
+    variables: &mut BTreeMap<String, String>,
+) -> Result<()> {
+    let Some(is_set) = variable_is_set else {
+        return Ok(());
+    };
+    if let Some(value) = prompts.variable(question, is_set)? {
+        variables.insert(question.name.clone(), value);
+    }
+    Ok(())
+}
+
+/// Reports malformed TOML using only fixed text and the 1-based line number,
+/// never calling `toml::de::Error::message()`, which can quote offending values.
+fn toml_parse_error(text: &str, err: &toml::de::Error) -> anyhow::Error {
+    match err.span() {
+        Some(span) => {
+            let offset = span.start.min(text.len());
+            let line = text.as_bytes()[..offset]
+                .split(|&byte| byte == b'\n')
+                .count();
+            anyhow!("invalid TOML at line {line}")
+        }
+        None => anyhow!("invalid TOML"),
+    }
+}
+
+fn toml_value_to_answer(name: &str, value: toml::Value) -> Result<Answer> {
+    match value {
+        toml::Value::String(text) => Ok(Answer::Text(text)),
+        toml::Value::Boolean(flag) => Ok(Answer::Bool(flag)),
+        _ => bail!("invalid answer for `{name}`: answers in TOML must be strings or booleans"),
     }
 }
 
@@ -1211,5 +1336,168 @@ secret = true
                 prompted
             );
         }
+    }
+
+    #[test]
+    fn resolves_flat_toml_answers_set_overrides_and_defaults_without_variable_notes() {
+        use std::sync::Mutex;
+
+        let questions = metadata(&format!("{PICK}{TEXT}{BOOL}{VAR}"))
+            .unwrap()
+            .questions;
+        let logs = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let writer = std::sync::Arc::clone(&logs);
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || LogBuffer(std::sync::Arc::clone(&writer)))
+            .finish();
+        let answers = tracing::subscriber::with_default(subscriber, || {
+            questions
+                .resolve_answers(
+                    "app-kids",
+                    Some("access = '1'\ngpu = true\n"),
+                    &["access=caddy".to_owned()],
+                )
+                .unwrap()
+        });
+        assert_eq!(
+            serde_json::to_string(&answers).unwrap(),
+            r#"{"access":"caddy","hostname":"app-kids.${HOLO_PUBLIC_DOMAIN}","gpu":true}"#
+        );
+        let logs = logs.lock().unwrap();
+        let logs = std::str::from_utf8(&logs).unwrap();
+        assert!(
+            logs.contains("hostname: using app-kids.${HOLO_PUBLIC_DOMAIN}"),
+            "{logs}"
+        );
+        assert!(!logs.contains("holo env set APP_CLAIM"), "{logs}");
+    }
+
+    #[test]
+    fn rejects_invalid_toml_answers_and_redacts_values_keys_and_source() {
+        let questions = metadata(&format!("{PICK}{TEXT}{BOOL}{VAR}"))
+            .unwrap()
+            .questions;
+        let cases: [(&str, &str, &[&str]); 12] = [
+            ("gpu = 'yes'\n", "use a boolean in TOML", &["'yes'"]),
+            ("gpu = 1\n", "strings or booleans", &[]),
+            ("access = ['caddy']\n", "strings or booleans", &["caddy"]),
+            (
+                "[answers]\naccess = 'example-secret'\n",
+                "access, hostname, gpu, APP_CLAIM",
+                &["[answers]", "example-secret"],
+            ),
+            (
+                "[access]\nmode = 'example-secret'\n",
+                "strings or booleans",
+                &["mode", "example-secret"],
+            ),
+            (
+                "secret_token = 'example-secret'\n",
+                "access, hostname, gpu, APP_CLAIM",
+                &["secret_token", "example-secret"],
+            ),
+            (
+                "APP_CLAIM = 'example-secret'\n",
+                "holo env set APP_CLAIM",
+                &["example-secret"],
+            ),
+            (
+                "access = 'caddy'\nhostname = 'a\"example-secret'\n",
+                "cannot hold `\"`",
+                &["example-secret"],
+            ),
+            (
+                "access = '1'\nhostname = 'example-secret'\n",
+                "`hostname` cannot be answered because its condition is false",
+                &["--set", "example-secret"],
+            ),
+            (
+                "access = '1'\nAPP_CLAIM = 99999999999999999999999\n",
+                "invalid TOML at line 2",
+                &["99999999999999999999999", "APP_CLAIM"],
+            ),
+            (
+                "access = '1'\naccess = 'caddy'\n",
+                "invalid TOML at line 2",
+                &["caddy"],
+            ),
+            (
+                "access = '1'\nsecret = \"unterminated\n",
+                "invalid TOML at line 2",
+                &["unterminated", "secret"],
+            ),
+        ];
+        for (toml_text, expected, forbidden) in cases {
+            let err = format!(
+                "{:#}",
+                questions
+                    .resolve_answers("app", Some(toml_text), &[])
+                    .err()
+                    .unwrap()
+            );
+            assert!(err.contains(expected), "{toml_text:?} -> {err}");
+            for secret in forbidden {
+                assert!(
+                    !err.contains(secret),
+                    "{toml_text:?} leaked {secret:?} in {err}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_when_excluded_answer_after_set_override_and_missing_required() {
+        let questions = metadata(&format!("{PICK}{TEXT}{BOOL}")).unwrap().questions;
+        let err = format!(
+            "{:#}",
+            questions
+                .resolve_answers(
+                    "app",
+                    Some("access = 'caddy'\nhostname = 'app.example.com'\n"),
+                    &["access=1".to_owned()],
+                )
+                .err()
+                .unwrap()
+        );
+        assert!(
+            err.contains("`hostname` cannot be answered because its condition is false"),
+            "{err}"
+        );
+        assert!(!err.contains("--set"), "{err}");
+
+        let err = format!(
+            "{:#}",
+            questions
+                .resolve_answers(
+                    "app",
+                    Some("access = '1'\n"),
+                    &["access=caddy".to_owned(), "access=2".to_owned()],
+                )
+                .err()
+                .unwrap()
+        );
+        assert!(err.contains("more than once"), "{err}");
+
+        let no_default = format!("{PICK}{BOOL}")
+            .lines()
+            .filter(|line| !line.starts_with("default"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let err = format!(
+            "{:#}",
+            metadata(&no_default)
+                .unwrap()
+                .questions
+                .resolve_answers("app", Some(""), &[])
+                .err()
+                .unwrap()
+        );
+        assert!(
+            err.contains("--set access=<answer> (1, caddy, 2)")
+                && err.contains("--set gpu=<answer>"),
+            "{err}"
+        );
     }
 }

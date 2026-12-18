@@ -17,7 +17,9 @@ with holo's guidance block (`guidance <version>`), ending in:
   Run `holo docker configure <service> --set <question>=<answer>` with the
   answer of the user.
 - `repository not listed`: the repository of the file is not in the
-  preference `template_repos`. holo does not update the file. Tell the user.
+  preference `template_repos`, or the file came from a local render
+  (`holo.local/templates`). holo does not update the file or fetch it from
+  GitHub. Tell the user.
 - `failed`, `broken`, `invalid tag` or `unknown template`: report it to the
   user.
 

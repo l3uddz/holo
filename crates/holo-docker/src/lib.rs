@@ -228,11 +228,29 @@ enum DockerCommand {
 
 #[derive(Debug, Subcommand)]
 enum TemplatesCommand {
-    /// Check a folder of templates before a release, with every combination
-    /// of answers
+    /// Check a parent folder of template folders before a release, with every
+    /// combination of answers
     Check {
-        /// The folder that holds one folder for each template
+        /// The parent folder that holds one folder for each template
         folder: PathBuf,
+    },
+    /// Render one local template folder non-interactively to stdout or a file
+    Render {
+        /// The folder of one template (holding compose.yml and template.toml)
+        #[arg(value_name = "TEMPLATE_FOLDER")]
+        folder: PathBuf,
+        /// Service name for `[[ name ]]` and the header [default: the template folder name]
+        #[arg(long, value_name = "NAME")]
+        service: Option<String>,
+        /// Flat TOML file of non-interactive `question = answer` entries
+        #[arg(long, value_name = "FILE")]
+        answers: Option<PathBuf>,
+        /// Answer a question of the template (repeatable; overrides --answers)
+        #[arg(long, value_name = "QUESTION=ANSWER", allow_hyphen_values = true)]
+        set: Vec<String>,
+        /// Write the rendered compose.yml to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
     },
 }
 
@@ -318,14 +336,9 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
                 list(&selected).map(ok)
             }
         }
-        DockerCommand::Templates {
-            command: Some(TemplatesCommand::Check { folder }),
-            ..
-        } => template_folder::check(folder, &config),
-        DockerCommand::Templates {
-            command: None,
-            json,
-        } => repos::list(&config, *json),
+        DockerCommand::Templates { command, json } => {
+            run_templates(command.as_ref(), *json, &config)
+        }
         DockerCommand::Ps { stacks, json } => ops::ps(
             &config,
             &target::select(&config, stacks, Order::InfraFirst)?,
@@ -335,6 +348,31 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
         DockerCommand::Logs(opts) => ops::logs(&config, opts),
         DockerCommand::Restart(opts) => ops::restart(&config, opts).map(ok),
         DockerCommand::Exec(opts) => ops::exec(&config, opts),
+    }
+}
+
+fn run_templates(
+    command: Option<&TemplatesCommand>,
+    json: bool,
+    config: &Config,
+) -> Result<ExitCode> {
+    match command {
+        Some(TemplatesCommand::Check { folder }) => template_folder::check(folder, config),
+        Some(TemplatesCommand::Render {
+            folder,
+            service,
+            answers,
+            set,
+            output,
+        }) => template_folder::render(&template_folder::RenderRequest {
+            folder,
+            service: service.as_deref(),
+            answers: answers.as_deref(),
+            set,
+            output: output.as_deref(),
+        })
+        .map(|()| ExitCode::SUCCESS),
+        None => repos::list(config, json),
     }
 }
 

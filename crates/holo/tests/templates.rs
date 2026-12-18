@@ -1969,3 +1969,659 @@ fn a_rate_limit_fails_the_other_repositories_without_requests() {
     // One for holo, one for `apps/aa` and one that met the limit.
     assert_eq!(requests, 3);
 }
+
+// ---------------------------------------------------------------- render
+
+const SMOKE_PLEX_TOML: &str = "\
+description = 'Plex Media Server'
+
+[[questions]]
+name = 'expose'
+ask = 'How to reach Plex?'
+type = 'choice'
+choices = [{ value = 'lan' }, { value = 'caddy' }]
+
+[[questions]]
+name = 'hostname'
+ask = 'Which hostname?'
+type = 'text'
+default = '[[ name ]].${HOLO_PUBLIC_DOMAIN}'
+when = { expose = 'caddy' }
+
+[[questions]]
+name = 'media'
+ask = 'Media path'
+type = 'text'
+example = '/srv/media'
+
+[[questions]]
+name = 'media_read_only'
+ask = 'Read-only media?'
+type = 'yes-no'
+default = true
+
+[[questions]]
+name = 'MEDIA_DIR'
+ask = 'Shared media dir'
+type = 'variable'
+
+[[questions]]
+name = 'PLEX_CLAIM'
+ask = 'Claim token'
+type = 'variable'
+secret = true
+";
+
+const SMOKE_PLEX: &str = "\
+services:
+  [[ name ]]:
+    image: \"example/plex:1.0\"
+    volumes:
+      - \"[[ media ]]:/media\"
+      - \"${MEDIA_DIR}:/extra\"
+[% if expose == \"lan\" %]
+    ports:
+      - \"32400:32400\"
+[% else %]
+    labels:
+      holo.ingress: direct
+      holo.hostname: \"[[ hostname ]]\"
+[% endif %]
+    read_only: [[ media_read_only ]]
+";
+
+#[test]
+fn render_stdout_defaults_service_and_current_folder() {
+    let fx = Fixture::empty();
+    let notes_toml = "\
+description = 'Notes app'
+
+[[questions]]
+name = 'hostname'
+ask = 'Hostname?'
+type = 'text'
+default = '[[ name ]].example.com'
+";
+    let notes_compose = "services:\n  [[ name ]]:\n    image: \"example/notes:1.0\"\n    labels:\n      host: \"[[ hostname ]]\"\n";
+    fx.template("notes", notes_compose, notes_toml);
+
+    let output = fx
+        .holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/notes"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(is_unedited(&stdout), "{stdout}");
+    assert_has(
+        &stdout,
+        &[
+            "# holo-template: repo=holo.local/templates template=notes version=0.0.0 service=notes sha256=",
+            "# Managed by holo:",
+            r#"# holo-answers: {"hostname":"notes.example.com"}"#,
+            "  notes:",
+            "host: \"notes.example.com\"",
+        ],
+    );
+    assert!(
+        stderr.contains("hostname: using notes.example.com"),
+        "{stderr}"
+    );
+    assert!(!fx.docker_log().exists());
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+
+    // Custom service name and current directory `.` as template folder.
+    let output = fx
+        .holo()
+        .current_dir(fx.path("folder/notes"))
+        .args([
+            "docker",
+            "templates",
+            "render",
+            ".",
+            "--service",
+            "notes-kids",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(is_unedited(&stdout), "{stdout}");
+    assert_has(
+        &stdout,
+        &[
+            "template=notes version=0.0.0 service=notes-kids",
+            r#"# holo-answers: {"hostname":"notes-kids.example.com"}"#,
+            "  notes-kids:",
+            "host: \"notes-kids.example.com\"",
+        ],
+    );
+}
+
+#[test]
+fn render_flat_plex_toml_matches_docker_new_body_and_supports_set_override() {
+    let fx = Fixture::new();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    fx.sandbox.write(
+        "smoke.toml",
+        "expose = \"lan\"\nmedia = \"${SMOKE_TMP_DIR}/media\"\nmedia_read_only = false\n",
+    );
+
+    let output = fx
+        .holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/plex"))
+        .args(["--service", "smoke-plex", "--answers"])
+        .arg(fx.path("smoke.toml"))
+        .assert()
+        .success()
+        .get_output()
+        .clone();
+    let rendered = String::from_utf8(output.stdout).unwrap();
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(is_unedited(&rendered), "{rendered}");
+    assert_has(
+        &rendered,
+        &[
+            "# holo-template: repo=holo.local/templates template=plex version=0.0.0 service=smoke-plex sha256=",
+            r#"# holo-answers: {"expose":"lan","media":"${SMOKE_TMP_DIR}/media","media_read_only":false}"#,
+            "  smoke-plex:",
+            "\"${SMOKE_TMP_DIR}/media:/media\"",
+            "\"${MEDIA_DIR}:/extra\"",
+            "\"32400:32400\"",
+            "read_only: false",
+        ],
+    );
+    assert!(!stderr.contains("holo env set MEDIA_DIR"), "{stderr}");
+    assert!(!stderr.contains("holo env set PLEX_CLAIM"), "{stderr}");
+    assert!(!fx.docker_log().exists());
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+
+    // Compare body (lines 2 onward) and body sha256 against `holo docker new`.
+    fx.publish_to(DEFAULT_REPO, "v1.4.0", "plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    fx.ok(&[
+        "docker",
+        "new",
+        "media/smoke-plex",
+        "--template",
+        "plex",
+        "--set",
+        "expose=lan",
+        "--set",
+        "media=${SMOKE_TMP_DIR}/media",
+        "--set",
+        "media_read_only=false",
+    ]);
+    let from_new = fx.compose("media/smoke-plex");
+    let (render_header, render_body) = rendered.split_once('\n').unwrap();
+    let (new_header, new_body) = from_new.split_once('\n').unwrap();
+    assert_eq!(render_body, new_body);
+    assert_eq!(
+        render_header.split("sha256=").nth(1),
+        new_header.split("sha256=").nth(1),
+    );
+
+    // `--set` overrides matching keys from `--answers`.
+    let overridden = fx
+        .holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/plex"))
+        .args(["--answers"])
+        .arg(fx.path("smoke.toml"))
+        .args([
+            "--set",
+            "expose=caddy",
+            "--set",
+            "hostname=plex.example.com",
+        ])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let overridden = String::from_utf8(overridden).unwrap();
+    assert!(is_unedited(&overridden), "{overridden}");
+    assert_has(
+        &overridden,
+        &[
+            r#"# holo-answers: {"expose":"caddy","hostname":"plex.example.com","media":"${SMOKE_TMP_DIR}/media","media_read_only":false}"#,
+            "holo.ingress: direct",
+            "holo.hostname: \"plex.example.com\"",
+            "read_only: false",
+        ],
+    );
+}
+
+#[test]
+fn render_output_writes_atomically_and_replaces_unrelated_symlinks() {
+    let fx = Fixture::empty();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    fx.sandbox
+        .write("real.toml", "expose = \"lan\"\nmedia = \"/srv/media\"\n");
+    std::os::unix::fs::symlink(fx.path("real.toml"), fx.path("smoke.toml")).unwrap();
+
+    // New nested output path creates missing parent directories and prints nothing on stdout.
+    let out_file = fx.path("out/smoke-plex/compose.yml");
+    let assert = fx
+        .holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/plex"))
+        .args(["--service", "smoke-plex", "--answers"])
+        .arg(fx.path("smoke.toml"))
+        .args(["--output"])
+        .arg(&out_file)
+        .assert()
+        .success()
+        .stdout("");
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert_has(&stderr, &["rendered plex to", "compose.yml"]);
+    assert!(is_unedited(&fs::read_to_string(&out_file).unwrap()));
+
+    // Replaces destination symlink to an unrelated file without modifying its target.
+    fx.sandbox.write("target.yml", "kept\n");
+    let dest_link = fx.path("dest.yml");
+    std::os::unix::fs::symlink(fx.path("target.yml"), &dest_link).unwrap();
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/plex"))
+        .args(["--answers"])
+        .arg(fx.path("smoke.toml"))
+        .args(["--output"])
+        .arg(&dest_link)
+        .assert()
+        .success()
+        .stdout("");
+    assert!(
+        fs::symlink_metadata(&dest_link)
+            .unwrap()
+            .file_type()
+            .is_file()
+    );
+    assert_eq!(fx.sandbox.read("target.yml"), "kept\n");
+}
+
+#[test]
+fn render_output_guards_inputs_and_leaves_target_untouched_on_failure() {
+    let fx = Fixture::empty();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    fx.sandbox
+        .write("real.toml", "expose = \"lan\"\nmedia = \"/srv/media\"\n");
+    std::os::unix::fs::symlink(fx.path("real.toml"), fx.path("smoke.toml")).unwrap();
+
+    // Refuses overwriting compose.yml, template.toml, symlinked --answers, or missing/../compose.yml.
+    let template_dir = fx.path("folder/plex");
+    for output in [
+        PathBuf::from("compose.yml"),
+        PathBuf::from("template.toml"),
+        fx.path("smoke.toml"),
+        PathBuf::from("missing/../compose.yml"),
+    ] {
+        fx.holo()
+            .current_dir(&template_dir)
+            .args(["docker", "templates", "render", ".", "--answers"])
+            .arg(fx.path("smoke.toml"))
+            .args(["--output"])
+            .arg(&output)
+            .assert()
+            .code(1)
+            .stdout("");
+    }
+    assert!(!template_dir.join("missing").exists());
+    assert_eq!(
+        fs::read_to_string(template_dir.join("compose.yml")).unwrap(),
+        SMOKE_PLEX
+    );
+    assert_eq!(
+        fs::read_to_string(template_dir.join("template.toml")).unwrap(),
+        SMOKE_PLEX_TOML
+    );
+    assert!(
+        fs::symlink_metadata(fx.path("smoke.toml"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+
+    // Failures before write leave missing parents uncreated and existing files untouched.
+    let missing_out = fx.path("never-created/compose.yml");
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(&template_dir)
+        .args(["--output"])
+        .arg(&missing_out)
+        .assert()
+        .code(1)
+        .stdout("");
+    assert!(!fx.path("never-created").exists());
+
+    fx.template(
+        "broken",
+        "services:\n  [[ name ]]:\n    image: \"[[ missing ]]\"\n",
+        SMOKE_PLEX_TOML,
+    );
+    fx.sandbox.write("existing.yml", "old\n");
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/broken"))
+        .args(["--answers"])
+        .arg(fx.path("smoke.toml"))
+        .args(["--output"])
+        .arg(fx.path("existing.yml"))
+        .assert()
+        .code(1)
+        .stdout("");
+    assert_eq!(fx.sandbox.read("existing.yml"), "old\n");
+}
+
+#[test]
+fn render_rejects_bad_toml_answers_and_redacts_secrets_under_vv() {
+    let fx = Fixture::empty();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    let plex_dir = fx.path("folder/plex");
+
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(&plex_dir)
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(
+            predicate::str::contains("--set expose=<answer> (lan, caddy)")
+                .and(predicate::str::contains("--set media=<answer>")),
+        );
+
+    let bad_cases: [(&str, &str, &[&str]); 7] = [
+        ("media_read_only = \"yes\"\n", "use a boolean in TOML", &[]),
+        (
+            "PLEX_CLAIM = \"example-secret\"\n",
+            "holo env set PLEX_CLAIM",
+            &["example-secret"],
+        ),
+        (
+            "secret_token = \"example-secret\"\n",
+            "expose, hostname, media",
+            &["secret_token", "example-secret"],
+        ),
+        (
+            "expose = \"lan\"\nPLEX_CLAIM = 99999999999999999999999\n",
+            "invalid TOML at line 2",
+            &["99999999999999999999999", "PLEX_CLAIM"],
+        ),
+        (
+            "expose = \"lan\"\nexpose = \"caddy\"\n",
+            "invalid TOML at line 2",
+            &["caddy"],
+        ),
+        (
+            "[answers]\nexpose = \"example-secret\"\n",
+            "expose, hostname, media",
+            &["example-secret"],
+        ),
+        (
+            "expose = \"lan\"\nbad = \"example-secret\n",
+            "invalid TOML at line 2",
+            &["example-secret"],
+        ),
+    ];
+    for (index, (content, expected, forbidden)) in bad_cases.into_iter().enumerate() {
+        let path = fx.path(&format!("bad-{index}.toml"));
+        fs::write(&path, content).unwrap();
+        let assert = fx
+            .holo()
+            .args(["-vv", "docker", "templates", "render"])
+            .arg(&plex_dir)
+            .args(["--answers"])
+            .arg(&path)
+            .assert()
+            .code(1)
+            .stdout("");
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert!(stderr.contains(expected), "{content:?} -> {stderr}");
+        for secret in forbidden {
+            assert!(
+                !stderr.contains(secret),
+                "{content:?} leaked {secret:?} in {stderr}"
+            );
+        }
+    }
+
+    fx.sandbox.write(
+        "caddy.toml",
+        "expose = \"caddy\"\nhostname = \"plex.example.com\"\nmedia = \"/srv/media\"\n",
+    );
+    let assert = fx
+        .holo()
+        .args(["docker", "templates", "render"])
+        .arg(&plex_dir)
+        .args(["--answers"])
+        .arg(fx.path("caddy.toml"))
+        .args(["--set", "expose=lan"])
+        .assert()
+        .code(1)
+        .stdout("");
+    let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+    assert!(
+        stderr.contains("`hostname` cannot be answered because its condition is false")
+            && !stderr.contains("--set cannot answer"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn render_rejects_symlinks_invalid_names_controllers_oversize_and_bad_flags() {
+    let fx = Fixture::empty();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    let plex_dir = fx.path("folder/plex");
+
+    let linked = fx.path("folder/linked");
+    std::os::unix::fs::symlink(&plex_dir, &linked).unwrap();
+    for arg in [
+        linked.to_string_lossy().into_owned(),
+        format!("{}/", linked.display()),
+    ] {
+        fx.holo()
+            .args(["docker", "templates", "render", &arg, "--set", "expose=lan"])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains("is a link"));
+    }
+
+    for (bad_service, expected) in [("Bad_Name", "lowercase DNS label"), ("core", "is reserved")] {
+        fx.holo()
+            .args(["docker", "templates", "render"])
+            .arg(&plex_dir)
+            .args([
+                "--service",
+                bad_service,
+                "--set",
+                "expose=lan",
+                "--set",
+                "media=/srv/media",
+            ])
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains(expected));
+    }
+
+    fx.template(
+        "traefik",
+        "services:\n  [[ name ]]:\n    labels: [holo.ingress.controller=direct]\n",
+        NOTES_TOML,
+    );
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/traefik"))
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("only built-in templates"));
+
+    fx.template(
+        "sneaky",
+        "services:\n  [[ name ]]:\n    labels: [\"[[ media ]]=direct\"]\n",
+        SMOKE_PLEX_TOML,
+    );
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/sneaky"))
+        .args([
+            "--set",
+            "expose=lan",
+            "--set",
+            "media=holo.ingress.controller",
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("only built-in templates"));
+
+    let big_value = "a".repeat(200);
+    fx.template("huge", &"[[ media ]]".repeat(6_000), SMOKE_PLEX_TOML);
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/huge"))
+        .args([
+            "--set",
+            "expose=lan",
+            "--set",
+            &format!("media={big_value}"),
+        ])
+        .assert()
+        .code(1)
+        .stdout("")
+        .stderr(predicate::str::contains("larger than 1 MiB"));
+
+    fx.holo()
+        .args(["docker", "templates", "render", "--unknown-flag"])
+        .assert()
+        .code(2);
+}
+
+#[test]
+fn render_rejects_unreadable_non_utf8_and_oversized_answers_files() {
+    let fx = Fixture::new();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    let plex_dir = fx.path("folder/plex");
+
+    let non_utf8 = fx.path("non-utf8.toml");
+    fs::write(&non_utf8, b"expose = \"\xff\"\n").unwrap();
+    let oversized = fx.path("oversized.toml");
+    fs::write(&oversized, vec![b'#'; 256 * 1024 + 1]).unwrap();
+    for (path, expected) in [
+        (fx.path("does-not-exist.toml"), "cannot read"),
+        (non_utf8, "not UTF-8 text"),
+        (oversized, "larger than 256 KiB"),
+    ] {
+        fx.holo()
+            .args(["docker", "templates", "render"])
+            .arg(&plex_dir)
+            .args(["--answers"])
+            .arg(&path)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains(expected));
+    }
+}
+
+#[test]
+fn local_sentinel_is_rejected_everywhere_without_requests() {
+    let fx = Fixture::new();
+    fx.github.latest(
+        "l3uddz/holo",
+        Reply::ok(format!(r#"{{"tag_name": "v{VERSION}", "assets": []}}"#)),
+    );
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+
+    let assert_local_err = |err: &str| {
+        assert_has(err, &["local template render"]);
+        assert!(!err.contains("holo config set template_repos"), "{err}");
+    };
+
+    // Qualified lookup with the sentinel fails without suggesting template_repos or sending requests.
+    let err = fx.fails(&[
+        "docker",
+        "new",
+        "media/plex",
+        "--template",
+        "holo.local/templates/plex",
+    ]);
+    assert_local_err(&err);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+
+    // Render into a registered stack and verify `configure`, `update`, and `update --check`.
+    fx.holo()
+        .args(["docker", "templates", "render"])
+        .arg(fx.path("folder/plex"))
+        .args([
+            "--service",
+            "local-plex",
+            "--set",
+            "expose=lan",
+            "--set",
+            "media=/srv/media",
+            "--output",
+        ])
+        .arg(fx.path("stacks/media/local-plex/compose.yml"))
+        .assert()
+        .success();
+    let before = fx.compose("media/local-plex");
+
+    let err = fx.fails(&["docker", "configure", "media/local-plex"]);
+    assert_local_err(&err);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+
+    for repos_env in [DEFAULT_REPO, "holo.local/templates"] {
+        let requests = fx.github.api.paths().len();
+        let assert = fx
+            .holo()
+            .arg("update")
+            .env("HOLO_TEMPLATE_REPOS", repos_env)
+            .assert()
+            .success();
+        let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
+        assert_local_err(&stderr);
+        assert_eq!(fx.compose("media/local-plex"), before);
+
+        let check_out = fx
+            .holo()
+            .args(["update", "--check"])
+            .env("HOLO_TEMPLATE_REPOS", repos_env)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let check_out = String::from_utf8(check_out).unwrap();
+        assert!(
+            check_out.contains("media/local-plex") && check_out.contains("repository not listed"),
+            "{check_out}"
+        );
+        assert_eq!(
+            fx.github.api.paths()[requests..],
+            ["/repos/l3uddz/holo/releases/latest"; 2]
+        );
+    }
+
+    // With sentinel configured in `template_repos`, listing and bare-name lookup send no request.
+    let requests = fx.github.api.paths().len();
+    fx.holo()
+        .args(["docker", "templates"])
+        .env("HOLO_TEMPLATE_REPOS", "holo.local/templates")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("local template render"));
+    fx.holo()
+        .args(["docker", "new", "media/other", "--template", "plex"])
+        .env("HOLO_TEMPLATE_REPOS", "holo.local/templates")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("local template render"));
+    assert_eq!(fx.github.api.paths().len(), requests);
+}
