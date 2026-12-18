@@ -23,6 +23,7 @@ by step. For other terms, see [Words holo uses](README.md#words-holo-uses).
 | `holo docker configure <service> [--set <question>=<answer>] [--force]` | Change the answers of a service from a [community template](templates.md) |
 | `holo docker templates [--json]` | List the templates |
 | `holo docker templates check <folder>` | Check a folder of templates before you publish them |
+| `holo docker templates render <template-folder> [--service <name>] [--answers <file>] [--set <question>=<answer>] [--output <file>]` | Render one local template folder non-interactively to stdout or a file |
 | `holo docker override <service> [--label K=V] [--env K=V] [--unset-label K] [--unset-env K] [--compose-service <name>]` | Change `compose.local.yml` for the service, or open it in your editor, then validate the stack. See [Services](services.md#change-a-service-on-one-host-holo-docker-override) |
 
 `up`, `down`, `config`, `ls`, and `ps` act on the stacks that you name, in that

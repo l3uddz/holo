@@ -34,7 +34,9 @@ Cargo workspace; run commands from the repository root.
   `render.rs` fills in the `[[ ]]` and `[% %]` of a template,
   `template_check.rs` reads a rendered file with Compose for its service names
   and the access it asks for, `template_folder.rs` is
-  `holo docker templates check`,
+  `holo docker templates check` and `holo docker templates render` (which
+  records the reserved local sentinel `holo.local/templates`, rejected by
+  `Repos::listed` and `Repos::read`),
   `stack.rs` opens a stack and finds its services, `compose.rs` writes `.compose.auto.yml`, `mounts.rs` creates
   bind-mount paths, `project.rs` refuses a Compose project whose containers
   come from another folder, `images.rs` removes the images that `up` replaced,
