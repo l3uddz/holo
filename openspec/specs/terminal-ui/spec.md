@@ -178,7 +178,7 @@ The screen SHALL capture output only for agent, agent init, completions, config,
 
 #### Scenario: Read-only status and agent commands stay in the output pane
 
-- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `completions`, `docker ps`, `docker templates check`, or `docker restart` from the command palette
+- **WHEN** the user runs `system btrfs status`, `system doctor`, `backup schedule show`, `backup show`, `agent`, `agent init`, `completions`, `docker ps`, `docker templates check`, `docker templates render`, or `docker restart` from the command palette
 - **THEN** the screen runs the command in the Output pane without leaving the alternate screen
 - **AND** no stored `holo env` value appears in the output
 
