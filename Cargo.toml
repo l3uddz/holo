@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.25.1"
+version = "0.26.0"
 edition = "2024"
 rust-version = "1.98"
 license = "MIT OR Apache-2.0"
@@ -17,18 +17,18 @@ clap-verbosity-flag = { version = "3.0.4", default-features = false, features = 
 clap_complete = "4.6.12"
 dotenvy = "0.15.7"
 flate2 = "1.1.11"
-holo-agent = { path = "crates/holo-agent", version = "0.25.1" }
-holo-backup = { path = "crates/holo-backup", version = "0.25.1" }
-holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.25.1" }
-holo-config = { path = "crates/holo-config", version = "0.25.1" }
-holo-docker = { path = "crates/holo-docker", version = "0.25.1" }
-holo-http = { path = "crates/holo-http", version = "0.25.1" }
-holo-log = { path = "crates/holo-log", version = "0.25.1" }
-holo-release = { path = "crates/holo-release", version = "0.25.1" }
-holo-sys = { path = "crates/holo-sys", version = "0.25.1" }
-holo-system = { path = "crates/holo-system", version = "0.25.1" }
-holo-tui = { path = "crates/holo-tui", version = "0.25.1" }
-holo-update = { path = "crates/holo-update", version = "0.25.1" }
+holo-agent = { path = "crates/holo-agent", version = "0.26.0" }
+holo-backup = { path = "crates/holo-backup", version = "0.26.0" }
+holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.26.0" }
+holo-config = { path = "crates/holo-config", version = "0.26.0" }
+holo-docker = { path = "crates/holo-docker", version = "0.26.0" }
+holo-http = { path = "crates/holo-http", version = "0.26.0" }
+holo-log = { path = "crates/holo-log", version = "0.26.0" }
+holo-release = { path = "crates/holo-release", version = "0.26.0" }
+holo-sys = { path = "crates/holo-sys", version = "0.26.0" }
+holo-system = { path = "crates/holo-system", version = "0.26.0" }
+holo-tui = { path = "crates/holo-tui", version = "0.26.0" }
+holo-update = { path = "crates/holo-update", version = "0.26.0" }
 ignore = "0.4.25"
 minijinja = { version = "2.24.0", default-features = false, features = [
     "custom_syntax",
