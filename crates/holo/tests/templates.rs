@@ -2431,14 +2431,22 @@ fn render_rejects_symlinks_invalid_names_controllers_oversize_and_bad_flags() {
             .stderr(predicate::str::contains("is a link"));
     }
 
-    for bad_service in ["Bad_Name", "core"] {
+    for (bad_service, expected) in [("Bad_Name", "lowercase DNS label"), ("core", "is reserved")] {
         fx.holo()
             .args(["docker", "templates", "render"])
             .arg(&plex_dir)
-            .args(["--service", bad_service, "--set", "expose=lan"])
+            .args([
+                "--service",
+                bad_service,
+                "--set",
+                "expose=lan",
+                "--set",
+                "media=/srv/media",
+            ])
             .assert()
             .code(1)
-            .stdout("");
+            .stdout("")
+            .stderr(predicate::str::contains(expected));
     }
 
     fx.template(
@@ -2496,6 +2504,33 @@ fn render_rejects_symlinks_invalid_names_controllers_oversize_and_bad_flags() {
 }
 
 #[test]
+fn render_rejects_unreadable_non_utf8_and_oversized_answers_files() {
+    let fx = Fixture::new();
+    fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
+    let plex_dir = fx.path("folder/plex");
+
+    let non_utf8 = fx.path("non-utf8.toml");
+    fs::write(&non_utf8, b"expose = \"\xff\"\n").unwrap();
+    let oversized = fx.path("oversized.toml");
+    fs::write(&oversized, vec![b'#'; 256 * 1024 + 1]).unwrap();
+    for (path, expected) in [
+        (fx.path("does-not-exist.toml"), "cannot read"),
+        (non_utf8, "not UTF-8 text"),
+        (oversized, "larger than 256 KiB"),
+    ] {
+        fx.holo()
+            .args(["docker", "templates", "render"])
+            .arg(&plex_dir)
+            .args(["--answers"])
+            .arg(&path)
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(predicate::str::contains(expected));
+    }
+}
+
+#[test]
 fn local_sentinel_is_rejected_everywhere_without_requests() {
     let fx = Fixture::new();
     fx.github.latest(
@@ -2504,7 +2539,12 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
     );
     fx.template("plex", SMOKE_PLEX, SMOKE_PLEX_TOML);
 
-    // Qualified lookup with the sentinel fails without suggesting template_repos.
+    let assert_local_err = |err: &str| {
+        assert_has(err, &["local template render"]);
+        assert!(!err.contains("holo config set template_repos"), "{err}");
+    };
+
+    // Qualified lookup with the sentinel fails without suggesting template_repos or sending requests.
     let err = fx.fails(&[
         "docker",
         "new",
@@ -2512,8 +2552,8 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
         "--template",
         "holo.local/templates/plex",
     ]);
-    assert_has(&err, &["local template render"]);
-    assert!(!err.contains("holo config set template_repos"), "{err}");
+    assert_local_err(&err);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
 
     // Render into a registered stack and verify `configure`, `update`, and `update --check`.
     fx.holo()
@@ -2534,8 +2574,8 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
     let before = fx.compose("media/local-plex");
 
     let err = fx.fails(&["docker", "configure", "media/local-plex"]);
-    assert_has(&err, &["local template render"]);
-    assert!(!err.contains("holo config set template_repos"), "{err}");
+    assert_local_err(&err);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
 
     for repos_env in [DEFAULT_REPO, "holo.local/templates"] {
         let requests = fx.github.api.paths().len();
@@ -2546,11 +2586,7 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
             .assert()
             .success();
         let stderr = String::from_utf8(assert.get_output().stderr.clone()).unwrap();
-        assert_has(&stderr, &["local template render"]);
-        assert!(
-            !stderr.contains("holo config set template_repos"),
-            "{stderr}"
-        );
+        assert_local_err(&stderr);
         assert_eq!(fx.compose("media/local-plex"), before);
 
         let check_out = fx
