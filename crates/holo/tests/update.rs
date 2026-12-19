@@ -1966,3 +1966,50 @@ fn missing_sha256sums_entry_skips_archive_download() {
         ["/repos/l3uddz/holo/releases/latest", "/assets/sums"]
     );
 }
+
+#[test]
+fn update_migrates_caddy_v7_without_answers_to_v8_http3_false() {
+    let fx = Fixture::new();
+    fx.current_holo();
+    let v7_body = "# caddy: managed by holo from the caddy template.\nservices: {}\n";
+    let v7 = format!(
+        "# holo-template: template=caddy version=7 service=caddy sha256={}\n{v7_body}",
+        hex(v7_body.as_bytes())
+    );
+    let local_override = "services:\n  caddy:\n    labels:\n      example.keep: \"1\"\n";
+    fx.stack(
+        "infra",
+        &[
+            ("caddy/compose.yml", &v7),
+            ("caddy/compose.local.yml", local_override),
+        ],
+    );
+
+    fx.holo()
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("infra/caddy").and(predicate::str::contains("caddy 7  -> 8")),
+        );
+    assert_eq!(fx.sandbox.read("stacks/infra/caddy/compose.yml"), v7);
+
+    fx.holo()
+        .arg("update")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("holo docker up infra"));
+
+    let updated = fx.sandbox.read("stacks/infra/caddy/compose.yml");
+    assert!(updated.starts_with("# holo-template: template=caddy version=8 service=caddy "));
+    assert_eq!(
+        updated.lines().nth(2),
+        Some(r#"# holo-answers: {"http3":false}"#)
+    );
+    assert!(!updated.contains("protocol: \"udp\""));
+    assert!(updated.contains("holo.caddy.servers.protocols: \"h1 h2\""));
+    assert_eq!(
+        fx.sandbox.read("stacks/infra/caddy/compose.local.yml"),
+        local_override
+    );
+}
