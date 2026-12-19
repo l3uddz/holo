@@ -22,6 +22,7 @@ use crate::ingress::{self, Net, Plan, Settings};
 use crate::labels;
 use crate::mounts;
 use crate::networks;
+use crate::nocow;
 
 impl Deployment<'_> {
     /// Creates this stack's default network, each link network from
@@ -163,12 +164,14 @@ impl Deployment<'_> {
         self.check_project_keeping(&project, before)?;
         generated.announce();
         self.clear_overrides_on_error(compose::check_default_network(&config))?;
+        let nocow_plan = self.clear_overrides_on_error(nocow::validate(self.config, &config))?;
         let raw = self.raw_config()?;
         let (wired, plan) =
             self.clear_overrides_on_error(self.wire_overrides(&config, raw.as_ref()))?;
         self.warn_outdated_caddy();
         self.check_conventions(&config, raw.as_ref());
         self.bind_mounts(&config)?;
+        nocow::prepare(self.name, &nocow_plan.targets);
         Ok(Prepared {
             wired,
             inspected: Some((config, plan)),
