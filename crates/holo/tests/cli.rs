@@ -265,6 +265,14 @@ case "$(cat "$HOLO_TEST_DIR/editor-mode" 2>/dev/null)" in
     for attempt in 1 2 3 4 5; do sleep 0.2; done
     exit 1
     ;;
+  wait-signal)
+    cat "$HOLO_TEST_DIR/editor-text" >> "$file"
+    trap 'echo forwarded-TERM > "$HOLO_TEST_DIR/editor-signal"; exit 0' TERM
+    trap 'echo forwarded-HUP > "$HOLO_TEST_DIR/editor-signal"; exit 0' HUP
+    printf '%s\n' "$$" > "$HOLO_TEST_DIR/editor.pid"
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.1; done
+    exit 1
+    ;;
 esac
 "#;
 
@@ -8472,4 +8480,67 @@ fn docker_up_preserves_inherited_sighup_ignore() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
     assert!(stderr.contains("stack is up"), "{stderr}");
+}
+
+#[test]
+fn override_skips_whitespace_only_visual() {
+    let fx = override_fixture();
+    editor_mode(&fx, "append", "    labels:\n      a: \"1\"\n");
+    override_with_editor_group(&fx, "FOO=1 fake-editor")
+        .env("VISUAL", "   \t  ")
+        .assert()
+        .success();
+    assert!(fx.read(REDIS_LOCAL).contains("a: \"1\""));
+}
+
+fn wait_for_non_empty(path: &Path, label: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        assert!(Instant::now() < deadline, "{label} did not become ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_override_forwards(sig: &str, name: &str, expected_flag: &str) {
+    let fx = override_fixture();
+    editor_mode(&fx, "wait-signal", "");
+    let mut cmd = fx.std_holo();
+    cmd.process_group(0)
+        .env("EDITOR", "FOO=1 fake-editor")
+        .args(["docker", "override", "redis"])
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let holo_pid = child.id().to_string();
+    let editor_pid = wait_for_non_empty(&fx.path("editor.pid"), name);
+
+    let sent = std::process::Command::new("kill")
+        .args([sig, &holo_pid])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("interrupted by {name}")),
+        "{stderr}"
+    );
+    assert_eq!(fx.read("editor-signal"), expected_flag);
+    assert!(
+        !Path::new(&format!("/proc/{editor_pid}")).exists(),
+        "editor {editor_pid} stayed alive after {name}"
+    );
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_forwards_term_and_hup_to_forked_editor_without_orphans() {
+    assert_override_forwards("-TERM", "SIGTERM", "forwarded-TERM\n");
+    assert_override_forwards("-HUP", "SIGHUP", "forwarded-HUP\n");
 }

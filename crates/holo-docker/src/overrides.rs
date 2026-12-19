@@ -19,7 +19,7 @@ use std::time::Duration;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note, step};
-use holo_sys::signals::ConditionalDefaults;
+use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, kill_process};
@@ -464,9 +464,16 @@ impl Override<'_> {
 
 /// The variable that names the editor, and its value.
 fn editor() -> (&'static str, String) {
+    editor_from(|var| env::var_os(var).map(|value| value.to_string_lossy().into_owned()))
+}
+
+fn editor_from(get: impl Fn(&str) -> Option<String>) -> (&'static str, String) {
     for var in ["VISUAL", "EDITOR"] {
-        if let Some(value) = env::var_os(var).filter(|value| !value.is_empty()) {
-            return (var, value.to_string_lossy().into_owned());
+        if let Some(value) = get(var) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                return (var, trimmed.to_owned());
+            }
         }
     }
     ("the fallback", "vi".to_owned())
@@ -501,19 +508,26 @@ struct EditorSignals {
 
 impl EditorSignals {
     fn new() -> Result<Self> {
+        let (defaults_signals, watch_hup, watch_term) =
+            editor_signal_sets(unignored(&[SIGINT, SIGQUIT, SIGHUP, SIGTERM]));
         let mut signals = Self {
             defaults: ConditionalDefaults::register(
-                &[SIGINT, SIGQUIT, SIGHUP, SIGTERM],
+                &defaults_signals,
                 "cannot set the default editor signal action",
             )?,
             hangup: Arc::default(),
             terminate: Arc::default(),
             recorders: Vec::new(),
         };
-        for (signal, received) in [(SIGHUP, &signals.hangup), (SIGTERM, &signals.terminate)] {
-            let id = flag::register(signal, Arc::clone(received))
-                .context("cannot record editor signals")?;
-            signals.recorders.push(id);
+        for (watch, signal, received) in [
+            (watch_hup, SIGHUP, &signals.hangup),
+            (watch_term, SIGTERM, &signals.terminate),
+        ] {
+            if watch {
+                let id = flag::register(signal, Arc::clone(received))
+                    .context("cannot record editor signals")?;
+                signals.recorders.push(id);
+            }
         }
         signals.defaults.suppress();
         Ok(signals)
@@ -524,14 +538,15 @@ impl EditorSignals {
             if let Some(status) = child.try_wait()? {
                 return Ok(status);
             }
-            if self.terminate.load(Ordering::SeqCst) {
-                // The child is still unreaped, so its PID cannot be reused.
-                if let Err(err) = kill_process(Pid::from_child(&child), Signal::TERM)
-                    && err != Errno::SRCH
-                {
-                    warn!("cannot forward SIGTERM to the editor shell: {err}");
-                }
-                return child.wait();
+            let forwarded = if self.terminate.load(Ordering::SeqCst) {
+                Some(Signal::TERM)
+            } else if self.hangup.load(Ordering::SeqCst) {
+                Some(Signal::HUP)
+            } else {
+                None
+            };
+            if let Some(signal) = forwarded {
+                return forward_signal(&mut child, signal);
             }
             thread::sleep(Duration::from_millis(20));
         }
@@ -546,6 +561,105 @@ impl EditorSignals {
             None
         }
     }
+}
+
+fn editor_signal_sets(filter: SignalFilter) -> (Vec<i32>, bool, bool) {
+    match filter {
+        SignalFilter::Known(allowed) => {
+            let watch_hup = allowed.contains(&SIGHUP);
+            let watch_term = allowed.contains(&SIGTERM);
+            (allowed, watch_hup, watch_term)
+        }
+        // When `/proc/self/status` is unreadable, leave foreground terminal
+        // signals (SIGINT/SIGQUIT) alone while still forwarding HUP/TERM.
+        SignalFilter::Unknown => (vec![SIGHUP, SIGTERM], true, true),
+    }
+}
+
+/// Forwards `signal` to `sh`'s direct child processes (so editors spawned
+/// without `exec` do not survive orphaned behind `sh`) and waits for them to
+/// exit before signalling `sh` itself if it keeps running.
+fn forward_signal(child: &mut Child, signal: Signal) -> io::Result<ExitStatus> {
+    let children = direct_children(child.id());
+    if children.is_empty() {
+        signal_shell(child, signal);
+        return child.wait();
+    }
+    signal_all(&children, signal);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        let current = direct_children(child.id());
+        if !children.iter().any(|pid| current.contains(pid)) {
+            signal_all(&current, signal);
+            signal_shell(child, signal);
+            return child.wait();
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn signal_all(pids: &[Pid], signal: Signal) {
+    for &pid in pids {
+        let _ = kill_process(pid, signal);
+    }
+}
+
+fn signal_shell(child: &Child, signal: Signal) {
+    // The child is still unreaped, so its PID cannot be reused.
+    if let Err(err) = kill_process(Pid::from_child(child), signal)
+        && err != Errno::SRCH
+    {
+        warn!(
+            "cannot forward {} to the editor shell: {err}",
+            low_level::signal_name(signal.as_raw()).unwrap_or("signal")
+        );
+    }
+}
+
+fn direct_children(parent: u32) -> Vec<Pid> {
+    let path = format!("/proc/{parent}/task/{parent}/children");
+    if let Ok(text) = fs::read_to_string(&path) {
+        return parse_pids(&text);
+    }
+    direct_children_from_proc(Path::new("/proc"), parent)
+}
+
+fn parse_pids(text: &str) -> Vec<Pid> {
+    text.split_whitespace()
+        .filter_map(|token| token.parse::<i32>().ok().and_then(Pid::from_raw))
+        .collect()
+}
+
+fn direct_children_from_proc(proc_dir: &Path, parent: u32) -> Vec<Pid> {
+    let Ok(entries) = fs::read_dir(proc_dir) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let Some(pid_raw) = entry
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<i32>().ok())
+        else {
+            continue;
+        };
+        let Ok(stat) = fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        if stat_ppid(&stat) == Some(parent)
+            && let Some(pid) = Pid::from_raw(pid_raw)
+        {
+            found.push(pid);
+        }
+    }
+    found
+}
+
+fn stat_ppid(stat: &str) -> Option<u32> {
+    let (_, after_comm) = stat.rsplit_once(')')?;
+    after_comm.split_whitespace().nth(1)?.parse().ok()
 }
 
 impl Drop for EditorSignals {
@@ -670,5 +784,54 @@ mod tests {
                 "{invalid}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn editor_skips_empty_and_whitespace_only_variables() {
+        let pick = |visual: Option<&str>, editor: Option<&str>| {
+            editor_from(|var| match var {
+                "VISUAL" => visual.map(str::to_owned),
+                "EDITOR" => editor.map(str::to_owned),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            pick(Some("   \t "), Some(" nano -w ")),
+            ("EDITOR", "nano -w".into())
+        );
+        assert_eq!(pick(Some(""), Some("   ")), ("the fallback", "vi".into()));
+        assert_eq!(
+            pick(Some(" FOO=1 vim "), Some("nano")),
+            ("VISUAL", "FOO=1 vim".into())
+        );
+    }
+
+    #[test]
+    fn editor_signal_sets_respect_known_ignores_and_stay_conservative_on_unknown() {
+        assert_eq!(
+            editor_signal_sets(SignalFilter::Known(vec![SIGINT, SIGTERM])),
+            (vec![SIGINT, SIGTERM], false, true)
+        );
+        assert_eq!(
+            editor_signal_sets(SignalFilter::Unknown),
+            (vec![SIGHUP, SIGTERM], true, true)
+        );
+    }
+
+    #[test]
+    fn stat_ppid_handles_parentheses_and_spaces_in_comm() {
+        assert_eq!(stat_ppid("42 (vim (edit) 1) S 17 17 17 0"), Some(17));
+        assert_eq!(stat_ppid("10 (sh) S 1 1 1 0"), Some(1));
+        assert_eq!(stat_ppid("broken"), None);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join("100")).unwrap();
+        fs::write(dir.path().join("100/stat"), "100 (editor) S 55 55 55 0").unwrap();
+        fs::create_dir(dir.path().join("101")).unwrap();
+        fs::write(dir.path().join("101/stat"), "101 (other) S 1 1 1 0").unwrap();
+        assert_eq!(
+            direct_children_from_proc(dir.path(), 55),
+            vec![Pid::from_raw(100).unwrap()]
+        );
     }
 }
