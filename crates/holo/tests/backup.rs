@@ -7616,3 +7616,54 @@ fn zero_local_retention_dry_run_previews_local_removal_without_calling_rclone() 
         .stderr(predicate::str::contains("would remove run").not());
     assert!(old.join("manifest.toml").is_file());
 }
+
+#[test]
+fn zero_local_retention_without_remote_refuses_dry_run_when_config_is_missing() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.seed_run(FIRST_RUN);
+    let backups = fx.path("backups");
+    let config = fx.path("config/config.toml");
+    let host = fs::read_to_string(&config)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname = "))
+        .map(|value| value.trim_matches('"').to_owned());
+    fs::remove_file(&config).unwrap();
+
+    let mut cmd = fx.create();
+    cmd.arg("--dry-run")
+        .env("HOLO_BACKUP_DIR", &backups)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0");
+    if let Some(host) = host {
+        cmd.env("HOLO_HOSTNAME", host);
+    }
+    cmd.assert()
+        .code(1)
+        .stderr(predicate::str::contains("backup_keep_local"))
+        .stderr(predicate::str::contains("backup_remote"));
+}
+
+#[test]
+fn zero_local_retention_refuses_config_named_backup_last_run() {
+    let fx = Fixture::with_rclone();
+    let cfg = fx.path("config/backup-last-run.toml");
+    let contents = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    fs::write(&cfg, &contents).unwrap();
+    fx.seed_run(FIRST_RUN);
+
+    for args in [
+        &["backup", "create"][..],
+        &["backup", "create", "--dry-run"][..],
+        &["backup", "upload"][..],
+    ] {
+        fx.remote()
+            .args(args)
+            .env("HOLO_CONFIG", &cfg)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("backup-last-run.toml"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), contents);
+    }
+}

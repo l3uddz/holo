@@ -554,6 +554,9 @@ fn warn_pending(pending: usize, kept: usize) {
 }
 
 pub(crate) fn upload(config: &Config) -> Result<ExitCode> {
+    if run::keep_count(config, Key::BackupKeepLocal)? == 0 {
+        run::check_estimate_cache_path(config)?;
+    }
     let host = manifest::host_name(config)?;
     let interrupt = Interrupt::new(config)?;
     let remote = Remote::new(config, &host, &interrupt)?;

@@ -269,7 +269,8 @@ services:
   endings, no UTF-8 BOM, and plain or simply quoted top-level keys. Indent
   sequence items (`- item`) under their top-level key instead of starting them
   at column 0. Because holo checks for `extends` without Docker, avoid a lone
-  `extends` scalar (`MODE: extends` or `MODE: "extends"`), a quoted `"extends"`
+  `extends` scalar (`MODE: extends` or `MODE: "extends"`), an indented
+  `extends:` line inside a block scalar, a quoted `"extends"`
   in a comment, an inline `#` comment mentioning `extends` after a quote on the
   same line (such as `image: "nginx" # see: extends`), or quoted prose placing
   `extends` between YAML punctuation (such as `"Modes: extends, replaces"`).

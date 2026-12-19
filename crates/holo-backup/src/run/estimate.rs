@@ -3,8 +3,9 @@
 //! `0`.
 
 use std::collections::BTreeMap;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::Read as _;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
@@ -21,10 +22,38 @@ use crate::overview::{is_partial, run_folders};
 
 /// Maximum size accepted when reading `<config_dir>/backup-last-run.toml`.
 const CACHE_LIMIT: u64 = 1024 * 1024;
+const CACHE_FILE: &str = "backup-last-run.toml";
 
 /// Path of the per-host last healthy run estimate cache beside `config.toml`.
 pub(crate) fn cache_path(config: &Config) -> PathBuf {
-    config.path().with_file_name("backup-last-run.toml")
+    config.path().with_file_name(CACHE_FILE)
+}
+
+fn collides_with_config(config: &Config, cache: &Path) -> bool {
+    if config
+        .path()
+        .file_name()
+        .is_some_and(|name| name == CACHE_FILE)
+        || cache == config.path()
+    {
+        return true;
+    }
+    let (Ok(cfg), Ok(target)) = (fs::metadata(config.path()), fs::metadata(cache)) else {
+        return false;
+    };
+    cfg.dev() == target.dev() && cfg.ino() == target.ino()
+}
+
+/// Refuses a configuration path that would be overwritten by
+/// `backup-last-run.toml` when `backup_keep_local` is `0`.
+pub(crate) fn check_cache_path(config: &Config) -> Result<()> {
+    let cache = cache_path(config);
+    ensure!(
+        !collides_with_config(config, &cache),
+        "the config file {} cannot be named or share a file with {CACHE_FILE}, which holds the backup estimate cache when backup_keep_local is 0; rename the config file",
+        config.path().display(),
+    );
+    Ok(())
 }
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
@@ -76,7 +105,11 @@ impl Estimate {
         if let Some(local) = Self::read_local(base, host)? {
             return Ok(local);
         }
-        Ok(read_cache(&cache_path(config), host))
+        let path = cache_path(config);
+        if collides_with_config(config, &path) {
+            return Ok(Self::default());
+        }
+        Ok(read_cache(&path, host))
     }
 
     fn from_manifest(name: String, manifest: &Manifest) -> Self {
@@ -130,6 +163,10 @@ pub(super) fn save_for_manifest(config: &Config, manifest: &Manifest) {
     if !manifest.healthy() || !is_zero_local(config) {
         return;
     }
+    if let Err(err) = check_cache_path(config) {
+        warn!("{err:#}");
+        return;
+    }
     let estimate = Estimate::from_manifest(manifest.time.clone(), manifest);
     let path = cache_path(config);
     if let Err(err) = write_cache(&path, &manifest.host, &estimate) {
@@ -145,6 +182,10 @@ pub(super) fn save_for_manifest(config: &Config, manifest: &Manifest) {
 /// retention deletes runs.
 pub(crate) fn refresh_from_local(config: &Config, base: &Path, host: &str) {
     if !is_zero_local(config) {
+        return;
+    }
+    if let Err(err) = check_cache_path(config) {
+        warn!("{err:#}");
         return;
     }
     let local = match Estimate::read_local(base, host) {
@@ -204,7 +245,7 @@ fn entry_for_host(path: &Path, mut cache: CacheFile, host: &str) -> Estimate {
 fn load_cache_file(path: &Path) -> Result<Option<CacheFile>> {
     let fd = match open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     ) {
         Ok(fd) => fd,
@@ -405,5 +446,35 @@ mod tests {
                 .get("plex"),
             Some(&55_555)
         );
+    }
+
+    #[test]
+    fn refuses_cache_path_colliding_with_config_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let backups = tmp.path().join("backups");
+        fs::create_dir_all(&backups).unwrap();
+
+        let direct_path = tmp.path().join("backup-last-run.toml");
+        let original = "backup_keep_local = \"0\"\n";
+        fs::write(&direct_path, original).unwrap();
+        let direct = Config::load_from(direct_path.clone(), |_| None).unwrap();
+        let err = check_cache_path(&direct).unwrap_err().to_string();
+        assert!(err.contains("backup-last-run.toml"), "{err}");
+
+        let manifest = healthy_manifest("20261201T030000Z", "nuc", 12_345);
+        save_for_manifest(&direct, &manifest);
+        assert_eq!(fs::read_to_string(&direct_path).unwrap(), original);
+        assert_eq!(
+            Estimate::read(&backups, &direct, "nuc").unwrap(),
+            Estimate::default()
+        );
+
+        // A config symlink pointing at backup-last-run.toml is also refused.
+        let alias_path = tmp.path().join("my-config.toml");
+        std::os::unix::fs::symlink(&direct_path, &alias_path).unwrap();
+        let aliased = Config::load_from(alias_path, |_| None).unwrap();
+        assert!(check_cache_path(&aliased).is_err());
+        save_for_manifest(&aliased, &manifest);
+        assert_eq!(fs::read_to_string(&direct_path).unwrap(), original);
     }
 }

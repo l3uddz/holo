@@ -29,7 +29,8 @@ use crate::stops::{self, Containers};
 use crate::verify;
 
 pub(crate) use self::estimate::{
-    cache_path as estimate_cache_path, refresh_from_local as refresh_estimate_cache,
+    cache_path as estimate_cache_path, check_cache_path as check_estimate_cache_path,
+    refresh_from_local as refresh_estimate_cache,
 };
 pub(crate) use self::retention_run::{delete_local_runs, keep_count, read_local_runs};
 
@@ -40,6 +41,7 @@ pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Resul
         args,
     };
     if args.dry_run {
+        request.check_zero_local_config()?;
         if let Some(message) = request.missing_config_message()? {
             warn!("the run would fail: {message}");
             return Ok(ExitCode::SUCCESS);
@@ -109,12 +111,18 @@ impl Create<'_> {
         self.prepare_with_lock(lock)
     }
 
+    fn check_zero_local_config(&self) -> Result<()> {
+        if keep_count(self.config, Key::BackupKeepLocal)? == 0 {
+            ensure!(
+                self.config.get(Key::BackupRemote).is_some(),
+                "backup_keep_local is 0, which requires backup_remote to be set. Set backup_remote, or raise backup_keep_local to at least 1"
+            );
+            check_estimate_cache_path(self.config)?;
+        }
+        Ok(())
+    }
+
     fn prepare_with_lock(&self, lock: BackupLock) -> Result<Prepared> {
-        ensure!(
-            keep_count(self.config, Key::BackupKeepLocal)? > 0
-                || self.config.get(Key::BackupRemote).is_some(),
-            "backup_keep_local is 0, which requires backup_remote to be set. Set backup_remote, or raise backup_keep_local to at least 1"
-        );
         let host = prepare(self.config, self.args.dry_run)?;
         let base = manifest::backup_dir(self.config)?;
         let plan = Plan::load(
@@ -143,6 +151,7 @@ impl Create<'_> {
         } else {
             None
         };
+        interrupt.finish("backup", self.check_zero_local_config())?;
         if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
             anyhow::bail!("{message}");
         }
