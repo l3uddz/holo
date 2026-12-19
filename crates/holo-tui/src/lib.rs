@@ -25,7 +25,7 @@ use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
 use crate::state::{App, Effect};
-use crate::terminal::{Screen, SessionSignals};
+use crate::terminal::{BinaryId, Screen, SessionSignals};
 use crate::theme::Theme;
 
 /// Reports CLI entries, fields, or policy tables that the TUI cannot use.
@@ -48,18 +48,22 @@ pub fn run(command: clap::Command) -> Result<()> {
         "holo tui requires a terminal on stdin and stdout"
     );
     let program = std::env::current_exe().context("failed to find the holo executable")?;
+    let started_binary = BinaryId::current_exe();
     let _quiet = set_default(NoSubscriber::default());
-    let mut signals = terminal::register_signals()?;
+    let signals = terminal::register_signals()?;
     let catalog = palette::Catalog::new(&command);
     drop(command);
-    terminal::with_screen(|terminal| interact(terminal, &program, catalog, &mut signals))
+    terminal::with_screen(|terminal| {
+        interact(terminal, &program, started_binary, catalog, &signals)
+    })
 }
 
 fn interact(
     terminal: &mut Screen,
     program: &Path,
+    started_binary: Option<BinaryId>,
     catalog: palette::Catalog,
-    signals: &mut SessionSignals,
+    signals: &SessionSignals,
 ) -> Result<()> {
     let refresh = Refresh::start()?;
     let theme = Theme::terminal();
@@ -83,7 +87,7 @@ fn interact(
             Effect::BackupsToggled => refresh.set_backups(app.show_backups),
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
-                terminal::handoff(terminal, program, &action, signals)?;
+                terminal::handoff(terminal, program, started_binary, &action, signals)?;
                 refresh_after_command(&mut app, &refresh);
             }
             Effect::Interrupt => {

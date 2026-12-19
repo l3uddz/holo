@@ -954,6 +954,36 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
 
 #[cfg(target_os = "linux")]
 #[test]
+fn tui_external_sigint_and_sigquit_restore_the_terminal_and_stop_pane_groups() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    for (signal, reason) in [
+        (Signal::INT, "received SIGINT"),
+        (Signal::QUIT, "received SIGQUIT"),
+    ] {
+        let fx = Fixture::new().with_bin("slow-pane");
+        let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
+        let groups = start_slow_tui_pane(&fx, &mut master, SlowPane::Config);
+        let cooked = LocalModes::ICANON | LocalModes::ECHO;
+        assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
+
+        kill_process(Pid::from_child(&tui.child), signal).unwrap();
+        let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+        assert_tui_exit_reason(&mut tui, deadline, reason);
+        for group in groups {
+            group.assert_gone(deadline);
+        }
+
+        let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
+        assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1000l"));
+        assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
+        assert!(tcgetattr(&slave).unwrap().local_modes.contains(cooked));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 fn tui_second_interrupt_stops_the_docker_process_group() {
     for action in [SlowPane::Config, SlowPane::Restart] {
         let fx = Fixture::new().with_bin("slow-pane");
