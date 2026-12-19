@@ -184,7 +184,7 @@ impl Draft {
         )?;
         let contents = managed::from_repository(template, service, &responses.answers)
             .with_context(|| format!("cannot use the {template}"))?;
-        let compose = ComposeFile::read(&contents, &config.exports())
+        let compose = ComposeFile::read(&contents, &config.preference_exports())
             .with_context(|| format!("Compose refuses the {template}"))?;
         compose
             .check_names(service)

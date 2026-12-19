@@ -6,7 +6,9 @@ settings such as tokens with `holo env`. For other terms, see
 
 A preference is a host setting, such as the folder for app data. A key
 setting is a variable that only you have, such as a tunnel token. holo gives
-both to every `docker` command and plugin that it runs.
+preferences to every `docker` command and plugin that it runs, and gives key
+settings only to `docker compose` commands that resolve a stack and to
+plugins.
 
 ## Set preferences: `holo config`
 
@@ -137,8 +139,11 @@ print their own output, and plugins get the full values.
 
 ### Use a key setting in a stack
 
-Every `docker` command and plugin that holo runs gets the key settings. A
-Compose file can read a value and stop with a hint when it is missing:
+Every `docker compose` command that resolves a stack and every plugin gets
+the key settings. Plain `docker` commands (`ps`, `logs`, `restart`, `exec`,
+`network`, `image`, `login`, `inspect`, and backup helpers) and template
+checks get only `HOLO_*` preferences. A Compose file can read a value and
+stop with a hint when it is missing:
 `${TUNNEL_TOKEN:?run holo env set TUNNEL_TOKEN}`.
 
 If a variable is set and not empty in the environment of holo, it wins over

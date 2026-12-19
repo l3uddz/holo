@@ -89,7 +89,7 @@ impl Names {
         let defined = if let Some((template, _)) = file.header.built_in() {
             built_in_names(template, owner, &file.header.service)
         } else if matches!(file.header.origin, Origin::Repository { .. }) {
-            let Ok(compose) = ComposeFile::read(&file.text(), &config.exports()) else {
+            let Ok(compose) = ComposeFile::read(&file.text(), &config.preference_exports()) else {
                 // The user can have edited the file, so the message of
                 // Compose could quote a value of theirs.
                 warn!(

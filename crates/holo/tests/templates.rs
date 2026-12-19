@@ -42,6 +42,9 @@ const DEFAULT_REPO: &str = "l3uddz/holo-templates";
 /// comment makes it fail as Compose does for a wrong file.
 const DOCKER: &str = r#"#!/bin/sh
 echo "$@" >> "$DOCKER_LOG"
+if [ -n "${DOCKER_ENV:-}" ]; then
+  env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | sort >> "$DOCKER_ENV"
+fi
 file=
 while [ $# -gt 0 ]; do
   [ "$1" = -f ] && file=$2
@@ -100,7 +103,8 @@ impl Fixture {
         );
         cmd.env("HOLO_GITHUB_API", self.github.api.base())
             .env("HOLO_STACKS_DIR", self.path("stacks"))
-            .env("DOCKER_LOG", self.docker_log());
+            .env("DOCKER_LOG", self.docker_log())
+            .env("DOCKER_ENV", self.path("docker.env"));
         cmd
     }
 
@@ -2624,4 +2628,24 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
         .code(1)
         .stderr(predicate::str::contains("local template render"));
     assert_eq!(fx.github.api.paths().len(), requests);
+}
+
+#[test]
+fn template_check_does_not_receive_env_toml_secrets() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["env", "set", "TUNNEL_TOKEN"])
+        .write_stdin("s3cr3t-token\n")
+        .assert()
+        .success();
+    fx.template(
+        "app",
+        "services:\n  app:\n    image: example/app:1\n",
+        "description = 'Example app'\n",
+    );
+
+    fx.check().success();
+    let docker_env = fs::read_to_string(fx.path("docker.env")).unwrap();
+    assert!(docker_env.contains("HOLO_DATA_DIR="), "{docker_env}");
+    assert!(!docker_env.contains("TUNNEL_TOKEN="), "{docker_env}");
 }

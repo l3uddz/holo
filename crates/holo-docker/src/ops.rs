@@ -183,7 +183,7 @@ pub(crate) fn restart(config: &Config, opts: &RestartArgs) -> Result<()> {
         );
         Cmd::new("docker", args)
             .interrupt(interrupt)
-            .envs(&config.exports())
+            .envs(&config.preference_exports())
             .run(&resolved.stack_root)?;
         done!("restarted {}", resolved.label);
         Ok(())
@@ -436,7 +436,7 @@ fn list_managed(
     args.push(FORMAT.to_owned());
     let out = Cmd::new("docker", args)
         .interrupt(interrupt)
-        .envs(&config.exports())
+        .envs(&config.preference_exports())
         .output(Path::new("."))?;
     Ok(parse(&out))
 }
@@ -573,7 +573,7 @@ fn run_passthrough(config: &Config, args: &[String], label: &str) -> Result<Exit
         let _signals = ConditionalDefaults::for_foreground_child()?;
         Command::new("docker")
             .args(args)
-            .envs(config.exports())
+            .envs(config.preference_exports())
             .status()
     };
     match status {

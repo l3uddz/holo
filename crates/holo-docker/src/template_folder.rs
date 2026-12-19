@@ -78,7 +78,7 @@ const COMBINATIONS: usize = 256;
 /// Checks each template in `folder` by the rules for a release, and logs
 /// one line for a valid template and one error for each problem.
 pub(crate) fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
-    let envs = config.exports();
+    let envs = config.preference_exports();
     let mut found = false;
     let mut failed = false;
     for name in subfolders(folder)? {

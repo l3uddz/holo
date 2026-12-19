@@ -154,7 +154,7 @@ pub fn overview(config: &Config) -> Overview {
             FORMAT,
         ],
     )
-    .envs(&config.exports())
+    .envs(&config.preference_exports())
     .output(Path::new("."));
     let projects = ps.as_deref().map_or_default(parse);
     Overview {

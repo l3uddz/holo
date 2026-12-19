@@ -63,6 +63,7 @@ pub(crate) struct Deployment<'a> {
     dns: bool,
     quiet: bool,
     env: OnceCell<Vec<(String, String)>>,
+    docker_env: OnceCell<Vec<(String, String)>>,
     /// Service names that another registered stack also uses, each with
     /// the name of that stack.
     elsewhere: BTreeMap<String, String>,
@@ -115,18 +116,29 @@ impl<'a> Deployment<'a> {
             dns: false,
             quiet: false,
             env: OnceCell::new(),
+            docker_env: OnceCell::new(),
             elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
             interrupt: interrupt.clone(),
         }
     }
 
+    /// Variables for plain `docker` and non-interpolating commands: only
+    /// `HOLO_*` host preferences, never `env.toml` secrets.
+    fn docker_env(&self) -> &[(String, String)] {
+        self.docker_env
+            .get_or_init(|| self.config.preference_exports())
+    }
+
+    /// Variables for interpolating `docker compose` commands: `HOLO_*`
+    /// preferences (plus detected `HOLO_DOCKER_GID`) and stored `env.toml`
+    /// variables.
     fn env(&self) -> &[(String, String)] {
         self.env.get_or_init(|| {
             let mut env = self.config.exports();
             // The preference, or its environment override, wins over detection.
             if self.config.get(Key::DockerGid).is_none() {
                 env.extend(
-                    socket::docker_gid(&env, self.stack.root(), &self.interrupt)
+                    socket::docker_gid(self.docker_env(), self.stack.root(), &self.interrupt)
                         .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
                 );
             }
@@ -256,7 +268,7 @@ impl<'a> Deployment<'a> {
         }
 
         if let Some((project, before, config)) = images {
-            let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
+            let docker = images::Docker::new(self.docker_env(), self.stack.root(), &self.interrupt);
             images::remove_replaced(&docker, &project, &before, config)?;
         }
 
@@ -308,7 +320,7 @@ impl<'a> Deployment<'a> {
     /// `project`, so that Compose never removes or stops them.
     pub(crate) fn check_project(&self, project: &str) -> Result<()> {
         project::check(
-            self.env(),
+            self.docker_env(),
             self.stack.root(),
             self.name,
             project,
@@ -642,7 +654,7 @@ impl<'a> Deployment<'a> {
     /// ingress networks, unless a network with that exact name exists.
     /// Never creates another stack's discovered network.
     fn ensure_networks(&self, wired: &Wired, project: Option<&str>) -> Result<()> {
-        let names = self.output(Cmd::new(
+        let names = self.output_docker(Cmd::new(
             "docker",
             ["network", "ls", "--format", "{{.Name}}"],
         ))?;
@@ -702,14 +714,14 @@ impl<'a> Deployment<'a> {
             args.push(label);
         }
         args.push(network);
-        self.run(Cmd::new("docker", args))
+        self.run_docker(Cmd::new("docker", args))
     }
 
     fn controllers(&self) -> Controllers<'_> {
         Controllers::new(
             self.config,
             self.name,
-            self.env(),
+            self.docker_env(),
             self.stack.root(),
             &self.interrupt,
         )
@@ -812,7 +824,7 @@ impl<'a> Deployment<'a> {
                 return Ok(None);
             }
         };
-        let docker = images::Docker::new(self.env(), self.stack.root(), &self.interrupt);
+        let docker = images::Docker::new(self.docker_env(), self.stack.root(), &self.interrupt);
         let before = images::before(&docker, &project)?;
         Ok(before.map(|before| (project, before, config)))
     }
@@ -1019,7 +1031,7 @@ impl<'a> Deployment<'a> {
             return Ok(None);
         }
         let raw = self
-            .output(compose::command(
+            .output_docker(compose::command(
                 self.stack,
                 ["config", "--no-interpolate", "--format", "json"],
                 Overrides::NONE,
@@ -1088,7 +1100,11 @@ impl<'a> Deployment<'a> {
                 .or_else(|| self.exported(key))
         };
         let current_user = || {
-            let user = self.output(Cmd::new("id", ["-un"])).ok()?;
+            let user = Cmd::new("id", ["-un"])
+                .interrupt(&self.interrupt)
+                .output(self.stack.root())
+                .map_err(|err| debug!("could not determine current user with `id -un`: {err:#}"))
+                .ok()?;
             Some(user.trim().to_owned())
         };
 
@@ -1104,10 +1120,10 @@ impl<'a> Deployment<'a> {
             "logging in to ghcr.io as {}",
             holo_config::mask(credentials.user())
         );
-        self.run(credentials.login_command())
+        self.run_docker(credentials.login_command())
     }
 
-    /// The value holo passes to child processes as `name`, if any.
+    /// The value holo exports for Compose as `name`, if any.
     fn exported(&self, name: &str) -> Option<String> {
         self.env()
             .iter()
@@ -1129,9 +1145,21 @@ impl<'a> Deployment<'a> {
             .run(self.stack.root())
     }
 
+    fn run_docker(&self, cmd: Cmd) -> Result<()> {
+        cmd.interrupt(&self.interrupt)
+            .envs(self.docker_env())
+            .run(self.stack.root())
+    }
+
     fn output(&self, cmd: Cmd) -> Result<String> {
         cmd.interrupt(&self.interrupt)
             .envs(self.env())
+            .output(self.stack.root())
+    }
+
+    fn output_docker(&self, cmd: Cmd) -> Result<String> {
+        cmd.interrupt(&self.interrupt)
+            .envs(self.docker_env())
             .output(self.stack.root())
     }
 }

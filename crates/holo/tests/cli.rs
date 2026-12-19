@@ -48,7 +48,15 @@ macro_rules! sweep {
 /// exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
-env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
+env_snapshot=$(env | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort)
+case "$*" in
+  compose*--no-interpolate*)
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env" ;;
+  compose*)
+    printf '%s\n' "$env_snapshot" > "$HOLO_TEST_DIR/docker.env" ;;
+  *)
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env" ;;
+esac
 case "$*" in
   "context inspect"*)
     [ -e "$HOLO_TEST_DIR/terminate-inspect" ] && { kill -s TERM "$PPID"; exit 1; }
@@ -315,6 +323,8 @@ exit 1
 /// Fake `docker` for `ps`, `logs`, `restart`, and `exec`.
 const OPS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+env_snapshot=$(env | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort)
+printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env"
 case "$1" in
   ps)
     [ -e "$HOLO_TEST_DIR/ps-fails" ] && { echo "daemon down" >&2; exit 1; }
@@ -362,6 +372,16 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     ("ops", &[("docker", OPS_DOCKER)]),
+    (
+        "probe-id",
+        &[
+            ("docker", FAKE_DOCKER),
+            (
+                "id",
+                "#!/bin/sh\nenv | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > \"$HOLO_TEST_DIR/id.env\"\necho probed-user\n",
+            ),
+        ],
+    ),
     (
         "override",
         &[
@@ -6238,6 +6258,11 @@ fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
         fx.read("docker.env")
             .contains("TUNNEL_TOKEN=s3cr3t-token\n")
     );
+    let plain_env = fx.read("non-interpolating.env");
+    assert!(plain_env.contains("=== context inspect "), "{plain_env}");
+    assert!(plain_env.contains("--no-interpolate"), "{plain_env}");
+    assert!(plain_env.contains("HOLO_DATA_DIR=/opt\n"), "{plain_env}");
+    assert!(!plain_env.contains("TUNNEL_TOKEN="), "{plain_env}");
 
     // A non-empty variable in holo's environment wins.
     fx.holo()
@@ -6254,6 +6279,73 @@ fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
         .stdout("token=s3cr3t-token\n")
         .stderr(predicate::str::contains("with TUNNEL_TOKEN=s********n"))
         .stderr(predicate::str::contains("s3cr3t").not());
+}
+
+fn assert_no_stored_secrets(log: &str, commands: &[&str]) {
+    for expected in commands {
+        assert!(log.contains(expected), "missing {expected} in:\n{log}");
+    }
+    assert!(!log.contains("TUNNEL_TOKEN="), "{log}");
+    assert!(!log.contains("GHCR_TOKEN="), "{log}");
+}
+
+#[test]
+fn plain_docker_and_host_probes_in_up_never_receive_env_toml_secrets() {
+    let fx = Fixture::new().with_bin("probe-id");
+    fx.store("TUNNEL_TOKEN", "s3cr3t-token");
+    fx.store("GHCR_TOKEN", "ghcr-s3cr3t");
+
+    fx.holo().args(["docker", "up"]).assert().success();
+
+    let compose_env = fx.read("docker.env");
+    assert!(
+        compose_env.contains("TUNNEL_TOKEN=s3cr3t-token\n"),
+        "{compose_env}"
+    );
+    let plain_env = fx.read("non-interpolating.env");
+    assert!(plain_env.contains("HOLO_DATA_DIR=/opt\n"), "{plain_env}");
+    assert_no_stored_secrets(
+        &plain_env,
+        &[
+            "=== context inspect ",
+            "=== login ghcr.io ",
+            "=== network ls",
+            "=== network create ",
+            "=== ps -a ",
+            "--no-interpolate",
+        ],
+    );
+
+    let id_env = fx.read("id.env");
+    assert_no_stored_secrets(&id_env, &[]);
+    assert!(!id_env.contains("HOLO_DATA_DIR="), "{id_env}");
+}
+
+#[test]
+fn docker_ops_commands_never_receive_env_toml_secrets() {
+    let ops = Fixture::new().with_bin("ops");
+    ops.store("TUNNEL_TOKEN", "s3cr3t-token");
+    ops.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\n");
+    ops.holo().args(["docker", "ps"]).assert().success();
+    ops.holo()
+        .args(["docker", "logs", "redis"])
+        .assert()
+        .success();
+    ops.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .success();
+    ops.holo()
+        .args(["docker", "exec", "redis", "--", "true"])
+        .assert()
+        .success();
+
+    let ops_env = ops.read("non-interpolating.env");
+    assert!(ops_env.contains("HOLO_DATA_DIR=/opt\n"), "{ops_env}");
+    assert_no_stored_secrets(
+        &ops_env,
+        &["=== ps ", "=== logs ", "=== restart ", "=== exec "],
+    );
 }
 
 #[test]

@@ -21,7 +21,7 @@ use crate::networks;
 /// A failed command warns and never fails the caller; only an interruption
 /// returns an error.
 pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) -> Result<()> {
-    let env = config.exports();
+    let env = config.preference_exports();
     let docker = |args: &[&str]| {
         Cmd::new("docker", args.iter().copied())
             .interrupt(interrupt)
