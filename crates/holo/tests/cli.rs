@@ -319,7 +319,7 @@ esac
 
 const SLOW_PANE_DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\n' ;;
+  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\t\n' ;;
   *"config --quiet"|"restart redis")
     trap '' INT TERM HUP
     printf '%s %s\n' "$PPID" "$$" > "$HOLO_TEST_DIR/pane-group"
@@ -331,7 +331,7 @@ esac
 /// A foreground plugin or Docker client that handles a terminal signal.
 const FOREGROUND_CHILD: &str = r#"#!/bin/sh
 case "$1" in
-  ps) printf 'stack\tredis\tredis\trunning\tUp\n'; exit 0 ;;
+  ps) printf 'stack\tredis\tredis\trunning\tUp\t\n'; exit 0 ;;
   logs) code=0 ;;
   *) code=7 ;;
 esac
@@ -3446,7 +3446,8 @@ fn docker_cleans_up_staging_when_preparing_labels_fails() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains("failed to read").and(predicate::str::contains(GENERATED[1])),
+            predicate::str::contains("failed to replace")
+                .and(predicate::str::contains(GENERATED[1])),
         );
 
     assert_eq!(fx.read(GENERATED[0]), "# old auto\n");
