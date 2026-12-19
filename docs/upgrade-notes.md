@@ -5,6 +5,13 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## `locks` cannot be a symbolic link
+
+`holo docker up`, `down`, and `config` now fail if the `locks` directory
+inside your configuration directory is a symbolic link. Before, holo followed
+a symlink at `<config_dir>/locks`. If you linked that folder, replace the
+link with a real directory (mode `0700`) before running holo again.
+
 ## `up` and `config` refuse a broken service-folder link
 
 `holo docker up` and `holo docker config` now fail when a visible link in

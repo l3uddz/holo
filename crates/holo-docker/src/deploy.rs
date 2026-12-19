@@ -24,7 +24,7 @@ use crate::infra;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::interrupt::{Interrupt, Interrupted};
 use crate::labels;
-use crate::lock::StackLock;
+use crate::lock::{NetworksLock, StackLock};
 use crate::managed;
 use crate::mounts;
 use crate::networks;
@@ -234,6 +234,7 @@ impl<'a> Deployment<'a> {
             .inspected
             .as_ref()
             .and_then(|(config, _)| compose::project_name(config).ok());
+        let networks_lock = NetworksLock::shared(self.config, &self.interrupt)?;
         self.ensure_networks(&prepared.wired, project.as_deref())?;
         let controllers = self.controllers();
         let attach =
@@ -260,6 +261,7 @@ impl<'a> Deployment<'a> {
         changing.set(true);
         let own_controllers = Targets::for_recreated(attach, &prepared.wired.controllers);
         self.start_containers(prepared.wired.overrides, &own_controllers)?;
+        drop(networks_lock);
         for net in prepared.wired.routes {
             controllers.check(net)?;
         }
@@ -714,7 +716,33 @@ impl<'a> Deployment<'a> {
             args.push(label);
         }
         args.push(network);
-        self.run_docker(Cmd::new("docker", args))
+        match self.run_docker(Cmd::new("docker", args)) {
+            Ok(()) => Ok(()),
+            Err(err) => self.recover_concurrent_network_create(network, err),
+        }
+    }
+
+    fn recover_concurrent_network_create(&self, network: &str, err: anyhow::Error) -> Result<()> {
+        let err = self.interrupt.before_recovery(err)?;
+        match self.network_exists(network) {
+            Ok(true) => {
+                debug!("docker network {network} already created by another deploy");
+                Ok(())
+            }
+            Ok(false) => Err(err),
+            Err(ls_err) => {
+                let _ = self.interrupt.before_recovery(ls_err)?;
+                Err(err)
+            }
+        }
+    }
+
+    fn network_exists(&self, network: &str) -> Result<bool> {
+        let names = self.output_docker(Cmd::new(
+            "docker",
+            ["network", "ls", "--format", "{{.Name}}"],
+        ))?;
+        Ok(names.lines().any(|name| name == network))
     }
 
     fn controllers(&self) -> Controllers<'_> {

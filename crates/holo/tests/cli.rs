@@ -66,7 +66,13 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/managed-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/managed-networks" 2>/dev/null; true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
-  "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "network create"*)
+    for name; do :; done
+    echo "$name" >> "$HOLO_TEST_DIR/networks"
+    if [ -e "$HOLO_TEST_DIR/network-create-race" ]; then
+      echo "Error response from daemon: network with name $name already exists" >&2
+      exit 1
+    fi ;;
   "network rm "*) [ -e "$HOLO_TEST_DIR/network-rm-fails" ] && exit 1; true ;;
   "ps -a --format {{.Networks}}") cat "$HOLO_TEST_DIR/container-networks" 2>/dev/null; true ;;
   "ps -a -q --no-trunc"*) true ;;
@@ -176,7 +182,13 @@ case "$*" in
   "network ls"*)
     [ -e "$HOLO_TEST_DIR/network-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
-  "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "network create"*)
+    for name; do :; done
+    echo "$name" >> "$HOLO_TEST_DIR/networks"
+    if [ -e "$HOLO_TEST_DIR/network-create-race" ]; then
+      echo "Error response from daemon: network with name $name already exists" >&2
+      exit 1
+    fi ;;
   "network connect"*) [ -e "$HOLO_TEST_DIR/connect-fails" ] && exit 1; true ;;
   *" up -d "*)
     if [ -e "$HOLO_TEST_DIR/attach-after-up" ]; then
@@ -8543,4 +8555,87 @@ fn assert_override_forwards(sig: &str, name: &str, expected_flag: &str) {
 fn override_forwards_term_and_hup_to_forked_editor_without_orphans() {
     assert_override_forwards("-TERM", "SIGTERM", "forwarded-TERM\n");
     assert_override_forwards("-HUP", "SIGHUP", "forwarded-HUP\n");
+}
+
+fn open_networks_lock(fx: &Fixture) -> fs::File {
+    let locks_dir = fx.path("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join("networks.lock"))
+        .unwrap()
+}
+
+#[test]
+fn locks_dir_symlink_blocks_config_without_running_docker() {
+    let fx = Fixture::new();
+    let target = fx.path("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, fx.path("locks")).unwrap();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a link"));
+    assert!(!fx.path("docker.log").exists());
+    assert!(!target.join("stack-stack.lock").exists());
+}
+
+#[test]
+fn cleanup_skips_unused_networks_while_shared_networks_lock_is_held() {
+    let fx = Fixture::new();
+    fx.write("managed-networks", "holo_link_postgres\t\t\tpostgres\n");
+    let shared = open_networks_lock(&fx);
+    shared.lock_shared().unwrap();
+
+    fx.holo().args(["docker", "down"]).assert().success();
+    let log = fx.read("docker.log");
+    assert!(!log.contains("network rm holo_link_postgres"), "{log}");
+    assert!(!log.contains("ps -a --format {{.Networks}}"), "{log}");
+
+    drop(shared);
+    fx.holo().args(["docker", "down"]).assert().success();
+    let log = fx.read("docker.log");
+    assert!(log.contains("network rm holo_link_postgres"), "{log}");
+}
+
+#[test]
+fn docker_up_waiting_for_networks_lock_is_interruptible() {
+    let fx = Fixture::new();
+    let exclusive = open_networks_lock(&fx);
+    exclusive.lock().unwrap();
+
+    let mut running = fx.spawn(&["-vv", "docker", "up"], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    running.wait_for("networks.lock", deadline);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&running.child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let status = running.child.wait().unwrap();
+    let stderr = fs::read_to_string(&running.stderr).unwrap();
+    drop(exclusive);
+
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("interrupted by SIGINT"), "{stderr}");
+    let log = fx.sandbox.read_or_empty("docker.log");
+    assert!(!log.contains("network create"), "{log}");
+    assert!(!log.contains("up -d"), "{log}");
+}
+
+#[test]
+fn docker_up_handles_concurrent_network_create_race_idempotently() {
+    let fx = Fixture::new();
+    fx.write("network-create-race", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack is up"));
+    let log = fx.read("docker.log");
+    assert!(log.contains("network create"), "{log}");
 }

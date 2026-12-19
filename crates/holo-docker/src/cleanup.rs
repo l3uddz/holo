@@ -15,6 +15,7 @@ use crate::exec::Cmd;
 use crate::ingress::Net;
 use crate::interrupt::Interrupt;
 use crate::labels;
+use crate::lock::NetworksLock;
 use crate::networks;
 
 /// Removes each unused network holo made, running `docker` from `dir`.
@@ -47,6 +48,10 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) 
         debug!("no unused docker network to remove");
         return Ok(());
     }
+    let Some(_networks_lock) = NetworksLock::try_exclusive(config)? else {
+        debug!("skipping unused docker network cleanup: another deploy is in flight");
+        return Ok(());
+    };
     let Some(used) = recoverable(
         interrupt,
         docker(&["ps", "-a", "--format", "{{.Networks}}"]).output(dir),

@@ -34,10 +34,14 @@ order. If you name none, they act on every registered stack, with the
 `up`, `down`, and `config` take an exclusive lock for one stack at a time so
 two commands cannot change the same stack's generated files or containers at
 once. holo keeps each lock file at `locks/stack-<name>.lock` in the
-configuration directory (outside the stack folder). If another holo command
-already holds that stack's lock, holo fails right away without changing any
-file or running `docker`. `ls`, `ps`, `logs`, `restart`, and `exec` take no
-lock.
+configuration directory (outside the stack folder), along with
+`locks/networks.lock` to coordinate network creation during `up` with
+unused-network cleanup at the end of `up` and `down`. `locks` and its lock
+files must not be symbolic links. If another holo command already holds that
+stack's lock, holo fails right away without changing any file or running
+`docker`. If another `up` holds a shared `networks.lock`, unused-network
+cleanup skips that run and reclaims any unused networks on the next run.
+`ls`, `ps`, `logs`, `restart`, and `exec` take no lock.
 
 A `<service>` is its address: its name, such as `plex`, or `media/plex`
 when two stacks have that name. holo finds it in the registered stack that
