@@ -22,6 +22,7 @@ holo-backup = { path = "crates/holo-backup", version = "0.26.0" }
 holo-cloudflare = { path = "crates/holo-cloudflare", version = "0.26.0" }
 holo-config = { path = "crates/holo-config", version = "0.26.0" }
 holo-docker = { path = "crates/holo-docker", version = "0.26.0" }
+holo-docker-core = { path = "crates/holo-docker-core", version = "0.26.0" }
 holo-http = { path = "crates/holo-http", version = "0.26.0" }
 holo-log = { path = "crates/holo-log", version = "0.26.0" }
 holo-release = { path = "crates/holo-release", version = "0.26.0" }

@@ -8,9 +8,8 @@ use holo_config::{Config, dangling_link_error};
 use serde_json::Value;
 
 use crate::compose;
-use crate::deploy::Deployment;
+use crate::registry::{StackNesting, stack_nesting};
 use crate::stack::Stack;
-use crate::stacks::{StackNesting, stack_nesting};
 
 /// A registered stack and the outcome of resolving its Compose configuration.
 pub struct StackView {
@@ -111,10 +110,8 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
             if let Some(link) = stack.dangling_link()? {
                 return Err(dangling_link_error(&link, "check it"));
             }
-            let compose = Deployment::new(name, &stack, config)
-                .quiet()
-                .resolved_for_backup()
-                .and_then(|value| {
+            let compose =
+                compose::resolved_for_backup(name, &stack, config, true).and_then(|value| {
                     compose::check_default_network(&value)?;
                     Ok(project(&value))
                 });

@@ -386,8 +386,11 @@ mod tests {
     use rustix::io::Errno;
 
     use super::*;
-    use crate::files::tests::{entries, on_commit};
-    use crate::files::{ACL, read_acl};
+    use holo_sys::dir::{ACL, on_commit, read_acl};
+
+    fn entries(dir: &Path) -> usize {
+        fs::read_dir(dir).unwrap().count()
+    }
 
     const HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 

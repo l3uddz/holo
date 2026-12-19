@@ -1,0 +1,31 @@
+[package]
+name = "holo-docker-core"
+description = "Core Docker stack, Compose, and view primitives for holo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["docker", "compose"]
+categories = ["command-line-utilities"]
+publish = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+dotenvy.workspace = true
+holo-config.workspace = true
+holo-log.workspace = true
+holo-sys.workspace = true
+rustix.workspace = true
+serde_json.workspace = true
+signal-hook.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+holo-sys = { workspace = true, features = ["test-hooks"] }
+tempfile.workspace = true
+tracing-subscriber.workspace = true

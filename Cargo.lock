@@ -647,7 +647,7 @@ dependencies = [
  "anyhow",
  "clap",
  "holo-config",
- "holo-docker",
+ "holo-docker-core",
  "holo-http",
  "holo-log",
  "holo-sys",
@@ -701,11 +701,11 @@ version = "0.26.0"
 dependencies = [
  "anyhow",
  "clap",
- "dotenvy",
  "flate2",
  "holo-agent",
  "holo-cloudflare",
  "holo-config",
+ "holo-docker-core",
  "holo-log",
  "holo-release",
  "holo-sys",
@@ -718,6 +718,23 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "holo-docker-core"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "dotenvy",
+ "holo-config",
+ "holo-log",
+ "holo-sys",
+ "rustix",
+ "serde_json",
+ "signal-hook 0.4.6",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]

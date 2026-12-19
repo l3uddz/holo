@@ -29,7 +29,7 @@ use crate::networks;
 use crate::stack::{Stack, is_dns_label};
 
 /// Generated override file; keep it out of version control.
-pub(crate) const FILE: &str = ".compose.auto.ingress.yml";
+pub(crate) use crate::compose::INGRESS_FILE as FILE;
 
 /// Label that asks for a route: `public`, `private`, `direct` or `none`.
 const INTENT: &str = "holo.ingress";
@@ -99,6 +99,14 @@ impl Net {
     fn from_controller(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|net| net.as_str() == value)
     }
+
+    /// The network used by routes of `kind`.
+    pub(crate) const fn for_kind(kind: Kind) -> Self {
+        match kind {
+            Kind::Public | Kind::Private => Self::Tunnel,
+            Kind::Direct => Self::Direct,
+        }
+    }
 }
 
 /// Host preferences and stack facts that routes depend on.
@@ -125,38 +133,14 @@ impl Settings<'_> {
     }
 }
 
-/// Who can reach a route, and how.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Public,
-    Private,
-    Direct,
-}
+pub(crate) use crate::ingress_kind::Kind;
 
-impl Kind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-            Self::Direct => "direct",
-        }
-    }
-
-    /// The network its routes use.
-    pub(crate) fn net(self) -> Net {
-        match self {
-            Self::Public | Self::Private => Net::Tunnel,
-            Self::Direct => Net::Direct,
-        }
-    }
-
-    /// Whether `key` is one of the service's own route labels of this kind,
-    /// which make holo write none of its own.
-    fn is_own_label(self, key: &str) -> bool {
-        match self.net() {
-            Net::Tunnel => key.starts_with(DOCKFLARE),
-            Net::Direct => is_caddy_label(key),
-        }
+/// Whether `key` is one of the service's own route labels of `kind`, which
+/// make holo write none of its own.
+fn is_own_label(kind: Kind, key: &str) -> bool {
+    match Net::for_kind(kind) {
+        Net::Tunnel => key.starts_with(DOCKFLARE),
+        Net::Direct => is_caddy_label(key),
     }
 }
 
@@ -259,7 +243,7 @@ impl Plan {
 
     /// Whether the plan wires a route on `net`.
     pub(crate) fn routes_on(&self, net: Net) -> bool {
-        self.routes().any(|route| route.kind.net() == net)
+        self.routes().any(|route| Net::for_kind(route.kind) == net)
     }
 }
 
@@ -461,12 +445,12 @@ fn plan_service(
     let labels = service.get("labels").and_then(Value::as_object);
     let kind = kind(name, labels)?;
     let host_mode = host_mode(name, service)?;
-    let own_net = (!host_mode).then_some(kind.net());
+    let own_net = (!host_mode).then_some(Net::for_kind(kind));
     let networks = own_net.map_or_else(Vec::new, |net| service_networks(service, net));
     let stamp_caddy_net =
         kind == Kind::Direct && !host_mode && label(labels, CADDY_INGRESS_NETWORK).is_none();
 
-    if labels.is_some_and(|labels| labels.keys().any(|key| kind.is_own_label(key))) {
+    if labels.is_some_and(|labels| labels.keys().any(|key| is_own_label(kind, key))) {
         let extra_labels = stamp_caddy_net
             .then(|| (CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()))
             .into_iter()

@@ -12,23 +12,29 @@ use anyhow::{Context as _, Result, bail};
 use holo_sys::fs::AtomicWrite;
 use tracing::warn;
 
-#[cfg(test)]
-pub(crate) use holo_sys::dir::{ACL, read_acl};
-pub(crate) use holo_sys::dir::{Dir, Entry, Published, Version, cannot_read, read_rest};
-pub(crate) use holo_sys::fs::{is_regular, remove_existing, remove_if_present};
+pub use holo_sys::dir::{Dir, Entry, Published, Version, cannot_read, read_rest};
+pub use holo_sys::fs::{is_regular, remove_existing, remove_if_present};
 
 /// Counter keeping temporary symlink names unique within one process.
 static LINK_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Writes `contents` to a unique sibling temporary file (never following a
 /// symbolic link) and renames it into place, cleaning up on error.
-pub(crate) fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails when creating, writing, or renaming the temporary file fails.
+pub fn write_atomic(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     holo_sys::fs::replace(path, contents.as_ref(), AtomicWrite::ephemeral())
 }
 
 /// Writes `contents` durably (syncing file and parent directory) through a
 /// unique sibling temporary file.
-pub(crate) fn write_durable(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails when creating, writing, syncing, or renaming the temporary file fails.
+pub fn write_durable(path: &Path, contents: impl AsRef<[u8]>) -> Result<()> {
     holo_sys::fs::replace(path, contents.as_ref(), AtomicWrite::durable())
 }
 
@@ -39,14 +45,18 @@ enum Saved {
 }
 
 /// The state of some generated paths, to put back after a refusal or interrupt.
-pub(crate) struct Snapshot(Vec<(PathBuf, Saved)>);
+pub struct Snapshot(Vec<(PathBuf, Saved)>);
 
 impl Snapshot {
     /// Inspects each of `paths` without following links. Directories are
     /// skipped so a directory at a generated path is left for the publishing
     /// step to report; symbolic links record their target; missing files are
     /// recorded as missing.
-    pub(crate) fn take(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Fails when inspecting or reading any of `paths` fails.
+    pub fn take(paths: impl IntoIterator<Item = PathBuf>) -> Result<Self> {
         let mut entries = Vec::new();
         for path in paths {
             if let Some(saved) = inspect_one(&path)? {
@@ -58,7 +68,8 @@ impl Snapshot {
 
     /// Records `path` as missing whatever it holds now, so [`Self::restore`]
     /// removes a regular file written there.
-    pub(crate) fn and_missing(mut self, path: PathBuf) -> Self {
+    #[must_use]
+    pub fn and_missing(mut self, path: PathBuf) -> Self {
         self.0.push((path, Saved::Missing));
         self
     }
@@ -66,7 +77,11 @@ impl Snapshot {
     /// Puts every recorded entry back as it was, and removes regular files
     /// that were missing. Attempts every entry even when an earlier one fails,
     /// warning on later failures and returning the first error.
-    pub(crate) fn restore(&self) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns the first restoration error encountered, after trying every entry.
+    pub fn restore(&self) -> Result<()> {
         let mut first = None;
         for (path, saved) in &self.0 {
             if let Err(err) = restore_one(path, saved) {
@@ -165,16 +180,14 @@ fn restore_symlink(path: &Path, target: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use std::os::unix::fs::symlink;
 
     use tempfile::TempDir;
 
     use super::*;
 
-    pub(crate) use holo_sys::dir::on_commit;
-
-    pub(crate) fn entries(dir: &Path) -> usize {
+    fn entries(dir: &Path) -> usize {
         fs::read_dir(dir).unwrap().count()
     }
 

@@ -17,8 +17,8 @@ use tracing::{debug, warn};
 use crate::dns_plan::{self, Candidate, Facts, Level, Line, Mode, Outcome, Ownership, Phase};
 use crate::ingress::{self, Kind, Plan, Services};
 use crate::interrupt::Interrupt;
+use crate::registry;
 use crate::stack::Stack;
-use crate::stacks;
 
 /// Routes as `(service, hostname)`.
 type Named = Vec<(String, String)>;
@@ -87,7 +87,7 @@ fn check(config: &Config, stack: &Stack, registered: &str) -> Result<Ready, Line
              ., _ and -"
         )));
     }
-    if stacks::name_clashes(config, stack, &name) {
+    if registry::name_clashes(config, stack, &name) {
         return Err(Line::warn(format!(
             "not managing DNS records: another registered stack has the directory name {name}, \
              so their records cannot be told apart"
@@ -299,11 +299,11 @@ impl Session {
         if !marked.iter().any(|record| facts.owner(record).is_some()) {
             return Ok(Vec::new());
         }
-        let unfinished = stacks::unfinished_services(picking.stack);
+        let unfinished = registry::unfinished_services(picking.stack);
         let own = unfinished
             .as_ref()
             .ok_or_else(|| "the stack has no service or cannot be read".to_owned());
-        let elsewhere_map = stacks::elsewhere_strict(picking.config, picking.stack);
+        let elsewhere_map = registry::elsewhere_strict(picking.config, picking.stack);
         let elsewhere = elsewhere_map
             .as_ref()
             .map_err(|name| format!("the registered stack {name} cannot be read"));

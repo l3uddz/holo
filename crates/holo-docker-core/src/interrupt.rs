@@ -47,18 +47,27 @@ impl std::error::Error for Interrupted {}
 /// Handle to the active Docker deployment signal session, or a no-op handle
 /// outside `up`, `down`, and `config`.
 #[derive(Clone, Default)]
-pub(crate) struct Interrupt(Option<Arc<Session>>);
+pub struct Interrupt(Option<Arc<Session>>);
 
 impl Interrupt {
-    pub(crate) const fn noop() -> Self {
+    /// A handle that never reports interruption.
+    #[must_use]
+    pub const fn noop() -> Self {
         Self(None)
     }
 
-    pub(crate) const fn active(&self) -> bool {
+    /// Whether this handle is attached to an active signal session.
+    #[must_use]
+    pub const fn active(&self) -> bool {
         self.0.is_some()
     }
 
-    pub(crate) fn check(&self) -> Result<()> {
+    /// Returns [`Interrupted`] if a watched signal has been received.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interrupted`] when a signal arrived.
+    pub fn check(&self) -> Result<()> {
         self.0.as_ref().map_or(Ok(()), |session| {
             let mut state = lock(&session.state);
             session.receive(&mut state);
@@ -68,7 +77,8 @@ impl Interrupt {
 
     /// Whether holo has forwarded a signal to the active Docker command and
     /// is waiting for it to stop. Recovery commands are not stopping.
-    pub(crate) fn stopping(&self) -> bool {
+    #[must_use]
+    pub fn stopping(&self) -> bool {
         self.0.as_ref().is_some_and(|session| {
             let mut state = lock(&session.state);
             session.receive(&mut state);
@@ -77,7 +87,11 @@ impl Interrupt {
     }
 
     /// Returns an interruption before treating an error as recoverable.
-    pub(crate) fn before_recovery(&self, err: anyhow::Error) -> Result<anyhow::Error> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interrupted`] when `err` is an interruption or a signal arrived.
+    pub fn before_recovery(&self, err: anyhow::Error) -> Result<anyhow::Error> {
         if err.is::<Interrupted>() {
             return Err(err);
         }
@@ -87,14 +101,23 @@ impl Interrupt {
 
     /// A blocking operation that already has a deadline can finish, but its
     /// caller must check for interruption before acting on the result.
-    pub(crate) fn step<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interrupted`] if a signal arrived before or during `operation`.
+    pub fn step<T>(&self, operation: impl FnOnce() -> T) -> Result<T> {
         self.check()?;
         let result = operation();
         self.check()?;
         Ok(result)
     }
 
-    pub(crate) fn spawn(&self, command: &mut Command) -> Result<Child> {
+    /// Spawns `command` and tracks its process group under this signal session.
+    ///
+    /// # Errors
+    ///
+    /// Fails if interrupted before spawning or if spawning fails.
+    pub fn spawn(&self, command: &mut Command) -> Result<Child> {
         let Some(session) = &self.0 else {
             return Ok(command.spawn()?);
         };
@@ -108,7 +131,13 @@ impl Interrupt {
         Ok(child)
     }
 
-    pub(crate) fn wait(&self, mut child: Child) -> Result<ExitStatus> {
+    /// Waits for `child` while keeping its PID reserved until the worker can
+    /// no longer signal its process group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Interrupted`] when interrupted or an I/O wait error.
+    pub fn wait(&self, mut child: Child) -> Result<ExitStatus> {
         let Some(session) = &self.0 else {
             return Ok(child.wait()?);
         };
@@ -132,7 +161,13 @@ impl Interrupt {
     }
 }
 
-pub(crate) fn run(action: impl FnOnce(&Interrupt) -> Result<()>) -> Result<()> {
+/// Runs `action` with signal handlers installed for Docker deployment commands.
+///
+/// # Errors
+///
+/// Returns an error if installing handlers fails, `action` fails, or a watched
+/// signal interrupts the command.
+pub fn run(action: impl FnOnce(&Interrupt) -> Result<()>) -> Result<()> {
     let (scope, session) = Scope::start()?;
     let interrupt = Interrupt(Some(Arc::clone(&session)));
     let result = action(&interrupt);

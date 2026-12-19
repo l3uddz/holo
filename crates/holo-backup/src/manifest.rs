@@ -127,7 +127,7 @@ impl Manifest {
                 );
             } else {
                 ensure!(
-                    holo_docker::is_dns_label(&archive.name),
+                    holo_docker_core::is_dns_label(&archive.name),
                     "invalid archive name"
                 );
             }

@@ -17,7 +17,7 @@ use crate::files;
 use crate::stack::Stack;
 
 /// Generated override file; keep it out of version control.
-pub(crate) const FILE: &str = ".compose.auto.labels.yml";
+pub(crate) const FILE: &str = crate::compose::LABELS_FILE;
 
 /// Marks a container or network as created by holo.
 pub(crate) const MANAGED: &str = "holo.managed";

@@ -8,28 +8,21 @@
 //! exported as `HOLO_*` variables. Commands act on registered stacks, named
 //! on the command line, or on every one; they never read the current folder.
 
-mod address;
 mod checkout;
 mod cleanup;
 mod community;
-mod compose;
 mod controllers;
 mod conventions;
 mod deploy;
 mod dns;
 mod dns_plan;
-mod dotenv;
-mod exec;
-mod files;
 mod ghcr;
 mod git;
 mod images;
 mod infra;
 mod ingress;
-mod interrupt;
 mod labels;
 mod local_yaml;
-mod lock;
 mod managed;
 mod mounts;
 mod networks;
@@ -41,15 +34,15 @@ mod questions;
 mod render;
 mod repos;
 mod scaffold;
-mod socket;
-mod stack;
 mod stacks;
-mod target;
 mod template_check;
 mod template_folder;
 mod upgrade;
 mod upgrade_repo;
-pub mod view;
+
+use holo_docker_core::{
+    address, compose, dotenv, exec, files, ingress_kind, interrupt, lock, registry, stack, target,
+};
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -61,21 +54,18 @@ use holo_config::{Config, Key};
 use holo_log::{detail, done, note, step};
 use tracing::{debug, warn};
 
-pub use crate::compose::{is_generated_compose_file, is_legacy_generated_compose_file};
-pub use crate::interrupt::Interrupted;
-pub use crate::lock::stack_locks_dir;
-pub use crate::stack::is_dns_label;
 pub use crate::stacks::{StackArgs, run_stack};
 pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
+pub use holo_docker_core::Interrupted;
 
 use crate::address::Address;
 use crate::deploy::Deployment;
 use crate::infra::Names;
-use crate::ingress::Kind;
+use crate::ingress_kind::Kind;
 use crate::repos::Selector;
 use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::Stack;
-use crate::target::{Order, Selected};
+use crate::target::{Order, Selected, registered_stack};
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
@@ -490,39 +480,6 @@ fn new_stack_name(config: &Config, address: &Address<'_>, source: Source<'_>) ->
     registered_stack(config, address, &infra_hint)
 }
 
-/// The stack in `address`, or the only registered stack other than
-/// `infra`. `infra_hint` ends the error when `infra` is the only one.
-fn registered_stack(config: &Config, address: &Address<'_>, infra_hint: &str) -> Result<String> {
-    match address.stack {
-        Some(stack) if config.stacks().contains_key(stack) => Ok(stack.to_owned()),
-        Some(stack) => Err(target::unknown(config, stack)),
-        None => only_stack(config, address.name, infra_hint),
-    }
-}
-
-/// The one registered stack other than `infra`, for a `new` target without
-/// a stack.
-fn only_stack(config: &Config, name: &str, infra_hint: &str) -> Result<String> {
-    target::ensure_registered(config)?;
-    let names: Vec<&str> = config
-        .stacks()
-        .keys()
-        .map(String::as_str)
-        .filter(|stack| *stack != infra::NAME)
-        .collect();
-    match names[..] {
-        [only] => Ok(only.to_owned()),
-        [] => bail!(
-            "the infra stack holds the host-wide services; create a stack for apps with \
-             `holo stack new <name>`{infra_hint}"
-        ),
-        _ => bail!(
-            "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
-            names.join(", ")
-        ),
-    }
-}
-
 fn new_from_template(
     config: &mut Config,
     text: &str,
@@ -603,7 +560,7 @@ fn check_new_name(
 ) -> Result<()> {
     scaffold::check_name(name, template)?;
     let here = config.stacks().get(stack_name).map(PathBuf::as_path);
-    if let Some(other) = stacks::services_elsewhere(config, here).get(name) {
+    if let Some(other) = registry::services_elsewhere(config, here).get(name) {
         bail!(
             "service {name} already exists in the registered stack {other}; service names must be \
              unique across registered stacks"

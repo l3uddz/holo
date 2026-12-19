@@ -9,7 +9,11 @@ use tracing::warn;
 
 /// Reads `KEY=VALUE` pairs. Lines that cannot be parsed are skipped with a
 /// warning; their contents (which may hold secrets) are never shown.
-pub(crate) fn read(path: &Path) -> Result<HashMap<String, String>> {
+///
+/// # Errors
+///
+/// Fails if `path` is a dangling symlink or cannot be read.
+pub fn read(path: &Path) -> Result<HashMap<String, String>> {
     let iter = match dotenvy::from_path_iter(path) {
         Ok(iter) => iter,
         Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => {

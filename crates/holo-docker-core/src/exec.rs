@@ -28,8 +28,75 @@ impl Arg {
     }
 }
 
+/// Runs commands in a fixed working directory with shared environment
+/// variables and an [`Interrupt`] handle.
+#[derive(Clone, Copy)]
+pub struct Runner<'a> {
+    dir: &'a Path,
+    envs: &'a [(String, String)],
+    interrupt: &'a Interrupt,
+}
+
+impl<'a> Runner<'a> {
+    /// Creates a runner bound to `dir`, `envs`, and `interrupt`.
+    #[must_use]
+    pub const fn new(
+        dir: &'a Path,
+        envs: &'a [(String, String)],
+        interrupt: &'a Interrupt,
+    ) -> Self {
+        Self {
+            dir,
+            envs,
+            interrupt,
+        }
+    }
+
+    /// Runs `cmd` with the runner's interrupt handle and environment, showing
+    /// indented output on stderr.
+    ///
+    /// # Errors
+    ///
+    /// Fails if spawning, running, or waiting for the command fails, or if
+    /// the command exits non-zero.
+    pub fn run(&self, cmd: Cmd) -> Result<()> {
+        cmd.interrupt(self.interrupt).envs(self.envs).run(self.dir)
+    }
+
+    /// Runs `cmd` with the runner's interrupt handle and environment and
+    /// returns stdout.
+    ///
+    /// # Errors
+    ///
+    /// Fails if spawning, running, waiting, or UTF-8 decoding fails, or if
+    /// the command exits non-zero.
+    pub fn output(&self, cmd: Cmd) -> Result<String> {
+        cmd.interrupt(self.interrupt)
+            .envs(self.envs)
+            .output(self.dir)
+    }
+
+    /// Runs `docker <args...>` with indented output on stderr.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `docker` cannot be run or exits non-zero.
+    pub fn docker_run(&self, args: &[&str]) -> Result<()> {
+        self.run(Cmd::new("docker", args.iter().copied()))
+    }
+
+    /// Runs `docker <args...>` and returns stdout.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `docker` cannot be run, exits non-zero, or prints non-UTF-8.
+    pub fn docker_output(&self, args: &[&str]) -> Result<String> {
+        self.output(Cmd::new("docker", args.iter().copied()))
+    }
+}
+
 /// A program invocation. `stdin` is never logged, so it can carry secrets.
-pub(crate) struct Cmd {
+pub struct Cmd {
     program: &'static str,
     args: Vec<Arg>,
     envs: Vec<(String, String)>,
@@ -41,7 +108,9 @@ pub(crate) struct Cmd {
 }
 
 impl Cmd {
-    pub(crate) fn new<I, S>(program: &'static str, args: I) -> Self
+    /// Creates a new command for `program` with initial plain `args`.
+    #[must_use]
+    pub fn new<I, S>(program: &'static str, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -61,39 +130,50 @@ impl Cmd {
     }
 
     /// Appends a plain argument.
-    pub(crate) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+    #[must_use]
+    pub fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
         self.args.push(Arg::Plain(arg.as_ref().to_os_string()));
         self
     }
 
     /// Appends an argument that logs and errors show masked.
-    pub(crate) fn secret_arg(mut self, arg: impl Into<String>) -> Self {
+    #[must_use]
+    pub fn secret_arg(mut self, arg: impl Into<String>) -> Self {
         self.args.push(Arg::Secret(arg.into()));
         self
     }
 
-    pub(crate) fn interrupt(mut self, interrupt: &Interrupt) -> Self {
+    /// Attaches an [`Interrupt`] handle to this command.
+    #[must_use]
+    pub fn interrupt(mut self, interrupt: &Interrupt) -> Self {
         self.interrupt = interrupt.clone();
         self
     }
 
-    pub(crate) fn envs(mut self, envs: &[(String, String)]) -> Self {
+    /// Appends environment variables passed to the child process.
+    #[must_use]
+    pub fn envs(mut self, envs: &[(String, String)]) -> Self {
         self.envs.extend_from_slice(envs);
         self
     }
 
-    pub(crate) const fn own_group(mut self, enabled: bool) -> Self {
+    /// Places the child in its own process group even without an active interrupt.
+    #[must_use]
+    pub const fn own_group(mut self, enabled: bool) -> Self {
         self.own_group = enabled;
         self
     }
 
     /// Hides the output lines for which `hidden` returns true.
-    pub(crate) fn hide_lines(mut self, hidden: fn(&[u8]) -> bool) -> Self {
+    #[must_use]
+    pub fn hide_lines(mut self, hidden: fn(&[u8]) -> bool) -> Self {
         self.hidden = hidden;
         self
     }
 
-    pub(crate) fn stdin(mut self, input: String) -> Self {
+    /// Feeds `input` to the child's stdin without logging it.
+    #[must_use]
+    pub fn stdin(mut self, input: String) -> Self {
         self.stdin = Some(input);
         self
     }
@@ -102,7 +182,12 @@ impl Cmd {
     /// indented under the step that ran it as soon as it is complete. holo's
     /// stdout holds only command results, and `docker`'s output, such as
     /// that of `pull`, is not one.
-    pub(crate) fn run(&self, dir: &Path) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if creating pipes, spawning, writing stdin, or waiting fails, or
+    /// if the command exits non-zero.
+    pub fn run(&self, dir: &Path) -> Result<()> {
         self.run_to(dir, io::stderr())
     }
 
@@ -153,7 +238,12 @@ impl Cmd {
     /// Runs and returns stdout. Output is never logged or included in errors,
     /// and stderr is discarded, because `docker compose config` output and
     /// diagnostics can contain resolved secrets.
-    pub(crate) fn output(&self, dir: &Path) -> Result<String> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if spawning, reading stdout, waiting, or UTF-8 decoding fails, or
+    /// if the command exits non-zero.
+    pub fn output(&self, dir: &Path) -> Result<String> {
         let mut command = self.command(dir);
         command.stdout(Stdio::piped()).stderr(Stdio::null());
         let mut child = self.spawn(&mut command)?;
@@ -181,7 +271,12 @@ impl Cmd {
     /// Runs, and returns stdout. On failure, the error is what the command
     /// wrote to stderr, without the values that Compose quotes from an env
     /// file. Use this only when nothing else that it reads can hold a secret.
-    pub(crate) fn output_or_message(&self, dir: &Path) -> Result<String> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if spawning, reading pipes, waiting, or UTF-8 decoding fails, or
+    /// if the command exits non-zero.
+    pub fn output_or_message(&self, dir: &Path) -> Result<String> {
         let mut command = self.command(dir);
         command
             .stdin(Stdio::null())
@@ -333,7 +428,9 @@ fn message_without_values(output: &[u8]) -> String {
 /// `7eaa652d74a4 Downloading 1.081MB`: a 12-digit hexadecimal layer ID and
 /// a status. Compose prints several per layer, so a pull of a large image
 /// floods the log. The `Image … Pulled` lines and errors stay.
-pub(crate) fn is_layer_progress(line: &[u8]) -> bool {
+/// Whether a line is Docker's layer-progress noise from `docker compose pull`.
+#[must_use]
+pub fn is_layer_progress(line: &[u8]) -> bool {
     let line = line.trim_ascii_start();
     line.len() > 13
         && line[..12]

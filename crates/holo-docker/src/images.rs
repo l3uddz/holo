@@ -18,7 +18,7 @@ use holo_log::{detail, done, note, step};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::exec::Cmd;
+use crate::exec::{Cmd, Runner};
 use crate::interrupt::{Interrupt, Interrupted};
 
 /// One line per container: ID, image ID, `oneoff` label and image
@@ -96,21 +96,21 @@ impl<'a> Docker<'a> {
         }
     }
 
+    fn runner(&self) -> Runner<'_> {
+        Runner::new(self.root, self.env, &self.interrupt)
+    }
+
     fn output(&self, args: &[&str]) -> Result<String> {
-        Cmd::new("docker", args.iter().copied())
-            .interrupt(&self.interrupt)
-            .envs(self.env)
-            .output(self.root)
+        self.runner().docker_output(args)
     }
 
     /// The image ID that `reference` resolves to. The reference can hold a
     /// value from `.env`, so logs show it masked.
     fn resolve(&self, reference: &str) -> Result<String> {
-        let out = Cmd::new("docker", ["image", "inspect", "--format", "{{.Id}}", "--"])
-            .secret_arg(reference)
-            .interrupt(&self.interrupt)
-            .envs(self.env)
-            .output(self.root)?;
+        let out = self.runner().output(
+            Cmd::new("docker", ["image", "inspect", "--format", "{{.Id}}", "--"])
+                .secret_arg(reference),
+        )?;
         let id = out.trim();
         ensure!(
             is_image_id(id),

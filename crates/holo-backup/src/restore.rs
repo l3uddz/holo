@@ -166,7 +166,7 @@ fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
         .stacks()
         .iter()
         .filter(|(_, root)| {
-            holo_docker::view::backup_services(root)
+            holo_docker_core::view::backup_services(root)
                 .is_ok_and(|services| services.iter().any(|s| apps.contains(&s.name)))
         })
         .map(|(name, _)| name.clone())
@@ -324,7 +324,7 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for root in config.stacks().values() {
         names.extend(
-            holo_docker::view::backup_services(root)?
+            holo_docker_core::view::backup_services(root)?
                 .into_iter()
                 .map(|service| service.name),
         );
@@ -388,7 +388,7 @@ fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
         config.env_path(),
         &preferences,
         &backup,
-        &holo_docker::stack_locks_dir(config),
+        &holo_docker_core::stack_locks_dir(config),
         &crate::stops::journal(config),
     ] {
         add_config_path(&mut paths, &std::path::absolute(entry)?)?;

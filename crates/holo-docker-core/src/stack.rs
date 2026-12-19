@@ -13,38 +13,46 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 
+/// Fixed stack name holding host-wide infrastructure services.
+pub const INFRA_STACK: &str = "infra";
+
 /// Optional hand-written base file in the stack root.
-pub(crate) const BASE_FILE: &str = "compose.yml";
+pub const BASE_FILE: &str = "compose.yml";
 
 /// Compose file of each service.
-pub(crate) const SERVICE_FILE: &str = "compose.yml";
+pub const SERVICE_FILE: &str = "compose.yml";
 
 /// Optional per-service override, merged after [`SERVICE_FILE`].
-pub(crate) const LOCAL_FILE: &str = "compose.local.yml";
+pub const LOCAL_FILE: &str = "compose.local.yml";
 
 /// Empty file that marks a directory as a stack, also with no service, so
 /// that an empty stack differs from an empty mount point.
-pub(crate) const MARKER: &str = ".holo-stack";
+pub const MARKER: &str = ".holo-stack";
 
 /// The folders that held the services before the flat layout. A service
 /// may not take these names, so a half-made one never looks like them.
-pub(crate) const OLD_GROUPS: [&str; 2] = ["core", "app"];
+pub const OLD_GROUPS: [&str; 2] = ["core", "app"];
 
 /// The folder a filesystem keeps in its root, which only root may enter.
 const LOST_FOUND: &str = "lost+found";
 
 /// A regular file of this name disables a service in its directory, or a
 /// whole stack in its root.
-pub(crate) const DISABLED_MARKER: &str = ".disabled";
+pub const DISABLED_MARKER: &str = ".disabled";
 
 /// A visible stack entry whose own symlink or required `compose.yml` symlink
 /// points to a missing target.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum DanglingEntry {
+pub enum DanglingEntry {
     /// The service directory entry itself is a dangling symlink.
     Dir(PathBuf),
     /// The directory exists, and its required `compose.yml` is a dangling symlink.
-    Compose { dir: PathBuf, file: PathBuf },
+    Compose {
+        /// Service directory path.
+        dir: PathBuf,
+        /// Dangling `compose.yml` symlink path.
+        file: PathBuf,
+    },
 }
 
 impl DanglingEntry {
@@ -57,17 +65,19 @@ impl DanglingEntry {
 
 /// A located stack root.
 #[derive(Clone)]
-pub(crate) struct Stack {
+pub struct Stack {
     root: PathBuf,
 }
 
 impl Stack {
-    /// The stack at `root`, which must be a directory in the flat layout.
-    /// holo opens only registered stacks, by their registered path.
     /// Opens the registered stack `name` at `root`, which must be a stack:
     /// a folder with no service, no `compose.yml` and no `.holo-stack` may
     /// be the empty mount point of a filesystem that is not mounted.
-    pub(crate) fn open_registered(name: &str, root: &Path) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if `root` is not a directory, uses the old layout, or is not a stack.
+    pub fn open_registered(name: &str, root: &Path) -> Result<Self> {
         let stack = Self::open(root)?;
         ensure!(
             stack.is_stack(),
@@ -77,7 +87,12 @@ impl Stack {
         Ok(stack)
     }
 
-    pub(crate) fn open(root: &Path) -> Result<Self> {
+    /// Opens the stack directory at `root`, validating its flat layout.
+    ///
+    /// # Errors
+    ///
+    /// Fails if `root` is not a directory or uses the old `core/`/`app/` layout.
+    pub fn open(root: &Path) -> Result<Self> {
         if !root.is_dir() {
             bail!("{} is not a directory", root.display());
         }
@@ -85,7 +100,9 @@ impl Stack {
         Ok(Self { root: root.into() })
     }
 
-    pub(crate) fn root(&self) -> &Path {
+    /// Path to the stack root directory.
+    #[must_use]
+    pub fn root(&self) -> &Path {
         &self.root
     }
 
@@ -96,7 +113,11 @@ impl Stack {
     /// The root keeps the registered path, so a symlinked stack is named
     /// after the link, as Compose names it. A root ending in `..` has no
     /// name of its own and is resolved first.
-    pub(crate) fn name(&self) -> Result<String> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if the directory name is not valid UTF-8.
+    pub fn name(&self) -> Result<String> {
         let resolved = self
             .root
             .canonicalize()
@@ -112,19 +133,22 @@ impl Stack {
     }
 
     /// Whether the stack has a hand-written base `compose.yml`.
-    pub(crate) fn has_base_file(&self) -> bool {
+    #[must_use]
+    pub fn has_base_file(&self) -> bool {
         self.root.join(BASE_FILE).is_file()
     }
 
     /// Whether the root holds the [`MARKER`] file.
-    pub(crate) fn has_marker(&self) -> bool {
+    #[must_use]
+    pub fn has_marker(&self) -> bool {
         self.root.join(MARKER).is_file()
     }
 
     /// Whether the root is a stack: it has the marker, a base `compose.yml`
     /// or a service. An empty directory, such as a mount point whose mount
     /// is not up, is not.
-    pub(crate) fn is_stack(&self) -> bool {
+    #[must_use]
+    pub fn is_stack(&self) -> bool {
         self.has_marker()
             || self.has_base_file()
             || self.services().is_ok_and(|services| !services.is_empty())
@@ -132,7 +156,11 @@ impl Stack {
 
     /// Writes the [`MARKER`] file when it is missing. Returns whether it
     /// wrote one.
-    pub(crate) fn mark(&self) -> Result<bool> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if creating the marker file fails.
+    pub fn mark(&self) -> Result<bool> {
         let marker = self.root.join(MARKER);
         if marker.is_file() {
             return Ok(false);
@@ -143,24 +171,40 @@ impl Stack {
 
     /// Creates or removes the root's [`DISABLED_MARKER`]. Returns whether
     /// anything changed.
-    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<bool> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if creating or removing `.disabled` fails.
+    pub fn set_enabled(&self, enabled: bool) -> Result<bool> {
         set_marker(&self.root.join(DISABLED_MARKER), enabled)
     }
 
     /// All services, sorted by the byte order of their Compose path.
-    pub(crate) fn services(&self) -> Result<Vec<Service>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading the stack root fails or a service directory name is not UTF-8.
+    pub fn services(&self) -> Result<Vec<Service>> {
         self.services_with(Lookup::Lenient)
     }
 
     /// Like [`Stack::services`], but an entry that can't be checked for a
     /// `compose.yml`, such as a directory holo may not enter, is an error
     /// rather than skipped.
-    pub(crate) fn services_strictly(&self) -> Result<Vec<Service>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading the stack root or inspecting any entry fails.
+    pub fn services_strictly(&self) -> Result<Vec<Service>> {
         self.services_with(Lookup::Strict)
     }
 
     /// Like [`Stack::services_strictly`], with an error that says what to do.
-    pub(crate) fn services_checked(&self) -> Result<Vec<Service>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading the stack root or inspecting any entry fails.
+    pub fn services_checked(&self) -> Result<Vec<Service>> {
         self.services_strictly().with_context(|| {
             format!(
                 "cannot check the services of stack folder {}; make every folder in it \
@@ -172,7 +216,12 @@ impl Stack {
 
     /// A missing target looks like a removed service to Compose. Only
     /// deployment must reject it: links out of a staged restore can dangle.
-    pub(crate) fn deployment_services(&self) -> Result<Vec<Service>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if any service cannot be inspected or a visible entry or enabled
+    /// service's `compose.yml` is a dangling symlink.
+    pub fn deployment_services(&self) -> Result<Vec<Service>> {
         let services = self.services_checked()?;
         for entry in self.dangling_entries()? {
             match entry {
@@ -189,7 +238,13 @@ impl Stack {
         Ok(services)
     }
 
-    pub(crate) fn dangling_link(&self) -> Result<Option<PathBuf>> {
+    /// Finds the first visible entry or service Compose/override file that is a
+    /// link to a missing target.
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading or inspecting entries in the stack root fails.
+    pub fn dangling_link(&self) -> Result<Option<PathBuf>> {
         let read_error = || format!("failed to read {}", self.root.display());
         for entry in fs::read_dir(&self.root).with_context(read_error)? {
             let entry = entry.with_context(read_error)?;
@@ -215,7 +270,11 @@ impl Stack {
 
     /// Visible root entries that are, or whose `compose.yml` is, a link to a
     /// missing target, preserving non-UTF-8 paths.
-    pub(crate) fn dangling_entries(&self) -> Result<Vec<DanglingEntry>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading or inspecting entries in the stack root fails.
+    pub fn dangling_entries(&self) -> Result<Vec<DanglingEntry>> {
         let read_error = || format!("failed to read {}", self.root.display());
         let mut entries = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(read_error)? {
@@ -244,7 +303,11 @@ impl Stack {
     /// In a copy of a stack, such as one a restore unpacked, a relative link
     /// that points outside the stack misses its target although the stack has
     /// that service.
-    pub(crate) fn linked_service_names(&self) -> Result<Vec<String>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if inspecting entries in the stack root fails.
+    pub fn linked_service_names(&self) -> Result<Vec<String>> {
         let mut names: Vec<String> = self
             .dangling_entries()?
             .into_iter()
@@ -268,7 +331,11 @@ impl Stack {
     }
 
     /// The services named `name`: none or one.
-    pub(crate) fn matching(&self, name: &str) -> Result<Vec<Service>> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if reading the stack's services fails.
+    pub fn matching(&self, name: &str) -> Result<Vec<Service>> {
         Ok(self
             .services()?
             .into_iter()
@@ -310,7 +377,8 @@ fn check_layout(root: &Path) -> Result<()> {
 
 /// Whether a root entry named `name` is skipped: hidden entries and the
 /// filesystem's `lost+found`.
-pub(crate) fn is_skipped(name: &str) -> bool {
+#[must_use]
+pub fn is_skipped(name: &str) -> bool {
     name.starts_with('.') || name == LOST_FOUND
 }
 
@@ -327,7 +395,8 @@ pub fn is_dns_label(name: &str) -> bool {
 }
 
 /// Compose service names: `[a-zA-Z0-9][a-zA-Z0-9_.-]*`.
-pub(crate) fn is_compose_name(name: &str) -> bool {
+#[must_use]
+pub fn is_compose_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphanumeric())
         && name
             .bytes()
@@ -335,7 +404,11 @@ pub(crate) fn is_compose_name(name: &str) -> bool {
 }
 
 /// Validates a `--compose-service` argument.
-pub(crate) fn check_compose_name(name: &str) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails if `name` is not a valid Compose service name.
+pub fn check_compose_name(name: &str) -> Result<()> {
     ensure!(
         is_compose_name(name),
         "--compose-service needs a Compose service name: start with a letter or digit, \
@@ -351,7 +424,8 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// `path` without `.` and `..`, keeping symlinked names where that is safe:
 /// the textual form is used only when it is the same directory as `path`
 /// (as a shell's `cd` would resolve it); otherwise the fully resolved path.
-pub(crate) fn clean(path: &Path) -> PathBuf {
+#[must_use]
+pub fn clean(path: &Path) -> PathBuf {
     let lexical = normalize(path);
     if same_dir(&lexical, path) {
         lexical
@@ -398,7 +472,7 @@ impl Lookup {
 }
 
 /// A service directory with a `compose.yml`.
-pub(crate) struct Service {
+pub struct Service {
     name: String,
     dir: PathBuf,
     /// Whether a regular `compose.local.yml` was found when the service was
@@ -429,37 +503,48 @@ impl Service {
     }
 
     /// The service directory.
-    pub(crate) fn dir(&self) -> &Path {
+    #[must_use]
+    pub fn dir(&self) -> &Path {
         &self.dir
     }
 
     /// The service directory's name.
-    pub(crate) fn name(&self) -> &str {
+    #[must_use]
+    pub fn name(&self) -> &str {
         &self.name
     }
 
     /// The service's id within its stack: its name.
-    pub(crate) fn id(&self) -> String {
+    #[must_use]
+    pub fn id(&self) -> String {
         self.name.clone()
     }
 
     /// Compose file path relative to the stack root.
-    pub(crate) fn compose_path(&self) -> String {
+    #[must_use]
+    pub fn compose_path(&self) -> String {
         format!("{}/{SERVICE_FILE}", self.name)
     }
 
     /// Path of the service's local override relative to the stack root, when
     /// it is a regular file or a symlink to one.
-    pub(crate) fn local_path(&self) -> Option<String> {
+    #[must_use]
+    pub fn local_path(&self) -> Option<String> {
         self.local.then(|| format!("{}/{LOCAL_FILE}", self.name))
     }
 
-    pub(crate) fn is_enabled(&self) -> bool {
+    /// Whether the service directory holds no regular `.disabled` marker.
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
         !self.marker().is_file()
     }
 
     /// Creates or removes the `.disabled` marker. Returns whether anything changed.
-    pub(crate) fn set_enabled(&self, enabled: bool) -> Result<bool> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if creating or removing `.disabled` fails.
+    pub fn set_enabled(&self, enabled: bool) -> Result<bool> {
         set_marker(&self.marker(), enabled)
     }
 

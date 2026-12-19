@@ -29,7 +29,7 @@ const NETWORKS_LOCK_POLL: Duration = Duration::from_millis(20);
 
 /// Exclusive advisory lock for one registered stack. Released on drop.
 #[derive(Debug)]
-pub(crate) struct StackLock {
+pub struct StackLock {
     _lock: FileLock,
 }
 
@@ -42,7 +42,7 @@ impl StackLock {
     /// Returns [`StackLockHeld`] when another holo command already holds the
     /// lock, or an error when `name` is invalid or the lock file cannot be
     /// opened (for example when it is a symbolic link).
-    pub(crate) fn take(config: &Config, name: &str) -> Result<Self> {
+    pub fn take(config: &Config, name: &str) -> Result<Self> {
         let path = path_for(config, name)?;
         ensure_locks_dir(parent_dir(&path))?;
         FileLock::try_exclusive(&path)?
@@ -54,7 +54,7 @@ impl StackLock {
 /// Cross-stack advisory lock for network creation (`shared`) and unused
 /// network cleanup (`try_exclusive`). Released on drop.
 #[derive(Debug)]
-pub(crate) struct NetworksLock {
+pub struct NetworksLock {
     _lock: FileLock,
 }
 
@@ -66,7 +66,7 @@ impl NetworksLock {
     ///
     /// Fails when `locks` or `locks/networks.lock` cannot be opened safely,
     /// when `interrupt` fires while waiting, or when locking fails.
-    pub(crate) fn shared(config: &Config, interrupt: &Interrupt) -> Result<Self> {
+    pub fn shared(config: &Config, interrupt: &Interrupt) -> Result<Self> {
         let path = networks_lock_path(config);
         ensure_locks_dir(parent_dir(&path))?;
         let lock = FileLock::lock_shared_until(
@@ -86,7 +86,7 @@ impl NetworksLock {
     ///
     /// Fails when `locks` or `locks/networks.lock` cannot be opened safely,
     /// or when locking returns an unexpected error.
-    pub(crate) fn try_exclusive(config: &Config) -> Result<Option<Self>> {
+    pub fn try_exclusive(config: &Config) -> Result<Option<Self>> {
         let path = networks_lock_path(config);
         ensure_locks_dir(parent_dir(&path))?;
         Ok(FileLock::try_exclusive(&path)?.map(|lock| Self { _lock: lock }))
@@ -95,7 +95,7 @@ impl NetworksLock {
 
 /// Another holo command already holds the lock for this stack.
 #[derive(Debug)]
-pub(crate) struct StackLockHeld(String);
+pub struct StackLockHeld(String);
 
 impl fmt::Display for StackLockHeld {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -17,7 +17,7 @@ use tracing::debug;
 use crate::exec::Cmd;
 use crate::infra;
 use crate::interrupt::Interrupt;
-use crate::stacks::{StackNesting, stack_nesting};
+use crate::registry::{StackNesting, stack_nesting};
 
 /// The Compose label that holds the folder a container was started from.
 const FOLDER_LABEL: &str = "com.docker.compose.project.working_dir";

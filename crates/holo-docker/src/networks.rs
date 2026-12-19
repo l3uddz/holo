@@ -18,7 +18,7 @@ use crate::stack::Stack;
 
 /// Generated override file for cross-stack link networks; keep it out of
 /// version control.
-pub(crate) const FILE: &str = ".compose.auto.networks.yml";
+pub(crate) const FILE: &str = crate::compose::NETWORKS_FILE;
 
 /// Label that attaches a service to one or more cross-stack link networks.
 pub(crate) const LABEL: &str = "holo.networks";
@@ -43,9 +43,7 @@ pub(crate) fn ingress_prefix(config: &Config, net: Net) -> &str {
 }
 
 /// The default Docker network of registered stack `stack`.
-pub(crate) fn stack_default(config: &Config, stack: &str) -> String {
-    format!("{}_{stack}", config.docker_network())
-}
+pub(crate) use crate::compose::stack_default;
 
 /// The per-stack ingress Docker network of registered stack `stack`.
 pub(crate) fn stack_ingress(config: &Config, stack: &str, net: Net) -> String {

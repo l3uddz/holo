@@ -18,8 +18,9 @@ use crate::managed::{self, Origin};
 use crate::questions::{Answer, Prompts};
 use crate::repos::{RepoTemplate, Repos};
 use crate::stack::{LOCAL_FILE, SERVICE_FILE, Stack};
+use crate::target::registered_stack;
 use crate::template_check::ComposeFile;
-use crate::{check_new_name, dotenv, registered_stack, scaffold};
+use crate::{check_new_name, dotenv, scaffold};
 
 /// Creates the service at `target` from the template `name` of `repo`, or
 /// of the first repository that has it. Every check that needs no template

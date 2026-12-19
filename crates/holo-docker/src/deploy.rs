@@ -16,7 +16,7 @@ use crate::conventions;
 use crate::dns::{self, Active, Session, Start};
 use crate::dns_plan::Phase;
 use crate::dotenv;
-use crate::exec::{self, Cmd};
+use crate::exec::{self, Cmd, Runner};
 use crate::files::{self, Snapshot};
 use crate::ghcr::{self, Credentials};
 use crate::images;
@@ -29,10 +29,9 @@ use crate::managed;
 use crate::mounts;
 use crate::networks;
 use crate::project;
+use crate::registry;
 use crate::scaffold::Template;
-use crate::socket;
 use crate::stack::{LOCAL_FILE, Service, Stack};
-use crate::stacks;
 
 /// Minimum Caddy template version that includes `<name>_egress` so Caddy keeps
 /// outbound Let's Encrypt access now that direct networks are `--internal`.
@@ -52,6 +51,23 @@ struct Generated {
     removed: Vec<(&'static str, &'static str)>,
 }
 
+impl Generated {
+    /// Logs the generate line as a finished step, then the former files it
+    /// removed.
+    fn announce(&self) {
+        done!("{}", self.summary);
+        self.note_removed();
+    }
+
+    /// Logs each former generated file that generating removed. Callers log
+    /// it once a refusal can no longer put it back.
+    fn note_removed(&self) {
+        for (old, new) in &self.removed {
+            note!("removed {old}: holo now writes {new}");
+        }
+    }
+}
+
 /// A stack together with the preferences `docker` runs with.
 pub(crate) struct Deployment<'a> {
     /// The stack's registered name, for hints.
@@ -61,7 +77,6 @@ pub(crate) struct Deployment<'a> {
     /// Whether `up` and `down` manage the DNS records of direct routes.
     /// Only the `up` and `down` commands turn it on.
     dns: bool,
-    quiet: bool,
     env: OnceCell<Vec<(String, String)>>,
     docker_env: OnceCell<Vec<(String, String)>>,
     /// Service names that another registered stack also uses, each with
@@ -115,7 +130,6 @@ impl<'a> Deployment<'a> {
             stack,
             config,
             dns: false,
-            quiet: false,
             env: OnceCell::new(),
             docker_env: OnceCell::new(),
             elsewhere: OnceCell::new(),
@@ -127,7 +141,7 @@ impl<'a> Deployment<'a> {
     /// first use.
     fn elsewhere(&self) -> &BTreeMap<String, String> {
         self.elsewhere
-            .get_or_init(|| stacks::services_elsewhere(self.config, Some(self.stack.root())))
+            .get_or_init(|| registry::services_elsewhere(self.config, Some(self.stack.root())))
     }
 
     /// Variables for plain `docker` and non-interpolating commands: only
@@ -142,26 +156,18 @@ impl<'a> Deployment<'a> {
     /// variables.
     fn env(&self) -> &[(String, String)] {
         self.env.get_or_init(|| {
-            let mut env = self.config.exports();
-            // The preference, or its environment override, wins over detection.
-            if self.config.get(Key::DockerGid).is_none() {
-                env.extend(
-                    socket::docker_gid(self.docker_env(), self.stack.root(), &self.interrupt)
-                        .map(|gid| (Key::DockerGid.env_var(), gid.to_string())),
-                );
-            }
-            env
+            compose::resolve_exports(
+                self.config,
+                self.docker_env(),
+                self.stack.root(),
+                &self.interrupt,
+            )
         })
     }
 
     /// Makes `up` and `down` manage the DNS records of direct routes.
     pub(crate) const fn with_dns(mut self) -> Self {
         self.dns = true;
-        self
-    }
-
-    pub(crate) const fn quiet(mut self) -> Self {
-        self.quiet = true;
         self
     }
 
@@ -308,7 +314,7 @@ impl<'a> Deployment<'a> {
 
         step!("stopping containers");
         changing.set(true);
-        self.note_removed(&generated);
+        generated.note_removed();
         // Keep the old files through Compose in case this run is interrupted.
         let down = self.compose(["down", "--remove-orphans"], Overrides::NONE);
         if down.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
@@ -455,37 +461,12 @@ impl<'a> Deployment<'a> {
     /// The project name as Compose reads it without the services'
     /// `env_file`s. The output may hold secrets, so it is never shown.
     fn project_without_env_files(&self) -> Result<String> {
-        let json = self.output(
-            compose::command(
-                self.stack,
-                ["config", "--no-env-resolution", "--format", "json"],
-                Overrides::NONE,
-            )
-            .own_group(self.quiet),
-        )?;
+        let json = self.output(compose::command(
+            self.stack,
+            ["config", "--no-env-resolution", "--format", "json"],
+            Overrides::NONE,
+        ))?;
         compose::project_name(&compose::parse_config(&json)?)
-    }
-
-    /// The configuration of the stack's services as Compose resolves them,
-    /// including every profile when possible. It resolves from a temporary
-    /// auto file, without the labels, networks, and ingress files. It may hold
-    /// secrets, so it is never shown.
-    pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
-        let network = networks::stack_default(self.config, self.name);
-        let view_file = compose::view_auto_file();
-        let (staged, _) = compose::stage_as(self.stack, &network, &view_file)?;
-        let run = |args: &[&str]| {
-            compose::command_for_view(self.stack, &view_file, args.iter().copied())
-                .own_group(self.quiet)
-                .envs(self.env())
-                .output(self.stack.root())
-        };
-        let json = run_with_profile_fallback(&["config", "--format", "json"], run, |err| {
-            debug!("resolving all profiles failed ({err:#}), retrying active profiles");
-            Ok(())
-        });
-        drop(staged);
-        compose::parse_config(&json?)
     }
 
     /// Generates the Compose file and validates the combined configuration.
@@ -539,7 +520,7 @@ impl<'a> Deployment<'a> {
     /// Writes the generated files, removes the former ones, and returns the
     /// generate line and what it removed. With `announce`, it logs both at
     /// once; otherwise the line as a debug line, and the caller may
-    /// [`Self::announce`] them later.
+    /// [`Generated::announce`] them later.
     fn generate(&self, announce: bool) -> Result<Generated> {
         self.interrupt.check()?;
         let network = networks::stack_default(self.config, self.name);
@@ -568,34 +549,11 @@ impl<'a> Deployment<'a> {
         }
         let generated = Generated { summary, removed };
         if announce {
-            self.announce(&generated);
+            generated.announce();
         } else {
             debug!("{}", generated.summary);
         }
         Ok(generated)
-    }
-
-    /// Logs the generate line as a finished step, then the former files it
-    /// removed, unless quiet.
-    fn announce(&self, generated: &Generated) {
-        if self.quiet {
-            debug!("{}", generated.summary);
-        } else {
-            done!("{}", generated.summary);
-        }
-        self.note_removed(generated);
-    }
-
-    /// Logs each former generated file that generating removed, unless
-    /// quiet. Callers log it once a refusal can no longer put it back.
-    fn note_removed(&self, generated: &Generated) {
-        for (old, new) in &generated.removed {
-            if self.quiet {
-                debug!("removed {old}: holo now writes {new}");
-            } else {
-                note!("removed {old}: holo now writes {new}");
-            }
-        }
     }
 
     fn publish_generated_files(
@@ -617,11 +575,7 @@ impl<'a> Deployment<'a> {
     fn services_to_label(&self) -> Result<Vec<labels::Target>> {
         self.label_targets().or_else(|err| {
             let err = self.interrupt.before_recovery(err)?;
-            if self.quiet {
-                debug!("not labelling containers: {err:#}");
-            } else {
-                warn!("not labelling containers: {err:#}");
-            }
+            warn!("not labelling containers: {err:#}");
             Ok(Vec::new())
         })
     }
@@ -650,12 +604,12 @@ impl<'a> Deployment<'a> {
     /// active by default.
     fn list(&self, args: &[&str]) -> Result<String> {
         let run = |args: &[&str]| {
-            self.output(
-                compose::command_for_listing(self.stack, args.iter().copied())
-                    .own_group(self.quiet),
-            )
+            self.output(compose::command_for_listing(
+                self.stack,
+                args.iter().copied(),
+            ))
         };
-        run_with_profile_fallback(args, run, |err| {
+        compose::run_with_profile_fallback(args, run, |err| {
             let err = self.interrupt.before_recovery(err)?;
             debug!("listing services of every profile failed ({err:#}); listing active ones");
             Ok(())
@@ -794,7 +748,7 @@ impl<'a> Deployment<'a> {
             Ok(read) => read,
             Err(err) => {
                 let err = self.interrupt.before_recovery(err)?;
-                self.announce(generated);
+                generated.announce();
                 warn!(
                     "skipping host checks: {err:#}; run `holo docker config {}` for details",
                     self.name
@@ -808,7 +762,7 @@ impl<'a> Deployment<'a> {
             }
         };
         self.check_project_keeping(&project, before)?;
-        self.announce(generated);
+        generated.announce();
         self.clear_overrides_on_error(compose::check_default_network(&config))?;
         let raw = self.raw_config()?;
         let (wired, plan) =
@@ -947,19 +901,12 @@ impl<'a> Deployment<'a> {
     fn wire_overrides(&self, config: &Value, raw: Option<&Value>) -> Result<(Wired, Plan)> {
         let net_plan = networks::plan(config, raw)?;
         networks::check_collisions(self.config, self.name, &net_plan.links)?;
-        if !self.quiet {
-            for warning in &net_plan.warnings {
-                warn!("{warning}");
-            }
+        for warning in &net_plan.warnings {
+            warn!("{warning}");
         }
         self.interrupt.check()?;
         if networks::write(self.stack, &net_plan, self.config.docker_network())? {
-            let removed = format!("removed {}: no service uses link networks", networks::FILE);
-            if self.quiet {
-                debug!("{removed}");
-            } else {
-                note!("{removed}");
-            }
+            note!("removed {}: no service uses link networks", networks::FILE);
         }
         let plan = self.wire_ingress(config, raw)?;
         let wired = Wired {
@@ -1003,17 +950,10 @@ impl<'a> Deployment<'a> {
             taken: &taken,
         };
         let plan = ingress::plan(config, raw, &settings)?;
-        if !self.quiet {
-            report(&plan);
-        }
+        report(&plan);
         self.interrupt.check()?;
         if ingress::write(self.stack, &plan)? {
-            let removed = format!("removed {}: no service has a route", ingress::FILE);
-            if self.quiet {
-                debug!("{removed}");
-            } else {
-                note!("{removed}");
-            }
+            note!("removed {}: no service has a route", ingress::FILE);
         }
         Ok(plan)
     }
@@ -1022,9 +962,6 @@ impl<'a> Deployment<'a> {
     /// below version 7, which lacks the egress network needed for Let's Encrypt
     /// once direct networks are `--internal`.
     fn warn_outdated_caddy(&self) {
-        if self.quiet {
-            return;
-        }
         let Ok(services) = self.stack.services() else {
             return;
         };
@@ -1066,9 +1003,6 @@ impl<'a> Deployment<'a> {
     /// Without interpolation Compose also keeps network keys used only
     /// by inactive profiles. Never log this configuration.
     fn raw_config(&self) -> Result<Option<Value>> {
-        if self.quiet {
-            return Ok(None);
-        }
         let raw = self
             .output_docker(compose::command(
                 self.stack,
@@ -1090,9 +1024,6 @@ impl<'a> Deployment<'a> {
 
     /// Use the raw configuration, when available, to tell a literal from a `${NAME}`.
     fn check_conventions(&self, resolved: &Value, raw: Option<&Value>) {
-        if self.quiet {
-            return;
-        }
         let skip = infra::managed_names(self.stack).unwrap_or_else(|err| {
             debug!("not reading the managed template files: {err:#}");
             BTreeSet::new()
@@ -1116,10 +1047,11 @@ impl<'a> Deployment<'a> {
     /// The resolved configuration. It may contain secrets, so it is never
     /// logged or printed.
     fn inspect(&self, overrides: Overrides) -> Result<Value> {
-        let json = self.output(
-            compose::command(self.stack, ["config", "--format", "json"], overrides)
-                .own_group(self.quiet),
-        )?;
+        let json = self.output(compose::command(
+            self.stack,
+            ["config", "--format", "json"],
+            overrides,
+        ))?;
         compose::parse_config(&json)
     }
 
@@ -1178,28 +1110,28 @@ impl<'a> Deployment<'a> {
         self.run(compose::command(self.stack, args, overrides))
     }
 
+    fn runner(&self) -> Runner<'_> {
+        Runner::new(self.stack.root(), self.env(), &self.interrupt)
+    }
+
+    fn docker_runner(&self) -> Runner<'_> {
+        Runner::new(self.stack.root(), self.docker_env(), &self.interrupt)
+    }
+
     fn run(&self, cmd: Cmd) -> Result<()> {
-        cmd.interrupt(&self.interrupt)
-            .envs(self.env())
-            .run(self.stack.root())
+        self.runner().run(cmd)
     }
 
     fn run_docker(&self, cmd: Cmd) -> Result<()> {
-        cmd.interrupt(&self.interrupt)
-            .envs(self.docker_env())
-            .run(self.stack.root())
+        self.docker_runner().run(cmd)
     }
 
     fn output(&self, cmd: Cmd) -> Result<String> {
-        cmd.interrupt(&self.interrupt)
-            .envs(self.env())
-            .output(self.stack.root())
+        self.runner().output(cmd)
     }
 
     fn output_docker(&self, cmd: Cmd) -> Result<String> {
-        cmd.interrupt(&self.interrupt)
-            .envs(self.docker_env())
-            .output(self.stack.root())
+        self.docker_runner().output(cmd)
     }
 }
 
@@ -1223,24 +1155,12 @@ fn revalidation_label(overrides: Overrides) -> Option<&'static str> {
     }
 }
 
-fn run_with_profile_fallback(
-    args: &[&str],
-    run: impl Fn(&[&str]) -> Result<String>,
-    before_fallback: impl FnOnce(anyhow::Error) -> Result<()>,
-) -> Result<String> {
-    let every: Vec<&str> = ["--profile", "*"].iter().chain(args).copied().collect();
-    run(&every).or_else(|err| {
-        before_fallback(err)?;
-        run(args)
-    })
-}
-
 /// Logs each route, each problem, and a missing domain once.
 fn report(plan: &Plan) {
     for route in plan.routes() {
         note!(
             "{} route for {}: {} ({})",
-            route.kind.net().as_str(),
+            Net::for_kind(route.kind).as_str(),
             route.service,
             route.hostname,
             route.kind.as_str()

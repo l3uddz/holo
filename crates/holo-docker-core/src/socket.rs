@@ -52,11 +52,8 @@ impl PathInfo {
 /// The GID of the socket that `docker` uses, when it is the root-owned
 /// `/var/run/docker.sock` with group access. Anything else gives `None`,
 /// logged at `debug` level, and never fails the command.
-pub(crate) fn docker_gid(
-    env: &[(String, String)],
-    dir: &Path,
-    interrupt: &Interrupt,
-) -> Option<u32> {
+#[must_use]
+pub fn docker_gid(env: &[(String, String)], dir: &Path, interrupt: &Interrupt) -> Option<u32> {
     let inspect = Cmd::new(
         "docker",
         [

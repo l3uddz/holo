@@ -14,16 +14,22 @@ const FORMS: &str = "use <name> or <stack>/<name>";
 
 /// A parsed service address.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Address<'a> {
+pub struct Address<'a> {
     /// The address as the user gave it, for errors.
-    pub(crate) text: &'a str,
-    pub(crate) stack: Option<&'a str>,
-    pub(crate) name: &'a str,
+    pub text: &'a str,
+    /// Optional registered stack name.
+    pub stack: Option<&'a str>,
+    /// Service directory name.
+    pub name: &'a str,
 }
 
 impl<'a> Address<'a> {
     /// Parses `text`: a name, or a stack and a name.
-    pub(crate) fn parse(text: &'a str) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if `text` is empty, has more than one `/`, or has an empty part.
+    pub fn parse(text: &'a str) -> Result<Self> {
         let parts: Vec<&str> = text.split('/').collect();
         let (stack, name) = match parts[..] {
             [name] if !name.is_empty() => (None, name),
@@ -35,22 +41,25 @@ impl<'a> Address<'a> {
 }
 
 /// The service an address found, and its stack.
-pub(crate) struct Found {
+pub struct Found {
     /// The stack's registered name.
-    pub(crate) stack_name: String,
-    pub(crate) stack: Stack,
-    pub(crate) service: Service,
+    pub stack_name: String,
+    /// The opened stack containing the service.
+    pub stack: Stack,
+    /// The matched service directory.
+    pub service: Service,
 }
 
 impl Found {
     /// `<stack>/<name>`, which is itself an address.
-    pub(crate) fn id(&self) -> String {
+    #[must_use]
+    pub fn id(&self) -> String {
         format!("{}/{}", self.stack_name, self.service.id())
     }
 }
 
 /// Result of searching registered stacks for a service folder.
-pub(crate) enum Lookup {
+pub enum Lookup {
     /// Exactly one service folder matched.
     Found(Found),
     /// No service folder matched; carries the user-facing error.
@@ -61,7 +70,12 @@ pub(crate) enum Lookup {
 /// in every registered stack, in name order. A stack that is missing, is
 /// no stack (such as an empty mount point), or cannot be read is skipped,
 /// and named when nothing is found, so a service never hides behind it.
-pub(crate) fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
+///
+/// # Errors
+///
+/// Fails if no matching service exists, more than one matches, or the named
+/// stack is unknown.
+pub fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
     match lookup(config, address)? {
         Lookup::Found(found) => Ok(found),
         Lookup::Missing(err) => Err(err),
@@ -70,7 +84,12 @@ pub(crate) fn find(config: &Config, address: &Address<'_>) -> Result<Found> {
 
 /// Like [`find`], but distinguishes an absent service folder (`Ok(Lookup::Missing)`)
 /// from an unknown stack, empty registry, or ambiguous match (`Err`).
-pub(crate) fn lookup(config: &Config, address: &Address<'_>) -> Result<Lookup> {
+///
+/// # Errors
+///
+/// Fails if the registry is empty, the named stack is unknown, or more than
+/// one service matches.
+pub fn lookup(config: &Config, address: &Address<'_>) -> Result<Lookup> {
     let stacks = if let Some(name) = address.stack {
         let entry = config.stacks().get_key_value(name);
         vec![entry.ok_or_else(|| target::unknown(config, name))?]

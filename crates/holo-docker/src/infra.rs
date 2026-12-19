@@ -11,13 +11,13 @@ use tracing::{debug, warn};
 
 use crate::address::Address;
 use crate::managed::{self, Inspected, Origin};
+use crate::registry;
 use crate::scaffold::Template;
-use crate::stack::{Service, Stack};
-use crate::stacks;
+use crate::stack::{INFRA_STACK, Service, Stack};
 use crate::template_check::ComposeFile;
 
 /// The fixed name of the infra stack.
-pub(crate) const NAME: &str = "infra";
+pub(crate) const NAME: &str = INFRA_STACK;
 
 /// The stack that `holo docker new <address> --template <template>` uses for
 /// an infra template: always `infra`, so an address may name no other stack.
@@ -291,7 +291,7 @@ pub(crate) fn ensure(config: &mut Config) -> Result<Stack> {
     if let Some(path) = config.stacks().get(NAME) {
         return Stack::open(path).with_context(|| format!("registered stack `{NAME}`"));
     }
-    let path = stacks::create(config, NAME)?;
+    let path = registry::create(config, NAME)?;
     done!(
         "created and registered stack `{NAME}` at {} for the host-wide services",
         path.display()

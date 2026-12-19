@@ -4,42 +4,50 @@
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
 
-use crate::infra;
-use crate::stack::Stack;
+use crate::address::Address;
+use crate::stack::{INFRA_STACK, Stack};
 
 /// Where the infra stack goes when a command acts on every stack: first
 /// for `up`, `config` and `ls`, so the controllers run before the apps
 /// that need them, and last for `down`.
 #[derive(Clone, Copy)]
-pub(crate) enum Order {
+pub enum Order {
+    /// Place `infra` before all other registered stacks.
     InfraFirst,
+    /// Place `infra` after all other registered stacks.
     InfraLast,
 }
 
 /// A selected registered stack. It is opened only when its turn comes, so
 /// a moved stack stops a run where it appears in the order.
-pub(crate) struct Selected {
+pub struct Selected {
     /// The registered name.
-    pub(crate) name: String,
+    pub name: String,
     path: PathBuf,
 }
 
 impl Selected {
     /// The registered directory.
-    pub(crate) fn path(&self) -> &Path {
+    #[must_use]
+    pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// Whether the stack is enabled; see [`is_enabled`].
-    pub(crate) fn is_enabled(&self) -> bool {
+    #[must_use]
+    pub fn is_enabled(&self) -> bool {
         is_enabled(&self.path)
     }
 
     /// Opens the stack.
-    pub(crate) fn open(&self) -> Result<Stack> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if the stack directory cannot be opened.
+    pub fn open(&self) -> Result<Stack> {
         Stack::open(&self.path).with_context(|| format!("registered stack `{}`", self.name))
     }
 }
@@ -48,7 +56,11 @@ impl Selected {
 /// every registered stack when `names` is empty: in name order, with
 /// `infra` placed by `order`. Fails for an unknown name before any stack
 /// runs.
-pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<Vec<Selected>> {
+///
+/// # Errors
+///
+/// Fails if no stacks are registered or any requested stack name is unknown.
+pub fn select(config: &Config, names: &[String], order: Order) -> Result<Vec<Selected>> {
     ensure_registered(config)?;
     let stacks = config.stacks();
     if names.is_empty() {
@@ -58,7 +70,7 @@ pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<
                 name: name.clone(),
                 path: path.clone(),
             })
-            .partition(|stack| stack.name == infra::NAME);
+            .partition(|stack| stack.name == INFRA_STACK);
         return Ok(match order {
             Order::InfraFirst => infra.into_iter().chain(others).collect(),
             Order::InfraLast => others.into_iter().chain(infra).collect(),
@@ -79,26 +91,34 @@ pub(crate) fn select(config: &Config, names: &[String], order: Order) -> Result<
 
 /// Whether the stack at `path` is enabled: its root holds no regular
 /// `.disabled` file. A folder that is missing counts as enabled.
-pub(crate) fn is_enabled(path: &Path) -> bool {
+#[must_use]
+pub fn is_enabled(path: &Path) -> bool {
     holo_config::is_stack_enabled(path)
 }
 
 /// The error for deploying the disabled stack `name`.
-pub(crate) fn disabled(name: &str) -> anyhow::Error {
+#[must_use]
+pub fn disabled(name: &str) -> anyhow::Error {
     anyhow!("stack `{name}` is disabled; run `holo stack enable {name}` first")
 }
 
-pub(crate) const NO_STACKS: &str = "no stacks are registered; create one with `holo stack new <name>` or register one with \
+/// Error message when no stacks are registered.
+pub const NO_STACKS: &str = "no stacks are registered; create one with `holo stack new <name>` or register one with \
      `holo stack add <name>`";
 
 /// Fails when no stack is registered, with how to add one.
-pub(crate) fn ensure_registered(config: &Config) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails if the stack registry is empty.
+pub fn ensure_registered(config: &Config) -> Result<()> {
     ensure!(!config.stacks().is_empty(), "{NO_STACKS}");
     Ok(())
 }
 
 /// The error for the stack name `name`, which is not registered.
-pub(crate) fn unknown(config: &Config, name: &str) -> anyhow::Error {
+#[must_use]
+pub fn unknown(config: &Config, name: &str) -> anyhow::Error {
     if let Err(err) = ensure_registered(config) {
         return err;
     }
@@ -107,6 +127,48 @@ pub(crate) fn unknown(config: &Config, name: &str) -> anyhow::Error {
         "no stack named `{name}` is registered (registered: {})",
         names.join(", ")
     )
+}
+
+/// The stack in `address`, or the only registered stack other than
+/// `infra`. `infra_hint` ends the error when `infra` is the only one.
+///
+/// # Errors
+///
+/// Fails if the named stack is unknown, no stacks are registered, only `infra`
+/// is registered, or more than one non-infra stack is registered.
+pub fn registered_stack(
+    config: &Config,
+    address: &Address<'_>,
+    infra_hint: &str,
+) -> Result<String> {
+    match address.stack {
+        Some(stack) if config.stacks().contains_key(stack) => Ok(stack.to_owned()),
+        Some(stack) => Err(unknown(config, stack)),
+        None => only_stack(config, address.name, infra_hint),
+    }
+}
+
+/// The one registered stack other than `infra`, for a `new` target without
+/// a stack.
+fn only_stack(config: &Config, name: &str, infra_hint: &str) -> Result<String> {
+    ensure_registered(config)?;
+    let names: Vec<&str> = config
+        .stacks()
+        .keys()
+        .map(String::as_str)
+        .filter(|stack| *stack != INFRA_STACK)
+        .collect();
+    match names[..] {
+        [only] => Ok(only.to_owned()),
+        [] => bail!(
+            "the infra stack holds the host-wide services; create a stack for apps with \
+             `holo stack new <name>`{infra_hint}"
+        ),
+        _ => bail!(
+            "choose a stack: `holo docker new <stack>/{name}` (registered: {})",
+            names.join(", ")
+        ),
+    }
 }
 
 #[cfg(test)]
