@@ -377,7 +377,7 @@ When the stack, or another registered stack, has no service, no base `compose.ym
 #### Scenario: Link to a mount that is down
 
 - **GIVEN** `plex` of this stack is a link to a directory on a mount that is not up, another service remains, and a record with this stack's marker for `plex` points at `public_ip`
-- **WHEN** the user runs `holo docker up`
+- **WHEN** the user runs `holo docker down`
 - **THEN** holo deletes no record
 
 #### Scenario: Empty mount point
