@@ -3,16 +3,15 @@
 //! These commands inspect or act on existing holo-managed containers directly
 //! through `docker`, without regenerating Compose files or taking a stack lock.
 
-use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, IsTerminal as _, Write as _};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use holo_config::Config;
 use holo_log::{done, note, step};
+use holo_sys::process::exit_code;
 use holo_sys::signals::ConditionalDefaults;
 use tracing::debug;
 
@@ -25,7 +24,8 @@ use crate::target::{self, Order, Selected};
 
 const FORMAT: &str = concat!(
     r#"{{.Label "holo.stack"}}{{"\t"}}{{.Label "com.docker.compose.service"}}{{"\t"}}"#,
-    r#"{{.Names}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}"#,
+    r#"{{.Names}}{{"\t"}}{{.State}}{{"\t"}}{{.Status}}{{"\t"}}"#,
+    r#"{{.Label "com.docker.compose.project.working_dir"}}"#,
 );
 
 /// Arguments for `holo docker logs`.
@@ -99,6 +99,7 @@ struct Container {
     name: String,
     state: String,
     status: String,
+    working_dir: Option<PathBuf>,
 }
 
 impl Container {
@@ -183,7 +184,7 @@ pub(crate) fn restart(config: &Config, opts: &RestartArgs) -> Result<()> {
         );
         Cmd::new("docker", args)
             .interrupt(interrupt)
-            .envs(&config.exports())
+            .envs(&config.preference_exports())
             .run(&resolved.stack_root)?;
         done!("restarted {}", resolved.label);
         Ok(())
@@ -250,9 +251,9 @@ fn resolve_found(
     };
     let stack_label = found.stack.name()?;
     let containers = if address.stack.is_none() && compose_service.is_none() {
-        containers_without_collision(config, address, &found, &stack_label, compose, interrupt)?
+        containers_without_collision(config, address, &found, compose, interrupt)?
     } else {
-        service_containers(config, &stack_label, compose, interrupt)?
+        service_containers(config, found.stack.root(), &stack_label, compose, interrupt)?
     };
     Ok(ResolvedTarget {
         stack_name: found.stack_name,
@@ -269,14 +270,13 @@ fn containers_without_collision(
     config: &Config,
     address: &Address<'_>,
     found: &Found,
-    stack_label: &str,
     compose: &str,
     interrupt: &Interrupt,
 ) -> Result<Vec<Container>> {
     let stacks = target::select(config, &[], Order::InfraFirst)?;
     let filter = [format!("com.docker.compose.service={compose}")];
     let containers = list_managed(config, &filter, interrupt)?;
-    let matches = matching_stacks(&stacks, compose, containers);
+    let matches = matching_stacks(&stacks, compose, &containers);
     if matches
         .iter()
         .any(|target| target.stack_name != found.stack_name)
@@ -298,13 +298,7 @@ fn containers_without_collision(
     Ok(matches
         .into_iter()
         .find(|target| target.stack_name == found.stack_name)
-        .map_or_default(|target| {
-            target
-                .containers
-                .into_iter()
-                .filter(|container| container.stack == stack_label)
-                .collect()
-        }))
+        .map_or_default(|target| target.containers))
 }
 
 /// Falls back to matching a live managed helper container (such as
@@ -322,7 +316,7 @@ fn resolve_helper(
     };
     let filter = [format!("com.docker.compose.service={}", address.name)];
     let containers = list_managed(config, &filter, interrupt)?;
-    let mut matches = matching_stacks(&stacks, address.name, containers);
+    let mut matches = matching_stacks(&stacks, address.name, &containers);
     match matches.len() {
         0 => Err(not_found),
         1 => Ok(matches.remove(0)),
@@ -340,25 +334,20 @@ fn resolve_helper(
 fn matching_stacks(
     stacks: &[Selected],
     compose: &str,
-    containers: Vec<Container>,
+    containers: &[Container],
 ) -> Vec<ResolvedTarget> {
-    let mut by_dir: BTreeMap<String, Vec<Container>> = BTreeMap::new();
-    for container in containers {
-        if container.service == compose {
-            by_dir
-                .entry(container.stack.clone())
-                .or_default()
-                .push(container);
-        }
-    }
     let mut matched = Vec::new();
     for stack in stacks {
-        let Some(dir) = stack.path().file_name().and_then(|name| name.to_str()) else {
+        let mut list: Vec<Container> = containers
+            .iter()
+            .filter(|container| {
+                container.service == compose && matches_stack(container, stack.path())
+            })
+            .cloned()
+            .collect();
+        if list.is_empty() {
             continue;
-        };
-        let Some(mut list) = by_dir.remove(dir) else {
-            continue;
-        };
+        }
         list.sort_by(|left, right| left.name.cmp(&right.name));
         let root = if stack.path().is_dir() {
             stack.path().to_owned()
@@ -377,6 +366,7 @@ fn matching_stacks(
 
 fn service_containers(
     config: &Config,
+    stack_root: &Path,
     stack_label: &str,
     compose: &str,
     interrupt: &Interrupt,
@@ -387,10 +377,40 @@ fn service_containers(
     ];
     let mut containers: Vec<Container> = list_managed(config, &filters, interrupt)?
         .into_iter()
-        .filter(|container| container.stack == stack_label && container.service == compose)
+        .filter(|container| {
+            container.stack == stack_label
+                && container.service == compose
+                && !is_other_folder(container.working_dir.as_deref(), stack_root)
+        })
         .collect();
     containers.sort_by(|left, right| left.name.cmp(&right.name));
     Ok(containers)
+}
+
+fn matches_stack(container: &Container, stack_path: &Path) -> bool {
+    let Some(dir) = stack_path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    container.stack == dir && !is_other_folder(container.working_dir.as_deref(), stack_path)
+}
+
+/// Whether `working_dir` names another existing (or unreadable) folder outside
+/// `stack_path`. Mirrors `project::another_folder`: an absent label or a
+/// vanished folder (for example after moving a stack) does not exclude the
+/// container.
+fn is_other_folder(working_dir: Option<&Path>, stack_path: &Path) -> bool {
+    let Some(working_dir) = working_dir else {
+        return false;
+    };
+    match (stack_path.canonicalize(), working_dir.canonicalize()) {
+        (Ok(own), Ok(folder)) => !folder.starts_with(&own),
+        (_, Err(err)) if matches!(err.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            false
+        }
+        (Ok(_), Err(_)) => true,
+        (Err(_), Ok(folder)) => folder != stack_path,
+        (Err(_), Err(_)) => false,
+    }
 }
 
 fn single_container(mut resolved: ResolvedTarget, subcommand: &str) -> Result<Container> {
@@ -436,7 +456,7 @@ fn list_managed(
     args.push(FORMAT.to_owned());
     let out = Cmd::new("docker", args)
         .interrupt(interrupt)
-        .envs(&config.exports())
+        .envs(&config.preference_exports())
         .output(Path::new("."))?;
     Ok(parse(&out))
 }
@@ -452,6 +472,7 @@ fn parse(output: &str) -> Vec<Container> {
                 Some(name),
                 Some(state),
                 Some(status),
+                Some(working_dir),
                 None,
             ] = std::array::from_fn(|_| fields.next())
             else {
@@ -466,27 +487,22 @@ fn parse(output: &str) -> Vec<Container> {
                 name: name.to_owned(),
                 state: state.to_owned(),
                 status: status.to_owned(),
+                working_dir: (!working_dir.is_empty()).then(|| PathBuf::from(working_dir)),
             })
         })
         .collect()
 }
 
 fn ps_entries(selected: &[Selected], containers: &[Container]) -> Vec<PsEntry> {
-    let mut by_stack: BTreeMap<&str, Vec<&Container>> = BTreeMap::new();
-    for container in containers {
-        by_stack
-            .entry(container.stack.as_str())
-            .or_default()
-            .push(container);
-    }
     let mut entries = Vec::new();
     for stack in selected {
-        let Some(dir) = stack.path().file_name().and_then(|name| name.to_str()) else {
+        let mut list: Vec<&Container> = containers
+            .iter()
+            .filter(|container| matches_stack(container, stack.path()))
+            .collect();
+        if list.is_empty() {
             continue;
-        };
-        let Some(mut list) = by_stack.remove(dir) else {
-            continue;
-        };
+        }
         list.sort_by(|left, right| (&left.service, &left.name).cmp(&(&right.service, &right.name)));
         for container in list {
             entries.push(PsEntry {
@@ -573,7 +589,7 @@ fn run_passthrough(config: &Config, args: &[String], label: &str) -> Result<Exit
         let _signals = ConditionalDefaults::for_foreground_child()?;
         Command::new("docker")
             .args(args)
-            .envs(config.exports())
+            .envs(config.preference_exports())
             .status()
     };
     match status {
@@ -586,14 +602,6 @@ fn run_passthrough(config: &Config, args: &[String], label: &str) -> Result<Exit
     }
 }
 
-fn exit_code(status: ExitStatus) -> ExitCode {
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|sig| 128 + sig));
-    code.and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from)
-}
-
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
@@ -602,28 +610,40 @@ mod tests {
     use crate::target::{self, Order};
 
     #[test]
-    fn format_has_five_fields() {
-        assert_eq!(FORMAT.matches(r#"{{"\t"}}"#).count(), 4);
+    fn format_has_six_fields() {
+        assert_eq!(FORMAT.matches(r#"{{"\t"}}"#).count(), 5);
     }
 
     #[test]
     fn parses_valid_lines_and_skips_malformed_ones() {
         let parsed = parse(concat!(
-            "apps\tweb\tweb\trunning\tUp 2 hours (healthy)\n",
-            "apps\t\tweb\trunning\tUp\n",
-            "apps\tweb\t\trunning\tUp\n",
-            "apps\tweb\tweb\trunning\n",
-            "apps\tweb\tweb\trunning\tUp\textra\n",
+            "apps\tweb\tweb\trunning\tUp 2 hours (healthy)\t/srv/apps\n",
+            "apps\tdb\tdb\trunning\tUp 1 hour\t\n",
+            "apps\t\tweb\trunning\tUp\t\n",
+            "apps\tweb\t\trunning\tUp\t\n",
+            "apps\tweb\tweb\trunning\tUp\n",
+            "apps\tweb\tweb\trunning\tUp\t/srv/apps\textra\n",
         ));
         assert_eq!(
             parsed,
-            vec![Container {
-                stack: "apps".into(),
-                service: "web".into(),
-                name: "web".into(),
-                state: "running".into(),
-                status: "Up 2 hours (healthy)".into(),
-            }]
+            vec![
+                Container {
+                    stack: "apps".into(),
+                    service: "web".into(),
+                    name: "web".into(),
+                    state: "running".into(),
+                    status: "Up 2 hours (healthy)".into(),
+                    working_dir: Some(PathBuf::from("/srv/apps")),
+                },
+                Container {
+                    stack: "apps".into(),
+                    service: "db".into(),
+                    name: "db".into(),
+                    state: "running".into(),
+                    status: "Up 1 hour".into(),
+                    working_dir: None,
+                },
+            ]
         );
     }
 
@@ -638,10 +658,10 @@ mod tests {
             .add_stack("apps", &tmp.path().join("my-apps"))
             .unwrap();
         let containers = parse(concat!(
-            "my-apps\tweb\tweb\trunning\tUp 1 hour\n",
-            "my-apps\tdb\tdb\trunning\tUp 2 hours\n",
-            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\n",
-            "other\tx\tx\trunning\tUp\n",
+            "my-apps\tweb\tweb\trunning\tUp 1 hour\t\n",
+            "my-apps\tdb\tdb\trunning\tUp 2 hours\t\n",
+            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\t\n",
+            "other\tx\tx\trunning\tUp\t\n",
         ));
 
         let all = target::select(&config, &[], Order::InfraFirst).unwrap();
@@ -660,6 +680,37 @@ mod tests {
             vec![
                 vec!["db", "db", "running", "Up 2 hours"],
                 vec!["web", "web", "running", "Up 1 hour"],
+            ]
+        );
+    }
+
+    #[test]
+    fn ps_excludes_existing_foreign_working_dir_and_keeps_moved_stack() {
+        let tmp = TempDir::new().unwrap();
+        let current = tmp.path().join("srv/apps");
+        let foreign = tmp.path().join("other/apps");
+        let moved = tmp.path().join("gone/apps");
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::create_dir_all(&foreign).unwrap();
+
+        let mut config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        config.add_stack("apps", &current).unwrap();
+        let selected = target::select(&config, &["apps".into()], Order::InfraFirst).unwrap();
+
+        let output = format!(
+            "apps\tweb\tcurrent-web\trunning\tUp\t{}\n\
+             apps\tweb\tforeign-web\trunning\tUp\t{}\n\
+             apps\tdb\tmoved-db\trunning\tUp\t{}\n",
+            current.display(),
+            foreign.display(),
+            moved.display(),
+        );
+        let containers = parse(&output);
+        assert_eq!(
+            ps_rows(&selected, &containers),
+            vec![
+                vec!["db", "moved-db", "running", "Up"],
+                vec!["web", "current-web", "running", "Up"],
             ]
         );
     }

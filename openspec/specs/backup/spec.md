@@ -400,13 +400,25 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 ### Requirement: Containers come back
 
-holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. On SIGINT, SIGTERM or SIGHUP, it SHALL report any other error before it exits with 130. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
+holo SHALL journal planned stops in `backup-stopped` beside config and restart them after failure or caught SIGINT/SIGTERM/SIGHUP (keeping inherited ignores), reporting other errors before exit 130; a second signal (except repeated SIGHUP) exits at once, keeping the journal with a rerun hint. Before planning backup or restore, it SHALL try each ID, skip missing ones, warn and keep only failed IDs, ask to fix Docker errors and rerun, and remove it on full recovery. Dry runs leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 
 - **GIVEN** holo stopped `plex` to back it up
 - **WHEN** the user presses Ctrl-C
 - **THEN** holo stops its helper, starts `plex`, keeps the run as `.partial`, and exits with 130
+
+#### Scenario: Second signal escalates a stuck cleanup
+
+- **GIVEN** a backup or restore received a first SIGINT while stopping or restarting containers and cleanup is still waiting on Docker
+- **WHEN** a second SIGINT arrives
+- **THEN** holo force-stops active helpers, keeps `backup-stopped`, prints a hint to rerun `holo backup create` or `holo restore` to restart stopped containers, and exits immediately with 130
+
+#### Scenario: Inherited SIGHUP ignore is preserved
+
+- **GIVEN** `holo backup create` is started with `SIGHUP` ignored (such as under `nohup`)
+- **WHEN** `SIGHUP` arrives during the backup
+- **THEN** holo ignores `SIGHUP` and completes the backup normally
 
 #### Scenario: Killed during a stop
 
@@ -492,7 +504,7 @@ If a service binds more than one supported app folder, the labels `holo.backup.s
 
 ### Requirement: Reading the stacks
 
-holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -f .compose.auto.view.yml --profile * config --format json`. The view file matches the auto file from `holo docker config`. On failure, holo SHALL retry without `--profile *`. It SHALL log the steps at debug level only. If the stack does not resolve, holo SHALL warn with the stack and error, use only `backup.toml` rules, and record that its labels were unread in the manifest.
+holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -f .compose.auto.view.<pid>.<n>.yml --profile * config --format json`. The view file matches the auto file from `holo docker config`. On failure, holo SHALL retry without `--profile *`. It SHALL log the steps at debug level only. If the stack does not resolve, holo SHALL warn with the stack and error, use only `backup.toml` rules, and record that its labels were unread in the manifest.
 
 #### Scenario: Stack that doesn't resolve
 
@@ -502,13 +514,13 @@ holo SHALL resolve each registered stack with `docker compose [-f compose.yml] -
 
 ### Requirement: Backups leave generated files alone
 
-A backup and its dry run SHALL change none of a stack's generated files. holo SHALL remove `.compose.auto.view.yml` once Compose has read it.
+A backup and its dry run SHALL change none of a stack's generated files. holo SHALL remove the temporary `.compose.auto.view.<pid>.<n>.yml` file once Compose has read it.
 
 #### Scenario: Generated files stay as they are
 
 - **GIVEN** a registered stack whose `.compose.auto.yml` was written by an earlier `holo docker up`
 - **WHEN** the user runs `holo backup create` or `holo backup create --dry-run`
-- **THEN** that file keeps its bytes and modification time, and no `.compose.auto.view.yml` remains
+- **THEN** that file keeps its bytes and modification time, and no `.compose.auto.view.<pid>.<n>.yml` remains
 
 ### Requirement: Helper container
 
@@ -594,13 +606,19 @@ An app archive SHALL be a zstd-compressed tar readable by GNU tar. It SHALL star
 
 ### Requirement: Failed apps
 
-When one app fails, holo SHALL delete its partial archive, go on with the others, record the app as failed with its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app. When the disk of `backup_dir` is full, holo SHALL end the run at once, clean up, keep the folder `.partial`, and exit with 1.
+When one app fails, holo SHALL delete its partial archive, go on with the others, record the app as failed with its error in the manifest, finish the run under its final name, and exit with 1, naming each failed app. When the disk of `backup_dir` is full, holo SHALL end the run at once, clean up, keep the folder `.partial`, and exit with 1. Workers aborted because another worker hit disk-full SHALL NOT be recorded as failed apps.
 
 #### Scenario: One app fails
 
 - **GIVEN** the archive of `plex` fails
 - **WHEN** the user runs `holo backup create`
 - **THEN** the other apps are written, the manifest marks `plex` as failed, and holo exits with 1
+
+#### Scenario: Disk full in parallel archiving does not record aborted siblings as failed
+
+- **GIVEN** parallel archiving is active and one worker encounters disk full (`ENOSPC`) while sibling workers are signalled to abort
+- **WHEN** the run cleans up and exits
+- **THEN** sibling workers aborted by the `ENOSPC` signal are not recorded as independent app failures, and the run reports disk full cleanly
 
 ### Requirement: One run at a time
 
@@ -976,7 +994,7 @@ After the space check passes, if free space in `backup_dir` minus the estimate (
 
 ### Requirement: Show backup run details
 
-`holo backup show [RUN]` SHALL read a finished run's manifest (defaulting to `latest`, accepting a run name, folder path, or `latest`) without taking the backup lock, and SHALL print its metadata (including recorded run time independent of folder name), archive rows, errors, warnings, exclusions, and skipped paths on stdout. Stored `holo env` values SHALL be masked in displayed exclusion patterns and archive errors. It SHALL refuse `.partial` runs as incomplete.
+`holo backup show [RUN]` SHALL read a finished run's manifest (name, path, or `latest`, default `latest`) without taking the backup lock, and print its metadata (including recorded run time independent of folder name), archive rows, errors, warnings, exclusions, and skipped paths on stdout. Stored `holo env` values SHALL be masked in `data_dir`, exclusion patterns and sources, skipped paths, and archive errors in plain-text and JSON output. It SHALL refuse `.partial` runs as incomplete.
 
 #### Scenario: Inspect latest run
 
@@ -989,6 +1007,12 @@ After the space check passes, if free space in `backup_dir` minus the estimate (
 - **GIVEN** a finished run has an archive with exclusion rules, skipped paths, or a recorded error
 - **WHEN** the user runs `holo backup show <run>`
 - **THEN** stdout includes the exclusion rules, skipped paths, and error details
+
+#### Scenario: Plain-text show masks stored secrets in paths and sources
+
+- **GIVEN** a stored `holo env` secret value appears in `data_dir`, an exclusion source, or a skipped path of a finished run
+- **WHEN** the user runs `holo backup show <run>` without `--json`
+- **THEN** the secret value is masked wherever it appears on stdout
 
 #### Scenario: Incomplete run
 
@@ -1022,3 +1046,59 @@ After the space check passes, if free space in `backup_dir` minus the estimate (
 - **GIVEN** `backup_dir/20261201T030000Z` is a symbolic link to another directory
 - **WHEN** the user runs `holo backup rm 20261201T030000Z`
 - **THEN** holo fails without removing the link or its target
+
+### Requirement: Unaligned sparse extents
+
+When a sparse file reports a non-final non-empty data extent whose length is not a multiple of 512 bytes, holo SHALL fall back to archiving that file as a regular entry so GNU tar, `holo backup verify`, and `holo restore` can read the archive.
+
+#### Scenario: Unaligned sparse extent falls back cleanly
+
+- **GIVEN** a sparse file reports a non-final data extent whose length is not a multiple of 512 bytes
+- **WHEN** holo writes the app archive
+- **THEN** holo writes the file as a readable regular entry so `holo backup verify` and `holo restore` accept the archive
+
+### Requirement: Crash-safe local run removal
+
+Before deleting archive files from a local backup run folder during retention or `holo backup rm`, holo SHALL unlink `manifest.toml` and sync the run folder so an interrupted deletion cannot leave a damaged run counted as healthy.
+
+#### Scenario: Partial deletion invalidates the run first
+
+- **GIVEN** deletion of an old run fails after `manifest.toml` is removed while archive files remain undeletable
+- **WHEN** retention runs again later
+- **THEN** the half-deleted run is not counted as healthy and does not push out intact backups
+
+#### Scenario: Interrupted rm leaves no valid manifest
+
+- **GIVEN** `holo backup rm 20261201T030000Z` fails partway through deleting archive files
+- **WHEN** the user runs `holo backup ls`
+- **THEN** `20261201T030000Z` is no longer listed as a healthy run because `manifest.toml` was removed first
+
+### Requirement: Backup signal handler restoration
+
+After a backup or restore command exits its signal scope, holo SHALL restore default handling for every signal it registered.
+
+#### Scenario: Default handlers restored after backup scope
+
+- **GIVEN** `holo backup create` finishes or fails normally
+- **WHEN** the process leaves the backup signal scope
+- **THEN** signals registered for the backup return to their default handling
+
+### Requirement: Exact container identifier matching
+
+When matching container references (such as `network_mode: container:<id-or-name>`) during stop-per-app dependency planning, holo SHALL match exact full container IDs and exact container names across all containers before falling back to a unique hex ID prefix.
+
+#### Scenario: Container named with hex characters matches exact name before hex ID prefix
+
+- **GIVEN** one container has name `db` and another container has ID `db9911223344`
+- **WHEN** a dependent container uses `network_mode: container:db`
+- **THEN** holo resolves the provider to the container named `db` rather than failing as ambiguous
+
+### Requirement: Live extended attribute races
+
+When an extended attribute of a live file grows between its size check and read, holo SHALL retry with a larger buffer up to a bounded number of attempts. When an extended attribute vanishes before its value is read, holo SHALL skip it with a warning rather than failing the archive.
+
+#### Scenario: Vanished extended attribute during archive
+
+- **GIVEN** an extended attribute listed on a file disappears before its value is read
+- **WHEN** holo archives the app
+- **THEN** holo warns and skips that extended attribute while completing the app archive

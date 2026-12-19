@@ -151,13 +151,19 @@ When GitHub answers 429, or 403 with `x-ratelimit-remaining: 0`, a `retry-after`
 
 ### Requirement: The token stays private
 
-holo SHALL send the token only to `https://api.github.com`, and follow at most five redirects. An API redirect SHALL stay on that origin; a download may move to another HTTPS origin, which gets no `Authorization` header. holo SHALL never put the token, a header, or a download URL in a log line, an error, or stdout, at any verbosity.
+holo SHALL validate repository names as `owner/name` before requesting a release, send the token only to `https://api.github.com`, and follow at most five redirects. An API redirect SHALL stay on that origin; a download may move to another HTTPS origin, which gets no `Authorization` or `X-GitHub-Api-Version` header, and no later redirect back SHALL re-attach them. holo SHALL never put the token, a header, or a download URL in a log line, an error, or stdout, at any verbosity.
 
 #### Scenario: Redirect to asset storage
 
 - **GIVEN** a token is set, and the API answers an asset download with a redirect to another host or port
 - **WHEN** the user runs `holo update`
-- **THEN** the request to that origin carries no `Authorization` header
+- **THEN** the request to that origin carries neither `Authorization` nor `X-GitHub-Api-Version`
+
+#### Scenario: Redirect bounces back to the API origin
+
+- **GIVEN** a token is set, the API redirects an asset download to another origin, and that host redirects back to the API origin
+- **WHEN** holo follows the second redirect
+- **THEN** the request back to the API origin carries neither `Authorization` nor `X-GitHub-Api-Version`
 
 #### Scenario: Trace output
 
@@ -449,13 +455,19 @@ When holo cannot read a repository, `holo update` SHALL log one error, count eac
 
 ### Requirement: Rate limit in the template step
 
-After a rate limit in the template step, `holo update` SHALL send no more requests, log that error once, and fail the remaining files from repositories. It SHALL still check the files from built-in templates, finish the command, and exit with 1.
+After a rate limit in the template step, `holo update` SHALL send no more network requests, continue using repositories already cached in this run, log that error once, and fail the remaining files from uncached repositories. It SHALL still check the files from built-in templates, finish the command, and exit with 1.
 
 #### Scenario: Rate limit in a check
 
 - **GIVEN** `media/plex` comes from `l3uddz/holo-templates`, for which the API answers 429, and `infra/caddy` is up to date
 - **WHEN** the user runs `holo update --check`
 - **THEN** stdout has the rows `infra/caddy  caddy <version>  up to date` and `media/plex  failed`, stderr has one error about the rate limit, and holo exits with 1
+
+#### Scenario: Cached repository keeps serving after another repository hits a rate limit
+
+- **GIVEN** repo A was already fetched and cached during `holo update --check`, repo B then answers 429, and a later service also comes from repo A
+- **WHEN** `holo update --check` continues through the remaining services
+- **THEN** the later service from repo A still checks from the cache while repo B reports failed
 
 ### Requirement: Check template files from repositories
 
@@ -466,3 +478,19 @@ In `holo update --check`, a file from a repository SHALL have a line in the form
 - **GIVEN** `media/plex` comes from release 1.4.0 of `l3uddz/holo-templates`, and release `v1.5.0` changes the text of `plex`
 - **WHEN** the user runs `holo update --check`
 - **THEN** stdout has the line `media/plex  plex 1.4.0  -> 1.5.0`, in aligned columns, no file changes, and holo exits with 0
+
+### Requirement: Multi-member gzip and early checksum fetch
+
+holo SHALL accept multi-member gzip release archives (concatenated gzip streams) when unpacking updates, and SHALL download and parse `SHA256SUMS` before downloading the release archive so releases missing a matching checksum fail fast without fetching the archive.
+
+#### Scenario: Multi-member gzip release archive
+
+- **GIVEN** a valid release archive compressed as a multi-member gzip stream matching its `SHA256SUMS` entry
+- **WHEN** the user runs `holo update`
+- **THEN** holo verifies the checksum, extracts the binary from the full stream, and completes the update
+
+#### Scenario: Missing SHA256SUMS line skips archive download
+
+- **GIVEN** a release's `SHA256SUMS` has no entry for the target archive
+- **WHEN** the user runs `holo update`
+- **THEN** holo fails immediately without downloading the release archive

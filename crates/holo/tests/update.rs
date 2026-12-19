@@ -42,6 +42,7 @@ const COPIES: &[&str] = &[
     "noexec",
     "locked-update",
     "lock-handoff",
+    "missing-sum-line",
 ];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
@@ -341,10 +342,65 @@ fn the_token_goes_to_the_api_only() {
     for seen in &storage {
         assert_eq!(seen.headers.get("authorization"), None, "{}", seen.path);
         assert_eq!(
+            seen.headers.get("x-github-api-version"),
+            None,
+            "{}",
+            seen.path
+        );
+        assert_eq!(
             seen.headers.get("accept").map(String::as_str),
             Some("application/octet-stream")
         );
     }
+}
+
+#[test]
+fn bounced_redirect_never_reattaches_token_or_api_version() {
+    let fx = Fixture::new();
+    let archive_bytes = archive(&[("holo-hello", b"#!/bin/sh\necho hi\n")]);
+    let sums = format!("{}  holo-hello-{TARGET}.tar.gz\n", hex(&archive_bytes));
+    let api_base = fx.github.api.base();
+    let storage_base = fx.github.storage.base();
+    let release = serde_json::json!({
+        "tag_name": "v1.0.0",
+        "assets": [
+            { "name": format!("holo-hello-{TARGET}.tar.gz"), "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/example/holo-hello/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route("/assets/sums", Reply::ok(sums));
+    // API -> storage -> bounced back to API `/bounced-archive`.
+    fx.github.api.route(
+        "/assets/archive",
+        Reply::status(302).header("Location", &format!("{storage_base}/hop")),
+    );
+    fx.github.storage.route(
+        "/hop",
+        Reply::status(302).header("Location", &format!("{api_base}/bounced-archive")),
+    );
+    fx.github
+        .api
+        .route("/bounced-archive", Reply::ok(archive_bytes));
+
+    fx.holo()
+        .env("GITHUB_TOKEN", TOKEN)
+        .args(["plugin", "add", "hello", "example/holo-hello"])
+        .assert()
+        .success();
+
+    let bounced = fx
+        .github
+        .api
+        .seen()
+        .into_iter()
+        .find(|seen| seen.path == "/bounced-archive")
+        .expect("bounced request reached API");
+    assert_eq!(bounced.headers.get("authorization"), None);
+    assert_eq!(bounced.headers.get("x-github-api-version"), None);
 }
 
 #[test]
@@ -1792,4 +1848,121 @@ fn plugin_ls_outputs_valid_json_when_empty_and_populated() {
     assert_eq!(json[0]["state"], "installed");
     assert_eq!(json[0]["repo"], "owner/holo-hello");
     assert_eq!(json[0]["version"], "1.2.3");
+}
+
+#[test]
+fn plugin_rm_validates_name_and_reports_unreadable_plugins_dir() {
+    let fx = Fixture::new();
+    for bad in ["../other", ".hidden"] {
+        fx.holo()
+            .args(["plugin", "rm", bad])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("invalid plugin name"));
+    }
+
+    fx.plugin("health", "example/holo-health", "1.0.0");
+    let dir = fx.plugins();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&dir).is_ok();
+    let output = fx.holo().args(["plugin", "rm", "health"]).output().unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("failed to inspect"), "{stderr}");
+        assert!(!stderr.contains("is not installed"), "{stderr}");
+    }
+}
+
+#[test]
+fn multi_member_gzip_release_archive_updates_plugin() {
+    use std::io::Write as _;
+
+    let fx = Fixture::new();
+    let mut builder = tar::Builder::new(Vec::new());
+    let body = b"#!/bin/sh\necho multi-member\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o755);
+    header.set_entry_type(tar::EntryType::Regular);
+    builder
+        .append_data(&mut header, "holo-hello", &body[..])
+        .unwrap();
+    let raw_tar = builder.into_inner().unwrap();
+    let mid = raw_tar.len() / 2;
+    let gzip_part = |part: &[u8]| {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(part).unwrap();
+        enc.finish().unwrap()
+    };
+    let mut multi = gzip_part(&raw_tar[..mid]);
+    multi.extend_from_slice(&gzip_part(&raw_tar[mid..]));
+
+    let api_base = fx.github.api.base();
+    let archive_name = format!("holo-hello-{TARGET}.tar.gz");
+    let sums = format!("{}  {archive_name}\n", hex(&multi));
+    let release = serde_json::json!({
+        "tag_name": "v1.0.0",
+        "assets": [
+            { "name": archive_name, "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/example/holo-hello/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route("/assets/sums", Reply::ok(sums));
+    fx.github.api.route("/assets/archive", Reply::ok(multi));
+
+    fx.holo()
+        .args(["plugin", "add", "hello", "example/holo-hello"])
+        .assert()
+        .success();
+    fx.holo()
+        .arg("hello")
+        .assert()
+        .success()
+        .stdout("multi-member\n");
+}
+
+#[test]
+fn missing_sha256sums_entry_skips_archive_download() {
+    let fx = Fixture::new();
+    let api_base = fx.github.api.base();
+    let archive_name = format!("holo-{TARGET}.tar.gz");
+    let release = serde_json::json!({
+        "tag_name": NEWER,
+        "assets": [
+            { "name": archive_name, "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/l3uddz/holo/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route(
+        "/assets/sums",
+        Reply::ok(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n",
+        ),
+    );
+    fx.github
+        .api
+        .route("/assets/archive", Reply::ok(b"should not download"));
+
+    let holo = copy("missing-sum-line");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "`SHA256SUMS` has no line for `{archive_name}`"
+        )));
+    assert_eq!(
+        fx.github.api.paths(),
+        ["/repos/l3uddz/holo/releases/latest", "/assets/sums"]
+    );
 }

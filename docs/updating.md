@@ -79,7 +79,8 @@ A release is newer when its tag, `vMAJOR.MINOR.PATCH`, is greater than the
 installed version. holo skips any other tag with a warning, and it never
 installs an older version. For each newer release, holo does three things:
 
-1. It downloads the archive and `SHA256SUMS`, and compares the checksum.
+1. It downloads and checks `SHA256SUMS` first, then downloads the archive
+   and compares the checksum.
 2. It takes only the binary out of the archive.
 3. It renames the new binary over the old one, so that a binary is never
    half written.
@@ -196,7 +197,8 @@ GITHUB_TOKEN="$(gh auth token)" holo update
 A token that you store with `holo env`, or export for your whole shell, also
 reaches `docker compose` and plugins, as every key setting does. holo sends
 the token only to `https://api.github.com`. When GitHub redirects a download
-to its asset storage, holo drops the token. holo never logs the token or a
+to another origin, holo drops the token and API version header and never
+re-attaches them on any later redirect. holo never logs the token or a
 download URL.
 
 ## If something goes wrong

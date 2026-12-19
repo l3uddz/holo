@@ -10,9 +10,45 @@ use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use assert_cmd::Command;
+use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
+use rustix::process::Signal;
 use tempfile::TempDir;
+
+/// Ensures spawned child processes start with default `SIGHUP`/`SIGINT`/
+/// `SIGTERM`/`SIGQUIT` dispositions even when `cargo test` itself is launched
+/// under a runner (such as `nohup` or a non-interactive daemon) that ignores
+/// `SIGHUP`. Installing a caught-and-suppressed handler keeps the test runner
+/// ignoring those signals while POSIX `execve(2)` resets caught handlers to
+/// `SIG_DFL` in every child. Tests that verify inherited `SIG_IGN` explicitly
+/// re-ignore via `trap '' <SIG>`.
+fn ensure_default_child_signals() {
+    static IGNORED_RESET: OnceLock<Option<ConditionalDefaults>> = OnceLock::new();
+    IGNORED_RESET.get_or_init(|| {
+        let all = [
+            Signal::HUP.as_raw(),
+            Signal::INT.as_raw(),
+            Signal::TERM.as_raw(),
+            Signal::QUIT.as_raw(),
+        ];
+        let SignalFilter::Known(allowed) = unignored(&all) else {
+            return None;
+        };
+        let ignored: Vec<i32> = all
+            .into_iter()
+            .filter(|sig| !allowed.contains(sig))
+            .collect();
+        if ignored.is_empty() {
+            return None;
+        }
+        let mut guard =
+            ConditionalDefaults::register(&ignored, "reset ignored test signals").ok()?;
+        guard.suppress();
+        Some(guard)
+    });
+}
 
 /// Temporary directory with path helpers and a clean base `holo` command.
 pub(crate) struct Sandbox {
@@ -63,6 +99,7 @@ impl Sandbox {
         config: &str,
         xdg_data: &str,
     ) -> std::process::Command {
+        ensure_default_child_signals();
         let mut cmd = std::process::Command::new(program);
         cmd.env_clear()
             .env("HOLO_CONFIG", self.path(config))

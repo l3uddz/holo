@@ -102,6 +102,35 @@ pub fn test_origin(var: &str, value: &str) -> Result<String> {
     Ok(value.trim_end_matches('/').to_owned())
 }
 
+/// Resolves an API origin, returning `(origin, is_test_origin)`.
+///
+/// In release builds this always returns `(default, false)`. In debug builds,
+/// when `env(test_var)` is set and non-empty, validates it via
+/// [`test_origin`] and returns `(origin, true)`.
+///
+/// # Errors
+///
+/// Fails in debug builds when `test_var` holds an invalid loopback address.
+#[cfg_attr(
+    not(debug_assertions),
+    expect(
+        unused_variables,
+        clippy::unnecessary_wraps,
+        reason = "only debug builds read the test override variable"
+    )
+)]
+pub fn api_origin(
+    default: &str,
+    test_var: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<(String, bool)> {
+    #[cfg(debug_assertions)]
+    if let Some(value) = env(test_var).filter(|value| !value.is_empty()) {
+        return Ok((test_origin(test_var, &value)?, true));
+    }
+    Ok((default.to_owned(), false))
+}
+
 /// A short reason for a failed request, without the URL that some errors
 /// carry.
 #[must_use]
@@ -236,5 +265,27 @@ mod tests {
         let secret = Secret::new("ghp_example123".to_owned());
         assert_eq!(format!("{secret:?}"), "Secret(***)");
         assert_eq!(secret.expose(), "ghp_example123");
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn api_origin_uses_default_or_validated_loopback_override() {
+        assert_eq!(
+            api_origin("https://api.example.com", "TEST_API", |_| None).unwrap(),
+            ("https://api.example.com".to_owned(), false)
+        );
+        assert_eq!(
+            api_origin("https://api.example.com", "TEST_API", |_| {
+                Some("http://127.0.0.1:9/".to_owned())
+            })
+            .unwrap(),
+            ("http://127.0.0.1:9".to_owned(), true)
+        );
+        assert!(
+            api_origin("https://api.example.com", "TEST_API", |_| {
+                Some("https://example.com".to_owned())
+            })
+            .is_err()
+        );
     }
 }

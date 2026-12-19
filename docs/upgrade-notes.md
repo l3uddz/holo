@@ -5,6 +5,30 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Relative `XDG_CONFIG_HOME` is ignored
+
+holo now ignores `XDG_CONFIG_HOME` when its value is a relative path and
+falls back to `$HOME/.config`, following the XDG Base Directory
+Specification. This affects both `config.toml` and backup schedule systemd
+unit files. If you set a relative `XDG_CONFIG_HOME`, change it to an
+absolute path or set `HOLO_CONFIG` directly.
+
+## `locks` cannot be a symbolic link
+
+`holo docker up`, `down`, and `config` now fail if the `locks` directory
+inside your configuration directory is a symbolic link. Before, holo followed
+a symlink at `<config_dir>/locks`. If you linked that folder, replace the
+link with a real directory (mode `0700`) before running holo again.
+
+## `up` and `config` refuse a broken service-folder link
+
+`holo docker up` and `holo docker config` now fail when a visible link in
+the stack folder points to a missing target. Before, holo skipped that
+link, so `up` removed the containers of a linked service when its target
+mount was down. If a stack has such a link, restore its target or mount
+the filesystem to keep the service, or delete the link to remove it.
+`holo docker down` works as before.
+
 ## `up` and `config` refuse a folder holo cannot enter
 
 `holo docker up` and `holo docker config` now fail when holo cannot enter a

@@ -9,9 +9,9 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context as _, Result, ensure};
 use holo_agent::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_config::{BackupLock, Config};
-use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
-use holo_release::{Client, RateLimited, Release, SUMS_LIMIT, Version};
+use holo_release::{Client, RateLimited, Release, Version};
+use holo_templates::{TemplateReport, TemplateStatus, update_templates};
 use tracing::{debug, error, warn};
 
 use crate::install::{self, EXECUTABLE, Exe, FileId};
@@ -327,10 +327,8 @@ pub(crate) fn fetch(
     release: &Release,
     binary: &str,
 ) -> Result<Vec<u8>> {
-    let assets = holo_release::assets(release, &release::archive_name(binary))?;
-    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
-    let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    holo_release::check_sum(&sums, &assets.archive.name, &archive)?;
+    let archive =
+        client.download_verified(repo, release, &release::archive_name(binary), ARCHIVE_LIMIT)?;
     release::extract(&archive, binary)
 }
 

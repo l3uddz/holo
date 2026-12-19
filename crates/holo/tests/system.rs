@@ -227,6 +227,7 @@ fn doctor_bins() -> &'static Path {
         common::write_executable(&root.join("healthy/rclone"), HEALTHY_RCLONE);
         common::write_executable(&root.join("healthy-no-rclone/docker"), HEALTHY_DOCKER);
         common::write_executable(&root.join("broken/docker"), BROKEN_DOCKER);
+        common::write_executable(&root.join("hung/docker"), HUNG_DOCKER);
         root
     })
 }
@@ -249,6 +250,14 @@ esac
 
 const BROKEN_DOCKER: &str = "#!/bin/sh\nexit 1\n";
 
+const HUNG_DOCKER: &str = r#"#!/bin/sh
+case "$1" in
+  version) PATH=/usr/bin:/bin exec sleep 30 ;;
+  compose) echo "2.35.1" ;;
+  *) exit 1 ;;
+esac
+"#;
+
 const HEALTHY_RCLONE: &str = r#"#!/bin/sh
 echo "rclone v1.69.0"
 "#;
@@ -261,6 +270,8 @@ fn doctor_cmd(host: &Host, bin: &Path) -> assert_cmd::Command {
         .env_remove("GHCR_TOKEN")
         .env_remove("CLOUDFLARE_API_TOKEN")
         .env_remove("TUNNEL_TOKEN")
+        .env_remove("GITHUB_TOKEN")
+        .env_remove("GH_TOKEN")
         .env_remove("PUSHOVER_APP_TOKEN")
         .env_remove("PUSHOVER_USER_KEY")
         .args(["system", "doctor"]);
@@ -464,4 +475,89 @@ fn system_doctor_outputs_valid_json_with_exit_codes() {
             &serde_json::json!("fail")
         )
     );
+}
+
+#[test]
+fn mixed_block_groups_print_mixed_row_and_reclaim_without_double_counting() {
+    let host = Host::new();
+    let alloc = host.path("sys/fs/btrfs").join(UUID).join("allocation");
+    fs::remove_dir_all(alloc.join("data")).unwrap();
+    fs::remove_dir_all(alloc.join("metadata")).unwrap();
+    host.space("mixed", 10 * GIB, 4 * GIB, 10 * GIB);
+    host.write("allocation/mixed/bg_reclaim_threshold", "50\n");
+    host.write("allocation/mixed/dynamic_reclaim", "0\n");
+    host.write("allocation/mixed/periodic_reclaim", "1\n");
+
+    let opt = host.path("opt");
+    host.status(&opt).success().stdout(
+        predicate::str::contains("size        256.0 GiB, 246.0 GiB unallocated\n")
+            .and(predicate::str::contains(
+                "mixed       4.0 GiB used of 10.0 GiB allocated\n",
+            ))
+            .and(predicate::str::contains("data        ").not())
+            .and(predicate::str::contains("metadata    ").not())
+            .and(predicate::str::contains(
+                "reclaim     on at 50%, periodic\n",
+            )),
+    );
+
+    let out = host
+        .sandbox
+        .holo(&[])
+        .env("HOLO_CONFIG", host.path("config.toml"))
+        .env("HOLO_DATA_DIR", &opt)
+        .env("HOLO_TEST_SYSFS", host.path("sys"))
+        .env("HOLO_TEST_MOUNTINFO", host.path("mountinfo"))
+        .args(["system", "btrfs", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(json.get("data").is_none());
+    assert!(json.get("metadata").is_none());
+    assert_eq!(json["mixed"]["allocated_bytes"], 10 * GIB);
+    assert_eq!(json["mixed"]["used_bytes"], 4 * GIB);
+    assert_eq!(
+        json["unallocated_bytes"],
+        256 * GIB - 10 * GIB - 16 * 1024 * 1024
+    );
+}
+
+#[test]
+fn doctor_times_out_hung_probe_and_reports_github_tokens_without_leaking_values() {
+    let host = Host::new();
+    let opt = host.path("opt");
+    host.sandbox
+        .holo(&[])
+        .args(["config", "set", "data_dir", opt.to_str().unwrap()])
+        .assert()
+        .success();
+    host.sandbox
+        .holo(&[])
+        .args(["env", "set", "GITHUB_TOKEN", "ghp-super-secret-token"])
+        .assert()
+        .success();
+
+    let hung = doctor_bin("hung");
+    doctor_cmd(&host, &hung)
+        .env("HOLO_TEST_PROBE_TIMEOUT_MS", "100")
+        .env("GH_TOKEN", "gho-env-secret-token")
+        .assert()
+        .code(1)
+        .stdout(
+            predicate::str::contains(
+                "fail  docker       timed out waiting for the Docker daemon\n",
+            )
+            .and(predicate::str::contains("ok    compose      v2.35.1\n"))
+            .and(predicate::str::contains(
+                "ok    credentials  set: GITHUB_TOKEN, GH_TOKEN\n",
+            ))
+            .and(predicate::str::contains("ghp-super-secret-token").not())
+            .and(predicate::str::contains("gho-env-secret-token").not()),
+        )
+        .stderr(
+            predicate::str::contains("ghp-super-secret-token")
+                .not()
+                .and(predicate::str::contains("gho-env-secret-token").not()),
+        );
 }

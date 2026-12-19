@@ -29,8 +29,11 @@ impl Client {
         for name in candidates(hostname) {
             let what = format!("looking up the zone {name}");
             let found = self.get(&format!("/zones?name={name}"), &what)?;
-            if let Some(zone) = found.as_array().and_then(|zones| zones.first()) {
-                return parse_zone(zone, hostname);
+            let Value::Array(zones) = found else {
+                bail!("Cloudflare's answer while {what} is not a list");
+            };
+            if !zones.is_empty() {
+                return select_active_zone(&zones, hostname);
             }
         }
         bail!(
@@ -64,17 +67,40 @@ fn is_hostname(name: &str) -> bool {
     name.len() <= 253 && name.contains('.') && name.split('.').all(label)
 }
 
-fn parse_zone(zone: &Value, hostname: &str) -> Result<Zone> {
-    let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_owned);
-    let name = text(zone.get("name")).context("a zone has no name")?;
-    let status = text(zone.get("status")).unwrap_or_default();
-    ensure!(
-        status == "active",
-        "the Cloudflare zone {name}, which serves {hostname}, is {status}, not active"
-    );
-    Ok(Zone {
-        id: text(zone.get("id")).context("a zone has no ID")?,
-    })
+fn select_active_zone(zones: &[Value], hostname: &str) -> Result<Zone> {
+    let mut active = zones
+        .iter()
+        .filter(|zone| zone.get("status").and_then(Value::as_str) == Some("active"));
+    if let Some(first) = active.next() {
+        ensure!(
+            active.next().is_none(),
+            "more than one active Cloudflare zone serves {hostname}"
+        );
+        return parse_zone(first);
+    }
+    if let [only] = zones {
+        let name = only
+            .get("name")
+            .and_then(Value::as_str)
+            .context("a zone has no name")?;
+        let status = only
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        bail!("the Cloudflare zone {name}, which serves {hostname}, is {status}, not active");
+    }
+    bail!(
+        "no active Cloudflare zone serves {hostname} (found {} inactive zones)",
+        zones.len()
+    )
+}
+
+fn parse_zone(zone: &Value) -> Result<Zone> {
+    let text = |key: &str| zone.get(key).and_then(Value::as_str).map(str::to_owned);
+    let _ = text("name").context("a zone has no name")?;
+    let id = text("id").context("a zone has no ID")?;
+    crate::dns::segment(&id).context("a zone has an invalid ID")?;
+    Ok(Zone { id })
 }
 
 #[cfg(test)]
@@ -85,7 +111,7 @@ mod tests {
     use crate::fake::{Fake, Reply};
 
     fn zone(name: &str, status: &str) -> Value {
-        json!([{"id": format!("z-{name}"), "name": name, "status": status}])
+        json!([{"id": format!("z{}", name.replace('.', "")), "name": name, "status": status}])
     }
 
     #[test]
@@ -123,7 +149,7 @@ mod tests {
             .client()
             .zone_for("dockflare.apps.example.com")
             .unwrap();
-        assert_eq!(found.id, "z-apps.example.com");
+        assert_eq!(found.id, "zappsexamplecom");
         assert_eq!(fake.seen().len(), 2);
     }
 
@@ -149,7 +175,7 @@ mod tests {
             .client()
             .zone_for("dockflare.apps.example.com")
             .unwrap();
-        assert_eq!(found.id, "z-example.com");
+        assert_eq!(found.id, "zexamplecom");
     }
 
     #[test]
@@ -176,5 +202,65 @@ mod tests {
         let err = fake.client().zone_for("dockflare.example.com").unwrap_err();
         assert!(err.to_string().contains("`Zone: Zone: Read`"), "{err}");
         assert!(fake.client().zone_for("a b.example.com").is_err());
+    }
+
+    #[test]
+    fn picks_unique_active_zone_and_validates_array_and_id() {
+        let fake = Fake::start();
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=plex.example.com",
+            Reply::ok(json!([])),
+        );
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=example.com",
+            Reply::ok(json!([
+                {"id": "zpending", "name": "example.com", "status": "pending"},
+                {"id": "zactive1", "name": "example.com", "status": "active"}
+            ])),
+        );
+        assert_eq!(
+            fake.client().zone_for("plex.example.com").unwrap().id,
+            "zactive1"
+        );
+
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=example.com",
+            Reply::ok(json!([
+                {"id": "z1", "name": "example.com", "status": "active"},
+                {"id": "z2", "name": "example.com", "status": "active"}
+            ])),
+        );
+        let err = fake.client().zone_for("plex.example.com").unwrap_err();
+        assert!(err.to_string().contains("more than one active"), "{err}");
+
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=example.com",
+            Reply::ok(json!([
+                {"id": "z1", "name": "example.com", "status": "pending"},
+                {"id": "z2", "name": "example.com", "status": "moved"}
+            ])),
+        );
+        let err = fake.client().zone_for("plex.example.com").unwrap_err();
+        assert!(err.to_string().contains("2 inactive zones"), "{err}");
+
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=example.com",
+            Reply::ok(json!({"id": "z1"})),
+        );
+        let err = fake.client().zone_for("plex.example.com").unwrap_err();
+        assert!(err.to_string().contains("is not a list"), "{err}");
+
+        fake.route(
+            "GET",
+            "/client/v4/zones?name=example.com",
+            Reply::ok(json!([{"id": "z1/../../evil", "name": "example.com", "status": "active"}])),
+        );
+        let err = fake.client().zone_for("plex.example.com").unwrap_err();
+        assert!(err.to_string().contains("invalid ID"), "{err:#}");
     }
 }

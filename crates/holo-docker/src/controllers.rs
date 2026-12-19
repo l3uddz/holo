@@ -8,7 +8,7 @@ use holo_config::Config;
 use holo_log::note;
 use tracing::{debug, warn};
 
-use crate::exec::Cmd;
+use crate::exec::{Cmd, Runner};
 use crate::ingress::{self, Net};
 use crate::interrupt::Interrupt;
 use crate::labels;
@@ -267,9 +267,7 @@ impl<'a> Controllers<'a> {
     }
 
     fn output(&self, cmd: Cmd) -> Result<String> {
-        cmd.interrupt(self.interrupt)
-            .envs(self.env)
-            .output(self.root)
+        Runner::new(self.root, self.env, self.interrupt).output(cmd)
     }
 }
 

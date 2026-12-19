@@ -1,20 +1,26 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read as _;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use holo_config::Config;
 use holo_sys::process::{kill_group, wait_exited_nowait};
+use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
+use signal_hook::low_level;
 use tracing::warn;
 
-use crate::proc;
+use crate::{proc, stops};
+
+const WATCHED: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 
 /// A backup or restore command stopped by a signal.
 #[derive(Debug)]
@@ -67,10 +73,22 @@ impl fmt::Display for Cancelled {
 
 impl std::error::Error for Cancelled {}
 
+#[derive(Debug)]
+pub(crate) struct Aborted;
+
+impl fmt::Display for Aborted {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("backup stopped after an archive write failed")
+    }
+}
+
+impl std::error::Error for Aborted {}
+
 pub(crate) struct Interrupt {
     state: Arc<State>,
     signals: Handle,
     thread: Option<JoinHandle<()>>,
+    defaults: ConditionalDefaults,
 }
 
 #[derive(Default)]
@@ -83,23 +101,50 @@ struct State {
 
 impl Interrupt {
     pub(crate) fn new(config: &Config) -> Result<Self> {
-        let mut signals =
-            Signals::new([SIGINT, SIGTERM, SIGHUP]).context("watch for interruption")?;
+        let watched = match unignored(&WATCHED) {
+            SignalFilter::Known(signals) => signals,
+            SignalFilter::Unknown => WATCHED.to_vec(),
+        };
+        Self::with_signals(config, &watched)
+    }
+
+    fn with_signals(config: &Config, watched: &[i32]) -> Result<Self> {
+        let mut defaults = ConditionalDefaults::register(watched, "watch for interruption")?;
+        let mut signals = Signals::new(watched).context("watch for interruption")?;
+        defaults.suppress();
         let handle = signals.handle();
         let state = Arc::new(State::default());
         let thread_state = Arc::clone(&state);
-        let env = config.exports();
+        let env = config.preference_exports();
+        let journal = stops::journal(config);
         let thread = std::thread::spawn(move || {
-            if let Some(signal) = signals.forever().next() {
+            let mut first_signal: Option<i32> = None;
+            let mut cancel_worker: Option<JoinHandle<()>> = None;
+            for signal in signals.forever() {
+                if let Some(first) = first_signal {
+                    if should_escalate(first, signal) {
+                        force_stop(&thread_state, signal, &journal);
+                    }
+                    continue;
+                }
+                first_signal = Some(signal);
                 thread_state.cancelled.store(true, Ordering::Release);
                 cancel_rclone(&thread_state, signal);
-                cancel_helpers(&env, &thread_state);
+                let helper_state = Arc::clone(&thread_state);
+                let helper_env = env.clone();
+                cancel_worker = Some(std::thread::spawn(move || {
+                    cancel_helpers(&helper_env, &helper_state);
+                }));
+            }
+            if let Some(worker) = cancel_worker {
+                let _ = worker.join();
             }
         });
         Ok(Self {
             state,
             signals: handle,
             thread: Some(thread),
+            defaults,
         })
     }
 
@@ -111,10 +156,9 @@ impl Interrupt {
         if self.cancelled() {
             return Err(Cancelled.into());
         }
-        ensure!(
-            !self.state.aborted.load(Ordering::Acquire),
-            "backup stopped after an archive write failed"
-        );
+        if self.state.aborted.load(Ordering::Acquire) {
+            return Err(Aborted.into());
+        }
         Ok(())
     }
 
@@ -136,7 +180,7 @@ impl Interrupt {
 
     pub(crate) fn abort_helpers(&self, config: &Config) {
         self.state.aborted.store(true, Ordering::Release);
-        cancel_helpers(&config.exports(), &self.state);
+        cancel_helpers(&config.preference_exports(), &self.state);
     }
 
     pub(crate) fn spawn<'a>(
@@ -195,20 +239,102 @@ fn cancel_rclone(state: &State, signal: i32) {
     }
 }
 
-fn cancel_helpers(env: &[(String, String)], state: &State) {
+/// Closing a terminal under an interactive shell such as bash can deliver two
+/// back-to-back SIGHUPs (kernel hangup followed by the shell signalling its
+/// jobs). Coalesce repeated SIGHUPs so graceful container restart still runs;
+/// SIGINT, SIGTERM, or any differing second signal still escalates at once.
+const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
+    !(first_signal == SIGHUP && next_signal == SIGHUP)
+}
+
+fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
+    if let Ok(tracked) = state.rclone.lock()
+        && let Some(pid) = *tracked
+    {
+        kill_group(pid, Signal::KILL);
+    }
+    force_kill_helpers(state);
+    stopped_at_once(signal, journal);
+    low_level::exit(130);
+}
+
+fn force_kill_helpers(state: &State) {
     if let Ok(children) = state.children.lock() {
-        for (name, &pid) in children.iter() {
-            if proc::output(proc::docker_env(env).args(["kill", name])).is_err() {
-                // The Docker client can still be starting the container.
-                // Terminate its process group so its streams close.
-                if let Ok(raw) = i32::try_from(pid)
-                    && let Some(pid) = Pid::from_raw(raw)
-                {
-                    kill_group(pid, Signal::KILL);
-                }
+        for &pid in children.values() {
+            if let Ok(raw) = i32::try_from(pid)
+                && let Some(pid) = Pid::from_raw(raw)
+            {
+                kill_group(pid, Signal::KILL);
             }
         }
     }
+}
+
+fn stopped_message(signal: i32, has_journal: bool) -> String {
+    let name = low_level::signal_name(signal).unwrap_or("a signal");
+    if has_journal {
+        format!(
+            "interrupted by {name}; stopped at once — stopped containers remain recorded in \
+             backup-stopped; rerun `holo backup create` or `holo restore` to restart them"
+        )
+    } else {
+        format!("interrupted by {name}; stopped at once")
+    }
+}
+
+fn stopped_at_once(signal: i32, journal: &Path) {
+    let line = holo_log::error_line(&stopped_message(signal, journal.exists()));
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&Timespec::default()))
+        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+    if ready {
+        let _ = rustix::io::write(&stderr, line.as_bytes());
+    }
+}
+
+fn cancel_helpers(env: &[(String, String)], state: &State) {
+    cancel_helpers_with(state, |name| {
+        proc::output(proc::docker_env(env).args(["kill", name])).is_ok()
+    });
+}
+
+fn cancel_helpers_with(state: &State, mut kill_container: impl FnMut(&str) -> bool) {
+    let snapshot: Vec<(String, u32)> = match state.children.lock() {
+        Ok(children) => children
+            .iter()
+            .map(|(name, &pid)| (name.clone(), pid))
+            .collect(),
+        Err(_) => return,
+    };
+    for (name, pid) in snapshot {
+        if kill_container(&name) {
+            continue;
+        }
+        // The Docker client may still be starting the container. Kill its
+        // process group while holding `children` so the PID stays reserved,
+        // then retry `docker kill` once outside the lock in case the daemon
+        // created the container right before the client exited.
+        if kill_tracked_group(state, &name, pid) {
+            let _ = kill_container(&name);
+        }
+    }
+}
+
+fn kill_tracked_group(state: &State, name: &str, pid: u32) -> bool {
+    let Ok(children) = state.children.lock() else {
+        return false;
+    };
+    if children.get(name) != Some(&pid) {
+        return false;
+    }
+    if let Ok(raw) = i32::try_from(pid)
+        && let Some(pgid) = Pid::from_raw(raw)
+    {
+        kill_group(pgid, Signal::KILL);
+        return true;
+    }
+    false
 }
 
 impl Drop for Interrupt {
@@ -219,6 +345,7 @@ impl Drop for Interrupt {
         {
             warn!("backup signal handler failed");
         }
+        self.defaults.restore();
     }
 }
 
@@ -280,5 +407,107 @@ impl Drop for Ticket<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_message_includes_recovery_hint_only_when_journal_exists() {
+        let plain = stopped_message(SIGINT, false);
+        assert!(
+            plain.contains("interrupted by SIGINT; stopped at once"),
+            "{plain}"
+        );
+        assert!(!plain.contains("backup-stopped"), "{plain}");
+
+        let with_journal = stopped_message(SIGTERM, true);
+        assert!(
+            with_journal.contains("interrupted by SIGTERM; stopped at once"),
+            "{with_journal}"
+        );
+        assert!(with_journal.contains("backup-stopped"), "{with_journal}");
+        assert!(
+            with_journal.contains("holo backup create") && with_journal.contains("holo restore"),
+            "{with_journal}"
+        );
+    }
+
+    #[test]
+    fn cancel_helpers_releases_children_lock_during_docker_kill() {
+        let state = State::default();
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert("holo-helper-1".to_owned(), 999_999);
+        let mut calls = 0;
+        cancel_helpers_with(&state, |name| {
+            calls += 1;
+            // Lock must be free during the blocking `docker kill` call so
+            // parallel worker threads can unregister finished helpers.
+            let mut guard = state
+                .children
+                .try_lock()
+                .expect("children lock must not be held across docker kill");
+            assert_eq!(guard.remove(name), Some(999_999));
+            false
+        });
+        // Because the helper finished and unregistered before re-check,
+        // neither `kill_group` nor a retry `docker kill` runs.
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn cancel_helpers_kills_group_and_retries_docker_kill_once() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let state = State::default();
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert("holo-helper-2".to_owned(), child.id());
+
+        let mut attempts = 0;
+        cancel_helpers_with(&state, |name| {
+            assert_eq!(name, "holo-helper-2");
+            assert!(state.children.try_lock().is_ok());
+            attempts += 1;
+            false
+        });
+
+        let status = child.wait().unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+    }
+
+    #[test]
+    fn repeated_sighup_does_not_escalate_but_other_second_signals_do() {
+        assert!(!should_escalate(SIGHUP, SIGHUP));
+        assert!(should_escalate(SIGHUP, SIGINT));
+        assert!(should_escalate(SIGHUP, SIGTERM));
+        assert!(should_escalate(SIGINT, SIGINT));
+        assert!(should_escalate(SIGTERM, SIGTERM));
+        assert!(should_escalate(SIGINT, SIGHUP));
+    }
+
+    #[test]
+    fn interrupt_suppresses_and_restores_signal_defaults() {
+        use signal_hook::consts::SIGUSR1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[SIGUSR1]).unwrap();
+        assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(false));
+        drop(interrupt);
+        assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(true));
     }
 }

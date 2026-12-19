@@ -9,7 +9,9 @@ use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
 use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
+use rustix::io::Errno;
 use tempfile::{NamedTempFile, TempDir};
+use tracing::warn;
 
 use crate::extract::{self, Owner};
 use crate::manifest::{self, CONFIG_ARCHIVE, Kind, Manifest};
@@ -125,7 +127,7 @@ impl ConfigPlan {
             }
         }
         // Publish the registry last, after its stack directories are in place.
-        for (write, stage) in staged.iter().rev() {
+        for (write, stage) in staged.iter_mut().rev() {
             interrupt.check()?;
             write.apply(stage)?;
         }
@@ -165,22 +167,22 @@ fn unpack_config(file: File, parent: &Path, stacks: usize) -> Result<(TempDir, D
     Ok((dir, modes))
 }
 
-pub(crate) fn verify(file: File, stacks: usize) -> Result<()> {
-    config_members(file, stacks, |entry, _| {
+pub(crate) fn verify(input: impl io::Read, stacks: usize) -> Result<()> {
+    config_members(input, stacks, |entry, _| {
         io::copy(entry, &mut io::sink())?;
         Ok(())
     })
 }
 
-fn config_members(
-    file: File,
+fn config_members<R: io::Read>(
+    input: R,
     stacks: usize,
     mut consume: impl FnMut(
-        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<File>>>,
+        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<R>>>,
         &Path,
     ) -> Result<()>,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    let mut archive = tar::Archive::new(zstd::Decoder::new(input)?);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(false);
     let mut seen = HashMap::new();
@@ -377,7 +379,7 @@ fn rewrite_config(
     table.insert("stacks".to_owned(), toml::Value::Table(registered));
     table.insert("uid".to_owned(), owner.uid.to_string().into());
     table.insert("gid".to_owned(), owner.gid.to_string().into());
-    fs::create_dir_all(holo_config::parent_dir(path))?;
+    fs::create_dir_all(holo_sys::fs::parent_dir(path))?;
     fs::write(
         path,
         toml::to_string(&table)
@@ -398,7 +400,7 @@ fn plan_stacks(
         let target = stacks
             .get(&stack.name)
             .context("stack destination missing")?;
-        services.extend(holo_docker::view::staged_services(&staged)?);
+        services.extend(holo_docker_core::view::staged_services(&staged)?);
         let target_real = target.canonicalize().unwrap_or_else(|_| target.clone());
         let skipped = input
             .skipped
@@ -534,50 +536,173 @@ impl<'a> Planner<'a> {
 }
 
 impl WritePlan {
-    fn apply(&self, stage: &Stage) -> Result<()> {
-        if let Action::Replace(old) = &self.action {
-            rename(&self.target, old)?;
-            detail!("previous copy is in {}", old.display());
-        }
-        if let Err(err) = rename(stage.path(), &self.target) {
-            if let Action::Replace(old) = &self.action {
-                rename(old, &self.target).context("could not put the previous copy back")?;
+    fn apply(&self, stage: &mut Stage) -> Result<()> {
+        match &self.action {
+            Action::Replace(old) => {
+                if let Err(failure) = replace_target(stage.path(), &self.target, old) {
+                    if failure.previous_in_stage {
+                        let kept = stage.keep();
+                        warn!("previous copy stays in {}", kept.display());
+                    }
+                    return Err(failure.err);
+                }
+                detail!("previous copy is in {}", old.display());
             }
-            return Err(err);
+            Action::Write => rename(stage.path(), &self.target)?,
+            Action::Skip => return Ok(()),
         }
-        holo_config::sync_dir(holo_config::parent_dir(&self.target))?;
+        holo_sys::fs::sync_dir(holo_sys::fs::parent_dir(&self.target))?;
         detail!("wrote {}", self.target.display());
         Ok(())
     }
 
     fn stage(&self) -> Result<Stage> {
-        let parent = holo_config::parent_dir(&self.target);
+        let parent = holo_sys::fs::parent_dir(&self.target);
         fs::create_dir_all(parent)?;
         if self.source.is_dir() {
-            let stage = private_dir_in(parent)?;
+            let stage = Stage::directory(private_dir_in(parent)?);
             copy_tree(&self.source, stage.path())?;
             apply_directory_modes(stage.path(), &self.modes)?;
-            Ok(Stage::Directory(stage))
+            Ok(stage)
         } else {
             let mut stage = NamedTempFile::new_in(parent)?;
             io::copy(&mut File::open(&self.source)?, stage.as_file_mut())?;
             stage.as_file().sync_all()?;
-            Ok(Stage::File(stage))
+            Ok(Stage::file(stage))
         }
     }
 }
 
-enum Stage {
+enum StageInner {
     File(NamedTempFile),
     Directory(TempDir),
 }
 
+struct Stage {
+    path: PathBuf,
+    inner: Option<StageInner>,
+}
+
 impl Stage {
-    fn path(&self) -> &Path {
-        match self {
-            Self::File(file) => file.path(),
-            Self::Directory(dir) => dir.path(),
+    fn file(file: NamedTempFile) -> Self {
+        Self {
+            path: file.path().to_path_buf(),
+            inner: Some(StageInner::File(file)),
         }
+    }
+
+    fn directory(dir: TempDir) -> Self {
+        Self {
+            path: dir.path().to_path_buf(),
+            inner: Some(StageInner::Directory(dir)),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Disarms automatic cleanup so a double-faulted exchange never deletes
+    /// the user's previous copy stored at the stage path.
+    fn keep(&mut self) -> &Path {
+        match self.inner.take() {
+            Some(StageInner::File(file)) => {
+                let _ = file.keep();
+            }
+            Some(StageInner::Directory(dir)) => {
+                let _ = dir.keep();
+            }
+            None => {}
+        }
+        &self.path
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Some(StageInner::Directory(dir)) = &self.inner
+            && dir.path().exists()
+        {
+            make_writable_tree(dir.path());
+        }
+    }
+}
+
+/// Restores owner write/search bits across a staged directory tree before
+/// `TempDir::drop` deletes it on an aborted restore.
+fn make_writable_tree(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            make_writable_tree(&entry.path());
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ReplaceError {
+    err: anyhow::Error,
+    previous_in_stage: bool,
+}
+
+/// Replaces `target` with `stage` and moves the old `target` to `old`.
+/// Uses `RENAME_EXCHANGE` so `target` never disappears, falling back to a
+/// two-step rename only when the filesystem reports `EXCHANGE` unsupported.
+fn replace_target(stage: &Path, target: &Path, old: &Path) -> Result<(), ReplaceError> {
+    match rustix::fs::renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE) {
+        Ok(()) => {
+            if let Err(err) = rename(stage, old) {
+                let previous_in_stage = if let Err(back) =
+                    rustix::fs::renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE)
+                {
+                    warn!("could not put the previous copy back: {back}");
+                    true
+                } else {
+                    false
+                };
+                return Err(ReplaceError {
+                    err,
+                    previous_in_stage,
+                });
+            }
+            Ok(())
+        }
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            rename(target, old).map_err(|err| ReplaceError {
+                err,
+                previous_in_stage: false,
+            })?;
+            if let Err(err) = rename(stage, target) {
+                if let Err(back) = rename(old, target) {
+                    warn!("could not put the previous copy back: {back:#}");
+                }
+                return Err(ReplaceError {
+                    err,
+                    previous_in_stage: false,
+                });
+            }
+            Ok(())
+        }
+        Err(err) => Err(ReplaceError {
+            err: anyhow::Error::new(io::Error::from(err)).context(format!(
+                "exchange {} and {}",
+                stage.display(),
+                target.display()
+            )),
+            previous_in_stage: false,
+        }),
     }
 }
 
@@ -1036,5 +1161,61 @@ mod tests {
         manifest.default_stacks_dir = true;
         manifest.stacks[0].relative = Some(PathBuf::from("../media"));
         assert!(paths_for_stacks(&load(), &manifest).is_err());
+    }
+
+    #[test]
+    fn stage_drop_cleans_up_read_only_staged_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let nested = source.join("readonly/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("compose.yml"), "services: {}\n").unwrap();
+
+        let write = WritePlan {
+            source,
+            target: dir.path().join("dest/media"),
+            action: Action::Write,
+            modes: BTreeMap::from([
+                (PathBuf::new(), 0o500),
+                (PathBuf::from("readonly"), 0o500),
+                (PathBuf::from("readonly/sub"), 0o500),
+            ]),
+        };
+        let staged = write.stage().unwrap();
+        let staged_path = staged.path().to_path_buf();
+        assert_eq!(mode_of(&staged_path), 0o500);
+        drop(staged);
+        assert!(
+            !staged_path.exists(),
+            "read-only staged directory should have been removed on drop"
+        );
+    }
+
+    #[test]
+    fn replace_target_swaps_atomically_and_rolls_back_when_old_path_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        let old = dir.path().join("config.toml.replaced-now");
+        fs::write(&target, "old\n").unwrap();
+
+        let mut stage = NamedTempFile::new_in(dir.path()).unwrap();
+        io::Write::write_all(stage.as_file_mut(), b"new\n").unwrap();
+        replace_target(stage.path(), &target, &old).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
+
+        // When `old` already exists, rollback restores `target` and keeps the rename error.
+        let mut stage2 = NamedTempFile::new_in(dir.path()).unwrap();
+        io::Write::write_all(stage2.as_file_mut(), b"third\n").unwrap();
+        let failure = replace_target(stage2.path(), &target, &old).unwrap_err();
+        assert!(!failure.previous_in_stage);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
+
+        // Disarming a stage keeps its contents on disk after drop.
+        let mut kept = Stage::directory(private_dir_in(dir.path()).unwrap());
+        let kept_path = kept.keep().to_path_buf();
+        drop(kept);
+        assert!(kept_path.is_dir());
     }
 }

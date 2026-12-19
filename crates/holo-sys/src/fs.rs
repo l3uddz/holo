@@ -19,6 +19,7 @@ use anyhow::{Context as _, Result, bail};
 static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the next counter value used for sibling temporary file names.
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 #[must_use]
 pub fn next_temp_counter() -> u32 {
@@ -279,42 +280,59 @@ pub fn shell_path(path: &Path) -> String {
     }
 }
 
-/// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
-/// names that a stale file already holds. When `options.bounded_temp_name` is
-/// set, falls back to a bounded `.holo.<pid>.<n>.tmp` name if the sibling name
+/// Creates a uniquely named hidden sibling temporary entry next to `path`,
+/// skipping names already occupied by an existing entry. When `bounded` is
+/// true, falls back to `<fallback_prefix>.<pid>.<n>.tmp` if the sibling name
 /// would exceed the 255-byte basename limit.
-fn create_temp(path: &Path, write_opts: AtomicWrite) -> Result<(PathBuf, File)> {
+pub(crate) fn create_unique_temp<T>(
+    path: &Path,
+    bounded: bool,
+    fallback_prefix: &str,
+    label: &str,
+    mut try_open: impl FnMut(&Path) -> Result<Option<T>>,
+) -> Result<(PathBuf, T)> {
     const ATTEMPTS: u32 = 100;
     const NAME_MAX: usize = 255;
+    for _ in 0..ATTEMPTS {
+        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let suffix = format!(".{}.{n}.tmp", std::process::id());
+        let candidate = hidden_sibling(path, &suffix)?;
+        let tmp = if bounded
+            && candidate
+                .file_name()
+                .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
+        {
+            parent_dir(path).join(format!("{fallback_prefix}{suffix}"))
+        } else {
+            candidate
+        };
+        if let Some(handle) = try_open(&tmp)? {
+            return Ok((tmp, handle));
+        }
+    }
+    bail!("failed to create a {label} next to {}", path.display())
+}
+
+/// Creates a new `.<file name>.<pid>.<n>.tmp` next to `path`, skipping
+/// names that a stale file already holds. When `options.temp_name` is
+/// [`TempName::Bounded`], falls back to a bounded `.holo.<pid>.<n>.tmp` name
+/// if the sibling name would exceed the 255-byte basename limit.
+fn create_temp(path: &Path, write_opts: AtomicWrite) -> Result<(PathBuf, File)> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     if write_opts.mode != Mode::Default {
         options.mode(0o600);
     }
-    for _ in 0..ATTEMPTS {
-        let n = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!(".{}.{n}.tmp", std::process::id());
-        let candidate = hidden_sibling(path, &suffix)?;
-        let tmp = if write_opts.temp_name == TempName::Bounded
-            && candidate
-                .file_name()
-                .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
-        {
-            parent_dir(path).join(format!(".holo{suffix}"))
-        } else {
-            candidate
-        };
-        match options.open(&tmp) {
-            Ok(file) => return Ok((tmp, file)),
-            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(err) => {
-                return Err(err).with_context(|| format!("failed to create {}", tmp.display()));
-            }
-        }
-    }
-    bail!(
-        "failed to create a temporary file next to {}",
-        path.display()
+    create_unique_temp(
+        path,
+        write_opts.temp_name == TempName::Bounded,
+        ".holo",
+        "temporary file",
+        |tmp| match options.open(tmp) {
+            Ok(file) => Ok(Some(file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(None),
+            Err(err) => Err(err).with_context(|| format!("failed to create {}", tmp.display())),
+        },
     )
 }
 

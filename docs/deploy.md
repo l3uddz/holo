@@ -34,10 +34,14 @@ order. If you name none, they act on every registered stack, with the
 `up`, `down`, and `config` take an exclusive lock for one stack at a time so
 two commands cannot change the same stack's generated files or containers at
 once. holo keeps each lock file at `locks/stack-<name>.lock` in the
-configuration directory (outside the stack folder). If another holo command
-already holds that stack's lock, holo fails right away without changing any
-file or running `docker`. `ls`, `ps`, `logs`, `restart`, and `exec` take no
-lock.
+configuration directory (outside the stack folder), along with
+`locks/networks.lock` to coordinate network creation during `up` with
+unused-network cleanup at the end of `up` and `down`. `locks` and its lock
+files must not be symbolic links. If another holo command already holds that
+stack's lock, holo fails right away without changing any file or running
+`docker`. If another `up` holds a shared `networks.lock`, unused-network
+cleanup skips that run and reclaims any unused networks on the next run.
+`ls`, `ps`, `logs`, `restart`, and `exec` take no lock.
 
 A `<service>` is its address: its name, such as `plex`, or `media/plex`
 when two stacks have that name. holo finds it in the registered stack that
@@ -101,7 +105,9 @@ holo docker exec plex -- sh
 
 `ps` lists the holo-managed containers of the selected stacks in columns:
 service address, container name, state, and status. It writes no generated
-files.
+files. `ps`, `logs`, `restart`, and `exec` ignore any container whose
+`com.docker.compose.project.working_dir` label points to another existing
+folder on the host.
 
 `logs`, `restart`, and `exec` find the container by service address
 (`<name>` or `<stack>/<name>`). You can target a helper container either
@@ -277,6 +283,10 @@ containers, holo creates the missing bind-mount sources inside `data_dir`.
   no more than read and enter.
 - holo never changes a folder that exists. To tighten an older one, run
   `chmod 750 <data_dir>/<name>`.
+- holo skips paths outside `data_dir`, paths with `..`, and any path that
+  already exists, including files, sockets, and symbolic links. If holo
+  cannot inspect a path because a parent folder denies permission, `up`
+  fails with that error.
 
 ### Replaced images
 
@@ -365,8 +375,9 @@ tracks.
 
 holo makes no offer when the repository has unmerged files, such as after
 a `git stash pop` with a conflict, because adding them would mark the
-conflict as resolved. Resolve them first. holo also makes no offer with
-`-q`, which shows only warnings and errors. holo always uses the
+conflict as resolved. Resolve them first. holo also skips the offer during
+a merge, cherry-pick, revert, rebase, or detached HEAD. holo also makes no
+offer with `-q`, which shows only warnings and errors. holo always uses the
 repository that holds the stack folder, even when `GIT_DIR` is set.
 
 If standard input or standard error is not connected to a terminal, holo
@@ -439,13 +450,14 @@ branch in that folder.
   [What a stack holds](stacks.md#what-a-stack-holds).
 - If `up` refuses a stack because it is disabled, run
   `holo stack enable <name>` first.
-- If an enabled service's `compose.yml` links to a missing file, `up` and
-  `config` stop before running Compose. Restore the target to keep the service.
-  To remove the service, delete the link. If it was the last service and
-  the stack has no base `compose.yml`, `up` says `nothing starts` and leaves
-  the containers running. Run `holo docker down <stack>` to stop them.
-  Otherwise, run `holo docker up <stack>` to remove the service's containers.
-  holo skips a broken link for the optional `compose.local.yml`.
+- If an enabled service's `compose.yml` or service folder links to a missing
+  target, `up` and `config` stop before running Compose. Restore the target
+  (or mount the filesystem) to keep the service. To remove the service,
+  delete the link. If it was the last service and the stack has no base
+  `compose.yml`, `up` says `nothing starts` and leaves the containers
+  running. Run `holo docker down <stack>` to stop them. Otherwise, run
+  `holo docker up <stack>` to remove the service's containers. holo skips a
+  broken link for the optional `compose.local.yml`.
 - If `up` or `config` says `cannot check the services of stack folder`,
   holo cannot enter a folder in the stack to look for its `compose.yml`.
   Make that folder readable for holo, or move it out of the stack folder.

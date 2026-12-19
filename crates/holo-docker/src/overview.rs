@@ -4,12 +4,13 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use anyhow::Context as _;
 use holo_config::Config;
+use holo_sys::process::CancelHandle;
+use holo_templates::managed::{self, Action};
 
-use crate::exec::Cmd;
-use crate::managed::{self, Action};
 use crate::stack::Service;
 use crate::target::{self, Order, Selected};
 
@@ -143,19 +144,14 @@ type Projects = BTreeMap<String, Services>;
 /// part of the snapshot so that the caller can still show the available facts.
 #[must_use]
 pub fn overview(config: &Config) -> Overview {
-    let ps = Cmd::new(
-        "docker",
-        [
-            "ps",
-            "-a",
-            "--filter",
-            "label=holo.managed=true",
-            "--format",
-            FORMAT,
-        ],
-    )
-    .envs(&config.exports())
-    .output(Path::new("."));
+    overview_cancellable(config, &CancelHandle::new())
+}
+
+/// Like [`overview`], but runs `docker ps` under `cancel` so a TUI exit or
+/// restart stops and reaps any in-flight Docker probe without orphaning it.
+#[must_use]
+pub fn overview_cancellable(config: &Config, cancel: &CancelHandle) -> Overview {
+    let ps = docker_ps(config, cancel);
     let projects = ps.as_deref().map_or_default(parse);
     Overview {
         stacks: target::select(config, &[], Order::InfraFirst)
@@ -163,8 +159,29 @@ pub fn overview(config: &Config) -> Overview {
             .iter()
             .map(|stack| read_stack(stack, &projects))
             .collect(),
-        docker_available: ps.is_ok(),
+        docker_available: ps.is_some(),
     }
+}
+
+fn docker_ps(config: &Config, cancel: &CancelHandle) -> Option<String> {
+    let mut command = Command::new("docker");
+    command
+        .current_dir(Path::new("/"))
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=holo.managed=true",
+            "--format",
+            FORMAT,
+        ])
+        .envs(config.preference_exports());
+    let output = cancel.output(&mut command).ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
 }
 
 fn read_stack(selected: &Selected, projects: &Projects) -> StackOverview {
@@ -200,10 +217,19 @@ fn read_services(selected: &Selected) -> Result<Vec<Service>, StackIssue> {
                 .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
         }
     }
-    selected
+    let stack = selected
         .open()
-        .and_then(|stack| stack.services_strictly())
-        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))
+        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
+    let services = stack
+        .services_strictly()
+        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
+    if services.is_empty() && !stack.is_stack() {
+        return Err(StackIssue::Unreadable(format!(
+            "{} is not a stack: it has no service, no compose.yml and no .holo-stack",
+            path.display()
+        )));
+    }
+    Ok(services)
 }
 
 fn join(services: Vec<Service>, containers: Option<&Services>) -> Vec<ServiceRow> {
@@ -333,8 +359,10 @@ fn container_state(state: &str, status: &str) -> ContainerState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
-    use crate::scaffold::Template as Builtin;
+    use holo_templates::scaffold::Template as Builtin;
     use tempfile::TempDir;
 
     #[test]
@@ -500,6 +528,26 @@ mod tests {
         assert_eq!(stack.path, root);
         assert!(matches!(stack.issue, Some(StackIssue::Missing(_))));
         assert!(stack.rows.is_empty());
+    }
+
+    #[test]
+    fn flags_an_unmarked_empty_directory_as_unreadable_and_accepts_marked() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("unmounted");
+        fs::create_dir(&root).unwrap();
+        let selected = registered(&tmp, "media", &root);
+
+        let unmarked = read_stack(&selected, &Projects::new());
+        assert!(
+            matches!(unmarked.issue, Some(StackIssue::Unreadable(ref msg)) if msg.contains("is not a stack")),
+            "{:?}",
+            unmarked.issue
+        );
+
+        fs::write(root.join(".holo-stack"), "").unwrap();
+        let marked = read_stack(&selected, &Projects::new());
+        assert!(marked.issue.is_none(), "{:?}", marked.issue);
+        assert!(marked.rows.is_empty());
     }
 
     fn registered(tmp: &TempDir, name: &str, path: &Path) -> Selected {

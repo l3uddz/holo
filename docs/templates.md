@@ -56,8 +56,9 @@ Mount your documents read-only?
 - To stop, press Ctrl-C or Ctrl-D. holo then creates and stores nothing.
 
 holo then writes `plex/compose.yml`. It also lists the access that the file
-asks for, such as published ports, folders outside `data_dir`, or the Docker
-socket. holo starts nothing. So do this next:
+asks for, such as published ports, folders outside `data_dir`, file-backed
+`secrets` or `configs`, `volumes_from`, host or `container:` namespaces, or
+the Docker socket. holo starts nothing. So do this next:
 
 1. Read `plex/compose.yml`. The comments at its top hold the next steps.
 2. Run `holo docker up media`.
@@ -259,7 +260,11 @@ services:
   inside an `if` for the same answers.
 - If the file needs `[[` for something else, such as a shell test or a nested
   list, put those lines between `[% raw %]` and `[% endraw %]`.
-- A template is one file, so it cannot use `include`.
+- A template is one file, so it cannot use a top-level `include` (nested
+  `include` keys inside a service stay valid). Rendered `compose.yml` must
+  be a single YAML document with LF or CRLF line endings, no UTF-8 BOM, and
+  plain or simply quoted top-level keys. Indent sequence items (`- item`)
+  under their top-level key instead of starting them at column 0.
 - One service must have the name `[[ name ]]`. The name of each other service
   must start with `[[ name ]]-`, such as `[[ name ]]-db`.
 - Follow [the conventions that holo checks](services.md#conventions-that-holo-checks).
@@ -268,7 +273,10 @@ services:
   in the stack.
 
 A template cannot be an ingress controller, such as Traefik. The label
-`holo.ingress.controller` makes it invalid. Controllers belong in holo itself.
+`holo.ingress.controller`, any label key containing `$` whose prefix matches
+`holo.ingress.controller` (including keys starting with `$`), and YAML
+verbatim (`!<...>`) or `!!binary` tags anywhere in `compose.yml` make a
+template invalid. Controllers belong in holo itself.
 [Open an issue](https://github.com/l3uddz/holo/issues) for one.
 
 ### Check your templates

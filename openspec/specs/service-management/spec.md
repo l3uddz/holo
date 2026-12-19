@@ -83,13 +83,19 @@ Define how users list, enable, disable, and create the services of a stack, so t
 
 ### Requirement: Image reference check
 
-`holo docker new` SHALL check the image with a basic reference check of `[registry[:port]/]path[:tag][@algorithm:digest]`, such as `nginx:1.27`, `ghcr.io/owner/app:v1`, or `registry:5000/app@sha256:<digest>`. The check SHALL catch typos such as an empty tag or upper-case letters in the path, not every invalid reference.
+`holo docker new` SHALL check the image with a basic reference check of `[registry[:port]/]path[:tag][@algorithm:digest]`, such as `nginx:1.27`, `ghcr.io/owner/app:v1`, or `registry:5000/app@sha256:<digest>`. The check SHALL catch typos such as an empty tag, upper-case letters or leading/trailing separators in the path, or malformed algorithm/digest segments, not every invalid reference.
 
 #### Scenario: Empty tag
 
 - **GIVEN** one stack is registered
 - **WHEN** the user runs `holo docker new web --image nginx:`
 - **THEN** holo fails with an error that `nginx:` is not an image reference, and creates nothing
+
+#### Scenario: Malformed digest or trailing repository separator
+
+- **GIVEN** one stack is registered
+- **WHEN** the user runs `holo docker new web --image nginx@sha256:nothex` or `holo docker new web --image nginx/`
+- **THEN** holo fails with an error that the image reference is invalid, and creates nothing
 
 ### Requirement: Template content
 
@@ -451,7 +457,7 @@ holo SHALL treat a file as managed only when its first line, of at most 512 byte
 
 ### Requirement: Edit a local override in an editor
 
-`holo docker override <service>` without edit flags SHALL open the service's `compose.local.yml` in the editor that `VISUAL` names, else `EDITOR`, else `vi`, skipping an empty variable. holo SHALL run the variable's value as shell text through `sh`, with the file's path as its argument, so it may hold options. holo SHALL wait for the editor to exit.
+`holo docker override <service>` without edit flags SHALL open the service's `compose.local.yml` in the editor that `VISUAL` names, else `EDITOR`, else `vi`, skipping empty or whitespace-only variables. holo SHALL run the variable's value as shell text through `sh`, with the file's path as its argument, so it may hold options. holo SHALL wait for the editor to exit.
 
 #### Scenario: Editor from the environment
 
@@ -464,6 +470,12 @@ holo SHALL treat a file as managed only when its first line, of at most 512 byte
 - **GIVEN** `web/compose.local.yml` is a directory
 - **WHEN** the user runs `holo docker override web`
 - **THEN** holo fails with an error that names the path, and opens no editor
+
+#### Scenario: Whitespace-only VISUAL falls back to EDITOR
+
+- **GIVEN** `VISUAL` is `"   "` and `EDITOR` is `nano -w`
+- **WHEN** the user runs `holo docker override web`
+- **THEN** holo ignores `VISUAL` and launches `nano -w`
 
 ### Requirement: Skeleton of a new local override
 
@@ -641,7 +653,7 @@ An error about an argument of `override` SHALL never show an argument that may h
 
 ### Requirement: Keep the rest of an override file
 
-An edit flag SHALL change only the lines of the entries it sets or removes, and the `labels:` or `environment:` line it adds or removes. Every other line SHALL stay byte for byte, comments included, and a comment after a replaced value SHALL stay. A new line SHALL use the file's line end, and SHALL go after the last line of its block, including a deeper line that looks like a comment.
+An edit flag SHALL change only the lines of the entries it sets or removes, and the `labels:` or `environment:` line it adds or removes. Every other line SHALL stay byte for byte, comments included, and a comment after a replaced value SHALL stay. A new line SHALL use the file's line end, and SHALL go after the last line of its block, including a deeper line that looks like a comment. Block-scalar bodies, flow punctuation, and `#` comments containing `:` SHALL NOT confuse key scanning.
 
 #### Scenario: Comments survive
 
@@ -660,6 +672,18 @@ An edit flag SHALL change only the lines of the entries it sets or removes, and 
 - **GIVEN** the service `web` ends with `command: |`, whose last line is `      # still the command`
 - **WHEN** the user runs `holo docker override web --label a=1`
 - **THEN** the `labels:` key goes after that line, and the command keeps it
+
+#### Scenario: Block scalar body containing a YAML anchor or tag token
+
+- **GIVEN** `compose.local.yml` has a service `web` with a literal block scalar `command: |` containing `&foo` or `!bar` in its body
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo treats the scalar body as literal text, adds the label cleanly, and preserves the scalar unchanged
+
+#### Scenario: Comment with colon after a plain key
+
+- **GIVEN** `compose.local.yml` contains an entry `      KEY # note: keep` or a flow collection `[a, b]` inside the service
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo does not treat `: keep` inside the comment as a mapping colon or fail on valid flow punctuation
 
 #### Scenario: CRLF line ends
 
@@ -757,13 +781,13 @@ An edit flag SHALL refuse a file it cannot edit line by line, and write nothing.
 
 ### Requirement: Check after an edit flag
 
-After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `.compose.auto*.yml` match the file as it is, and fail.
+After an edit flag writes the file, holo SHALL validate the stack as `holo docker config` does. holo SHALL log edit completion (`✓ set` / `✓ removed`) only after save and validation succeed. When validation fails, holo SHALL restore the file it changed, or remove the file it created, while the file is still what holo wrote. Then it SHALL validate the stack again in the same way, so the generated `.compose.auto*.yml` match the file as it is, and fail.
 
 #### Scenario: The change breaks the stack
 
 - **GIVEN** `web` has no `compose.local.yml`, and Compose rejects the stack only with the new label
 - **WHEN** the user runs `holo docker override web --label a=1`
-- **THEN** holo removes `web/compose.local.yml`, logs that it checks the stack again without the change, and fails with an error that the change makes the stack's configuration invalid
+- **THEN** holo removes `web/compose.local.yml`, does not print `✓ set`, logs that it checks the stack again without the change, and fails with an error that the change makes the stack's configuration invalid
 - **AND** the generated files are the ones `holo docker config` writes for the stack without the change
 
 #### Scenario: Validation fails with tunnel routes
@@ -1313,27 +1337,22 @@ exits.
 
 ### Requirement: Hangup or termination during an override edit
 
-While the override editor runs, holo SHALL record SIGHUP and SIGTERM and
-wait for the editor's shell to exit. On SIGTERM, holo SHALL forward the
-signal to the shell if it is still running. On interruption, holo SHALL
-remove only an unchanged skeleton it created, skip validation, and fail
-with an error naming the signal. Default handling SHALL resume after the
-editor exits.
+While the override editor runs, holo SHALL record unignored SIGHUP and SIGTERM (preserving inherited ignores) and wait for the editor to exit. On SIGTERM or SIGHUP targeting holo, holo SHALL forward the signal so the editor terminates without being orphaned behind `sh`. On interruption, holo SHALL remove only an unchanged skeleton it created, skip validation, and fail with an error naming the signal. Default handling SHALL resume after the editor exits.
 
 #### Scenario: Terminal hangup without a save
 
 - **GIVEN** holo created a skeleton
-- **WHEN** the editor session ends after a terminal hangup
-- **THEN** holo removes the skeleton, runs no Docker command, and fails with an error naming SIGHUP
+- **WHEN** the editor session ends after a terminal hangup or holo alone receives SIGHUP
+- **THEN** holo stops the editor without leaving it orphaned, removes the skeleton, runs no Docker command, and fails with an error naming SIGHUP
 
 #### Scenario: Termination after a save
 
 - **WHEN** the editor has saved a change and holo alone receives SIGTERM
-- **THEN** holo forwards SIGTERM to the shell, keeps the edited file, runs no Docker command, and fails with an error naming SIGTERM
+- **THEN** holo terminates the editor cleanly without leaving it orphaned, keeps the edited file, runs no Docker command, and fails with an error naming SIGTERM
 
 ### Requirement: Show managed containers
 
-`holo docker ps [<stack>...]` SHALL query `docker ps -a --filter label=holo.managed=true` once without writing generated files or taking a stack lock. For selected stacks in order, it SHALL print aligned rows on stdout with service address, container name, state, and status, sorted by service and container name within each stack. When none match, stdout SHALL stay empty and stderr SHALL note it.
+`holo docker ps [<stack>...]` SHALL query `docker ps -a --filter label=holo.managed=true` once without writing generated files or taking a stack lock. For selected stacks in order, it SHALL print aligned rows on stdout with service address, container name, state, and status, sorted by service and container name within each stack. Containers whose `working_dir` label names another existing folder SHALL be excluded. When none match, stdout SHALL stay empty and stderr SHALL note it.
 
 #### Scenario: Containers across stacks
 
@@ -1341,6 +1360,18 @@ editor exits.
 - **WHEN** the user runs `holo docker ps`
 - **THEN** stdout lists `infra/caddy` before `apps/web` with their container name, state, and status aligned in columns
 - **AND** holo writes no `.compose.auto*.yml` files
+
+#### Scenario: Container from another existing stack directory with the same name
+
+- **GIVEN** `apps` is registered at `/srv/apps`, `/srv/old/apps` still exists, and a managed container carries `com.docker.compose.project=apps` and `com.docker.compose.project.working_dir=/srv/old/apps`
+- **WHEN** the user runs `holo docker ps apps`
+- **THEN** holo does not attribute that foreign container to `/srv/apps`
+
+#### Scenario: Moved stack directory
+
+- **GIVEN** `apps` is registered at `/srv/apps`, `/srv/old/apps` no longer exists, and a managed container carries `com.docker.compose.project=apps` and `com.docker.compose.project.working_dir=/srv/old/apps`
+- **WHEN** the user runs `holo docker ps apps`
+- **THEN** holo attributes the container to `apps`
 
 #### Scenario: Named single stack
 
@@ -1459,3 +1490,13 @@ A file from a repository template SHALL begin with the line `# holo-template: re
 - **GIVEN** a first line with `repo=example/templates` and `version=7`
 - **WHEN** the user runs `holo update`
 - **THEN** holo fails for that file with the fixed message for a malformed header, and leaves it unchanged
+
+### Requirement: Top-level sequence override files
+
+An edit flag SHALL refuse a `compose.local.yml` whose top level is a YAML sequence (starting with `- `) rather than a mapping, naming the file and line number and leaving the file unchanged.
+
+#### Scenario: Top-level sequence file refused
+
+- **GIVEN** `compose.local.yml` starts with `- services:` as a top-level YAML sequence
+- **WHEN** the user runs `holo docker override web --label a=1`
+- **THEN** holo refuses the file with its path and line number and writes nothing

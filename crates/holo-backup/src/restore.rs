@@ -15,7 +15,7 @@ use crate::extract::{self, Owner, Remap};
 use crate::helper::{ExtractInput, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::overview::size;
-use crate::signals::Interrupt;
+use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::Host;
 use crate::stops::{Containers, Stopped};
 use crate::verify;
@@ -166,7 +166,7 @@ fn stacks_of(config: &Config, apps: &[String]) -> Vec<String> {
         .stacks()
         .iter()
         .filter(|(_, root)| {
-            holo_docker::view::backup_services(root)
+            holo_docker_core::view::backup_services(root)
                 .is_ok_and(|services| services.iter().any(|s| apps.contains(&s.name)))
         })
         .map(|(name, _)| name.clone())
@@ -324,7 +324,7 @@ fn registered(config: &Config) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     for root in config.stacks().values() {
         names.extend(
-            holo_docker::view::backup_services(root)?
+            holo_docker_core::view::backup_services(root)?
                 .into_iter()
                 .map(|service| service.name),
         );
@@ -388,7 +388,7 @@ fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
         config.env_path(),
         &preferences,
         &backup,
-        &holo_docker::stack_locks_dir(config),
+        &holo_docker_core::stack_locks_dir(config),
         &crate::stops::journal(config),
     ] {
         add_config_path(&mut paths, &std::path::absolute(entry)?)?;
@@ -405,7 +405,7 @@ fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
         };
         // Resolve the parent only. Rejoining the name drops a trailing
         // slash and keeps the link itself visible even if its target is missing.
-        let parent = holo_config::parent_dir(entry);
+        let parent = holo_sys::fs::parent_dir(entry);
         let parent = match parent.canonicalize() {
             Ok(dir) => dir,
             // The walk will reach the missing folder or broken link next.
@@ -514,33 +514,12 @@ impl RestoreContext<'_> {
         step!("extracting {}", app.name);
         if let Err(err) = helper.extract(self.data, &paths.stage, &app.name, app.input, self.remap)
         {
+            cleanup_extract_stage(helper, self.data, &paths.stage);
             return Err(err).with_context(|| format!("extract {}", app.name));
         }
-        let mut stopped = match stop_for_restore(
-            self.config,
-            &app.name,
-            &paths.live,
-            self.data,
-            self.interrupt,
-        ) {
-            Ok(stopped) => stopped,
-            Err(err) => {
-                return Err(match helper.remove(self.data, &paths.stage) {
-                    Ok(()) => err,
-                    Err(cleanup) => {
-                        warn!(
-                            "the unpacked copy stays in {}; remove it",
-                            paths.stage.display()
-                        );
-                        err.context(format!("could not remove the staged app: {cleanup:#}"))
-                    }
-                });
-            }
-        };
+        let mut stopped = self.stop_or_cleanup(helper, &app.name, &paths)?;
         let restarted = stopped.any();
-        let exchanged = helper.exchange(self.data, &paths);
-        stopped.start()?;
-        exchanged?;
+        finish_exchange(helper.exchange(self.data, &paths), stopped.start())?;
         if self.discard {
             helper.remove(self.data, &paths.old)?;
         } else if paths.old.is_dir() {
@@ -549,6 +528,50 @@ impl RestoreContext<'_> {
         done!("restored {}", app.name);
         Ok(restarted)
     }
+
+    fn stop_or_cleanup(
+        &self,
+        helper: &Helper<'_>,
+        app: &str,
+        paths: &Paths,
+    ) -> Result<Stopped<'_>> {
+        match stop_for_restore(self.config, app, &paths.live, self.data, self.interrupt) {
+            Ok(stopped) => Ok(stopped),
+            Err(err) => Err(match helper.remove_cleanup(self.data, &paths.stage) {
+                Ok(()) => err,
+                Err(cleanup) => {
+                    warn!(
+                        "the unpacked copy stays in {}; remove it",
+                        paths.stage.display()
+                    );
+                    err.context(format!("could not remove the staged app: {cleanup:#}"))
+                }
+            }),
+        }
+    }
+}
+
+fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, stage: &Path) {
+    if fs::symlink_metadata(stage).is_ok()
+        && let Err(cleanup) = helper.remove_cleanup(data, stage)
+    {
+        warn!(
+            "the unpacked copy stays in {}; remove it ({cleanup:#})",
+            stage.display()
+        );
+    }
+}
+
+fn finish_exchange(exchanged: Result<()>, started: Result<()>) -> Result<()> {
+    if let Err(start_err) = started {
+        if let Err(exchange_err) = exchanged
+            && !exchange_err.is::<Cancelled>()
+        {
+            warn!("exchange app folders failed: {exchange_err:#}");
+        }
+        return Err(start_err);
+    }
+    exchanged
 }
 
 fn prepare_data(data: &Path) -> Result<()> {

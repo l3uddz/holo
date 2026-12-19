@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{Progress, Total, detail, done, note, step};
+use holo_sys::process::CancelHandle;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -164,7 +165,9 @@ impl<'a> Remote<'a> {
             [OsStr::new(&self.run_path(name)), run.partial.as_os_str()],
         )?;
         protect_download(&run.partial)?;
-        check_download(&run.partial, name)?;
+        check_download(&run.partial, name, self.host, &|| {
+            self.interrupt.cancelled()
+        })?;
         self.interrupt.check()?;
         run.publish()?;
         done!("downloaded {name}");
@@ -597,8 +600,12 @@ pub(crate) fn maintain(
     Remote::new(config, host, interrupt)?.maintain(config, base, summary)
 }
 
-pub(crate) fn quiet_runs(address: &str, path: &str) -> Result<Vec<RunSummary>> {
-    Ok(summaries(host_runs(None, address, path)?).collect())
+pub(crate) fn quiet_runs(
+    address: &str,
+    path: &str,
+    cancel: Option<&CancelHandle>,
+) -> Result<Vec<RunSummary>> {
+    Ok(summaries(host_runs_with(None, cancel, address, path)?).collect())
 }
 
 #[derive(Deserialize)]
@@ -608,10 +615,23 @@ struct FolderStat {
 }
 
 fn host_runs(interrupt: Option<&Interrupt>, address: &str, path: &str) -> Result<Runs> {
-    if let Some(listing) = rclone::lsjson(interrupt, ["-R", path])? {
+    host_runs_with(interrupt, None, address, path)
+}
+
+fn host_runs_with(
+    interrupt: Option<&Interrupt>,
+    cancel: Option<&CancelHandle>,
+    address: &str,
+    path: &str,
+) -> Result<Runs> {
+    let ls = |args| match cancel {
+        Some(handle) => rclone::lsjson_cancellable(Some(handle), args),
+        None => rclone::lsjson(interrupt, args),
+    };
+    if let Some(listing) = ls(["-R", path])? {
         return parse_runs(&listing);
     }
-    if let Some(stat) = rclone::lsjson(interrupt, ["--stat", address])? {
+    if let Some(stat) = ls(["--stat", address])? {
         let info: Option<FolderStat> = serde_json::from_str(&stat)
             .with_context(|| format!("read rclone stat for {address}"))?;
         ensure!(
@@ -793,14 +813,24 @@ fn protect_download(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn check_download(dir: &Path, name: &str) -> Result<()> {
+fn check_download(
+    dir: &Path,
+    name: &str,
+    expected_host: &str,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
     let manifest = Manifest::read(dir)?;
+    ensure!(
+        manifest.host == expected_host,
+        "downloaded manifest names another host ({})",
+        manifest.host
+    );
     let completed = manifest
         .archives
         .iter()
         .filter(|archive| archive.status == Status::Complete);
     ensure!(
-        verify::archives_valid(dir, &manifest, completed, Path::new("")),
+        verify::archives_valid_until(dir, &manifest, completed, Path::new(""), cancelled)?,
         "download of {name} failed verification"
     );
     Ok(())
@@ -839,5 +869,28 @@ mod tests {
                 ("incomplete", "20261101T030000Z".into(), 128),
             ]
         );
+    }
+
+    #[test]
+    fn check_download_verifies_manifest_host_and_cancellation() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config.toml");
+        fs::write(&config_file, "hostname = \"host-a\"\n").unwrap();
+        let config = Config::load_from(config_file, |_| None).unwrap();
+        let run = dir.path().join("run");
+        fs::create_dir(&run).unwrap();
+        let mut manifest = Manifest::new(&config, "0.10.0", "20261201T030000Z".to_owned()).unwrap();
+        manifest
+            .archives
+            .push(crate::config_archive::write(&config, &run).unwrap());
+        fs::write(run.join(MANIFEST_FILE), toml::to_string(&manifest).unwrap()).unwrap();
+
+        let err = check_download(&run, "20261201T030000Z", "host-b", &|| false).unwrap_err();
+        assert!(err.to_string().contains("another host (host-a)"), "{err:#}");
+
+        let err = check_download(&run, "20261201T030000Z", "host-a", &|| true).unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
+
+        check_download(&run, "20261201T030000Z", "host-a", &|| false).unwrap();
     }
 }

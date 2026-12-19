@@ -8,9 +8,10 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
+use holo_templates::scaffold;
 use serde_json::{Map, Value};
 
-use crate::{compose, scaffold};
+use crate::compose;
 
 /// The host facts the checks compare a service with.
 pub(crate) struct Host {
@@ -162,7 +163,7 @@ fn literals(name: &str, raw: &Value, host: &Host) -> Vec<String> {
     let mut warnings = Vec::new();
     let tz = environment(raw)
         .into_iter()
-        .find(|(key, _)| *key == "TZ")
+        .rfind(|(key, _)| *key == "TZ")
         .map(|(_, value)| value);
     if tz.is_some() && tz.as_deref() == host.timezone.as_deref() {
         warnings.push(hint(name, "TZ", "${HOLO_TIMEZONE}"));
@@ -366,6 +367,16 @@ mod tests {
         let found = warnings(&json!({"services": {"web": {"user": "1000:1000"}}}), &raw);
         assert_eq!(found.len(), 1, "{found:?}");
         assert!(!found[0].contains("12345"));
+
+        // Later list entry wins in Compose, so overriding TZ with ${HOLO_TIMEZONE} clears the warning.
+        let raw = json!({"services": {"web": {
+            "user": "${HOLO_UID}:${HOLO_GID}",
+            "environment": ["TZ=Europe/London", "TZ=${HOLO_TIMEZONE}"]
+        }}});
+        assert_eq!(
+            warnings(&json!({"services": {"web": {"user": "1000:1000"}}}), &raw),
+            Vec::<String>::new()
+        );
     }
 
     #[test]

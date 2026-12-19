@@ -68,13 +68,10 @@ impl Credentials {
     /// `docker login` with the token on stdin, never in arguments. The user
     /// may come from `holo env`, so logs and errors show it masked.
     pub(crate) fn login_command(&self) -> Cmd {
-        const USER_ARG: usize = 3;
-        Cmd::new(
-            "docker",
-            ["login", "ghcr.io", "-u", &self.user, "--password-stdin"],
-        )
-        .secret_arg(USER_ARG)
-        .stdin(self.token.clone())
+        Cmd::new("docker", ["login", "ghcr.io", "-u"])
+            .secret_arg(&self.user)
+            .arg("--password-stdin")
+            .stdin(self.token.clone())
     }
 }
 

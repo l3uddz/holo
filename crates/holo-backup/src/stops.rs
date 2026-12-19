@@ -37,7 +37,19 @@ enum Choice {
 }
 
 #[derive(Deserialize)]
-struct Container(
+#[serde(from = "ContainerRow")]
+struct Container {
+    id: String,
+    name: String,
+    mounts: Vec<Mount>,
+    network_mode: String,
+    backup_stop: Option<String>,
+    auto_remove: bool,
+    paused: bool,
+}
+
+#[derive(Deserialize)]
+struct ContainerRow(
     String,
     String,
     Vec<Mount>,
@@ -46,6 +58,20 @@ struct Container(
     bool,
     bool,
 );
+
+impl From<ContainerRow> for Container {
+    fn from(row: ContainerRow) -> Self {
+        Self {
+            id: row.0,
+            name: row.1,
+            mounts: row.2,
+            network_mode: row.3,
+            backup_stop: row.4,
+            auto_remove: row.5,
+            paused: row.6,
+        }
+    }
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
@@ -138,20 +164,44 @@ impl Containers {
             .iter()
             .enumerate()
             .filter_map(|(i, container)| {
-                let target = container.3.strip_prefix("container:")?;
-                let provider = self
-                    .0
-                    .iter()
-                    .position(|container| container.matches(target))?;
+                let target = container.network_mode.strip_prefix("container:")?;
+                let provider = self.resolve_provider(target)?;
                 Some((i, provider))
             })
             .collect()
+    }
+
+    /// Resolves `target` from `network_mode: container:<target>`, matching
+    /// exact full container ID or exact container name across all containers
+    /// before falling back to a unique hexadecimal ID prefix.
+    fn resolve_provider(&self, target: &str) -> Option<usize> {
+        if target.is_empty() {
+            return None;
+        }
+        if let Some(pos) = self
+            .0
+            .iter()
+            .position(|container| container.id == target || container.name() == target)
+        {
+            return Some(pos);
+        }
+        if !target.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let mut matches = self
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, container)| container.id.starts_with(target))
+            .map(|(index, _)| index);
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first)
     }
 }
 
 impl Container {
     fn name(&self) -> &str {
-        self.1.trim_start_matches('/')
+        self.name.trim_start_matches('/')
     }
 
     /// Refuses a container that holo cannot bring back as it was after it
@@ -159,22 +209,18 @@ impl Container {
     /// which Docker resumes to stop it.
     fn check_restorable(&self) -> Result<()> {
         ensure!(
-            !self.5,
+            !self.auto_remove,
             "container {} is removed when it stops (--rm), so holo cannot start it again; \
              wait until it ends or stop it, then run again",
             self.name()
         );
         ensure!(
-            !self.6,
+            !self.paused,
             "container {} is paused, and Docker resumes a paused container to stop it; \
              unpause or stop it, then run again",
             self.name()
         );
         Ok(())
-    }
-
-    fn matches(&self, id: &str) -> bool {
-        !id.is_empty() && (self.0.starts_with(id) || self.name() == id)
     }
 
     fn applies(
@@ -186,7 +232,7 @@ impl Container {
     ) -> Result<Choice> {
         let mut affected = false;
         let mut broad = None;
-        for mount in self.2.iter().filter(|mount| mount.kind == "bind") {
+        for mount in self.mounts.iter().filter(|mount| mount.kind == "bind") {
             if !restore && !mount.writable {
                 continue;
             }
@@ -203,7 +249,7 @@ impl Container {
             }
             return Ok(Choice::Ignore);
         }
-        Ok(if restore || self.4.as_deref() != Some("false") {
+        Ok(if restore || self.backup_stop.as_deref() != Some("false") {
             Choice::Stop
         } else {
             Choice::Keep
@@ -211,7 +257,7 @@ impl Container {
     }
 
     fn warn_broad(&self, source: &Path, warned: &mut BTreeSet<String>) {
-        if warned.insert(self.0.clone()) {
+        if warned.insert(self.id.clone()) {
             warn!(
                 "container {} binds all of data_dir through {}; it will keep running",
                 self.name(),
@@ -252,7 +298,7 @@ fn ordered(
         for i in ready {
             pending.remove(&i);
             result.push(Target {
-                id: containers[i].0.clone(),
+                id: containers[i].id.clone(),
                 name: containers[i].name().to_owned(),
             });
         }
@@ -383,7 +429,7 @@ fn start_containers(
 }
 
 fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
-    let parent = holo_config::parent_dir(path);
+    let parent = holo_sys::fs::parent_dir(path);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(toml::to_string(journal)?.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -393,7 +439,7 @@ fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
         tmp.persist_noclobber(path)
     };
     written.with_context(|| format!("write {}", path.display()))?;
-    holo_config::sync_dir(parent)
+    holo_sys::fs::sync_dir(parent)
 }
 
 fn validate_ids(ids: &[String]) -> Result<()> {
@@ -482,19 +528,19 @@ mod tests {
         fs::create_dir(&app).unwrap();
         let alias = data.join("alias");
         std::os::unix::fs::symlink("db", &alias).unwrap();
-        let writer = Container(
-            "abc".to_owned(),
-            "db".to_owned(),
-            vec![Mount {
+        let writer = Container {
+            id: "abc".to_owned(),
+            name: "db".to_owned(),
+            mounts: vec![Mount {
                 kind: "bind".to_owned(),
                 source: alias,
                 writable: true,
             }],
-            "bridge".to_owned(),
-            None,
-            false,
-            false,
-        );
+            network_mode: "bridge".to_owned(),
+            backup_stop: None,
+            auto_remove: false,
+            paused: false,
+        };
 
         let choice = writer
             .applies(&app, &data, false, &mut BTreeSet::new())
@@ -600,5 +646,34 @@ mod tests {
             (targets[0].id.as_str(), targets[0].name.as_str()),
             ("abc", "plex")
         );
+    }
+
+    #[test]
+    fn resolves_exact_container_name_and_id_before_unique_hex_prefix() {
+        let containers = Containers(
+            serde_json::from_value(serde_json::json!([
+                ["db9911223344", "/other", [], "bridge", null, false, false],
+                ["112233445566", "/db", [], "bridge", null, false, false],
+                ["ab1100000000", "/one", [], "bridge", null, false, false],
+                ["ab2200000000", "/two", [], "bridge", null, false, false],
+                [
+                    "999999999999",
+                    "/dep",
+                    [],
+                    "container:db",
+                    null,
+                    false,
+                    false
+                ]
+            ]))
+            .unwrap(),
+        );
+        // Exact name `db` wins over hex ID prefix `db9911223344`.
+        assert_eq!(containers.providers().get(&4), Some(&1));
+        assert_eq!(containers.resolve_provider("db9911223344"), Some(0));
+        assert_eq!(containers.resolve_provider("db99"), Some(0));
+        // Ambiguous hex prefix `ab` does not pick arbitrarily.
+        assert_eq!(containers.resolve_provider("ab"), None);
+        assert_eq!(containers.resolve_provider("ab22"), Some(3));
     }
 }

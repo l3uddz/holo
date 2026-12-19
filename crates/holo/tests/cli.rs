@@ -48,7 +48,15 @@ macro_rules! sweep {
 /// exists.
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
-env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > "$HOLO_TEST_DIR/docker.env"
+env_snapshot=$(env | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort)
+case "$*" in
+  compose*--no-interpolate*)
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env" ;;
+  compose*)
+    printf '%s\n' "$env_snapshot" > "$HOLO_TEST_DIR/docker.env" ;;
+  *)
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env" ;;
+esac
 case "$*" in
   "context inspect"*)
     [ -e "$HOLO_TEST_DIR/terminate-inspect" ] && { kill -s TERM "$PPID"; exit 1; }
@@ -58,7 +66,13 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/managed-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/managed-networks" 2>/dev/null; true ;;
   "network ls"*) cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
-  "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "network create"*)
+    for name; do :; done
+    echo "$name" >> "$HOLO_TEST_DIR/networks"
+    if [ -e "$HOLO_TEST_DIR/network-create-race" ]; then
+      echo "Error response from daemon: network with name $name already exists" >&2
+      exit 1
+    fi ;;
   "network rm "*) [ -e "$HOLO_TEST_DIR/network-rm-fails" ] && exit 1; true ;;
   "ps -a --format {{.Networks}}") cat "$HOLO_TEST_DIR/container-networks" 2>/dev/null; true ;;
   "ps -a -q --no-trunc"*) true ;;
@@ -66,6 +80,7 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull")
+    [ -e "$HOLO_TEST_DIR/hangup-pull" ] && kill -s HUP "$PPID"
     [ -e "$HOLO_TEST_DIR/terminate-pull" ] && { kill -s TERM "$PPID"; exit 1; }
     if [ -e "$HOLO_TEST_DIR/flood-pull" ]; then
       trap 'printf "TERM\n" >> "$HOLO_TEST_DIR/docker-signals"' TERM
@@ -83,6 +98,9 @@ case "$*" in
     printf ' 7eaa652d74a4 Downloading 1.081MB\nPulled\n' ;;
   *" up -d --remove-orphans")
     [ -e "$HOLO_TEST_DIR/terminate-up" ] && { kill -s TERM "$PPID"; exit 1; }
+    true ;;
+  *" down --remove-orphans")
+    [ -e "$HOLO_TEST_DIR/down-fails" ] && exit 1
     true ;;
   *"config --services"*)
     pwd > "$HOLO_TEST_DIR/listing-directory"
@@ -167,7 +185,13 @@ case "$*" in
   "network ls"*)
     [ -e "$HOLO_TEST_DIR/network-ls-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/networks" 2>/dev/null; echo bridge ;;
-  "network create"*) for name; do :; done; echo "$name" >> "$HOLO_TEST_DIR/networks" ;;
+  "network create"*)
+    for name; do :; done
+    echo "$name" >> "$HOLO_TEST_DIR/networks"
+    if [ -e "$HOLO_TEST_DIR/network-create-race" ]; then
+      echo "Error response from daemon: network with name $name already exists" >&2
+      exit 1
+    fi ;;
   "network connect"*) [ -e "$HOLO_TEST_DIR/connect-fails" ] && exit 1; true ;;
   *" up -d "*)
     if [ -e "$HOLO_TEST_DIR/attach-after-up" ]; then
@@ -256,6 +280,14 @@ case "$(cat "$HOLO_TEST_DIR/editor-mode" 2>/dev/null)" in
     for attempt in 1 2 3 4 5; do sleep 0.2; done
     exit 1
     ;;
+  wait-signal)
+    cat "$HOLO_TEST_DIR/editor-text" >> "$file"
+    trap 'echo forwarded-TERM > "$HOLO_TEST_DIR/editor-signal"; exit 0' TERM
+    trap 'echo forwarded-HUP > "$HOLO_TEST_DIR/editor-signal"; exit 0' HUP
+    printf '%s\n' "$$" > "$HOLO_TEST_DIR/editor.pid"
+    for attempt in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do sleep 0.1; done
+    exit 1
+    ;;
 esac
 "#;
 
@@ -287,7 +319,7 @@ esac
 
 const SLOW_PANE_DOCKER: &str = r#"#!/bin/sh
 case "$*" in
-  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\n' ;;
+  ps*"{{.Names}}"*) printf 'stack\tredis\tredis\trunning\tUp\t\n' ;;
   *"config --quiet"|"restart redis")
     trap '' INT TERM HUP
     printf '%s %s\n' "$PPID" "$$" > "$HOLO_TEST_DIR/pane-group"
@@ -299,7 +331,7 @@ esac
 /// A foreground plugin or Docker client that handles a terminal signal.
 const FOREGROUND_CHILD: &str = r#"#!/bin/sh
 case "$1" in
-  ps) printf 'stack\tredis\tredis\trunning\tUp\n'; exit 0 ;;
+  ps) printf 'stack\tredis\tredis\trunning\tUp\t\n'; exit 0 ;;
   logs) code=0 ;;
   *) code=7 ;;
 esac
@@ -315,6 +347,8 @@ exit 1
 /// Fake `docker` for `ps`, `logs`, `restart`, and `exec`.
 const OPS_DOCKER: &str = r#"#!/bin/sh
 echo "$*" >> "$HOLO_TEST_DIR/docker.log"
+env_snapshot=$(env | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort)
+printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$HOLO_TEST_DIR/non-interpolating.env"
 case "$1" in
   ps)
     [ -e "$HOLO_TEST_DIR/ps-fails" ] && { echo "daemon down" >&2; exit 1; }
@@ -362,6 +396,16 @@ const BINS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     ("ops", &[("docker", OPS_DOCKER)]),
+    (
+        "probe-id",
+        &[
+            ("docker", FAKE_DOCKER),
+            (
+                "id",
+                "#!/bin/sh\nenv | grep -E '^(HOLO_|TUNNEL_TOKEN=|GHCR_TOKEN=)' | grep -v '^HOLO_TEST_DIR=' | sort > \"$HOLO_TEST_DIR/id.env\"\necho probed-user\n",
+            ),
+        ],
+    ),
     (
         "override",
         &[
@@ -909,6 +953,36 @@ fn tui_sigterm_restores_the_terminal_and_stops_the_pane_process_group() {
     assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1000l"));
     assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
     assert!(tcgetattr(&slave).unwrap().local_modes.contains(cooked));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn tui_external_sigint_and_sigquit_restore_the_terminal_and_stop_pane_groups() {
+    use rustix::process::{Pid, Signal, kill_process};
+    use rustix::termios::{LocalModes, tcgetattr};
+
+    for (signal, reason) in [
+        (Signal::INT, "received SIGINT"),
+        (Signal::QUIT, "received SIGQUIT"),
+    ] {
+        let fx = Fixture::new().with_bin("slow-pane");
+        let (mut master, slave, mut tui) = start_tui_pty(&fx, true);
+        let groups = start_slow_tui_pane(&fx, &mut master, SlowPane::Config);
+        let cooked = LocalModes::ICANON | LocalModes::ECHO;
+        assert!(!tcgetattr(&slave).unwrap().local_modes.intersects(cooked));
+
+        kill_process(Pid::from_child(&tui.child), signal).unwrap();
+        let deadline = Instant::now() + TUI_EXIT_TIMEOUT;
+        assert_tui_exit_reason(&mut tui, deadline, reason);
+        for group in groups {
+            group.assert_gone(deadline);
+        }
+
+        let output = read_pty_until(&mut master, b"\x1b[?1049l", deadline);
+        assert!(output.windows(8).any(|bytes| bytes == b"\x1b[?1000l"));
+        assert!(output.windows(6).any(|bytes| bytes == b"\x1b[?25h"));
+        assert!(tcgetattr(&slave).unwrap().local_modes.contains(cooked));
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1711,6 +1785,27 @@ fn docker_up_failure_skips_the_git_offer() {
         .stderr(predicate::str::contains("changed files").not());
 }
 
+#[test]
+fn docker_up_skips_the_git_offer_during_a_merge_in_progress() {
+    let fx = Fixture::new();
+    if !init_stack_git(&fx) {
+        return;
+    }
+    fx.write("stack/redis/compose.yml", "services: {}\n# resolved\n");
+    fx.write(
+        "stack/.git/MERGE_HEAD",
+        "0000000000000000000000000000000000000000\n",
+    );
+
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("a merge is in progress"))
+        .stderr(predicate::str::contains("git -C").not());
+}
+
 /// The folder listing of the project `stack`, as holo runs it.
 const PROJECT_PS: &str = "ps -a --no-trunc --filter label=com.docker.compose.project=stack \
      --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n";
@@ -2235,6 +2330,41 @@ fn a_dangling_required_link_precedes_the_empty_stack_check() {
 }
 
 #[test]
+fn deployment_refuses_a_dangling_service_directory_link_before_compose() {
+    let fx = Fixture::new();
+    fx.holo().args(["docker", "config"]).assert().success();
+    let auto = fx.read("stack/.compose.auto.yml");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+
+    std::os::unix::fs::symlink("../missing", fx.path("stack/beta")).unwrap();
+    for verb in ["up", "config"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "beta is a link to a missing target",
+            ));
+        assert_eq!(fx.read("stack/.compose.auto.yml"), auto);
+    }
+    assert!(!fx.sandbox.read_or_empty("docker.log").contains("compose"));
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
+
+    // Also precedes the empty-stack check when only the broken dir symlink remains.
+    fx.write("solo/.holo-stack", "");
+    fx.register("solo");
+    std::os::unix::fs::symlink("../missing", fx.path("solo/beta")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "beta is a link to a missing target",
+        ));
+}
+
+#[test]
 fn docker_up_and_down_fail_when_the_folder_listing_fails() {
     let fx = Fixture::new();
     fx.write("project-ps-fails", "");
@@ -2691,6 +2821,42 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
             "\n    exists  {}/a\n✓ bind-mount paths ready: 0 created, 1 existed\n",
             data.display()
         )));
+}
+
+#[test]
+fn docker_up_fails_when_bind_mount_parent_denies_permission() {
+    let fx = Fixture::new();
+    let data = fx.path("data");
+    fs::create_dir_all(&data).unwrap();
+    fx.set("data_dir", data.to_str().unwrap());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::symlink_metadata(data.join("a"))
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let output = fx.holo().args(["docker", "up"]).output().unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to inspect"), "{stderr}");
+}
+
+#[test]
+fn docker_down_warns_about_secondary_override_removal_errors() {
+    let fx = Fixture::new();
+    fx.write("down-fails", "");
+    let blocked = fx.path("stack/.compose.auto.ingress.yml");
+    fs::create_dir_all(blocked.join("keep")).unwrap();
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "could not remove generated override files",
+        ));
 }
 
 #[test]
@@ -3280,7 +3446,8 @@ fn docker_cleans_up_staging_when_preparing_labels_fails() {
         .assert()
         .failure()
         .stderr(
-            predicate::str::contains("failed to read").and(predicate::str::contains(GENERATED[1])),
+            predicate::str::contains("failed to replace")
+                .and(predicate::str::contains(GENERATED[1])),
         );
 
     assert_eq!(fx.read(GENERATED[0]), "# old auto\n");
@@ -4883,6 +5050,25 @@ fn docker_up_attaches_a_controller_after_a_failed_up() {
 }
 
 #[test]
+fn docker_networks_refuses_link_key_in_inactive_profile() {
+    let fx = ingress_fixture(
+        r#"{"db":{"labels":{"holo.networks":"postgres"},"networks":{"default":null}}}"#,
+    );
+    fx.write(
+        "raw.json",
+        r#"{"name":"stack","networks":{"holo_link_postgres":{}},"services":{"db":{"labels":{"holo.networks":"postgres"},"networks":{"default":null}},"extra":{"profiles":["debug"],"networks":{"holo_link_postgres":null}}}}"#,
+    );
+    for cmd in ["config", "up"] {
+        fx.holo()
+            .args(["docker", cmd])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("holo_link_postgres"));
+        assert!(!fx.path("stack/.compose.auto.networks.yml").exists());
+    }
+}
+
+#[test]
 fn docker_networks_label_creates_link_networks_and_cleans_up() {
     let fx = ingress_fixture(
         r#"{"redis":{"labels":{"holo.networks":"cache, postgres"},"networks":{"default":null}}}"#,
@@ -6238,6 +6424,11 @@ fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
         fx.read("docker.env")
             .contains("TUNNEL_TOKEN=s3cr3t-token\n")
     );
+    let plain_env = fx.read("non-interpolating.env");
+    assert!(plain_env.contains("=== context inspect "), "{plain_env}");
+    assert!(plain_env.contains("--no-interpolate"), "{plain_env}");
+    assert!(plain_env.contains("HOLO_DATA_DIR=/opt\n"), "{plain_env}");
+    assert!(!plain_env.contains("TUNNEL_TOKEN="), "{plain_env}");
 
     // A non-empty variable in holo's environment wins.
     fx.holo()
@@ -6254,6 +6445,73 @@ fn stored_variables_reach_docker_and_plugins_but_trace_masks_them() {
         .stdout("token=s3cr3t-token\n")
         .stderr(predicate::str::contains("with TUNNEL_TOKEN=s********n"))
         .stderr(predicate::str::contains("s3cr3t").not());
+}
+
+fn assert_no_stored_secrets(log: &str, commands: &[&str]) {
+    for expected in commands {
+        assert!(log.contains(expected), "missing {expected} in:\n{log}");
+    }
+    assert!(!log.contains("TUNNEL_TOKEN="), "{log}");
+    assert!(!log.contains("GHCR_TOKEN="), "{log}");
+}
+
+#[test]
+fn plain_docker_and_host_probes_in_up_never_receive_env_toml_secrets() {
+    let fx = Fixture::new().with_bin("probe-id");
+    fx.store("TUNNEL_TOKEN", "s3cr3t-token");
+    fx.store("GHCR_TOKEN", "ghcr-s3cr3t");
+
+    fx.holo().args(["docker", "up"]).assert().success();
+
+    let compose_env = fx.read("docker.env");
+    assert!(
+        compose_env.contains("TUNNEL_TOKEN=s3cr3t-token\n"),
+        "{compose_env}"
+    );
+    let plain_env = fx.read("non-interpolating.env");
+    assert!(plain_env.contains("HOLO_DATA_DIR=/opt\n"), "{plain_env}");
+    assert_no_stored_secrets(
+        &plain_env,
+        &[
+            "=== context inspect ",
+            "=== login ghcr.io ",
+            "=== network ls",
+            "=== network create ",
+            "=== ps -a ",
+            "--no-interpolate",
+        ],
+    );
+
+    let id_env = fx.read("id.env");
+    assert_no_stored_secrets(&id_env, &[]);
+    assert!(!id_env.contains("HOLO_DATA_DIR="), "{id_env}");
+}
+
+#[test]
+fn docker_ops_commands_never_receive_env_toml_secrets() {
+    let ops = Fixture::new().with_bin("ops");
+    ops.store("TUNNEL_TOKEN", "s3cr3t-token");
+    ops.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\t\n");
+    ops.holo().args(["docker", "ps"]).assert().success();
+    ops.holo()
+        .args(["docker", "logs", "redis"])
+        .assert()
+        .success();
+    ops.holo()
+        .args(["docker", "restart", "redis"])
+        .assert()
+        .success();
+    ops.holo()
+        .args(["docker", "exec", "redis", "--", "true"])
+        .assert()
+        .success();
+
+    let ops_env = ops.read("non-interpolating.env");
+    assert!(ops_env.contains("HOLO_DATA_DIR=/opt\n"), "{ops_env}");
+    assert_no_stored_secrets(
+        &ops_env,
+        &["=== ps ", "=== logs ", "=== restart ", "=== exec "],
+    );
 }
 
 #[test]
@@ -6536,21 +6794,26 @@ fn override_removes_a_file_left_empty() {
 
 #[test]
 fn override_puts_back_a_deleted_file_when_the_check_fails() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let fx = override_fixture();
     let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
     fx.write(REDIS_LOCAL, local);
     let path = fx.path(REDIS_LOCAL);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ino_before = fs::metadata(&path).unwrap().ino();
     fail_quiet(&fx, "1\n");
     fx.holo()
         .args(["docker", "override", "redis", "--unset-label", "a"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("nothing was left in it"))
+        .stderr(predicate::str::contains("removed label").not())
+        .stderr(predicate::str::contains("nothing was left in it").not())
         .stderr(predicate::str::contains(
             "the change makes the stack's configuration invalid",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
+    assert_ne!(fs::metadata(&path).unwrap().ino(), ino_before);
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
         0o600
@@ -6935,6 +7198,7 @@ fn override_says_when_the_stack_fails_without_the_change_too() {
         .args(["docker", "override", "redis", "--label", "a=1"])
         .assert()
         .failure()
+        .stderr(predicate::str::contains("set label").not())
         .stderr(predicate::str::contains("also without the change"))
         .stderr(predicate::str::contains(
             "run `holo docker config stack` to see why",
@@ -7911,10 +8175,10 @@ fn docker_ps_lists_managed_containers_in_stack_order_without_generated_files() {
     fx.write(
         "ps-output",
         concat!(
-            "stack\tweb\tweb\trunning\tUp 1 hour\n",
-            "stack\tredis\tredis\texited\tExited (0) 2 minutes ago\n",
-            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\n",
-            "unregistered\tother\tother\trunning\tUp 5 minutes\n",
+            "stack\tweb\tweb\trunning\tUp 1 hour\t\n",
+            "stack\tredis\tredis\texited\tExited (0) 2 minutes ago\t\n",
+            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\t\n",
+            "unregistered\tother\tother\trunning\tUp 5 minutes\t\n",
         ),
     );
 
@@ -7955,8 +8219,8 @@ fn docker_logs_streams_output_forwards_flags_and_reports_errors() {
     fx.write(
         "ps-output",
         concat!(
-            "stack\tredis\tredis\trunning\tUp 1 hour\n",
-            "stack\tredis-helper\tredis-helper\trunning\tUp 1 hour\n",
+            "stack\tredis\tredis\trunning\tUp 1 hour\t\n",
+            "stack\tredis-helper\tredis-helper\trunning\tUp 1 hour\t\n",
         ),
     );
     fx.write("logs-out", "log line 1\n");
@@ -8017,7 +8281,7 @@ fn docker_logs_streams_output_forwards_flags_and_reports_errors() {
     // Multiple replicas fail with both container names.
     fx.write(
         "ps-output",
-        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+        "stack\tredis\tredis-2\trunning\tUp\t\nstack\tredis\tredis-1\trunning\tUp\t\n",
     );
     fx.holo()
         .args(["docker", "logs", "redis"])
@@ -8031,7 +8295,7 @@ fn docker_restart_restarts_matching_containers_and_handles_missing() {
     let fx = Fixture::new().with_bin("ops");
     fx.write(
         "ps-output",
-        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+        "stack\tredis\tredis-2\trunning\tUp\t\nstack\tredis\tredis-1\trunning\tUp\t\n",
     );
 
     fx.holo()
@@ -8067,7 +8331,7 @@ fn docker_restart_restarts_matching_containers_and_handles_missing() {
 #[test]
 fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
     let fx = Fixture::new().with_bin("ops");
-    fx.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\n");
+    fx.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\t\n");
     fx.write("exec-out", "hello\n");
     fx.write("exec-exit", "7");
 
@@ -8099,7 +8363,7 @@ fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
 
     // Stopped container is refused before calling `docker exec`.
     let log_before = log;
-    fx.write("ps-output", "stack\tredis\tredis\texited\tExited (0)\n");
+    fx.write("ps-output", "stack\tredis\tredis\texited\tExited (0)\t\n");
     fx.holo()
         .args(["docker", "exec", "redis", "--", "sh"])
         .assert()
@@ -8127,7 +8391,7 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
 
     fx.write(
         "ps-output",
-        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\n",
+        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\t\n",
     );
     fx.write("logs-out", "tunnel ok\n");
 
@@ -8158,8 +8422,8 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
     fx.write(
         "ps-output",
         concat!(
-            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\n",
-            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\n",
+            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\t\n",
+            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\t\n",
         ),
     );
     fx.holo()
@@ -8182,8 +8446,8 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
     fx.write(
         "ps-output",
         concat!(
-            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\n",
-            "stack\tredis\tstack-redis\trunning\tUp 1 hour\n",
+            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\t\n",
+            "stack\tredis\tstack-redis\trunning\tUp 1 hour\t\n",
         ),
     );
     let log_before = fx.read("docker.log");
@@ -8206,6 +8470,59 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
         fx.read("docker.log")
             .contains("restart infra-redis-helper\n")
     );
+}
+
+#[test]
+fn docker_ops_ignores_foreign_working_dir_and_keeps_moved_stack() {
+    let fx = Fixture::new().with_bin("ops");
+    let foreign = fx.path("other/stack");
+    fs::create_dir_all(&foreign).unwrap();
+    let moved = fx.path("gone/stack");
+
+    // Foreign container points to another existing directory with the same basename.
+    fx.write(
+        "ps-output",
+        &format!(
+            "stack\tredis\tforeign-redis\trunning\tUp 1 hour\t{}\n",
+            foreign.display()
+        ),
+    );
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no containers found"));
+    for args in [
+        &["docker", "logs", "redis"][..],
+        &["docker", "restart", "redis"][..],
+        &["docker", "exec", "redis", "--", "true"][..],
+    ] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("no container found"));
+    }
+
+    // Moved container's old directory no longer exists, so it still matches.
+    fx.write(
+        "ps-output",
+        &format!(
+            "stack\tredis\tmoved-redis\trunning\tUp 1 hour\t{}\n",
+            moved.display()
+        ),
+    );
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout("redis  moved-redis  running  Up 1 hour\n");
+    fx.holo()
+        .args(["docker", "restart", "stack/redis"])
+        .assert()
+        .success();
+    assert!(fx.read("docker.log").contains("restart moved-redis\n"));
 }
 
 #[test]
@@ -8315,7 +8632,7 @@ fn docker_ls_and_ps_output_valid_json() {
         serde_json::from_slice::<serde_json::Value>(&empty.stdout).unwrap(),
         serde_json::json!([])
     );
-    fx.write("ps-output", "stack\tweb\tstack-web\trunning\tUp 1 hour\n");
+    fx.write("ps-output", "stack\tweb\tstack-web\trunning\tUp 1 hour\t\n");
     let out = fx.holo().args(["docker", "ps", "--json"]).output().unwrap();
     assert!(out.status.success());
     let ps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -8327,4 +8644,254 @@ fn docker_ls_and_ps_output_valid_json() {
             &serde_json::json!("running")
         )
     );
+}
+
+#[test]
+fn docker_up_preserves_inherited_sighup_ignore() {
+    let fx = Fixture::new();
+    fx.write("hangup-pull", "");
+    let holo = fx.std_holo();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", r#"trap '' HUP; exec "$@""#, "sh"])
+        .arg(holo.get_program())
+        .args(["docker", "up"])
+        .env_clear()
+        .envs(holo.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("stack is up"), "{stderr}");
+}
+
+#[test]
+fn override_skips_whitespace_only_visual() {
+    let fx = override_fixture();
+    editor_mode(&fx, "append", "    labels:\n      a: \"1\"\n");
+    override_with_editor_group(&fx, "FOO=1 fake-editor")
+        .env("VISUAL", "   \t  ")
+        .assert()
+        .success();
+    assert!(fx.read(REDIS_LOCAL).contains("a: \"1\""));
+}
+
+fn wait_for_non_empty(path: &Path, label: &str) -> String {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_owned();
+        }
+        assert!(Instant::now() < deadline, "{label} did not become ready");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn assert_override_forwards(sig: &str, name: &str, expected_flag: &str) {
+    let fx = override_fixture();
+    editor_mode(&fx, "wait-signal", "");
+    let mut cmd = fx.std_holo();
+    cmd.process_group(0)
+        .env("EDITOR", "FOO=1 fake-editor")
+        .args(["docker", "override", "redis"])
+        .stderr(Stdio::piped());
+    let child = cmd.spawn().unwrap();
+    let holo_pid = child.id().to_string();
+    let editor_pid = wait_for_non_empty(&fx.path("editor.pid"), name);
+
+    let sent = std::process::Command::new("kill")
+        .args([sig, &holo_pid])
+        .status()
+        .unwrap();
+    assert!(sent.success());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains(&format!("interrupted by {name}")),
+        "{stderr}"
+    );
+    assert_eq!(fx.read("editor-signal"), expected_flag);
+    assert!(
+        !Path::new(&format!("/proc/{editor_pid}")).exists(),
+        "editor {editor_pid} stayed alive after {name}"
+    );
+    assert!(!fx.path(REDIS_LOCAL).exists());
+    assert!(!fx.path("docker.log").exists());
+}
+
+#[test]
+fn override_forwards_term_and_hup_to_forked_editor_without_orphans() {
+    assert_override_forwards("-TERM", "SIGTERM", "forwarded-TERM\n");
+    assert_override_forwards("-HUP", "SIGHUP", "forwarded-HUP\n");
+}
+
+fn open_networks_lock(fx: &Fixture) -> fs::File {
+    let locks_dir = fx.path("locks");
+    fs::create_dir_all(&locks_dir).unwrap();
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(locks_dir.join("networks.lock"))
+        .unwrap()
+}
+
+#[test]
+fn locks_dir_symlink_blocks_config_without_running_docker() {
+    let fx = Fixture::new();
+    let target = fx.path("elsewhere");
+    fs::create_dir_all(&target).unwrap();
+    std::os::unix::fs::symlink(&target, fx.path("locks")).unwrap();
+    fx.holo()
+        .args(["docker", "config"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("not a link"));
+    assert!(!fx.path("docker.log").exists());
+    assert!(!target.join("stack-stack.lock").exists());
+}
+
+#[test]
+fn cleanup_skips_unused_networks_while_shared_networks_lock_is_held() {
+    let fx = Fixture::new();
+    fx.write("managed-networks", "holo_link_postgres\t\t\tpostgres\n");
+    let shared = open_networks_lock(&fx);
+    shared.lock_shared().unwrap();
+
+    fx.holo().args(["docker", "down"]).assert().success();
+    let log = fx.read("docker.log");
+    assert!(!log.contains("network rm holo_link_postgres"), "{log}");
+    assert!(!log.contains("ps -a --format {{.Networks}}"), "{log}");
+
+    drop(shared);
+    fx.holo().args(["docker", "down"]).assert().success();
+    let log = fx.read("docker.log");
+    assert!(log.contains("network rm holo_link_postgres"), "{log}");
+}
+
+#[test]
+fn docker_up_waiting_for_networks_lock_is_interruptible() {
+    let fx = Fixture::new();
+    let exclusive = open_networks_lock(&fx);
+    exclusive.lock().unwrap();
+
+    let mut running = fx.spawn(&["-vv", "docker", "up"], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    running.wait_for("networks.lock", deadline);
+    rustix::process::kill_process(
+        rustix::process::Pid::from_child(&running.child),
+        rustix::process::Signal::INT,
+    )
+    .unwrap();
+    let status = running.child.wait().unwrap();
+    let stderr = fs::read_to_string(&running.stderr).unwrap();
+    drop(exclusive);
+
+    assert_eq!(status.code(), Some(130), "{stderr}");
+    assert!(stderr.contains("interrupted by SIGINT"), "{stderr}");
+    let log = fx.sandbox.read_or_empty("docker.log");
+    assert!(!log.contains("network create"), "{log}");
+    assert!(!log.contains("up -d"), "{log}");
+}
+
+#[test]
+fn docker_up_handles_concurrent_network_create_race_idempotently() {
+    let fx = Fixture::new();
+    fx.write("network-create-race", "");
+    fx.holo()
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("stack is up"));
+    let log = fx.read("docker.log");
+    assert!(log.contains("network create"), "{log}");
+}
+
+#[test]
+fn config_path_ignores_relative_xdg_config_home() {
+    let fx = Fixture::unregistered();
+    let home = fx.path("alice");
+    fx.holo()
+        .env_remove("HOLO_CONFIG")
+        .env("XDG_CONFIG_HOME", "relative/config")
+        .env("HOME", &home)
+        .args(["config", "path"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{}\n",
+            home.join(".config/holo/config.toml").display()
+        ));
+}
+
+#[test]
+fn stack_add_rolls_back_registry_when_marker_write_fails() {
+    let fx = Fixture::unregistered();
+    let dir = fx.path("ro-stack");
+    fs::create_dir_all(dir.join("web")).unwrap();
+    fs::write(dir.join("web/compose.yml"), "services:\n  web: {}\n").unwrap();
+    // A directory at `.holo-stack` makes creating the marker file fail even as root.
+    fs::create_dir(dir.join(".holo-stack")).unwrap();
+
+    fx.holo()
+        .args(["stack", "add", dir.to_str().unwrap()])
+        .assert()
+        .failure();
+    let config_text = fx.sandbox.read_or_empty("config.toml");
+    assert!(
+        !config_text.contains("ro-stack"),
+        "half-registered stack remained in config.toml: {config_text}"
+    );
+}
+
+#[test]
+fn stack_add_refuses_concurrent_nested_registration_under_lock() {
+    let fx = Fixture::unregistered();
+    let outer = fx.path("outer");
+    let inner = outer.join("inner");
+    fs::create_dir_all(inner.join("web")).unwrap();
+    fs::write(inner.join("web/compose.yml"), "services:\n  web: {}\n").unwrap();
+    fs::create_dir_all(outer.join("svc")).unwrap();
+    fs::write(outer.join("svc/compose.yml"), "services:\n  svc: {}\n").unwrap();
+
+    let lock = fx.hold_lock();
+    let mut cmd = fx.spawn(&["stack", "add", inner.to_str().unwrap()], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    cmd.wait_for(WAITING, deadline);
+    // Another process registers `outer` before releasing the config lock.
+    fx.write(
+        "config.toml",
+        &format!("[stacks]\nouter = {:?}\n", outer.display().to_string()),
+    );
+    drop(lock);
+
+    let (success, stderr) = cmd.finish(deadline);
+    assert!(!success, "nested stack unexpectedly succeeded: {stderr}");
+    assert!(stderr.contains("inside stack `outer`"), "{stderr}");
+    assert!(!fx.read("config.toml").contains("inner"));
+}
+
+#[test]
+fn override_refuses_top_level_sequence_and_keeps_block_scalar_tokens() {
+    let fx = override_fixture();
+    let seq = "- services:\n    redis: {}\n";
+    fx.write(REDIS_LOCAL, seq);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 1"));
+    assert_eq!(fx.read(REDIS_LOCAL), seq);
+
+    let scalar = "services:\n  redis:\n    command: |\n      &foo\n      !bar\n";
+    fx.write(REDIS_LOCAL, scalar);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .success();
+    let updated = fx.read(REDIS_LOCAL);
+    assert!(updated.starts_with(scalar), "{updated}");
+    assert!(updated.contains("\"a\": \"1\""), "{updated}");
 }

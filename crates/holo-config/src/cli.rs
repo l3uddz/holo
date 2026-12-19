@@ -94,10 +94,9 @@ pub fn run(args: &ConfigArgs, mut config: Config) -> Result<()> {
     Ok(())
 }
 
-/// Prints a table of every key, its variable and its effective value. Column
-/// widths follow the longest key and variable names.
-/// Writes every preference with its variable and value, as `holo config list`
-/// prints them.
+/// Writes a table of every preference, its variable, and its effective value,
+/// as `holo config list` prints them. Column widths follow the longest key and
+/// variable names.
 ///
 /// # Errors
 ///

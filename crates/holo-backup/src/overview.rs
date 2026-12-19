@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use holo_config::{Config, Key};
+use holo_sys::process::CancelHandle;
 
 use crate::manifest::{self, Kind, Manifest, Status, is_timestamp};
 use crate::{rclone, remote, schedule};
@@ -241,11 +242,29 @@ pub(crate) fn is_partial(path: &Path) -> bool {
 /// Returns an error if the host path cannot be built, rclone fails, or its
 /// listing cannot be read.
 pub fn remote_runs(config: &Config) -> Result<Option<RemoteList>> {
+    remote_runs_with(config, None)
+}
+
+/// Like [`remote_runs`], running `rclone` under `cancel` so a TUI exit or
+/// restart stops and reaps any in-flight remote listing.
+///
+/// # Errors
+///
+/// Returns an error if the host path cannot be built, rclone fails, or its
+/// listing cannot be read.
+pub fn remote_runs_cancellable(
+    config: &Config,
+    cancel: &CancelHandle,
+) -> Result<Option<RemoteList>> {
+    remote_runs_with(config, Some(cancel))
+}
+
+fn remote_runs_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Option<RemoteList>> {
     let Some(address) = config.get(Key::BackupRemote) else {
         return Ok(None);
     };
     let location = rclone::host_path(address, &manifest::host_name(config)?)?;
-    let runs = remote::quiet_runs(address, &location)?;
+    let runs = remote::quiet_runs(address, &location, cancel)?;
     Ok(Some(RemoteList { location, runs }))
 }
 
@@ -255,7 +274,17 @@ pub fn remote_runs(config: &Config) -> Result<Option<RemoteList>> {
 ///
 /// Returns an error if the timer cannot be read or systemd cannot report its status.
 pub fn schedule() -> Result<ScheduleStatus> {
-    schedule::status()
+    schedule::status(None)
+}
+
+/// Like [`schedule`], running `systemctl` under `cancel` so a TUI exit or
+/// restart stops and reaps any in-flight status probe.
+///
+/// # Errors
+///
+/// Returns an error if the timer cannot be read or systemd cannot report its status.
+pub fn schedule_cancellable(cancel: &CancelHandle) -> Result<ScheduleStatus> {
+    schedule::status(Some(cancel))
 }
 
 pub use holo_log::size;

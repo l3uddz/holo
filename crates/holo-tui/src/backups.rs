@@ -1,23 +1,30 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, TryRecvError};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use holo_backup::overview::{
-    LocalRun, LocalRunState, RemoteList, RemoteRun, has_partial_copy, remote_runs,
+    LocalRun, LocalRunState, RemoteList, RemoteRun, has_partial_copy, remote_runs_cancellable,
 };
 use holo_config::Config;
+use holo_sys::process::CancelHandle;
 use ratatui::widgets::TableState;
 use tracing::subscriber::{NoSubscriber, set_default};
 
+use crate::app::clamp;
 use crate::refresh::BackupFacts;
-use crate::state::clamp;
 
 const REMOTE_MAX_AGE: Duration = Duration::from_mins(5);
 
-type ListRemote = dyn Fn() -> Result<Option<RemoteList>> + Send + Sync;
+type ListRemote = dyn Fn(&CancelHandle) -> Result<Option<RemoteList>> + Send + Sync;
+
+struct RemoteJob {
+    receive: Receiver<RemoteReport>,
+    cancel: CancelHandle,
+    worker: Option<JoinHandle<()>>,
+}
 
 pub(crate) struct Backups {
     pub(crate) facts: Option<BackupFacts>,
@@ -25,7 +32,7 @@ pub(crate) struct Backups {
     pub(crate) rows: Vec<RunRow>,
     pub(crate) selection: TableState,
     list_remote: Arc<ListRemote>,
-    remote_job: Option<Receiver<RemoteReport>>,
+    remote_job: Option<RemoteJob>,
     rerun: bool,
     stale: bool,
 }
@@ -46,13 +53,20 @@ impl RemoteReport {
 
 impl Default for Backups {
     fn default() -> Self {
-        Self::new(|| remote_runs(&Config::load()?))
+        Self::with_cancel(|cancel| remote_runs_cancellable(&Config::load()?, cancel))
     }
 }
 
 impl Backups {
+    #[cfg(test)]
     pub(crate) fn new(
         list_remote: impl Fn() -> Result<Option<RemoteList>> + Send + Sync + 'static,
+    ) -> Self {
+        Self::with_cancel(move |_| list_remote())
+    }
+
+    pub(crate) fn with_cancel(
+        list_remote: impl Fn(&CancelHandle) -> Result<Option<RemoteList>> + Send + Sync + 'static,
     ) -> Self {
         Self {
             facts: None,
@@ -63,6 +77,19 @@ impl Backups {
             remote_job: None,
             rerun: false,
             stale: false,
+        }
+    }
+
+    /// Cancels and reaps any in-flight remote listing subprocess before exit
+    /// or `exec`.
+    pub(crate) fn stop(&mut self) {
+        self.rerun = false;
+        if let Some(mut job) = self.remote_job.take() {
+            job.cancel.cancel();
+            drop(job.receive);
+            if let Some(worker) = job.worker.take() {
+                let _ = worker.join();
+            }
         }
     }
 
@@ -129,15 +156,23 @@ impl Backups {
         self.stale = false;
         let (send, receive) = mpsc::channel();
         let list = Arc::clone(&self.list_remote);
+        let cancel = CancelHandle::new();
+        let worker_cancel = cancel.clone();
         let started = thread::Builder::new()
             .name("holo-tui-remote".into())
             .spawn(move || {
                 let _quiet = set_default(NoSubscriber::default());
-                let listing = list().map_err(|err| format!("{err:#}"));
+                let listing = list(&worker_cancel).map_err(|err| format!("{err:#}"));
                 let _ = send.send(RemoteReport::new(listing));
             });
         match started {
-            Ok(_) => self.remote_job = Some(receive),
+            Ok(worker) => {
+                self.remote_job = Some(RemoteJob {
+                    receive,
+                    cancel,
+                    worker: Some(worker),
+                });
+            }
             Err(err) => self.finish_remote(
                 RemoteReport::new(Err(format!("start the remote listing: {err}"))),
                 None,
@@ -150,10 +185,10 @@ impl Backups {
     }
 
     pub(crate) fn poll_remote_with(&mut self, filter: Option<&str>) {
-        let Some(receive) = &self.remote_job else {
+        let Some(job) = &self.remote_job else {
             return;
         };
-        let report = match receive.try_recv() {
+        let report = match job.receive.try_recv() {
             Ok(report) => report,
             Err(TryRecvError::Empty) => return,
             Err(TryRecvError::Disconnected) => {
@@ -164,7 +199,11 @@ impl Backups {
     }
 
     fn finish_remote(&mut self, report: RemoteReport, filter: Option<&str>) {
-        self.remote_job = None;
+        if let Some(mut job) = self.remote_job.take()
+            && let Some(worker) = job.worker.take()
+        {
+            let _ = worker.join();
+        }
         self.last_remote = Some(report);
         self.rebuild_rows(filter);
         if std::mem::take(&mut self.rerun) {
@@ -291,6 +330,12 @@ fn merge(local: Option<&[LocalRun]>, remote: &[RemoteRun]) -> Vec<RunRow> {
     rows.into_values().rev().collect()
 }
 
+impl Drop for Backups {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[cfg(test)]
 impl Backups {
     pub(crate) fn wait_for_remote(&mut self) {
@@ -298,6 +343,7 @@ impl Backups {
             .remote_job
             .as_ref()
             .unwrap()
+            .receive
             .recv_timeout(Duration::from_secs(5))
             .unwrap();
         self.finish_remote(report, None);
@@ -307,9 +353,10 @@ impl Backups {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use crate::state::{self, App, Effect};
+    use crate::app::{App, Effect};
+    use crate::input;
 
     fn empty_remote() -> RemoteList {
         RemoteList {
@@ -385,14 +432,14 @@ mod tests {
             ..App::default()
         };
         let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
-        assert_eq!(state::key(&mut app, toggle), Effect::BackupsToggled);
+        assert_eq!(input::key(&mut app, toggle), Effect::BackupsToggled);
         app.backups.wait_for_remote();
-        state::key(&mut app, toggle);
-        state::key(&mut app, toggle);
+        input::key(&mut app, toggle);
+        input::key(&mut app, toggle);
         assert!(!app.backups.listing());
 
         let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
-        assert_eq!(state::key(&mut app, refresh), Effect::Refresh);
+        assert_eq!(input::key(&mut app, refresh), Effect::Refresh);
         assert!(app.backups.listing());
         app.backups.wait_for_remote();
     }
@@ -431,5 +478,39 @@ mod tests {
         backups.wait_for_remote();
         assert!(!backups.listing());
         assert_eq!(calls.try_iter().count(), 2);
+    }
+
+    #[test]
+    fn drop_stops_and_reaps_an_active_remote_probe() {
+        use std::path::Path;
+        use std::process::Command;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let pid_file = tmp.path().join("rclone.pid");
+        let worker_pid_file = pid_file.clone();
+        let mut backups = Backups::with_cancel(move |cancel| {
+            let mut cmd = Command::new("sh");
+            cmd.args(["-c", r#"printf '%s\n' "$$" > "$1"; exec sleep 30"#, "sh"])
+                .arg(&worker_pid_file);
+            let _ = cancel.output(&mut cmd);
+            Ok(None)
+        });
+        backups.request_remote();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let pid = loop {
+            let text = std::fs::read_to_string(&pid_file).unwrap_or_default();
+            if !text.trim().is_empty() {
+                break text.trim().to_owned();
+            }
+            assert!(Instant::now() < deadline, "remote probe did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        drop(backups);
+        assert!(
+            !Path::new(&format!("/proc/{pid}")).exists(),
+            "remote probe {pid} survived drop"
+        );
     }
 }

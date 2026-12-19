@@ -14,8 +14,10 @@ use std::io::{self, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_release::Version;
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 
 use crate::install::{self, FileId};
 
@@ -30,14 +32,7 @@ const RECORD_LIMIT: u64 = 4096;
 /// Where managed plugins live: `$XDG_DATA_HOME/holo/plugins`, or
 /// `$HOME/.local/share/holo/plugins`. `None` when neither is set.
 pub(crate) fn dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        env(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let data = absolute("XDG_DATA_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))?;
-    Some(data.join("holo").join("plugins"))
+    Some(holo_sys::xdg::data_home(env)?.join("holo").join("plugins"))
 }
 
 /// The plugins directory of this process, or an error that says how to
@@ -135,21 +130,32 @@ pub(crate) fn read(dir: &Path, name: &str) -> Result<Option<State>> {
 }
 
 /// Reads `release.toml`: a regular file, not a link, of at most
-/// [`RECORD_LIMIT`] bytes.
+/// [`RECORD_LIMIT`] bytes. Opened with `O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK`
+/// so symlinks are never followed and FIFOs cannot block.
 fn read_record(path: &Path) -> Result<String> {
     let cannot = || format!("cannot read {}", path.display());
-    let meta = fs::symlink_metadata(path).with_context(cannot)?;
+    let fd = match rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => bail!("{} is not a regular file", path.display()),
+        Err(err) => return Err(io::Error::from(err)).with_context(cannot),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata().with_context(cannot)?;
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut bytes = Vec::new();
+    file.take(RECORD_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .with_context(cannot)?;
     ensure!(
-        meta.len() <= RECORD_LIMIT,
+        bytes.len() as u64 <= RECORD_LIMIT,
         "{} is larger than {RECORD_LIMIT} bytes",
         path.display()
     );
-    let mut text = String::new();
-    File::open(path)
-        .and_then(|file| file.take(RECORD_LIMIT).read_to_string(&mut text))
-        .with_context(cannot)?;
-    Ok(text)
+    String::from_utf8(bytes).with_context(cannot)
 }
 
 fn check(plugin_dir: &Path, name: &str) -> Result<Installed> {
@@ -323,9 +329,19 @@ pub(crate) mod tests {
         install(dir, "linked", None);
         std::os::unix::fs::symlink(&secret, dir.join("linked").join(RECORD)).unwrap();
         install(dir, "garbled", Some("token = ghp_example123 oops\n"));
-        install(dir, "huge", Some(&"#".repeat(5000)));
+        install(dir, "huge", Some(&"#".repeat(4097)));
+        install(dir, "dirrec", None);
+        fs::create_dir(dir.join("dirrec").join(RECORD)).unwrap();
+        let mut exact = GOOD.to_owned();
+        exact.push_str(&"#".repeat(4096 - exact.len()));
+        install(dir, "exact", Some(&exact));
+        assert!(matches!(
+            read(dir, "exact").unwrap(),
+            Some(State::Installed(..))
+        ));
         for (name, message) in [
             ("linked", "is not a regular file"),
+            ("dirrec", "is not a regular file"),
             ("garbled", "it is not valid TOML"),
             ("huge", "is larger than 4096 bytes"),
         ] {

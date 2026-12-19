@@ -73,7 +73,7 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/images-fails" ] && exit 1
     if [ -e "$HOLO_TEST_DIR/images" ]; then cat "$HOLO_TEST_DIR/images"
     else cut -d' ' -f1 "$HOLO_TEST_DIR/tags" 2>/dev/null; true; fi ;;
-  "image inspect --format {{.Id}} "*)
+  "image inspect --format {{.Id}} -- "*)
     ref="${*##* }"
     id=$(awk -v r="$ref" '$1 == r { print $2; exit }' "$HOLO_TEST_DIR/resolve" 2>/dev/null)
     [ -n "$id" ] || exit 1
@@ -228,9 +228,8 @@ impl Fixture {
 
     fn lookups_run(&self) -> usize {
         self.log()
-            .matches("image inspect --format {{.Id}} ")
+            .matches("image inspect --format {{.Id}} -- ")
             .count()
-            - self.log().matches("{{json .RepoTags}}").count()
     }
 }
 
@@ -328,11 +327,11 @@ fn a_new_tag_in_the_compose_file_removes_the_old_image() {
     assert_eq!(fx.removed(), vec![id('1')]);
     assert!(
         fx.log()
-            .contains("image inspect --format {{.Id}} docker.io/example/app:1")
+            .contains("image inspect --format {{.Id}} -- docker.io/example/app:1")
     );
     // The debug log shows the lookups with the reference masked.
     assert!(
-        stderr.contains("image inspect --format {{.Id}} "),
+        stderr.contains("image inspect --format {{.Id}} -- "),
         "{stderr}"
     );
     assert!(!stderr.contains("example/app"), "{stderr}");
@@ -716,7 +715,7 @@ fn a_refused_removal_only_logs() {
 }
 
 #[test]
-fn every_command_of_the_step_gets_the_environment_of_compose() {
+fn every_command_of_the_step_gets_only_host_preferences() {
     let fx = Fixture::new();
     fx.holo()
         .args(["env", "set", "EXAMPLE_ENDPOINT"])
@@ -729,7 +728,8 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
     fx.up();
     assert_eq!(fx.removed(), vec![id('1')]);
     assert_eq!(fx.lookups_run(), 1);
-    let expected = format!("stored {} ", fx.path("appdata").display());
+    let plain_expected = format!("none {} ", fx.path("appdata").display());
+    let compose_expected = format!("stored {} ", fx.path("appdata").display());
     let env = fx.read("docker-env.log");
     let step: Vec<&str> = env
         .lines()
@@ -744,10 +744,10 @@ fn every_command_of_the_step_gets_the_environment_of_compose() {
         .collect();
     assert!(step.len() >= 10, "{env}");
     for line in step {
-        assert!(line.starts_with(&expected), "{line}");
+        assert!(line.starts_with(&plain_expected), "{line}");
     }
     let compose = env.lines().find(|line| line.contains(" up -d")).unwrap();
-    assert!(compose.starts_with(&expected), "{compose}");
+    assert!(compose.starts_with(&compose_expected), "{compose}");
 }
 
 #[test]

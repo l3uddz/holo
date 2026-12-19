@@ -106,13 +106,19 @@ For stack `<stack>`, holo SHALL look for `<docker_network>_<stack>` by exact nam
 
 ### Requirement: Bind-mount paths
 
-Before `up`, holo SHALL create each missing bind-mount source of the resolved configuration that lies strictly inside `data_dir`. A source whose last path part contains a `.` SHALL count as a file, so holo creates only its parent directory. holo SHALL leave alone every path that already exists, including files, sockets, and broken symlinks, and every path outside `data_dir`.
+Before `up`, holo SHALL create each missing bind-mount source of the resolved configuration that lies strictly inside `data_dir`. A source whose last path part contains a `.` SHALL count as a file, so holo creates only its parent directory. holo SHALL leave alone every path that already exists (including files, sockets, and broken symlinks), paths outside `data_dir`, and paths with `..`. Unreadable parent permissions SHALL fail, and dangling symlink parents SHALL stay preserved.
 
 #### Scenario: Paths inside and outside the data directory
 
 - **GIVEN** the default `data_dir` `/opt` and bind sources `/opt/app/config`, `/opt/app/app.conf`, and `/srv/other`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo creates `/opt/app/config` and `/opt/app`, and does not create `/srv/other`
+
+#### Scenario: Permission denied checking a bind-mount path
+
+- **GIVEN** a parent directory inside `data_dir` denies search permission when checking a bind source
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo fails with the permission error instead of skipping the path
 
 ### Requirement: GHCR login
 
@@ -134,7 +140,7 @@ When `up` needs the GHCR login and `GHCR_TOKEN` is set in the environment, with 
 
 ### Requirement: Secrets stay out of the output
 
-holo SHALL never print, log or put in errors the output of `docker compose config --format json` or of the service listing, and SHALL discard their stderr, because they can hold resolved secrets. It SHALL skip a `.env` line that it cannot parse, warn only with the number of skipped lines, and never show the line. For a forwarded Docker line that starts with `failed to read `, holo SHALL keep the file and any `line N`, hide the rest, and drop the later lines of that command.
+holo SHALL never print, log or put in errors the output of `docker compose config --format json` or of the service listing, and SHALL discard their stderr, because they can hold resolved secrets. It SHALL skip a `.env` line that it cannot parse, warn only with the number of skipped lines, and never show the line. For a forwarded Docker line that contains `failed to read `, holo SHALL keep the file and any `line N`, hide the rest, and drop the later lines of that command.
 
 #### Scenario: Secret in the resolved configuration
 
@@ -159,6 +165,18 @@ holo SHALL never print, log or put in errors the output of `docker compose confi
 - **GIVEN** a service env file's `${KEY:?…}` message expands a value of two lines
 - **WHEN** the user runs `holo docker config`
 - **THEN** holo shows the file of Compose's `failed to read` line, and neither line of the value
+
+#### Scenario: Prefixed Compose error over several lines
+
+- **GIVEN** Compose prints `Error: failed to read /srv/app/.env: line 2: unterminated quoted value "secret` followed by `secret-line-2`
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo shows `Error: failed to read /srv/app/.env: line 2` with the redaction notice and shows neither `secret` nor `secret-line-2`
+
+#### Scenario: Env-file error without a colon separator
+
+- **GIVEN** Compose prints `failed to read /srv/app/.env secret-value` without `: `
+- **WHEN** the user runs `holo docker config`
+- **THEN** holo hides the text after `failed to read ` with the redaction notice and drops any later lines
 
 #### Scenario: Value with a broken interpolation
 
@@ -742,7 +760,7 @@ holo SHALL log `generated .compose.auto.yml for network <network> with <n> servi
 
 ### Requirement: Interrupted Docker deployment commands
 
-During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL stop holo at the next safe point. Holo SHALL send the signal once to the active Docker command and wait for it to exit. It SHALL write `interrupted by <signal>` to stderr and exit with 128 plus the signal number. An interrupted step SHALL start no fallback or later Docker step. A second signal SHALL force the active Docker command to stop and end holo at once.
+During `holo docker up`, `down` or `config`, caught SIGINT, SIGTERM or SIGHUP (preserving inherited ignores) SHALL stop holo at the next safe point. Holo SHALL send the signal once to the active Docker command and wait for it to exit. It SHALL write `interrupted by <signal>` to stderr and exit with 128 plus the signal number. An interrupted step SHALL start no fallback or later Docker step. A second signal SHALL force the active Docker command to stop and end holo at once.
 
 #### Scenario: Ctrl-C interrupts a running Compose command
 
@@ -755,6 +773,12 @@ During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL sto
 - **WHEN** SIGTERM or SIGHUP is sent to holo's PID during a Docker command
 - **THEN** holo sends the signal to the Docker command and waits for it to exit
 - **AND** holo writes `interrupted by SIGTERM` and exits with 143 for SIGTERM, or writes `interrupted by SIGHUP` and exits with 129 for SIGHUP
+
+#### Scenario: Inherited SIGHUP ignore survives deployment
+
+- **GIVEN** `holo docker up` is started with `SIGHUP` ignored (such as under `nohup`)
+- **WHEN** `SIGHUP` is sent to holo during the deployment
+- **THEN** holo does not treat `SIGHUP` as an interrupt and completes the deployment normally
 
 #### Scenario: A service listing or route inspection is interrupted
 
@@ -948,7 +972,7 @@ With the resolved configuration, `holo docker config` and `up` SHALL warn about 
 
 ### Requirement: Offer to commit stack changes
 
-After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git repository that holds a stack the command acted on, once per repository. It SHALL ignore holo's generated `.compose.auto*.yml` files. On a terminal it SHALL list the changes and ask before it commits or pushes; without one it SHALL only print the git commands. The offer SHALL never change the command's exit code.
+After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git repository that holds a stack the command acted on, once per repository, ignoring `.compose.auto*.yml`. It SHALL skip the offer during a merge, cherry-pick, rebase, or detached HEAD, and resolve upstream without globbing. On a terminal it SHALL list changes and ask before committing or pushing; without one it SHALL only print the git commands. The offer SHALL never change the command's exit code.
 
 #### Scenario: Commit and push on a terminal
 
@@ -1003,6 +1027,18 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 - **GIVEN** a repository with an unmerged file after a `git stash pop` with a conflict
 - **WHEN** the user runs `holo docker up` on a terminal
 - **THEN** holo notes that it skips the git offer because the repository has unmerged files, asks nothing, and leaves the index as it was
+
+#### Scenario: Merge in progress with resolved conflicts
+
+- **GIVEN** a stack repository has `MERGE_HEAD` present after resolving merge conflicts
+- **WHEN** `holo docker up` succeeds
+- **THEN** holo skips the commit offer without creating a premature merge commit
+
+#### Scenario: Branch name contains special characters
+
+- **GIVEN** a stack repository is on a branch named `feat/{1,2}.v1` with an upstream configured
+- **WHEN** the user accepts the commit and push offer
+- **THEN** holo resolves the upstream branch literally via `git config` without pattern matching
 
 #### Scenario: Quiet run
 
@@ -1254,13 +1290,19 @@ When `up` deployed a stack or `down` acted on one, and no stack failed, holo SHA
 
 ### Requirement: Remove unused networks
 
-When there is a candidate, holo SHALL run `docker ps -a --format {{.Networks}}` once. It SHALL remove each candidate that no container uses, in any state, with `docker network rm <network>`, and log `removing unused docker network <network>` for it. When a listing or a removal fails, holo SHALL warn and go on, and the command SHALL still succeed.
+When there is a candidate, holo SHALL acquire an exclusive non-blocking lock on `locks/networks.lock` (skipping removal if another deploy holds a shared lock), then run `docker ps -a --format {{.Networks}}` once. It SHALL remove each candidate that no container uses, in any state, with `docker network rm <network>`, and log `removing unused docker network <network>` for it. When a listing or a removal fails, holo SHALL warn and go on, and the command SHALL still succeed.
 
 #### Scenario: Last service leaves a link
 
 - **GIVEN** `docker_network` is `holo`, a network `holo_link_postgres` with the labels `holo.managed=true` and `holo.link=postgres`, and no container on it
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs `docker network rm holo_link_postgres` after the stack is up, and logs `removing unused docker network holo_link_postgres`
+
+#### Scenario: Another stack deploy is in flight
+
+- **GIVEN** another `holo docker up` holds a shared lock on `locks/networks.lock` while creating networks and starting containers
+- **WHEN** a concurrent `holo docker down` or `holo docker up` reaches unused-network cleanup
+- **THEN** holo skips unused-network removal for this run without deleting the in-flight stack's networks
 
 #### Scenario: Link still in use
 
@@ -1299,7 +1341,7 @@ Before writing generated files or running `docker` for stack `<name>`, `holo doc
 
 ### Requirement: Stack lock file
 
-The stack lock file SHALL be `locks/stack-<name>.lock` in the configuration file's directory. holo SHALL create `locks` with mode `0700` and the lock file with mode `0600` when missing, SHALL follow no symbolic link at the lock file, and SHALL never remove the lock file. holo SHALL write no lock file inside the stack's directory.
+The stack lock file SHALL be `locks/stack-<name>.lock` (and the network lifecycle lock `locks/networks.lock`) in the configuration file's directory. holo SHALL create `locks` with mode `0700` and each lock file with mode `0600` when missing, SHALL refuse a symbolic link at `locks` or at a lock file, and SHALL never remove the lock file. Waiting for a shared `networks.lock` SHALL remain interruptible by Ctrl-C. holo SHALL write no lock file inside the stack's directory.
 
 #### Scenario: Lock file is private and outside the stack
 
@@ -1313,15 +1355,27 @@ The stack lock file SHALL be `locks/stack-<name>.lock` in the configuration file
 - **WHEN** the user runs `holo docker config apps`
 - **THEN** holo fails without following the link and runs no `docker` command for `apps`
 
+#### Scenario: Locks directory is a symbolic link
+
+- **GIVEN** `<config_dir>/locks` is a symbolic link to another directory
+- **WHEN** the user runs `holo docker config apps`
+- **THEN** holo fails without following the link and runs no `docker` command for `apps`
+
 ### Requirement: Missing targets of required service files
 
-For an enabled service whose `compose.yml` is a link to a missing target, `holo docker up` and `holo docker config` SHALL exit with 1 and name the link before running Compose or publishing generated files. This check SHALL also run before the empty stack decision. An absent file, a disabled service or a dangling optional `compose.local.yml` SHALL NOT trigger this refusal. It SHALL NOT block `down`.
+For an enabled service whose `compose.yml` or service directory itself (`<stack>/<service>`) is a link to a missing target, `holo docker up` and `holo docker config` SHALL exit with 1 and name the link before running Compose or publishing generated files. This check SHALL also run before the empty stack decision. An absent file, a disabled service, or a dangling optional `compose.local.yml` SHALL NOT trigger this refusal. It SHALL NOT block `down`.
 
 #### Scenario: A linked service would vanish from the project
 
 - **GIVEN** a stack with a working service and a broken `beta/compose.yml` link
 - **WHEN** the user runs `holo docker up` or `holo docker config`
 - **THEN** holo reports the link, preserves the existing generated files and runs no Compose command
+
+#### Scenario: A service directory itself is a broken link
+
+- **GIVEN** a stack with a working service `alpha` and a broken symbolic link `beta` at the stack root
+- **WHEN** the user runs `holo docker up` or `holo docker config`
+- **THEN** holo reports the broken link `beta`, preserves existing generated files, runs no Compose command, and exits with 1
 
 #### Scenario: Only a broken service remains
 

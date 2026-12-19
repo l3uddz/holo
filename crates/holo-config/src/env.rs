@@ -142,6 +142,18 @@ impl VariableValues {
     pub(super) fn values(&self) -> impl Iterator<Item = &str> {
         self.0.values().map(String::as_str)
     }
+
+    pub(super) fn sync(&mut self, store: &Store, env: impl Fn(&str) -> Option<String>) {
+        self.0.retain(|name, _| store.get(name).is_some());
+        for (name, _) in store.iter() {
+            if !self.0.contains_key(name)
+                && let Some(value) = env(name).filter(|value| !value.is_empty())
+            {
+                debug!("{name} in the environment overrides the stored variable");
+                self.0.insert(name.to_owned(), value);
+            }
+        }
+    }
 }
 
 impl FromIterator<(String, String)> for VariableValues {

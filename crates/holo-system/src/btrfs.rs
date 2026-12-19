@@ -42,6 +42,34 @@ struct Image {
     sizes: Option<(u64, u64)>,
 }
 
+/// The data/metadata block groups of a btrfs filesystem: separate on normal
+/// filesystems, or one combined group on mixed-block-group filesystems.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Groups {
+    Separate { data: Space, metadata: Space },
+    Mixed(Space),
+}
+
+impl Groups {
+    /// The space whose unused allocation determines whether a balance helps.
+    const fn primary(self) -> Space {
+        match self {
+            Self::Separate { data, .. } | Self::Mixed(data) => data,
+        }
+    }
+
+    /// Bytes occupied on devices by data and metadata chunks, without
+    /// double-counting mixed block groups.
+    const fn on_devices(self) -> u64 {
+        match self {
+            Self::Separate { data, metadata } => {
+                data.on_devices.saturating_add(metadata.on_devices)
+            }
+            Self::Mixed(mixed) => mixed.on_devices,
+        }
+    }
+}
+
 /// Everything the report shows.
 #[derive(Debug)]
 struct Report {
@@ -50,8 +78,7 @@ struct Report {
     data_dir: PathBuf,
     images: Vec<Image>,
     size: u64,
-    data: Space,
-    metadata: Space,
+    groups: Groups,
     system: Space,
     reclaim: Reclaim,
     operation: Option<String>,
@@ -90,10 +117,12 @@ pub(crate) fn check_dir(data_dir: &Path) -> Health {
     if mount.fstype != "btrfs" {
         return Health::NotBtrfs(mount.fstype.clone());
     }
-    match read(&canonical) {
+    let mount = mount.clone();
+    let mount_path = mount.path.clone();
+    match read_mount(canonical, mount) {
         Ok(report) => {
             let free = unallocated(&report);
-            let text = verdict(report.size, free, report.data);
+            let text = verdict(report.size, free, report.groups.primary());
             if is_low(report.size, free) {
                 Health::LowSpace {
                     mount: report.mount.path,
@@ -106,9 +135,7 @@ pub(crate) fn check_dir(data_dir: &Path) -> Health {
                 }
             }
         }
-        Err(_) => Health::Unreadable {
-            mount: mount.path.clone(),
-        },
+        Err(_) => Health::Unreadable { mount: mount_path },
     }
 }
 
@@ -171,8 +198,12 @@ struct ReportJson<'a> {
     images: Vec<ImageJson<'a>>,
     size_bytes: u64,
     unallocated_bytes: u64,
-    data: SpaceJson,
-    metadata: SpaceJson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<SpaceJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<SpaceJson>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mixed: Option<SpaceJson>,
     system: SpaceJson,
     reclaim: ReclaimJson,
     operation: Option<&'a str>,
@@ -181,6 +212,10 @@ struct ReportJson<'a> {
 
 fn write_json(report: &Report, out: &mut impl Write) -> Result<()> {
     let free = unallocated(report);
+    let (data, metadata, mixed) = match report.groups {
+        Groups::Separate { data, metadata } => (Some(data.into()), Some(metadata.into()), None),
+        Groups::Mixed(mixed) => (None, None, Some(mixed.into())),
+    };
     let payload = ReportJson {
         uuid: &report.uuid,
         mount_point: &report.mount.path,
@@ -198,8 +233,9 @@ fn write_json(report: &Report, out: &mut impl Write) -> Result<()> {
             .collect(),
         size_bytes: report.size,
         unallocated_bytes: free,
-        data: report.data.into(),
-        metadata: report.metadata.into(),
+        data,
+        metadata,
+        mixed,
         system: report.system.into(),
         reclaim: ReclaimJson {
             threshold: report.reclaim.threshold,
@@ -207,7 +243,7 @@ fn write_json(report: &Report, out: &mut impl Write) -> Result<()> {
             periodic: report.reclaim.periodic,
         },
         operation: report.operation.as_deref(),
-        verdict: verdict(report.size, free, report.data),
+        verdict: verdict(report.size, free, report.groups.primary()),
     };
     serde_json::to_writer_pretty(&mut *out, &payload)?;
     writeln!(out)?;
@@ -227,19 +263,34 @@ fn read(data_dir: &Path) -> Result<Report> {
                 data_dir.display()
             )
         })?;
+    read_mount(data_dir, mount)
+}
+
+fn read_mount(data_dir: PathBuf, mount: Mount) -> Result<Report> {
     let root = sys_root().join("fs/btrfs");
     let device = device_name(&mount.source);
     let uuid = filesystem(&root, &device)?;
     let fs_dir = root.join(&uuid);
     let devices = fs_dir.join("devices");
     let allocation = fs_dir.join("allocation");
+    let mixed_dir = allocation.join("mixed");
+    let (groups, reclaim) = if mixed_dir.is_dir() {
+        (Groups::Mixed(space(&mixed_dir)?), reclaim(&mixed_dir))
+    } else {
+        (
+            Groups::Separate {
+                data: space(&allocation.join("data"))?,
+                metadata: space(&allocation.join("metadata"))?,
+            },
+            reclaim(&allocation.join("data")),
+        )
+    };
     Ok(Report {
         images: images(&devices)?,
         size: device_sizes(&devices)?,
-        data: space(&allocation.join("data"))?,
-        metadata: space(&allocation.join("metadata"))?,
+        groups,
         system: space(&allocation.join("system"))?,
-        reclaim: reclaim(&allocation.join("data")),
+        reclaim,
         operation: operation(&fs_dir),
         uuid,
         mount,
@@ -354,18 +405,23 @@ fn write(report: &Report, out: &mut impl Write) -> io::Result<()> {
             .iter()
             .map(|image| ("image file", image_line(image))),
     );
-    lines.extend([
-        ("size", size_line(report)),
-        ("data", space_line(report.data)),
-        ("metadata", space_line(report.metadata)),
-        ("reclaim", reclaim_line(report.reclaim)),
-    ]);
+    lines.push(("size", size_line(report)));
+    match report.groups {
+        Groups::Separate { data, metadata } => {
+            lines.push(("data", space_line(data)));
+            lines.push(("metadata", space_line(metadata)));
+        }
+        Groups::Mixed(mixed) => {
+            lines.push(("mixed", space_line(mixed)));
+        }
+    }
+    lines.push(("reclaim", reclaim_line(report.reclaim)));
     if let Some(operation) = &report.operation {
         lines.push(("operation", format!("{operation} running")));
     }
     lines.push((
         "verdict",
-        verdict(report.size, unallocated(report), report.data),
+        verdict(report.size, unallocated(report), report.groups.primary()),
     ));
     let width = lines
         .iter()
@@ -416,9 +472,10 @@ fn image_line(image: &Image) -> String {
 
 /// The space that no chunk uses, counting DUP chunks twice.
 fn unallocated(report: &Report) -> u64 {
-    let chunks = [report.data, report.metadata, report.system]
-        .iter()
-        .fold(0_u64, |sum, space| sum.saturating_add(space.on_devices));
+    let chunks = report
+        .groups
+        .on_devices()
+        .saturating_add(report.system.on_devices);
     report.size.saturating_sub(chunks)
 }
 

@@ -1,9 +1,10 @@
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, ErrorKind, Write};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use tar::{Builder, Header};
 use tracing::warn;
@@ -130,7 +131,13 @@ fn append_file(
 ) -> Result<()> {
     let mut header = Header::new_gnu();
     let meta = file.metadata()?;
+    ensure!(
+        meta.is_file(),
+        "config archive member {} must be a regular file",
+        target.display()
+    );
     header.set_metadata(&meta);
+    header.set_mtime(u64::try_from(meta.mtime()).unwrap_or(0));
     let mut padded = walk::Padded {
         reader: file,
         left: meta.len(),
@@ -140,4 +147,53 @@ fn append_file(
     info.files += 1;
     info.bytes_read += padded.read;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustix::fs::{AtFlags, CWD, Timespec, Timestamps};
+
+    #[test]
+    fn append_file_rejects_directories_and_clamps_negative_mtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut tar = Builder::new(Vec::new());
+        let mut info = Archive::new(Kind::Config, "holo".to_owned(), None, "live");
+
+        // Directory is rejected as a non-regular file.
+        let dir_fd = File::open(dir.path()).unwrap();
+        let err = append_file(&mut tar, dir_fd, Path::new("config/config.toml"), &mut info)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a regular file"), "{err}");
+
+        // Pre-1970 mtime is clamped to 0 so GNU tar encoding succeeds.
+        let file_path = dir.path().join("config.toml");
+        std::fs::write(&file_path, "uid = 1000\n").unwrap();
+        let pre_epoch = Timespec {
+            tv_sec: -3600,
+            tv_nsec: 0,
+        };
+        rustix::fs::utimensat(
+            CWD,
+            &file_path,
+            &Timestamps {
+                last_access: pre_epoch,
+                last_modification: pre_epoch,
+            },
+            AtFlags::empty(),
+        )
+        .unwrap();
+        append_file(
+            &mut tar,
+            File::open(&file_path).unwrap(),
+            Path::new("config/config.toml"),
+            &mut info,
+        )
+        .unwrap();
+        let bytes = tar.into_inner().unwrap();
+        let mut archive = tar::Archive::new(bytes.as_slice());
+        let entry = archive.entries().unwrap().next().unwrap().unwrap();
+        assert_eq!(entry.header().mtime().unwrap(), 0);
+    }
 }

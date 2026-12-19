@@ -1,19 +1,18 @@
-use holo_backup::overview::{ScheduleStatus, size};
-use holo_docker::overview::{
-    ContainerState, EMPTY_HINT, Overview, ServiceRow, StackIssue, StackOverview, Template,
-};
+//! Main TUI frame shell: header, footer, output pane, and cell helpers.
+
+use holo_docker::overview::Overview;
 use ratatui::Frame;
 use ratatui::buffer::CellWidth;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Cell, List, ListItem, Paragraph, Row, Table, TableState, Wrap};
+use ratatui::widgets::Paragraph;
 
-use crate::backups::{Backups, RunRow};
+use crate::app::{App, Pane, PaneArea, PaneAreas};
+use crate::backups_view::draw_backups;
 use crate::dialogs;
 use crate::output::{Output, clean};
-use crate::refresh::BackupFacts;
-use crate::state::{App, Pane, PaneArea, PaneAreas};
+use crate::services_view::draw_body;
 use crate::theme::Theme;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, app: &mut App, theme: Theme) {
@@ -125,187 +124,15 @@ fn footer_keys(app: &App, width: u16) -> &'static str {
     }
 }
 
-fn filter_title(base: &str, filter: Option<&str>) -> String {
+pub(crate) fn filter_title(base: &str, filter: Option<&str>) -> String {
     match filter {
         Some(query) => format!(" {base} [/{query}] "),
         None => format!(" {base} "),
     }
 }
 
-fn draw_backups(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) -> PaneArea {
-    let focused = app.focus == Pane::Backups;
-    let filter = app.active_filter(Pane::Backups).map(|f| f.query.clone());
-    let block = theme
-        .pane(focused)
-        .title(filter_title("Backups", filter.as_deref()));
-    let [summary, table] =
-        Layout::vertical([Constraint::Length(3), Constraint::Fill(1)]).areas(block.inner(area));
-    frame.render_widget(block, area);
-    let backups = &mut app.backups;
-    let facts = backups.facts.as_ref();
-    let lines: Vec<_> = [
-        ("Local", local_summary(facts)),
-        ("Remote", remote_summary(backups)),
-        ("Schedule", schedule_summary(facts)),
-    ]
-    .into_iter()
-    .map(|(label, status)| summary_line(label, status, summary.width, theme))
-    .collect();
-    frame.render_widget(Paragraph::new(lines), summary);
-    let (content, row_count) = draw_backup_table(frame, table, backups, filter.as_deref(), focused);
-    PaneArea {
-        bounds: area,
-        content,
-        offset: backups.selection.offset(),
-        row_count,
-    }
-}
-
-fn summary_line(
-    label: &str,
-    summary: Result<String, String>,
-    width: u16,
-    theme: Theme,
-) -> Line<'static> {
-    let (text, style) = match summary {
-        Ok(text) => (text, Style::new()),
-        Err(error) => (error, theme.error),
-    };
-    Line::styled(fit_cell(&format!("{label}  {text}"), width), style)
-}
-
-fn local_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
-    let Some(facts) = facts else {
-        return Ok("loading…".into());
-    };
-    let runs = facts.local.as_ref().map_err(|err| clean(err))?;
-    let total = runs
-        .iter()
-        .map(|run| run.bytes)
-        .fold(0, u64::saturating_add);
-    let folder = facts
-        .folder
-        .as_ref()
-        .map_or_else(String::new, |folder| clean(&folder.to_string_lossy()));
-    Ok(format!(
-        "{} · {} · {folder}",
-        run_count(runs.len()),
-        size(total)
-    ))
-}
-
-fn remote_summary(backups: &Backups) -> Result<String, String> {
-    if backups.listing() {
-        return Ok("listing…".into());
-    }
-    let Some(report) = &backups.last_remote else {
-        return Ok("loading…".into());
-    };
-    let Some(list) = report
-        .list
-        .as_ref()
-        .map_err(|err| format!("cannot list · {}", clean(err)))?
-    else {
-        return Ok("not set".into());
-    };
-    let minutes = report.at.elapsed().as_secs() / 60;
-    let when = if minutes == 0 {
-        "just now".into()
-    } else {
-        format!("{minutes} min ago")
-    };
-    let total = list
-        .runs
-        .iter()
-        .map(|run| run.bytes)
-        .fold(0, u64::saturating_add);
-    Ok(format!(
-        "{} · {} · listed {when} · {}",
-        run_count(list.runs.len()),
-        size(total),
-        clean(&list.location)
-    ))
-}
-
-fn schedule_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
-    let Some(facts) = facts else {
-        return Ok("loading…".into());
-    };
-    let status = facts.schedule.as_ref().map_err(|err| clean(err))?;
-    Ok(match status {
-        ScheduleStatus::Off => "off".into(),
-        ScheduleStatus::On {
-            text,
-            next_run,
-            last_start,
-            last_result,
-        } => {
-            format!(
-                "{text} · next {} · last {} {last_result}",
-                clean(next_run),
-                clean(last_start)
-            )
-        }
-    })
-}
-
-fn run_count(count: usize) -> String {
-    let noun = if count == 1 { "run" } else { "runs" };
-    format!("{count} {noun}")
-}
-
-fn draw_backup_table(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    backups: &mut Backups,
-    filter: Option<&str>,
-    focused: bool,
-) -> (Rect, usize) {
-    let area = Rect {
-        width: area.width.saturating_sub(1),
-        ..area
-    };
-    let visible = backups.visible_rows(filter);
-    let row_count = visible.len();
-    // Leave room for a full timestamp with .partial, and one cell between columns.
-    let widths = [
-        24,
-        10,
-        4,
-        area.width.saturating_sub(24 + 10 + 4 + 6 + 4).min(14),
-        6,
-    ];
-    let rows: Vec<_> = visible
-        .into_iter()
-        .map(|row| backup_row(row, widths))
-        .collect();
-    let header = Row::new(["RUN", "STATE", "APPS", "SIZE", "WHERE"]).style(Theme::DIM);
-    let [_, content] = Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(area);
-    let table = Table::new(rows, widths.map(Constraint::Length))
-        .header(header)
-        .row_highlight_style(Theme::selection(focused));
-    frame.render_stateful_widget(table, area, &mut backups.selection);
-    if row_count == 0 && filter.is_some_and(|query| !query.is_empty()) {
-        frame.render_widget(Line::styled("No matching runs", Theme::DIM), content);
-    }
-    (content, row_count)
-}
-
-fn backup_row(row: &RunRow, widths: [u16; 5]) -> Row<'static> {
-    let apps = row
-        .apps
-        .map_or_else(|| "–".into(), |count| count.to_string());
-    Row::new([
-        fit_cell(&row.name, widths[0]),
-        fit_cell(&row.state, widths[1]),
-        fit_cell(&apps, widths[2]),
-        fit_cell(&size(row.bytes), widths[3]),
-        row.place.label().into(),
-    ])
-}
-
 /// `text` on one row: line breaks become spaces, and control characters go.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     clean(&text.replace(['\r', '\n'], " "))
 }
 
@@ -355,385 +182,7 @@ fn counts(view: &Overview) -> Line<'static> {
     .right_aligned()
 }
 
-fn draw_body(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
-    let Some(view) = &app.view else {
-        frame.render_widget(Paragraph::new("loading…"), area);
-        return;
-    };
-    if view.stacks.is_empty() {
-        frame.render_widget(Paragraph::new(EMPTY_HINT).wrap(Wrap { trim: true }), area);
-        return;
-    }
-    let width = stacks_width(view);
-    let docker = view.docker_available;
-    let [stacks, services] =
-        Layout::horizontal([Constraint::Length(width), Constraint::Fill(1)]).areas(area);
-    let focused = app.focus == Pane::Stacks;
-    let stacks_filter = app.active_filter(Pane::Stacks).map(|f| f.query.clone());
-    let services_filter = app.active_filter(Pane::Services).map(|f| f.query.clone());
-    let block = theme
-        .pane(focused)
-        .title(filter_title("Stacks", stacks_filter.as_deref()));
-    let content = block.inner(stacks);
-    let (list, stack_count) = {
-        let visible = app.visible_stacks();
-        (
-            stack_list(content.width, &visible, docker, focused),
-            visible.len(),
-        )
-    };
-    if stack_count == 0 && stacks_filter.as_deref().is_some_and(|q| !q.is_empty()) {
-        frame.render_widget(block, stacks);
-        frame.render_widget(Line::styled("No matching stacks", Theme::DIM), content);
-    } else {
-        frame.render_stateful_widget(list.block(block), stacks, &mut app.stacks);
-    }
-    app.pane_areas.stacks = PaneArea {
-        bounds: stacks,
-        content,
-        offset: app.stacks.offset(),
-        row_count: stack_count,
-    };
-    let service_style = ServiceStyle {
-        focused: app.focus == Pane::Services,
-        docker,
-        theme,
-    };
-    let rendered_services = render_services_data(
-        frame.area().width,
-        services,
-        app,
-        services_filter.as_deref(),
-        service_style,
-    );
-    if let Some(rendered) = rendered_services {
-        app.pane_areas.services =
-            draw_services_pane(frame, services, rendered, &mut app.services, service_style);
-    }
-}
-
-fn stacks_width(view: &Overview) -> u16 {
-    let longest = view
-        .stacks
-        .iter()
-        .map(|stack| stack.name.len())
-        .max()
-        .unwrap_or_default();
-    u16::try_from((longest + 11).clamp(18, 28)).unwrap_or(28)
-}
-
-fn stack_list(width: u16, stacks: &[&StackOverview], docker: bool, focused: bool) -> List<'static> {
-    let width = usize::from(width);
-    let rows = stacks.iter().map(|stack| {
-        let (status, style) = stack_status(stack, docker);
-        let name_width = width.saturating_sub(status.chars().count() + 1);
-        let name: String = stack.name.chars().take(name_width).collect();
-        ListItem::new(format!("{name:<name_width$} {status}")).style(style)
-    });
-    List::new(rows).highlight_style(Theme::selection(focused))
-}
-
-fn stack_status(stack: &StackOverview, docker: bool) -> (String, Style) {
-    if let Some(issue) = &stack.issue {
-        let label = match issue {
-            StackIssue::Missing(_) => "missing",
-            StackIssue::Unreadable(_) => "unreadable",
-        };
-        return (label.into(), Theme::DIM);
-    }
-    if !stack.enabled {
-        return ("disabled".into(), Theme::DIM);
-    }
-    if !docker {
-        return ("?".into(), Theme::DIM);
-    }
-    let (running, total) = stack
-        .rows
-        .iter()
-        .filter_map(|row| row.containers.as_ref())
-        .fold((0, 0), |(running, total), next| {
-            (running + next.running, total + next.total)
-        });
-    if total == 0 {
-        ("–".into(), Theme::DIM)
-    } else {
-        (format!("{running}/{total}"), Style::new())
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ServiceStyle {
-    focused: bool,
-    docker: bool,
-    theme: Theme,
-}
-
-struct ServicesData {
-    title: String,
-    notice: Option<String>,
-    headers: Vec<&'static str>,
-    widths: Vec<Constraint>,
-    rows: Vec<Row<'static>>,
-    empty_filter: bool,
-}
-
-fn render_services_data(
-    screen_width: u16,
-    area: Rect,
-    app: &App,
-    filter: Option<&str>,
-    style: ServiceStyle,
-) -> Option<ServicesData> {
-    let stack = app.selected_stack()?;
-    let visible = app.visible_services();
-    let title = filter_title(
-        &format!("{} · {}", stack.name, stack.path.display()),
-        filter,
-    );
-    let notice = match &stack.issue {
-        Some(StackIssue::Missing(error) | StackIssue::Unreadable(error)) => Some(one_line(error)),
-        None => None,
-    };
-    let inner = style.theme.pane(style.focused).inner(area);
-    let table_width = inner.width.saturating_sub(1);
-    let columns = Columns::new(screen_width, table_width, &visible, &style);
-    let rows: Vec<_> = visible.iter().map(|row| columns.row(row, &style)).collect();
-    let empty_filter = rows.is_empty() && filter.is_some_and(|query| !query.is_empty());
-    Some(ServicesData {
-        title,
-        notice,
-        headers: columns.headers(),
-        widths: columns.widths(),
-        rows,
-        empty_filter,
-    })
-}
-
-fn draw_services_pane(
-    frame: &mut Frame<'_>,
-    area: Rect,
-    data: ServicesData,
-    state: &mut TableState,
-    style: ServiceStyle,
-) -> PaneArea {
-    let block = style.theme.pane(style.focused).title(data.title);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let table_bounds = if let Some(notice_text) = data.notice {
-        let [notice, table] =
-            Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(inner);
-        frame.render_widget(Line::styled(notice_text, Theme::DIM), notice);
-        table
-    } else {
-        inner
-    };
-    // Keep one blank cell before the border even when Fill columns use all available space.
-    let table_area = Rect {
-        width: table_bounds.width.saturating_sub(1),
-        ..table_bounds
-    };
-    let row_count = data.rows.len();
-    let [_, content] =
-        Layout::vertical([Constraint::Length(1), Constraint::Fill(1)]).areas(table_bounds);
-    frame.render_stateful_widget(
-        Table::new(data.rows, data.widths)
-            .header(Row::new(data.headers).style(Theme::DIM))
-            .row_highlight_style(Theme::selection(style.focused)),
-        table_area,
-        state,
-    );
-    if data.empty_filter {
-        frame.render_widget(Line::styled("No matching services", Theme::DIM), content);
-    }
-    PaneArea {
-        bounds: area,
-        content,
-        offset: state.offset(),
-        row_count,
-    }
-}
-
-const SERVICE_HEADER: &str = "SERVICE";
-const ENABLED_HEADER: &str = "ENABLED";
-const CONTAINER_HEADER: &str = "CONTAINER";
-const ROUTE_HEADER: &str = "ROUTE";
-const TEMPLATE_HEADER: &str = "TEMPLATE";
-const ENABLED_WIDTH: u16 = 14;
-const CONTAINER_WIDTH: u16 = 17;
-const TEMPLATE_WIDTH: u16 = 19;
-
-struct Columns {
-    enabled: u16,
-    container: u16,
-    route: Option<u16>,
-    template: Option<u16>,
-    /// The width of the SERVICE column.
-    name: u16,
-}
-
-impl Columns {
-    /// Size the visible columns for the screen and the space inside the pane.
-    fn new(width: u16, table_width: u16, rows: &[&ServiceRow], style: &ServiceStyle) -> Self {
-        let name_needed = rows
-            .iter()
-            .map(|row| text_width(&row.name))
-            .max()
-            .unwrap_or_default()
-            .max(SERVICE_HEADER.len());
-
-        let mut columns = Self {
-            enabled: ENABLED_WIDTH,
-            container: CONTAINER_WIDTH,
-            route: None,
-            template: (width >= 100).then_some(TEMPLATE_WIDTH),
-            name: 0,
-        };
-        if width < 80 {
-            let free = usize::from(table_width.saturating_sub(2));
-            let name = name_needed.min((free / 4).max(free.saturating_sub(28)));
-            columns.name = u16::try_from(name.max(SERVICE_HEADER.len())).unwrap_or(u16::MAX);
-            return columns;
-        }
-
-        let route_needed = rows
-            .iter()
-            .filter_map(|row| route_text(row))
-            .map(|text| text_width(&text))
-            .max()
-            .unwrap_or_default()
-            .max(ROUTE_HEADER.len());
-        let shortfall =
-            (name_needed + route_needed).saturating_sub(columns.shared_width(table_width));
-        columns.reclaim_padding(shortfall, rows, style);
-        let free = columns.shared_width(table_width);
-        let name = service_width(free, name_needed, route_needed);
-        columns.route = Some(u16::try_from(free.saturating_sub(name)).unwrap_or(u16::MAX));
-        columns.name = u16::try_from(name).unwrap_or(u16::MAX);
-        columns
-    }
-
-    fn shared_width(&self, table_width: u16) -> usize {
-        // Allow one space between each pair of columns.
-        let fixed = self.enabled + self.container + 3 + self.template.map_or(0, |width| width + 1);
-        usize::from(table_width.saturating_sub(fixed))
-    }
-
-    fn reclaim_padding(
-        &mut self,
-        mut shortfall: usize,
-        rows: &[&ServiceRow],
-        style: &ServiceStyle,
-    ) {
-        if let Some(template) = &mut self.template {
-            take_padding(
-                template,
-                &mut shortfall,
-                TEMPLATE_HEADER,
-                rows.iter()
-                    .filter_map(|row| row_template_text(row))
-                    .map(|text| text_width(&text)),
-            );
-        }
-        take_padding(
-            &mut self.container,
-            &mut shortfall,
-            CONTAINER_HEADER,
-            rows.iter().map(|row| container(row, style).width()),
-        );
-        take_padding(
-            &mut self.enabled,
-            &mut shortfall,
-            ENABLED_HEADER,
-            rows.iter().map(|row| enabled(row).width()),
-        );
-    }
-
-    fn headers(&self) -> Vec<&'static str> {
-        let mut headers = vec![SERVICE_HEADER, ENABLED_HEADER, CONTAINER_HEADER];
-        headers.extend(self.route.map(|_| ROUTE_HEADER));
-        headers.extend(self.template.map(|_| TEMPLATE_HEADER));
-        headers
-    }
-
-    fn widths(&self) -> Vec<Constraint> {
-        let mut widths = if let Some(route) = self.route {
-            vec![
-                Constraint::Length(self.name),
-                Constraint::Length(self.enabled),
-                Constraint::Length(self.container),
-                Constraint::Length(route),
-            ]
-        } else {
-            vec![
-                Constraint::Length(self.name),
-                Constraint::Fill(1),
-                Constraint::Fill(1),
-            ]
-        };
-        widths.extend(self.template.map(Constraint::Length));
-        widths
-    }
-
-    fn row(&self, row: &ServiceRow, style: &ServiceStyle) -> Row<'static> {
-        let mut cells = vec![
-            Cell::from(fit_cell(&row.name, self.name)),
-            Cell::from(enabled(row)),
-            Cell::from(container(row, style)),
-        ];
-        if let Some(width) = self.route {
-            let route = route_text(row).unwrap_or_default();
-            cells.push(Cell::from(fit_cell(&route, width)));
-        }
-        if self.template.is_some() {
-            cells.push(Cell::from(row_template_text(row).unwrap_or_default()));
-        }
-        Row::new(cells).style(if row.directory.is_none() {
-            Theme::DIM
-        } else {
-            Style::new()
-        })
-    }
-}
-
-fn service_width(free: usize, name_needed: usize, route_needed: usize) -> usize {
-    // Round up so SERVICE can show one more character of a common prefix.
-    let proportional = free
-        .saturating_mul(name_needed)
-        .div_ceil(name_needed + route_needed);
-    proportional
-        .max(free * 2 / 5)
-        .max(free.saturating_sub(route_needed))
-        .max(SERVICE_HEADER.len())
-        .min(free.saturating_sub(ROUTE_HEADER.len()))
-        .min(name_needed)
-}
-
-fn take_padding(
-    width: &mut u16,
-    remaining: &mut usize,
-    header: &str,
-    entry_widths: impl Iterator<Item = usize>,
-) {
-    if *remaining == 0 {
-        return;
-    }
-    let needed = entry_widths.max().unwrap_or_default().max(header.len());
-    let padding = width.saturating_sub(u16::try_from(needed).unwrap_or(u16::MAX));
-    let taken = padding.min(u16::try_from(*remaining).unwrap_or(u16::MAX));
-    *width -= taken;
-    *remaining -= usize::from(taken);
-}
-
-fn row_template_text(row: &ServiceRow) -> Option<String> {
-    Some(template_text(row.directory.as_ref()?.template.as_ref()?))
-}
-
-fn route_text(row: &ServiceRow) -> Option<String> {
-    let route = row.containers.as_ref()?.route.as_ref()?;
-    Some(format!("{} {}", route.kind, route.hostname))
-}
-
-fn text_width(text: &str) -> usize {
+pub(crate) fn text_width(text: &str) -> usize {
     Span::raw(text)
         .styled_graphemes(Style::new())
         .map(|character| usize::from(character.symbol.cell_width()))
@@ -760,78 +209,26 @@ pub(crate) fn fit_cell(text: &str, width: u16) -> String {
     shortened
 }
 
-fn enabled(row: &ServiceRow) -> Line<'static> {
-    let Some(dir) = &row.directory else {
-        return Line::default();
-    };
-    let mut line = if dir.enabled {
-        Line::from("enabled")
-    } else {
-        Line::styled("disabled", Theme::DIM)
-    };
-    if dir.local {
-        line.spans.push(Span::styled(" local", Theme::DIM));
-    }
-    line
-}
-
-fn container(row: &ServiceRow, style: &ServiceStyle) -> Line<'static> {
-    if !style.docker {
-        return Line::styled("unknown", Theme::DIM);
-    }
-    let Some(containers) = &row.containers else {
-        return Line::styled("– none", Theme::DIM);
-    };
-    let disabled = row.directory.as_ref().is_some_and(|dir| !dir.enabled);
-    let (state, state_style) = state_label(containers.state, disabled, style.theme);
-    let text = if containers.total > 1 {
-        format!("{state} ×{}", containers.total)
-    } else {
-        state.to_owned()
-    };
-    Line::styled(text, state_style)
-}
-
-fn state_label(state: ContainerState, disabled: bool, theme: Theme) -> (&'static str, Style) {
-    let stopped = if disabled { Theme::DIM } else { theme.warning };
-    match state {
-        ContainerState::Healthy => ("● healthy", theme.good),
-        ContainerState::Running => ("● running", theme.good),
-        ContainerState::Starting => ("● starting", theme.warning),
-        ContainerState::Unhealthy => ("● unhealthy", theme.error),
-        ContainerState::Restarting => ("↻ restarting", theme.warning),
-        ContainerState::Exited => ("○ exited", stopped),
-        ContainerState::Created => ("○ created", stopped),
-        ContainerState::Paused => ("‖ paused", stopped),
-        ContainerState::Unknown => ("unknown", Theme::DIM),
-    }
-}
-
-fn template_text(template: &Template) -> String {
-    let current = format!("{} v{}", template.name, template.version);
-    if template.edited {
-        format!("{current} edited")
-    } else if let Some(update) = &template.update {
-        format!("{current} → v{update}")
-    } else {
-        current
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun};
-    use holo_docker::overview::{Containers, Directory, Route};
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
+    use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun, ScheduleStatus};
+    use holo_docker::overview::{
+        ContainerState, Containers, Directory, Route, ServiceRow, StackOverview, Template,
+    };
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::crossterm::event::{
-        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    };
-
-    use crate::state::{self, Effect};
     use ratatui::style::{Color, Modifier};
+
+    use crate::app::{Effect, Overlay, PaneFilter};
+    use crate::backups::Backups;
+    use crate::input;
+    use crate::refresh::BackupFacts;
+    use crate::services_view::{Columns, ServiceStyle};
 
     #[test]
     fn a_multi_line_config_error_stays_on_the_header_row() {
@@ -876,7 +273,7 @@ mod tests {
 
     fn toggle_backups(app: &mut App) {
         let event = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
-        assert_eq!(state::key(app, event), Effect::BackupsToggled);
+        assert_eq!(input::key(app, event), Effect::BackupsToggled);
     }
 
     const NEWEST_RUN: &str = "20261202T030000Z";
@@ -1339,7 +736,7 @@ mod tests {
     #[test]
     fn help_lists_commands_at_the_minimum_size() {
         let mut app = example();
-        app.overlay = Some(state::Overlay::Help);
+        app.overlay = Some(Overlay::Help);
         let text = screen_text(&render(&mut app, 60, 16, Theme::plain()));
         for command in [
             "Help · holo 1.2.3",
@@ -1522,7 +919,7 @@ mod tests {
         assert_eq!(menu.bounds.right(), 60);
         assert_eq!(menu.bounds.bottom(), 16);
         let (_, edit) = menu.item_areas[1];
-        let effect = state::mouse(
+        let effect = input::mouse(
             &mut app,
             mouse_event(MouseEventKind::Down(MouseButton::Left), edit.x, edit.y + 1),
         );
@@ -1546,7 +943,7 @@ mod tests {
         ] {
             send(&mut app, KeyCode::Enter);
             assert!(app.menu().is_some());
-            assert_eq!(state::key(&mut app, dismiss), Effect::None);
+            assert_eq!(input::key(&mut app, dismiss), Effect::None);
             assert!(app.menu().is_none());
         }
         send(&mut app, KeyCode::Enter);
@@ -1631,7 +1028,7 @@ mod tests {
 
     fn mouse(app: &mut App, kind: MouseEventKind, column: u16, row: u16) {
         assert_eq!(
-            state::mouse(app, mouse_event(kind, column, row)),
+            input::mouse(app, mouse_event(kind, column, row)),
             Effect::None
         );
     }
@@ -1812,7 +1209,7 @@ mod tests {
     #[test]
     fn long_confirmation_keeps_the_keys_visible_and_can_scroll_to_the_end() {
         let mut app = App {
-            overlay: Some(state::Overlay::Confirm {
+            overlay: Some(Overlay::Confirm {
                 action: crate::action::Action::builtin(
                     "docker up",
                     vec![],
@@ -1855,7 +1252,7 @@ mod tests {
 
     fn send(app: &mut App, code: KeyCode) {
         assert_eq!(
-            state::key(app, KeyEvent::new(code, KeyModifiers::NONE)),
+            input::key(app, KeyEvent::new(code, KeyModifiers::NONE)),
             Effect::None
         );
     }
@@ -1920,9 +1317,9 @@ mod tests {
     }
 
     fn type_filter(app: &mut App, text: &str) {
-        state::key(app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
+        input::key(app, KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE));
         for ch in text.chars() {
-            state::key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
+            input::key(app, KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
         }
     }
 
@@ -1942,7 +1339,7 @@ mod tests {
             ratatui::layout::Position::new(10, 23)
         );
 
-        state::key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        input::key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
         let applied_text = screen_text(&render(&mut app, 80, 24, Theme::plain()));
         assert!(applied_text.contains("[/service-1]"), "{applied_text}");
         assert!(applied_text.contains("Esc clear filter"), "{applied_text}");
@@ -1965,7 +1362,7 @@ mod tests {
             app.menu().map(|menu| menu.title.as_str()),
             Some("stack-0/service-10")
         );
-        state::key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        input::key(&mut app, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
         type_filter(&mut app, "zzz");
         let empty = screen_text(&render(&mut app, 80, 24, Theme::plain()));
@@ -1983,7 +1380,7 @@ mod tests {
         ] {
             app.show_backups = show_backups;
             app.focus = focus;
-            app.filter = filtered.then(|| state::PaneFilter {
+            app.filter = filtered.then(|| PaneFilter {
                 pane: focus,
                 query: "x".into(),
                 editing: false,
@@ -2002,5 +1399,59 @@ mod tests {
         assert!(last.contains("x rm"), "{last}");
         assert!(last.contains("q quit"), "{last}");
         assert!(!last.contains("d down "), "{last}");
+    }
+
+    #[test]
+    fn multi_line_backup_summary_errors_stay_on_one_line() {
+        use std::time::Instant;
+
+        use crate::backups::RemoteReport;
+
+        let mut app = example();
+        app.show_backups = true;
+        app.focus = Pane::Backups;
+        app.backups.facts = Some(BackupFacts {
+            folder: None,
+            local: Err("local failed\nline two".into()),
+            schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),
+        });
+        app.backups.last_remote = Some(RemoteReport {
+            at: Instant::now(),
+            list: Err("rclone failed\nsecond line".into()),
+        });
+        let buffer = render(&mut app, 120, 24, Theme::plain());
+        let text = screen_text(&buffer);
+        assert!(text.contains("local failed line two"), "{text}");
+        assert!(
+            text.contains("cannot list · rclone failed second line"),
+            "{text}"
+        );
+        assert!(text.contains("systemd failed  second line"), "{text}");
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|cell| !cell.symbol().contains('\n'))
+        );
+    }
+
+    #[test]
+    fn confirmation_scroll_clamps_to_wrapped_height_and_handles_tiny_areas() {
+        use crate::action::Action;
+
+        let mut app = mouse_example();
+        let long = Action::plugin((0..20).map(|i| format!("argument-number-{i:02}")).collect());
+        app.overlay = Some(Overlay::Confirm {
+            action: long,
+            scroll: 500,
+            return_to: None,
+        });
+        render(&mut app, 60, 16, Theme::plain());
+        let clamped = app.confirmation_scroll().unwrap();
+        assert!(clamped < 500, "scroll was not clamped: {clamped}");
+        assert!(clamped > 0, "expected wrapped command to allow scrolling");
+
+        // Tiny terminal size must never panic on u16 subtraction.
+        let _ = render(&mut app, 2, 2, Theme::plain());
     }
 }

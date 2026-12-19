@@ -443,11 +443,12 @@ holo system doctor
 ```
 
 holo prints one line per check (`ok`, `warn`, `fail`, or `skip`) and exits
-with `0` when no check fails (`1` when one or more checks fail). If
+with `0` when no check fails (`1` when one or more checks fail). Each command
+check times out after 10 seconds and fails if the tool hangs. If
 `config.toml` or `env.toml` is invalid, holo prints the load error on stderr
 and exits with `1` before the checks run, so no check rows are printed. It
-prints only credential variable names, never values, and changes nothing on the
-host.
+prints only known credential variable names (including `GITHUB_TOKEN` and
+`GH_TOKEN`), never values, and changes nothing on the host.
 
 Check the btrfs filesystem of `data_dir`:
 
@@ -475,7 +476,8 @@ verdict     no balance needed
   filesystem, not only on `data_dir`.
 - `image file` shows how much of the root filesystem the image takes.
 - `size` shows the space that no chunk uses yet.
-- `data` and `metadata` show how much of their chunks is in use.
+- `data` and `metadata` show how much of their chunks is in use. On a
+  filesystem with mixed block groups, one `mixed` row replaces both.
 - `reclaim` shows the setting from
   [Free empty chunks automatically](#free-empty-chunks-automatically).
 - `operation` appears while a balance runs.

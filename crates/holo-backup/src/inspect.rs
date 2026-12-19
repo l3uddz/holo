@@ -57,7 +57,7 @@ pub(crate) fn rm(config: &Config, run: &str) -> Result<ExitCode> {
         "refusing to remove `{run}`: {} is not a directory",
         target.display()
     );
-    fs::remove_dir_all(&target)
+    manifest::remove_run_dir(&target)
         .with_context(|| format!("remove backup run `{run}` at {}", target.display()))?;
     done!("removed local run {run} from {}", base.display());
     Ok(ExitCode::SUCCESS)
@@ -195,7 +195,7 @@ fn write_run(
             "holo",
             format!("{} (format {})", manifest.version, manifest.format),
         ),
-        row("data_dir", manifest.data_dir.display().to_string()),
+        row("data_dir", mask(&manifest.data_dir.display().to_string())),
         row("owner", format!("{}:{}", manifest.uid, manifest.gid)),
         row("stacks", stacks_list(manifest)),
         row("total", holo_log::size(total)),
@@ -294,11 +294,15 @@ fn write_details(
                 out,
                 "{target} exclude: {} ({})",
                 mask(&rule.pattern),
-                rule.source
+                mask(&rule.source)
             )?;
         }
         for skipped in &archive.skipped {
-            writeln!(out, "{target} skipped: {}", skipped.display())?;
+            writeln!(
+                out,
+                "{target} skipped: {}",
+                mask(&skipped.display().to_string())
+            )?;
         }
     }
     Ok(())
@@ -434,10 +438,15 @@ mod tests {
     #[test]
     fn prints_manifest_time_for_renamed_folder_and_masks_stored_env_values() {
         let mut manifest = sample_manifest();
+        manifest.data_dir = PathBuf::from("/srv/s3cr3t-value/data");
+        manifest.archives[0]
+            .skipped
+            .push(PathBuf::from("apps/s3cr3t-value/unreadable"));
         manifest.archives[1].rules.push(Rule {
             pattern: "/tokens/s3cr3t-value/cache".into(),
-            source: "holo.backup.exclude on plex".into(),
+            source: "/srv/stacks/s3cr3t-value/plex/.backupignore".into(),
         });
+        manifest.archives[2].error = Some("failed at /srv/s3cr3t-value/db".into());
         let now = run_seconds("20261201T030000Z").unwrap() + 3_600;
         let mut out = Vec::new();
         write_run(&mut out, "saved-run", &manifest, now, |text| {
@@ -450,10 +459,19 @@ mod tests {
             text.contains("time      20261201T030000Z (1h ago)\n"),
             "{text}"
         );
+        assert!(text.contains("data_dir  /srv/********/data\n"), "{text}");
+        assert!(
+            text.contains("config skipped: apps/********/unreadable\n"),
+            "{text}"
+        );
         assert!(
             text.contains(
-                "apps/plex exclude: /tokens/********/cache (holo.backup.exclude on plex)"
+                "apps/plex exclude: /tokens/********/cache (/srv/stacks/********/plex/.backupignore)"
             ),
+            "{text}"
+        );
+        assert!(
+            text.contains("apps/broken error: failed at /srv/********/db\n"),
             "{text}"
         );
         assert!(!text.contains("s3cr3t-value"), "{text}");

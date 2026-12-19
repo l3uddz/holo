@@ -11,22 +11,19 @@ use holo_config::Config;
 use holo_log::step;
 use tracing::{debug, warn};
 
-use crate::exec::Cmd;
+use crate::exec::Runner;
 use crate::ingress::Net;
 use crate::interrupt::Interrupt;
 use crate::labels;
+use crate::lock::NetworksLock;
 use crate::networks;
 
 /// Removes each unused network holo made, running `docker` from `dir`.
 /// A failed command warns and never fails the caller; only an interruption
 /// returns an error.
 pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) -> Result<()> {
-    let env = config.exports();
-    let docker = |args: &[&str]| {
-        Cmd::new("docker", args.iter().copied())
-            .interrupt(interrupt)
-            .envs(&env)
-    };
+    let env = config.preference_exports();
+    let runner = Runner::new(dir, &env, interrupt);
     let managed = format!("label={}=true", labels::MANAGED);
     let format = format!(
         "{{{{.Name}}}}\t{{{{.Label \"{}\"}}}}\t{{{{.Label \"{}\"}}}}\t{{{{.Label \"{}\"}}}}",
@@ -36,7 +33,7 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) 
     );
     let Some(rows) = recoverable(
         interrupt,
-        docker(&["network", "ls", "--filter", &managed, "--format", &format]).output(dir),
+        runner.docker_output(&["network", "ls", "--filter", &managed, "--format", &format]),
         "could not list the docker networks holo made",
     )?
     else {
@@ -47,9 +44,13 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) 
         debug!("no unused docker network to remove");
         return Ok(());
     }
+    let Some(_networks_lock) = NetworksLock::try_exclusive(config)? else {
+        debug!("skipping unused docker network cleanup: another deploy is in flight");
+        return Ok(());
+    };
     let Some(used) = recoverable(
         interrupt,
-        docker(&["ps", "-a", "--format", "{{.Networks}}"]).output(dir),
+        runner.docker_output(&["ps", "-a", "--format", "{{.Networks}}"]),
         "could not list the networks of containers",
     )?
     else {
@@ -59,7 +60,7 @@ pub(crate) fn remove_unused(config: &Config, dir: &Path, interrupt: &Interrupt) 
         step!("removing unused docker network {network}");
         recoverable(
             interrupt,
-            docker(&["network", "rm", &network]).output(dir),
+            runner.docker_output(&["network", "rm", &network]),
             &format!("could not remove docker network {network}"),
         )?;
     }

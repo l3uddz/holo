@@ -127,7 +127,7 @@ impl Manifest {
                 );
             } else {
                 ensure!(
-                    holo_docker::is_dns_label(&archive.name),
+                    holo_docker_core::is_dns_label(&archive.name),
                     "invalid archive name"
                 );
             }
@@ -267,12 +267,12 @@ impl Run {
         file.write_all(toml::to_string(manifest)?.as_bytes())?;
         file.sync_all()?;
         Manifest::read(&self.partial)?;
-        holo_config::sync_dir(&self.partial.join("apps"))?;
+        holo_sys::fs::sync_dir(&self.partial.join("apps"))?;
         self.publish()
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        holo_config::sync_dir(&self.partial)?;
+        holo_sys::fs::sync_dir(&self.partial)?;
         rustix::fs::renameat_with(
             rustix::fs::CWD,
             &self.partial,
@@ -281,7 +281,7 @@ impl Run {
             rustix::fs::RenameFlags::NOREPLACE,
         )
         .context("publish the backup run")?;
-        holo_config::sync_dir(holo_config::parent_dir(&self.final_path))?;
+        holo_sys::fs::sync_dir(holo_sys::fs::parent_dir(&self.final_path))?;
         Ok(())
     }
 }
@@ -307,7 +307,7 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
         .backup_dir()
         .context("set backup_dir with `holo config set backup_dir <path>`")?;
     let dir = existing_prefix(&path)?;
-    let config_dir = holo_config::parent_dir(config.path());
+    let config_dir = holo_sys::fs::parent_dir(config.path());
     let protected = [
         ("data_dir", config.data_dir()),
         ("the config folder", config_dir.to_path_buf()),
@@ -354,7 +354,7 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
                 ErrorKind::NotFound | ErrorKind::PermissionDenied
             ) =>
         {
-            let parent = holo_config::parent_dir(path);
+            let parent = holo_sys::fs::parent_dir(path);
             let name = path
                 .file_name()
                 .with_context(|| format!("resolve {}", path.display()))?;
@@ -470,6 +470,20 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
     )
 }
 
+/// Unlinks `manifest.toml` and syncs the run folder before removing archive
+/// files so a failed or interrupted deletion cannot leave a damaged run
+/// counted as healthy.
+pub(crate) fn remove_run_dir(path: &Path) -> Result<()> {
+    let manifest = path.join(MANIFEST_FILE);
+    match fs::remove_file(&manifest) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("remove {}", manifest.display())),
+    }
+    holo_sys::fs::sync_dir(path)?;
+    fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +581,40 @@ mod tests {
             existing_prefix_or_dangling(&link).unwrap(),
             real.join("app")
         );
+    }
+
+    #[test]
+    fn remove_run_dir_unlinks_manifest_before_deleting_archives() {
+        let dir = tempdir().unwrap();
+        let run = dir.path().join("20261201T030000Z");
+        let apps = run.join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let manifest = run.join(MANIFEST_FILE);
+        let archive = apps.join("alpha.tar.zst");
+        fs::write(&manifest, "format = 1\n").unwrap();
+        fs::write(&archive, "payload").unwrap();
+
+        // Make `apps` non-writable so removing the archive fails after manifest removal.
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o500)).unwrap();
+        let can_bypass = fs::remove_file(&archive).is_ok();
+        if can_bypass {
+            // Root can delete inside 0500 directories; verify normal removal still succeeds.
+            fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+            remove_run_dir(&run).unwrap();
+            assert!(!run.exists());
+            return;
+        }
+
+        let err = remove_run_dir(&run).unwrap_err();
+        assert!(
+            !manifest.exists(),
+            "manifest must be unlinked first: {err:#}"
+        );
+        assert!(archive.exists(), "archive should remain on failed remove");
+
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+        remove_run_dir(&run).unwrap();
+        assert!(!run.exists());
     }
 
     #[test]

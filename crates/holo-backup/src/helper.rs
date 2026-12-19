@@ -251,6 +251,25 @@ impl<'a> Helper<'a> {
         self.run_restore_helper(&name, &mut command, "remove the old app folder", None)
     }
 
+    /// Removes a staging directory during error or interrupt cleanup,
+    /// bypassing `self.interrupt.cancelled()` so root-owned `.restore-*`
+    /// folders are cleaned up even after Ctrl-C or SIGTERM.
+    pub(crate) fn remove_cleanup(&self, data: &Path, path: &Path) -> Result<()> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command
+            .arg("remove")
+            .arg(path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        debug!("run {}", self.config.mask_stored_values(&shown(&command)));
+        let output = command
+            .output()
+            .context("run the backup helper to clean up staging")?;
+        require_success(&output, "remove the staged app folder")
+    }
+
     fn run_restore_helper(
         &self,
         name: &str,
@@ -266,8 +285,8 @@ impl<'a> Helper<'a> {
         };
         let output = output?;
         self.interrupt.check()?;
-        require_success(&output, operation)?;
-        sent
+        sent?;
+        require_success(&output, operation)
     }
 }
 

@@ -34,7 +34,6 @@ use crate::file::default_path;
 pub use crate::file::{dangling_link_error, read_or_empty};
 pub use crate::key::Key;
 pub use crate::lock::{BackupLock, BackupLockHeld, lock_paths};
-pub use crate::save::{parent_dir, sync_dir};
 
 /// Whether `holo env set` accepts `name`: the name rule and no reserved
 /// name.
@@ -276,10 +275,27 @@ impl Config {
     /// clean, absolute UTF-8 with a directory name, the path or its directory
     /// name is already registered, or the file cannot be locked, read or saved.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
+        self.add_stack_checked(name, path, |_| Ok(()))
+    }
+
+    /// Registers stack `name` at `path` after running `check` against the
+    /// current stack map inside the configuration file lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation, uniqueness, or `check` fails, or when
+    /// the file cannot be locked, read, or saved.
+    pub fn add_stack_checked(
+        &mut self,
+        name: &str,
+        path: &Path,
+        check: impl FnOnce(&BTreeMap<String, PathBuf>) -> Result<()>,
+    ) -> Result<()> {
         file::validate_stack(name, path)?;
         self.change_file(|file| {
             file::check_stack_name_free(&file.stacks, name)?;
             file::check_unique(&file.stacks, name, path)?;
+            check(&file.stacks)?;
             file.stacks.insert(name.to_owned(), path.to_path_buf());
             Ok(true)
         })?;
@@ -336,20 +352,30 @@ impl Config {
             .split(',')
     }
 
-    /// Variables for child processes: every `HOLO_*` preference with a value,
-    /// then each stored variable that the environment does not override (a
-    /// child inherits holo's own value for those).
+    /// Host preference `HOLO_*` variables for subprocesses that do not
+    /// interpolate Compose files or run plugins.
+    #[must_use]
+    pub fn preference_exports(&self) -> Vec<(String, String)> {
+        Key::ALL
+            .into_iter()
+            .filter_map(|key| Some((key.env_var(), self.get(key)?.to_owned())))
+            .collect()
+    }
+
+    /// Variables for child processes that interpolate Compose files or run
+    /// plugins: every `HOLO_*` preference with a value, then each stored
+    /// variable that the environment does not override (a child inherits
+    /// holo's own value for those).
     #[must_use]
     pub fn exports(&self) -> Vec<(String, String)> {
-        let preferences = Key::ALL
-            .into_iter()
-            .filter_map(|key| Some((key.env_var(), self.get(key)?.to_owned())));
-        let stored = self
-            .variables
-            .iter()
-            .filter(|(name, _)| self.variable_overrides.get(name).is_none())
-            .map(|(name, value)| (name.to_owned(), value.to_owned()));
-        preferences.chain(stored).collect()
+        let mut exported = self.preference_exports();
+        exported.extend(
+            self.variables
+                .iter()
+                .filter(|(name, _)| self.variable_overrides.get(name).is_none())
+                .map(|(name, value)| (name.to_owned(), value.to_owned())),
+        );
+        exported
     }
 
     /// File that `holo env` stores variables in.
@@ -409,17 +435,28 @@ impl Config {
     /// As [`Config::set_variable`], for the first name or value that is
     /// invalid.
     pub fn set_variables(&mut self, variables: &[(&str, &str)]) -> Result<()> {
+        self.set_variables_with_env(variables, |name| std::env::var(name).ok())
+    }
+
+    fn set_variables_with_env(
+        &mut self,
+        variables: &[(&str, &str)],
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<()> {
         for (name, value) in variables {
             env::check_variable(name, value)?;
         }
-        self.change_variables(|store| {
-            let mut changed = false;
-            for (name, value) in variables {
-                changed |= store.get(name) != Some(*value);
-                store.set(name, value)?;
-            }
-            Ok(changed)
-        })?;
+        self.change_variables_with_env(
+            |store| {
+                let mut changed = false;
+                for (name, value) in variables {
+                    changed |= store.get(name) != Some(*value);
+                    store.set(name, value)?;
+                }
+                Ok(changed)
+            },
+            env,
+        )?;
         Ok(())
     }
 
@@ -430,14 +467,15 @@ impl Config {
     ///
     /// Returns an error when the file cannot be locked, read or saved.
     pub fn unset_variable(&mut self, name: &str) -> Result<bool> {
-        self.change_variables(|store| Ok(store.unset(name)))
+        self.change_variables_with_env(|store| Ok(store.unset(name)), |var| std::env::var(var).ok())
     }
 
     /// Applies `change` to `env.toml` as it is now, as
     /// [`Config::change_file`] does for the config file.
-    fn change_variables(
+    fn change_variables_with_env(
         &mut self,
         change: impl FnOnce(&mut env::Store) -> Result<bool>,
+        env: impl Fn(&str) -> Option<String>,
     ) -> Result<bool> {
         let _lock = lock::Lock::take(&self.path, self.variables.path())?;
         let mut store = env::Store::read(self.variables.path().to_path_buf())?;
@@ -445,6 +483,7 @@ impl Config {
         if changed && let Err(err) = store.save() {
             if err.is::<holo_sys::fs::ParentSyncError>() {
                 let path = store.path().to_path_buf();
+                self.variable_overrides.sync(&store, env);
                 self.variables = store;
                 return Err(err.context(format!(
                     "{} is in place, but its directory could not be synced",
@@ -453,6 +492,7 @@ impl Config {
             }
             return Err(err);
         }
+        self.variable_overrides.sync(&store, env);
         self.variables = store;
         Ok(changed)
     }
@@ -893,5 +933,71 @@ mod tests {
         let mut config = Config::load_from(path.clone(), no_env).unwrap();
         config.set(Key::Uid, "1000").unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), "uid = 1000\n");
+    }
+
+    #[test]
+    fn preference_exports_omit_stored_env_secrets() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let mut config = Config::load_from(path, no_env).unwrap();
+        config.set(Key::Hostname, "server-1").unwrap();
+        config.set_variable("APP_SECRET", "s3cret").unwrap();
+
+        let prefs = config.preference_exports();
+        assert!(prefs.contains(&("HOLO_HOSTNAME".to_owned(), "server-1".to_owned())));
+        assert!(prefs.iter().all(|(name, _)| name != "APP_SECRET"));
+        assert!(
+            config
+                .exports()
+                .contains(&("APP_SECRET".to_owned(), "s3cret".to_owned()))
+        );
+    }
+
+    #[test]
+    fn environment_override_persists_after_storing_variable() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("c.toml");
+        let env = |name: &str| (name == "APP_TOKEN").then(|| "from-env".to_owned());
+        let mut config = Config::load_from(path, env).unwrap();
+
+        config
+            .set_variables_with_env(&[("APP_TOKEN", "from-file"), ("PLAIN", "stored")], env)
+            .unwrap();
+
+        assert_eq!(
+            config.variable("APP_TOKEN"),
+            Some(("from-env", Source::Env))
+        );
+        assert_eq!(config.variable("PLAIN"), Some(("stored", Source::File)));
+        let exported = config.exports();
+        assert!(exported.iter().all(|(name, _)| name != "APP_TOKEN"));
+        assert!(exported.contains(&("PLAIN".to_owned(), "stored".to_owned())));
+        assert_eq!(config.mask_stored_values("v=from-env"), "v=********");
+
+        assert!(config.unset_variable("APP_TOKEN").unwrap());
+        assert_eq!(config.variable("APP_TOKEN"), None);
+        assert_eq!(config.mask_stored_values("v=from-env"), "v=from-env");
+    }
+
+    #[test]
+    fn add_stack_checked_runs_predicate_against_latest_locked_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("config.toml");
+        let mut first = Config::load_from(file.clone(), |_| None).unwrap();
+        let mut second = Config::load_from(file.clone(), |_| None).unwrap();
+
+        first.add_stack("outer", Path::new("/srv/outer")).unwrap();
+        let err = second
+            .add_stack_checked("inner", Path::new("/srv/outer/inner"), |stacks| {
+                anyhow::ensure!(
+                    !stacks.contains_key("outer"),
+                    "outer was registered concurrently"
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("concurrently"), "{err}");
+        let reloaded = Config::load_from(file, |_| None).unwrap();
+        assert!(!reloaded.stacks().contains_key("inner"));
     }
 }

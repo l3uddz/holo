@@ -93,7 +93,14 @@ impl Cloudflare {
             return error(404);
         };
         if rest == "/zones" {
-            let zone = json!([{"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}]);
+            let zone = if self.dir.join("pending-duplicate-zone").exists() {
+                json!([
+                    {"id": "zpending", "name": "example.com", "status": "pending", "account": {"id": "a1"}},
+                    {"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}
+                ])
+            } else {
+                json!([{"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}])
+            };
             let found = query.contains("name=example.com&") || query.ends_with("name=example.com");
             return ok(if found { zone } else { json!([]) });
         }
@@ -1095,4 +1102,79 @@ fn a_slow_pull_leaves_the_deadline_of_the_next_phase() {
     let (ok, stderr) = fx.up();
     assert!(ok, "{stderr}");
     assert_eq!(fx.dns_requests("DELETE").len(), 1, "{stderr}");
+}
+
+#[test]
+fn down_keeps_dns_records_when_a_service_directory_link_is_broken() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fs::remove_dir_all(fx.path("media/plex")).unwrap();
+    std::os::unix::fs::symlink("../unmounted/plex", fx.path("media/plex")).unwrap();
+    fx.resolve("media", &[("web", WEB)]);
+
+    // `up` refuses the broken service-directory link before touching DNS.
+    let (ok, stderr) = fx.up();
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("is a link to a missing target"), "{stderr}");
+    assert!(fx.requests().is_empty(), "{stderr}");
+
+    // `down` succeeds and deletes no DNS record because the stack cannot be read cleanly.
+    let (ok, stderr) = fx.down();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("the stack has no service or cannot be read"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn up_with_all_profiles_inactive_and_profile_failure_warns_about_active_services() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fx.resolve("media", &[]);
+    fx.write("profile-fails", "");
+
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("only services of the active configuration were checked"),
+        "{stderr}"
+    );
+    assert_eq!(fx.records(), [marked("r1", "media", "plex")]);
+}
+
+#[test]
+fn non_utf8_regular_file_in_other_stack_does_not_block_dns_cleanup() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Fixture::new();
+    fx.stack("other", &["app"]);
+    fx.register("other");
+    fs::write(
+        fx.path("other").join(OsStr::from_bytes(b"notes-\xff.txt")),
+        "ignore",
+    )
+    .unwrap();
+    fs::create_dir(fx.path("other").join(OsStr::from_bytes(b".cache-\xff"))).unwrap();
+
+    fx.record(marked("r1", "media", "old"));
+    fx.resolve("media", &[("web", WEB)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert_eq!(fx.dns_requests("DELETE").len(), 1, "{stderr}");
+    assert!(fx.records().is_empty(), "{stderr}");
+}
+
+#[test]
+fn pending_duplicate_zone_is_skipped_for_active_zone() {
+    let fx = Fixture::new();
+    fx.write("pending-duplicate-zone", "");
+    fx.resolve("media", &[("plex", PLEX)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert_eq!(fx.dns_requests("POST").len(), 1, "{stderr}");
+    assert_eq!(fx.records().len(), 1, "{stderr}");
 }

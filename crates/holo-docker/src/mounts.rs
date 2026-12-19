@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, DirBuilder};
+use std::io;
 use std::os::unix::fs::DirBuilderExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use holo_log::detail;
@@ -25,7 +26,13 @@ pub(crate) fn bind_sources(config: &Value, data_dir: &Path) -> BTreeSet<PathBuf>
         .filter(|volume| volume.get("type").and_then(Value::as_str) == Some("bind"))
         .filter_map(|volume| volume.get("source").and_then(Value::as_str))
         .map(|source| PathBuf::from(compose::unescape(source)))
-        .filter(|source| source.starts_with(data_dir) && source != data_dir)
+        .filter(|source| {
+            source.starts_with(data_dir)
+                && source != data_dir
+                && !source
+                    .components()
+                    .any(|component| component == Component::ParentDir)
+        })
         .collect()
 }
 
@@ -48,7 +55,7 @@ pub(crate) struct Report {
 /// on.
 pub(crate) fn ensure(sources: &BTreeSet<PathBuf>) -> Result<Report> {
     let mut report = Report::default();
-    for (path, exists) in checks(sources) {
+    for (path, exists) in checks(sources)? {
         if exists {
             detail!("exists  {}", path.display());
             report.existed += 1;
@@ -65,21 +72,37 @@ pub(crate) fn ensure(sources: &BTreeSet<PathBuf>) -> Result<Report> {
 /// source that is already there (file, dir, socket, symlink), else the
 /// directory it needs. Every path is looked at before holo creates any, so
 /// a parent created for one source never shows as existing for another.
-fn checks(sources: &BTreeSet<PathBuf>) -> BTreeMap<PathBuf, bool> {
+fn checks(sources: &BTreeSet<PathBuf>) -> Result<BTreeMap<PathBuf, bool>> {
     let mut checks = BTreeMap::new();
     for source in sources {
-        if fs::symlink_metadata(source).is_ok() {
-            checks.insert(source.clone(), true);
-            continue;
+        match fs::symlink_metadata(source) {
+            Ok(_) => {
+                checks.insert(source.clone(), true);
+                continue;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("failed to inspect {}", source.display()));
+            }
         }
         let dir = if looks_like_file(source) {
             source.parent().unwrap_or(source)
         } else {
             source
         };
-        checks.insert(dir.to_path_buf(), dir.is_dir());
+        if !checks.contains_key(dir) {
+            checks.insert(dir.to_path_buf(), dir_exists(dir)?);
+        }
     }
-    checks
+    Ok(checks)
+}
+
+fn dir_exists(dir: &Path) -> Result<bool> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => Ok(meta.file_type().is_dir() || meta.file_type().is_symlink()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", dir.display())),
+    }
 }
 
 fn create(dir: &Path) -> Result<()> {
@@ -255,5 +278,81 @@ mod tests {
         assert!(dir.is_dir());
         assert!(file.parent().unwrap().is_dir());
         assert!(!file.exists());
+    }
+
+    #[test]
+    fn ignores_bind_sources_containing_parent_dir_components() {
+        let config = serde_json::json!({"services":{"a":{"volumes":[
+            {"type":"bind","source":"/opt/../etc/shadow","target":"/s"},
+            {"type":"bind","source":"/opt/app/../other","target":"/o"},
+            {"type":"bind","source":"/opt/app/data","target":"/d"}
+        ]}}});
+        assert_eq!(
+            bind_sources(&config, Path::new("/opt"))
+                .into_iter()
+                .collect::<Vec<_>>(),
+            [PathBuf::from("/opt/app/data")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn preserves_dangling_symlink_parent_for_file_mounts() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join("app");
+        std::os::unix::fs::symlink(tmp.path().join("unmounted"), &link).unwrap();
+
+        // Both the symlink itself and a file mount beneath it.
+        let report = ensure(&BTreeSet::from([link.clone(), link.join("app.conf")])).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                created: 0,
+                existed: 1
+            }
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // File mount beneath the dangling symlink alone.
+        let report = ensure(&BTreeSet::from([link.join("other.conf")])).unwrap();
+        assert_eq!(
+            report,
+            Report {
+                created: 0,
+                existed: 1
+            }
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn propagates_permission_denied_when_checking_sources() {
+        let tmp = TempDir::new().unwrap();
+        let locked = tmp.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        if fs::symlink_metadata(locked.join("child"))
+            .err()
+            .is_some_and(|e| e.kind() == io::ErrorKind::NotFound)
+        {
+            // Root bypasses directory search permission checks.
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            return;
+        }
+        let result = ensure(&BTreeSet::from([locked.join("child")]));
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        let err = result.unwrap_err().to_string();
+        assert!(err.contains("failed to inspect"), "{err}");
     }
 }

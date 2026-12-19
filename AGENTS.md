@@ -17,68 +17,81 @@ Cargo workspace; run commands from the repository root.
   `holo-sys`'s advisory locks for config and env changes plus the backup lock,
   and `src/save.rs` saves either file through `holo-sys`'s durable atomic
   writer.
-- `crates/holo-docker`: `holo docker` and `holo stack`. `target.rs` picks
-  the registered stacks a command acts on (named as words, or every one),
-  `address.rs` finds a service by its address (`name` or `stack/name`)
-  across registered stacks, `infra.rs` is the infra stack (the fixed stack
+- `crates/holo-docker-core`: non-CLI Docker and stack primitives shared by
+  `holo-docker`, `holo-templates` and `holo-backup`. `files.rs` writes
+  generated files atomically through `holo-sys` and re-exports `holo-sys`'s
+  directory-relative file operations (`Dir`, `Entry`, `Version`),
+  `interrupt.rs` handles signals and stops child process groups, `exec.rs`
+  runs `docker` with `Runner` and shows its output indented under the step,
+  `lock.rs` takes the exclusive per-stack advisory lock
+  (`locks/stack-<name>.lock` under the config directory) and the cross-stack
+  network lifecycle lock (`locks/networks.lock`), `socket.rs` detects the
+  Docker socket's GID (`HOLO_DOCKER_GID`), `dotenv.rs` reads a stack's `.env`,
+  `stack.rs` opens a stack, finds its services and defines `INFRA_STACK`,
+  `ingress_kind.rs` defines the shared `Kind` enum, `target.rs` picks the
+  registered stacks a command acts on (named as words, or every one) and
+  resolves `registered_stack`, `address.rs` finds a service by its address
+  (`name` or `stack/name`) across registered stacks, `registry.rs` holds
+  non-CLI stack creation, nesting checks and cross-stack service lookups,
+  `compose.rs` writes `.compose.auto.yml`, holds generated file names, and
+  resolves Compose with profile fallback (`resolved_for_backup`), and
+  `view.rs` resolves Compose quietly for backups and exposes only backup
+  labels and mounts from the resolved configuration.
+- `crates/holo-templates`: built-in and community template engine shared by
+  `holo-docker` and `holo-update`. `scaffold.rs` is `holo docker new`
+  scaffolding and `check_new_name`, with its built-in templates (`dockflare`,
+  `caddy` and `autoheal`) in `templates/`, `managed.rs` reads and checks the
+  managed files that templates make (the `# holo-template:` header and the
+  `# holo-answers:` line), `infra.rs` is the infra stack (the fixed stack
   `infra` for the infra templates: where `new` puts them, one per host, and
-  the refusal of `up` outside it), `stacks.rs` is
-  the `holo stack` registry command (`new` creates a stack in `stacks_dir`), `scaffold.rs` is `holo docker new`, with its built-in templates (`dockflare`, `caddy` and `autoheal`) in `templates/`,
-  `managed.rs` reads and checks the managed files that
-  templates make (the `# holo-template:` header and the `# holo-answers:`
-  line), `upgrade.rs` is the template step of `holo update`, with
-  `upgrade_repo.rs` for files from repositories,
-  `community.rs` creates and configures services from the templates of the
-  repositories in `template_repos`, `repos.rs` finds and reads their release
-  archives, `questions.rs` checks `template.toml` and collects the answers,
-  `render.rs` fills in the `[[ ]]` and `[% %]` of a template,
-  `template_check.rs` reads a rendered file with Compose for its service names
-  and the access it asks for, `template_folder.rs` is
+  the refusal of `up` outside it), `repos.rs` finds and reads release archives
+  of template repositories, `questions/` (`schema.rs` and `prompt.rs`) checks
+  `template.toml` and collects answers, `render.rs` fills in `[[ ]]` and
+  `[% %]` and enforces rendered `include` and controller-label guards,
+  `template_check.rs` reads a rendered file with Compose for its service
+  names, labels and the access it asks for, `template_folder.rs` is
   `holo docker templates check` and `holo docker templates render` (which
   records the reserved local sentinel `holo.local/templates`, rejected by
-  `Repos::listed` and `Repos::read`),
-  `stack.rs` opens a stack and finds its services, `compose.rs` writes `.compose.auto.yml`, `mounts.rs` creates
-  bind-mount paths, `project.rs` refuses a Compose project whose containers
-  come from another folder, `images.rs` removes the images that `up` replaced,
-  `ghcr.rs` handles GHCR login, `cleanup.rs` removes the link networks and
-  the networks of unregistered stacks that no container uses, at the end of
-  `up` and `down`, `labels.rs` writes `.compose.auto.labels.yml`
-  with the `holo.*` and autoheal labels, `networks.rs` derives per-stack
-  default, ingress, and link network names, checks distinct prefixes and
-  collisions, and writes `.compose.auto.networks.yml` for `holo.networks`,
-  `ingress.rs` plans tunnel routes (Dockflare
-  labels) and direct routes (`holo.caddy` and `caddy_ingress_network` labels),
-  and writes `.compose.auto.ingress.yml` (never for the containers labelled
-  `holo.ingress.controller: tunnel` or `direct`, which `controllers.rs` attaches
-  with `docker network connect`), `controllers.rs` discovers ingress controller
-  networks, attaches/detaches controller containers, and checks for running
-  controllers, `dotenv.rs` reads a stack's `.env`, `socket.rs` detects the
-  Docker socket's GID (`HOLO_DOCKER_GID`), `deploy.rs`
-  runs the `up`/`down`/`config` steps, `lock.rs` takes the exclusive
-  per-stack advisory lock (`locks/stack-<name>.lock` under the config
-  directory) during those three commands, `interrupt.rs` handles signals
-  for those three CLI commands and stops their child process groups,
-  `git.rs` offers to commit and push repository changes after a successful
-  `up` or `down`,
-  `checkout.rs` warns when `new`, `configure`, `override`, `config`, `up` or `down`
-  runs in another work tree of a registered stack's repository,
-  `files.rs` writes generated files
-  atomically through `holo-sys` and re-exports `holo-sys`'s directory-relative
-  file operations (`Dir`, `Entry`, `Version`), `ops.rs` is `holo docker ps`,
-  `logs`, `restart` and `exec`, `overrides.rs` is
-  `holo docker override`, `local_yaml.rs` edits the `labels` and
-  `environment` of a `compose.local.yml` line by line, `dns.rs` creates and deletes the DNS records
-  of direct routes during `up` and `down`, `dns_plan.rs` holds its pure
-  decisions (marker, what to create, what to delete, the warnings), and
-  `exec.rs` runs `docker` and shows its output indented under the step.
-  `view.rs` resolves Compose quietly for backups and exposes only backup
-  labels and mounts from the resolved configuration. `overview.rs` reads
-  stack and service files and joins them to one host-wide `docker ps`
-  query for the terminal UI.
+  `Repos::listed` and `Repos::read`), `community.rs` creates and configures
+  services from the templates of the repositories in `template_repos`, and
+  `upgrade.rs` with `upgrade_repo.rs` is the template step of `holo update`.
+- `crates/holo-docker`: `holo docker` and `holo stack` CLI and deployment
+  orchestration, built on `holo-docker-core` and `holo-templates`. `stacks.rs`
+  is the `holo stack` registry CLI (`new` creates a stack in `stacks_dir`),
+  `mounts.rs` creates bind-mount paths, `project.rs` refuses a Compose project
+  whose containers come from another folder, `images.rs` removes the images
+  that `up` replaced, `ghcr.rs` handles GHCR login, `cleanup.rs` removes the
+  link networks and the networks of unregistered stacks that no container
+  uses at the end of `up` and `down`, `conventions.rs` checks service layout
+  conventions, `labels.rs` writes `.compose.auto.labels.yml` with the `holo.*`
+  and autoheal labels, `networks.rs` derives per-stack default, ingress, and
+  link network names, checks distinct prefixes and collisions, and writes
+  `.compose.auto.networks.yml` for `holo.networks`, `ingress.rs` plans tunnel
+  routes (Dockflare labels) and direct routes (`holo.caddy` and
+  `caddy_ingress_network` labels) and writes `.compose.auto.ingress.yml`
+  (never for containers labelled `holo.ingress.controller: tunnel` or
+  `direct`, which `controllers.rs` attaches with `docker network connect`),
+  `controllers.rs` discovers ingress controller networks, attaches/detaches
+  controller containers, and checks for running controllers, `deploy/`
+  (`mod.rs`, `stage.rs`, `prepare.rs`, `checks.rs`) runs the `up`/`down`/`config`
+  steps, `git.rs` offers to commit and push repository changes after a
+  successful `up` or `down`, `checkout.rs` warns when `new`, `configure`,
+  `override`, `config`, `up` or `down` runs in another work tree of a
+  registered stack's repository, `ops.rs` is `holo docker ps`, `logs`,
+  `restart` and `exec`, `overrides/` (`mod.rs`, `editor.rs`) is
+  `holo docker override`, `local_yaml/` (`mod.rs`, `scan.rs`, `scalar.rs`,
+  `edit.rs`) edits the `labels` and `environment` of a `compose.local.yml`
+  line by line, `dns.rs` creates and deletes the DNS records of direct routes
+  during `up` and `down`, `dns_plan.rs` holds its pure decisions (marker, what
+  to create, what to delete, the warnings), and `overview.rs` reads stack and
+  service files and joins them to one host-wide `docker ps` query for the
+  terminal UI.
 - `crates/holo-backup`: `holo backup`, `holo restore` and the hidden
-  `__helper` entry point. `apps.rs` selects registered apps and reports
+  `__helper` entry point (depends on `holo-docker-core` rather than
+  `holo-docker`). `apps.rs` selects registered apps and reports
   uncovered mounts. `rules.rs` combines backup files, Compose labels and
-  command-line exclusions. `run.rs` plans or writes one backup.
+  command-line exclusions. `run/` (`mod.rs`, `archive_run.rs` and
+  `retention_run.rs`) plans or writes one backup and applies retention.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
   `stops.rs` plans the order of container stops and starts and writes
   the recovery journal. `signals.rs` tracks helpers and rclone process
@@ -106,31 +119,37 @@ Cargo workspace; run commands from the repository root.
   `topics/` holds the overview and each topic as Markdown, built into the
   binary. A test in `crates/holo/src/main.rs` parses every `holo …` command
   in them and in the guidance block. Update a topic in the same branch as
-  the behaviour it describes. `guidance.rs` writes holo's guidance for coding
-  agents (the versioned block of `guidance.md` in `AGENTS.md`, and the import
-  lines in `CLAUDE.md` and `GEMINI.md`) for `holo agent init`, offers it once
-  after `up` or `down`, and refreshes it for `holo update`.
+  the behaviour it describes. `guidance/` (`mod.rs`, `block.rs` and
+  `record.rs`) writes holo's guidance for coding agents (the versioned block
+  of `guidance.md` in `AGENTS.md`, and the import lines in `CLAUDE.md` and
+  `GEMINI.md`) for `holo agent init`, offers it once after `up` or `down`,
+  and refreshes it for `holo update`.
 - `crates/holo-sys`: shared OS-level primitives with no dependencies on
   holo's domain crates: `fs.rs` (unique symlink-safe atomic writes, `parent_dir`,
   `sync_dir`, `shell_path`), `dir.rs` (directory-relative fd operations keeping
-  owner, mode and ACL), `lock.rs` (symlink-safe `0600` advisory locks),
-  `process.rs` (PID-reserving `waitid(NOWAIT)` and process-group signalling),
-  and `signals.rs` (once-only conditional default signal registration).
+  owner, mode and ACL), `lock.rs` (`FileLock` RAII symlink-safe `0600` advisory
+  locks with exclusive, waiting and shared modes),
+  `process.rs` (PID-reserving `waitid(NOWAIT)`, process-group signalling,
+  `exit_code`, and `CancelHandle` for background probes),
+  `signals.rs` (unignored signal filtering and once-only conditional
+  default signal registration), and `xdg.rs` (XDG Base Directory path
+  resolution for config, data and state homes).
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
   the periodic detail lines when stderr goes to a log.
 - `crates/holo-http`: shared HTTP pieces: the transport check, the
-  `Secret` type that never prints, and the debug-only test origins.
+  `Secret` type that never prints, and `api_origin` for debug-only test origins.
 - `crates/holo-cloudflare`: the Cloudflare API client for the DNS records
   of direct routes. `token.rs` reads `CLOUDFLARE_API_TOKEN` and lists the
   permissions, `client.rs` sends requests and reads every page of a list,
   `zones.rs` finds the zone, and `dns.rs` lists,
   reads, creates and deletes DNS records.
 - `crates/holo-release`: reads GitHub releases, follows redirects, parses
-  versions and checks asset checksums, for `holo-update` and for the template
-  repositories of `holo-docker`.
-- `crates/holo-update`: `holo update` and `holo plugin`. `release.rs`
+  versions and checks asset checksums (`download_verified`), for `holo-update`
+  and for the template repositories of `holo-templates`.
+- `crates/holo-update`: `holo update` and `holo plugin` (depends on
+  `holo-templates` rather than `holo-docker`). `release.rs`
   extracts the binary from its archive, `install.rs` writes
   files atomically, `plugins.rs` reads the managed plugins directory
   (`$XDG_DATA_HOME/holo/plugins/<name>/`, a binary and `release.toml`),
@@ -146,9 +165,11 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
   `refresh.rs` reloads configuration and reads the stacks, local backup runs
   and schedule in the background. `backups.rs` keeps the backup rows and
-  lists the remote on request. `state.rs` handles keys and selection.
+  lists the remote on request. `app.rs`, `input.rs` and `shortcuts.rs` manage
+  state, keys, mouse events and selection.
   `palette.rs` reads the CLI tree, and `form.rs` turns field values into
-  arguments. `screen.rs` draws the panes, `dialogs.rs` draws the overlays,
+  arguments. `screen.rs`, `services_view.rs` and `backups_view.rs` draw the
+  panes, `dialogs.rs` draws the overlays,
   and `theme.rs` holds the styles. `action.rs` chooses where commands run
   and when they need confirmation. `runner.rs` captures pane output,
   `output.rs` cleans and keeps the last 2,000 lines, and `terminal.rs`
@@ -226,7 +247,7 @@ syntax. Published templates and the files they made must keep working. A
 template can only change the text of one Compose file. It never runs code.
 
 `holo update` rewrites managed template files on every host. Any change to a
-file in `crates/holo-docker/src/templates/` must raise that template's
+file in `crates/holo-templates/src/templates/` must raise that template's
 `Template::version` and update the hash pinned in
 `template_versions_match_their_text`, or existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
@@ -356,7 +377,9 @@ needs no Docker:
   `/dev/full` and exercise disk-full cleanup. `HOLO_TEST_FREE_SPACE` reports
   a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time
   between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
-  enables parallel archives on hosts with fewer than four CPUs. The `holo-tui`
+  enables parallel archives on hosts with fewer than four CPUs.
+  `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
+  `holo system doctor`. The `holo-tui`
   tests use the `ratatui` test backend and shell scripts. They need no terminal
   or Docker.
 - `mise run deny`: `cargo deny check`.

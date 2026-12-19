@@ -16,6 +16,7 @@ use crate::retention::RemotePlan;
 use crate::{Interrupted, Skipped};
 
 const API: &str = "https://api.pushover.net";
+const API_VAR: &str = "HOLO_PUSHOVER_API";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The longest message body Pushover takes, in characters.
 const BODY_LIMIT: usize = 1024;
@@ -56,9 +57,10 @@ impl Notifier {
     }
 
     fn new(config: &Config, app: Secret, user: Secret) -> Result<Self> {
-        let origin = test_origin()?;
-        let http = agent(origin.is_some())?;
-        let endpoint = format!("{}/1/messages.json", origin.as_deref().unwrap_or(API));
+        let (origin, is_test) =
+            holo_http::api_origin(API, API_VAR, |name| std::env::var(name).ok())?;
+        let http = agent(is_test)?;
+        let endpoint = format!("{origin}/1/messages.json");
         let host = manifest::host_name(config).unwrap_or_else(|_| "unknown host".to_owned());
         Ok(Self {
             http,
@@ -163,14 +165,6 @@ fn mask_response_text(text: &str, secrets: &[&str]) -> String {
         hidden_until = hidden_until.max(start + length);
     }
     masked.replace(char::is_control, " ")
-}
-
-fn test_origin() -> Result<Option<String>> {
-    #[cfg(debug_assertions)]
-    if let Some(origin) = std::env::var_os("HOLO_PUSHOVER_API") {
-        return holo_http::test_origin("HOLO_PUSHOVER_API", &origin.to_string_lossy()).map(Some);
-    }
-    Ok(None)
 }
 
 fn cut(text: &str, limit: usize) -> String {

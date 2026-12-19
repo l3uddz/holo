@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
-use holo_docker::view::{self, ComposeService};
+use holo_docker_core::view::{self, ComposeService};
 use holo_log::note;
 use tracing::warn;
 
@@ -326,7 +326,7 @@ fn runtime_folder(data: &Path, name: &std::ffi::OsStr) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use holo_docker::view::Bind;
+    use holo_docker_core::view::Bind;
 
     #[test]
     fn app_folders_must_not_overlap_a_registered_stack() {

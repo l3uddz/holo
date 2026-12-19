@@ -190,6 +190,10 @@ impl Key {
     /// Returns an error describing why the value is invalid.
     pub fn validate(self, value: &str) -> Result<()> {
         let name = self.name();
+        ensure!(
+            !value.contains('\0'),
+            "{name} cannot contain a NUL character"
+        );
         if !matches!(
             self,
             Self::BackupKeepLocal
@@ -563,6 +567,11 @@ mod tests {
             (Key::AutohealLabel, "-autoheal"),
             (Key::AutohealLabel, "holo.stack"),
             (Key::AutohealLabel, "holo.managed"),
+            (Key::DataDir, "/opt/app\0x"),
+            (Key::Timezone, "UTC\0"),
+            (Key::User, "alice\0"),
+            (Key::DockflarePublicGroup, "group\0"),
+            (Key::BackupNotify, "pushover\0"),
         ];
         for (key, value) in invalid {
             assert!(key.validate(value).is_err(), "{key:?}={value}");

@@ -29,7 +29,7 @@ use crate::networks;
 use crate::stack::{Stack, is_dns_label};
 
 /// Generated override file; keep it out of version control.
-pub(crate) const FILE: &str = ".compose.auto.ingress.yml";
+pub(crate) use crate::compose::INGRESS_FILE as FILE;
 
 /// Label that asks for a route: `public`, `private`, `direct` or `none`.
 const INTENT: &str = "holo.ingress";
@@ -99,6 +99,14 @@ impl Net {
     fn from_controller(value: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|net| net.as_str() == value)
     }
+
+    /// The network used by routes of `kind`.
+    pub(crate) const fn for_kind(kind: Kind) -> Self {
+        match kind {
+            Kind::Public | Kind::Private => Self::Tunnel,
+            Kind::Direct => Self::Direct,
+        }
+    }
 }
 
 /// Host preferences and stack facts that routes depend on.
@@ -125,38 +133,14 @@ impl Settings<'_> {
     }
 }
 
-/// Who can reach a route, and how.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Kind {
-    Public,
-    Private,
-    Direct,
-}
+pub(crate) use crate::ingress_kind::Kind;
 
-impl Kind {
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Public => "public",
-            Self::Private => "private",
-            Self::Direct => "direct",
-        }
-    }
-
-    /// The network its routes use.
-    pub(crate) fn net(self) -> Net {
-        match self {
-            Self::Public | Self::Private => Net::Tunnel,
-            Self::Direct => Net::Direct,
-        }
-    }
-
-    /// Whether `key` is one of the service's own route labels of this kind,
-    /// which make holo write none of its own.
-    fn is_own_label(self, key: &str) -> bool {
-        match self.net() {
-            Net::Tunnel => key.starts_with(DOCKFLARE),
-            Net::Direct => is_caddy_label(key),
-        }
+/// Whether `key` is one of the service's own route labels of `kind`, which
+/// make holo write none of its own.
+fn is_own_label(kind: Kind, key: &str) -> bool {
+    match Net::for_kind(kind) {
+        Net::Tunnel => key.starts_with(DOCKFLARE),
+        Net::Direct => is_caddy_label(key),
     }
 }
 
@@ -191,20 +175,53 @@ pub(crate) struct Route {
     upstreams: bool,
 }
 
-/// What holo adds to one service: networks, extra labels (such as
-/// `caddy_ingress_network` for a service with own `holo.caddy*` labels),
-/// and a route unless the service sets its own route labels.
+/// Labels holo adds to one wired service: either none, extra labels (such as
+/// `caddy_ingress_network` for a service with own `holo.caddy*` labels), or a
+/// planned route.
+#[derive(Debug, PartialEq, Eq)]
+enum WiringLabels {
+    None,
+    Extra(Vec<(&'static str, String)>),
+    Route(Route),
+}
+
+impl WiringLabels {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Extra(labels) => labels.is_empty(),
+            Self::Route(_) => false,
+        }
+    }
+
+    fn route(&self) -> Option<&Route> {
+        match self {
+            Self::Route(route) => Some(route),
+            Self::None | Self::Extra(_) => None,
+        }
+    }
+
+    fn as_slice(&self) -> &[(&'static str, String)] {
+        match self {
+            Self::None => &[],
+            Self::Extra(labels) => labels,
+            Self::Route(route) => &route.labels,
+        }
+    }
+}
+
+/// What holo adds to one service: networks and labels (extra labels or a
+/// planned route).
 #[derive(Debug, PartialEq, Eq)]
 struct Wiring {
     service: String,
     networks: Vec<String>,
-    extra_labels: Vec<(&'static str, String)>,
-    route: Option<Route>,
+    labels: WiringLabels,
 }
 
 impl Wiring {
     fn is_empty(&self) -> bool {
-        self.networks.is_empty() && self.extra_labels.is_empty() && self.route.is_none()
+        self.networks.is_empty() && self.labels.is_empty()
     }
 }
 
@@ -254,12 +271,12 @@ impl Plan {
     pub(crate) fn routes(&self) -> impl Iterator<Item = &Route> {
         self.wirings
             .iter()
-            .filter_map(|wiring| wiring.route.as_ref())
+            .filter_map(|wiring| wiring.labels.route())
     }
 
     /// Whether the plan wires a route on `net`.
     pub(crate) fn routes_on(&self, net: Net) -> bool {
-        self.routes().any(|route| route.kind.net() == net)
+        self.routes().any(|route| Net::for_kind(route.kind) == net)
     }
 }
 
@@ -439,7 +456,7 @@ fn declare_own_networks(plan: &mut Plan, settings: &Settings<'_>) {
 fn upstream_warning(wiring: &Wiring, service: &Value, settings: &Settings<'_>) -> Option<String> {
     // Only `{{upstreams}}` reads the label; a host-mode route names its
     // address itself.
-    let upstreams = wiring.route.as_ref().is_some_and(|route| route.upstreams);
+    let upstreams = wiring.labels.route().is_some_and(|route| route.upstreams);
     let labels = service.get("labels").and_then(Value::as_object);
     let other = label(labels, CADDY_INGRESS_NETWORK)
         .is_some_and(|network| network != settings.direct_network);
@@ -461,22 +478,25 @@ fn plan_service(
     let labels = service.get("labels").and_then(Value::as_object);
     let kind = kind(name, labels)?;
     let host_mode = host_mode(name, service)?;
-    let own_net = (!host_mode).then_some(kind.net());
+    let own_net = (!host_mode).then_some(Net::for_kind(kind));
     let networks = own_net.map_or_else(Vec::new, |net| service_networks(service, net));
     let stamp_caddy_net =
         kind == Kind::Direct && !host_mode && label(labels, CADDY_INGRESS_NETWORK).is_none();
 
-    if labels.is_some_and(|labels| labels.keys().any(|key| kind.is_own_label(key))) {
-        let extra_labels = stamp_caddy_net
-            .then(|| (CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()))
-            .into_iter()
-            .collect();
+    if labels.is_some_and(|labels| labels.keys().any(|key| is_own_label(kind, key))) {
+        let labels = if stamp_caddy_net {
+            WiringLabels::Extra(vec![(
+                CADDY_INGRESS_NETWORK,
+                settings.direct_network.to_owned(),
+            )])
+        } else {
+            WiringLabels::None
+        };
         return Ok((
             Wiring {
                 service: name.to_owned(),
                 networks,
-                extra_labels,
-                route: None,
+                labels,
             },
             own_net,
         ));
@@ -504,8 +524,7 @@ fn plan_service(
     let wiring = Wiring {
         service: name.to_owned(),
         networks,
-        extra_labels: Vec::new(),
-        route: Some(Route {
+        labels: WiringLabels::Route(Route {
             service: name.to_owned(),
             kind,
             hostname,
@@ -541,7 +560,8 @@ impl RouteTarget<'_> {
         };
         let mut labels = match self.kind {
             Kind::Public | Kind::Private => {
-                let target = lan_ip.unwrap_or_else(|| tunnel_target(self.name, self.service));
+                let target =
+                    lan_ip.map_or_else(|| tunnel_target(self.name, self.service), str::to_owned);
                 let group = if self.kind == Kind::Public {
                     settings.public_group
                 } else {
@@ -552,7 +572,7 @@ impl RouteTarget<'_> {
                     ("dockflare.hostname", self.hostname.to_owned()),
                     (
                         "dockflare.service",
-                        format!("http://{}", socket(target, self.port)),
+                        format!("http://{}", socket(&target, self.port)),
                     ),
                     ("dockflare.access.groups", group.to_owned()),
                 ]
@@ -644,13 +664,14 @@ fn port(name: &str, labels: Option<&Map<String, Value>>) -> Result<u16, Skip> {
 }
 
 /// The address cloudflared uses on the tunnel network: the service's own
-/// hostname, else its Compose service name.
-fn tunnel_target<'a>(name: &'a str, service: &'a Value) -> &'a str {
+/// hostname (unescaped from `docker compose config`'s `$$` doubling), else
+/// its Compose service name.
+fn tunnel_target(name: &str, service: &Value) -> String {
     service
         .get("hostname")
         .and_then(Value::as_str)
         .filter(|hostname| !hostname.is_empty())
-        .unwrap_or(name)
+        .map_or_else(|| name.to_owned(), crate::compose::unescape)
 }
 
 /// Renders the ingress file. Every name and value is quoted, with `$`
@@ -684,12 +705,7 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
             let _ = writeln!(out, "      {network}: {{}}");
         }
     }
-    let labels = wiring
-        .route
-        .as_ref()
-        .map_or(wiring.extra_labels.as_slice(), |route| {
-            route.labels.as_slice()
-        });
+    let labels = wiring.labels.as_slice();
     if !labels.is_empty() {
         out.push_str("    labels:\n");
         for (key, value) in labels {
@@ -1015,6 +1031,18 @@ mod tests {
         assert!(out.contains("name: \"tun$$net_apps\""));
         assert!(out.contains("dockflare.service: \"http://web$$x:80\""));
         assert_eq!(out, fx.render(&services));
+
+        // Compose doubles literal `$` as `$$` in resolved config; unescaping prevents `$$$$`.
+        let escaped = json!({"web": {
+            "labels": {"holo.ingress": "public", "holo.port": "80"},
+            "hostname": "web$$x", "networks": {"default": null}
+        }});
+        let out = fx.render(&escaped);
+        assert!(
+            out.contains("dockflare.service: \"http://web$$x:80\""),
+            "{out}"
+        );
+        assert!(!out.contains("$$$$"), "{out}");
     }
 
     #[test]

@@ -1,31 +1,36 @@
 //! The interactive terminal screen for `holo tui`.
 
 mod action;
+mod app;
 mod backups;
+mod backups_view;
 mod dialogs;
 mod form;
+mod input;
 mod menu;
 mod output;
 mod palette;
 mod refresh;
 mod runner;
 mod screen;
-mod state;
+mod services_view;
+mod shortcuts;
 mod terminal;
 mod theme;
 
 use std::io::{self, IsTerminal as _};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::Event;
 use tracing::subscriber::{NoSubscriber, set_default};
 
+use crate::app::{App, Effect};
 use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
-use crate::state::{App, Effect};
-use crate::terminal::{Screen, SessionSignals};
+use crate::terminal::{BinaryId, Screen, SessionSignals};
 use crate::theme::Theme;
 
 /// Reports CLI entries, fields, or policy tables that the TUI cannot use.
@@ -48,20 +53,24 @@ pub fn run(command: clap::Command) -> Result<()> {
         "holo tui requires a terminal on stdin and stdout"
     );
     let program = std::env::current_exe().context("failed to find the holo executable")?;
+    let started_binary = BinaryId::current_exe();
     let _quiet = set_default(NoSubscriber::default());
-    let mut signals = terminal::register_signals()?;
+    let signals = terminal::register_signals()?;
     let catalog = palette::Catalog::new(&command);
     drop(command);
-    terminal::with_screen(|terminal| interact(terminal, &program, catalog, &mut signals))
+    terminal::with_screen(|terminal| {
+        interact(terminal, &program, started_binary, catalog, &signals)
+    })
 }
 
 fn interact(
     terminal: &mut Screen,
     program: &Path,
+    started_binary: Option<BinaryId>,
     catalog: palette::Catalog,
-    signals: &mut SessionSignals,
+    signals: &SessionSignals,
 ) -> Result<()> {
-    let refresh = Refresh::start()?;
+    let mut refresh = Refresh::start()?;
     let theme = Theme::terminal();
     let mut app = App {
         catalog,
@@ -69,27 +78,37 @@ fn interact(
     };
     let mut runner = None;
     loop {
-        for view in refresh.views.try_iter() {
+        for view in refresh.drain() {
             app.apply_refresh(view);
         }
         app.poll_remote();
-        poll_runner(&mut runner, &mut app, &refresh)?;
+        let more_pending = poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
             .context("failed to draw the terminal screen")?;
-        match next_effect(&mut app, signals)? {
+        let wait = if more_pending {
+            Duration::from_millis(1)
+        } else {
+            terminal::EVENT_WAIT
+        };
+        match next_effect(&mut app, signals, wait)? {
             Effect::Quit => return Ok(()),
             Effect::Refresh => refresh.request(),
             Effect::BackupsToggled => refresh.set_backups(app.show_backups),
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
-                terminal::handoff(terminal, program, &action, signals)?;
+                refresh.pause();
+                terminal::handoff(terminal, program, started_binary, &action, signals, || {
+                    refresh.stop();
+                    app.backups.stop();
+                })?;
+                refresh.resume();
                 refresh_after_command(&mut app, &refresh);
             }
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
                     app.hint = Some(match runner.interrupt() {
-                        Ok(()) => "Interrupt sent. Press Ctrl-C again to stop it at once.".into(),
+                        Ok(hint) => hint.into(),
                         Err(error) => format!("{error:#}"),
                     });
                 }
@@ -118,17 +137,19 @@ fn start_runner(
     }
 }
 
-fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) -> Result<()> {
+fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) -> Result<bool> {
     let Some(active) = runner else {
-        return Ok(());
+        return Ok(false);
     };
-    if let Some(outcome) = active.poll(|line| app.output.push(&line))? {
+    let polled = active.poll(|line| app.output.push(&line))?;
+    if let Some(outcome) = polled.outcome {
         app.output.status = Some(Status::Finished(outcome));
         app.hint = None;
         *runner = None;
         refresh_after_command(app, refresh);
+        return Ok(false);
     }
-    Ok(())
+    Ok(polled.more_pending)
 }
 
 fn refresh_after_command(app: &mut App, refresh: &Refresh) {
@@ -136,10 +157,10 @@ fn refresh_after_command(app: &mut App, refresh: &Refresh) {
     app.backups.after_command(app.show_backups);
 }
 
-fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {
-    match terminal::next_event(signals, terminal::EVENT_WAIT)? {
-        Some(Event::Key(key)) => Ok(state::key(app, key)),
-        Some(Event::Mouse(mouse)) => Ok(state::mouse(app, mouse)),
+fn next_effect(app: &mut App, signals: &SessionSignals, wait: Duration) -> Result<Effect> {
+    match terminal::next_event(signals, wait)? {
+        Some(Event::Key(key)) => Ok(input::key(app, key)),
+        Some(Event::Mouse(mouse)) => Ok(input::mouse(app, mouse)),
         _ => Ok(Effect::None),
     }
 }

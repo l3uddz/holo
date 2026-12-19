@@ -31,7 +31,8 @@ The stacks view has a header, three panes, and a footer:
   `holo docker ls`. Next to each stack is its number of running and total
   containers, such as `2/3`, or `–` when it has none. A disabled stack is
   dim and shows `disabled`. A stack whose folder is gone shows `missing`,
-  and one that holo cannot read shows `unreadable`.
+  and one that holo cannot read (including an empty folder with no
+  `.holo-stack` marker, no `compose.yml`, and no services) shows `unreadable`.
 - The services pane shows the name and folder of the stack in its title,
   and one row for each service in name order. The columns are:
   - SERVICE: the name.
@@ -283,15 +284,18 @@ then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. For
 go back to the screen. holo ignores the keys that you pressed while the
 command ran.
 
-If the terminal disconnects or holo receives SIGTERM while it controls
-the screen or waits for Enter, holo exits with an error. It stops any
-command in the Output pane and restores the terminal if it can. The error
-is `terminal session ended` when the terminal disconnects, and
-`received SIGTERM` when the terminal is still open.
+If the terminal disconnects or holo receives SIGTERM, SIGINT, or SIGQUIT
+while it controls the screen or waits for Enter, holo exits with an error.
+It stops any command in the Output pane, stops any running background
+refresh or backup probe, and restores the terminal if it can. The error is
+`terminal session ended` when the terminal disconnects, and names the signal
+(such as `received SIGTERM` or `received SIGINT`) when the terminal is still
+open.
 
-When `holo update` without `--check` ends with `✓ done`, Enter starts
-`holo tui` again from the same path. If holo updated itself, this starts
-the new holo with its own command list.
+When `holo update` without `--check` ends with `✓ done`, or replaces the
+`holo` binary on disk even if a later plugin or template step fails, Enter
+stops background probes and starts `holo tui` again from the same path. If
+holo updated itself, this starts the new holo with its own command list.
 
 ## Commands that ask first
 
@@ -346,8 +350,11 @@ shows the resolved Compose configuration.
   `An action is running. Press Ctrl-C to interrupt.`, a command still runs
   in the Output pane. From the main screen, press Ctrl-C to interrupt it.
 - If a command does not stop after Ctrl-C, press Ctrl-C again from the
-  main screen. holo then stops the command and the programs that it
-  started at once. During a restart, this also stops the Docker client.
+  main screen. For `holo docker up`, `down`, `config`, or `restart`, the
+  second Ctrl-C asks the command to stop its Docker process group at once,
+  and a third Ctrl-C force-kills it if it still does not exit. For other
+  commands, the second Ctrl-C force-kills the command and the programs that
+  it started at once. During a restart, this also stops the Docker client.
   Docker can still finish a restart it has already accepted.
 - If `holo docker config` fails, the Output pane shows the Compose error
   under the step. See [Check a stack](deploy.md#check-a-stack).

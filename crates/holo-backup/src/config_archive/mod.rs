@@ -14,6 +14,6 @@ pub(super) fn keep_stack_entry(entry: &ignore::DirEntry) -> bool {
         return true;
     }
     let name = entry.file_name();
-    !(holo_docker::is_generated_compose_file(name)
-        || holo_docker::is_legacy_generated_compose_file(name))
+    !(holo_docker_core::is_generated_compose_file(name)
+        || holo_docker_core::is_legacy_generated_compose_file(name))
 }

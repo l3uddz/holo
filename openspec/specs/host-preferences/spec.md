@@ -8,7 +8,7 @@ Define the host preferences that `holo config` stores and that holo exports as `
 
 ### Requirement: Config file location
 
-holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml`, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When the file is a link to a missing target, holo SHALL fail when it loads preferences. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
+holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml` when `XDG_CONFIG_HOME` is set and absolute, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When the file is a link to a missing target, holo SHALL fail when it loads preferences. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
 
 #### Scenario: Config file links to a missing target
 
@@ -27,6 +27,12 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 - **GIVEN** `HOLO_CONFIG=holo.toml`
 - **WHEN** the user runs `holo config set hostname server-1`
 - **THEN** holo saves the file as `holo.toml` in the current directory
+
+#### Scenario: Relative XDG_CONFIG_HOME is ignored
+
+- **GIVEN** `HOLO_CONFIG` is unset, `XDG_CONFIG_HOME` is `relative/config`, and `HOME` is `/home/alice`
+- **WHEN** the user runs `holo config path`
+- **THEN** stdout is `/home/alice/.config/holo/config.toml`
 
 ### Requirement: Supported keys
 
@@ -50,7 +56,7 @@ holo SHALL support only the keys `data_dir`, `stacks_dir`, `backup_dir`, `backup
 
 ### Requirement: Value validation
 
-Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`, and `backup_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses.
+Every value SHALL be non-empty and free of whitespace and NUL characters. `data_dir`, `stacks_dir`, and `backup_dir` SHALL each be an absolute path that is not `/` and has no `..` part. `docker_network`, `tunnel_network`, and `direct_network` SHALL start with a letter or digit, then use only letters, digits, `_`, `.`, and `-`. `public_ip` and `lan_ip` SHALL be IPv4 or IPv6 addresses.
 
 #### Scenario: Invalid value
 
@@ -62,6 +68,12 @@ Every value SHALL be non-empty and free of whitespace. `data_dir`, `stacks_dir`,
 - **GIVEN** the file holds `data_dir = "relative"`
 - **WHEN** holo loads the file
 - **THEN** it fails with an error that `data_dir` must be an absolute path
+
+#### Scenario: Value containing a NUL byte
+
+- **GIVEN** `config.toml` holds a preference value containing a NUL character (`\0`)
+- **WHEN** holo loads the configuration or validates the value
+- **THEN** holo rejects the value before exporting environment variables or running commands
 
 #### Scenario: Invalid tunnel network
 

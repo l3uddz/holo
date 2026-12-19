@@ -17,6 +17,13 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const DEPLOYMENT_EXIT_WAIT: Duration = Duration::from_millis(800);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptStage {
+    None,
+    Soft,
+    Hard,
+}
+
 pub(crate) struct Runner {
     child: Child,
     output: BufReader<PipeReader>,
@@ -24,7 +31,7 @@ pub(crate) struct Runner {
     exited: Option<ExitStatus>,
     /// The pane has finished reading the output pipe.
     drained: bool,
-    interrupted: bool,
+    stage: InterruptStage,
     /// Deployments and restarts stop their own Docker process groups.
     docker_deployment: bool,
 }
@@ -76,6 +83,15 @@ pub(crate) enum Outcome {
     Interrupted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Poll {
+    pub(crate) outcome: Option<Outcome>,
+    /// True when the batch limit was reached without hitting EOF or `WouldBlock`,
+    /// so the caller should poll again right away rather than waiting a full
+    /// idle tick.
+    pub(crate) more_pending: bool,
+}
+
 impl Runner {
     pub(crate) fn start(program: &Path, args: &[String]) -> Result<Self> {
         let (read, write) = io::pipe().context("failed to create a command output pipe")?;
@@ -101,7 +117,7 @@ impl Runner {
             pending: PendingLine::default(),
             exited: None,
             drained: false,
-            interrupted: false,
+            stage: InterruptStage::None,
             docker_deployment: matches!(
                 args,
                 [docker, verb, ..]
@@ -110,19 +126,24 @@ impl Runner {
         })
     }
 
-    pub(crate) fn poll(&mut self, mut line: impl FnMut(String)) -> Result<Option<Outcome>> {
+    pub(crate) fn poll(&mut self, mut line: impl FnMut(String)) -> Result<Poll> {
         if self.docker_deployment {
             self.reap()?;
         }
-        if !self.drained {
+        let more_pending = if self.drained {
+            false
+        } else {
             self.poll_output(&mut line)
-                .context("failed to read the holo command output")?;
-        }
+                .context("failed to read the holo command output")?
+        };
         if self.drained && !self.docker_deployment {
             // Other commands may still need their group signalled until EOF.
             self.reap()?;
         }
-        Ok(self.outcome())
+        Ok(Poll {
+            outcome: self.outcome(),
+            more_pending,
+        })
     }
 
     fn reap(&mut self) -> Result<()> {
@@ -135,13 +156,13 @@ impl Runner {
         Ok(())
     }
 
-    fn poll_output(&mut self, line: &mut impl FnMut(String)) -> io::Result<()> {
+    fn poll_output(&mut self, line: &mut impl FnMut(String)) -> io::Result<bool> {
         for _ in 0..BATCH_SIZE {
             let chunk = match self.output.fill_buf() {
                 Ok(chunk) => chunk,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock && self.exited.is_none() => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // A descendant may still hold the pipe after deployment ends.
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => &[],
@@ -152,7 +173,7 @@ impl Runner {
                 if let Some(text) = self.pending.finish() {
                     line(text);
                 }
-                return Ok(());
+                return Ok(false);
             }
             let consumed = if let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
                 self.pending.append(&chunk[..end]);
@@ -164,31 +185,43 @@ impl Runner {
             };
             self.output.consume(consumed);
         }
-        Ok(())
+        Ok(true)
     }
 
-    /// Sends SIGINT first. Docker deployment commands need a second
-    /// catchable signal so they can kill the Docker group before exiting.
-    pub(crate) fn interrupt(&mut self) -> Result<()> {
+    /// Sends SIGINT first. Docker deployment commands get SIGTERM on the
+    /// second interrupt so they can stop their Docker group cleanly, and
+    /// SIGKILL on a third interrupt if they still ignore SIGTERM. Other
+    /// commands get SIGKILL on the second interrupt.
+    pub(crate) fn interrupt(&mut self) -> Result<&'static str> {
         if self.docker_deployment {
             self.reap()?;
         }
         if self.exited.is_some() {
             // Stop reading if a descendant is still writing after the command exited.
             self.drained = true;
-            return Ok(());
+            return Ok("Interrupt sent.");
         }
-        let signal = match (self.interrupted, self.docker_deployment) {
-            (false, _) => Signal::INT,
-            (true, true) => Signal::TERM,
-            (true, false) => Signal::KILL,
+        let (signal, next, hint) = match (self.stage, self.docker_deployment) {
+            (InterruptStage::None, _) => (
+                Signal::INT,
+                InterruptStage::Soft,
+                "Interrupt sent. Press Ctrl-C again to stop it at once.",
+            ),
+            (InterruptStage::Soft, true) => (
+                Signal::TERM,
+                InterruptStage::Hard,
+                "Stop signal sent. Press Ctrl-C again to force-kill it.",
+            ),
+            (InterruptStage::Soft, false) | (InterruptStage::Hard, _) => {
+                (Signal::KILL, InterruptStage::Hard, "Force-kill sent.")
+            }
         };
         match kill_process_group(Pid::from_child(&self.child), signal) {
-            Ok(()) => self.interrupted = true,
+            Ok(()) => self.stage = next,
             Err(Errno::SRCH) => {}
             Err(err) => return Err(err).context("failed to interrupt the holo command"),
         }
-        Ok(())
+        Ok(hint)
     }
 
     /// Whether the command exits before `limit`, so closing the screen
@@ -207,7 +240,7 @@ impl Runner {
     fn outcome(&self) -> Option<Outcome> {
         let status = self.exited.filter(|_| self.drained)?;
         Some(
-            if self.interrupted || status.signal() == Some(Signal::INT.as_raw()) {
+            if self.stage != InterruptStage::None || status.signal() == Some(Signal::INT.as_raw()) {
                 Outcome::Interrupted
             } else if status.success() {
                 Outcome::Done
@@ -330,9 +363,14 @@ mod tests {
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )
         .unwrap();
-        assert_eq!(runner.poll(|_| {}).unwrap(), None);
+        let first = runner.poll(|_| {}).unwrap();
+        assert_eq!(first.outcome, None);
+        assert!(first.more_pending);
         runner.interrupt().unwrap();
-        assert_eq!(runner.poll(|_| {}).unwrap(), Some(Outcome::Failed(7)));
+        assert_eq!(
+            runner.poll(|_| {}).unwrap().outcome,
+            Some(Outcome::Failed(7))
+        );
     }
 
     #[test]
@@ -363,6 +401,28 @@ mod tests {
         assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
     }
 
+    #[test]
+    fn a_third_interrupt_force_kills_a_deployment_ignoring_sigint_and_sigterm() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "trap '' INT TERM\nsh -c 'echo ready; exec sleep 30'",
+            &[],
+        )
+        .unwrap();
+        runner.docker_deployment = true;
+        wait_for_ready(&mut runner);
+        let first = runner.interrupt().unwrap();
+        assert!(first.contains("Interrupt sent."), "{first}");
+        let second = runner.interrupt().unwrap();
+        assert!(second.contains("force-kill"), "{second}");
+        assert_eq!(runner.poll(|_| {}).unwrap().outcome, None);
+        let third = runner.interrupt().unwrap();
+        assert!(third.contains("Force-kill"), "{third}");
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
+    }
+
     /// Runs `body` through `/bin/sh`, so no test executes a file that a
     /// forked sibling test may still hold open for writing (`ETXTBSY`).
     fn start(tmp: &TempDir, body: &str, args: &[String]) -> Result<Runner> {
@@ -376,7 +436,7 @@ mod tests {
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {
         let start = Instant::now();
         loop {
-            if let Some(outcome) = runner.poll(|line| lines.push(line)).unwrap() {
+            if let Some(outcome) = runner.poll(|line| lines.push(line)).unwrap().outcome {
                 return outcome;
             }
             assert!(start.elapsed() < TIMEOUT, "command did not finish");
@@ -388,7 +448,13 @@ mod tests {
         let start = Instant::now();
         loop {
             let mut ready = false;
-            assert_eq!(runner.poll(|line| ready |= line == "ready").unwrap(), None);
+            assert_eq!(
+                runner
+                    .poll(|line| ready |= line == "ready")
+                    .unwrap()
+                    .outcome,
+                None
+            );
             if ready {
                 return;
             }

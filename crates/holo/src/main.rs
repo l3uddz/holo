@@ -160,34 +160,42 @@ fn backup_interrupted(interrupted: &holo_backup::Interrupted) -> ExitCode {
     ExitCode::from(130)
 }
 
+fn with_config(run: impl FnOnce(Config) -> Result<ExitCode>) -> Result<ExitCode> {
+    run(Config::load()?)
+}
+
 fn run(command: Command, level: LevelFilter) -> Result<ExitCode> {
     let success = |()| ExitCode::SUCCESS;
     match command {
         Command::Helper(args) => holo_backup::run_helper(args),
         Command::Completions { shell } => write_completions(shell).map(success),
-        other => run_with_config(other, Config::load()?, level),
-    }
-}
-
-fn run_with_config(command: Command, config: Config, level: LevelFilter) -> Result<ExitCode> {
-    let success = |()| ExitCode::SUCCESS;
-    match command {
-        Command::Agent(args) => holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")),
-        Command::Backup(args) => holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")),
-        Command::Helper(_) | Command::Completions { .. } => Ok(ExitCode::FAILURE),
-        Command::Config(args) => holo_config::run(&args, config).map(success),
-        Command::Docker(args) => holo_docker::run(&args, config),
-        Command::Env(args) => holo_config::run_env(&args, config).map(success),
-        Command::Plugin(args) => {
+        Command::Agent(args) => {
+            with_config(|config| holo_agent::run(&args, &config, env!("CARGO_PKG_VERSION")))
+        }
+        Command::Backup(args) => {
+            with_config(|config| holo_backup::run_backup(&args, &config, env!("CARGO_PKG_VERSION")))
+        }
+        Command::Config(args) => with_config(|config| holo_config::run(&args, config).map(success)),
+        Command::Docker(args) => with_config(|config| holo_docker::run(&args, config)),
+        Command::Env(args) => {
+            with_config(|config| holo_config::run_env(&args, config).map(success))
+        }
+        Command::Plugin(args) => with_config(|config| {
             holo_update::run_plugin(&args, &config, env!("CARGO_PKG_VERSION"), &builtins())
                 .map(success)
+        }),
+        Command::Restore(args) => with_config(|config| holo_backup::run_restore(&args, &config)),
+        Command::Stack(args) => {
+            with_config(|config| holo_docker::run_stack(&args, config).map(success))
         }
-        Command::Restore(args) => holo_backup::run_restore(&args, &config),
-        Command::Stack(args) => holo_docker::run_stack(&args, config).map(success),
-        Command::System(args) => holo_system::run(&args, &config),
-        Command::Tui => holo_tui::run(command_tree()).map(success),
-        Command::Update(args) => holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")),
-        Command::External(command_line) => plugin::run(&command_line, &config, level),
+        Command::System(args) => with_config(|config| holo_system::run(&args, &config)),
+        Command::Tui => with_config(|_| holo_tui::run(command_tree()).map(success)),
+        Command::Update(args) => {
+            with_config(|config| holo_update::run_update(&args, &config, env!("CARGO_PKG_VERSION")))
+        }
+        Command::External(command_line) => {
+            with_config(|config| plugin::run(&command_line, &config, level))
+        }
     }
 }
 

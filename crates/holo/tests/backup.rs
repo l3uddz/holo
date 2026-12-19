@@ -19,6 +19,12 @@ use tempfile::TempDir;
 
 const DOCKER: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$DOCKER_LOG"
+env_snapshot=$(env | grep -E '^(HOLO_|BACKUP_SECRET=)' | sort)
+if [ "$1" = compose ]; then
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$FAKE_ROOT/docker-compose.env"
+else
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$FAKE_ROOT/docker-plain.env"
+fi
 case "$1" in
   compose)
     if [ "$FAKE_COMPOSE_FAILURE" = 1 ]; then exit 1; fi
@@ -54,6 +60,8 @@ case "$1" in
     if [ "$FAKE_STOP_FAIL" = "$2" ]; then echo 'test stop failure' >&2; exit 1; fi
     ;;
   start)
+    if [ "$FAKE_START_HANG" = "$2" ]; then touch "$FAKE_ROOT/start-hanging"; exec sleep 60; fi
+    if [ "$FAKE_HUP_ON_START" = "$2" ]; then kill -HUP "$PPID"; sleep 0.1; fi
     if [ "$FAKE_TERM_ON_START" = "$2" ]; then kill -TERM "$PPID"; sleep 0.1; fi
     if [ "$FAKE_START_MISSING" = "$2" ]; then
         echo "Error response from daemon: No such container: $2" >&2
@@ -107,6 +115,10 @@ case "$1" in
     exe=$2
     shift 3
     if [ "$FAKE_HANG" = 1 ] || [ "$FAKE_HANG_OP" = "$2" ]; then
+        if [ "$FAKE_STAGE_ON_HANG" = 1 ] && [ "$2" = extract ]; then
+            mkdir -p "$3"
+            printf 'partial' > "$3/partial"
+        fi
         printf '%s\n' "$$" > "$FAKE_ROOT/$name.pid"
         touch "$FAKE_ROOT/ready"
         exec sleep 60
@@ -158,6 +170,9 @@ esac
 const RCLONE: &str = r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_ROOT/rclone.log"
+if [ -n "${FAKE_RCLONE_ENV_LOG-}" ]; then
+    env > "$FAKE_RCLONE_ENV_LOG"
+fi
 [ -z "${TOKEN-}" ]
 operation=$1
 [ "$2" = --log-level ] && [ "$4" = --use-json-log ]
@@ -170,6 +185,13 @@ missing_directory() {
 }
 
 block_if_requested() {
+    if [ "${FAKE_RCLONE_STUBBORN-}" = "$operation" ]; then
+        set +e
+        printf '%s\n' "$$" > "$FAKE_ROOT/rclone.pid"
+        trap 'touch "$FAKE_ROOT/rclone-first-sig"' INT TERM
+        touch "$FAKE_ROOT/rclone-ready"
+        while :; do sleep 0.05; done
+    fi
     if [ "${FAKE_RCLONE_BLOCK-}" = "$operation" ]; then
         trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
         sleep 60 &
@@ -286,6 +308,7 @@ print(json.dumps([
         case "${FAKE_RCLONE_DAMAGE-}" in
             size) truncate -s 1 "$target/holo.tar.zst" ;;
             hash) dd if=/dev/zero of="$target/holo.tar.zst" bs=1 count=1 conv=notrunc status=none ;;
+            host) sed -i 's/^host = "[^"]*"/host = "other"/' "$target/manifest.toml" ;;
         esac
         ;;
     check)
@@ -825,16 +848,25 @@ fn a_backup_leaves_the_generated_files_alone() {
             fs::read_to_string(fx.path("stack/.compose.auto.yml")).unwrap(),
             "# published by up\n"
         );
-        for file in [
-            ".compose.auto.labels.yml",
-            ".compose.auto.next.yml",
-            ".compose.auto.view.yml",
-        ] {
+        for file in [".compose.auto.labels.yml", ".compose.auto.next.yml"] {
             assert!(!fx.path("stack").join(file).exists(), "{dry_run}: {file}");
         }
+        let leftover_views: Vec<_> = fs::read_dir(fx.path("stack"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".compose.auto.view.")
+            })
+            .collect();
+        assert!(leftover_views.is_empty(), "{dry_run}: {leftover_views:?}");
         assert!(
-            fx.log()
-                .contains("compose -f .compose.auto.view.yml --profile * config --format json\n"),
+            fx.log().lines().any(|line| {
+                line.starts_with("compose -f .compose.auto.view.")
+                    && line.ends_with(".yml --profile * config --format json")
+            }),
             "{dry_run}: {}",
             fx.log()
         );
@@ -1250,10 +1282,23 @@ fn backup_applies_active_profile_labels_when_all_profiles_fail() {
         .assert()
         .success()
         .stderr(predicate::str::contains("could not resolve stack").not());
-    assert!(fx.log().contains(concat!(
-        "compose -f .compose.auto.view.yml --profile * config --format json\n",
-        "compose -f .compose.auto.view.yml config --format json\n",
-    )));
+    let log = fx.log();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(
+        lines.windows(2).any(|pair| {
+            let Some(view) = pair[0]
+                .strip_prefix("compose -f ")
+                .and_then(|rest| rest.strip_suffix(" --profile * config --format json"))
+            else {
+                return false;
+            };
+            view.strip_prefix(".compose.auto.view.")
+                .and_then(|rest| rest.strip_suffix(".yml"))
+                .is_some()
+                && pair[1] == format!("compose -f {view} config --format json")
+        }),
+        "{log}"
+    );
     assert_eq!(
         members(&fx.run().join("apps/alpha.tar.zst")),
         [PathBuf::from("./")]
@@ -4139,6 +4184,49 @@ fn an_interrupt_during_extract_releases_a_blocked_pipe_writer() {
 }
 
 #[test]
+fn interrupted_extract_cleans_up_staging_directory() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "live before interrupted restore");
+    let child = restore(&fx)
+        .arg("alpha")
+        .env("FAKE_HANG_OP", "extract")
+        .env("FAKE_STAGE_ON_HANG", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    child
+        .wait_with_output()
+        .unwrap()
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("restore interrupted"));
+    let leftovers: Vec<_> = fs::read_dir(fx.path("data"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".alpha.restore-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(fx.log().contains("__helper remove "), "{}", fx.log());
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "live before interrupted restore"
+    );
+}
+
+#[test]
 fn restore_of_an_address_accepts_apps_and_refuses_config() {
     let fx = backed_up();
     fx.write("data/alpha/data", "changed after backup");
@@ -5479,6 +5567,27 @@ fn full_disk_keeps_a_partial_run_and_restarts_containers() {
     assert_eq!(path.extension().unwrap(), "partial");
     assert!(!path.join("manifest.toml").exists());
     assert!(!path.join("apps/beta.tar.zst").exists());
+}
+
+#[test]
+fn parallel_full_disk_does_not_record_aborted_siblings_as_app_failures() {
+    let fx = Fixture::new();
+    for app in ["alpha", "beta", "gamma"] {
+        fx.app(app);
+    }
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_PARALLEL_ARCHIVES", "1")
+        .env("HOLO_TEST_ARCHIVE_ENOSPC", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("the backup disk is full"))
+        .stderr(predicate::str::contains("app alpha failed").not())
+        .stderr(predicate::str::contains("app beta failed").not())
+        .stderr(predicate::str::contains("app gamma failed").not());
+    let path = fx.run();
+    assert_eq!(path.extension().unwrap(), "partial");
+    assert!(!path.join("manifest.toml").exists());
 }
 
 #[test]
@@ -6933,4 +7042,305 @@ fn backup_show_outputs_valid_json_and_masks_stored_env_values() {
         .find(|archive| archive["target"] == "media/alpha")
         .unwrap();
     assert_eq!(alpha["rules"][0]["pattern"], "/tokens/********/cache");
+}
+
+#[test]
+fn backup_docker_subprocesses_never_receive_env_toml_secrets() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.holo()
+        .args(["env", "set", "BACKUP_SECRET", "s3cr3t-backup-val"])
+        .assert()
+        .success();
+    fx.write("running", "aa\n");
+    fx.write(
+        "inspected",
+        &container_line(&fx, "aa", "alpha", "data/alpha", "bridge", "null", false),
+    );
+
+    fx.create().assert().success();
+
+    let compose_env = fs::read_to_string(fx.path("docker-compose.env")).unwrap();
+    assert!(
+        compose_env.contains("BACKUP_SECRET=s3cr3t-backup-val\n"),
+        "{compose_env}"
+    );
+
+    let plain_env = fs::read_to_string(fx.path("docker-plain.env")).unwrap();
+    for expected in [
+        "=== ps ",
+        "=== inspect ",
+        "=== stop ",
+        "=== start ",
+        "=== run ",
+    ] {
+        assert!(
+            plain_env.contains(expected),
+            "missing {expected} in:\n{plain_env}"
+        );
+    }
+    assert!(plain_env.contains("HOLO_DATA_DIR="), "{plain_env}");
+    assert!(!plain_env.contains("BACKUP_SECRET="), "{plain_env}");
+}
+
+#[test]
+fn partial_backup_rm_unlinks_manifest_first_so_ls_drops_the_damaged_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().arg("--live").assert().success();
+    let run = fx.run();
+    let name = run.file_name().unwrap().to_str().unwrap().to_owned();
+    let apps_dir = run.join("apps");
+    let manifest = run.join("manifest.toml");
+
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = apps_dir.join("probe");
+    if fs::write(&probe, "").is_ok() {
+        // Root bypasses 0500 directory permissions; restore and return.
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    fx.holo().args(["backup", "rm", &name]).assert().failure();
+    assert!(!manifest.exists(), "manifest.toml must be removed first");
+
+    let ls = fx.holo().args(["backup", "ls"]).output().unwrap();
+    assert!(ls.status.success());
+    let stdout = String::from_utf8(ls.stdout).unwrap();
+    assert!(!stdout.contains(&name), "{stdout}");
+
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn inherited_sighup_ignore_is_preserved_during_backup() {
+    let fx = stop_fixture();
+    let create = fx.create();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r#"trap '' HUP; exec "$@""#, "sh"])
+        .arg(create.get_program())
+        .args(create.get_args())
+        .env_clear()
+        .envs(create.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("FAKE_HUP_ON_STOP", "aa");
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fx.run().extension().is_none());
+}
+
+#[test]
+fn second_signal_escalates_stuck_cleanup_and_keeps_journal_with_hint() {
+    let fx = stop_fixture();
+    let child = fx
+        .create()
+        .env("FAKE_HANG", "1")
+        .env("FAKE_START_HANG", "aa")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for(&fx.path("start-hanging"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("backup-stopped"), "{stderr}");
+    assert!(stderr.contains("holo backup create"), "{stderr}");
+    assert!(stderr.contains("holo restore"), "{stderr}");
+    assert!(fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn second_signal_force_kills_stuck_rclone_and_exits_130() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+
+    let child = fx
+        .remote()
+        .args(["backup", "upload"])
+        .env("FAKE_RCLONE_STUBBORN", "copy")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    wait_for(&fx.path("rclone-ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for(&fx.path("rclone-first-sig"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stopped at once"), "{stderr}");
+
+    let rclone_pid = fs::read_to_string(fx.path("rclone.pid")).unwrap();
+    let rclone_pid = rclone_pid.trim();
+    for _ in 0..50 {
+        if !Command::new("kill")
+            .args(["-0", rclone_pid])
+            .status()
+            .unwrap()
+            .success()
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("rclone process {rclone_pid} survived second SIGINT");
+}
+
+#[test]
+fn repeated_sighup_restarts_containers_instead_of_escalating() {
+    let fx = stop_fixture();
+    let output = fx
+        .create()
+        .env("FAKE_HUP_ON_STOP", "bb")
+        .env("FAKE_HUP_ON_START", "bb")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("stopped at once"), "{stderr}");
+    let log = fx.log();
+    assert!(log.contains("stop bb\nstart bb\n"), "{log}");
+    assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn backup_schedule_ignores_relative_xdg_config_home() {
+    let fx = Fixture::with_systemd();
+    let home = fx.path("alice");
+    fs::create_dir_all(&home).unwrap();
+    fx.holo()
+        .env("XDG_CONFIG_HOME", "config/here")
+        .env("HOME", &home)
+        .args(["backup", "schedule", "daily"])
+        .assert()
+        .success();
+    assert!(
+        home.join(".config/systemd/user/holo-backup.timer")
+            .is_file()
+    );
+    assert!(
+        !fx.path("config/here/systemd/user/holo-backup.timer")
+            .exists()
+    );
+}
+
+#[test]
+fn rclone_strips_disruptive_logging_and_backup_dir_env_vars() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    let env_log = fx.path("rclone-env.log");
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .env("FAKE_RCLONE_ENV_LOG", &env_log)
+        .env("RCLONE_LOG_FILE", "/tmp/rclone.log")
+        .env("RCLONE_SYSLOG", "true")
+        .env("RCLONE_IGNORE_ERRORS", "true")
+        .env("RCLONE_BACKUP_DIR", "copy:trash")
+        .env("RCLONE_SUFFIX", ".bak")
+        .env("RCLONE_NO_CHECK_DEST", "true")
+        .env("RCLONE_CONFIG", "/srv/rclone.conf")
+        .assert()
+        .success();
+    let seen = fs::read_to_string(&env_log).unwrap();
+    for stripped in [
+        "RCLONE_LOG_FILE=",
+        "RCLONE_SYSLOG=",
+        "RCLONE_IGNORE_ERRORS=",
+        "RCLONE_BACKUP_DIR=",
+        "RCLONE_SUFFIX=",
+        "RCLONE_NO_CHECK_DEST=",
+    ] {
+        assert!(!seen.contains(stripped), "leaked {stripped} in:\n{seen}");
+    }
+    assert!(seen.contains("RCLONE_CONFIG=/srv/rclone.conf"), "{seen}");
+}
+
+#[test]
+fn download_rejects_mismatched_manifest_host_after_copy() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_DAMAGE", "host")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "downloaded manifest names another host (other)",
+        ));
+    assert!(!fx.path("backups").join(FIRST_RUN).exists());
+    assert!(
+        fx.path("backups")
+            .join(format!("{FIRST_RUN}.partial"))
+            .is_dir()
+    );
+}
+
+#[test]
+fn combined_listing_keeps_same_timestamp_finished_and_partial_runs_distinct() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let partial = fx.path("backups").join(format!("{FIRST_RUN}.partial"));
+    fs::create_dir(&partial).unwrap();
+    fs::write(partial.join("holo.tar.zst"), "partial").unwrap();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "marker",
+    );
+    let output = fx
+        .remote()
+        .args(["backup", "ls", "--all"])
+        .output()
+        .unwrap();
+    output.clone().assert().success();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines = columns(&stdout);
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(
+        lines[0].starts_with(&format!("{FIRST_RUN}.partial local incomplete")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with(&format!("{FIRST_RUN} local+remote complete")),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].starts_with("total 2 runs "), "{}", lines[2]);
 }

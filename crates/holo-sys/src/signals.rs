@@ -21,6 +21,41 @@ struct Entry {
 
 static REGISTRY: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
+/// Result of inspecting the process's ignored-signal mask (`SigIgn`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignalFilter {
+    /// `/proc/self/status` was readable; holds only the requested signals
+    /// whose disposition is not `SIG_IGN`.
+    Known(Vec<i32>),
+    /// `/proc/self/status` could not be read or parsed.
+    Unknown,
+}
+
+/// Filters `signals` to those not currently ignored (`SIG_IGN`) according to
+/// `/proc/self/status`.
+#[must_use]
+pub fn unignored(signals: &[i32]) -> SignalFilter {
+    unignored_from_status(signals, Path::new("/proc/self/status"))
+}
+
+fn unignored_from_status(signals: &[i32], path: &Path) -> SignalFilter {
+    let Some(mask) = ignored_signals(path) else {
+        return SignalFilter::Unknown;
+    };
+    let allowed = signals
+        .iter()
+        .copied()
+        .filter(|&signal| {
+            u32::try_from(signal.saturating_sub(1))
+                .ok()
+                .filter(|_| signal > 0)
+                .and_then(|bit| 1_u64.checked_shl(bit))
+                .is_some_and(|flag| mask & flag == 0)
+        })
+        .collect();
+    SignalFilter::Known(allowed)
+}
+
 /// Linux numbers the bits of `SigIgn` from signal 1. Read just that field,
 /// since the process name elsewhere in the file need not be UTF-8.
 fn ignored_signals(path: &Path) -> Option<u64> {
@@ -57,11 +92,10 @@ impl ConditionalDefaults {
 
     fn foreground_with_status(path: &Path) -> Result<Self> {
         // Only install a handler when we know it won't replace an ignore.
-        let ignored = ignored_signals(path);
-        let signals: Vec<_> = [SIGINT, SIGQUIT]
-            .into_iter()
-            .filter(|&signal| ignored.is_some_and(|mask| mask & (1 << (signal - 1)) == 0))
-            .collect();
+        let signals = match unignored_from_status(&[SIGINT, SIGQUIT], path) {
+            SignalFilter::Known(signals) => signals,
+            SignalFilter::Unknown => Vec::new(),
+        };
         let mut guard = Self::register(&signals, "failed to handle terminal interrupts")?;
         guard.suppress();
         Ok(guard)
@@ -144,6 +178,17 @@ impl Drop for ConditionalDefaults {
     }
 }
 
+/// Reports whether a conditional default handler is registered for `signal`
+/// and currently enabled (`Some(true)`), suppressed (`Some(false)`), or not
+/// registered (`None`).
+#[must_use]
+pub fn default_enabled(signal: i32) -> Option<bool> {
+    lock_registry()
+        .iter()
+        .find(|entry| entry.signal == signal)
+        .map(|entry| entry.default_enabled.load(Ordering::SeqCst))
+}
+
 fn lock_registry() -> MutexGuard<'static, Vec<Entry>> {
     REGISTRY
         .lock()
@@ -201,5 +246,36 @@ mod tests {
             .err()
             .expect("SIGILL must fail");
         assert!(err.to_string().contains("cannot be handled"), "{err}");
+    }
+
+    #[test]
+    fn unignored_filters_ignored_bits_and_distinguishes_unknown() {
+        use signal_hook::consts::{SIGHUP, SIGTERM};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("status");
+        assert_eq!(
+            unignored_from_status(&[SIGINT, SIGTERM, SIGHUP], &path),
+            SignalFilter::Unknown
+        );
+        std::fs::write(&path, "Name:\tholo\nSigIgn:\tnot-hex\n").unwrap();
+        assert_eq!(
+            unignored_from_status(&[SIGINT, SIGTERM, SIGHUP], &path),
+            SignalFilter::Unknown
+        );
+
+        // SIGHUP=1 (bit 0 -> 0x1), SIGINT=2 (bit 1 -> 0x2), SIGTERM=15 (bit 14 -> 0x4000).
+        let mask = (1_u64 << (SIGHUP - 1)) | (1_u64 << (SIGTERM - 1));
+        std::fs::write(&path, format!("Name:\tholo\nSigIgn:\t{mask:016x}\n")).unwrap();
+        assert_eq!(
+            unignored_from_status(&[SIGINT, SIGTERM, SIGHUP], &path),
+            SignalFilter::Known(vec![SIGINT])
+        );
+
+        std::fs::write(&path, "Name:\tholo\nSigIgn:\t0000000000000000\n").unwrap();
+        assert_eq!(
+            unignored_from_status(&[SIGINT, SIGTERM, SIGHUP], &path),
+            SignalFilter::Known(vec![SIGINT, SIGTERM, SIGHUP])
+        );
     }
 }

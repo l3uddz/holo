@@ -6,7 +6,7 @@ use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 
 pub(crate) fn docker(config: &Config) -> Command {
-    docker_env(&config.exports())
+    docker_env(&config.preference_exports())
 }
 
 pub(crate) fn docker_env(env: &[(String, String)]) -> Command {
@@ -76,4 +76,29 @@ fn check_status(operation: &str, output: &Output, missing: impl Fn(&str) -> bool
         output.status
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn docker_exports_only_host_preferences_never_env_toml_secrets() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(dir.path().join("env.toml"), "TUNNEL_TOKEN = \"s3cr3t\"\n").unwrap();
+        let config = Config::load_from(path, |_| None).unwrap();
+
+        let cmd = docker(&config);
+        let envs: BTreeMap<_, _> = cmd
+            .get_envs()
+            .filter_map(|(k, v)| Some((k.to_str()?.to_owned(), v?.to_str()?.to_owned())))
+            .collect();
+        assert!(envs.contains_key("HOLO_DATA_DIR"), "{envs:?}");
+        assert!(!envs.contains_key("TUNNEL_TOKEN"), "{envs:?}");
+    }
 }

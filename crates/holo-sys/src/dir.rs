@@ -7,12 +7,14 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _, fchown};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use rustix::fs::{self as sys, AtFlags, CWD, Mode, OFlags, RenameFlags, XattrFlags};
+use rustix::fs::{self as sys, AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, XattrFlags};
 use rustix::io::Errno;
 use tracing::debug;
+
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// The largest file holo reads in a managed directory.
 pub const FILE_LIMIT: u64 = 1024 * 1024;
@@ -103,13 +105,14 @@ impl Dir {
     /// Fails when `dir` has no parent or name, or when opening either
     /// directory fails for a reason other than a symbolic link.
     pub fn open(dir: &Path) -> Result<Option<Self>> {
-        let (Some(root), Some(name)) = (dir.parent(), dir.file_name()) else {
+        let Some(name) = dir.file_name() else {
             bail!("{} is not a service directory", dir.display());
         };
-        let Some(root) = open(CWD, root, ROOT_FLAGS)? else {
-            return Ok(None);
-        };
-        let Some(fd) = open(&root, Path::new(name), DIR_FLAGS)? else {
+        let root_path = crate::fs::parent_dir(dir);
+        let root = sys::openat(CWD, root_path, ROOT_FLAGS, Mode::empty())
+            .map_err(io::Error::from)
+            .with_context(|| cannot_read(root_path))?;
+        let Some(fd) = open_dir_nofollow(&root, Path::new(name), dir)? else {
             return Ok(None);
         };
         Ok(Some(Self {
@@ -277,7 +280,7 @@ impl Dir {
     pub fn remove(&self, name: &str, version: &Version) -> Result<()> {
         check_entry_name(name)?;
         let path = self.path(name);
-        let aside = Staged::name(name, "removed", 0);
+        let aside = Staged::aside_name(name);
         sys::renameat(&self.fd, name, &self.fd, aside.as_str())
             .map_err(io::Error::from)
             .with_context(|| format!("failed to remove {}", path.display()))?;
@@ -286,15 +289,7 @@ impl Dir {
                 .map_err(io::Error::from)
                 .with_context(|| format!("failed to remove {}", path.display()));
         }
-        if sys::renameat_with(
-            &self.fd,
-            aside.as_str(),
-            &self.fd,
-            name,
-            RenameFlags::NOREPLACE,
-        )
-        .is_err()
-        {
+        if restore_noreplace(&self.fd, aside.as_str(), name).is_err() {
             bail!(
                 "{} changed while this command ran; the changed version is {aside} next to it",
                 path.display()
@@ -416,12 +411,34 @@ fn rename_noreplace(dir: &OwnedFd, from: &str, to: &str) -> rustix::io::Result<(
     sys::renameat_with(dir, from, dir, to, RenameFlags::NOREPLACE)
 }
 
-fn open(parent: impl AsFd, name: &Path, flags: OFlags) -> Result<Option<OwnedFd>> {
-    match sys::openat(parent, name, flags, Mode::empty()) {
+fn restore_noreplace(dir: &OwnedFd, from: &str, to: &str) -> rustix::io::Result<()> {
+    match rename_noreplace(dir, from, to) {
+        Ok(()) => Ok(()),
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            sys::linkat(dir, from, dir, to, AtFlags::empty())?;
+            let _ = sys::unlinkat(dir, from, AtFlags::empty());
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn open_dir_nofollow(parent: impl AsFd, name: &Path, full: &Path) -> Result<Option<OwnedFd>> {
+    match sys::openat(&parent, name, DIR_FLAGS, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(Errno::LOOP) => Ok(None),
-        Err(Errno::NOTDIR) if flags.contains(OFlags::DIRECTORY) => Ok(None),
-        Err(err) => Err(io::Error::from(err)).with_context(|| cannot_read(name)),
+        Err(Errno::NOTDIR) => {
+            // Distinguish a non-directory entry (error) from a symbolic link
+            // where a kernel reports ENOTDIR for O_DIRECTORY | O_NOFOLLOW.
+            let is_link = sys::statat(&parent, name, AtFlags::SYMLINK_NOFOLLOW)
+                .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink);
+            if is_link {
+                Ok(None)
+            } else {
+                Err(io::Error::from(Errno::NOTDIR)).with_context(|| cannot_read(full))
+            }
+        }
+        Err(err) => Err(io::Error::from(err)).with_context(|| cannot_read(full)),
     }
 }
 
@@ -495,20 +512,23 @@ struct Staged<'a> {
 }
 
 impl<'a> Staged<'a> {
-    fn name(name: &str, nanos: impl fmt::Display, attempt: u32) -> String {
-        format!(".{name}.holo-{}-{nanos}-{attempt}", std::process::id())
+    fn name(name: &str, seq: u64, attempt: u32) -> String {
+        format!(".{name}.holo-{}-{seq}-{attempt}", std::process::id())
+    }
+
+    fn aside_name(name: &str) -> String {
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        format!(".{name}.holo-{}-removed-{seq}", std::process::id())
     }
 
     fn create(dir: &'a Dir, name: &str, mode: u32) -> Result<Self> {
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |since| since.subsec_nanos());
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let target = dir.path(name);
         let mut last = Errno::EXIST;
         for attempt in 0..8_u32 {
-            let staged = Self::name(name, nanos, attempt);
+            let staged = Self::name(name, seq, attempt);
             match sys::openat(&dir.fd, staged.as_str(), flags, Mode::from_raw_mode(mode)) {
                 Ok(fd) => {
                     return Ok(Self {
@@ -851,5 +871,56 @@ mod tests {
                 "remove accepted {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn remove_restores_changed_file_through_link_fallback_and_uses_unique_aside_names() {
+        LINK_ONLY.with(|only| only.set(true));
+        let (_tmp, path, dir) = service();
+        let written = dir.create("a.yml", b"mine\n").unwrap().version;
+        fs::write(path.join("a.yml"), "theirs\n").unwrap();
+
+        let err = dir.remove("a.yml", &written).unwrap_err();
+        assert!(err.to_string().contains("changed while"), "{err}");
+        assert!(!err.to_string().contains("next to it"), "{err}");
+        assert_eq!(fs::read_to_string(path.join("a.yml")).unwrap(), "theirs\n");
+        assert_eq!(entries(&path), 1);
+
+        let first = Staged::aside_name("a.yml");
+        let second = Staged::aside_name("a.yml");
+        assert_ne!(first, second);
+        LINK_ONLY.with(|only| only.set(false));
+    }
+
+    #[test]
+    fn open_distinguishes_regular_file_notdir_from_symlink_and_handles_bare_relative() {
+        let (tmp, path, _dir) = service();
+        let regular = tmp.path().join("stack/not-a-dir");
+        fs::write(&regular, "file").unwrap();
+        let err = Dir::open(&regular).unwrap_err();
+        assert!(
+            err.to_string().contains("cannot read"),
+            "regular file should error, not return None: {err:#}"
+        );
+
+        let dangling = tmp.path().join("stack/dangling-link");
+        symlink(tmp.path().join("missing"), &dangling).unwrap();
+        assert!(Dir::open(&dangling).unwrap().is_none());
+
+        let file_link = tmp.path().join("stack/file-link");
+        symlink(&regular, &file_link).unwrap();
+        assert!(Dir::open(&file_link).unwrap().is_none());
+
+        // Bare relative path (`parent()` is `""`, `parent_dir()` is `"."`).
+        assert_eq!(crate::fs::parent_dir(Path::new("web")), Path::new("."));
+        let root_fd = sys::openat(CWD, Path::new("."), ROOT_FLAGS, Mode::empty()).unwrap();
+        assert!(
+            open_dir_nofollow(&root_fd, Path::new("src"), Path::new("src"),)
+                .unwrap()
+                .is_some()
+        );
+        // `Dir::open("src")` works directly from the crate root without changing cwd.
+        assert!(Dir::open(Path::new("src")).unwrap().is_some());
+        let _ = path;
     }
 }

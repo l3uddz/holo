@@ -181,17 +181,18 @@ a secret with `holo env set NAME`, and write `--env NAME='${NAME}'`.
 ### Without flags
 
 Without flags, holo opens the file in your editor: the one that `VISUAL`
-names, else `EDITOR`, else `vi`.
+names, else `EDITOR`, else `vi`, skipping empty or whitespace-only values.
 
 - If the file is missing, holo first creates it with a commented starting
   point. If you save nothing, holo removes it again.
 - holo runs the variable as shell text, so it can hold flags. A graphical
   editor must wait until you close the file, for example `code --wait`.
-- While the editor is open, it handles Ctrl-C and `Ctrl-\` itself.
+- While the editor is open, it handles Ctrl-C and `Ctrl-\` itself, and
+  signals already ignored by the parent stay ignored.
 - If a terminal hangup (SIGHUP) or a termination signal (SIGTERM)
-  interrupts the session, holo reports the signal and skips validation.
-  It removes an unchanged starting file that it created and keeps your
-  saved edits.
+  interrupts the session, holo forwards the signal to stop the editor
+  cleanly, reports the signal, and skips validation. It removes an unchanged
+  starting file that it created and keeps your saved edits.
 - After a successful edit, holo validates the stack. If validation fails,
   holo keeps your edit and tells you to run the command again to fix it.
 
@@ -252,7 +253,8 @@ this kind. To make it managed, see
   - A `|` or `>` block scalar whose `|` or `>` stands alone on its line. Put
     it after the key, as in `TOKEN: |`, or use the editor.
   - A byte order mark (invisible bytes some editors put at the start of a
-    file), or a `services:` key that does not start at the left margin.
+    file), a top-level list (`- ...`), or a `services:` key that does not
+    start at the left margin.
   - A comment, or a line of only spaces, that would join a block scalar
     above it when `--unset-label` or `--unset-env` removes the lines
     between them. Use the editor.

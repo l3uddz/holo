@@ -9,6 +9,7 @@ use anyhow::{Context as _, Result, ensure};
 use clap::{Subcommand, ValueEnum};
 use holo_config::{Config, Key};
 use holo_log::{done, note};
+use holo_sys::process::CancelHandle;
 use tempfile::NamedTempFile;
 use tracing::warn;
 
@@ -64,9 +65,9 @@ pub(crate) fn run(config: &Config, command: &ScheduleCommand) -> Result<ExitCode
     Ok(ExitCode::SUCCESS)
 }
 
-pub(crate) fn status() -> Result<ScheduleStatus> {
+pub(crate) fn status(cancel: Option<&CancelHandle>) -> Result<ScheduleStatus> {
     let units = UnitFiles::new()?;
-    UnitFiles::status(units.installed()?)
+    UnitFiles::status(units.installed()?, cancel)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -199,13 +200,11 @@ struct UnitFiles {
 
 impl UnitFiles {
     fn new() -> Result<Self> {
-        let home = |name| {
-            env::var_os(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let root = home("XDG_CONFIG_HOME")
-            .or_else(|| home("HOME").map(|dir| dir.join(".config")))
+        Self::from_env(|name| env::var_os(name))
+    }
+
+    fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self> {
+        let root = holo_sys::xdg::config_home(var)
             .context("cannot find the systemd user unit folder. Set XDG_CONFIG_HOME or HOME")?;
         Ok(Self {
             folder: root.join("systemd/user"),
@@ -273,7 +272,7 @@ impl UnitFiles {
         {
             note_old_schedule(schedule)?;
         }
-        let status = Self::status(schedule)?;
+        let status = Self::status(schedule, None)?;
         match status {
             ScheduleStatus::Off => writeln!(stdout, "off")?,
             ScheduleStatus::On {
@@ -297,14 +296,15 @@ impl UnitFiles {
             .transpose()
     }
 
-    fn status(schedule: Option<Schedule>) -> Result<ScheduleStatus> {
+    fn status(schedule: Option<Schedule>, cancel: Option<&CancelHandle>) -> Result<ScheduleStatus> {
         let Some(schedule) = schedule else {
             return Ok(ScheduleStatus::Off);
         };
-        let timer = show_properties(TIMER, "--property=NextElapseUSecRealtime")?;
+        let timer = show_properties(TIMER, "--property=NextElapseUSecRealtime", cancel)?;
         let service = show_properties(
             SERVICE,
             "--property=ExecMainStartTimestamp,Result,ActiveState,ExecMainExitTimestamp",
+            cancel,
         )?;
         Ok(ScheduleStatus::On {
             text: schedule.to_string(),
@@ -387,17 +387,27 @@ fn check_calendar(calendar: &str) -> Result<()> {
 }
 
 fn command(program: &str, args: &[&str]) -> Result<Output> {
-    Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .output()
-        .with_context(|| format!("run {program}"))
+    command_with(program, args, None)
+}
+
+fn command_with(program: &str, args: &[&str], cancel: Option<&CancelHandle>) -> Result<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).stdin(Stdio::null());
+    match cancel {
+        Some(handle) => handle.output(&mut cmd),
+        None => cmd.output(),
+    }
+    .with_context(|| format!("run {program}"))
 }
 
 fn systemctl(args: &[&str]) -> Result<Output> {
+    systemctl_with(args, None)
+}
+
+fn systemctl_with(args: &[&str], cancel: Option<&CancelHandle>) -> Result<Output> {
     let mut words = vec!["--user"];
     words.extend_from_slice(args);
-    let output = command("systemctl", &words)?;
+    let output = command_with("systemctl", &words, cancel)?;
     ensure!(
         output.status.success(),
         "systemctl {} failed ({}): {}",
@@ -441,8 +451,8 @@ fn note_old_schedule(schedule: Schedule) -> Result<()> {
     Ok(())
 }
 
-fn show_properties(unit: &str, properties: &str) -> Result<String> {
-    String::from_utf8(systemctl(&["show", unit, properties])?.stdout)
+fn show_properties(unit: &str, properties: &str, cancel: Option<&CancelHandle>) -> Result<String> {
+    String::from_utf8(systemctl_with(&["show", unit, properties], cancel)?.stdout)
         .context("systemctl show gave invalid UTF-8")
 }
 
@@ -531,6 +541,27 @@ fn escape_unit_value(value: &OsStr) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_files_ignore_relative_xdg_config_home() {
+        let units = UnitFiles::from_env(|name| match name {
+            "XDG_CONFIG_HOME" => Some("relative/cfg".into()),
+            "HOME" => Some("/home/alice".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            units.folder,
+            PathBuf::from("/home/alice/.config/systemd/user")
+        );
+        let units = UnitFiles::from_env(|name| match name {
+            "XDG_CONFIG_HOME" => Some("/srv/xdg".into()),
+            "HOME" => Some("/home/alice".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(units.folder, PathBuf::from("/srv/xdg/systemd/user"));
+    }
 
     #[test]
     fn command_args_reinstall_the_same_day_and_time() {

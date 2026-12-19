@@ -14,11 +14,11 @@ use holo_log::{done, note};
 use serde_json::Value;
 use tracing::{debug, warn};
 
-use crate::dns_plan::{self, Candidate, Facts, Level, Line, Outcome, Ownership, Phase};
+use crate::dns_plan::{self, Candidate, Facts, Level, Line, Mode, Outcome, Ownership, Phase};
 use crate::ingress::{self, Kind, Plan, Services};
 use crate::interrupt::Interrupt;
+use crate::registry;
 use crate::stack::Stack;
-use crate::stacks;
 
 /// Routes as `(service, hostname)`.
 type Named = Vec<(String, String)>;
@@ -34,7 +34,6 @@ pub(crate) struct Ready {
     registered: String,
     domain: String,
     ip: IpAddr,
-    registry: stacks::Registry,
 }
 
 /// Checks whether this command manages the DNS records of `stack`. Without
@@ -88,8 +87,7 @@ fn check(config: &Config, stack: &Stack, registered: &str) -> Result<Ready, Line
              ., _ and -"
         )));
     }
-    let registry = stacks::registry(config, stack, &name);
-    if registry.clash {
+    if registry::name_clashes(config, stack, &name) {
         return Err(Line::warn(format!(
             "not managing DNS records: another registered stack has the directory name {name}, \
              so their records cannot be told apart"
@@ -100,7 +98,6 @@ fn check(config: &Config, stack: &Stack, registered: &str) -> Result<Ready, Line
         registered: registered.to_owned(),
         domain: domain.to_owned(),
         ip,
-        registry,
     })
 }
 
@@ -190,18 +187,21 @@ impl Session {
         // The marked list comes first, so a slow API leaves the creates
         // short of time rather than the deletes.
         let tunnel = tunnel_services(start.active.as_ref());
-        let (active, active_direct) = start
-            .active
-            .as_ref()
-            .map_or_default(|active| (active.services.all.clone(), active.services.direct.clone()));
         let routed = direct.iter().map(|(service, _)| service.clone()).collect();
+        let mode = match start.active.as_ref() {
+            Some(active) => Mode::Up {
+                active_direct: &active.services.direct,
+                routed: &routed,
+                active: &active.services.all,
+                tunnel: &tunnel,
+            },
+            None => Mode::Down,
+        };
         session.candidates = session.pick(&Picking {
+            config: start.config,
             stack: start.stack,
             kept: &kept,
-            active_direct: &active_direct,
-            routed: &routed,
-            active: &active,
-            tunnel: &tunnel,
+            mode,
             has_direct,
         })?;
         for (service, hostname) in &direct {
@@ -296,14 +296,15 @@ impl Session {
                 return Ok(Vec::new());
             }
         };
-        let unfinished = stacks::unfinished_services(picking.stack);
+        if !marked.iter().any(|record| facts.owner(record).is_some()) {
+            return Ok(Vec::new());
+        }
+        let unfinished = registry::unfinished_services(picking.stack);
         let own = unfinished
             .as_ref()
             .ok_or_else(|| "the stack has no service or cannot be read".to_owned());
-        let elsewhere = self
-            .ready
-            .registry
-            .elsewhere
+        let elsewhere_map = registry::elsewhere_strict(picking.config, picking.stack);
+        let elsewhere = elsewhere_map
             .as_ref()
             .map_err(|name| format!("the registered stack {name} cannot be read"));
         let ownership = Ownership {
@@ -312,12 +313,9 @@ impl Session {
                 .as_ref()
                 .map(|kept| &kept.direct)
                 .map_err(|err| format!("could not read which services are direct: {err:#}")),
-            active_direct: picking.active_direct,
             own,
             elsewhere,
-            routed: picking.routed,
-            active: picking.active,
-            tunnel: picking.tunnel,
+            mode: picking.mode,
         };
         let (picked, lines) = dns_plan::candidates(&facts, &marked, &ownership);
         lines.iter().for_each(emit);
@@ -377,12 +375,10 @@ impl Session {
 
 /// The inputs of picking the records to delete.
 struct Picking<'a> {
+    config: &'a Config,
     stack: &'a Stack,
     kept: &'a Result<Services>,
-    active_direct: &'a BTreeSet<String>,
-    routed: &'a BTreeSet<String>,
-    active: &'a BTreeSet<String>,
-    tunnel: &'a BTreeSet<String>,
+    mode: Mode<'a>,
     has_direct: bool,
 }
 

@@ -647,7 +647,7 @@ dependencies = [
  "anyhow",
  "clap",
  "holo-config",
- "holo-docker",
+ "holo-docker-core",
  "holo-http",
  "holo-log",
  "holo-sys",
@@ -701,24 +701,35 @@ version = "0.26.0"
 dependencies = [
  "anyhow",
  "clap",
- "dotenvy",
- "flate2",
  "holo-agent",
  "holo-cloudflare",
  "holo-config",
+ "holo-docker-core",
  "holo-log",
- "holo-release",
  "holo-sys",
- "minijinja",
- "rpassword",
+ "holo-templates",
  "rustix",
  "serde",
  "serde_json",
- "sha2",
  "signal-hook 0.4.6",
- "tar",
  "tempfile",
- "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "holo-docker-core"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "dotenvy",
+ "holo-config",
+ "holo-log",
+ "holo-sys",
+ "rustix",
+ "serde_json",
+ "signal-hook 0.4.6",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
@@ -781,6 +792,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "holo-templates"
+version = "0.26.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "holo-config",
+ "holo-docker-core",
+ "holo-log",
+ "holo-release",
+ "holo-sys",
+ "minijinja",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tar",
+ "tempfile",
+ "toml",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "holo-tui"
 version = "0.26.0"
 dependencies = [
@@ -809,10 +843,10 @@ dependencies = [
  "flate2",
  "holo-agent",
  "holo-config",
- "holo-docker",
  "holo-log",
  "holo-release",
  "holo-sys",
+ "holo-templates",
  "rustix",
  "serde",
  "serde_json",

@@ -6,19 +6,19 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail, ensure};
 use holo_config::{Config, Key};
+use holo_templates::managed;
+use holo_templates::scaffold::Template;
 use serde_json::{Map, Value};
 use tracing::debug;
 
 use crate::compose::{HEADER, yaml_string as quote};
 use crate::files;
 use crate::ingress::Net;
-use crate::managed;
-use crate::scaffold::Template;
 use crate::stack::Stack;
 
 /// Generated override file for cross-stack link networks; keep it out of
 /// version control.
-pub(crate) const FILE: &str = ".compose.auto.networks.yml";
+pub(crate) const FILE: &str = crate::compose::NETWORKS_FILE;
 
 /// Label that attaches a service to one or more cross-stack link networks.
 pub(crate) const LABEL: &str = "holo.networks";
@@ -43,9 +43,7 @@ pub(crate) fn ingress_prefix(config: &Config, net: Net) -> &str {
 }
 
 /// The default Docker network of registered stack `stack`.
-pub(crate) fn stack_default(config: &Config, stack: &str) -> String {
-    format!("{}_{stack}", config.docker_network())
-}
+pub(crate) use crate::compose::stack_default;
 
 /// The per-stack ingress Docker network of registered stack `stack`.
 pub(crate) fn stack_ingress(config: &Config, stack: &str, net: Net) -> String {
@@ -262,8 +260,10 @@ impl Plan {
 }
 
 /// Plans `.compose.auto.networks.yml` from `docker compose config --format json`
-/// output. Fails on an invalid `holo.networks` label value without echoing it.
-pub(crate) fn plan(config: &Value) -> Result<Plan> {
+/// output, checking reserved `holo_link_*` network keys in both `config` and
+/// the optional `--no-interpolate` `raw` configuration so inactive profiles are
+/// covered too. Fails on an invalid `holo.networks` label value without echoing it.
+pub(crate) fn plan(config: &Value, raw: Option<&Value>) -> Result<Plan> {
     let mut plan = Plan::default();
     let services = config.get("services").and_then(Value::as_object);
     for (name, service) in services.into_iter().flatten() {
@@ -288,6 +288,9 @@ pub(crate) fn plan(config: &Value) -> Result<Plan> {
         });
     }
     check_reserved_network_keys(config, &plan.links)?;
+    if let Some(raw) = raw {
+        check_reserved_network_keys(raw, &plan.links)?;
+    }
     Ok(plan)
 }
 
@@ -397,7 +400,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::scaffold::{self, Source};
+    use holo_templates::scaffold::{self, Source};
 
     fn config_with(tmp: &TempDir, stacks: &[&str]) -> Config {
         let mut config = Config::load_from(tmp.path().join("c.toml"), |_| None).unwrap();
@@ -496,7 +499,25 @@ mod tests {
                 "other": {"networks": {"holo_link_postgres": null}}
             }
         });
-        let err = plan(&resolved).unwrap_err().to_string();
+        let err = plan(&resolved, None).unwrap_err().to_string();
+        assert!(err.contains("holo_link_postgres"), "{err}");
+    }
+
+    #[test]
+    fn refuses_user_declared_holo_link_network_key_in_inactive_profile() {
+        let resolved = json!({
+            "services": {
+                "db": {"labels": {"holo.networks": "postgres"}, "networks": {"default": null}}
+            }
+        });
+        let raw = json!({
+            "networks": {"holo_link_postgres": {}},
+            "services": {
+                "db": {"labels": {"holo.networks": "postgres"}, "networks": {"default": null}},
+                "extra": {"profiles": ["debug"], "networks": {"holo_link_postgres": null}}
+            }
+        });
+        let err = plan(&resolved, Some(&raw)).unwrap_err().to_string();
         assert!(err.contains("holo_link_postgres"), "{err}");
     }
 
@@ -520,7 +541,7 @@ mod tests {
                 "networks": {"default": null}
             }
         }});
-        let planned = plan(&resolved).unwrap();
+        let planned = plan(&resolved, None).unwrap();
         assert_eq!(planned.warnings, Vec::<String>::new());
         assert_eq!(
             planned.links,
@@ -552,7 +573,7 @@ mod tests {
             let resolved = json!({"services": {
                 "web": {"labels": {"holo.networks": bad}, "networks": {"default": null}}
             }});
-            let err = plan(&resolved).unwrap_err().to_string();
+            let err = plan(&resolved, None).unwrap_err().to_string();
             assert!(
                 err.starts_with("web: holo.networks entries must be"),
                 "{bad}: {err}"
@@ -569,7 +590,7 @@ mod tests {
                 "network_mode": "host"
             }
         }});
-        let planned = plan(&resolved).unwrap();
+        let planned = plan(&resolved, None).unwrap();
         assert!(planned.is_empty());
         assert_eq!(planned.warnings.len(), 1);
         assert!(planned.warnings[0].starts_with("media: holo cannot attach link networks"));
@@ -582,7 +603,7 @@ mod tests {
         let resolved = json!({"services": {
             "web$1": {"labels": {"holo.networks": "db"}, "networks": {"default": null}}
         }});
-        let planned = plan(&resolved).unwrap();
+        let planned = plan(&resolved, None).unwrap();
         assert!(!write(&stack, &planned, "holo$net").unwrap());
         let text = fs::read_to_string(tmp.path().join(FILE)).unwrap();
         assert!(text.contains("name: \"holo$$net_link_db\""), "{text}");

@@ -42,6 +42,9 @@ const DEFAULT_REPO: &str = "l3uddz/holo-templates";
 /// comment makes it fail as Compose does for a wrong file.
 const DOCKER: &str = r#"#!/bin/sh
 echo "$@" >> "$DOCKER_LOG"
+if [ -n "${DOCKER_ENV:-}" ]; then
+  env | grep -E '^(HOLO_|TUNNEL_TOKEN=)' | sort >> "$DOCKER_ENV"
+fi
 file=
 while [ $# -gt 0 ]; do
   [ "$1" = -f ] && file=$2
@@ -54,7 +57,8 @@ if grep -q '# refuse' "$file"; then
   exit 1
 fi
 awk '
-  BEGIN { printf "{\"services\":{" }
+  BEGIN { printf "{\"services\":{"; top = "" }
+  /^# top-json: / { sub(/^# top-json: /, ""); top = top "," $0; next }
   /^[^ #]/ { inside = /^services:/ }
   inside && /^  [^ #].*:$/ {
     gsub(/[ :"]/, "")
@@ -62,7 +66,7 @@ awk '
     fields = 0
   }
   /^    # json: / { sub(/^    # json: /, ""); printf "%s%s", fields++ ? "," : "", $0 }
-  END { printf "%s}}", services ? "}" : "" }
+  END { printf "%s}%s}", services ? "}" : "", top }
 ' "$file"
 "#;
 
@@ -100,7 +104,8 @@ impl Fixture {
         );
         cmd.env("HOLO_GITHUB_API", self.github.api.base())
             .env("HOLO_STACKS_DIR", self.path("stacks"))
-            .env("DOCKER_LOG", self.docker_log());
+            .env("DOCKER_LOG", self.docker_log())
+            .env("DOCKER_ENV", self.path("docker.env"));
         cmd
     }
 
@@ -326,11 +331,11 @@ fn docker_templates_orders_repositories_and_qualifies_shadowed_names() {
         fx.github.api.paths(),
         [
             "/repos/example/first/releases/latest",
-            "/assets/example/first/holo-templates.tar.gz",
             "/assets/example/first/SHA256SUMS",
+            "/assets/example/first/holo-templates.tar.gz",
             "/repos/example/second/releases/latest",
-            "/assets/example/second/holo-templates.tar.gz",
             "/assets/example/second/SHA256SUMS",
+            "/assets/example/second/holo-templates.tar.gz",
         ]
     );
     assert!(!fx.docker_log().exists());
@@ -1954,13 +1959,15 @@ fn a_failed_repository_fails_only_its_own_files() {
 #[test]
 fn a_rate_limit_fails_the_other_repositories_without_requests() {
     let (rows, errors, requests) = check_with_a_failed_repository(429);
+    // `media/plex` shares `apps/aa`'s repository, which was already cached before
+    // `apps/first` hit 429, so it stays up to date while uncached `media/second` fails.
     assert_eq!(
         rows,
         [
             "apps/aa date",
             "apps/first failed",
             "infra/caddy date",
-            "media/plex failed",
+            "media/plex date",
             "media/second failed"
         ]
     );
@@ -1968,6 +1975,53 @@ fn a_rate_limit_fails_the_other_repositories_without_requests() {
     assert_has(&errors[0], &["rate limit is reached"]);
     // One for holo, one for `apps/aa` and one that met the limit.
     assert_eq!(requests, 3);
+}
+
+#[test]
+fn templates_check_and_render_reject_duplicate_choices_and_symlinked_files() {
+    let fx = Fixture::new();
+    let repo = fx.path("local-templates");
+
+    // Duplicate choice value is rejected by `templates check`.
+    let dup = repo.join("dup");
+    fs::create_dir_all(&dup).unwrap();
+    fs::write(
+        dup.join("compose.yml"),
+        "services:\n  [[ name ]]:\n    image: nginx\n",
+    )
+    .unwrap();
+    fs::write(
+        dup.join("template.toml"),
+        "description = 'Dup'\n\
+         [[questions]]\nname = 'mode'\nask = 'Mode?'\ntype = 'choice'\n\
+         choices = [{ value = 'lan' }, { value = 'lan' }]\n",
+    )
+    .unwrap();
+    fx.holo()
+        .args(["docker", "templates", "check", repo.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("duplicate choice value \"lan\""));
+
+    // Symlinked template file inside a template directory is refused by both check and render.
+    fs::remove_dir_all(&dup).unwrap();
+    let linked = repo.join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    let external = fx.path("external.yml");
+    fs::write(&external, "services:\n  [[ name ]]:\n    image: nginx\n").unwrap();
+    std::os::unix::fs::symlink(&external, linked.join("compose.yml")).unwrap();
+    fs::write(linked.join("template.toml"), "description = 'Linked'\n").unwrap();
+
+    fx.holo()
+        .args(["docker", "templates", "check", repo.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
+    fx.holo()
+        .args(["docker", "templates", "render", linked.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
 }
 
 // ---------------------------------------------------------------- render
@@ -2624,4 +2678,198 @@ fn local_sentinel_is_rejected_everywhere_without_requests() {
         .code(1)
         .stderr(predicate::str::contains("local template render"));
     assert_eq!(fx.github.api.paths().len(), requests);
+}
+
+#[test]
+fn template_check_does_not_receive_env_toml_secrets() {
+    let fx = Fixture::new();
+    fx.holo()
+        .args(["env", "set", "TUNNEL_TOKEN"])
+        .write_stdin("s3cr3t-token\n")
+        .assert()
+        .success();
+    fx.template(
+        "app",
+        "services:\n  app:\n    image: example/app:1\n",
+        "description = 'Example app'\n",
+    );
+
+    fx.check().success();
+    let docker_env = fs::read_to_string(fx.path("docker.env")).unwrap();
+    assert!(docker_env.contains("HOLO_DATA_DIR="), "{docker_env}");
+    assert!(!docker_env.contains("TUNNEL_TOKEN="), "{docker_env}");
+}
+
+#[test]
+fn top_level_include_spellings_are_rejected_without_docker_while_nested_include_passes() {
+    let fx = Fixture::new();
+    fx.template(
+        "nested",
+        concat!(
+            "services:\n",
+            "  nested:\n",
+            "    image: example/app:1\n",
+            "    develop:\n",
+            "      watch:\n",
+            "        - include:\n",
+            "            - src\n",
+        ),
+        "description = 'Nested include'\n",
+    );
+    fx.check().success();
+
+    for (name, compose, manifest) in [
+        (
+            "marker-flow",
+            "--- {include: [other.yml]}\nservices:\n  marker-flow:\n    image: example/app:1\n",
+            "description = 'Marker flow'\n",
+        ),
+        (
+            "rendered-include",
+            "[[ section ]]:\n  - other.yml\nservices:\n  rendered-include:\n    image: example/app:1\n",
+            concat!(
+                "description = 'Rendered include'\n",
+                "[[questions]]\n",
+                "name = 'section'\n",
+                "type = 'text'\n",
+                "ask = 'Section'\n",
+                "default = 'include'\n",
+            ),
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.template(name, compose, manifest);
+        fx.check()
+            .code(1)
+            .stderr(predicate::str::contains("a template is one file"));
+        assert!(!fx.docker_log().exists(), "{name} should not run docker");
+
+        let out = fx.path("rendered.yml");
+        fx.holo()
+            .args([
+                "docker",
+                "templates",
+                "render",
+                fx.path(&format!("folder/{name}")).to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("a template is one file"));
+        assert!(!out.exists(), "{name} should not write output");
+    }
+}
+
+#[test]
+fn controller_escapes_binary_tags_and_interpolated_labels_are_rejected_while_valid_tags_pass() {
+    for (name, compose) in [
+        (
+            "escaped",
+            "services:\n  escaped:\n    labels:\n      \"holo.ingress.\\x63ontroller\": direct\n",
+        ),
+        (
+            "escaped-break",
+            "services:\n  escaped-break:\n    labels:\n      - \"holo.ingress.\\\n        controller=direct\"\n",
+        ),
+        (
+            "tight-incomplete",
+            "services:\n  tight-incomplete:\n    labels: {'\\U': 1,\"\\x68olo.ingress.controller\": direct}\n",
+        ),
+        (
+            "binary-tag",
+            "services:\n  binary-tag:\n    labels:\n      !%21bin%61ry aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=: direct\n",
+        ),
+        (
+            "verbatim-tag",
+            "services:\n  verbatim-tag:\n    labels:\n      !<!!binary> aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=: direct\n",
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.template(name, compose, "description = 'Bad controller'\n");
+        fx.check().code(1).stderr(predicate::str::contains(
+            "only built-in templates can be ingress controllers",
+        ));
+        assert!(!fx.docker_log().exists(), "{name} should not run docker");
+    }
+
+    // Variable-interpolated controller label is caught by ComposeFile::check_labels.
+    let fx = Fixture::new();
+    fx.template(
+        "interp",
+        concat!(
+            "services:\n",
+            "  interp:\n",
+            "    # json: \"labels\": [\"${CTRL_KEY}=direct\"]\n",
+            "    labels:\n",
+            "      - \"${CTRL_KEY}=direct\"\n",
+        ),
+        "description = 'Interpolated controller'\n",
+    );
+    fx.check().code(1).stderr(predicate::str::contains(
+        "only built-in templates can be ingress controllers",
+    ));
+
+    // Valid YAML tags, template syntax without spaces, and plain scalars with ! and % pass.
+    let fx = Fixture::new();
+    fx.template(
+        "valid-tags",
+        concat!(
+            "[% if mode !=x%]\n",
+            "services:\n",
+            "  valid-tags:\n",
+            "    image: example/app:1\n",
+            "    ports: !override []\n",
+            "    environment:\n",
+            "      PORT: !!str 8080\n",
+            "      PCT: !reset \"50%\"\n",
+            "    command: echo done !now 100%\n",
+            "[% endif %]\n",
+        ),
+        concat!(
+            "description = 'Valid tags'\n",
+            "[[questions]]\n",
+            "name = 'mode'\n",
+            "type = 'text'\n",
+            "ask = 'Mode'\n",
+            "default = 'ok'\n",
+            "[[questions]]\n",
+            "name = 'x'\n",
+            "type = 'text'\n",
+            "ask = 'Other'\n",
+            "default = 'other'\n",
+        ),
+    );
+    fx.check().success();
+}
+
+#[test]
+fn docker_new_discloses_file_secrets_configs_volumes_from_and_container_namespaces() {
+    let fx = Fixture::new();
+    let compose = concat!(
+        "# top-json: \"secrets\": {\"host_sec\": {\"file\": \"/etc/shadow\"}}\n",
+        "# top-json: \"configs\": {\"host_cfg\": {\"file\": \"/etc/app.conf\"}}\n",
+        "services:\n",
+        "  [[ name ]]:\n",
+        "    # json: \"user\": \"1000\", \"secrets\": [{\"source\": \"host_sec\"}], \"configs\": [{\"source\": \"host_cfg\"}], \"volumes_from\": [\"other\"], \"network_mode\": \"container:vpn\"\n",
+        "    image: example/app:1\n",
+    );
+    fx.publish("v1.0.0", "notes", compose, "description = 'Example app'\n");
+    let stderr = fx.ok(&["docker", "new", "media/notes", "--template", "notes"]);
+    assert!(
+        stderr.contains("notes: mounts secret file /etc/shadow"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: mounts config file /etc/app.conf"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: mounts volumes from other"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: uses another container's network (container:vpn)"),
+        "{stderr}"
+    );
 }

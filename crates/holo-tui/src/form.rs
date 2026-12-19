@@ -1,5 +1,5 @@
 use clap::{Arg, ArgAction};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 
 use crate::action::Action;
@@ -146,7 +146,9 @@ impl FieldValue {
                 };
                 *index = (*index + step) % (choices.len() + 1);
             }
-            (Self::Text { input, .. }, _) => edit_text(input, key),
+            (Self::Text { input, .. }, _) => {
+                let _ = edit_text(input, key);
+            }
             _ => {}
         }
     }
@@ -170,14 +172,19 @@ fn choice(choices: &[String], index: usize) -> Option<&String> {
     choices.get(index.checked_sub(1)?)
 }
 
-pub(crate) fn edit_text(text: &mut String, key: KeyEvent) {
+pub(crate) fn edit_text(text: &mut String, key: KeyEvent) -> bool {
     match (key.code, key.modifiers) {
-        (KeyCode::Char('u'), KeyModifiers::CONTROL) => text.clear(),
-        (KeyCode::Char(ch), _) if !ch.is_control() => text.push(ch),
-        (KeyCode::Backspace, _) => {
-            text.pop();
+        (KeyCode::Char('u'), KeyModifiers::CONTROL) => {
+            let changed = !text.is_empty();
+            text.clear();
+            changed
         }
-        _ => {}
+        (KeyCode::Char(ch), _) if !ch.is_control() => {
+            text.push(ch);
+            true
+        }
+        (KeyCode::Backspace, _) => text.pop().is_some(),
+        _ => false,
     }
 }
 

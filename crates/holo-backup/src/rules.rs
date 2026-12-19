@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::read_or_empty;
-use holo_docker::view::ComposeService;
+use holo_docker_core::view::ComposeService;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde::Deserialize;
 use tracing::warn;
