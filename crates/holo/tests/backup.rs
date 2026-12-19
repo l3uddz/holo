@@ -115,6 +115,10 @@ case "$1" in
     exe=$2
     shift 3
     if [ "$FAKE_HANG" = 1 ] || [ "$FAKE_HANG_OP" = "$2" ]; then
+        if [ "$FAKE_STAGE_ON_HANG" = 1 ] && [ "$2" = extract ]; then
+            mkdir -p "$3"
+            printf 'partial' > "$3/partial"
+        fi
         printf '%s\n' "$$" > "$FAKE_ROOT/$name.pid"
         touch "$FAKE_ROOT/ready"
         exec sleep 60
@@ -4173,6 +4177,49 @@ fn an_interrupt_during_extract_releases_a_blocked_pipe_writer() {
         .assert()
         .code(130)
         .stderr(predicate::str::contains("restore interrupted"));
+}
+
+#[test]
+fn interrupted_extract_cleans_up_staging_directory() {
+    let fx = backed_up();
+    fx.write("data/alpha/data", "live before interrupted restore");
+    let child = restore(&fx)
+        .arg("alpha")
+        .env("FAKE_HANG_OP", "extract")
+        .env("FAKE_STAGE_ON_HANG", "1")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-TERM", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    child
+        .wait_with_output()
+        .unwrap()
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("restore interrupted"));
+    let leftovers: Vec<_> = fs::read_dir(fx.path("data"))
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".alpha.restore-")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "{leftovers:?}");
+    assert!(fx.log().contains("__helper remove "), "{}", fx.log());
+    assert_eq!(
+        fs::read_to_string(fx.path("data/alpha/data")).unwrap(),
+        "live before interrupted restore"
+    );
 }
 
 #[test]

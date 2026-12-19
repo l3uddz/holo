@@ -9,7 +9,9 @@ use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
 use holo_log::{detail, note, step};
 use rustix::fs::{CWD, RenameFlags};
+use rustix::io::Errno;
 use tempfile::{NamedTempFile, TempDir};
+use tracing::warn;
 
 use crate::extract::{self, Owner};
 use crate::manifest::{self, CONFIG_ARCHIVE, Kind, Manifest};
@@ -535,15 +537,13 @@ impl<'a> Planner<'a> {
 
 impl WritePlan {
     fn apply(&self, stage: &Stage) -> Result<()> {
-        if let Action::Replace(old) = &self.action {
-            rename(&self.target, old)?;
-            detail!("previous copy is in {}", old.display());
-        }
-        if let Err(err) = rename(stage.path(), &self.target) {
-            if let Action::Replace(old) = &self.action {
-                rename(old, &self.target).context("could not put the previous copy back")?;
+        match &self.action {
+            Action::Replace(old) => {
+                replace_target(stage.path(), &self.target, old)?;
+                detail!("previous copy is in {}", old.display());
             }
-            return Err(err);
+            Action::Write => rename(stage.path(), &self.target)?,
+            Action::Skip => return Ok(()),
         }
         holo_config::sync_dir(holo_config::parent_dir(&self.target))?;
         detail!("wrote {}", self.target.display());
@@ -554,10 +554,10 @@ impl WritePlan {
         let parent = holo_config::parent_dir(&self.target);
         fs::create_dir_all(parent)?;
         if self.source.is_dir() {
-            let stage = private_dir_in(parent)?;
+            let stage = Stage::Directory(private_dir_in(parent)?);
             copy_tree(&self.source, stage.path())?;
             apply_directory_modes(stage.path(), &self.modes)?;
-            Ok(Stage::Directory(stage))
+            Ok(stage)
         } else {
             let mut stage = NamedTempFile::new_in(parent)?;
             io::copy(&mut File::open(&self.source)?, stage.as_file_mut())?;
@@ -578,6 +578,70 @@ impl Stage {
             Self::File(file) => file.path(),
             Self::Directory(dir) => dir.path(),
         }
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        if let Self::Directory(dir) = self
+            && dir.path().exists()
+        {
+            make_writable_tree(dir.path());
+        }
+    }
+}
+
+/// Restores owner write/search bits across a staged directory tree before
+/// `TempDir::drop` deletes it on an aborted restore.
+fn make_writable_tree(dir: &Path) {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return;
+    };
+    if !meta.file_type().is_dir() {
+        return;
+    }
+    let mode = meta.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700));
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            make_writable_tree(&entry.path());
+        }
+    }
+}
+
+/// Replaces `target` with `stage` and moves the old `target` to `old`.
+/// Uses `RENAME_EXCHANGE` so `target` never disappears, falling back to a
+/// two-step rename only when the filesystem reports `EXCHANGE` unsupported.
+fn replace_target(stage: &Path, target: &Path, old: &Path) -> Result<()> {
+    match rustix::fs::renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE) {
+        Ok(()) => {
+            if let Err(err) = rename(stage, old) {
+                if let Err(back) =
+                    rustix::fs::renameat_with(CWD, stage, CWD, target, RenameFlags::EXCHANGE)
+                {
+                    warn!("could not put the previous copy back: {back}");
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(Errno::INVAL | Errno::NOSYS | Errno::NOTSUP) => {
+            rename(target, old)?;
+            if let Err(err) = rename(stage, target) {
+                if let Err(back) = rename(old, target) {
+                    warn!("could not put the previous copy back: {back:#}");
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+        Err(err) => Err(io::Error::from(err))
+            .with_context(|| format!("exchange {} and {}", stage.display(), target.display())),
     }
 }
 
@@ -1036,5 +1100,54 @@ mod tests {
         manifest.default_stacks_dir = true;
         manifest.stacks[0].relative = Some(PathBuf::from("../media"));
         assert!(paths_for_stacks(&load(), &manifest).is_err());
+    }
+
+    #[test]
+    fn stage_drop_cleans_up_read_only_staged_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("source");
+        let nested = source.join("readonly/sub");
+        fs::create_dir_all(&nested).unwrap();
+        fs::write(nested.join("compose.yml"), "services: {}\n").unwrap();
+
+        let write = WritePlan {
+            source,
+            target: dir.path().join("dest/media"),
+            action: Action::Write,
+            modes: BTreeMap::from([
+                (PathBuf::new(), 0o500),
+                (PathBuf::from("readonly"), 0o500),
+                (PathBuf::from("readonly/sub"), 0o500),
+            ]),
+        };
+        let staged = write.stage().unwrap();
+        let staged_path = staged.path().to_path_buf();
+        assert_eq!(mode_of(&staged_path), 0o500);
+        drop(staged);
+        assert!(
+            !staged_path.exists(),
+            "read-only staged directory should have been removed on drop"
+        );
+    }
+
+    #[test]
+    fn replace_target_swaps_atomically_and_rolls_back_when_old_path_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("config.toml");
+        let old = dir.path().join("config.toml.replaced-now");
+        fs::write(&target, "old\n").unwrap();
+
+        let mut stage = NamedTempFile::new_in(dir.path()).unwrap();
+        io::Write::write_all(stage.as_file_mut(), b"new\n").unwrap();
+        replace_target(stage.path(), &target, &old).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
+
+        // When `old` already exists, rollback restores `target` and keeps the rename error.
+        let mut stage2 = NamedTempFile::new_in(dir.path()).unwrap();
+        io::Write::write_all(stage2.as_file_mut(), b"third\n").unwrap();
+        assert!(replace_target(stage2.path(), &target, &old).is_err());
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new\n");
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old\n");
     }
 }
