@@ -8,7 +8,7 @@ Define the host preferences that `holo config` stores and that holo exports as `
 
 ### Requirement: Config file location
 
-holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml`, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When the file is a link to a missing target, holo SHALL fail when it loads preferences. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
+holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that variable is set and not empty, otherwise at `$XDG_CONFIG_HOME/holo/config.toml` when `XDG_CONFIG_HOME` is set and absolute, otherwise at `$HOME/.config/holo/config.toml`. A missing file SHALL be an empty configuration. When the file is a link to a missing target, holo SHALL fail when it loads preferences. When none of these variables is set, holo SHALL fail with an error that says to set `HOLO_CONFIG` or `HOME`.
 
 #### Scenario: Config file links to a missing target
 
@@ -27,6 +27,12 @@ holo SHALL keep its preferences in a TOML file at `$HOLO_CONFIG` when that varia
 - **GIVEN** `HOLO_CONFIG=holo.toml`
 - **WHEN** the user runs `holo config set hostname server-1`
 - **THEN** holo saves the file as `holo.toml` in the current directory
+
+#### Scenario: Relative XDG_CONFIG_HOME is ignored
+
+- **GIVEN** `HOLO_CONFIG` is unset, `XDG_CONFIG_HOME` is `relative/config`, and `HOME` is `/home/alice`
+- **WHEN** the user runs `holo config path`
+- **THEN** stdout is `/home/alice/.config/holo/config.toml`
 
 ### Requirement: Supported keys
 

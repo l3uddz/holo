@@ -106,13 +106,19 @@ For stack `<stack>`, holo SHALL look for `<docker_network>_<stack>` by exact nam
 
 ### Requirement: Bind-mount paths
 
-Before `up`, holo SHALL create each missing bind-mount source of the resolved configuration that lies strictly inside `data_dir`. A source whose last path part contains a `.` SHALL count as a file, so holo creates only its parent directory. holo SHALL leave alone every path that already exists, including files, sockets, and broken symlinks, and every path outside `data_dir`.
+Before `up`, holo SHALL create each missing bind-mount source of the resolved configuration that lies strictly inside `data_dir`. A source whose last path part contains a `.` SHALL count as a file, so holo creates only its parent directory. holo SHALL leave alone every path that already exists (including files, sockets, and broken symlinks), paths outside `data_dir`, and paths with `..`. Unreadable parent permissions SHALL fail, and dangling symlink parents SHALL stay preserved.
 
 #### Scenario: Paths inside and outside the data directory
 
 - **GIVEN** the default `data_dir` `/opt` and bind sources `/opt/app/config`, `/opt/app/app.conf`, and `/srv/other`
 - **WHEN** the user runs `holo docker up`
 - **THEN** holo creates `/opt/app/config` and `/opt/app`, and does not create `/srv/other`
+
+#### Scenario: Permission denied checking a bind-mount path
+
+- **GIVEN** a parent directory inside `data_dir` denies search permission when checking a bind source
+- **WHEN** the user runs `holo docker up`
+- **THEN** holo fails with the permission error instead of skipping the path
 
 ### Requirement: GHCR login
 
@@ -966,7 +972,7 @@ With the resolved configuration, `holo docker config` and `up` SHALL warn about 
 
 ### Requirement: Offer to commit stack changes
 
-After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git repository that holds a stack the command acted on, once per repository. It SHALL ignore holo's generated `.compose.auto*.yml` files. On a terminal it SHALL list the changes and ask before it commits or pushes; without one it SHALL only print the git commands. The offer SHALL never change the command's exit code.
+After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git repository that holds a stack the command acted on, once per repository, ignoring `.compose.auto*.yml`. It SHALL skip the offer during a merge, cherry-pick, rebase, or detached HEAD, and resolve upstream without globbing. On a terminal it SHALL list changes and ask before committing or pushing; without one it SHALL only print the git commands. The offer SHALL never change the command's exit code.
 
 #### Scenario: Commit and push on a terminal
 
@@ -1021,6 +1027,18 @@ After `holo docker up` or `holo docker down` succeeds, holo SHALL check each git
 - **GIVEN** a repository with an unmerged file after a `git stash pop` with a conflict
 - **WHEN** the user runs `holo docker up` on a terminal
 - **THEN** holo notes that it skips the git offer because the repository has unmerged files, asks nothing, and leaves the index as it was
+
+#### Scenario: Merge in progress with resolved conflicts
+
+- **GIVEN** a stack repository has `MERGE_HEAD` present after resolving merge conflicts
+- **WHEN** `holo docker up` succeeds
+- **THEN** holo skips the commit offer without creating a premature merge commit
+
+#### Scenario: Branch name contains special characters
+
+- **GIVEN** a stack repository is on a branch named `feat/{1,2}.v1` with an upstream configured
+- **WHEN** the user accepts the commit and push offer
+- **THEN** holo resolves the upstream branch literally via `git config` without pattern matching
 
 #### Scenario: Quiet run
 

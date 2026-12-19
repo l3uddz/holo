@@ -25,7 +25,7 @@ Give operators one terminal screen to see registered stacks and their services a
 
 ### Requirement: Stack and service overview
 
-The screen SHALL list registered stacks in the order of `holo docker ls`. It SHALL show the selected stack's path and service rows in name order. The overview SHALL read existing files without changing them. The route column SHALL use the holo labels when the holo hostname is set. Otherwise, it SHALL show a `tunnel` route when `dockflare.enable` is `true` and the Dockflare hostname is set.
+The screen SHALL list registered stacks in the order of `holo docker ls`. It SHALL show the selected stack's path and service rows in name order. The overview SHALL read existing files without changing them. An unmarked empty stack directory SHALL be shown as a stack issue. The route column SHALL use the holo labels when the holo hostname is set. Otherwise, it SHALL show a `tunnel` route when `dockflare.enable` is `true` and the Dockflare hostname is set.
 
 #### Scenario: File and container facts
 
@@ -55,6 +55,12 @@ The screen SHALL list registered stacks in the order of `holo docker ls`. It SHA
 - **WHEN** a stack is disabled, missing, or unreadable
 - **THEN** the stack is listed and the screen shows its state
 - **AND** a disabled stack is dim
+
+#### Scenario: Unmarked empty stack directory
+
+- **GIVEN** a registered stack directory is empty with no services, no base `compose.yml`, and no `.holo-stack` marker (such as an unmounted directory)
+- **WHEN** the TUI loads the stack overview
+- **THEN** the stack is shown with an issue state rather than appearing as a healthy empty stack
 
 #### Scenario: Several containers
 

@@ -305,7 +305,7 @@ Both attempts to list services for labels SHALL run as `docker compose [-f compo
 
 ### Requirement: Link networks file
 
-When any resolved service has a valid `holo.networks` label (not empty or `none`) and no `network_mode`, holo SHALL write `.compose.auto.networks.yml` after the header. For each unique link `<name>` (sorted), holo SHALL declare external `<docker_network>_link_<name>` under `holo_link_<name>` (refusing if the stack already declares that key), attach matching services, and keep `default: {}` only when used. Values SHALL be quoted with `$` as `$$`.
+When any resolved service has a valid `holo.networks` label (not empty or `none`) and no `network_mode`, holo SHALL write `.compose.auto.networks.yml` after the header. For each unique link `<name>` (sorted), holo SHALL declare external `<docker_network>_link_<name>` under `holo_link_<name>` (refusing if the stack already declares that key, including in inactive profiles), attach matching services, and keep `default: {}` only when used. Values SHALL be quoted with `$` as `$$`.
 
 #### Scenario: Two services linked across stacks
 
@@ -336,6 +336,12 @@ When any resolved service has a valid `holo.networks` label (not empty or `none`
 - **GIVEN** the service `db` declares only `networks: { db_internal: {} }` and sets `holo.networks: "postgres"`
 - **WHEN** holo writes `.compose.auto.networks.yml`
 - **THEN** `db` gets only `holo_link_postgres: {}` under `networks`, without adding `default: {}`
+
+#### Scenario: Link key collides with an inactive profile's network
+
+- **GIVEN** an active service sets `holo.networks: "postgres"` and an inactive-profile service declares top-level network key `holo_link_postgres`
+- **WHEN** the user runs `holo docker config` or `holo docker up`
+- **THEN** holo refuses the collision before publishing `.compose.auto.networks.yml`
 
 ### Requirement: Link networks label validation
 

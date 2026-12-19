@@ -1,0 +1,33 @@
+# Tasks
+
+## 1. Filesystem, config, and agent-guidance correctness
+
+- [x] 1.1 `fix(sys): harden Dir::remove fallback and Dir::open bare paths` — Use an atomic counter for staged/aside names and `RENAME_NOREPLACE` -> `linkat` fallback in `Dir::remove`, handle bare relative paths via `parent_dir` in `Dir::open`, and separate `NOTDIR` from `LOOP` in `crates/holo-sys/src/dir.rs`. Verify with unit tests in `dir.rs`.
+- [x] 1.2 `fix(config): require absolute XDG_CONFIG_HOME` — Ignore non-absolute `XDG_CONFIG_HOME` per XDG spec in `holo-config/src/file.rs` and `holo-backup/src/schedule.rs`, and update `docs/configuration.md` and `docs/upgrade-notes.md`. Verify with unit tests and `crates/holo/tests/{cli,backup}.rs`.
+- [x] 1.3 `fix(docker): check stack nesting under lock and roll back add` — Enforce stack nesting inside `Config::add_stack`'s lock (`holo-config`, `holo-docker/src/stacks.rs`) and roll back `config.remove_stack` on `stack.mark()` failure. Verify with unit tests and `crates/holo/tests/cli.rs`.
+- [x] 1.4 `fix(agent): save offered record durably and skip missing stacks` — Replace `Record::save` with `holo_sys::fs::replace(..., AtomicWrite::durable())`, bound `Record::load` with `O_NOFOLLOW`, eliminate double-open in `plan_import`/`refresh_file`, and guard `stacks_dir` fallback with `root.is_dir()` in `crates/holo-agent/src/guidance.rs`. Verify with unit tests in `guidance.rs`.
+
+## 2. YAML override editor and Docker correctness
+
+- [x] 2.1 `fix(docker): fix block-scalar, flow, and sequence bugs in local_yaml` — Track `in_scalar` lines for `check_service`, stop `skip_word` at `,`/`]`/`}`, ignore `:` after `#` in plain `split_key`, reject top-level YAML sequences in `Doc::locate` (`crates/holo-docker/src/local_yaml.rs`), and update `docs/services.md`. Verify with unit tests in `local_yaml.rs` and `crates/holo/tests/cli.rs`.
+- [x] 2.2 `fix(docker): fix DNS stack scanning, Mode enum, and lazy scans` — Skip hidden/non-dir entries before UTF-8 conversion and return `anyhow::Result` in `stacks::root_dirs`, replace `dns_plan::Ownership` implicit `down` inference with `Mode`, pass `raw` to `networks::plan`, make `Deployment::elsewhere` lazy + defer `dns::gate` scan, and use a unique staged filename in `view::backup_view`. Verify with unit tests and `crates/holo/tests/dns.rs`.
+- [x] 2.3 `fix(docker): harden Snapshot rollback, mounts, and stop ordering` — Harden `files::Snapshot` for symlinks/dirs/multi-error restore, propagate `PermissionDenied` and preserve dangling symlink parents (ignoring `..`) in `mounts.rs`, defer `note_removed` and log secondary errors in `deploy::stop`, and update `docs/deploy.md`. Verify with unit tests and `crates/holo/tests/cli.rs`.
+- [x] 2.4 `fix(docker): match ops working_dir and flag empty stacks in overview` — Check existing `working_dir` in `ops.rs` (`ps`, `logs`, `restart`, `exec`), run `overview.rs` `docker ps` in `"/"`, report unmarked empty stacks as `StackIssue` in `overview.rs`, and update `docs/services.md`. Verify with unit tests and `crates/holo/tests/cli.rs`.
+- [x] 2.5 `fix(docker): defer override logs and fix git offer edge cases` — Defer `overrides::apply_flags` completion logs until after save/validation, fix `git::offer_push` upstream globbing and skip merge/cherry-pick/rebase/detached-HEAD states, and verify with unit tests and `crates/holo/tests/cli.rs`.
+- [x] 2.6 `fix(docker): fix template cache, TTY secret prompt, and check edge cases` — Check repo cache before `rate_limited()` in `upgrade_repo.rs`, read TTY secrets through shared `BufRead` via `termios` `ECHO` guard (`community.rs`, `questions.rs`), reject duplicate choices, harden `template_folder.rs`/`scaffold.rs`/`managed.rs`/`conventions.rs`/`dotenv.rs`/`ingress.rs`, and verify with unit tests and `crates/holo/tests/templates.rs`.
+
+## 3. Backup and restore reliability
+
+- [x] 3.1 `fix(backup): clean up restore staging dirs and swap configs atomically` — Add `Helper::remove_cleanup` bypassing `interrupt.cancelled()`, call it on failed/interrupted `extract` or `stop_for_restore`, preserve `exchanged` errors when `stopped.start()` fails (`restore.rs`), check `sent?` before `require_success` (`helper.rs`), and use `RenameFlags::EXCHANGE` plus read-only stage cleanup in `config_archive/restore.rs`. Verify with unit tests and `crates/holo/tests/backup.rs`.
+- [x] 3.2 `fix(backup): type ENOSPC aborts, fix xattr races, and match IDs exactly` — Introduce typed `signals::Aborted`, retry `ERANGE`/skip `ENODATA` in `archive::pax_fields`, convert `stops::Container` to a named struct matching exact ID/name before hex prefix, add `meta.is_file()` + non-negative mtime in `config_archive/backup.rs`, re-check `should_buffer` in `walk.rs`, and keep the lock across `stops::pending` recovery in `run.rs`. Verify with unit tests and `crates/holo/tests/backup.rs`.
+- [x] 3.3 `fix(backup): harden rclone env, download verify, and combined list` — Strip additional disruptive `RCLONE_*` env vars in `rclone.rs`, thread cancellation and `manifest.host` verification into `Remote::download`'s post-download check (`remote.rs`, `verify.rs`), keep `.partial` and finished same-timestamp runs separate in `combined.rs`, and update `docs/backup.md`. Verify with unit tests and `crates/holo/tests/backup.rs`.
+
+## 4. Cloudflare, update, and host diagnostics fixes
+
+- [x] 4.1 `fix(cloudflare): pick unique active zone and check page limit early` — Require JSON array and pick the unique `active` zone in `crates/holo-cloudflare/src/zones.rs` (validating `zone.id` with `segment()`), and enforce `pages <= PAGE_LIMIT` on page 1 in `client.rs::list()`. Verify with unit tests and `crates/holo/tests/dns.rs`.
+- [x] 4.2 `fix(update): support multi-member gzip and pre-check SHA256SUMS` — Switch `crates/holo-update/src/release.rs` to `MultiGzDecoder`, download and parse `SHA256SUMS` before downloading the archive in `update.rs` and `holo-docker/src/repos.rs`, and update `docs/updating.md`. Verify with unit tests and `crates/holo/tests/update.rs`.
+- [x] 4.3 `fix(system): support mixed btrfs, probe timeouts, and mountinfo fields` — Handle `allocation/mixed` and remove redundant mountinfo read in `crates/holo-system/src/btrfs.rs`, add 10s probe timeouts (`Status::Fail`, exit 1, with `HOLO_TEST_PROBE_TIMEOUT_MS` in debug documented in `AGENTS.md`) and `GITHUB_TOKEN`/`GH_TOKEN` in `doctor.rs`, slice from field 6 in `mountinfo::parse_line`, and update `docs/host-setup.md`. Verify with unit tests and `crates/holo/tests/system.rs`.
+
+## 5. Verification
+
+- [x] 5.1 `docs(specs): sync correctness and edge-case specs` — Sync delta specs into `openspec/specs/`, run `openspec validate --all --strict`, and run `mise run ci`.
