@@ -62,7 +62,7 @@ reviews:
         They must not need network access, a real Docker daemon or a btrfs
         filesystem, except the ignored tests in docker_real.rs, which must
         name every object holo-it-<random> and remove only such objects.
-    - path: "crates/holo-docker/src/templates/**"
+    - path: "crates/holo-templates/src/templates/**"
       instructions: >-
         holo update rewrites these managed files on every host. A change must
         raise that template's Template::version and the hash pinned in
