@@ -130,6 +130,8 @@ struct Doc<'a> {
     /// Each line that ended a block scalar, with the indentation of the
     /// line that opened the scalar.
     scalar_ends: Vec<(usize, usize)>,
+    /// Lines that belong to a block scalar's literal body.
+    in_scalar: Vec<bool>,
 }
 
 /// How a block scalar treats the line ends at its end: its header's
@@ -208,6 +210,7 @@ impl<'a> Doc<'a> {
         // is not checked.
         let mut scalar: Option<(usize, usize, Chomp)> = None;
         let mut scalar_ends = Vec::new();
+        let mut in_scalar = vec![false; lines.len()];
         // The depth of the flow collections open at the end of a line.
         let mut flow = 0;
         for (index, line) in lines.iter().enumerate() {
@@ -215,6 +218,7 @@ impl<'a> Doc<'a> {
             let indent = line.text.len() - body.len();
             if let Some((parent, ..)) = scalar {
                 if body.trim_start_matches(BLANK).is_empty() || indent > parent {
+                    in_scalar[index] = true;
                     continue;
                 }
                 scalar_ends.push((index, parent));
@@ -250,6 +254,7 @@ impl<'a> Doc<'a> {
             newline,
             open_end,
             scalar_ends,
+            in_scalar,
         })
     }
 
@@ -366,6 +371,21 @@ impl<'a> Doc<'a> {
             .map_or(block.header + 1, |index| index + 1)
     }
 
+    fn check_top_level(&self) -> Result<(), Refused> {
+        let Some((index, indent)) =
+            (0..self.lines.len()).find_map(|index| Some((index, self.indent(index)?)))
+        else {
+            return Ok(());
+        };
+        if indent > 0 {
+            return Err(refuse(index, "an indented top-level key"));
+        }
+        if is_item(self.body(index)) {
+            return Err(refuse(index, "a list instead of a map"));
+        }
+        Ok(())
+    }
+
     fn locate(&self, service: &str, map: Map) -> Result<Found, Refused> {
         let mut found = Found {
             services: None,
@@ -373,10 +393,7 @@ impl<'a> Doc<'a> {
             map: None,
             indents: [2, 4, 6],
         };
-        let first = (0..self.lines.len()).find_map(|index| Some((index, self.indent(index)?)));
-        if let Some((index, 1..)) = first {
-            return Err(refuse(index, "an indented top-level key"));
-        }
+        self.check_top_level()?;
         let top: Vec<usize> = (0..self.lines.len())
             .filter(|&index| self.indent(index) == Some(0))
             .collect();
@@ -403,7 +420,7 @@ impl<'a> Doc<'a> {
     /// service's block.
     fn check_service(&self, block: Block) -> Result<(), Refused> {
         for index in block.header + 1..block.end {
-            if self.indent(index).is_none() {
+            if self.in_scalar[index] || self.indent(index).is_none() {
                 continue;
             }
             if let Some(reason) = content_problem(self.body(index)) {
@@ -571,7 +588,7 @@ fn is_blank(byte: u8) -> bool {
 fn skip_word(body: &[u8], at: usize) -> usize {
     body[at..]
         .iter()
-        .position(|&byte| is_blank(byte))
+        .position(|&byte| is_blank(byte) || matches!(byte, b',' | b']' | b'}'))
         .map_or(body.len(), |len| at + len)
         - 1
 }
@@ -710,7 +727,12 @@ fn split_key(body: &str) -> Option<(String, &str)> {
         }
         b'-' | b'[' | b'{' | b'&' | b'*' | b'!' | b'?' | b'|' | b'>' | b'#' => return None,
         _ => {
-            let end = body
+            let before_comment = body
+                .match_indices('#')
+                .map(|(at, _)| at)
+                .find(|&at| body[..at].ends_with(BLANK))
+                .unwrap_or(body.len());
+            let end = body[..before_comment]
                 .match_indices(':')
                 .map(|(at, _)| at)
                 .find(|&at| body[at + 1..].is_empty() || body[at + 1..].starts_with(BLANK))?;
@@ -1578,5 +1600,91 @@ mod tests {
     fn a_refusal_never_holds_the_line() {
         let err = refused("services:\n  web:\n    labels: \"s3cret\" !x\n");
         assert!(!err.to_string().contains("s3cret"), "{err}");
+    }
+
+    #[test]
+    fn block_scalar_body_anchor_and_tag_tokens_are_literal() {
+        let text = "\
+services:
+  web:
+    command: |
+      &foo
+      !bar
+      <<: *baz
+";
+        let (out, applied) = apply(
+            text,
+            "web",
+            &[Edit::Set {
+                map: Map::Labels,
+                key: "a",
+                value: "1",
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied, [Applied::Set]);
+        assert!(out.starts_with(text), "{out}");
+        assert!(out.contains("    labels:\n      \"a\": \"1\"\n"), "{out}");
+    }
+
+    #[test]
+    fn flow_word_separators_preserve_flow_depth() {
+        for (line, expect_open, expect_flow) in [
+            (&b"x: [!tag,\"ok\"]"[..], false, 0),
+            (&b"x: [!tag,\"unterminated]"[..], true, 1),
+            (&b"x: {a: &anc}"[..], false, 0),
+        ] {
+            let mut flow = 0;
+            assert_eq!(open_quote(line, &mut flow), expect_open);
+            assert_eq!(flow, expect_flow);
+        }
+    }
+
+    #[test]
+    fn plain_split_key_ignores_colons_inside_comments() {
+        assert_eq!(split_key("KEY # note: keep"), None);
+        assert_eq!(
+            split_key("a#b: 1 # note: keep"),
+            Some(("a#b".to_owned(), " 1 # note: keep"))
+        );
+
+        let text = "\
+services:
+  web:
+    command: [echo, \"hi\"]
+    entrypoint:
+      - KEY # note: keep
+";
+        let (out, applied) = apply(
+            text,
+            "web",
+            &[Edit::Set {
+                map: Map::Labels,
+                key: "a",
+                value: "1",
+            }],
+        )
+        .unwrap();
+        assert_eq!(applied, [Applied::Set]);
+        assert!(out.contains("      - KEY # note: keep\n"), "{out}");
+        assert!(out.contains("    labels:\n      \"a\": \"1\"\n"), "{out}");
+    }
+
+    #[test]
+    fn top_level_sequence_is_refused() {
+        assert_eq!(
+            refused("- services:\n    web: {}\n"),
+            Refused {
+                line: 1,
+                reason: "a list instead of a map",
+            }
+        );
+        assert_eq!(
+            refused("# comment\n- a\n"),
+            Refused {
+                line: 2,
+                reason: "a list instead of a map",
+            }
+        );
     }
 }

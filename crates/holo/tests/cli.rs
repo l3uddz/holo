@@ -8733,3 +8733,26 @@ fn stack_add_refuses_concurrent_nested_registration_under_lock() {
     assert!(stderr.contains("inside stack `outer`"), "{stderr}");
     assert!(!fx.read("config.toml").contains("inner"));
 }
+
+#[test]
+fn override_refuses_top_level_sequence_and_keeps_block_scalar_tokens() {
+    let fx = override_fixture();
+    let seq = "- services:\n    redis: {}\n";
+    fx.write(REDIS_LOCAL, seq);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("line 1"));
+    assert_eq!(fx.read(REDIS_LOCAL), seq);
+
+    let scalar = "services:\n  redis:\n    command: |\n      &foo\n      !bar\n";
+    fx.write(REDIS_LOCAL, scalar);
+    fx.holo()
+        .args(["docker", "override", "redis", "--label", "a=1"])
+        .assert()
+        .success();
+    let updated = fx.read(REDIS_LOCAL);
+    assert!(updated.starts_with(scalar), "{updated}");
+    assert!(updated.contains("\"a\": \"1\""), "{updated}");
+}

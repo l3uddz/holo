@@ -253,7 +253,8 @@ this kind. To make it managed, see
   - A `|` or `>` block scalar whose `|` or `>` stands alone on its line. Put
     it after the key, as in `TOKEN: |`, or use the editor.
   - A byte order mark (invisible bytes some editors put at the start of a
-    file), or a `services:` key that does not start at the left margin.
+    file), a top-level list (`- ...`), or a `services:` key that does not
+    start at the left margin.
   - A comment, or a line of only spaces, that would join a block scalar
     above it when `--unset-label` or `--unset-env` removes the lines
     between them. Use the editor.
