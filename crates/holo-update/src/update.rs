@@ -9,9 +9,9 @@ use std::process::{Command, ExitCode};
 use anyhow::{Context as _, Result, ensure};
 use holo_agent::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_config::{BackupLock, Config};
-use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
 use holo_release::{Client, RateLimited, Release, Version};
+use holo_templates::{TemplateReport, TemplateStatus, update_templates};
 use tracing::{debug, error, warn};
 
 use crate::install::{self, EXECUTABLE, Exe, FileId};

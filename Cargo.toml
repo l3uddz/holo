@@ -28,6 +28,7 @@ holo-log = { path = "crates/holo-log", version = "0.26.0" }
 holo-release = { path = "crates/holo-release", version = "0.26.0" }
 holo-sys = { path = "crates/holo-sys", version = "0.26.0" }
 holo-system = { path = "crates/holo-system", version = "0.26.0" }
+holo-templates = { path = "crates/holo-templates", version = "0.26.0" }
 holo-tui = { path = "crates/holo-tui", version = "0.26.0" }
 holo-update = { path = "crates/holo-update", version = "0.26.0" }
 ignore = "0.4.25"

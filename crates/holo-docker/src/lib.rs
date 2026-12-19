@@ -10,7 +10,6 @@
 
 mod checkout;
 mod cleanup;
-mod community;
 mod controllers;
 mod conventions;
 mod deploy;
@@ -19,30 +18,21 @@ mod dns_plan;
 mod ghcr;
 mod git;
 mod images;
-mod infra;
 mod ingress;
 mod labels;
 mod local_yaml;
-mod managed;
 mod mounts;
 mod networks;
 mod ops;
 mod overrides;
 pub mod overview;
 mod project;
-mod questions;
-mod render;
-mod repos;
-mod scaffold;
 mod stacks;
-mod template_check;
-mod template_folder;
-mod upgrade;
-mod upgrade_repo;
 
 use holo_docker_core::{
     address, compose, dotenv, exec, files, ingress_kind, interrupt, lock, registry, stack, target,
 };
+use holo_templates::{community, infra, repos, scaffold, template_folder};
 
 use std::io::{self, Write as _};
 use std::path::PathBuf;
@@ -55,17 +45,16 @@ use holo_log::{detail, done, note, step};
 use tracing::{debug, warn};
 
 pub use crate::stacks::{StackArgs, run_stack};
-pub use crate::upgrade::{TemplateReport, TemplateService, TemplateStatus, update_templates};
 pub use holo_docker_core::Interrupted;
 
 use crate::address::Address;
 use crate::deploy::Deployment;
-use crate::infra::Names;
 use crate::ingress_kind::Kind;
-use crate::repos::Selector;
-use crate::scaffold::{Ingress, Source, Template};
 use crate::stack::Stack;
 use crate::target::{Order, Selected, registered_stack};
+use holo_templates::infra::Names;
+use holo_templates::repos::Selector;
+use holo_templates::scaffold::{Ingress, Source, Template};
 
 /// Arguments for `holo docker`.
 #[derive(Debug, Args)]
@@ -546,27 +535,8 @@ fn check_new(
              first: `holo config set public_domain <domain>`"
         );
     }
-    check_new_name(config, stack_name, name, source.template())?;
+    scaffold::check_new_name(config, stack_name, name, source.template())?;
     Ok(domain)
-}
-
-/// Refuses a service name that is invalid for `template`, if any, or that
-/// another registered stack uses.
-fn check_new_name(
-    config: &Config,
-    stack_name: &str,
-    name: &str,
-    template: Option<Template>,
-) -> Result<()> {
-    scaffold::check_name(name, template)?;
-    let here = config.stacks().get(stack_name).map(PathBuf::as_path);
-    if let Some(other) = registry::services_elsewhere(config, here).get(name) {
-        bail!(
-            "service {name} already exists in the registered stack {other}; service names must be \
-             unique across registered stacks"
-        );
-    }
-    Ok(())
 }
 
 /// What the user does after creating an autoheal service.

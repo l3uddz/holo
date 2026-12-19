@@ -6,14 +6,14 @@ use std::fmt::Write as _;
 
 use anyhow::{Result, bail, ensure};
 use holo_config::{Config, Key};
+use holo_templates::managed;
+use holo_templates::scaffold::Template;
 use serde_json::{Map, Value};
 use tracing::debug;
 
 use crate::compose::{HEADER, yaml_string as quote};
 use crate::files;
 use crate::ingress::Net;
-use crate::managed;
-use crate::scaffold::Template;
 use crate::stack::Stack;
 
 /// Generated override file for cross-stack link networks; keep it out of
@@ -400,7 +400,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::scaffold::{self, Source};
+    use holo_templates::scaffold::{self, Source};
 
     fn config_with(tmp: &TempDir, stacks: &[&str]) -> Config {
         let mut config = Config::load_from(tmp.path().join("c.toml"), |_| None).unwrap();

@@ -8,25 +8,31 @@ use std::os::fd::AsFd as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
+use holo_docker_core::address::{self, Address};
+use holo_docker_core::dotenv;
+use holo_docker_core::stack::{LOCAL_FILE, SERVICE_FILE, Stack};
+use holo_docker_core::target::registered_stack;
 use holo_log::{detail, done, note};
 use holo_release::Client;
 use tracing::warn;
 
-use crate::address::{self, Address};
 use crate::infra::{self, Names};
 use crate::managed::{self, Origin};
 use crate::questions::{Answer, Prompts};
 use crate::repos::{RepoTemplate, Repos};
-use crate::stack::{LOCAL_FILE, SERVICE_FILE, Stack};
-use crate::target::registered_stack;
+use crate::scaffold::{self, check_new_name};
 use crate::template_check::ComposeFile;
-use crate::{check_new_name, dotenv, scaffold};
 
 /// Creates the service at `target` from the template `name` of `repo`, or
 /// of the first repository that has it. Every check that needs no template
 /// comes before the first request, and holo stores and writes nothing
 /// before the last check.
-pub(crate) fn create(
+///
+/// # Errors
+///
+/// Fails if the target address, template, answers, Compose validation,
+/// secret storage, or file creation fails.
+pub fn create(
     config: &mut Config,
     target: &str,
     repo: Option<&str>,
@@ -72,12 +78,13 @@ pub(crate) fn create(
 /// Asks the questions of the service at `address` again, with the latest
 /// release of its template, and rewrites its file. `force` also replaces a
 /// file that was edited by hand.
-pub(crate) fn configure(
-    config: &mut Config,
-    address: &str,
-    set: &[String],
-    force: bool,
-) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails if the service is not found or not managed by a repository template,
+/// was hand-edited without `force`, fails template/Compose checks, or cannot
+/// be rewritten.
+pub fn configure(config: &mut Config, address: &str, set: &[String], force: bool) -> Result<()> {
     let found = address::find(config, &Address::parse(address)?)?;
     let id = found.id();
     let file = managed::inspect(found.service.dir())?;

@@ -12,16 +12,18 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_config::Config;
+use holo_docker_core::compose::yaml_string;
+use holo_docker_core::files;
+use holo_docker_core::ingress_kind::Kind;
+use holo_docker_core::registry;
+use holo_docker_core::stack::{OLD_GROUPS, SERVICE_FILE, Stack, is_dns_label};
 
-use crate::compose::yaml_string;
-use crate::files;
-use crate::ingress::Kind;
 use crate::managed;
-use crate::stack::{OLD_GROUPS, SERVICE_FILE, Stack, is_dns_label};
 
 /// A built-in template, chosen with `--template`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
-pub(crate) enum Template {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Template {
     /// Dockflare, Redis, a Docker socket proxy and cloudflared
     Dockflare,
     /// caddy-docker-proxy for direct routes, and a Docker socket proxy
@@ -32,19 +34,21 @@ pub(crate) enum Template {
 
 impl Template {
     /// Every built-in template.
-    pub(crate) const ALL: [Self; 3] = [Self::Dockflare, Self::Caddy, Self::Autoheal];
+    pub const ALL: [Self; 3] = [Self::Dockflare, Self::Caddy, Self::Autoheal];
 
     /// Whether the template makes a host-wide service, which runs once per
     /// host in the infra stack. Every template states it, with no wildcard,
     /// so a new one has to choose.
-    pub(crate) const fn is_infra(self) -> bool {
+    #[must_use]
+    pub const fn is_infra(self) -> bool {
         match self {
             Self::Dockflare | Self::Caddy | Self::Autoheal => true,
         }
     }
 
     /// The name that `--template` and a managed file's header use.
-    pub(crate) const fn name(self) -> &'static str {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
         match self {
             Self::Dockflare => "dockflare",
             Self::Caddy => "caddy",
@@ -53,7 +57,8 @@ impl Template {
     }
 
     /// Description for the template list.
-    pub(crate) const fn description(self) -> &'static str {
+    #[must_use]
+    pub const fn description(self) -> &'static str {
         match self {
             Self::Dockflare => "Manage Cloudflare tunnel routes",
             Self::Caddy => "Serve direct routes through Caddy",
@@ -62,7 +67,8 @@ impl Template {
     }
 
     /// The template named `name`, if this holo has it.
-    pub(crate) fn from_name(name: &str) -> Option<Self> {
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
         Self::ALL
             .into_iter()
             .find(|template| template.name() == name)
@@ -70,7 +76,8 @@ impl Template {
 
     /// The template's version. Raise it with every change to its text, so
     /// `holo update` rewrites the files made from an older one.
-    pub(crate) const fn version(self) -> u32 {
+    #[must_use]
+    pub const fn version(self) -> u32 {
         match self {
             Self::Dockflare => 10,
             Self::Caddy => 7,
@@ -80,7 +87,8 @@ impl Template {
 
     /// The suffixes of the helper services that the template defines beside
     /// the service `name`: each Compose service is `name` and a suffix.
-    pub(crate) const fn helpers(self) -> &'static [&'static str] {
+    #[must_use]
+    pub const fn helpers(self) -> &'static [&'static str] {
         match self {
             Self::Dockflare => &["-redis", "-socket-proxy", "-cloudflared"],
             Self::Caddy | Self::Autoheal => &["-socket-proxy"],
@@ -88,7 +96,8 @@ impl Template {
     }
 
     /// The template's text for the service `name`, a DNS label.
-    pub(crate) fn render(self, name: &str) -> String {
+    #[must_use]
+    pub fn render(self, name: &str) -> String {
         match self {
             Self::Dockflare => DOCKFLARE.replace(NAME, name),
             Self::Caddy => CADDY.replace(NAME, name),
@@ -111,21 +120,25 @@ const AUTOHEAL: &str = include_str!("templates/autoheal.yml");
 
 /// What a new service is made from.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum Source<'a> {
+pub enum Source<'a> {
     /// holo's default template for one image, with an optional route.
     Image {
+        /// Container image reference.
         image: &'a str,
+        /// Optional route configuration.
         ingress: Option<Ingress>,
     },
     /// A built-in template.
     Template(Template),
 }
 
-/// A tunnel route for a new service: who can reach it, and its port.
+/// A tunnel or direct route for a new service: who can reach it, and its port.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Ingress {
-    pub(crate) kind: Kind,
-    pub(crate) port: u16,
+pub struct Ingress {
+    /// Route kind (`public`, `private`, or `direct`).
+    pub kind: Kind,
+    /// Container port served by the route.
+    pub port: u16,
 }
 
 /// The suffix of the hostname that holo's image template gives a service.
@@ -160,7 +173,12 @@ fn max_name(template: Option<Template>) -> usize {
 /// Refuses a service name that is no lowercase DNS label, that is too long
 /// for the names a service from the built-in `template`, if any, derives
 /// from it, or that is the name of a folder of the old layout.
-pub(crate) fn check_name(name: &str, template: Option<Template>) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if `name` is not a valid lowercase DNS label for `template`
+/// or uses a reserved legacy group name.
+pub fn check_name(name: &str, template: Option<Template>) -> Result<()> {
     let max = max_name(template);
     // Compose needs at least two characters in `container_name`, which
     // every template sets to the name.
@@ -181,8 +199,34 @@ pub(crate) fn check_name(name: &str, template: Option<Template>) -> Result<()> {
     Ok(())
 }
 
+/// Refuses a service name that is invalid for `template`, if any, or that
+/// another registered stack uses.
+///
+/// # Errors
+///
+/// Returns an error if [`check_name`] fails or another registered stack
+/// already has a service named `name`.
+pub fn check_new_name(
+    config: &Config,
+    stack_name: &str,
+    name: &str,
+    template: Option<Template>,
+) -> Result<()> {
+    check_name(name, template)?;
+    let here = config.stacks().get(stack_name).map(PathBuf::as_path);
+    if let Some(other) = registry::services_elsewhere(config, here).get(name) {
+        bail!(
+            "service {name} already exists in the registered stack {other}; service names must be \
+             unique across registered stacks"
+        );
+    }
+    Ok(())
+}
+
 impl Source<'_> {
-    pub(crate) fn template(self) -> Option<Template> {
+    /// The built-in template for this source, if any.
+    #[must_use]
+    pub const fn template(self) -> Option<Template> {
         match self {
             Self::Image { .. } => None,
             Self::Template(template) => Some(template),
@@ -191,7 +235,12 @@ impl Source<'_> {
 }
 
 /// Creates `<name>/compose.yml` in `stack` and returns its path.
-pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> {
+///
+/// # Errors
+///
+/// Returns an error if the service name or image reference is invalid, the
+/// directory already exists, or writing the file fails.
+pub fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> {
     check_name(name, source.template())?;
     if let Source::Image { image, .. } = source {
         ensure!(
@@ -313,7 +362,7 @@ fn is_digest(digest: &str) -> bool {
 
 /// The `user:` value that runs a service as the host user. It fails with
 /// the way out when `uid` or `gid` is not set, instead of resolving to `:`.
-pub(crate) const USER: &str =
+pub const USER: &str =
     "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}";
 
 /// Every value is quoted, so names such as `123` or `true` stay strings.

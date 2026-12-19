@@ -9,8 +9,8 @@ use std::process::Command;
 use anyhow::Context as _;
 use holo_config::Config;
 use holo_sys::process::CancelHandle;
+use holo_templates::managed::{self, Action};
 
-use crate::managed::{self, Action};
 use crate::stack::Service;
 use crate::target::{self, Order, Selected};
 
@@ -362,7 +362,7 @@ mod tests {
     use std::path::Path;
 
     use super::*;
-    use crate::scaffold::Template as Builtin;
+    use holo_templates::scaffold::Template as Builtin;
     use tempfile::TempDir;
 
     #[test]

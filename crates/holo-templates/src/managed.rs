@@ -25,16 +25,16 @@ use std::io::{self, Read as _};
 use std::path::Path;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use holo_docker_core::files::{self, Dir, Entry, Version, cannot_read};
+use holo_docker_core::stack::{SERVICE_FILE, is_dns_label};
 use holo_release::Version as ReleaseVersion;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use sha2::{Digest as _, Sha256};
 
-use crate::files::{self, Dir, Entry, Version, cannot_read};
 use crate::questions::{Answer, Answers};
 use crate::render;
 use crate::repos::RepoTemplate;
 use crate::scaffold::Template;
-use crate::stack::{SERVICE_FILE, is_dns_label};
 
 /// What a managed file's first line starts with.
 const MARKER: &[u8] = b"# holo-template:";
@@ -47,19 +47,27 @@ const TEMPLATE_NAME_LIMIT: usize = 32;
 
 /// The parsed first line of a managed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Header {
-    pub(crate) template: String,
-    pub(crate) origin: Origin,
-    pub(crate) service: String,
-    pub(crate) sha256: String,
+pub struct Header {
+    /// Template name recorded in the header.
+    pub template: String,
+    /// Built-in or repository origin and version.
+    pub origin: Origin,
+    /// Service name recorded in the header.
+    pub service: String,
+    /// SHA-256 hex digest of the file body.
+    pub sha256: String,
 }
 
 /// The source of a managed template and its version there.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Origin {
+pub enum Origin {
+    /// A built-in holo template with its integer version.
     BuiltIn(u32),
+    /// A community repository template with its release version.
     Repository {
+        /// Repository slug (`owner/repo`).
         repo: String,
+        /// Release version.
         version: ReleaseVersion,
     },
 }
@@ -102,14 +110,17 @@ impl Header {
     }
 
     /// The built-in template and integer version, if this file uses one.
-    pub(crate) fn built_in(&self) -> Option<(Template, u32)> {
+    #[must_use]
+    pub fn built_in(&self) -> Option<(Template, u32)> {
         let Origin::BuiltIn(version) = self.origin else {
             return None;
         };
         Template::from_name(&self.template).map(|template| (template, version))
     }
 
-    pub(crate) fn version(&self) -> String {
+    /// Formats the recorded version string.
+    #[must_use]
+    pub fn version(&self) -> String {
         match &self.origin {
             Origin::BuiltIn(version) => version.to_string(),
             Origin::Repository { version, .. } => version.to_string(),
@@ -165,7 +176,8 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
 
 /// The managed file for `template` and the service `name`: its header line,
 /// then the rendered template.
-pub(crate) fn managed(template: Template, name: &str) -> String {
+#[must_use]
+pub fn managed(template: Template, name: &str) -> String {
     let body = template.render(name);
     let header = Header {
         template: template.name().to_owned(),
@@ -222,10 +234,11 @@ pub(crate) fn from_repository(
 /// A managed file as read, with the service directory it was found in, so a
 /// later write goes to that directory and can tell whether the file changed.
 #[derive(Debug)]
-pub(crate) struct Inspected {
-    pub(crate) header: Header,
+pub struct Inspected {
+    /// Parsed header from the first line of the file.
+    pub header: Header,
     /// Whether the body no longer matches the header's checksum.
-    pub(crate) edited: bool,
+    pub edited: bool,
     /// The service directory, opened without following a link.
     dir: Dir,
     version: Version,
@@ -263,7 +276,12 @@ impl Inspected {
 /// Reads the `compose.yml` in `dir`, a service directory. Gives `None` for a
 /// file that isn't managed, and an error for a managed file behind a link,
 /// another file type, a malformed header, or a read error.
-pub(crate) fn inspect(dir: &Path) -> Result<Option<Inspected>> {
+///
+/// # Errors
+///
+/// Fails when the directory or file cannot be inspected, is not a regular
+/// file, is a managed file behind a link, or has a malformed header.
+pub fn inspect(dir: &Path) -> Result<Option<Inspected>> {
     let path = dir.join(SERVICE_FILE);
     // The service directory and the file are each
     // opened without following a link, relative to the one before.
@@ -340,19 +358,30 @@ fn parse(bytes: &[u8], limit: u64) -> Option<(Header, bool)> {
 
 /// What `holo update` does with a managed file.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Action {
+pub enum Action {
     /// Its version is this holo's or newer.
     Current,
     /// An older version, unchanged since holo wrote it.
-    Update { template: Template, to: u32 },
+    Update {
+        /// Built-in template to update.
+        template: Template,
+        /// Target template version.
+        to: u32,
+    },
     /// An older version with hand edits.
-    Edited { template: Template, to: u32 },
+    Edited {
+        /// Built-in template that has a newer version.
+        template: Template,
+        /// Target template version.
+        to: u32,
+    },
     /// A template this holo doesn't have.
     Unknown,
 }
 
 /// What to do with a managed file with `header`, `edited` or not.
-pub(crate) fn plan(header: &Header, edited: bool) -> Action {
+#[must_use]
+pub fn plan(header: &Header, edited: bool) -> Action {
     let Some((template, version)) = header.built_in() else {
         return Action::Unknown;
     };

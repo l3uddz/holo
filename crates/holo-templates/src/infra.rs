@@ -6,22 +6,26 @@ use std::collections::BTreeSet;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
+use holo_docker_core::address::Address;
+use holo_docker_core::registry;
+use holo_docker_core::stack::{INFRA_STACK, Service, Stack};
 use holo_log::done;
 use tracing::{debug, warn};
 
-use crate::address::Address;
 use crate::managed::{self, Inspected, Origin};
-use crate::registry;
 use crate::scaffold::Template;
-use crate::stack::{INFRA_STACK, Service, Stack};
 use crate::template_check::ComposeFile;
 
 /// The fixed name of the infra stack.
-pub(crate) const NAME: &str = INFRA_STACK;
+pub const NAME: &str = INFRA_STACK;
 
 /// The stack that `holo docker new <address> --template <template>` uses for
 /// an infra template: always `infra`, so an address may name no other stack.
-pub(crate) fn target(address: &Address<'_>, template: Template) -> Result<&'static str> {
+///
+/// # Errors
+///
+/// Fails if `address` explicitly names a stack other than `infra`.
+pub fn target(address: &Address<'_>, template: Template) -> Result<&'static str> {
     match address.stack {
         None | Some(NAME) => Ok(NAME),
         Some(_) => bail!(
@@ -62,7 +66,7 @@ struct Defined {
 /// The Compose service names of a stack that holo knows: each folder, and
 /// the names that the file of a template service defines.
 #[derive(Default)]
-pub(crate) struct Names {
+pub struct Names {
     defined: Vec<Defined>,
     folders: Vec<String>,
 }
@@ -71,7 +75,11 @@ impl Names {
     /// Reads the names of `stack`, except those of the service folder
     /// `skip`. It reads each file from a repository template with Compose,
     /// and warns about one that Compose refuses.
-    pub(crate) fn read(stack: &Stack, config: &Config, skip: Option<&str>) -> Result<Self> {
+    ///
+    /// # Errors
+    ///
+    /// Fails if the stack's services cannot be listed.
+    pub fn read(stack: &Stack, config: &Config, skip: Option<&str>) -> Result<Self> {
         let mut names = Self::default();
         for service in stack.services()? {
             if skip == Some(service.name()) {
@@ -119,7 +127,12 @@ impl Names {
     /// `stack_name` when a template service of that stack defines a Compose
     /// service of that name. Compose would merge the two definitions
     /// without a word.
-    pub(crate) fn check_service(&self, stack_name: &str, name: &str) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a template service in the stack already defines
+    /// `name`.
+    pub fn check_service(&self, stack_name: &str, name: &str) -> Result<()> {
         if let Some(Defined {
             owner, template, ..
         }) = self.defined.iter().find(|defined| defined.name == name)
@@ -145,12 +158,12 @@ impl Names {
 
     /// Refuses a `helper` that the template called `template` defines when
     /// the stack registered as `stack_name` already uses that name.
-    pub(crate) fn check_helper(
-        &self,
-        stack_name: &str,
-        template: &str,
-        helper: &str,
-    ) -> Result<()> {
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `helper` clashes with a service folder or a
+    /// template-defined Compose service in the stack.
+    pub fn check_helper(&self, stack_name: &str, template: &str, helper: &str) -> Result<()> {
         ensure!(
             !self.folders.iter().any(|folder| folder == helper)
                 && !self.defined.iter().any(|defined| defined.name == helper),
@@ -179,7 +192,11 @@ fn built_in_names(template: Template, owner: &str, recorded: &str) -> Vec<String
 /// The Compose service names that the files of `stack` from built-in
 /// templates define: each template service and its helpers. Runs no
 /// `docker` command.
-pub(crate) fn managed_names(stack: &Stack) -> Result<BTreeSet<String>> {
+///
+/// # Errors
+///
+/// Fails if the stack's services cannot be listed.
+pub fn managed_names(stack: &Stack) -> Result<BTreeSet<String>> {
     Ok(stack
         .services()?
         .iter()
@@ -212,7 +229,12 @@ pub(crate) fn existing(config: &Config, template: Template) -> Option<String> {
 }
 
 /// Refuses a second service of `template` on this host.
-pub(crate) fn check_unique(config: &Config, template: Template) -> Result<()> {
+///
+/// # Errors
+///
+/// Returns an error if another registered stack already has a service created
+/// from `template`.
+pub fn check_unique(config: &Config, template: Template) -> Result<()> {
     if let Some(id) = existing(config, template) {
         bail!(
             "this host already has a {t} service: {id}; a host runs one",
@@ -240,7 +262,11 @@ fn misplaced(stack: &Stack) -> Result<Vec<(Service, Template)>> {
 /// Refuses the stack `stack`, registered as `name`, when it is not `infra`
 /// and holds an enabled service from an infra template. The error names
 /// each one and how to move it.
-pub(crate) fn check(name: &str, stack: &Stack) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails if the stack cannot be read or contains a misplaced infra service.
+pub fn check(name: &str, stack: &Stack) -> Result<()> {
     match misplaced_message(name, stack)? {
         Some(message) => bail!(message),
         None => Ok(()),
@@ -249,7 +275,11 @@ pub(crate) fn check(name: &str, stack: &Stack) -> Result<()> {
 
 /// What [`check`] refuses, as a message, or `None` when the stack may
 /// deploy. Fails only when the stack's services cannot be read.
-pub(crate) fn misplaced_message(name: &str, stack: &Stack) -> Result<Option<String>> {
+///
+/// # Errors
+///
+/// Fails if the stack's services cannot be listed.
+pub fn misplaced_message(name: &str, stack: &Stack) -> Result<Option<String>> {
     if name == NAME {
         return Ok(None);
     }
@@ -287,7 +317,11 @@ pub(crate) fn misplaced_message(name: &str, stack: &Stack) -> Result<Option<Stri
 
 /// The registered infra stack. When `infra` is not registered, creates
 /// `<stacks_dir>/infra` as `holo stack new infra` does and registers it.
-pub(crate) fn ensure(config: &mut Config) -> Result<Stack> {
+///
+/// # Errors
+///
+/// Fails if opening or creating the `infra` stack fails.
+pub fn ensure(config: &mut Config) -> Result<Stack> {
     if let Some(path) = config.stacks().get(NAME) {
         return Stack::open(path).with_context(|| format!("registered stack `{NAME}`"));
     }

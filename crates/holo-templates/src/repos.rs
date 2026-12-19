@@ -37,17 +37,26 @@ fn reject_local_repo(repo: &str) -> Result<()> {
 
 /// What `--template` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Selector<'a> {
+pub enum Selector<'a> {
+    /// A built-in holo template.
     BuiltIn(Template),
     /// A template of one repository, or of the first one that has it.
     Repository {
+        /// Optional repository slug (`owner/repo`).
         repo: Option<&'a str>,
+        /// Template folder name.
         name: &'a str,
     },
 }
 
 impl<'a> Selector<'a> {
-    pub(crate) fn parse(text: &'a str) -> Result<Self> {
+    /// Parses a `--template` selector as either a built-in template or a
+    /// repository template reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the template name or repository slug is invalid.
+    pub fn parse(text: &'a str) -> Result<Self> {
         if let Some(template) = Template::from_name(text) {
             return Ok(Self::BuiltIn(template));
         }
@@ -634,7 +643,11 @@ struct Row {
 
 /// List usable names even if a repository fails. An earlier failure blocks
 /// all short names underneath it, just as it blocks lookup.
-pub(crate) fn list(config: &Config, json: bool) -> Result<ExitCode> {
+///
+/// # Errors
+///
+/// Fails if creating the GitHub client or writing to stdout fails.
+pub fn list(config: &Config, json: bool) -> Result<ExitCode> {
     let client = Client::new(config, env!("CARGO_PKG_VERSION"))?;
     let mut repos = Repos::new(config, &client);
     let mut rows: Vec<_> = Template::ALL

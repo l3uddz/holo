@@ -5,15 +5,16 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use holo_config::Config;
+use holo_docker_core::dotenv;
 use holo_log::{detail, done, note};
 use holo_release::{Client, Version};
 use tracing::{error, warn};
 
+use crate::community;
 use crate::managed::{self, Inspected};
 use crate::questions::Update;
 use crate::repos::{RepoTemplate, Repos};
 use crate::upgrade::{Mode, TemplateStatus, edited_by_hand, note_current};
-use crate::{community, dotenv};
 
 /// A managed file from a repository, and what its header records.
 pub(crate) struct RepoFile<'f> {

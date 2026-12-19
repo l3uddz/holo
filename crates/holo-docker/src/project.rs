@@ -14,8 +14,9 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use tracing::debug;
 
+use holo_templates::infra;
+
 use crate::exec::Cmd;
-use crate::infra;
 use crate::interrupt::Interrupt;
 use crate::registry::{StackNesting, stack_nesting};
 

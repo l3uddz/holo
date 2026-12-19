@@ -8,9 +8,10 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt as _;
 use std::path::{Path, PathBuf};
 
+use holo_templates::scaffold;
 use serde_json::{Map, Value};
 
-use crate::{compose, scaffold};
+use crate::compose;
 
 /// The host facts the checks compare a service with.
 pub(crate) struct Host {

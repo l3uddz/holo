@@ -7,6 +7,9 @@ use std::path::PathBuf;
 use anyhow::{Result, anyhow};
 use holo_config::{Config, Key, Source};
 use holo_log::{done, note, step};
+use holo_templates::infra;
+use holo_templates::managed;
+use holo_templates::scaffold::Template;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -20,17 +23,14 @@ use crate::exec::{self, Cmd, Runner};
 use crate::files::{self, Snapshot};
 use crate::ghcr::{self, Credentials};
 use crate::images;
-use crate::infra;
 use crate::ingress::{self, Net, Plan, Settings};
 use crate::interrupt::{Interrupt, Interrupted};
 use crate::labels;
 use crate::lock::{NetworksLock, StackLock};
-use crate::managed;
 use crate::mounts;
 use crate::networks;
 use crate::project;
 use crate::registry;
-use crate::scaffold::Template;
 use crate::stack::{LOCAL_FILE, Service, Stack};
 
 /// Minimum Caddy template version that includes `<name>_egress` so Caddy keeps

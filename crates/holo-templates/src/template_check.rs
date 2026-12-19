@@ -7,10 +7,11 @@ use std::fs;
 use anyhow::{Context as _, Result, anyhow, ensure};
 use serde_json::Value;
 
-use crate::compose::parse_config;
-use crate::exec::Cmd;
+use holo_docker_core::compose::parse_config;
+use holo_docker_core::exec::Cmd;
+use holo_docker_core::stack::{SERVICE_FILE, is_dns_label};
+
 use crate::scaffold::MAX_LABEL;
-use crate::stack::{SERVICE_FILE, is_dns_label};
 
 /// How a path below the data folder starts in a template.
 const DATA_DIR: &str = "${HOLO_DATA_DIR}/";

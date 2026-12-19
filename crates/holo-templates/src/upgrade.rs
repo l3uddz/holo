@@ -7,13 +7,13 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use holo_config::Config;
+use holo_docker_core::stack::{LOCAL_FILE, SERVICE_FILE, Service, Stack};
 use holo_log::{done, note};
 use holo_release::Client;
 use tracing::{debug, error, warn};
 
 use crate::managed::{self, Action, Inspected, Origin};
 use crate::scaffold::Template;
-use crate::stack::{LOCAL_FILE, SERVICE_FILE, Service, Stack};
 use crate::upgrade_repo::{RepoFile, RepoUpdates};
 
 /// What [`update_templates`] found and did.

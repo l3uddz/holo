@@ -12,13 +12,13 @@ use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
+use holo_docker_core::files;
 use holo_log::done;
 use holo_release::Version as ReleaseVersion;
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
 use rustix::io::Errno;
 use tracing::{error, warn};
 
-use crate::files;
 use crate::managed::{self, FIRST_LINE_LIMIT};
 use crate::questions::Answers;
 use crate::render;
@@ -30,18 +30,28 @@ use crate::scaffold;
 use crate::template_check::ComposeFile;
 
 /// Options for `holo docker templates render`.
-pub(crate) struct RenderRequest<'a> {
-    pub(crate) folder: &'a Path,
-    pub(crate) service: Option<&'a str>,
-    pub(crate) answers: Option<&'a Path>,
-    pub(crate) set: &'a [String],
-    pub(crate) output: Option<&'a Path>,
+pub struct RenderRequest<'a> {
+    /// Local template folder to render.
+    pub folder: &'a Path,
+    /// Optional service name override (defaults to the folder name).
+    pub service: Option<&'a str>,
+    /// Optional path to a JSON answers file.
+    pub answers: Option<&'a Path>,
+    /// Repeated `key=value` answer overrides.
+    pub set: &'a [String],
+    /// Optional output file path (defaults to stdout).
+    pub output: Option<&'a Path>,
 }
 
 type FileId = (u64, u64);
 
 /// Renders one local template folder non-interactively to stdout or a file.
-pub(crate) fn render(request: &RenderRequest<'_>) -> Result<()> {
+///
+/// # Errors
+///
+/// Fails if reading the template or answers fails, answers are invalid,
+/// rendering fails, or writing the output fails.
+pub fn render(request: &RenderRequest<'_>) -> Result<()> {
     let dir = normalize_dir(request.folder);
     let name = template_dir_name(&dir)?;
     let (contents, mut inputs) = read_local_template(&dir, &name)?;
@@ -79,7 +89,11 @@ const COMBINATIONS: usize = 256;
 
 /// Checks each template in `folder` by the rules for a release, and logs
 /// one line for a valid template and one error for each problem.
-pub(crate) fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
+///
+/// # Errors
+///
+/// Fails if `folder` cannot be read or contains no template subdirectories.
+pub fn check(folder: &Path, config: &Config) -> Result<ExitCode> {
     let envs = config.preference_exports();
     let mut found = false;
     let mut failed = false;
