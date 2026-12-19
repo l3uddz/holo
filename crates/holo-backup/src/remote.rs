@@ -520,6 +520,9 @@ impl<'a> Remote<'a> {
         let upload_failed = upload?;
         let expiry_failed = self.expire(plan.expiries(keep), summary.as_deref_mut())?;
         let keep_local = run::keep_count(config, Key::BackupKeepLocal)?;
+        if keep_local == 0 {
+            run::refresh_estimate_cache(config, base, self.host);
+        }
         let local_plan = retention::local_plan(&local, self.host, keep_local, Some(&plan));
         warn_pending(plan.pending_count(), local_plan.kept_not_uploaded);
         let local_failed = run::delete_local_runs(base, &local_plan, self.interrupt, summary)?;
