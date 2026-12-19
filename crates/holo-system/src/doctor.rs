@@ -6,9 +6,11 @@
 //! host.
 
 use std::fs;
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read as _, Write};
 use std::os::unix::fs::PermissionsExt as _;
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result};
 use holo_config::{Config, Key};
@@ -16,10 +18,16 @@ use serde::Serialize;
 
 use crate::btrfs::{self, Health};
 
-const CREDENTIAL_NAMES: [&str; 5] = [
+const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROBE_POLL: Duration = Duration::from_millis(10);
+const PROBE_OUTPUT_LIMIT: u64 = 1024 * 1024;
+
+const CREDENTIAL_NAMES: [&str; 7] = [
     "GHCR_TOKEN",
     "CLOUDFLARE_API_TOKEN",
     "TUNNEL_TOKEN",
+    "GITHUB_TOKEN",
+    "GH_TOKEN",
     "PUSHOVER_APP_TOKEN",
     "PUSHOVER_USER_KEY",
 ];
@@ -133,6 +141,14 @@ fn check_docker() -> (Check, bool) {
             Check::new(Status::Fail, "docker", "cannot reach the Docker daemon"),
             true,
         ),
+        Probe::TimedOut => (
+            Check::new(
+                Status::Fail,
+                "docker",
+                "timed out waiting for the Docker daemon",
+            ),
+            true,
+        ),
         Probe::NotFound => (
             Check::new(Status::Fail, "docker", "`docker` not found on PATH"),
             false,
@@ -164,6 +180,7 @@ fn check_compose(docker_present: bool) -> Check {
             };
             Check::new(Status::Ok, "compose", detail)
         }
+        Probe::TimedOut => Check::new(Status::Fail, "compose", "timed out checking docker compose"),
         Probe::Failed | Probe::NotFound | Probe::Error(_) => Check::new(
             Status::Fail,
             "compose",
@@ -342,6 +359,7 @@ fn check_rclone(config: &Config) -> Check {
             "rclone",
             "`rclone` not found on PATH (required for backup_remote)",
         ),
+        Probe::TimedOut => Check::new(Status::Fail, "rclone", "timed out running `rclone version`"),
         Probe::Failed | Probe::Error(_) => {
             Check::new(Status::Fail, "rclone", "`rclone version` failed")
         }
@@ -355,12 +373,13 @@ fn has_credential(config: &Config, name: &str) -> bool {
 }
 
 /// Checks whether a known credential is available where holo actually reads
-/// it: Pushover keys are read only from `holo env` (`env.toml`), while the
-/// others also read the process environment.
+/// it: Pushover keys are read only from `holo env` (`env.toml`), `GH_TOKEN`
+/// is read only from the process environment, and the others read both.
 fn has_credential_with(config: &Config, name: &str, in_env: impl FnOnce(&str) -> bool) -> bool {
-    if config
-        .variable(name)
-        .is_some_and(|(value, _)| !value.is_empty())
+    if name != "GH_TOKEN"
+        && config
+            .variable(name)
+            .is_some_and(|(value, _)| !value.is_empty())
     {
         return true;
     }
@@ -397,26 +416,78 @@ fn check_credentials(present: impl Fn(&str) -> bool) -> Check {
 enum Probe {
     Ok(String),
     Failed,
+    TimedOut,
     NotFound,
     Error(String),
+}
+
+fn probe_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Some(ms) = std::env::var_os("HOLO_TEST_PROBE_TIMEOUT_MS")
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.parse::<u64>().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    PROBE_TIMEOUT
 }
 
 /// Runs a diagnostic command without forwarding stored `holo env` secrets and
 /// discards stderr so host diagnostics cannot leak sensitive context text.
 fn run_probe(program: &str, args: &[&str]) -> Probe {
-    let output = Command::new(program)
+    run_probe_with_timeout(program, args, probe_timeout())
+}
+
+fn run_probe_with_timeout(program: &str, args: &[&str], timeout: Duration) -> Probe {
+    let mut child = match Command::new(program)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .output();
-    match output {
-        Ok(out) if out.status.success() => {
-            Probe::Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Probe::NotFound,
+        Err(err) => return Probe::Error(err.to_string()),
+    };
+    let stdout = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stdout {
+            let _ = pipe.take(PROBE_OUTPUT_LIMIT).read_to_end(&mut bytes);
         }
-        Ok(_) => Probe::Failed,
-        Err(err) if err.kind() == ErrorKind::NotFound => Probe::NotFound,
-        Err(err) => Probe::Error(err.to_string()),
+        bytes
+    });
+    wait_for_probe(&mut child, reader, Instant::now() + timeout)
+}
+
+fn wait_for_probe(
+    child: &mut Child,
+    reader: thread::JoinHandle<Vec<u8>>,
+    deadline: Instant,
+) -> Probe {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => {
+                let bytes = reader.join().unwrap_or_default();
+                return Probe::Ok(String::from_utf8_lossy(&bytes).into_owned());
+            }
+            Ok(Some(_)) => return Probe::Failed,
+            Ok(None) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Probe::TimedOut;
+                }
+                thread::sleep(PROBE_POLL.min(left));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Probe::Error(err.to_string());
+            }
+        }
     }
 }
 
@@ -454,6 +525,23 @@ mod tests {
         assert!(has_credential_with(&config, "CLOUDFLARE_API_TOKEN", |_| {
             true
         }));
+    }
+
+    #[test]
+    fn github_token_and_gh_token_follow_their_read_sources() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("env.toml"), "GH_TOKEN = \"stored\"\n").unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        assert!(has_credential_with(&config, "GITHUB_TOKEN", |_| true));
+        assert!(has_credential_with(&config, "GH_TOKEN", |_| true));
+        assert!(!has_credential_with(&config, "GH_TOKEN", |_| false));
+    }
+
+    #[test]
+    fn timed_probe_kills_hung_command_and_returns_timed_out() {
+        let probe =
+            run_probe_with_timeout("sh", &["-c", "exec sleep 30"], Duration::from_millis(80));
+        assert!(matches!(probe, Probe::TimedOut));
     }
 
     #[test]

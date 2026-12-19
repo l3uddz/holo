@@ -61,7 +61,7 @@ fn parse_line(line: &[u8]) -> Option<Mount> {
     let root = fields.get(3)?;
     let mount = fields.get(4)?;
     let opts = fields.get(5)?;
-    let end = fields.iter().position(|field| *field == b"-")?;
+    let end = 6 + fields.get(6..)?.iter().position(|field| *field == b"-")?;
     let fstype = fields.get(end + 1)?;
     let source = fields.get(end + 2)?;
     let super_opts = fields.get(end + 3)?;
@@ -152,5 +152,20 @@ mod tests {
     fn the_option_counts_on_the_mount_or_the_filesystem() {
         let mounts = parse(b"1 0 0:1 / /a rw,user_subvol_rm_allowed - btrfs /dev/x rw\n");
         assert!(mounts[0].user_delete);
+    }
+
+    #[test]
+    fn separator_search_starts_after_mount_options() {
+        let mounts = parse(b"1 0 0:1 - - rw shared:1 - btrfs /dev/loop0 rw\n");
+        assert_eq!(
+            mounts,
+            [Mount {
+                path: PathBuf::from("-"),
+                root: PathBuf::from("-"),
+                fstype: "btrfs".to_owned(),
+                source: PathBuf::from("/dev/loop0"),
+                user_delete: false,
+            }]
+        );
     }
 }

@@ -361,7 +361,9 @@ needs no Docker:
   `/dev/full` and exercise disk-full cleanup. `HOLO_TEST_FREE_SPACE` reports
   a fixed number of free bytes. `HOLO_TEST_PROGRESS_MS` changes the time
   between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
-  enables parallel archives on hosts with fewer than four CPUs. The `holo-tui`
+  enables parallel archives on hosts with fewer than four CPUs.
+  `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
+  `holo system doctor`. The `holo-tui`
   tests use the `ratatui` test backend and shell scripts. They need no terminal
   or Docker.
 - `mise run deny`: `cargo deny check`.
