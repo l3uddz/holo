@@ -289,7 +289,9 @@ pub(crate) fn create(config: &mut Config, name: &str) -> Result<PathBuf> {
     check_stack_nesting(&path, config.stacks(), MOVE_STACKS_DIR)?;
     fs::create_dir_all(&home).with_context(|| format!("failed to create {}", home.display()))?;
     create_stack_dir(&path, name)?;
-    if let Err(err) = config.add_stack(name, &path) {
+    if let Err(err) = config.add_stack_checked(name, &path, |stacks| {
+        check_stack_nesting(&path, stacks, MOVE_STACKS_DIR)
+    }) {
         remove_created(&path);
         return Err(err);
     }
@@ -410,9 +412,15 @@ fn add(config: &mut Config, target: &str, name: Option<&str>) -> Result<()> {
         None => stack.name()?,
     };
     config.check_stack_name_free(&name)?;
-    check_stack_nesting(&path, config.stacks(), "")?;
-    config.add_stack(&name, &path)?;
-    stack.mark()?;
+    config.add_stack_checked(&name, &path, |stacks| {
+        check_stack_nesting(&path, stacks, "")
+    })?;
+    if let Err(err) = stack.mark() {
+        if let Err(rollback) = config.remove_stack(&name) {
+            warn!("could not roll back stack `{name}` after marker write failed: {rollback:#}");
+        }
+        return Err(err);
+    }
     done!("registered stack `{name}` at {}", path.display());
     Ok(())
 }

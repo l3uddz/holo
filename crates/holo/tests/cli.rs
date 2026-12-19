@@ -8686,3 +8686,50 @@ fn config_path_ignores_relative_xdg_config_home() {
             home.join(".config/holo/config.toml").display()
         ));
 }
+
+#[test]
+fn stack_add_rolls_back_registry_when_marker_write_fails() {
+    let fx = Fixture::unregistered();
+    let dir = fx.path("ro-stack");
+    fs::create_dir_all(dir.join("web")).unwrap();
+    fs::write(dir.join("web/compose.yml"), "services:\n  web: {}\n").unwrap();
+    // A directory at `.holo-stack` makes creating the marker file fail even as root.
+    fs::create_dir(dir.join(".holo-stack")).unwrap();
+
+    fx.holo()
+        .args(["stack", "add", dir.to_str().unwrap()])
+        .assert()
+        .failure();
+    let config_text = fx.sandbox.read_or_empty("config.toml");
+    assert!(
+        !config_text.contains("ro-stack"),
+        "half-registered stack remained in config.toml: {config_text}"
+    );
+}
+
+#[test]
+fn stack_add_refuses_concurrent_nested_registration_under_lock() {
+    let fx = Fixture::unregistered();
+    let outer = fx.path("outer");
+    let inner = outer.join("inner");
+    fs::create_dir_all(inner.join("web")).unwrap();
+    fs::write(inner.join("web/compose.yml"), "services:\n  web: {}\n").unwrap();
+    fs::create_dir_all(outer.join("svc")).unwrap();
+    fs::write(outer.join("svc/compose.yml"), "services:\n  svc: {}\n").unwrap();
+
+    let lock = fx.hold_lock();
+    let mut cmd = fx.spawn(&["stack", "add", inner.to_str().unwrap()], "");
+    let deadline = Instant::now() + CHILD_TIMEOUT;
+    cmd.wait_for(WAITING, deadline);
+    // Another process registers `outer` before releasing the config lock.
+    fx.write(
+        "config.toml",
+        &format!("[stacks]\nouter = {:?}\n", outer.display().to_string()),
+    );
+    drop(lock);
+
+    let (success, stderr) = cmd.finish(deadline);
+    assert!(!success, "nested stack unexpectedly succeeded: {stderr}");
+    assert!(stderr.contains("inside stack `outer`"), "{stderr}");
+    assert!(!fx.read("config.toml").contains("inner"));
+}

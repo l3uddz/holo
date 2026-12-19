@@ -276,10 +276,27 @@ impl Config {
     /// clean, absolute UTF-8 with a directory name, the path or its directory
     /// name is already registered, or the file cannot be locked, read or saved.
     pub fn add_stack(&mut self, name: &str, path: &Path) -> Result<()> {
+        self.add_stack_checked(name, path, |_| Ok(()))
+    }
+
+    /// Registers stack `name` at `path` after running `check` against the
+    /// current stack map inside the configuration file lock.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when validation, uniqueness, or `check` fails, or when
+    /// the file cannot be locked, read, or saved.
+    pub fn add_stack_checked(
+        &mut self,
+        name: &str,
+        path: &Path,
+        check: impl FnOnce(&BTreeMap<String, PathBuf>) -> Result<()>,
+    ) -> Result<()> {
         file::validate_stack(name, path)?;
         self.change_file(|file| {
             file::check_stack_name_free(&file.stacks, name)?;
             file::check_unique(&file.stacks, name, path)?;
+            check(&file.stacks)?;
             file.stacks.insert(name.to_owned(), path.to_path_buf());
             Ok(true)
         })?;
@@ -961,5 +978,27 @@ mod tests {
         assert!(config.unset_variable("APP_TOKEN").unwrap());
         assert_eq!(config.variable("APP_TOKEN"), None);
         assert_eq!(config.mask_stored_values("v=from-env"), "v=from-env");
+    }
+
+    #[test]
+    fn add_stack_checked_runs_predicate_against_latest_locked_file() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("config.toml");
+        let mut first = Config::load_from(file.clone(), |_| None).unwrap();
+        let mut second = Config::load_from(file.clone(), |_| None).unwrap();
+
+        first.add_stack("outer", Path::new("/srv/outer")).unwrap();
+        let err = second
+            .add_stack_checked("inner", Path::new("/srv/outer/inner"), |stacks| {
+                anyhow::ensure!(
+                    !stacks.contains_key("outer"),
+                    "outer was registered concurrently"
+                );
+                Ok(())
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("concurrently"), "{err}");
+        let reloaded = Config::load_from(file, |_| None).unwrap();
+        assert!(!reloaded.stacks().contains_key("inner"));
     }
 }
