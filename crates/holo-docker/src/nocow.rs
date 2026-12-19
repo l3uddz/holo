@@ -209,7 +209,7 @@ fn warn_scan_findings(stack_name: &str, target: &Target, flag_report: FlagReport
             target.service,
             target.host_path.display(),
             scan.cow_files,
-            format_bytes(scan.cow_bytes)
+            holo_log::size(scan.cow_bytes)
         );
     }
     let unreadable = scan.unreadable + flag_report.unreadable;
@@ -228,34 +228,5 @@ fn warn_scan_findings(stack_name: &str, target: &Target, flag_report: FlagReport
             target.service,
             target.host_path.display()
         );
-    }
-}
-
-#[allow(clippy::cast_precision_loss)]
-fn format_bytes(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
-    let mut value = bytes as f64;
-    let mut unit = 0;
-    while value >= 1024.0 && unit + 1 < UNITS.len() {
-        value /= 1024.0;
-        unit += 1;
-    }
-    if unit == 0 {
-        format!("{bytes} B")
-    } else {
-        format!("{value:.1} {}", UNITS[unit])
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn formats_apparent_sizes_for_warnings() {
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(2048), "2.0 KiB");
-        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MiB");
-        assert_eq!(format_bytes(8 * 1024 * 1024 * 1024), "8.0 GiB");
     }
 }

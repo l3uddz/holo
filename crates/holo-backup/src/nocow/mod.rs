@@ -66,6 +66,20 @@ struct Migrated {
     stats: CopyStats,
 }
 
+struct RetainedCopy {
+    path: PathBuf,
+    inside_app: bool,
+}
+
+struct LiveMigration<'a> {
+    config: &'a Config,
+    found: &'a Found,
+    helper: &'a Helper<'a>,
+    canon_data: &'a Path,
+    keep_old: bool,
+    interrupt: &'a Interrupt,
+}
+
 /// Inspects or migrates one registered service's `holo.btrfs.nocow`
 /// directories under `data_dir` to btrfs `nodatacow` (`+C`).
 ///
@@ -147,16 +161,15 @@ fn run_plan(
         );
         return Ok(ExitCode::SUCCESS);
     }
-    execute_live(
+    let migration = LiveMigration {
         config,
         found,
-        &helper,
-        &canon_data,
-        &planned,
-        containers,
-        request.keep_old,
+        helper: &helper,
+        canon_data: &canon_data,
+        keep_old: request.keep_old,
         interrupt,
-    )
+    };
+    migration.execute(&planned, containers)
 }
 
 fn resolve_service_targets(
@@ -411,107 +424,127 @@ fn print_dry_run_details(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_live(
-    config: &Config,
-    found: &Found,
-    helper: &Helper<'_>,
-    canon_data: &Path,
-    planned: &[PlannedTarget],
-    containers: Vec<stops::Target>,
-    keep_old: bool,
-    interrupt: &Interrupt,
-) -> Result<ExitCode> {
-    let time = manifest::now()?;
-    let old_root = canon_data.join(format!(".{}.nocow-old-{time}", found.service.name()));
-    let mut stopped = Stopped::stop(config, &found.id(), containers, interrupt)?;
+impl LiveMigration<'_> {
+    fn execute(
+        &self,
+        planned: &[PlannedTarget],
+        containers: Vec<stops::Target>,
+    ) -> Result<ExitCode> {
+        let time = manifest::now()?;
+        let old_root = self
+            .canon_data
+            .join(format!(".{}.nocow-old-{time}", self.found.service.name()));
+        let mut stopped = Stopped::stop(self.config, &self.found.id(), containers, self.interrupt)?;
 
-    let (succeeded, failed) = migrate_all(helper, canon_data, planned, &old_root, &time, interrupt);
-    let start_result = stopped.start();
-    finish_migration(
-        found,
-        helper,
-        canon_data,
-        &old_root,
-        &succeeded,
-        failed,
-        start_result,
-        keep_old,
-    )
-}
-
-fn migrate_all(
-    helper: &Helper<'_>,
-    canon_data: &Path,
-    planned: &[PlannedTarget],
-    old_root: &Path,
-    time: &str,
-    interrupt: &Interrupt,
-) -> (Vec<Migrated>, Option<(PathBuf, anyhow::Error)>) {
-    let mut succeeded = Vec::new();
-    for (idx, item) in planned.iter().enumerate() {
-        if let Err(err) = interrupt.check() {
-            return (succeeded, Some((item.target.host_path.clone(), err)));
-        }
-        match migrate_one(helper, canon_data, item, idx, old_root, time) {
-            Ok(migrated) => succeeded.push(migrated),
-            Err(err) => return (succeeded, Some((item.target.host_path.clone(), err))),
-        }
+        let (succeeded, failed) = self.migrate_all(planned, &old_root, &time);
+        let start_result = stopped.start();
+        self.finish(&old_root, &succeeded, failed, start_result)
     }
-    (succeeded, None)
-}
 
-fn migrate_one(
-    helper: &Helper<'_>,
-    canon_data: &Path,
-    item: &PlannedTarget,
-    idx: usize,
-    old_root: &Path,
-    time: &str,
-) -> Result<Migrated> {
-    let live = &item.target.host_path;
-    let base = live
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("target");
-    let stage = hidden_sibling(live, &format!(".nocow-stage-{time}"))?;
-    let old_slot = old_root.join(format!("{idx}-{base}"));
-
-    step!("migrating {} to nodatacow", live.display());
-    let stats = match helper.nocow_copy(
-        canon_data,
-        &item.target.bind_source,
-        live,
-        &stage,
-        item.scan.total_bytes,
-    ) {
-        Ok(stats) => stats,
-        Err(err) => {
-            cleanup_pre_swap_stage(helper, canon_data, &stage);
-            return Err(err).with_context(|| format!("copy {}", live.display()));
+    fn migrate_all(
+        &self,
+        planned: &[PlannedTarget],
+        old_root: &Path,
+        time: &str,
+    ) -> (Vec<Migrated>, Option<(PathBuf, anyhow::Error)>) {
+        let mut succeeded = Vec::new();
+        for (idx, item) in planned.iter().enumerate() {
+            if let Err(err) = self.interrupt.check() {
+                return (succeeded, Some((item.target.host_path.clone(), err)));
+            }
+            match self.migrate_one(item, idx, old_root, time) {
+                Ok(migrated) => succeeded.push(migrated),
+                Err(err) => return (succeeded, Some((item.target.host_path.clone(), err))),
+            }
         }
-    };
-    let swap = helper
-        .nocow_swap(
-            canon_data,
+        (succeeded, None)
+    }
+
+    fn migrate_one(
+        &self,
+        item: &PlannedTarget,
+        idx: usize,
+        old_root: &Path,
+        time: &str,
+    ) -> Result<Migrated> {
+        let live = &item.target.host_path;
+        let base = live
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("target");
+        let stage = hidden_sibling(live, &format!(".nocow-stage-{time}"))?;
+        let old_slot = old_root.join(format!("{idx}-{base}"));
+
+        step!("migrating {} to nodatacow", live.display());
+        let stats = match self.helper.nocow_copy(
+            self.canon_data,
             &item.target.bind_source,
             live,
             &stage,
-            &old_slot,
-            time,
-        )
-        .with_context(|| format!("swap {}", live.display()))?;
-    done!(
-        "migrated {} ({} file(s), {})",
-        live.display(),
-        stats.files,
-        size(stats.unique_bytes)
-    );
-    Ok(Migrated {
-        host_path: live.clone(),
-        swap,
-        stats,
-    })
+            item.scan.total_bytes,
+        ) {
+            Ok(stats) => stats,
+            Err(err) => {
+                cleanup_pre_swap_stage(self.helper, self.canon_data, &stage);
+                return Err(err).with_context(|| format!("copy {}", live.display()));
+            }
+        };
+        let swap = self
+            .helper
+            .nocow_swap(
+                self.canon_data,
+                &item.target.bind_source,
+                live,
+                &stage,
+                &old_slot,
+                time,
+            )
+            .with_context(|| format!("swap {}", live.display()))?;
+        done!(
+            "migrated {} ({} file(s), {})",
+            live.display(),
+            stats.files,
+            size(stats.unique_bytes)
+        );
+        Ok(Migrated {
+            host_path: live.clone(),
+            swap,
+            stats,
+        })
+    }
+
+    fn finish(
+        &self,
+        old_root: &Path,
+        succeeded: &[Migrated],
+        failed: Option<(PathBuf, anyhow::Error)>,
+        start_result: Result<()>,
+    ) -> Result<ExitCode> {
+        let retained = collect_old_paths(old_root, succeeded);
+        if failed.is_none() && start_result.is_ok() {
+            if self.keep_old {
+                report_retained(&retained);
+            } else {
+                for copy in &retained {
+                    self.helper.remove(self.canon_data, &copy.path)?;
+                }
+            }
+            done!("migrated {} to btrfs nodatacow", self.found.id());
+            return Ok(ExitCode::SUCCESS);
+        }
+        report_partial_outcome(succeeded, failed.as_ref(), &retained);
+        match (failed, start_result) {
+            (Some((_, err)), Ok(())) => Err(err),
+            (None, Err(start_err)) => Err(start_err),
+            (Some((path, err)), Err(start_err)) => {
+                if !err.is::<Cancelled>() {
+                    warn!("migration of {} failed: {err:#}", path.display());
+                }
+                Err(start_err)
+            }
+            (None, Ok(())) => Ok(ExitCode::SUCCESS),
+        }
+    }
 }
 
 fn cleanup_pre_swap_stage(helper: &Helper<'_>, canon_data: &Path, stage: &Path) {
@@ -525,66 +558,35 @@ fn cleanup_pre_swap_stage(helper: &Helper<'_>, canon_data: &Path, stage: &Path) 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn finish_migration(
-    found: &Found,
-    helper: &Helper<'_>,
-    canon_data: &Path,
-    old_root: &Path,
-    succeeded: &[Migrated],
-    failed: Option<(PathBuf, anyhow::Error)>,
-    start_result: Result<()>,
-    keep_old: bool,
-) -> Result<ExitCode> {
-    let retained = collect_old_paths(old_root, succeeded);
-    if failed.is_none() && start_result.is_ok() {
-        if keep_old {
-            report_retained(&retained);
-        } else {
-            for (path, _) in &retained {
-                helper.remove(canon_data, path)?;
-            }
-        }
-        done!("migrated {} to btrfs nodatacow", found.id());
-        return Ok(ExitCode::SUCCESS);
-    }
-    report_partial_outcome(succeeded, failed.as_ref(), &retained);
-    match (failed, start_result) {
-        (Some((_, err)), Ok(())) => Err(err),
-        (None, Err(start_err)) => Err(start_err),
-        (Some((path, err)), Err(start_err)) => {
-            if !err.is::<Cancelled>() {
-                warn!("migration of {} failed: {err:#}", path.display());
-            }
-            Err(start_err)
-        }
-        (None, Ok(())) => Ok(ExitCode::SUCCESS),
-    }
-}
-
-fn collect_old_paths(old_root: &Path, succeeded: &[Migrated]) -> Vec<(PathBuf, bool)> {
+fn collect_old_paths(old_root: &Path, succeeded: &[Migrated]) -> Vec<RetainedCopy> {
     let mut paths = Vec::new();
     let has_shared = succeeded.iter().any(|m| !m.swap.exdev_fallback);
     if has_shared && old_root.is_dir() {
-        paths.push((old_root.to_path_buf(), false));
+        paths.push(RetainedCopy {
+            path: old_root.to_path_buf(),
+            inside_app: false,
+        });
     }
     for item in succeeded.iter().filter(|m| m.swap.exdev_fallback) {
-        paths.push((item.swap.old_path.clone(), true));
+        paths.push(RetainedCopy {
+            path: item.swap.old_path.clone(),
+            inside_app: true,
+        });
     }
     paths
 }
 
-fn report_retained(retained: &[(PathBuf, bool)]) {
-    for (path, inside_app) in retained {
-        if *inside_app {
+fn report_retained(retained: &[RetainedCopy]) {
+    for copy in retained {
+        if copy.inside_app {
             warn!(
                 "old Copy-on-Write copy kept in {} (inside the app tree due to cross-filesystem rename; remove with sudo when no longer needed)",
-                path.display()
+                copy.path.display()
             );
         } else {
             note!(
                 "old Copy-on-Write copy kept in {} (remove with sudo when no longer needed)",
-                path.display()
+                copy.path.display()
             );
         }
     }
@@ -593,7 +595,7 @@ fn report_retained(retained: &[(PathBuf, bool)]) {
 fn report_partial_outcome(
     succeeded: &[Migrated],
     failed: Option<&(PathBuf, anyhow::Error)>,
-    retained: &[(PathBuf, bool)],
+    retained: &[RetainedCopy],
 ) {
     for item in succeeded {
         note!(
@@ -606,8 +608,8 @@ fn report_partial_outcome(
     if let Some((path, _)) = failed {
         warn!("failed target: {}", path.display());
     }
-    for (path, _) in retained {
-        note!("old Copy-on-Write copy retained at {}", path.display());
+    for copy in retained {
+        note!("old Copy-on-Write copy retained at {}", copy.path.display());
     }
 }
 

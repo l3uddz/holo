@@ -493,7 +493,7 @@ The command only reads. It needs no `sudo`.
 
 ### Convert existing database folders to `nodatacow`
 
-If a service declares `holo.btrfs.nocow` and already has Copy-on-Write files
+If a service declares `holo.btrfs.nocow` and already has copy-on-write files
 inside that folder on btrfs, preview and convert them with:
 
 ```sh

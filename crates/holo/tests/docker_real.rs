@@ -1478,19 +1478,25 @@ fn verify_two_ioctl_over_compr_and_nocomp(btrfs_work: &Path) {
 }
 
 fn verify_migrate_compressed_tree_on_btrfs(fx: &Fixture, stack: &str, data: &Path) {
-    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, ioctl_setflags, lsetxattr};
+    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, lsetxattr};
     use std::os::fd::AsFd as _;
 
     let db_dir = data.join("app/config/Databases");
     let db_file = db_dir.join("library.db");
     fs::remove_dir_all(&db_dir).unwrap();
     fs::create_dir_all(&db_dir).unwrap();
-    // Apply +c and btrfs.compression property so migration exercises both
-    // two-ioctl flag clearing and skipping btrfs.* xattrs (no EINVAL).
+    // Apply btrfs.compression=zstd (which also sets +c / FS_COMPR_FL) so
+    // migration exercises both two-ioctl flag clearing and skipping btrfs.*
+    // xattrs (no EINVAL).
+    lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty()).unwrap();
     let fd = fs::File::open(&db_dir).unwrap();
-    let old = ioctl_getflags(fd.as_fd()).unwrap();
-    ioctl_setflags(fd.as_fd(), old | IFlags::COMPRESSED).unwrap();
-    let _ = lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty());
+    assert!(
+        ioctl_getflags(fd.as_fd())
+            .unwrap()
+            .contains(IFlags::COMPRESSED),
+        "btrfs.compression should set FS_COMPR_FL on {}",
+        db_dir.display()
+    );
     fs::write(&db_file, vec![b'x'; 64 * 1024]).unwrap();
     assert_real_nocow(&db_file, false);
 
@@ -1509,20 +1515,25 @@ fn verify_migrate_compressed_tree_on_btrfs(fx: &Fixture, stack: &str, data: &Pat
 }
 
 fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups: &Path) {
-    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, ioctl_setflags, lsetxattr};
+    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, lsetxattr};
     use std::os::fd::AsFd as _;
 
     // Replace Databases with a compressed +c / btrfs.compression tree, back it
-    // up, wipe it, and restore: restored Databases & library.db must have +C
-    // without EINVAL on btrfs.compression xattr.
+    // up, overwrite the live file, and restore: restored Databases & library.db
+    // must have +C without EINVAL on btrfs.compression xattr.
     let db_dir = data.join("app/config/Databases");
     let db_file = db_dir.join("library.db");
     fs::remove_dir_all(&db_dir).unwrap();
     fs::create_dir_all(&db_dir).unwrap();
+    lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty()).unwrap();
     let fd = fs::File::open(&db_dir).unwrap();
-    let old = ioctl_getflags(fd.as_fd()).unwrap();
-    ioctl_setflags(fd.as_fd(), old | IFlags::COMPRESSED).unwrap();
-    let _ = lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty());
+    assert!(
+        ioctl_getflags(fd.as_fd())
+            .unwrap()
+            .contains(IFlags::COMPRESSED),
+        "btrfs.compression should set FS_COMPR_FL on {}",
+        db_dir.display()
+    );
     fs::write(&db_file, b"restored-db-payload").unwrap();
 
     let backup = static_holo(fx, "config.toml")
@@ -1536,7 +1547,7 @@ fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups
         String::from_utf8_lossy(&backup.stderr)
     );
 
-    fs::remove_dir_all(data.join("app")).unwrap();
+    fs::write(&db_file, b"stale-before-restore").unwrap();
     let restore = static_holo(fx, "config.toml")
         .env("HOLO_BACKUP_DIR", backups)
         .args(["restore", "latest", "app", "--discard-old"])

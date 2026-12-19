@@ -68,6 +68,16 @@ struct DirMeta {
     xattrs: Vec<(String, Vec<u8>)>,
 }
 
+struct EntryMeta<'a> {
+    is_symlink: bool,
+    uid: u32,
+    gid: u32,
+    mode: Mode,
+    atime: Timespec,
+    mtime: Timespec,
+    xattrs: &'a [(String, Vec<u8>)],
+}
+
 /// Copies `live` into a new `0o700` `+C` sibling `stage` without reflinks,
 /// verifies `+C`, counts, and sizes, and syncs everything. Cleans up `stage`
 /// on any error (guaranteed pre-swap).
@@ -77,7 +87,8 @@ pub(crate) fn copy_target(
     stage: &Path,
     progress: &mut impl Write,
 ) -> Result<CopyStats> {
-    let (live_fd, root_dev) = validate_live(bind_source, live, true)?;
+    let (live_fd, root_dev) = open_validated_live(bind_source, live)?;
+    check_pre_copy_invariants(live_fd.as_fd(), parent_dir(live), live, root_dev)?;
     ensure!(
         !stage.try_exists()?,
         "staging folder {} already exists",
@@ -104,7 +115,7 @@ pub(crate) fn swap_target(
     old_slot: &Path,
     time: &str,
 ) -> Result<SwapResult> {
-    let _ = validate_live(bind_source, live, false)?;
+    let _ = open_validated_live(bind_source, live)?;
     ensure!(
         directory(stage)?,
         "staging folder {} is missing",
@@ -125,7 +136,7 @@ pub(crate) fn swap_target(
     move_old_copy(live, stage, old_slot, old_root, time)
 }
 
-fn validate_live(bind_source: &Path, live: &Path, check_leftovers: bool) -> Result<(OwnedFd, u64)> {
+fn open_validated_live(bind_source: &Path, live: &Path) -> Result<(OwnedFd, u64)> {
     let live_fd = open_live_dir(bind_source, live)?;
     ensure!(
         is_btrfs_fd(live_fd.as_fd(), live)?,
@@ -141,9 +152,6 @@ fn validate_live(bind_source: &Path, live: &Path, check_leftovers: bool) -> Resu
         "{} is a mount point or btrfs subvolume root",
         live.display()
     );
-    if check_leftovers {
-        check_pre_copy_invariants(live_fd.as_fd(), parent, live, stat.st_dev)?;
-    }
     Ok((live_fd, stat.st_dev))
 }
 
@@ -371,19 +379,21 @@ impl<W: Write> Copier<'_, W> {
         let xattrs = read_filtered_xattrs(src_path)?;
         apply_entry_meta(
             dst_path,
-            false,
-            src_stat.st_uid,
-            src_stat.st_gid,
-            Mode::from_raw_mode(src_stat.st_mode),
-            timespec_of(
-                src_stat.st_atime,
-                i64::try_from(src_stat.st_atime_nsec).unwrap_or(0),
-            ),
-            timespec_of(
-                src_stat.st_mtime,
-                i64::try_from(src_stat.st_mtime_nsec).unwrap_or(0),
-            ),
-            &xattrs,
+            &EntryMeta {
+                is_symlink: false,
+                uid: src_stat.st_uid,
+                gid: src_stat.st_gid,
+                mode: Mode::from_raw_mode(src_stat.st_mode),
+                atime: timespec_of(
+                    src_stat.st_atime,
+                    i64::try_from(src_stat.st_atime_nsec).unwrap_or(0),
+                ),
+                mtime: timespec_of(
+                    src_stat.st_mtime,
+                    i64::try_from(src_stat.st_mtime_nsec).unwrap_or(0),
+                ),
+                xattrs: &xattrs,
+            },
         )?;
         self.inodes.insert(key, dst_path.to_path_buf());
         self.files += 1;
@@ -405,13 +415,15 @@ fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
     let xattrs = read_filtered_xattrs(src)?;
     apply_entry_meta(
         dst,
-        true,
-        meta.uid(),
-        meta.gid(),
-        Mode::from_raw_mode(meta.mode()),
-        timespec_of(meta.atime(), meta.atime_nsec()),
-        timespec_of(meta.mtime(), meta.mtime_nsec()),
-        &xattrs,
+        &EntryMeta {
+            is_symlink: true,
+            uid: meta.uid(),
+            gid: meta.gid(),
+            mode: Mode::from_raw_mode(meta.mode()),
+            atime: timespec_of(meta.atime(), meta.atime_nsec()),
+            mtime: timespec_of(meta.mtime(), meta.mtime_nsec()),
+            xattrs: &xattrs,
+        },
     )
 }
 
@@ -434,13 +446,15 @@ fn apply_dirs_bottom_up(mut dirs: Vec<DirMeta>) -> Result<()> {
     for dir in dirs {
         apply_entry_meta(
             &dir.dst,
-            false,
-            dir.uid,
-            dir.gid,
-            dir.mode,
-            dir.atime,
-            dir.mtime,
-            &dir.xattrs,
+            &EntryMeta {
+                is_symlink: false,
+                uid: dir.uid,
+                gid: dir.gid,
+                mode: dir.mode,
+                atime: dir.atime,
+                mtime: dir.mtime,
+                xattrs: &dir.xattrs,
+            },
         )?;
         sync_dir(&dir.dst)?;
     }
@@ -470,37 +484,27 @@ fn keep_xattr(name: &str) -> bool {
     allowed_security && !name.starts_with("btrfs.")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn apply_entry_meta(
-    path: &Path,
-    is_symlink: bool,
-    uid: u32,
-    gid: u32,
-    mode: Mode,
-    atime: Timespec,
-    mtime: Timespec,
-    xattrs: &[(String, Vec<u8>)],
-) -> Result<()> {
+fn apply_entry_meta(path: &Path, meta: &EntryMeta<'_>) -> Result<()> {
     let flags = AtFlags::SYMLINK_NOFOLLOW;
     let cur = fs::symlink_metadata(path)?;
-    if (uid, gid) != (cur.uid(), cur.gid()) {
+    if (meta.uid, meta.gid) != (cur.uid(), cur.gid()) {
         at::chownat(
             CWD,
             path,
-            Some(Uid::from_raw(uid)),
-            Some(Gid::from_raw(gid)),
+            Some(Uid::from_raw(meta.uid)),
+            Some(Gid::from_raw(meta.gid)),
             flags,
         )
         .with_context(|| format!("set owner of {}", path.display()))?;
     }
-    if !is_symlink {
-        at::chmodat(CWD, path, mode, AtFlags::empty())
+    if !meta.is_symlink {
+        at::chmodat(CWD, path, meta.mode, AtFlags::empty())
             .with_context(|| format!("set mode of {}", path.display()))?;
     }
-    for (name, value) in xattrs {
+    for (name, value) in meta.xattrs {
         match at::lsetxattr(path, name, value, XattrFlags::empty()) {
             Ok(()) => {}
-            Err(Errno::NOTSUP | Errno::PERM) if is_symlink => {}
+            Err(Errno::NOTSUP | Errno::PERM) if meta.is_symlink => {}
             Err(err) => {
                 return Err(err).with_context(|| format!("set xattr {name} on {}", path.display()));
             }
@@ -510,8 +514,8 @@ fn apply_entry_meta(
         CWD,
         path,
         &Timestamps {
-            last_access: atime,
-            last_modification: mtime,
+            last_access: meta.atime,
+            last_modification: meta.mtime,
         },
         flags,
     )

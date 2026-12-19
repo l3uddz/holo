@@ -5,7 +5,6 @@
 //! secrets, and writing no files), then checks btrfs targets via `fstatfs` and
 //! bounded recursive scanning.
 
-use std::collections::BTreeSet;
 use std::fs;
 use std::os::fd::AsFd as _;
 use std::path::Path;
@@ -37,7 +36,6 @@ struct Summary {
     invalid_labels: usize,
     leftover_stages: usize,
     leftover_olds: usize,
-    affected_services: BTreeSet<String>,
 }
 
 impl Summary {
@@ -80,7 +78,7 @@ pub(crate) fn check(config: &Config, docker_reachable: bool) -> Check {
         Err(check) => return check,
     };
     for target in &targets {
-        inspect_target(target, &mut summary);
+        inspect_target(target, &data_dir, &mut summary);
     }
     render_summary(&summary)
 }
@@ -89,10 +87,11 @@ fn has_btrfs_mount(data_dir: &Path) -> bool {
     let Ok(raw) = mountinfo::read() else {
         return false;
     };
-    let mounts = mountinfo::parse(&raw);
-    let containing_is_btrfs =
-        mountinfo::containing(&mounts, data_dir).is_some_and(|mount| mount.fstype == "btrfs");
-    containing_is_btrfs
+    has_btrfs_in_mounts(&mountinfo::parse(&raw), data_dir)
+}
+
+fn has_btrfs_in_mounts(mounts: &[mountinfo::Mount], data_dir: &Path) -> bool {
+    mountinfo::containing(mounts, data_dir).is_some_and(|mount| mount.fstype == "btrfs")
         || mounts
             .iter()
             .any(|mount| mount.fstype == "btrfs" && mount.path.starts_with(data_dir))
@@ -172,38 +171,33 @@ fn collect_inspected_lines(
             targets.extend(res.targets);
         } else {
             summary.invalid_labels += 1;
-            summary.affected_services.insert(container.name);
         }
     }
 }
 
-fn inspect_target(target: &Target, summary: &mut Summary) {
+fn inspect_target(target: &Target, data_dir: &Path, summary: &mut Summary) {
     let Ok(ancestor) = deepest_existing_ancestor(&target.bind_source, &target.host_path) else {
         summary.unreadable += 1;
-        summary.affected_services.insert(target.service.clone());
         return;
     };
     match ancestor {
-        Ancestor::Exists(fd) => inspect_existing_target(target, fd.as_fd(), summary),
+        Ancestor::Exists(fd) => inspect_existing_target(target, data_dir, fd.as_fd(), summary),
         Ancestor::Missing { fd, path, .. } => {
             if is_btrfs_fd(fd.as_fd(), &path).unwrap_or(false) {
                 summary.btrfs_targets += 1;
                 summary.missing_or_invalid += 1;
-                summary.affected_services.insert(target.service.clone());
             }
         }
         Ancestor::Unreadable { path, .. } => {
             if is_btrfs_path(parent_dir(&path)).unwrap_or(true) {
                 summary.btrfs_targets += 1;
                 summary.unreadable += 1;
-                summary.affected_services.insert(target.service.clone());
             }
         }
         Ancestor::Symlink(path) | Ancestor::NotDir(path) => {
             if is_btrfs_path(parent_dir(&path)).unwrap_or(true) {
                 summary.btrfs_targets += 1;
                 summary.missing_or_invalid += 1;
-                summary.affected_services.insert(target.service.clone());
             }
         }
     }
@@ -211,6 +205,7 @@ fn inspect_target(target: &Target, summary: &mut Summary) {
 
 fn inspect_existing_target(
     target: &Target,
+    data_dir: &Path,
     fd: std::os::fd::BorrowedFd<'_>,
     summary: &mut Summary,
 ) {
@@ -220,23 +215,18 @@ fn inspect_existing_target(
         Err(_) => {
             summary.btrfs_targets += 1;
             summary.unreadable += 1;
-            summary.affected_services.insert(target.service.clone());
             return;
         }
     }
     summary.btrfs_targets += 1;
-    summary.leftover_stages += count_stage_leftovers(&target.host_path);
+    count_sibling_leftovers(&target.host_path, data_dir, summary);
     if let Ok(scan) = scan_cow_tree(fd, Some(DEFAULT_SCAN_CAP)) {
         summary.cow_files += scan.cow_files;
         summary.dirs_missing_nocow += scan.dirs_missing_nocow;
         summary.unreadable += scan.unreadable;
         summary.capped += usize::from(scan.capped);
-        if !scan.is_clean() {
-            summary.affected_services.insert(target.service.clone());
-        }
     } else {
         summary.unreadable += 1;
-        summary.affected_services.insert(target.service.clone());
     }
 }
 
@@ -256,18 +246,29 @@ fn count_old_leftovers(data_dir: &Path) -> usize {
         .count()
 }
 
-fn count_stage_leftovers(target: &Path) -> usize {
+fn count_sibling_leftovers(target: &Path, data_dir: &Path, summary: &mut Summary) {
     let Some(base) = target.file_name().and_then(|n| n.to_str()) else {
-        return 0;
+        return;
     };
-    let prefix = format!(".{base}.nocow-stage-");
-    let Ok(entries) = fs::read_dir(parent_dir(target)) else {
-        return 0;
+    let parent = parent_dir(target);
+    let Ok(entries) = fs::read_dir(parent) else {
+        return;
     };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .count()
+    let stage_prefix = format!(".{base}.nocow-stage-");
+    let old_prefix = format!(".{base}.nocow-old-");
+    let count_sibling_olds = parent != data_dir;
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name();
+        let text = name.to_string_lossy();
+        if text.starts_with(&stage_prefix) {
+            summary.leftover_stages += 1;
+        } else if count_sibling_olds
+            && text.starts_with(&old_prefix)
+            && entry.file_type().is_ok_and(|ft| ft.is_dir())
+        {
+            summary.leftover_olds += 1;
+        }
+    }
 }
 
 fn render_summary(summary: &Summary) -> Check {
@@ -358,15 +359,6 @@ fn remediation_hint(summary: &Summary) -> String {
     } else {
         String::new()
     }
-}
-
-/// Pure mountinfo check used by unit tests.
-#[cfg(test)]
-fn has_btrfs_in_mounts(mounts: &[mountinfo::Mount], data_dir: &Path) -> bool {
-    mountinfo::containing(mounts, data_dir).is_some_and(|mount| mount.fstype == "btrfs")
-        || mounts
-            .iter()
-            .any(|mount| mount.fstype == "btrfs" && mount.path.starts_with(data_dir))
 }
 
 #[cfg(test)]
