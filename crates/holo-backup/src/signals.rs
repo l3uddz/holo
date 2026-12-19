@@ -94,8 +94,12 @@ impl Interrupt {
             SignalFilter::Known(signals) => signals,
             SignalFilter::Unknown => WATCHED.to_vec(),
         };
-        let mut defaults = ConditionalDefaults::register(&watched, "watch for interruption")?;
-        let mut signals = Signals::new(&watched).context("watch for interruption")?;
+        Self::with_signals(config, &watched)
+    }
+
+    fn with_signals(config: &Config, watched: &[i32]) -> Result<Self> {
+        let mut defaults = ConditionalDefaults::register(watched, "watch for interruption")?;
+        let mut signals = Signals::new(watched).context("watch for interruption")?;
         defaults.suppress();
         let handle = signals.handle();
         let state = Arc::new(State::default());
@@ -103,13 +107,16 @@ impl Interrupt {
         let env = config.preference_exports();
         let journal = stops::journal(config);
         let thread = std::thread::spawn(move || {
-            let mut first_seen = false;
+            let mut first_signal: Option<i32> = None;
             let mut cancel_worker: Option<JoinHandle<()>> = None;
             for signal in signals.forever() {
-                if first_seen {
-                    force_stop(&thread_state, signal, &journal);
+                if let Some(first) = first_signal {
+                    if should_escalate(first, signal) {
+                        force_stop(&thread_state, signal, &journal);
+                    }
+                    continue;
                 }
-                first_seen = true;
+                first_signal = Some(signal);
                 thread_state.cancelled.store(true, Ordering::Release);
                 cancel_rclone(&thread_state, signal);
                 let helper_state = Arc::clone(&thread_state);
@@ -220,6 +227,14 @@ fn cancel_rclone(state: &State, signal: i32) {
     {
         kill_group(pid, signal);
     }
+}
+
+/// Closing a terminal under an interactive shell such as bash can deliver two
+/// back-to-back SIGHUPs (kernel hangup followed by the shell signalling its
+/// jobs). Coalesce repeated SIGHUPs so graceful container restart still runs;
+/// SIGINT, SIGTERM, or any differing second signal still escalates at once.
+const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
+    !(first_signal == SIGHUP && next_signal == SIGHUP)
 }
 
 fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
@@ -462,5 +477,27 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(attempts, 2);
         assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
+    }
+
+    #[test]
+    fn repeated_sighup_does_not_escalate_but_other_second_signals_do() {
+        assert!(!should_escalate(SIGHUP, SIGHUP));
+        assert!(should_escalate(SIGHUP, SIGINT));
+        assert!(should_escalate(SIGHUP, SIGTERM));
+        assert!(should_escalate(SIGINT, SIGINT));
+        assert!(should_escalate(SIGTERM, SIGTERM));
+        assert!(should_escalate(SIGINT, SIGHUP));
+    }
+
+    #[test]
+    fn interrupt_suppresses_and_restores_signal_defaults() {
+        use signal_hook::consts::SIGUSR1;
+
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let interrupt = Interrupt::with_signals(&config, &[SIGUSR1]).unwrap();
+        assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(false));
+        drop(interrupt);
+        assert_eq!(holo_sys::signals::default_enabled(SIGUSR1), Some(true));
     }
 }

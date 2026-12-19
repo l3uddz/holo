@@ -127,13 +127,17 @@ fn install_panic_hook() {
     PANIC_HOOK.call_once(|| {
         let hook = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
-                let _ = execute!(io::stdout(), Show);
-                let _ = leave_screen();
-            }
+            restore_on_panic(&mut io::stdout());
             hook(info);
         }));
     });
+}
+
+fn restore_on_panic(out: &mut impl Write) {
+    if SCREEN_ACTIVE.swap(false, Ordering::SeqCst) {
+        let _ = execute!(out, Show, DisableMouseCapture, LeaveAlternateScreen);
+        let _ = disable_raw_mode();
+    }
 }
 
 fn open_screen() -> Result<Screen> {
@@ -447,16 +451,39 @@ mod tests {
     }
 
     #[test]
-    fn screen_guard_tracks_active_state_and_clears_on_drop() {
+    fn panic_restore_runs_only_once_while_screen_is_active_and_not_when_handed_off() {
         SCREEN_ACTIVE.store(false, Ordering::SeqCst);
-        {
-            let _guard = ScreenGuard::activate();
-            assert!(SCREEN_ACTIVE.load(Ordering::SeqCst));
-            ScreenGuard::deactivate();
-            assert!(!SCREEN_ACTIVE.load(Ordering::SeqCst));
-            SCREEN_ACTIVE.store(true, Ordering::SeqCst);
-        }
-        assert!(!SCREEN_ACTIVE.load(Ordering::SeqCst));
+
+        // Inactive before screen setup: writes nothing.
+        let mut out = Vec::new();
+        restore_on_panic(&mut out);
+        assert!(out.is_empty(), "{out:?}");
+
+        // Active screen: writes cursor show, mouse disable, leave alternate screen once.
+        let guard = ScreenGuard::activate();
+        restore_on_panic(&mut out);
+        assert!(out.windows(6).any(|b| b == b"\x1b[?25h"), "{out:?}");
+        assert!(out.windows(8).any(|b| b == b"\x1b[?1000l"), "{out:?}");
+        assert!(out.windows(8).any(|b| b == b"\x1b[?1049l"), "{out:?}");
+
+        // Second panic while already restored writes nothing.
+        out.clear();
+        restore_on_panic(&mut out);
+        assert!(out.is_empty(), "{out:?}");
+
+        // Deactivated during handoff: writes nothing.
+        drop(guard);
+        let handoff_guard = ScreenGuard::activate();
+        ScreenGuard::deactivate();
+        restore_on_panic(&mut out);
+        assert!(out.is_empty(), "{out:?}");
+
+        // Dropped guard after screen closes: writes nothing.
+        drop(handoff_guard);
+        let dropped_guard = ScreenGuard::activate();
+        drop(dropped_guard);
+        restore_on_panic(&mut out);
+        assert!(out.is_empty(), "{out:?}");
     }
 
     #[test]

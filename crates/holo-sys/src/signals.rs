@@ -178,6 +178,17 @@ impl Drop for ConditionalDefaults {
     }
 }
 
+/// Reports whether a conditional default handler is registered for `signal`
+/// and currently enabled (`Some(true)`), suppressed (`Some(false)`), or not
+/// registered (`None`).
+#[must_use]
+pub fn default_enabled(signal: i32) -> Option<bool> {
+    lock_registry()
+        .iter()
+        .find(|entry| entry.signal == signal)
+        .map(|entry| entry.default_enabled.load(Ordering::SeqCst))
+}
+
 fn lock_registry() -> MutexGuard<'static, Vec<Entry>> {
     REGISTRY
         .lock()

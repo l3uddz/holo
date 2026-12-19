@@ -61,6 +61,7 @@ case "$1" in
     ;;
   start)
     if [ "$FAKE_START_HANG" = "$2" ]; then touch "$FAKE_ROOT/start-hanging"; exec sleep 60; fi
+    if [ "$FAKE_HUP_ON_START" = "$2" ]; then kill -HUP "$PPID"; sleep 0.1; fi
     if [ "$FAKE_TERM_ON_START" = "$2" ]; then kill -TERM "$PPID"; sleep 0.1; fi
     if [ "$FAKE_START_MISSING" = "$2" ]; then
         echo "Error response from daemon: No such container: $2" >&2
@@ -7124,4 +7125,21 @@ fn second_signal_force_kills_stuck_rclone_and_exits_130() {
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
     panic!("rclone process {rclone_pid} survived second SIGINT");
+}
+
+#[test]
+fn repeated_sighup_restarts_containers_instead_of_escalating() {
+    let fx = stop_fixture();
+    let output = fx
+        .create()
+        .env("FAKE_HUP_ON_STOP", "bb")
+        .env("FAKE_HUP_ON_START", "bb")
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("stopped at once"), "{stderr}");
+    let log = fx.log();
+    assert!(log.contains("stop bb\nstart bb\n"), "{log}");
+    assert!(!fx.path("config/backup-stopped").exists());
 }

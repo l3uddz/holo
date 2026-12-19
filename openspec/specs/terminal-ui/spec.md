@@ -295,7 +295,7 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 
 ### Requirement: Commands in the terminal
 
-The screen SHALL run prompts, editors, env get and set, Docker logs and exec, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access. Before starting, holo SHALL print the command and arguments (except `docker exec` command args as `<command>`). While handed off, background panics SHALL NOT alter terminal mode. After `holo update`, holo SHALL restart into the new binary whenever it changed on disk, even if a later step failed.
+The screen SHALL run prompts, editors, env get/set, Docker logs/exec, backup create, restore, real updates, plugins, and unknown commands with direct terminal access. Before starting, holo SHALL print the command and arguments (showing `docker exec` command args as `<command>`). While handed off, background panics SHALL NOT alter terminal mode. After `holo update`, holo SHALL restart into `holo tui` whenever it succeeds or whenever the `holo` binary changed on disk even if a later step failed.
 
 #### Scenario: Return from a command
 
@@ -307,7 +307,12 @@ The screen SHALL run prompts, editors, env get and set, Docker logs and exec, ba
 
 #### Scenario: Finish an update
 
-- **WHEN** an update without `--check` replaces the `holo` binary (whether or not a later plugin or template step exits non-zero) and the user presses Enter
+- **WHEN** an update without `--check` succeeds and the user presses Enter
+- **THEN** the new holo binary opens the terminal UI with its own command palette
+
+#### Scenario: Finish a partial self-update
+
+- **WHEN** an update without `--check` replaces the `holo` binary on disk, a later plugin or template step exits non-zero, and the user presses Enter
 - **THEN** the new holo binary opens the terminal UI with its own command palette
 
 ### Requirement: Confirm destructive commands

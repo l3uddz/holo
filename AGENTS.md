@@ -115,9 +115,12 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-sys`: shared OS-level primitives with no dependencies on
   holo's domain crates: `fs.rs` (unique symlink-safe atomic writes, `parent_dir`,
   `sync_dir`, `shell_path`), `dir.rs` (directory-relative fd operations keeping
-  owner, mode and ACL), `lock.rs` (symlink-safe `0600` advisory locks),
-  `process.rs` (PID-reserving `waitid(NOWAIT)` and process-group signalling),
-  and `signals.rs` (once-only conditional default signal registration).
+  owner, mode and ACL), `lock.rs` (symlink-safe `0600` advisory locks and
+  `try_lock_shared`),
+  `process.rs` (PID-reserving `waitid(NOWAIT)`, process-group signalling, and
+  `CancelHandle` for background probes),
+  and `signals.rs` (unignored signal filtering and once-only conditional
+  default signal registration).
 - `crates/holo-log`: how messages look on stderr: the icon of each kind,
   colour on a terminal, and the `step!`, `done!`, `note!` and `detail!`
   macros, plus `write_rows` to align the columns of command results. `progress.rs` draws the progress line for long steps and writes
