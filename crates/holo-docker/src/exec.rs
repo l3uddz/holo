@@ -246,9 +246,9 @@ const INDENT: &[u8] = b"    ";
 /// A signal that reaches `docker` while it starts the Compose plugin can
 /// make it print a flag error and its usage text, which reads as if holo
 /// passed a wrong flag. Once `stopping` says that holo forwarded a signal,
-/// that error and every line after it are dropped. After a line that starts
-/// with Compose's env file error, or holds its interpolation error, every
-/// later line is dropped too.
+/// that error and every line after it are dropped. After a line that holds
+/// Compose's env file error or its interpolation error, every later line is
+/// dropped too.
 fn copy_indented(
     mut input: impl BufRead,
     mut output: impl Write,

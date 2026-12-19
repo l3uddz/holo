@@ -2690,7 +2690,9 @@ fn top_level_include_spellings_are_rejected_without_docker_while_nested_include_
     ] {
         let fx = Fixture::new();
         fx.template(name, compose, manifest);
-        fx.check().code(1);
+        fx.check()
+            .code(1)
+            .stderr(predicate::str::contains("a template is one file"));
         assert!(!fx.docker_log().exists(), "{name} should not run docker");
 
         let out = fx.path("rendered.yml");
@@ -2704,7 +2706,8 @@ fn top_level_include_spellings_are_rejected_without_docker_while_nested_include_
                 out.to_str().unwrap(),
             ])
             .assert()
-            .code(1);
+            .code(1)
+            .stderr(predicate::str::contains("a template is one file"));
         assert!(!out.exists(), "{name} should not write output");
     }
 }

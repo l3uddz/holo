@@ -545,7 +545,7 @@ After creating a service from a repository template, holo SHALL log one note lis
 #### Scenario: File-backed secrets, configs, volumes_from, and container namespaces
 
 - **GIVEN** a template that mounts a top-level secret with `file: /etc/shadow`, uses `volumes_from: ["other"]`, and sets `network_mode: "container:vpn"`
-- **WHEN** the user checks or creates a service from it
+- **WHEN** the user creates a service from it
 - **THEN** stderr discloses the host file secret, `volumes_from`, and the `container:` namespace sharing
 
 ### Requirement: Access behind a variable
