@@ -15,7 +15,7 @@ use crate::extract::{self, Owner, Remap};
 use crate::helper::{ExtractInput, Helper};
 use crate::manifest::{self, Archive, Kind, Manifest, Status};
 use crate::overview::size;
-use crate::signals::Interrupt;
+use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::Host;
 use crate::stops::{Containers, Stopped};
 use crate::verify;
@@ -564,7 +564,9 @@ fn cleanup_extract_stage(helper: &Helper<'_>, data: &Path, stage: &Path) {
 
 fn finish_exchange(exchanged: Result<()>, started: Result<()>) -> Result<()> {
     if let Err(start_err) = started {
-        if let Err(exchange_err) = exchanged {
+        if let Err(exchange_err) = exchanged
+            && !exchange_err.is::<Cancelled>()
+        {
             warn!("exchange app folders failed: {exchange_err:#}");
         }
         return Err(start_err);
