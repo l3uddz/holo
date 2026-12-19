@@ -157,6 +157,24 @@ pub fn try_lock(file: &File, path: &Path) -> Result<bool> {
     }
 }
 
+/// Attempts to acquire a shared non-blocking lock on `file`.
+///
+/// Returns `Ok(true)` if acquired, `Ok(false)` if another holder currently
+/// holds an exclusive lock.
+///
+/// # Errors
+///
+/// Fails when the OS returns a locking error other than `WouldBlock`.
+pub fn try_lock_shared(file: &File, path: &Path) -> Result<bool> {
+    match file.try_lock_shared() {
+        Ok(()) => Ok(true),
+        Err(TryLockError::WouldBlock) => Ok(false),
+        Err(TryLockError::Error(err)) => {
+            Err(err).with_context(|| format!("failed to lock {}", path.display()))
+        }
+    }
+}
+
 /// Acquires an exclusive lock on `file`, invoking `on_wait` once before
 /// blocking if another process currently holds the lock.
 ///
@@ -254,5 +272,29 @@ mod tests {
         drop(first);
         done_rx.recv_timeout(Duration::from_secs(5)).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn shared_locks_allow_multiple_readers_and_block_exclusive() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("locks/shared.lock");
+        let first = open_lock(&path).unwrap();
+        let second = open_lock(&path).unwrap();
+        let writer = open_lock(&path).unwrap();
+
+        assert!(try_lock_shared(&first, &path).unwrap());
+        assert!(try_lock_shared(&second, &path).unwrap());
+        assert!(!try_lock(&writer, &path).unwrap());
+
+        drop(first);
+        assert!(!try_lock(&writer, &path).unwrap());
+
+        drop(second);
+        assert!(try_lock(&writer, &path).unwrap());
+
+        let reader = open_lock(&path).unwrap();
+        assert!(!try_lock_shared(&reader, &path).unwrap());
+        drop(writer);
+        assert!(try_lock_shared(&reader, &path).unwrap());
     }
 }
