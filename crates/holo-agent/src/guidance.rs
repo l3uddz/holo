@@ -14,7 +14,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note};
-use holo_sys::dir::{Dir, Entry, FILE_LIMIT, Version};
+use holo_sys::dir::{Dir, Entry, FILE_LIMIT, Version, cannot_read, read_rest};
+use holo_sys::fs::{AtomicWrite, parent_dir, replace};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, warn};
 
@@ -147,20 +148,34 @@ fn plan_agents(dir: &Dir) -> Result<Option<Write>> {
     }))
 }
 
+/// Reads an already-opened file from `dir` as a [`Version`] without reopening
+/// the path.
+fn read_open(dir: &Dir, name: &str, file: &fs::File) -> Result<Version> {
+    let path = dir.path(name);
+    let meta = file.metadata().with_context(|| cannot_read(&path))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut bytes = Vec::new();
+    read_rest(file, &path, &mut bytes)?;
+    dir.version(name, file, bytes)
+}
+
 /// Plans a file that imports `AGENTS.md` with `line`: create it, append the
 /// line, or nothing when it is a link or already imports `AGENTS.md`.
 fn plan_import(dir: &Dir, name: &'static str, line: &str) -> Result<Option<Write>> {
-    if matches!(dir.entry(name)?, Entry::Link) {
-        debug!("{} is a link; holo leaves it", dir.path(name).display());
-        return Ok(None);
-    }
-    let Some(old) = dir.read(name)? else {
-        return Ok(Some(Write {
-            name,
-            old: None,
-            contents: format!("{line}\n"),
-            done: "created",
-        }));
+    let old = match dir.entry(name)? {
+        Entry::Link => {
+            debug!("{} is a link; holo leaves it", dir.path(name).display());
+            return Ok(None);
+        }
+        Entry::Missing => {
+            return Ok(Some(Write {
+                name,
+                old: None,
+                contents: format!("{line}\n"),
+                done: "created",
+            }));
+        }
+        Entry::File(file) => read_open(dir, name, &file)?,
     };
     let text = std::str::from_utf8(&old.bytes)
         .with_context(|| format!("{} is not UTF-8 text", dir.path(name).display()))?;
@@ -299,18 +314,12 @@ struct Record {
 
 impl Record {
     fn load(path: PathBuf) -> Result<Self> {
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => {
-                return Err(err).with_context(|| {
-                    format!(
-                        "cannot read the record of offered agent guidance {}",
-                        path.display()
-                    )
-                });
-            }
-        };
+        let bytes = read_record_file(&path).with_context(|| {
+            format!(
+                "cannot read the record of offered agent guidance {}",
+                path.display()
+            )
+        })?;
         let folders = bytes
             .split(|byte| *byte == b'\n')
             .filter(|line| !line.is_empty())
@@ -335,29 +344,56 @@ impl Record {
         })
     }
 
-    /// Writes `bytes` to a new temporary file beside the record and renames
-    /// it over the record. The temporary file is created new, so it never
-    /// follows a link, and it is removed when the save fails.
+    /// Writes `bytes` durably through a new sibling temporary file, refusing
+    /// a symbolic link at the record path.
     fn save(&self, bytes: &[u8]) -> Result<()> {
-        let dir = self.path.parent().context("the record has no folder")?;
-        fs::create_dir_all(dir)?;
-        let tmp = dir.join(format!(
-            ".agent-guidance-offered.{}.tmp",
-            std::process::id()
-        ));
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .with_context(|| format!("failed to create {}", tmp.display()))?;
-        let saved = file
-            .write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .and_then(|()| fs::rename(&tmp, &self.path));
-        if saved.is_err() {
-            let _ = fs::remove_file(&tmp);
+        match fs::symlink_metadata(&self.path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                bail!(
+                    "{} is a link, which holo refuses to follow",
+                    self.path.display()
+                );
+            }
+            Ok(meta) if !meta.file_type().is_file() => {
+                bail!("{} is not a regular file", self.path.display());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("failed to inspect {}", self.path.display()));
+            }
         }
-        saved.with_context(|| format!("failed to replace {}", self.path.display()))
+        replace(&self.path, bytes, AtomicWrite::durable())
+    }
+}
+
+fn read_record_file(path: &Path) -> Result<Vec<u8>> {
+    let dir_path = parent_dir(path);
+    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
+        bail!("{} has no file name", path.display());
+    };
+    let dir = match Dir::open_following(dir_path) {
+        Ok(dir) => dir,
+        Err(err)
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(err) => return Err(err),
+    };
+    match dir.entry(name)? {
+        Entry::Missing => Ok(Vec::new()),
+        Entry::Link => bail!("{} is a link, which holo refuses to follow", path.display()),
+        Entry::File(file) => {
+            let meta = file.metadata().with_context(|| cannot_read(path))?;
+            ensure!(meta.is_file(), "{} is not a regular file", path.display());
+            let mut bytes = Vec::new();
+            read_rest(&file, path, &mut bytes)?;
+            Ok(bytes)
+        }
     }
 }
 
@@ -436,11 +472,10 @@ fn refresh_file(folder: &Path, check: bool) -> Result<Option<(u32, GuidanceStatu
     }
     let dir = Dir::open_following(folder)?;
     let path = dir.path(AGENTS);
-    if matches!(dir.entry(AGENTS)?, Entry::Link) {
-        return linked_status(&path, check);
-    }
-    let Some(old) = dir.read(AGENTS)? else {
-        return Ok(None);
+    let old = match dir.entry(AGENTS)? {
+        Entry::Link => return linked_status(&path, check),
+        Entry::Missing => return Ok(None),
+        Entry::File(file) => read_open(&dir, AGENTS, &file)?,
     };
     let Ok(text) = std::str::from_utf8(&old.bytes) else {
         ensure!(
@@ -540,6 +575,10 @@ fn folders<'a>(
 ) -> Folders {
     let mut folders = Folders::default();
     for (name, root) in stacks {
+        if !root.is_dir() {
+            debug!("skipping missing stack `{name}` at {}", root.display());
+            continue;
+        }
         let folder = git_top(root).or_else(|| {
             stacks_dir
                 .filter(|dir| root.starts_with(dir))
@@ -755,6 +794,18 @@ mod tests {
         let found = folders(stacks.iter().map(|(n, r)| (n, r)), None);
         assert_eq!(found.found, BTreeSet::from([repo]));
         assert_eq!(found.without, Vec::<String>::new());
+    }
+
+    #[test]
+    fn missing_registered_stack_inside_stacks_dir_is_skipped() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().canonicalize().unwrap();
+        let dir = home.join("holo");
+        fs::create_dir_all(&dir).unwrap();
+        let stacks = stacks(&[("gone", dir.join("gone"))]);
+        let found = folders(stacks.iter().map(|(n, r)| (n, r)), Some(&dir));
+        assert!(found.found.is_empty(), "{found:?}");
+        assert!(found.without.is_empty(), "{found:?}");
     }
 
     #[test]
@@ -1048,24 +1099,53 @@ mod tests {
     #[test]
     fn the_record_is_saved_without_following_a_link() {
         let fx = OfferFixture::new();
-        let (victim, tmp) = fx.plant_victim();
+        let state = fx.record().parent().unwrap().to_owned();
+        fs::create_dir_all(&state).unwrap();
+        let victim = fx.tmp.path().join("victim");
+        fs::write(&victim, "keep\n").unwrap();
+        // Plant a symlink at the next temp name `holo_sys::fs::replace` will try;
+        // `replace` skips it (`O_CREAT | O_EXCL`) and uses the next unique name.
+        let counter = holo_sys::fs::next_temp_counter();
+        let tmp = state.join(format!(
+            ".agent-guidance-offered.{}.{counter}.tmp",
+            std::process::id()
+        ));
         std::os::unix::fs::symlink(&victim, &tmp).unwrap();
-        assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
+        assert_eq!(fx.offer(Some(true)).len(), 1);
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
         assert!(tmp.is_symlink());
-        assert!(!fx.record().exists());
-        assert!(!fx.repo.join(AGENTS).exists());
+        assert_eq!(
+            fs::read_to_string(fx.record()).unwrap(),
+            format!("{}\n", fx.repo.display())
+        );
     }
 
     #[test]
-    fn the_record_replaces_a_link_instead_of_writing_through_it() {
+    fn symlinked_and_oversized_records_are_refused() {
         let fx = OfferFixture::new();
-        let (victim, tmp) = fx.plant_victim();
+        let (victim, _tmp) = fx.plant_victim();
         std::os::unix::fs::symlink(&victim, fx.record()).unwrap();
+        // Reading refuses the symlink and does not touch the victim.
+        assert!(Record::load(fx.record()).is_err());
         assert_eq!(fx.offer(None), Vec::<String>::new());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
-        assert!(!fx.record().is_symlink());
-        assert!(!tmp.exists());
+        assert!(fx.record().is_symlink());
+
+        // Saving directly to a symlink also refuses without touching the victim.
+        let mut record = Record {
+            path: fx.record(),
+            folders: BTreeSet::new(),
+        };
+        assert!(record.add(&fx.repo).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
+        assert!(fx.record().is_symlink());
+
+        // Oversized record is refused on load.
+        fs::remove_file(fx.record()).unwrap();
+        let big = vec![b'a'; usize::try_from(FILE_LIMIT).unwrap() + 1];
+        fs::write(fx.record(), big).unwrap();
+        let err = Record::load(fx.record()).err().unwrap();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
     }
 
     #[test]
