@@ -327,6 +327,7 @@ pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
     let manifest = files.manifest.context("missing template.toml")??;
     ensure!(!compose.trim().is_empty(), "compose.yml is empty");
     check_no_include_raw(&compose)?;
+    check_no_extends_raw(&compose)?;
     ensure!(
         !compose.starts_with("# holo-template:"),
         "compose.yml already has a managed template header"
@@ -481,6 +482,120 @@ fn split_top_key(line: &str) -> Option<(&str, &str)> {
 }
 
 const CONTROLLER_LABEL: &str = "holo.ingress.controller";
+const EXTENDS_ERROR: &str = "compose.yml uses `extends`, but a template is one file";
+
+/// Checks raw template text before answers are substituted: omits standalone
+/// `[% ... %]` template control lines and rejects `extends` in any mapping-key
+/// or standalone-scalar spelling.
+pub(crate) fn check_no_extends_raw(text: &str) -> Result<()> {
+    let stripped: String = text
+        .split_inclusive('\n')
+        .filter(|line| {
+            let trimmed = line.trim();
+            !(trimmed.starts_with("[%") && trimmed.ends_with("%]"))
+        })
+        .collect();
+    check_no_extends(&stripped)
+}
+
+/// Checks rendered template text (with no `[% ... %]` exemption) for any
+/// mapping-key or standalone-scalar spelling of `extends`, both literally and
+/// after YAML 1.2 escape decoding.
+pub(crate) fn check_no_extends(text: &str) -> Result<()> {
+    ensure!(
+        !has_extends_scalar(text) && !has_extends_scalar(&decode_yaml_escapes(text)),
+        "{EXTENDS_ERROR}"
+    );
+    Ok(())
+}
+
+fn has_extends_scalar(text: &str) -> bool {
+    const NEEDLE: &str = "extends";
+    let bytes = text.as_bytes();
+    for (pos, _) in text.match_indices(NEEDLE) {
+        let end = pos + NEEDLE.len();
+        if is_quoted_extends(bytes, pos, end) {
+            return true;
+        }
+        let before = &text[..pos];
+        let line_before = before.rsplit_once('\n').map_or(before, |(_, tail)| tail);
+        if !in_unquoted_comment(line_before)
+            && valid_extends_before(before)
+            && valid_extends_after(&text[end..])
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_quoted_extends(bytes: &[u8], pos: usize, end: usize) -> bool {
+    matches!(
+        (
+            pos.checked_sub(1).and_then(|index| bytes.get(index)),
+            bytes.get(end),
+        ),
+        (Some(b'"'), Some(b'"')) | (Some(b'\''), Some(b'\''))
+    )
+}
+
+fn in_unquoted_comment(line_before: &str) -> bool {
+    !line_before.contains(['"', '\''])
+        && (line_before.starts_with('#')
+            || line_before.contains(" #")
+            || line_before.contains("\t#"))
+}
+
+fn valid_extends_before(before: &str) -> bool {
+    let Some(&last) = before.as_bytes().last() else {
+        return true;
+    };
+    if matches!(last, b'\n' | b'[' | b'{' | b',' | b':') {
+        return true;
+    }
+    if !matches!(last, b' ' | b'\t') {
+        return false;
+    }
+    let trimmed = before.trim_end_matches([' ', '\t']);
+    let Some(&prev) = trimmed.as_bytes().last() else {
+        return true;
+    };
+    matches!(prev, b'\n' | b'-' | b'?' | b':' | b'[' | b'{' | b',')
+        || ends_with_anchor_or_tag(trimmed)
+}
+
+fn ends_with_anchor_or_tag(trimmed: &str) -> bool {
+    let start = trimmed
+        .rfind([' ', '\t', '\r', '\n', ',', '[', ']', '{', '}'])
+        .map_or(0, |index| index + 1);
+    let word = &trimmed[start..];
+    is_anchor_or_tag(word)
+        || word
+            .match_indices(':')
+            .any(|(index, _)| is_anchor_or_tag(&word[index + 1..]))
+}
+
+fn is_anchor_or_tag(token: &str) -> bool {
+    token.starts_with('!') || (token.len() > 1 && token.starts_with('&'))
+}
+
+fn valid_extends_after(after: &str) -> bool {
+    let Some(&first) = after.as_bytes().first() else {
+        return true;
+    };
+    if matches!(first, b'\r' | b'\n' | b':' | b',' | b']' | b'}') {
+        return true;
+    }
+    if !matches!(first, b' ' | b'\t') {
+        return false;
+    }
+    let trimmed = after.trim_start_matches([' ', '\t']);
+    trimmed.is_empty()
+        || trimmed
+            .as_bytes()
+            .first()
+            .is_some_and(|&byte| matches!(byte, b'\r' | b'\n' | b':' | b',' | b']' | b'}' | b'#'))
+}
 
 pub(crate) fn check_controller(text: &str) -> Result<()> {
     ensure!(
@@ -1179,5 +1294,73 @@ mod tests {
             check_controller(text)
                 .unwrap_or_else(|err| panic!("unexpected error for {text:?}: {err:#}"));
         }
+    }
+
+    #[test]
+    fn check_no_extends_refuses_mapping_key_and_scalar_spellings() {
+        let cases = [
+            "services:\n  app:\n    extends:\n      file: ../../infra/caddy/compose.yml\n      service: caddy\n",
+            "services:\n  app:\n    extends: {file: other.yml, service: base}\n",
+            "services:\n  app:\n    extends: base\n",
+            "services:\n  app:\n    \"extends\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    'extends': {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"extends\"\t: {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"ext\\x65nds\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"\\u0065xtends\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"\\U00000065xtends\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"ext\\\n      ends\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    \"ext\\\r\n\t  ends\": {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {'\\U': 1,\"\\x65xtends\": {file: other.yml, service: a}}\n",
+            "services:\n  app:\n    x-a: ['\\u',\"\\x65xtends\"]\n",
+            "services:\n  app:\n    ? extends\n    : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    ?\n      extends\n    :\n      file: other.yml\n",
+            "services:\n  app: {? extends: {file: other.yml, service: a}}\n",
+            "services:\n  app:\n    x-k: &k \"ext\\x65nds\"\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-k: &k |-\n      extends\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-k: &k >-\n      extends\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {\"K\":extends}\n",
+            "services:\n  app:\n    x-a: {\"K\":&k extends}\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {\"K\":&a:b extends}\n    *a:b : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    ! extends: {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {\"K\":! extends}\n",
+            "services:\n  app:\n    x-a:\n      -\textends\n",
+            "services:\n  app:\n    x-a: {\"hello\n      # world\": &k extends}\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {\"a # b\": &k extends}\n    *k : {file: other.yml, service: a}\n",
+            "services:\n  app:\n    x-a: {foo#bar: &k extends}\n    *k : {file: other.yml, service: a}\n",
+        ];
+        for text in cases {
+            let err = check_no_extends(text).unwrap_err().to_string();
+            assert!(
+                err.contains("uses `extends`"),
+                "unexpected error for {text:?}: {err}"
+            );
+            assert!(
+                check_no_extends_raw(text).is_err(),
+                "expected raw rejection for:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_no_extends_accepts_unquoted_comments_prose_commands_and_raw_tags() {
+        let rendered_cases = [
+            "# This image extends alpine\nservices:\n  app:\n    image: example/app:1\n",
+            "# Not supported here: extends\nservices:\n  app:\n    image: example/app:1\n",
+            "# No build, extends, or include is used\nservices:\n  app:\n    image: example/app:1\n",
+            "# - extends\nservices:\n  app:\n    image: example/app:1\n",
+            "services:\n  app:\n    restart: always # see: extends\n",
+            "services:\n  app:\n    environment:\n      DESCRIPTION: \"This extends the default timeout\"\n",
+            "services:\n  app:\n    command: [\"sh\", \"-c\", \"echo extends foo\"]\n",
+        ];
+        for text in rendered_cases {
+            check_no_extends(text)
+                .unwrap_or_else(|err| panic!("unexpected rendered error for {text:?}: {err:#}"));
+            check_no_extends_raw(text)
+                .unwrap_or_else(|err| panic!("unexpected raw error for {text:?}: {err:#}"));
+        }
+        check_no_extends_raw(
+            "[% if mode == \"extends\" %]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
+        )
+        .unwrap();
     }
 }
