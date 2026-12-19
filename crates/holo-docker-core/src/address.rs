@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
 use holo_config::Config;
 use tracing::debug;
 
@@ -115,23 +115,8 @@ pub fn lookup(config: &Config, address: &Address<'_>) -> Result<Lookup> {
             }
         }
     }
-    match one(address.text, found, &skipped) {
-        Ok(found) => Ok(Lookup::Found(found)),
-        Err(err) if err.is::<NotFound>() => Ok(Lookup::Missing(err)),
-        Err(err) => Err(err),
-    }
+    one(address.text, found, &skipped)
 }
-
-#[derive(Debug)]
-struct NotFound(String);
-
-impl std::fmt::Display for NotFound {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for NotFound {}
 
 /// The stack at `path` and its services that match `address`, or `None`
 /// when the directory is no stack.
@@ -144,19 +129,17 @@ fn matching(path: &Path, address: &Address<'_>) -> Result<Option<(Stack, Vec<Ser
     Ok(Some((stack, services)))
 }
 
-fn one(text: &str, mut found: Vec<Found>, skipped: &[&str]) -> Result<Found> {
+fn one(text: &str, mut found: Vec<Found>, skipped: &[&str]) -> Result<Lookup> {
     match found.len() {
-        1 => Ok(found.remove(0)),
-        0 if skipped.is_empty() => Err(NotFound(format!(
+        1 => Ok(Lookup::Found(found.remove(0))),
+        0 if skipped.is_empty() => Ok(Lookup::Missing(anyhow!(
             "no service named `{text}` in the registered stacks; see `holo docker ls`"
-        ))
-        .into()),
-        0 => Err(NotFound(format!(
+        ))),
+        0 => Ok(Lookup::Missing(anyhow!(
             "no service named `{text}` in the registered stacks, and holo could not read the \
              stack {}; see `holo docker ls`",
             skipped.join(", ")
-        ))
-        .into()),
+        ))),
         _ => {
             let ids: Vec<String> = found.iter().map(Found::id).collect();
             bail!("`{text}` is ambiguous: use one of {}", ids.join(", "))
@@ -210,19 +193,25 @@ mod tests {
     fn needs_exactly_one_match() {
         let tmp = TempDir::new().unwrap();
         let (a, b) = (|| found(&tmp, "a"), || found(&tmp, "b"));
-        assert_eq!(one("web", vec![a()], &[]).unwrap().id(), "a/web");
+        let Lookup::Found(matched) = one("web", vec![a()], &[]).unwrap() else {
+            panic!("expected Found");
+        };
+        assert_eq!(matched.id(), "a/web");
         let err = one("web", vec![a(), b()], &[]).err().unwrap();
         assert_eq!(
             err.to_string(),
             "`web` is ambiguous: use one of a/web, b/web"
         );
-        let err = one("web", Vec::new(), &[]).err().unwrap().to_string();
+        let Lookup::Missing(err) = one("web", Vec::new(), &[]).unwrap() else {
+            panic!("expected Missing");
+        };
+        let err = err.to_string();
         assert!(err.contains("see `holo docker ls`"), "{err}");
         assert!(!err.contains("could not read"), "{err}");
-        let err = one("web", Vec::new(), &["media"])
-            .err()
-            .unwrap()
-            .to_string();
+        let Lookup::Missing(err) = one("web", Vec::new(), &["media"]).unwrap() else {
+            panic!("expected Missing");
+        };
+        let err = err.to_string();
         assert!(err.contains("could not read the stack media"), "{err}");
     }
 }

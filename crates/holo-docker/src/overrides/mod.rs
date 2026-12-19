@@ -12,6 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
+use clap::Args;
 use holo_config::Config;
 use holo_log::{done, note, step};
 use rustix::fs::{self as sys, CWD, Mode, OFlags};
@@ -26,34 +27,45 @@ use crate::local_yaml::{self, Applied, Edit, Map};
 use crate::lock::{StackLock, StackLockHeld};
 use crate::stack::{LOCAL_FILE, Service, Stack, check_compose_name};
 
-/// What the user asked `override` to do.
-pub(crate) struct Request<'a> {
-    /// The service's address, such as `web` or `home/web`.
-    pub(crate) service: &'a str,
-    /// `--label KEY=VALUE`, as given.
-    pub(crate) labels: &'a [String],
-    /// `--env KEY=VALUE`, as given.
-    pub(crate) envs: &'a [String],
-    pub(crate) unset_labels: &'a [String],
-    pub(crate) unset_envs: &'a [String],
-    /// `--compose-service`: the Compose service the flags write under.
-    pub(crate) compose_service: Option<&'a str>,
-    /// How many arguments followed the service.
-    pub(crate) extra: usize,
+/// Arguments for `holo docker override`.
+#[derive(Debug, Args)]
+pub(crate) struct OverrideArgs {
+    /// Service: `name` or `stack/name`
+    pub(crate) service: String,
+    /// Set a label in compose.local.yml (repeatable)
+    #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
+    labels: Vec<String>,
+    /// Set an environment variable in compose.local.yml (repeatable)
+    #[arg(long = "env", value_name = "KEY=VALUE", allow_hyphen_values = true)]
+    envs: Vec<String>,
+    /// Remove a label from compose.local.yml; one that compose.yml sets stays (repeatable)
+    #[arg(long = "unset-label", value_name = "KEY", allow_hyphen_values = true)]
+    unset_labels: Vec<String>,
+    /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
+    #[arg(long = "unset-env", value_name = "KEY", allow_hyphen_values = true)]
+    unset_envs: Vec<String>,
+    /// Write the flags under this Compose service of the directory,
+    /// such as a template's helper service (default: the service's name)
+    #[arg(long = "compose-service", value_name = "NAME")]
+    compose_service: Option<String>,
+    /// Taken here so that a stray argument, which may be a value, is
+    /// never shown in clap's error
+    #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
+    extra: Vec<String>,
 }
 
 /// Checks the arguments of `holo docker override`, before holo selects a
 /// stack or reads any of its files. Fails for a stray argument, a malformed
 /// one, an invalid key, or a key given twice, and never shows a value.
 /// Returns the edits the flags ask for.
-pub(crate) fn check<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
+pub(crate) fn check(args: &OverrideArgs) -> Result<Vec<Edit<'_>>> {
     // clap would show a stray argument, which may be a value.
     ensure!(
-        request.extra == 0,
+        args.extra.is_empty(),
         "holo docker override takes one service; give each value as KEY=VALUE"
     );
-    let edits = edits(request)?;
-    if let Some(name) = request.compose_service {
+    let edits = edits(args)?;
+    if let Some(name) = args.compose_service.as_deref() {
         ensure!(
             !edits.is_empty(),
             "--compose-service needs --label, --env, --unset-label or --unset-env"
@@ -63,13 +75,13 @@ pub(crate) fn check<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
     Ok(edits)
 }
 
-/// Runs `holo docker override` on the service that `request` names,
+/// Runs `holo docker override` on the service that `args` names,
 /// `found` in a registered stack, with the `edits` that [`check`] returned
 /// for it.
 pub(crate) fn run(
     found: &Found,
     config: &Config,
-    request: &Request<'_>,
+    args: &OverrideArgs,
     edits: &[Edit<'_>],
 ) -> Result<()> {
     let target = Override {
@@ -77,7 +89,10 @@ pub(crate) fn run(
         config,
         id: found.id(),
         stack_name: &found.stack_name,
-        compose: request.compose_service.unwrap_or(found.service.name()),
+        compose: args
+            .compose_service
+            .as_deref()
+            .unwrap_or(found.service.name()),
         service: &found.service,
     };
     if edits.is_empty() {
@@ -89,13 +104,13 @@ pub(crate) fn run(
 
 /// The edits the flags ask for, checked. A malformed argument is never
 /// shown, because it may be a value.
-fn edits<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
+fn edits(args: &OverrideArgs) -> Result<Vec<Edit<'_>>> {
     let mut edits = Vec::new();
-    for (map, flag, args) in [
-        (Map::Labels, "--label", request.labels),
-        (Map::Environment, "--env", request.envs),
+    for (map, flag, items) in [
+        (Map::Labels, "--label", &args.labels),
+        (Map::Environment, "--env", &args.envs),
     ] {
-        for arg in args {
+        for arg in items {
             // An argument that starts with `-` looks like a mistyped flag,
             // and its key may be a value.
             ensure!(!arg.starts_with('-'), "{flag} needs KEY=VALUE, not a flag");
@@ -105,11 +120,11 @@ fn edits<'a>(request: &Request<'a>) -> Result<Vec<Edit<'a>>> {
             edits.push(Edit::Set { map, key, value });
         }
     }
-    for (map, args) in [
-        (Map::Labels, request.unset_labels),
-        (Map::Environment, request.unset_envs),
+    for (map, items) in [
+        (Map::Labels, &args.unset_labels),
+        (Map::Environment, &args.unset_envs),
     ] {
-        edits.extend(args.iter().map(|key| Edit::Unset { map, key }));
+        edits.extend(items.iter().map(|key| Edit::Unset { map, key }));
     }
     check_keys(&edits)?;
     Ok(edits)
@@ -500,15 +515,15 @@ fn read_followed(path: &Path) -> Result<Option<Vec<u8>>> {
 mod tests {
     use super::*;
 
-    fn request<'a>(labels: &'a [String], envs: &'a [String], unset: &'a [String]) -> Request<'a> {
-        Request {
-            service: "web",
-            labels,
-            envs,
-            unset_labels: unset,
-            unset_envs: &[],
+    fn args(labels: &[&str], envs: &[&str], unset: &[&str]) -> OverrideArgs {
+        OverrideArgs {
+            service: "web".to_owned(),
+            labels: strings(labels),
+            envs: strings(envs),
+            unset_labels: strings(unset),
+            unset_envs: Vec::new(),
             compose_service: None,
-            extra: 0,
+            extra: Vec::new(),
         }
     }
 
@@ -518,30 +533,28 @@ mod tests {
 
     #[test]
     fn checks_keys_and_never_shows_a_malformed_argument() {
-        let err = edits(&request(&[], &strings(&["example-value"]), &[])).unwrap_err();
+        let err = edits(&args(&[], &["example-value"], &[])).unwrap_err();
         assert_eq!(err.to_string(), "--env needs KEY=VALUE");
-        let err = edits(&request(&[], &strings(&["1TZ=UTC"]), &[])).unwrap_err();
+        let err = edits(&args(&[], &["1TZ=UTC"], &[])).unwrap_err();
         assert!(
             err.to_string()
                 .starts_with("`1TZ` is not a valid variable name"),
             "{err}"
         );
-        let err = edits(&request(&strings(&["a b=1"]), &[], &[])).unwrap_err();
+        let err = edits(&args(&["a b=1"], &[], &[])).unwrap_err();
         assert!(err.to_string().contains("not a valid label key"), "{err}");
-        let err = edits(&request(&strings(&["a=1"]), &[], &strings(&["a"]))).unwrap_err();
+        let err = edits(&args(&["a=1"], &[], &["a"])).unwrap_err();
         assert_eq!(err.to_string(), "label `a` is given more than once");
-        let mut unset = request(&[], &[], &[]);
-        let assignment = strings(&["A=example-value"]);
-        unset.unset_envs = &assignment;
+        let mut unset = args(&[], &[], &[]);
+        unset.unset_envs = strings(&["A=example-value"]);
         let err = edits(&unset).unwrap_err();
         assert!(!err.to_string().contains("example-value"), "{err}");
     }
 
     #[test]
     fn splits_at_the_first_equals_sign() {
-        let labels = strings(&["a=b=c", "001=", "x.y/z_-=v"]);
-        let envs = strings(&["_A1=x"]);
-        let edits = edits(&request(&labels, &envs, &[])).unwrap();
+        let opts = args(&["a=b=c", "001=", "x.y/z_-=v"], &["_A1=x"], &[]);
+        let edits = edits(&opts).unwrap();
         let Edit::Set { key, value, .. } = edits[0] else {
             panic!("not a set");
         };
@@ -551,26 +564,25 @@ mod tests {
 
     #[test]
     fn a_label_and_a_variable_may_share_a_key() {
-        assert!(edits(&request(&strings(&["A=1"]), &strings(&["A=1"]), &[])).is_ok());
+        assert!(edits(&args(&["A=1"], &["A=1"], &[])).is_ok());
     }
 
     #[test]
     fn compose_service_needs_an_edit_flag_and_a_valid_name() {
-        let labels = strings(&["a=1"]);
-        let mut alone = request(&[], &[], &[]);
-        alone.compose_service = Some("dockflare-redis");
+        let mut alone = args(&[], &[], &[]);
+        alone.compose_service = Some("dockflare-redis".to_owned());
         let err = check(&alone).unwrap_err();
         assert_eq!(
             err.to_string(),
             "--compose-service needs --label, --env, --unset-label or --unset-env"
         );
-        let mut named = request(&labels, &[], &[]);
+        let mut named = args(&["a=1"], &[], &[]);
         for valid in ["dockflare-redis", "web_1.x", "0"] {
-            named.compose_service = Some(valid);
+            named.compose_service = Some(valid.to_owned());
             assert!(check(&named).is_ok(), "{valid}");
         }
         for invalid in ["", "a b", "-x", "a:b", ".x"] {
-            named.compose_service = Some(invalid);
+            named.compose_service = Some(invalid.to_owned());
             let err = check(&named).unwrap_err();
             assert!(
                 err.to_string()

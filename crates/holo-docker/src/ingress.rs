@@ -175,20 +175,53 @@ pub(crate) struct Route {
     upstreams: bool,
 }
 
-/// What holo adds to one service: networks, extra labels (such as
-/// `caddy_ingress_network` for a service with own `holo.caddy*` labels),
-/// and a route unless the service sets its own route labels.
+/// Labels holo adds to one wired service: either none, extra labels (such as
+/// `caddy_ingress_network` for a service with own `holo.caddy*` labels), or a
+/// planned route.
+#[derive(Debug, PartialEq, Eq)]
+enum WiringLabels {
+    None,
+    Extra(Vec<(&'static str, String)>),
+    Route(Route),
+}
+
+impl WiringLabels {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Extra(labels) => labels.is_empty(),
+            Self::Route(_) => false,
+        }
+    }
+
+    fn route(&self) -> Option<&Route> {
+        match self {
+            Self::Route(route) => Some(route),
+            Self::None | Self::Extra(_) => None,
+        }
+    }
+
+    fn as_slice(&self) -> &[(&'static str, String)] {
+        match self {
+            Self::None => &[],
+            Self::Extra(labels) => labels,
+            Self::Route(route) => &route.labels,
+        }
+    }
+}
+
+/// What holo adds to one service: networks and labels (extra labels or a
+/// planned route).
 #[derive(Debug, PartialEq, Eq)]
 struct Wiring {
     service: String,
     networks: Vec<String>,
-    extra_labels: Vec<(&'static str, String)>,
-    route: Option<Route>,
+    labels: WiringLabels,
 }
 
 impl Wiring {
     fn is_empty(&self) -> bool {
-        self.networks.is_empty() && self.extra_labels.is_empty() && self.route.is_none()
+        self.networks.is_empty() && self.labels.is_empty()
     }
 }
 
@@ -238,7 +271,7 @@ impl Plan {
     pub(crate) fn routes(&self) -> impl Iterator<Item = &Route> {
         self.wirings
             .iter()
-            .filter_map(|wiring| wiring.route.as_ref())
+            .filter_map(|wiring| wiring.labels.route())
     }
 
     /// Whether the plan wires a route on `net`.
@@ -423,7 +456,7 @@ fn declare_own_networks(plan: &mut Plan, settings: &Settings<'_>) {
 fn upstream_warning(wiring: &Wiring, service: &Value, settings: &Settings<'_>) -> Option<String> {
     // Only `{{upstreams}}` reads the label; a host-mode route names its
     // address itself.
-    let upstreams = wiring.route.as_ref().is_some_and(|route| route.upstreams);
+    let upstreams = wiring.labels.route().is_some_and(|route| route.upstreams);
     let labels = service.get("labels").and_then(Value::as_object);
     let other = label(labels, CADDY_INGRESS_NETWORK)
         .is_some_and(|network| network != settings.direct_network);
@@ -451,16 +484,19 @@ fn plan_service(
         kind == Kind::Direct && !host_mode && label(labels, CADDY_INGRESS_NETWORK).is_none();
 
     if labels.is_some_and(|labels| labels.keys().any(|key| is_own_label(kind, key))) {
-        let extra_labels = stamp_caddy_net
-            .then(|| (CADDY_INGRESS_NETWORK, settings.direct_network.to_owned()))
-            .into_iter()
-            .collect();
+        let labels = if stamp_caddy_net {
+            WiringLabels::Extra(vec![(
+                CADDY_INGRESS_NETWORK,
+                settings.direct_network.to_owned(),
+            )])
+        } else {
+            WiringLabels::None
+        };
         return Ok((
             Wiring {
                 service: name.to_owned(),
                 networks,
-                extra_labels,
-                route: None,
+                labels,
             },
             own_net,
         ));
@@ -488,8 +524,7 @@ fn plan_service(
     let wiring = Wiring {
         service: name.to_owned(),
         networks,
-        extra_labels: Vec::new(),
-        route: Some(Route {
+        labels: WiringLabels::Route(Route {
             service: name.to_owned(),
             kind,
             hostname,
@@ -670,12 +705,7 @@ fn render_wiring(out: &mut String, wiring: &Wiring) {
             let _ = writeln!(out, "      {network}: {{}}");
         }
     }
-    let labels = wiring
-        .route
-        .as_ref()
-        .map_or(wiring.extra_labels.as_slice(), |route| {
-            route.labels.as_slice()
-        });
+    let labels = wiring.labels.as_slice();
     if !labels.is_empty() {
         out.push_str("    labels:\n");
         for (key, value) in labels {

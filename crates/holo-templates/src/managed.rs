@@ -268,8 +268,11 @@ impl Inspected {
     /// Whether the file is `contents` apart from the header, which can name
     /// an older release.
     pub(crate) fn has_body_of(&self, contents: &str) -> bool {
-        let body = |text: &str| text.split_once('\n').map(|(_, body)| body.to_owned());
-        body(&self.text()) == body(contents)
+        fn body(text: &str) -> Option<&str> {
+            text.split_once('\n').map(|(_, body)| body)
+        }
+        let text = self.text();
+        body(&text) == body(contents)
     }
 }
 

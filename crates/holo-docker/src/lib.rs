@@ -131,30 +131,7 @@ enum DockerCommand {
     /// Change a service's compose.local.yml: set or remove labels and
     /// variables with the flags, or edit it in $VISUAL or $EDITOR; then
     /// validate the stack
-    Override {
-        /// Service: `name` or `stack/name`
-        service: String,
-        /// Set a label in compose.local.yml (repeatable)
-        #[arg(long = "label", value_name = "KEY=VALUE", allow_hyphen_values = true)]
-        labels: Vec<String>,
-        /// Set an environment variable in compose.local.yml (repeatable)
-        #[arg(long = "env", value_name = "KEY=VALUE", allow_hyphen_values = true)]
-        envs: Vec<String>,
-        /// Remove a label from compose.local.yml; one that compose.yml sets stays (repeatable)
-        #[arg(long = "unset-label", value_name = "KEY", allow_hyphen_values = true)]
-        unset_labels: Vec<String>,
-        /// Remove a variable from compose.local.yml; one that compose.yml sets stays (repeatable)
-        #[arg(long = "unset-env", value_name = "KEY", allow_hyphen_values = true)]
-        unset_envs: Vec<String>,
-        /// Write the flags under this Compose service of the directory,
-        /// such as a template's helper service (default: the service's name)
-        #[arg(long = "compose-service", value_name = "NAME")]
-        compose_service: Option<String>,
-        /// Taken here so that a stray argument, which may be a value, is
-        /// never shown in clap's error
-        #[arg(hide = true, trailing_var_arg = true, allow_hyphen_values = true)]
-        extra: Vec<String>,
-    },
+    Override(overrides::OverrideArgs),
     /// Change the answers to the questions of a service's template, and
     /// render its file again from the latest release
     Configure {
@@ -253,11 +230,10 @@ pub fn run(args: &DockerArgs, config: Config) -> Result<ExitCode> {
     match &args.command {
         DockerCommand::Enable { service } => set_enabled(&config, service, true).map(ok),
         DockerCommand::Disable { service } => set_enabled(&config, service, false).map(ok),
-        DockerCommand::Override { .. } => {
-            let request = override_request(args).context("not an override")?;
-            let edits = overrides::check(&request)?;
-            let found = address::find(&config, &Address::parse(request.service)?)?;
-            overrides::run(&found, &config, &request, &edits).map(ok)
+        DockerCommand::Override(opts) => {
+            let edits = overrides::check(opts)?;
+            let found = address::find(&config, &Address::parse(&opts.service)?)?;
+            overrides::run(&found, &config, opts, &edits).map(ok)
         }
         DockerCommand::Configure {
             service,
@@ -362,7 +338,7 @@ const fn acts_on_stack_files(command: &DockerCommand) -> bool {
         command,
         DockerCommand::New { .. }
             | DockerCommand::Configure { .. }
-            | DockerCommand::Override { .. }
+            | DockerCommand::Override(_)
             | DockerCommand::Config { .. }
             | DockerCommand::Up { .. }
             | DockerCommand::Down { .. }
@@ -406,31 +382,6 @@ fn deploy_and_offer(config: &Config, stacks: &[String], action: git::Action) -> 
     holo_agent::guidance::offer(config, &acted_on);
     git::offer(&acted_on, action);
     Ok(())
-}
-
-/// The request of `holo docker override`, or `None` for another command.
-fn override_request(args: &DockerArgs) -> Option<overrides::Request<'_>> {
-    let DockerCommand::Override {
-        service,
-        labels,
-        envs,
-        unset_labels,
-        unset_envs,
-        compose_service,
-        extra,
-    } = &args.command
-    else {
-        return None;
-    };
-    Some(overrides::Request {
-        service,
-        labels,
-        envs,
-        unset_labels,
-        unset_envs,
-        compose_service: compose_service.as_deref(),
-        extra: extra.len(),
-    })
 }
 
 /// The route `holo docker new` asks for; clap allows at most one.
@@ -646,25 +597,22 @@ impl Disabled {
         if names.is_empty() { every } else { given }
     }
 
-    /// Whether `stack` is left out, which this logs at the stack's turn.
-    fn skips(self, stack: &Selected, several: bool) -> bool {
-        if self != Self::Skip || stack.is_enabled() {
-            return false;
-        }
-        let name = &stack.name;
-        if several {
-            step!("stack {name}");
-        }
-        note!(
-            "skipping stack `{name}`: it is disabled; run `holo stack enable {name}` to include it"
-        );
-        true
+    /// Whether `stack` is left out.
+    fn skips(self, stack: &Selected) -> bool {
+        self == Self::Skip && !stack.is_enabled()
     }
 
     /// Whether a note says that `stack` is disabled before it runs.
     fn notes(self, stack: &Selected) -> bool {
         self == Self::Note && !stack.is_enabled()
     }
+}
+
+fn note_skipped(name: &str, several: bool) {
+    if several {
+        step!("stack {name}");
+    }
+    note!("skipping stack `{name}`: it is disabled; run `holo stack enable {name}` to include it");
 }
 
 fn note_disabled(name: &str) {
@@ -692,7 +640,8 @@ fn each(
     for stack in selected {
         interrupt.check()?;
         let name = &stack.name;
-        if disabled.skips(&stack, several) {
+        if disabled.skips(&stack) {
+            note_skipped(name, several);
             continue;
         }
         let opened = stack.open()?;
