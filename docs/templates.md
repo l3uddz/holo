@@ -272,7 +272,10 @@ services:
   in the stack.
 
 A template cannot be an ingress controller, such as Traefik. The label
-`holo.ingress.controller` makes it invalid. Controllers belong in holo itself.
+`holo.ingress.controller`, any label key containing `$` whose prefix matches
+`holo.ingress.controller` (including keys starting with `$`), and YAML
+verbatim (`!<...>`) or `!!binary` tags anywhere in `compose.yml` make a
+template invalid. Controllers belong in holo itself.
 [Open an issue](https://github.com/l3uddz/holo/issues) for one.
 
 ### Check your templates

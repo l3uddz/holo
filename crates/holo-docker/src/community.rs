@@ -188,6 +188,7 @@ impl Draft {
             .with_context(|| format!("Compose refuses the {template}"))?;
         compose
             .check_names(service)
+            .and_then(|()| compose.check_labels())
             .with_context(|| format!("cannot use the {template}"))?;
         Ok(Self {
             contents,

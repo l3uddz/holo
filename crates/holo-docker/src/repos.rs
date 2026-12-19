@@ -474,12 +474,156 @@ fn split_top_key(line: &str) -> Option<(&str, &str)> {
     Some(line.split_at(end))
 }
 
+const CONTROLLER_LABEL: &str = "holo.ingress.controller";
+
 pub(crate) fn check_controller(text: &str) -> Result<()> {
     ensure!(
-        !text.contains("holo.ingress.controller"),
-        "only built-in templates can be ingress controllers (holo.ingress.controller)"
+        !text.contains(CONTROLLER_LABEL) && !decode_yaml_escapes(text).contains(CONTROLLER_LABEL),
+        "only built-in templates can be ingress controllers ({CONTROLLER_LABEL})"
     );
+    check_forbidden_tags(text)
+}
+
+/// Stateless single-pass YAML 1.2 escape decoder across full text.
+/// Only complete, valid escapes are decoded; any malformed escape leaves `\`
+/// literal and resumes at the immediately following character.
+fn decode_yaml_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < text.len() {
+        let rest = &text[i..];
+        if let Some(after_slash) = rest.strip_prefix('\\')
+            && let Some((decoded, consumed)) = decode_escape(after_slash)
+        {
+            if let Some(ch) = decoded {
+                out.push(ch);
+            }
+            i += 1 + consumed;
+            continue;
+        }
+        let Some(ch) = rest.chars().next() else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn decode_escape(rest: &str) -> Option<(Option<char>, usize)> {
+    if let Some(after) = rest
+        .strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+    {
+        let br_len = rest.len() - after.len();
+        let ws_len = after
+            .bytes()
+            .take_while(|&byte| matches!(byte, b' ' | b'\t'))
+            .count();
+        return Some((None, br_len + ws_len));
+    }
+    let first = *rest.as_bytes().first()?;
+    if let Some((ch, digits)) = decode_hex_escape(first, &rest[1..]) {
+        return Some((Some(ch), 1 + digits));
+    }
+    decode_simple_escape(first).map(|ch| (Some(ch), 1))
+}
+
+fn decode_hex_escape(kind: u8, after: &str) -> Option<(char, usize)> {
+    let digits = match kind {
+        b'x' => 2,
+        b'u' => 4,
+        b'U' => 8,
+        _ => return None,
+    };
+    let hex = after.get(..digits)?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u32::from_str_radix(hex, 16).ok()?;
+    char::from_u32(code).map(|ch| (ch, digits))
+}
+
+const fn decode_simple_escape(byte: u8) -> Option<char> {
+    match byte {
+        b'\\' => Some('\\'),
+        b'"' => Some('"'),
+        b'/' => Some('/'),
+        b'0' => Some('\0'),
+        b'a' => Some('\u{0007}'),
+        b'b' => Some('\u{0008}'),
+        b't' | b'\t' => Some('\t'),
+        b'n' => Some('\n'),
+        b'v' => Some('\u{000B}'),
+        b'f' => Some('\u{000C}'),
+        b'r' => Some('\r'),
+        b'e' => Some('\u{001B}'),
+        b' ' => Some(' '),
+        b'N' => Some('\u{0085}'),
+        b'_' => Some('\u{00A0}'),
+        b'L' => Some('\u{2028}'),
+        b'P' => Some('\u{2029}'),
+        _ => None,
+    }
+}
+
+/// Stateless scan over every `!`: refuses YAML verbatim tags (`!<...>`) and
+/// any `!`-token whose single-pass URI percent-decoded form equals `!!binary`.
+fn check_forbidden_tags(text: &str) -> Result<()> {
+    for (index, _) in text.match_indices('!') {
+        let tail = &text[index..];
+        ensure!(
+            !is_verbatim_tag(tail),
+            "YAML verbatim tags are not allowed in templates (only built-in templates can be \
+             ingress controllers)"
+        );
+        let end = tail
+            .find([' ', '\t', '\r', '\n', ',', '[', ']', '{', '}'])
+            .unwrap_or(tail.len());
+        ensure!(
+            percent_decode(&tail[..end]) != b"!!binary",
+            "YAML `!!binary` tags are not allowed in templates (only built-in templates can be \
+             ingress controllers)"
+        );
+    }
     Ok(())
+}
+
+fn is_verbatim_tag(tail: &str) -> bool {
+    let Some(body) = tail.strip_prefix("!<") else {
+        return false;
+    };
+    let Some(end) = body.find(['>', ' ', '\t', '\r', '\n']) else {
+        return false;
+    };
+    end > 0 && body.as_bytes()[end] == b'>'
+}
+
+fn percent_decode(token: &str) -> Vec<u8> {
+    let bytes = token.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && let Some(decoded) = decode_percent_byte(bytes, i + 1)
+        {
+            out.push(decoded);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
+
+fn decode_percent_byte(bytes: &[u8], start: usize) -> Option<u8> {
+    let pair = bytes.get(start..start + 2)?;
+    let hex = std::str::from_utf8(pair).ok()?;
+    if !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u8::from_str_radix(hex, 16).ok()
 }
 
 #[derive(Serialize)]
@@ -966,5 +1110,64 @@ mod tests {
             "[% if true %]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn check_controller_refuses_escaped_labels_and_binary_or_verbatim_tags() {
+        let b64_key = "aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=";
+        let b64_item = "aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI9ZGlyZWN0";
+        let cases = [
+            "labels:\n  \"holo.ingress.\\x63ontroller\": direct\n".to_owned(),
+            "labels:\n  \"\\u0068olo.ingress.controller\": direct\n".to_owned(),
+            "labels:\n  \"\\U00000068olo.ingress.controller\": direct\n".to_owned(),
+            "environment: {\"K\":&c \"holo.ingress.\\x63ontroller\"}\n".to_owned(),
+            "labels:\n  - \"holo.ingress.\\\n    controller=direct\"\n".to_owned(),
+            "labels:\n  - \"holo.ingress.\\\r\n\t  controller=direct\"\n".to_owned(),
+            "labels: {'\\U': 1,\"\\x68olo.ingress.controller\": direct}\n".to_owned(),
+            "labels: ['\\u',\"\\x68olo.ingress.controller=direct\"]\n".to_owned(),
+            "labels: {'\\x6': a, \"\\x68olo.ingress.controller\": direct}\n".to_owned(),
+            format!("labels:\n  !!binary {b64_key}: direct\n"),
+            format!("labels:\n  !!bin%61ry {b64_key}: direct\n"),
+            format!("labels:\n  - !!%62inary {b64_item}\n"),
+            format!("labels:\n  !%21binary {b64_key}: direct\n"),
+            format!("labels:\n  - !%21binary {b64_item}\n"),
+            format!("labels:\n  !%21bin%61ry {b64_key}: direct\n"),
+            format!("labels:\n  - !%21bin%61ry {b64_item}\n"),
+            format!("labels:\n  !<tag:yaml.org,2002:binary> {b64_key}: direct\n"),
+            format!("labels:\n  !<tag:yaml.org,2002:bin%61ry> {b64_key}: direct\n"),
+            format!("labels:\n  !<!!binary> {b64_key}: direct\n"),
+            format!("labels:\n  - !<!!binary> {b64_item}\n"),
+            format!("labels:\n  -\t!!binary {b64_item}\n"),
+            format!("labels: {{?\t!!binary {b64_key}: direct}}\n"),
+            format!("labels: [a=b,\n\t!!binary {b64_item}]\n"),
+            format!("environment: {{\"K\":!!binary &c {b64_key}}}\nlabels: {{*c : direct}}\n"),
+            format!("environment: {{'K':!<tag:yaml.org,2002:binary> &c {b64_key}}}\n"),
+            format!("x-a: a,\"b\nlabels:\n  !!binary {b64_key}: direct\n"),
+            "x-a: it's\nlabels:\n  \"holo.ingress.\\x63ontroller\": direct\n".to_owned(),
+            format!("x-a: a#b\nlabels:\n  !!binary {b64_key}: direct\n"),
+        ];
+        for text in cases {
+            assert!(
+                check_controller(&text).is_err(),
+                "expected controller rejection for:\n{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn check_controller_accepts_valid_tags_template_syntax_and_plain_scalars() {
+        let cases = [
+            "services:\n  app:\n    environment:\n      PORT: !!str 8080\n",
+            "services:\n  app:\n    ports: !override\n      - \"8080:8080\"\n",
+            "services:\n  app:\n    ports: !reset []\n",
+            "services:\n  app:\n    environment:\n      PCT: !reset \"50%\"\n",
+            "[% if mode !=x%]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
+            "services:\n  app:\n    command: echo done !now 100%\n",
+            "services:\n  app:\n    command: echo !word%\n",
+        ];
+        for text in cases {
+            check_controller(text)
+                .unwrap_or_else(|err| panic!("unexpected error for {text:?}: {err:#}"));
+        }
     }
 }

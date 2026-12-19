@@ -14,6 +14,9 @@ use crate::stack::{SERVICE_FILE, is_dns_label};
 /// How a path below the data folder starts in a template.
 const DATA_DIR: &str = "${HOLO_DATA_DIR}/";
 
+/// Label reserved for holo's built-in ingress controllers.
+const CONTROLLER_LABEL: &str = "holo.ingress.controller";
+
 /// Keeps Compose from reading an env file, which can also be one that the
 /// user's environment names, because its errors can quote a line of it. Also
 /// keeps it from fetching a file that the template names by its URL.
@@ -111,6 +114,20 @@ impl ComposeFile {
         Ok(())
     }
 
+    /// Refuses any service label equal to `holo.ingress.controller` or using
+    /// variable interpolation whose prefix before `$` can expand to it.
+    pub(crate) fn check_labels(&self) -> Result<()> {
+        for (_, service) in self.services() {
+            for key in label_keys(service) {
+                ensure!(
+                    !can_be_controller_label(key),
+                    "only built-in templates can be ingress controllers ({CONTROLLER_LABEL})"
+                );
+            }
+        }
+        Ok(())
+    }
+
     /// The access to the host that each service asks for, one line each,
     /// with the values as the file writes them.
     pub(crate) fn access(&self) -> Vec<String> {
@@ -156,6 +173,25 @@ fn can_be_host(value: &str) -> bool {
     value
         .split_once('$')
         .is_some_and(|(start, _)| "host".starts_with(start))
+}
+
+fn label_keys(service: &Value) -> Vec<&str> {
+    match service.get("labels") {
+        Some(Value::Object(map)) => map.keys().map(String::as_str).collect(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|item| item.split_once('=').map_or(item, |(key, _)| key))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn can_be_controller_label(key: &str) -> bool {
+    key == CONTROLLER_LABEL
+        || key
+            .split_once('$')
+            .is_some_and(|(prefix, _)| CONTROLLER_LABEL.starts_with(prefix))
 }
 
 /// Compose gives the items of `ports`, `devices` and `volumes` as text or
@@ -466,6 +502,36 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(error.contains(expected), "{error}");
+        }
+    }
+
+    #[test]
+    fn check_labels_rejects_controller_and_interpolated_controller_keys() {
+        for bad in [
+            r#"{"services":{"app":{"labels":{"holo.ingress.controller":"direct"}}}}"#,
+            r#"{"services":{"app":{"labels":{"${CTRL_KEY}":"direct"}}}}"#,
+            r#"{"services":{"app":{"labels":{"holo.${X}":"direct"}}}}"#,
+            r#"{"services":{"app":{"labels":["holo.ingress.controller=direct"]}}}"#,
+            r#"{"services":{"app":{"labels":["holo.ingress.controller"]}}}"#,
+            r#"{"services":{"app":{"labels":["${CTRL_KEY}=direct"]}}}"#,
+            r#"{"services":{"app":{"labels":["${A:-holo.ingress}${B:-.controller}=direct"]}}}"#,
+            r#"{"services":{"app":{"labels":["${A:-holo.ingress.controller}"]}}}"#,
+            r#"{"services":{"app":{"labels":["holo.ingress.${K}=direct"]}}}"#,
+        ] {
+            let err = file(bad).check_labels().unwrap_err().to_string();
+            assert!(
+                err.contains("only built-in templates can be ingress controllers"),
+                "{bad}: {err}"
+            );
+        }
+        for good in [
+            r#"{"services":{"app":{"labels":{"holo.ingress":"direct","holo.port":"8080","com.example.${X}":"1"}}}}"#,
+            r#"{"services":{"app":{"labels":["holo.ingress=direct","com.example.${X}=1"]}}}"#,
+            r#"{"services":{"app":{}}}"#,
+        ] {
+            file(good)
+                .check_labels()
+                .unwrap_or_else(|err| panic!("unexpected error for {good}: {err:#}"));
         }
     }
 }

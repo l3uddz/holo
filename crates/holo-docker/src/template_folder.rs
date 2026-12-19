@@ -347,7 +347,9 @@ fn check_result(
     if !seen.insert(text.clone()) {
         return Ok(());
     }
-    ComposeFile::read(&text, envs)?.check_names(name)
+    let compose = ComposeFile::read(&text, envs)?;
+    compose.check_names(name)?;
+    compose.check_labels()
 }
 
 #[cfg(test)]

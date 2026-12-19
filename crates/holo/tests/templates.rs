@@ -2707,3 +2707,85 @@ fn top_level_include_spellings_are_rejected_without_docker_while_nested_include_
         assert!(!out.exists(), "{name} should not write output");
     }
 }
+
+#[test]
+fn controller_escapes_binary_tags_and_interpolated_labels_are_rejected_while_valid_tags_pass() {
+    for (name, compose) in [
+        (
+            "escaped",
+            "services:\n  escaped:\n    labels:\n      \"holo.ingress.\\x63ontroller\": direct\n",
+        ),
+        (
+            "escaped-break",
+            "services:\n  escaped-break:\n    labels:\n      - \"holo.ingress.\\\n        controller=direct\"\n",
+        ),
+        (
+            "tight-incomplete",
+            "services:\n  tight-incomplete:\n    labels: {'\\U': 1,\"\\x68olo.ingress.controller\": direct}\n",
+        ),
+        (
+            "binary-tag",
+            "services:\n  binary-tag:\n    labels:\n      !%21bin%61ry aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=: direct\n",
+        ),
+        (
+            "verbatim-tag",
+            "services:\n  verbatim-tag:\n    labels:\n      !<!!binary> aG9sby5pbmdyZXNzLmNvbnRyb2xsZXI=: direct\n",
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.template(name, compose, "description = 'Bad controller'\n");
+        fx.check().code(1).stderr(predicate::str::contains(
+            "only built-in templates can be ingress controllers",
+        ));
+        assert!(!fx.docker_log().exists(), "{name} should not run docker");
+    }
+
+    // Variable-interpolated controller label is caught by ComposeFile::check_labels.
+    let fx = Fixture::new();
+    fx.template(
+        "interp",
+        concat!(
+            "services:\n",
+            "  interp:\n",
+            "    # json: \"labels\": [\"${CTRL_KEY}=direct\"]\n",
+            "    labels:\n",
+            "      - \"${CTRL_KEY}=direct\"\n",
+        ),
+        "description = 'Interpolated controller'\n",
+    );
+    fx.check().code(1).stderr(predicate::str::contains(
+        "only built-in templates can be ingress controllers",
+    ));
+
+    // Valid YAML tags, template syntax without spaces, and plain scalars with ! and % pass.
+    let fx = Fixture::new();
+    fx.template(
+        "valid-tags",
+        concat!(
+            "[% if mode !=x%]\n",
+            "services:\n",
+            "  valid-tags:\n",
+            "    image: example/app:1\n",
+            "    ports: !override []\n",
+            "    environment:\n",
+            "      PORT: !!str 8080\n",
+            "      PCT: !reset \"50%\"\n",
+            "    command: echo done !now 100%\n",
+            "[% endif %]\n",
+        ),
+        concat!(
+            "description = 'Valid tags'\n",
+            "[[questions]]\n",
+            "name = 'mode'\n",
+            "type = 'text'\n",
+            "ask = 'Mode'\n",
+            "default = 'ok'\n",
+            "[[questions]]\n",
+            "name = 'x'\n",
+            "type = 'text'\n",
+            "ask = 'Other'\n",
+            "default = 'other'\n",
+        ),
+    );
+    fx.check().success();
+}
