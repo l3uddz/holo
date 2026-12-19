@@ -7,13 +7,13 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_log::{detail, note};
+use holo_sys::btrfs::is_btrfs_magic;
 use holo_sys::mountinfo::Mount;
 use tracing::{debug, warn};
 
 use crate::manifest::is_timestamp;
 use crate::walk;
 
-const BTRFS_MAGIC: u32 = 0x9123_683e;
 const PREFIX: &str = ".holo-snapshot-";
 
 pub(crate) struct Snapshot {
@@ -271,7 +271,7 @@ fn btrfs(args: impl IntoIterator<Item = impl AsRef<std::ffi::OsStr>>) -> Result<
 }
 
 fn is_btrfs(magic: rustix::fs::FsWord) -> bool {
-    magic == rustix::fs::FsWord::from(BTRFS_MAGIC)
+    is_btrfs_magic(magic)
 }
 
 #[cfg(debug_assertions)]

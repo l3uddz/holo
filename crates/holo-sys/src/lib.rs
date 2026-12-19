@@ -4,6 +4,7 @@
 //! crate can share the same symlink-safe file I/O, advisory locking,
 //! process-group reaping, and signal registration primitives.
 
+pub mod btrfs;
 pub mod dir;
 pub mod fs;
 pub mod lock;
