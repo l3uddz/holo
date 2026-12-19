@@ -10,7 +10,7 @@ use std::thread;
 
 use anyhow::{Context as _, Result};
 use holo_sys::process::{kill_group, wait_exited_nowait};
-use holo_sys::signals::ConditionalDefaults;
+use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::io::retry_on_intr;
 use rustix::process::{Pid, Signal};
@@ -113,15 +113,19 @@ impl Interrupt {
             return Ok(child.wait()?);
         };
         // Keep the PID reserved until the worker can no longer signal the
-        // group. This wait must leave the lock free for the signal worker.
+        // group. Drop `state` before the final `child.wait()` so the mutex
+        // never stays locked across a blocking syscall.
         let exited = wait_exited_nowait(&child);
-        let mut state = lock(&session.state);
-        session.receive(&mut state);
-        let interrupted = state.check();
-        if interrupted.is_err() || exited.is_err() {
-            state.signal_group(Signal::KILL);
-        }
-        state.group = None;
+        let interrupted = {
+            let mut state = lock(&session.state);
+            session.receive(&mut state);
+            let interrupted = state.check();
+            if interrupted.is_err() || exited.is_err() {
+                state.signal_group(Signal::KILL);
+            }
+            state.group = None;
+            interrupted
+        };
         let status = child.wait();
         interrupted?;
         Ok(status?)
@@ -144,7 +148,7 @@ pub(crate) fn run(action: impl FnOnce(&Interrupt) -> Result<()>) -> Result<()> {
 /// itself before a decision, so a child that signals holo and immediately
 /// exits cannot look like an ordinary failure.
 struct Session {
-    notifications: [(Signal, UnixStream); SIGNALS.len()],
+    notifications: Vec<(Signal, UnixStream)>,
     state: Mutex<State>,
 }
 
@@ -206,13 +210,11 @@ impl Session {
     }
 
     fn serve(&self, stop: &UnixStream) {
-        let [int, term, hup] = &self.notifications;
-        let mut fds = [
-            PollFd::new(stop, PollFlags::IN),
-            PollFd::new(&int.1, PollFlags::IN),
-            PollFd::new(&term.1, PollFlags::IN),
-            PollFd::new(&hup.1, PollFlags::IN),
-        ];
+        let mut fds = Vec::with_capacity(1 + self.notifications.len());
+        fds.push(PollFd::new(stop, PollFlags::IN));
+        for (_, reader) in &self.notifications {
+            fds.push(PollFd::new(reader, PollFlags::IN));
+        }
         while retry_on_intr(|| poll(&mut fds, None)).is_ok() {
             self.receive(&mut lock(&self.state));
             if !fds[0].revents().is_empty() {
@@ -257,19 +259,19 @@ struct Scope {
 
 impl Scope {
     fn start() -> Result<(Self, Arc<Session>)> {
-        let raw_signals = SIGNALS.map(Signal::as_raw);
+        let active = active_signals(unignored(&SIGNALS.map(Signal::as_raw)));
+        let raw_signals: Vec<i32> = active.iter().map(|signal| signal.as_raw()).collect();
         let mut defaults = ConditionalDefaults::register(
             &raw_signals,
             "cannot set the default Docker signal action",
         )?;
         let mut registrations = Registrations::default();
-        let [int, term, hup] = SIGNALS;
+        let mut notifications = Vec::with_capacity(active.len());
+        for signal in active {
+            notifications.push(registrations.listen(signal)?);
+        }
         let session = Arc::new(Session {
-            notifications: [
-                registrations.listen(int)?,
-                registrations.listen(term)?,
-                registrations.listen(hup)?,
-            ],
+            notifications,
             state: Mutex::default(),
         });
         let (stop, wake) =
@@ -292,6 +294,16 @@ impl Scope {
     }
 }
 
+fn active_signals(filter: SignalFilter) -> Vec<Signal> {
+    match filter {
+        SignalFilter::Known(allowed) => SIGNALS
+            .into_iter()
+            .filter(|signal| allowed.contains(&signal.as_raw()))
+            .collect(),
+        SignalFilter::Unknown => SIGNALS.to_vec(),
+    }
+}
+
 impl Drop for Scope {
     fn drop(&mut self) {
         self.defaults.restore();
@@ -306,4 +318,36 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn active_signals_filters_known_ignores_and_falls_back_on_unknown() {
+        assert_eq!(
+            active_signals(SignalFilter::Known(vec![
+                Signal::INT.as_raw(),
+                Signal::TERM.as_raw(),
+            ])),
+            vec![Signal::INT, Signal::TERM]
+        );
+        assert_eq!(active_signals(SignalFilter::Known(Vec::new())), Vec::new());
+        assert_eq!(active_signals(SignalFilter::Unknown), SIGNALS.to_vec());
+    }
+
+    #[test]
+    fn output_or_message_clears_tracked_group_on_completion() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (scope, session) = Scope::start().unwrap();
+        let interrupt = Interrupt(Some(Arc::clone(&session)));
+        let out = crate::exec::Cmd::new("sh", ["-c", "echo ok; echo warn >&2"])
+            .interrupt(&interrupt)
+            .output_or_message(dir.path())
+            .unwrap();
+        assert_eq!(out, "ok\n");
+        assert!(lock(&session.state).group.is_none());
+        drop(scope);
+    }
 }

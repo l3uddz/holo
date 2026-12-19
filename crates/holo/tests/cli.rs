@@ -74,6 +74,7 @@ case "$*" in
     [ -e "$HOLO_TEST_DIR/project-ps-fails" ] && exit 1
     cat "$HOLO_TEST_DIR/project-containers" 2>/dev/null; true ;;
   *" pull")
+    [ -e "$HOLO_TEST_DIR/hangup-pull" ] && kill -s HUP "$PPID"
     [ -e "$HOLO_TEST_DIR/terminate-pull" ] && { kill -s TERM "$PPID"; exit 1; }
     if [ -e "$HOLO_TEST_DIR/flood-pull" ]; then
       trap 'printf "TERM\n" >> "$HOLO_TEST_DIR/docker-signals"' TERM
@@ -8454,4 +8455,21 @@ fn docker_ls_and_ps_output_valid_json() {
             &serde_json::json!("running")
         )
     );
+}
+
+#[test]
+fn docker_up_preserves_inherited_sighup_ignore() {
+    let fx = Fixture::new();
+    fx.write("hangup-pull", "");
+    let holo = fx.std_holo();
+    let mut cmd = std::process::Command::new("sh");
+    cmd.args(["-c", r#"trap '' HUP; exec "$@""#, "sh"])
+        .arg(holo.get_program())
+        .args(["docker", "up"])
+        .env_clear()
+        .envs(holo.get_envs().filter_map(|(k, v)| Some((k, v?))));
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert!(stderr.contains("stack is up"), "{stderr}");
 }

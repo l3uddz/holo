@@ -182,21 +182,27 @@ impl Cmd {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        // Reads both pipes at once, so neither can fill up and block.
-        let output = self
-            .spawn(&mut command)?
-            .wait_with_output()
+        let mut child = self.spawn(&mut command)?;
+        let stdout_pipe = child.stdout.take().context("child stdout was not piped")?;
+        let stderr_pipe = child.stderr.take().context("child stderr was not piped")?;
+        // Drain both pipes concurrently so neither can fill up and block, then
+        // reap through `self.interrupt.wait` so `State::group` is always cleared.
+        let pipes = read_pipes(stdout_pipe, stderr_pipe);
+        let status = self
+            .interrupt
+            .wait(child)
             .with_context(|| format!("failed to wait for `{self}`"))?;
-        debug!("`{self}` exited with {}", output.status);
-        if !output.status.success() {
-            let message = message_without_values(&output.stderr);
+        let (stdout, stderr) = pipes?;
+        debug!("`{self}` exited with {status}");
+        if !status.success() {
+            let message = message_without_values(&stderr);
             let message = message.trim();
             if message.is_empty() {
-                bail!("`{self}` failed ({})", output.status);
+                bail!("`{self}` failed ({status})");
             }
             bail!("{message}");
         }
-        String::from_utf8(output.stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
+        String::from_utf8(stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
     }
 
     fn command(&self, dir: &Path) -> Command {
@@ -232,6 +238,27 @@ impl Cmd {
             }
         })
     }
+}
+
+fn read_pipes(
+    mut stdout_pipe: impl io::Read + Send,
+    mut stderr_pipe: impl io::Read + Send,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    std::thread::scope(|scope| {
+        let err_reader = scope.spawn(move || {
+            let mut buf = Vec::new();
+            stderr_pipe.read_to_end(&mut buf)?;
+            io::Result::Ok(buf)
+        });
+        let mut stdout = Vec::new();
+        let out_result = stdout_pipe.read_to_end(&mut stdout);
+        let err_result = err_reader
+            .join()
+            .map_err(|_| anyhow!("failed to read child stderr"))?;
+        out_result.context("failed to read child stdout")?;
+        let stderr = err_result.context("failed to read child stderr")?;
+        Ok((stdout, stderr))
+    })
 }
 
 /// The indent of a command's output under its step.
