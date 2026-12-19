@@ -1396,14 +1396,29 @@ fn compose_checks_a_folder_of_templates() {
     );
     expect_line(&fx.fails(&check), "remote resource is disabled");
 
-    // `fails` checks that no error quotes the secret in this broken file.
+    // Quoted top-level `include` is refused before invoking Compose.
     let env = fx.sandbox.path("broken.env");
     let include = format!(
         "\"include\":\n  - path: other.yml\n    env_file: {}\n{MEDIA}",
         env.display()
     );
     fx.sandbox.write("folder/media/compose.yml", &include);
-    expect_line(&fx.fails(&check), "holo hides the rest");
+    expect_line(&fx.fails(&check), "compose.yml uses `include`");
+
+    // `fails` checks that Compose's real env_file error is redacted (`holo hides
+    // the rest`) and never leaks the secret from `broken.env`.
+    fx.ok(&["stack", "new", "envcheck"]);
+    fx.sandbox.write(
+        "stacks/envcheck/web/compose.yml",
+        &format!(
+            "services:\n  web:\n    image: example/web:1\n    env_file: {}\n",
+            env.display()
+        ),
+    );
+    expect_line(
+        &fx.fails(&["docker", "config", "envcheck"]),
+        "holo hides the rest",
+    );
 
     let broken = MEDIA.replace("    privileged:", "    privilege:");
     fx.sandbox.write("folder/media/compose.yml", &broken);
