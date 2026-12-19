@@ -109,7 +109,7 @@ impl Facts<'_> {
 
     /// The service of `record` when its comment is exactly this stack's
     /// marker for a service name that is a DNS label.
-    fn owner(&self, record: &Record) -> Option<String> {
+    pub(crate) fn owner(&self, record: &Record) -> Option<String> {
         let comment = record.comment.as_deref()?;
         let service = comment.strip_prefix(&self.prefix())?;
         is_dns_label(service).then(|| service.to_owned())
@@ -268,13 +268,55 @@ pub(crate) struct Candidate {
     pub(crate) tunnel: bool,
 }
 
+/// Whether this run is `holo docker up` (with active-configuration sets) or
+/// `holo docker down`.
+#[derive(Clone, Copy)]
+pub(crate) enum Mode<'a> {
+    Up {
+        /// The services labelled `holo.ingress: direct` in the active
+        /// configuration.
+        active_direct: &'a BTreeSet<String>,
+        /// The services with a direct route in this run.
+        routed: &'a BTreeSet<String>,
+        /// The services in the active configuration.
+        active: &'a BTreeSet<String>,
+        /// The services with a tunnel route or their own `dockflare.*` labels.
+        tunnel: &'a BTreeSet<String>,
+    },
+    Down,
+}
+
+impl Mode<'_> {
+    fn is_active(&self, service: &str) -> bool {
+        match self {
+            Self::Up { active, .. } => active.contains(service),
+            Self::Down => false,
+        }
+    }
+
+    fn is_tunnel(&self, service: &str) -> bool {
+        match self {
+            Self::Up { tunnel, .. } => tunnel.contains(service),
+            Self::Down => false,
+        }
+    }
+
+    fn is_active_or_routed_direct(&self, service: &str) -> bool {
+        match self {
+            Self::Up {
+                active_direct,
+                routed,
+                ..
+            } => routed.contains(service) || active_direct.contains(service),
+            Self::Down => false,
+        }
+    }
+}
+
 /// What holo knows about ownership, each `Err` holding why it cannot tell.
 pub(crate) struct Ownership<'a> {
     /// The services labelled `holo.ingress: direct` with every profile.
     pub(crate) kept: Result<&'a BTreeSet<String>, String>,
-    /// The services labelled `holo.ingress: direct` in the active
-    /// configuration; empty on `down`.
-    pub(crate) active_direct: &'a BTreeSet<String>,
     /// The stack's own directories in its root that hold no
     /// `compose.yml`, such as one being restored, when the stack itself
     /// could be read strictly.
@@ -282,12 +324,8 @@ pub(crate) struct Ownership<'a> {
     /// Service directory names of the other registered stacks, each with
     /// its stack's directory name.
     pub(crate) elsewhere: Result<&'a BTreeMap<String, String>, String>,
-    /// The services with a direct route in this run.
-    pub(crate) routed: &'a BTreeSet<String>,
-    /// The services in the active configuration; empty on `down`.
-    pub(crate) active: &'a BTreeSet<String>,
-    /// The services with a tunnel route or their own `dockflare.*` labels.
-    pub(crate) tunnel: &'a BTreeSet<String>,
+    /// Whether this run is `up` or `down`, plus `up`'s active sets.
+    pub(crate) mode: Mode<'a>,
 }
 
 /// The records to delete, from the records listed by this stack's marker.
@@ -303,18 +341,17 @@ pub(crate) fn candidates(
         return (Vec::new(), lines);
     }
     // Without the read of every profile, only a service in the active
-    // configuration is known: its labels are the same with every profile.
+    // configuration on `up` is known: its labels are the same with every profile.
     let (known, unknown): (Vec<_>, Vec<_>) = found
         .into_iter()
-        .partition(|(_, service)| ownership.kept.is_ok() || ownership.active.contains(service));
+        .partition(|(_, service)| ownership.kept.is_ok() || ownership.mode.is_active(service));
     if let Err(reason) = &ownership.kept {
-        // On `down` nothing is active, so every marked record counts.
-        let own = marked.iter().any(|record| facts.owner(record).is_some());
-        let warn = !unknown.is_empty() || (ownership.active.is_empty() && own);
-        let text = if ownership.active.is_empty() {
-            reason.clone()
-        } else {
-            format!("{reason}; only services of the active configuration were checked")
+        let warn = !unknown.is_empty();
+        let text = match ownership.mode {
+            Mode::Up { .. } => {
+                format!("{reason}; only services of the active configuration were checked")
+            }
+            Mode::Down => reason.clone(),
         };
         lines.push(not_deleting(&text, !warn));
     }
@@ -367,8 +404,7 @@ fn unfinished(service: &str, ownership: &Ownership<'_>) -> bool {
 
 /// Whether `service` is direct, or wired as a direct route in this run.
 fn still_direct(service: &str, ownership: &Ownership<'_>) -> bool {
-    ownership.routed.contains(service)
-        || ownership.active_direct.contains(service)
+    ownership.mode.is_active_or_routed_direct(service)
         || ownership
             .kept
             .as_ref()
@@ -413,13 +449,13 @@ fn pick(
         )));
         return None;
     }
-    let phase = if ownership.active.contains(&service) {
+    let phase = if ownership.mode.is_active(&service) {
         Phase::BeforeStart
     } else {
         Phase::AfterStart
     };
     Some(Candidate {
-        tunnel: ownership.tunnel.contains(&service),
+        tunnel: ownership.mode.is_tunnel(&service),
         record: record.clone(),
         service,
         phase,
@@ -747,12 +783,23 @@ mod tests {
         fn ownership(&self) -> Ownership<'_> {
             Ownership {
                 kept: Ok(&self.kept),
-                active_direct: &self.active_direct,
                 own: Ok(&self.unfinished),
                 elsewhere: Ok(&self.elsewhere),
-                routed: &self.routed,
-                active: &self.active,
-                tunnel: &self.tunnel,
+                mode: Mode::Up {
+                    active_direct: &self.active_direct,
+                    routed: &self.routed,
+                    active: &self.active,
+                    tunnel: &self.tunnel,
+                },
+            }
+        }
+
+        fn down(&self) -> Ownership<'_> {
+            Ownership {
+                kept: Ok(&self.kept),
+                own: Ok(&self.unfinished),
+                elsewhere: Ok(&self.elsewhere),
+                mode: Mode::Down,
             }
         }
     }
@@ -871,14 +918,42 @@ mod tests {
     }
 
     #[test]
-    fn warns_on_down_without_every_profile_for_any_marked_record() {
-        let mut own = Own::new();
-        own.unfinished = set(&["plex"]);
+    fn up_with_all_profiles_inactive_warns_about_active_configuration_not_down() {
+        let own = Own::new();
         let mut ownership = own.ownership();
         ownership.kept = Err("could not read which services are direct".to_owned());
         let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &ownership);
         assert_eq!(picked, Vec::new());
-        assert_eq!(texts(&lines, Level::Warn).len(), 1, "{lines:?}");
+        let warned = texts(&lines, Level::Warn);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(
+            warned[0].contains("only services of the active configuration"),
+            "{warned:?}"
+        );
+    }
+
+    #[test]
+    fn down_without_every_profile_warns_only_for_deletable_records() {
+        let mut own = Own::new();
+        let mut ownership = own.down();
+        ownership.kept = Err("could not read which services are direct".to_owned());
+        let (picked, lines) = candidates(&facts(), &[marked("1", "plex")], &ownership);
+        assert_eq!(picked, Vec::new());
+        let warned = texts(&lines, Level::Warn);
+        assert_eq!(warned.len(), 1, "{lines:?}");
+        assert!(
+            !warned[0].contains("only services of the active configuration"),
+            "{warned:?}"
+        );
+
+        // An unfinished service is already kept with a note, not a deletable candidate.
+        own.unfinished = set(&["plex"]);
+        let mut ownership = own.down();
+        ownership.kept = Err("could not read which services are direct".to_owned());
+        let (_, lines) = candidates(&facts(), &[marked("1", "plex")], &ownership);
+        assert_eq!(texts(&lines, Level::Warn), Vec::<&str>::new());
+        assert_eq!(texts(&lines, Level::Note).len(), 1);
+
         let (_, quiet) = candidates(&facts(), &[], &ownership);
         assert_eq!(texts(&quiet, Level::Warn), Vec::<&str>::new());
     }

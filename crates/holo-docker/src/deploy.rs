@@ -65,8 +65,9 @@ pub(crate) struct Deployment<'a> {
     env: OnceCell<Vec<(String, String)>>,
     docker_env: OnceCell<Vec<(String, String)>>,
     /// Service names that another registered stack also uses, each with
-    /// the name of that stack.
-    elsewhere: BTreeMap<String, String>,
+    /// the name of that stack. Computed lazily so `down` and `backup_view`
+    /// avoid scanning every other registered stack.
+    elsewhere: OnceCell<BTreeMap<String, String>>,
     interrupt: Interrupt,
 }
 
@@ -117,9 +118,16 @@ impl<'a> Deployment<'a> {
             quiet: false,
             env: OnceCell::new(),
             docker_env: OnceCell::new(),
-            elsewhere: stacks::services_elsewhere(config, Some(stack.root())),
+            elsewhere: OnceCell::new(),
             interrupt: interrupt.clone(),
         }
+    }
+
+    /// Service names that another registered stack also uses, scanned on
+    /// first use.
+    fn elsewhere(&self) -> &BTreeMap<String, String> {
+        self.elsewhere
+            .get_or_init(|| stacks::services_elsewhere(self.config, Some(self.stack.root())))
     }
 
     /// Variables for plain `docker` and non-interpolating commands: only
@@ -195,8 +203,9 @@ impl<'a> Deployment<'a> {
     /// Warns about service names that another registered stack also uses:
     /// addresses, routes, and link networks expect unique service names.
     fn warn_about_duplicates(&self) -> Result<()> {
+        let elsewhere = self.elsewhere();
         for service in self.stack.services()? {
-            if let Some(other) = self.elsewhere.get(service.name()) {
+            if let Some(other) = elsewhere.get(service.name()) {
                 warn!(
                     "service {} also exists in the registered stack {other}; service names must \
                      be unique across registered stacks",
@@ -460,9 +469,10 @@ impl<'a> Deployment<'a> {
     /// secrets, so it is never shown.
     pub(crate) fn resolved_for_backup(&self) -> Result<Value> {
         let network = networks::stack_default(self.config, self.name);
-        let (staged, _) = compose::stage_as(self.stack, &network, compose::VIEW_AUTO_FILE)?;
+        let view_file = compose::view_auto_file();
+        let (staged, _) = compose::stage_as(self.stack, &network, &view_file)?;
         let run = |args: &[&str]| {
-            compose::command_for_view(self.stack, args.iter().copied())
+            compose::command_for_view(self.stack, &view_file, args.iter().copied())
                 .own_group(self.quiet)
                 .envs(self.env())
                 .output(self.stack.root())
@@ -934,7 +944,7 @@ impl<'a> Deployment<'a> {
     /// Validates link networks and network collisions, writes
     /// `.compose.auto.networks.yml`, and writes `.compose.auto.ingress.yml`.
     fn wire_overrides(&self, config: &Value, raw: Option<&Value>) -> Result<(Wired, Plan)> {
-        let net_plan = networks::plan(config)?;
+        let net_plan = networks::plan(config, raw)?;
         networks::check_collisions(self.config, self.name, &net_plan.links)?;
         if !self.quiet {
             for warning in &net_plan.warnings {
@@ -973,7 +983,7 @@ impl<'a> Deployment<'a> {
     /// Plans the routes from the resolved configuration, reports them, and
     /// writes the ingress file when there is anything to add.
     fn wire_ingress(&self, config: &Value, raw: Option<&Value>) -> Result<Plan> {
-        let taken: BTreeSet<String> = self.elsewhere.keys().cloned().collect();
+        let taken: BTreeSet<String> = self.elsewhere().keys().cloned().collect();
         let tunnel_network = networks::stack_ingress(self.config, self.name, Net::Tunnel);
         let direct_network = networks::stack_ingress(self.config, self.name, Net::Direct);
         let settings = Settings {

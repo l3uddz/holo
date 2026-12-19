@@ -1120,3 +1120,43 @@ fn down_keeps_dns_records_when_a_service_directory_link_is_broken() {
         "{stderr}"
     );
 }
+
+#[test]
+fn up_with_all_profiles_inactive_and_profile_failure_warns_about_active_services() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fx.resolve("media", &[]);
+    fx.write("profile-fails", "");
+
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("only services of the active configuration were checked"),
+        "{stderr}"
+    );
+    assert_eq!(fx.records(), [marked("r1", "media", "plex")]);
+}
+
+#[test]
+fn non_utf8_regular_file_in_other_stack_does_not_block_dns_cleanup() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
+    let fx = Fixture::new();
+    fx.stack("other", &["app"]);
+    fx.register("other");
+    fs::write(
+        fx.path("other").join(OsStr::from_bytes(b"notes-\xff.txt")),
+        "ignore",
+    )
+    .unwrap();
+    fs::create_dir(fx.path("other").join(OsStr::from_bytes(b".cache-\xff"))).unwrap();
+
+    fx.record(marked("r1", "media", "old"));
+    fx.resolve("media", &[("web", WEB)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert_eq!(fx.dns_requests("DELETE").len(), 1, "{stderr}");
+    assert!(fx.records().is_empty(), "{stderr}");
+}

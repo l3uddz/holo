@@ -11,6 +11,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
 use serde_json::Value;
@@ -29,9 +30,17 @@ pub(crate) const AUTO_FILE: &str = ".compose.auto.yml";
 /// Sibling of the final auto file so listing uses the same project directory.
 pub(crate) const STAGED_AUTO_FILE: &str = ".compose.auto.next.yml";
 
-/// The auto file a backup resolves from. It never replaces the published
-/// one, and holo removes it once Compose has read it.
-pub(crate) const VIEW_AUTO_FILE: &str = ".compose.auto.view.yml";
+/// Monotonic counter so concurrent backup views do not collide on their
+/// temporary auto file name.
+static VIEW_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Returns a unique auto file name a backup resolves from, matching
+/// `.compose.auto*.yml`. It never replaces the published one, and holo
+/// removes it once Compose has read it.
+pub(crate) fn view_auto_file() -> String {
+    let n = VIEW_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(".compose.auto.view.{}.{n}.yml", std::process::id())
+}
 
 /// First line of every generated file.
 pub(crate) const HEADER: &str =
@@ -243,8 +252,12 @@ pub(crate) fn command<'a>(
 }
 
 /// Resolves from the backup's auto file without either generated override.
-pub(crate) fn command_for_view<'a>(stack: &Stack, args: impl IntoIterator<Item = &'a str>) -> Cmd {
-    command_with_files(stack, args, VIEW_AUTO_FILE, &[])
+pub(crate) fn command_for_view<'a>(
+    stack: &Stack,
+    file: &'a str,
+    args: impl IntoIterator<Item = &'a str>,
+) -> Cmd {
+    command_with_files(stack, args, file, &[])
 }
 
 /// Lists from the staged auto file without either generated override.
@@ -258,7 +271,7 @@ pub(crate) fn command_for_listing<'a>(
 fn command_with_files<'a>(
     stack: &Stack,
     args: impl IntoIterator<Item = &'a str>,
-    auto_file: &'static str,
+    auto_file: &'a str,
     overrides: &[&'static str],
 ) -> Cmd {
     let mut base = vec!["compose"];
@@ -460,19 +473,24 @@ mod tests {
         for file in [BASE_FILE, labels::FILE, networks::FILE, ingress::FILE] {
             fs::write(tmp.path().join(file), "").unwrap();
         }
+        let view = view_auto_file();
+        let next = view_auto_file();
+        assert_ne!(view, next);
+        assert!(is_generated_compose_file(OsStr::new(&view)));
 
         assert_eq!(
-            command_for_view(&stack, ["config", "--format", "json"]).to_string(),
-            "docker compose -f compose.yml -f .compose.auto.view.yml config --format json"
+            command_for_view(&stack, &view, ["config", "--format", "json"]).to_string(),
+            format!("docker compose -f compose.yml -f {view} config --format json")
         );
     }
 
     #[test]
     fn recognizes_current_and_legacy_generated_compose_names() {
+        let view = view_auto_file();
         let cases = [
             (AUTO_FILE, true, false),
             (STAGED_AUTO_FILE, true, false),
-            (VIEW_AUTO_FILE, true, false),
+            (view.as_str(), true, false),
             (labels::FILE, true, false),
             (networks::FILE, true, false),
             (ingress::FILE, true, false),

@@ -43,6 +43,7 @@ pub(crate) fn services_elsewhere(config: &Config, here: Option<&Path>) -> BTreeM
 }
 
 /// What the DNS records of a stack need to know about the registry.
+#[cfg(test)]
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct Registry {
     /// Whether a registered stack other than this one has `name` as its
@@ -55,34 +56,55 @@ pub(crate) struct Registry {
     pub(crate) elsewhere: Result<BTreeMap<String, String>, String>,
 }
 
-/// Reads the registry for the DNS records of `stack`, whose marker name is
-/// `name`.
-pub(crate) fn registry(config: &Config, stack: &Stack, name: &str) -> Registry {
+/// Whether another registered stack than `stack` has `name` as its directory
+/// name, as stored or after canonicalization, without scanning stack contents.
+pub(crate) fn name_clashes(config: &Config, stack: &Stack, name: &str) -> bool {
     let here = stack.root().canonicalize().ok();
-    let mut clash = false;
-    let mut elsewhere = Ok(BTreeMap::new());
-    for path in config.stacks().values() {
+    config.stacks().values().any(|path| {
         let canonical = path.canonicalize().ok();
         let same = here.is_some() && canonical == here;
-        if !same && has_name(path, canonical.as_deref(), name) {
-            clash = true;
-        }
-        if same {
+        !same && has_name(path, canonical.as_deref(), name)
+    })
+}
+
+/// Service directory names of the other registered stacks, each mapped to
+/// that stack's directory name, read strictly. `Err` names a registered stack
+/// that cannot be read strictly.
+pub(crate) fn elsewhere_strict(
+    config: &Config,
+    stack: &Stack,
+) -> Result<BTreeMap<String, String>, String> {
+    let here = stack.root().canonicalize().ok();
+    let mut names = BTreeMap::new();
+    for path in config.stacks().values() {
+        let canonical = path.canonicalize().ok();
+        if here.is_some() && canonical == here {
             continue;
         }
-        if let Ok(names) = &mut elsewhere {
-            match strict_services(path) {
-                Ok(services) => {
-                    let owner = dir_name(path);
-                    for service in services {
-                        names.entry(service).or_insert_with(|| owner.clone());
-                    }
+        let owner = dir_name(path);
+        match strict_services(path) {
+            Ok(services) => {
+                for service in services {
+                    names.entry(service).or_insert_with(|| owner.clone());
                 }
-                Err(()) => elsewhere = Err(dir_name(path)),
+            }
+            Err(err) => {
+                debug!("cannot read registered stack {owner} strictly: {err:#}");
+                return Err(owner);
             }
         }
     }
-    Registry { clash, elsewhere }
+    Ok(names)
+}
+
+/// Reads the registry for the DNS records of `stack`, whose marker name is
+/// `name`.
+#[cfg(test)]
+pub(crate) fn registry(config: &Config, stack: &Stack, name: &str) -> Registry {
+    Registry {
+        clash: name_clashes(config, stack, name),
+        elsewhere: elsewhere_strict(config, stack),
+    }
 }
 
 /// Whether `path`, as stored or canonical, has the directory name `name`.
@@ -104,9 +126,10 @@ fn dir_name(path: &Path) -> String {
 /// read, or is no stack, such as an empty mount point, cannot be read. A
 /// directory in the root counts also without its `compose.yml`, such as one
 /// that is being restored.
-fn strict_services(path: &Path) -> Result<Vec<String>, ()> {
-    let stack = Stack::open(path).map_err(drop)?;
-    let mut names = readable_services(&stack).ok_or(())?;
+fn strict_services(path: &Path) -> Result<Vec<String>> {
+    let stack = Stack::open(path)?;
+    let mut names = readable_services(&stack)
+        .ok_or_else(|| anyhow!("{} is not a readable stack", path.display()))?;
     names.extend(root_dirs(stack.root())?.into_iter().map(|(name, _)| name));
     Ok(names)
 }
@@ -125,19 +148,29 @@ pub(crate) fn unfinished_services(stack: &Stack) -> Option<BTreeSet<String>> {
 }
 
 /// The names and paths of the directories in the stack root that holo does
-/// not skip. Any entry that cannot be read is an error.
-fn root_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>, ()> {
+/// not skip. Any entry that cannot be read is an error. Hidden entries and
+/// non-directory files are skipped before requiring UTF-8 names.
+fn root_dirs(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(root).map_err(drop)? {
-        let entry = entry.map_err(drop)?;
-        let name = entry.file_name().into_string().map_err(drop)?;
-        if is_skipped(&name) {
+    for entry in fs::read_dir(root).with_context(|| format!("failed to read {}", root.display()))? {
+        let entry = entry.with_context(|| format!("failed to read {}", root.display()))?;
+        let file_name = entry.file_name();
+        if file_name.as_encoded_bytes().starts_with(b".") || file_name == "lost+found" {
             continue;
         }
         let path = entry.path();
         // Follows a link, so a link whose target cannot be read, such as
         // one on a mount that is down, is an error.
-        if fs::metadata(&path).map_err(drop)?.is_dir() {
+        if !fs::metadata(&path)
+            .with_context(|| format!("failed to inspect {}", path.display()))?
+            .is_dir()
+        {
+            continue;
+        }
+        let name = file_name
+            .into_string()
+            .map_err(|_| anyhow!("directory name in {} is not UTF-8", root.display()))?;
+        if !is_skipped(&name) {
             names.push((name, path));
         }
     }
@@ -1015,5 +1048,28 @@ mod tests {
                 ("web".to_owned(), "there".to_owned())
             ]
         );
+    }
+
+    #[test]
+    fn root_dirs_ignores_non_utf8_files_and_hidden_dirs() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = tree(&["a/web", "b/app"]);
+        let b = tmp.path().join("b");
+        fs::write(b.join(OsStr::from_bytes(b"notes-\xff.txt")), "ignore").unwrap();
+        fs::create_dir(b.join(OsStr::from_bytes(b".hidden-\xff"))).unwrap();
+
+        let mut config = Config::load_from(tmp.path().join("c.toml"), |_| None).unwrap();
+        config.add_stack("a", &tmp.path().join("a")).unwrap();
+        config.add_stack("b", &b).unwrap();
+        let a = Stack::open(&tmp.path().join("a")).unwrap();
+
+        let elsewhere = elsewhere_strict(&config, &a).unwrap();
+        assert_eq!(elsewhere.get("app").map(String::as_str), Some("b"));
+
+        // A visible non-UTF-8 directory still makes the stack unreadable strictly.
+        fs::create_dir(b.join(OsStr::from_bytes(b"bad-\xff"))).unwrap();
+        assert_eq!(elsewhere_strict(&config, &a), Err("b".to_owned()));
     }
 }

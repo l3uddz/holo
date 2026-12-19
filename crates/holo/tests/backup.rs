@@ -840,16 +840,25 @@ fn a_backup_leaves_the_generated_files_alone() {
             fs::read_to_string(fx.path("stack/.compose.auto.yml")).unwrap(),
             "# published by up\n"
         );
-        for file in [
-            ".compose.auto.labels.yml",
-            ".compose.auto.next.yml",
-            ".compose.auto.view.yml",
-        ] {
+        for file in [".compose.auto.labels.yml", ".compose.auto.next.yml"] {
             assert!(!fx.path("stack").join(file).exists(), "{dry_run}: {file}");
         }
+        let leftover_views: Vec<_> = fs::read_dir(fx.path("stack"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".compose.auto.view.")
+            })
+            .collect();
+        assert!(leftover_views.is_empty(), "{dry_run}: {leftover_views:?}");
         assert!(
-            fx.log()
-                .contains("compose -f .compose.auto.view.yml --profile * config --format json\n"),
+            fx.log().lines().any(|line| {
+                line.starts_with("compose -f .compose.auto.view.")
+                    && line.ends_with(".yml --profile * config --format json")
+            }),
             "{dry_run}: {}",
             fx.log()
         );
@@ -1265,10 +1274,23 @@ fn backup_applies_active_profile_labels_when_all_profiles_fail() {
         .assert()
         .success()
         .stderr(predicate::str::contains("could not resolve stack").not());
-    assert!(fx.log().contains(concat!(
-        "compose -f .compose.auto.view.yml --profile * config --format json\n",
-        "compose -f .compose.auto.view.yml config --format json\n",
-    )));
+    let log = fx.log();
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(
+        lines.windows(2).any(|pair| {
+            let Some(view) = pair[0]
+                .strip_prefix("compose -f ")
+                .and_then(|rest| rest.strip_suffix(" --profile * config --format json"))
+            else {
+                return false;
+            };
+            view.strip_prefix(".compose.auto.view.")
+                .and_then(|rest| rest.strip_suffix(".yml"))
+                .is_some()
+                && pair[1] == format!("compose -f {view} config --format json")
+        }),
+        "{log}"
+    );
     assert_eq!(
         members(&fx.run().join("apps/alpha.tar.zst")),
         [PathBuf::from("./")]

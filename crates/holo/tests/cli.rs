@@ -4989,6 +4989,25 @@ fn docker_up_attaches_a_controller_after_a_failed_up() {
 }
 
 #[test]
+fn docker_networks_refuses_link_key_in_inactive_profile() {
+    let fx = ingress_fixture(
+        r#"{"db":{"labels":{"holo.networks":"postgres"},"networks":{"default":null}}}"#,
+    );
+    fx.write(
+        "raw.json",
+        r#"{"name":"stack","networks":{"holo_link_postgres":{}},"services":{"db":{"labels":{"holo.networks":"postgres"},"networks":{"default":null}},"extra":{"profiles":["debug"],"networks":{"holo_link_postgres":null}}}}"#,
+    );
+    for cmd in ["config", "up"] {
+        fx.holo()
+            .args(["docker", cmd])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("holo_link_postgres"));
+        assert!(!fx.path("stack/.compose.auto.networks.yml").exists());
+    }
+}
+
+#[test]
 fn docker_networks_label_creates_link_networks_and_cleans_up() {
     let fx = ingress_fixture(
         r#"{"redis":{"labels":{"holo.networks":"cache, postgres"},"networks":{"default":null}}}"#,
