@@ -1394,7 +1394,7 @@ fn compose_checks_a_folder_of_templates() {
         "folder/media/compose.yml",
         "services:\n  [[ name ]]:\n    extends:\n      file: https://example.com/app.git\n      service: app\n",
     );
-    expect_line(&fx.fails(&check), "remote resource is disabled");
+    expect_line(&fx.fails(&check), "compose.yml uses `extends`");
 
     // Quoted top-level `include` is refused before invoking Compose.
     let env = fx.sandbox.path("broken.env");

@@ -2873,3 +2873,137 @@ fn docker_new_discloses_file_secrets_configs_volumes_from_and_container_namespac
         "{stderr}"
     );
 }
+
+const RAW_EXTENDS: &str = concat!(
+    "services:\n",
+    "  [[ name ]]:\n",
+    "    extends:\n",
+    "      file: ../../infra/caddy/compose.yml\n",
+    "      service: caddy\n",
+);
+const RENDERED_EXTENDS: &str = concat!(
+    "services:\n",
+    "  [[ name ]]:\n",
+    "    [[ field ]]:\n",
+    "      file: other.yml\n",
+    "      service: base\n",
+);
+const RENDERED_EXTENDS_TOML: &str = concat!(
+    "description = 'Rendered extends'\n",
+    "[[questions]]\n",
+    "name = 'field'\n",
+    "type = 'text'\n",
+    "ask = 'Field'\n",
+    "default = 'extends'\n",
+);
+
+#[test]
+fn extends_is_rejected_by_templates_check_and_render_while_comments_pass() {
+    let comment_ok = concat!(
+        "# Not supported here: extends\n",
+        "# No build, extends, or include is used\n",
+        "# - extends\n",
+        "services:\n",
+        "  [[ name ]]:\n",
+        "    image: example/app:1\n",
+        "    restart: always # see: extends\n",
+        "    environment:\n",
+        "      DESCRIPTION: \"This extends the timeout\"\n",
+        "    command: [\"sh\", \"-c\", \"echo extends foo\"]\n",
+    );
+    let fx = Fixture::new();
+    fx.template(
+        "comments-ok",
+        comment_ok,
+        "description = 'Valid comments'\n",
+    );
+    fx.check().success();
+
+    for (name, compose, manifest) in [
+        ("raw-ext", RAW_EXTENDS, "description = 'Raw extends'\n"),
+        ("ren-ext", RENDERED_EXTENDS, RENDERED_EXTENDS_TOML),
+    ] {
+        let fx = Fixture::new();
+        fx.template(name, compose, manifest);
+        fx.check()
+            .code(1)
+            .stderr(predicate::str::contains("uses `extends`"));
+        assert!(!fx.docker_log().exists(), "{name} should not run docker");
+
+        let out = fx.path("rendered.yml");
+        fx.holo()
+            .args([
+                "docker",
+                "templates",
+                "render",
+                fx.path(&format!("folder/{name}")).to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("uses `extends`"));
+        assert!(!out.exists(), "{name} should not write output");
+        assert!(
+            !fx.docker_log().exists(),
+            "{name} render should not run docker"
+        );
+    }
+}
+
+#[test]
+fn extends_is_rejected_by_templates_list_and_new() {
+    let fx = Fixture::new();
+    fx.publish("v1.0.0", "badraw", RAW_EXTENDS, "description = 'Raw'\n");
+    fx.holo()
+        .args(["docker", "templates"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("badraw").not())
+        .stderr(predicate::str::contains("uses `extends`"));
+    fx.holo()
+        .args(["docker", "new", "media/badraw", "--template", "badraw"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("uses `extends`"));
+    assert!(!fx.path("stacks/media/badraw").exists());
+    assert!(!fx.docker_log().exists());
+
+    let fx = Fixture::new();
+    fx.publish("v1.0.0", "badren", RENDERED_EXTENDS, RENDERED_EXTENDS_TOML);
+    fx.holo()
+        .args(["docker", "new", "media/badren", "--template", "badren"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("uses `extends`"));
+    assert!(!fx.path("stacks/media/badren").exists());
+    assert!(!fx.docker_log().exists());
+}
+
+#[test]
+fn extends_is_rejected_by_configure_and_update() {
+    let rendered_upgrade_toml = format!(
+        "{PLEX_TOML}\n[[questions]]\nname = 'field'\ntype = 'text'\nask = 'Field'\ndefault = 'extends'\n"
+    );
+    for (compose, manifest) in [
+        (RAW_EXTENDS, PLEX_TOML),
+        (RENDERED_EXTENDS, rendered_upgrade_toml.as_str()),
+    ] {
+        let fx = Fixture::to_update();
+        let before = fs::read_to_string(fx.path("stacks/media/plex/compose.yml")).unwrap();
+        fx.publish("v2.0.0", "plex", compose, manifest);
+        fx.holo()
+            .args(["docker", "configure", "media/plex"])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("uses `extends`"));
+        assert_eq!(
+            fs::read_to_string(fx.path("stacks/media/plex/compose.yml")).unwrap(),
+            before
+        );
+        assert!(!fx.docker_log().exists());
+        let stderr = fx.update_keeps_the_file(&[], 0);
+        assert!(stderr.contains("uses `extends`"), "{stderr}");
+        assert!(!fx.docker_log().exists());
+    }
+}
