@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::Context as _;
@@ -166,6 +166,7 @@ pub fn overview_cancellable(config: &Config, cancel: &CancelHandle) -> Overview 
 fn docker_ps(config: &Config, cancel: &CancelHandle) -> Option<String> {
     let mut command = Command::new("docker");
     command
+        .current_dir(Path::new("/"))
         .args([
             "ps",
             "-a",
@@ -216,10 +217,19 @@ fn read_services(selected: &Selected) -> Result<Vec<Service>, StackIssue> {
                 .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
         }
     }
-    selected
+    let stack = selected
         .open()
-        .and_then(|stack| stack.services_strictly())
-        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))
+        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
+    let services = stack
+        .services_strictly()
+        .map_err(|err| StackIssue::Unreadable(format!("{err:#}")))?;
+    if services.is_empty() && !stack.is_stack() {
+        return Err(StackIssue::Unreadable(format!(
+            "{} is not a stack: it has no service, no compose.yml and no .holo-stack",
+            path.display()
+        )));
+    }
+    Ok(services)
 }
 
 fn join(services: Vec<Service>, containers: Option<&Services>) -> Vec<ServiceRow> {
@@ -518,6 +528,26 @@ mod tests {
         assert_eq!(stack.path, root);
         assert!(matches!(stack.issue, Some(StackIssue::Missing(_))));
         assert!(stack.rows.is_empty());
+    }
+
+    #[test]
+    fn flags_an_unmarked_empty_directory_as_unreadable_and_accepts_marked() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().join("unmounted");
+        fs::create_dir(&root).unwrap();
+        let selected = registered(&tmp, "media", &root);
+
+        let unmarked = read_stack(&selected, &Projects::new());
+        assert!(
+            matches!(unmarked.issue, Some(StackIssue::Unreadable(ref msg)) if msg.contains("is not a stack")),
+            "{:?}",
+            unmarked.issue
+        );
+
+        fs::write(root.join(".holo-stack"), "").unwrap();
+        let marked = read_stack(&selected, &Projects::new());
+        assert!(marked.issue.is_none(), "{:?}", marked.issue);
+        assert!(marked.rows.is_empty());
     }
 
     fn registered(tmp: &TempDir, name: &str, path: &Path) -> Selected {

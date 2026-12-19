@@ -105,7 +105,9 @@ holo docker exec plex -- sh
 
 `ps` lists the holo-managed containers of the selected stacks in columns:
 service address, container name, state, and status. It writes no generated
-files.
+files. `ps`, `logs`, `restart`, and `exec` ignore any container whose
+`com.docker.compose.project.working_dir` label points to another existing
+folder on the host.
 
 `logs`, `restart`, and `exec` find the container by service address
 (`<name>` or `<stack>/<name>`). You can target a helper container either

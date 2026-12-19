@@ -6469,7 +6469,7 @@ fn plain_docker_and_host_probes_in_up_never_receive_env_toml_secrets() {
 fn docker_ops_commands_never_receive_env_toml_secrets() {
     let ops = Fixture::new().with_bin("ops");
     ops.store("TUNNEL_TOKEN", "s3cr3t-token");
-    ops.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\n");
+    ops.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\t\n");
     ops.holo().args(["docker", "ps"]).assert().success();
     ops.holo()
         .args(["docker", "logs", "redis"])
@@ -8147,10 +8147,10 @@ fn docker_ps_lists_managed_containers_in_stack_order_without_generated_files() {
     fx.write(
         "ps-output",
         concat!(
-            "stack\tweb\tweb\trunning\tUp 1 hour\n",
-            "stack\tredis\tredis\texited\tExited (0) 2 minutes ago\n",
-            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\n",
-            "unregistered\tother\tother\trunning\tUp 5 minutes\n",
+            "stack\tweb\tweb\trunning\tUp 1 hour\t\n",
+            "stack\tredis\tredis\texited\tExited (0) 2 minutes ago\t\n",
+            "infra\tcaddy\tcaddy\trunning\tUp 3 hours (healthy)\t\n",
+            "unregistered\tother\tother\trunning\tUp 5 minutes\t\n",
         ),
     );
 
@@ -8191,8 +8191,8 @@ fn docker_logs_streams_output_forwards_flags_and_reports_errors() {
     fx.write(
         "ps-output",
         concat!(
-            "stack\tredis\tredis\trunning\tUp 1 hour\n",
-            "stack\tredis-helper\tredis-helper\trunning\tUp 1 hour\n",
+            "stack\tredis\tredis\trunning\tUp 1 hour\t\n",
+            "stack\tredis-helper\tredis-helper\trunning\tUp 1 hour\t\n",
         ),
     );
     fx.write("logs-out", "log line 1\n");
@@ -8253,7 +8253,7 @@ fn docker_logs_streams_output_forwards_flags_and_reports_errors() {
     // Multiple replicas fail with both container names.
     fx.write(
         "ps-output",
-        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+        "stack\tredis\tredis-2\trunning\tUp\t\nstack\tredis\tredis-1\trunning\tUp\t\n",
     );
     fx.holo()
         .args(["docker", "logs", "redis"])
@@ -8267,7 +8267,7 @@ fn docker_restart_restarts_matching_containers_and_handles_missing() {
     let fx = Fixture::new().with_bin("ops");
     fx.write(
         "ps-output",
-        "stack\tredis\tredis-2\trunning\tUp\nstack\tredis\tredis-1\trunning\tUp\n",
+        "stack\tredis\tredis-2\trunning\tUp\t\nstack\tredis\tredis-1\trunning\tUp\t\n",
     );
 
     fx.holo()
@@ -8303,7 +8303,7 @@ fn docker_restart_restarts_matching_containers_and_handles_missing() {
 #[test]
 fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
     let fx = Fixture::new().with_bin("ops");
-    fx.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\n");
+    fx.write("ps-output", "stack\tredis\tredis\trunning\tUp 1 hour\t\n");
     fx.write("exec-out", "hello\n");
     fx.write("exec-exit", "7");
 
@@ -8335,7 +8335,7 @@ fn docker_exec_runs_in_running_container_hides_args_and_rejects_stopped() {
 
     // Stopped container is refused before calling `docker exec`.
     let log_before = log;
-    fx.write("ps-output", "stack\tredis\tredis\texited\tExited (0)\n");
+    fx.write("ps-output", "stack\tredis\tredis\texited\tExited (0)\t\n");
     fx.holo()
         .args(["docker", "exec", "redis", "--", "sh"])
         .assert()
@@ -8363,7 +8363,7 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
 
     fx.write(
         "ps-output",
-        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\n",
+        "infra\tdockflare-cloudflared\tdockflare-cloudflared\trunning\tUp 1 hour\t\n",
     );
     fx.write("logs-out", "tunnel ok\n");
 
@@ -8394,8 +8394,8 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
     fx.write(
         "ps-output",
         concat!(
-            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\n",
-            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\n",
+            "infra\tsocket-proxy\tinfra-socket-proxy\trunning\tUp 1 hour\t\n",
+            "stack\tsocket-proxy\tstack-socket-proxy\trunning\tUp 1 hour\t\n",
         ),
     );
     fx.holo()
@@ -8418,8 +8418,8 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
     fx.write(
         "ps-output",
         concat!(
-            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\n",
-            "stack\tredis\tstack-redis\trunning\tUp 1 hour\n",
+            "infra\tredis\tinfra-redis-helper\trunning\tUp 1 hour\t\n",
+            "stack\tredis\tstack-redis\trunning\tUp 1 hour\t\n",
         ),
     );
     let log_before = fx.read("docker.log");
@@ -8442,6 +8442,59 @@ fn docker_ops_can_address_helper_containers_shown_by_ps_directly() {
         fx.read("docker.log")
             .contains("restart infra-redis-helper\n")
     );
+}
+
+#[test]
+fn docker_ops_ignores_foreign_working_dir_and_keeps_moved_stack() {
+    let fx = Fixture::new().with_bin("ops");
+    let foreign = fx.path("other/stack");
+    fs::create_dir_all(&foreign).unwrap();
+    let moved = fx.path("gone/stack");
+
+    // Foreign container points to another existing directory with the same basename.
+    fx.write(
+        "ps-output",
+        &format!(
+            "stack\tredis\tforeign-redis\trunning\tUp 1 hour\t{}\n",
+            foreign.display()
+        ),
+    );
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout("")
+        .stderr(predicate::str::contains("no containers found"));
+    for args in [
+        &["docker", "logs", "redis"][..],
+        &["docker", "restart", "redis"][..],
+        &["docker", "exec", "redis", "--", "true"][..],
+    ] {
+        fx.holo()
+            .args(args)
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("no container found"));
+    }
+
+    // Moved container's old directory no longer exists, so it still matches.
+    fx.write(
+        "ps-output",
+        &format!(
+            "stack\tredis\tmoved-redis\trunning\tUp 1 hour\t{}\n",
+            moved.display()
+        ),
+    );
+    fx.holo()
+        .args(["docker", "ps", "stack"])
+        .assert()
+        .success()
+        .stdout("redis  moved-redis  running  Up 1 hour\n");
+    fx.holo()
+        .args(["docker", "restart", "stack/redis"])
+        .assert()
+        .success();
+    assert!(fx.read("docker.log").contains("restart moved-redis\n"));
 }
 
 #[test]
@@ -8551,7 +8604,7 @@ fn docker_ls_and_ps_output_valid_json() {
         serde_json::from_slice::<serde_json::Value>(&empty.stdout).unwrap(),
         serde_json::json!([])
     );
-    fx.write("ps-output", "stack\tweb\tstack-web\trunning\tUp 1 hour\n");
+    fx.write("ps-output", "stack\tweb\tstack-web\trunning\tUp 1 hour\t\n");
     let out = fx.holo().args(["docker", "ps", "--json"]).output().unwrap();
     assert!(out.status.success());
     let ps: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();

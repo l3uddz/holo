@@ -31,7 +31,8 @@ The stacks view has a header, three panes, and a footer:
   `holo docker ls`. Next to each stack is its number of running and total
   containers, such as `2/3`, or `–` when it has none. A disabled stack is
   dim and shows `disabled`. A stack whose folder is gone shows `missing`,
-  and one that holo cannot read shows `unreadable`.
+  and one that holo cannot read (including an empty folder with no
+  `.holo-stack` marker, no `compose.yml`, and no services) shows `unreadable`.
 - The services pane shows the name and folder of the stack in its title,
   and one row for each service in name order. The columns are:
   - SERVICE: the name.
