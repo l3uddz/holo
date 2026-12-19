@@ -561,3 +561,396 @@ fn doctor_times_out_hung_probe_and_reports_github_tokens_without_leaking_values(
                 .and(predicate::str::contains("gho-env-secret-token").not()),
         );
 }
+
+const NOCOW_DOCKER: &str = r#"#!/bin/sh
+printf '%s\n' "$*" >> "$DOCKER_LOG"
+case "$1" in
+  compose)
+    case "$*" in
+      *--format*json*) cat "$FAKE_ROOT/resolved.json" ;;
+      *) : ;;
+    esac
+    ;;
+  ps)
+    case "$*" in
+      *holo.helper=1*) : ;;
+      *-aq*) [ -f "$FAKE_ROOT/existing" ] && cat "$FAKE_ROOT/existing" ;;
+      *) [ -f "$FAKE_ROOT/running" ] && cat "$FAKE_ROOT/running" ;;
+    esac
+    ;;
+  inspect)
+    [ -f "$FAKE_ROOT/inspected" ] && cat "$FAKE_ROOT/inspected"
+    ;;
+  stop) : ;;
+  start)
+    if [ "$FAKE_START_FAIL" = "$2" ]; then
+        echo "test start failure" >&2
+        exit 1
+    fi
+    ;;
+  kill) : ;;
+  image) test -f "$FAKE_ROOT/image" ;;
+  import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
+  run)
+    while [ "$1" != --entrypoint ]; do shift; done
+    exe=$2
+    shift 3
+    if [ "$2" = nocow-copy ] && [ -n "$FAKE_FAIL_COPY_SUFFIX" ]; then
+        case "$4" in
+            *"$FAKE_FAIL_COPY_SUFFIX")
+                mkdir -p "$5"
+                printf 'partial' > "$5/partial"
+                echo "simulated copy ENOSPC" >&2
+                exit 1
+                ;;
+        esac
+    fi
+    exec "$exe" "$@"
+    ;;
+  *) exit 2 ;;
+esac
+"#;
+
+struct NocowFixture {
+    sandbox: Sandbox,
+    bin: PathBuf,
+    btrfs_state: PathBuf,
+}
+
+impl NocowFixture {
+    fn new() -> Self {
+        let sandbox = Sandbox::new();
+        let bin = sandbox.canonical_path("bin");
+        common::write_executable(&bin.join("docker"), NOCOW_DOCKER);
+        let root = sandbox.root().display();
+        sandbox.write(
+            "config/config.toml",
+            &format!("data_dir = \"{root}/data\"\n[stacks]\nmedia = \"{root}/stack\"\n"),
+        );
+        sandbox.write("stack/.holo-stack", "");
+        sandbox.write("stack/plex/compose.yml", "services: {}\n");
+        let btrfs_state = sandbox.canonical_path("btrfs-state");
+        fs::create_dir_all(sandbox.canonical_path("data")).unwrap();
+        fs::write(
+            &btrfs_state,
+            format!("root {}\n", sandbox.canonical_path("data").display()),
+        )
+        .unwrap();
+        Self {
+            sandbox,
+            bin,
+            btrfs_state,
+        }
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.sandbox.canonical_path(rel)
+    }
+
+    fn set_resolved(&self, label: &str) {
+        let json = serde_json::json!({
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": label},
+                    "volumes": [{
+                        "type": "bind",
+                        "source": self.path("data/plex/config"),
+                        "target": "/config"
+                    }]
+                }
+            }
+        });
+        fs::write(self.path("resolved.json"), json.to_string()).unwrap();
+    }
+
+    fn set_running(&self, containers: &serde_json::Value) {
+        let rows = containers.as_array().unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r[0].as_str().unwrap()).collect();
+        fs::write(self.path("running"), format!("{}\n", ids.join("\n"))).unwrap();
+        fs::write(self.path("existing"), format!("{}\n", ids.join("\n"))).unwrap();
+        let lines: Vec<String> = rows
+            .iter()
+            .map(|row| {
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| serde_json::to_string(v).unwrap())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        fs::write(self.path("inspected"), format!("{}\n", lines.join("\n"))).unwrap();
+    }
+
+    fn nocow(&self, args: &[&str]) -> std::process::Command {
+        let mut cmd = self.sandbox.std_command(
+            assert_cmd::cargo::cargo_bin!("holo"),
+            &[&self.bin],
+            "config/config.toml",
+            "xdg-data",
+        );
+        cmd.env("DOCKER_LOG", self.path("docker.log"))
+            .env("FAKE_ROOT", self.sandbox.root())
+            .env("HOLO_TEST_BTRFS_NOCOW", &self.btrfs_state)
+            .args(["system", "btrfs", "nocow"])
+            .args(args);
+        cmd
+    }
+
+    fn docker_log(&self) -> String {
+        fs::read_to_string(self.path("docker.log")).unwrap_or_default()
+    }
+
+    fn mark_flag(&self, kind: &str, path: &Path) {
+        use std::io::Write as _;
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path).unwrap();
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(&self.btrfs_state)
+            .unwrap();
+        writeln!(file, "{kind} {}:{}", meta.dev(), meta.ino()).unwrap();
+    }
+
+    fn has_nocow(&self, path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt as _;
+        let meta = fs::symlink_metadata(path).unwrap();
+        let needle = format!("nocow {}:{}", meta.dev(), meta.ino());
+        fs::read_to_string(&self.btrfs_state)
+            .unwrap_or_default()
+            .lines()
+            .any(|line| line == needle)
+    }
+}
+
+fn entries_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name()
+                .is_some_and(|n| n.to_string_lossy().contains(needle))
+        })
+        .collect()
+}
+
+#[test]
+fn system_btrfs_nocow_skips_non_btrfs_and_already_nocow_without_stopping() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    let db_file = db_dir.join("library.db");
+    fs::write(&db_file, "sqlite").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    // Non-btrfs target skips cleanly without stopping any container.
+    fs::write(
+        &fx.btrfs_state,
+        format!("nonbtrfs {}\n", fx.path("data").display()),
+    )
+    .unwrap();
+    fx.nocow(&["media/plex"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not on btrfs; skipping"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+
+    // Already +C directory and file skips cleanly without stopping any container.
+    fs::write(
+        &fx.btrfs_state,
+        format!("root {}\n", fx.path("data").display()),
+    )
+    .unwrap();
+    fx.mark_flag("nocow", &db_dir);
+    fx.mark_flag("nocow", &db_file);
+    fx.nocow(&["media/plex"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("already nodatacow; skipping"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+}
+
+#[test]
+fn system_btrfs_nocow_dry_run_previews_and_refuses_low_space_and_leftovers() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_a = fx.path("data/plex/config/db-a");
+    let db_b = fx.path("data/plex/config/db-b");
+    fs::create_dir_all(&db_a).unwrap();
+    fs::create_dir_all(&db_b).unwrap();
+    fs::write(db_a.join("a.db"), "1234567890").unwrap();
+    fs::write(db_b.join("b.db"), "1234567890").unwrap();
+    fx.set_resolved("/config/db-a\n/config/db-b");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    fx.nocow(&["media/plex", "--dry-run"])
+        .env("HOLO_TEST_FREE_SPACE", "1048576")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("dry run for media/plex"))
+        .stderr(predicate::str::contains(
+            "would stop and restart container plex",
+        ));
+    assert!(!fx.docker_log().contains("stop aa11"));
+
+    // Summed across two targets: 20 bytes needed, only 15 free -> refuses.
+    fx.nocow(&["media/plex"])
+        .env("HOLO_TEST_FREE_SPACE", "15")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("not enough free space"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+
+    // Leftover staging sibling blocks migration.
+    fs::create_dir_all(fx.path("data/plex/config/.db-a.nocow-stage-20261201T000000Z")).unwrap();
+    fx.nocow(&["media/plex"])
+        .env("HOLO_TEST_FREE_SPACE", "1048576")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("leftover staging folder"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+}
+
+#[test]
+fn system_btrfs_nocow_refuses_subvolume_and_unsafe_containers() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "data").unwrap();
+    fx.set_resolved("/config/Databases");
+
+    // Auto-remove container blocks migration.
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex-rm", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, true, false
+    ]]));
+    fx.nocow(&["media/plex"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("--rm"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+
+    // Writable broad bind of data_dir blocks migration.
+    fx.set_running(&serde_json::json!([[
+        "bb22", "/broad", [{"Type": "bind", "Source": fx.path("data"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+    fx.nocow(&["media/plex"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("writable bind"));
+
+    // Subvolume root target refuses before stopping.
+    fx.set_running(&serde_json::json!([]));
+    fx.mark_flag("subvol", &db_dir);
+    fx.nocow(&["media/plex"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("subvolume root"));
+}
+
+#[test]
+fn system_btrfs_nocow_migrates_multi_target_with_keep_old_and_default_cleanup() {
+    use assert_cmd::assert::OutputAssertExt as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fx = NocowFixture::new();
+    let db_a = fx.path("data/plex/config/db-a");
+    let db_b = fx.path("data/plex/config/db-b");
+    fs::create_dir_all(&db_a).unwrap();
+    fs::create_dir_all(&db_b).unwrap();
+    fs::write(db_a.join("library.db"), "alpha").unwrap();
+    fs::write(db_b.join("blobs.db"), "beta").unwrap();
+    fx.set_resolved("/config/db-a\n/config/db-b");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", "false", false, false
+    ]]));
+
+    fx.nocow(&["media/plex", "--keep-old"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("old Copy-on-Write copy kept in"));
+
+    let log = fx.docker_log();
+    assert!(
+        log.contains("stop aa11") && log.contains("start aa11"),
+        "{log}"
+    );
+    assert!(
+        fx.has_nocow(&db_a)
+            && fx.has_nocow(&db_a.join("library.db"))
+            && fx.has_nocow(&db_b)
+            && fx.has_nocow(&db_b.join("blobs.db"))
+    );
+
+    let old_dirs = entries_containing(&fx.path("data"), ".plex.nocow-old-");
+    assert_eq!(old_dirs.len(), 1);
+    let mode = fs::symlink_metadata(&old_dirs[0])
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o700);
+    assert!(
+        old_dirs[0].join("0-db-a/library.db").is_file()
+            && old_dirs[0].join("1-db-b/blobs.db").is_file()
+    );
+    fs::remove_dir_all(&old_dirs[0]).unwrap();
+
+    // Without --keep-old, a new CoW file is migrated and the old copy is removed.
+    fs::write(db_a.join("fresh.db"), "cow").unwrap();
+    fx.nocow(&["media/plex"]).assert().success();
+    assert!(fx.has_nocow(&db_a.join("fresh.db")));
+    assert_eq!(entries_containing(&fx.path("data"), ".nocow-old-").len(), 0);
+}
+
+#[test]
+fn system_btrfs_nocow_cleans_stage_on_copy_failure_and_retains_old_on_partial_failure() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_a = fx.path("data/plex/config/db-a");
+    let db_b = fx.path("data/plex/config/db-b");
+    fs::create_dir_all(&db_a).unwrap();
+    fs::create_dir_all(&db_b).unwrap();
+    fs::write(db_a.join("a.db"), "alpha").unwrap();
+    fs::write(db_b.join("b.db"), "beta").unwrap();
+    fx.set_resolved("/config/db-a\n/config/db-b");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    // Fail target 2 during copy: target 1 stays swapped (+C), target 2 stage is
+    // removed and live untouched, container restarts, old-copy folder retained.
+    fx.nocow(&["media/plex"])
+        .env("FAKE_FAIL_COPY_SUFFIX", "db-b")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("already swapped and kept live"))
+        .stderr(predicate::str::contains("failed target"))
+        .stderr(predicate::str::contains("old Copy-on-Write copy retained"));
+
+    assert!(fx.has_nocow(&db_a.join("a.db")) && !fx.has_nocow(&db_b.join("b.db")));
+    assert_eq!(fs::read_to_string(db_b.join("b.db")).unwrap(), "beta");
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".nocow-stage-").len(),
+        0
+    );
+    assert!(fx.docker_log().contains("start aa11"));
+    assert_eq!(entries_containing(&fx.path("data"), ".nocow-old-").len(), 1);
+}

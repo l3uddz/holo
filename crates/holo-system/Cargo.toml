@@ -17,7 +17,9 @@ workspace = true
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+holo-backup.workspace = true
 holo-config.workspace = true
+holo-docker-core.workspace = true
 holo-log.workspace = true
 holo-sys.workspace = true
 serde.workspace = true

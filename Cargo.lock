@@ -783,7 +783,9 @@ version = "0.27.0"
 dependencies = [
  "anyhow",
  "clap",
+ "holo-backup",
  "holo-config",
+ "holo-docker-core",
  "holo-log",
  "holo-sys",
  "serde",
