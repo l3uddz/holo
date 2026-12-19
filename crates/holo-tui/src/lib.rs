@@ -1,16 +1,20 @@
 //! The interactive terminal screen for `holo tui`.
 
 mod action;
+mod app;
 mod backups;
+mod backups_view;
 mod dialogs;
 mod form;
+mod input;
 mod menu;
 mod output;
 mod palette;
 mod refresh;
 mod runner;
 mod screen;
-mod state;
+mod services_view;
+mod shortcuts;
 mod terminal;
 mod theme;
 
@@ -22,10 +26,10 @@ use anyhow::{Context as _, Result, ensure};
 use crossterm::event::Event;
 use tracing::subscriber::{NoSubscriber, set_default};
 
+use crate::app::{App, Effect};
 use crate::output::Status;
 use crate::refresh::Refresh;
 use crate::runner::Runner;
-use crate::state::{App, Effect};
 use crate::terminal::{BinaryId, Screen, SessionSignals};
 use crate::theme::Theme;
 
@@ -155,8 +159,8 @@ fn refresh_after_command(app: &mut App, refresh: &Refresh) {
 
 fn next_effect(app: &mut App, signals: &SessionSignals, wait: Duration) -> Result<Effect> {
     match terminal::next_event(signals, wait)? {
-        Some(Event::Key(key)) => Ok(state::key(app, key)),
-        Some(Event::Mouse(mouse)) => Ok(state::mouse(app, mouse)),
+        Some(Event::Key(key)) => Ok(input::key(app, key)),
+        Some(Event::Mouse(mouse)) => Ok(input::mouse(app, mouse)),
         _ => Ok(Effect::None),
     }
 }

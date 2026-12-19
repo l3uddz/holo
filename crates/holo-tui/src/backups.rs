@@ -13,8 +13,8 @@ use holo_sys::process::CancelHandle;
 use ratatui::widgets::TableState;
 use tracing::subscriber::{NoSubscriber, set_default};
 
+use crate::app::clamp;
 use crate::refresh::BackupFacts;
-use crate::state::clamp;
 
 const REMOTE_MAX_AGE: Duration = Duration::from_mins(5);
 
@@ -355,7 +355,8 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
-    use crate::state::{self, App, Effect};
+    use crate::app::{App, Effect};
+    use crate::input;
 
     fn empty_remote() -> RemoteList {
         RemoteList {
@@ -431,14 +432,14 @@ mod tests {
             ..App::default()
         };
         let toggle = KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE);
-        assert_eq!(state::key(&mut app, toggle), Effect::BackupsToggled);
+        assert_eq!(input::key(&mut app, toggle), Effect::BackupsToggled);
         app.backups.wait_for_remote();
-        state::key(&mut app, toggle);
-        state::key(&mut app, toggle);
+        input::key(&mut app, toggle);
+        input::key(&mut app, toggle);
         assert!(!app.backups.listing());
 
         let refresh = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
-        assert_eq!(state::key(&mut app, refresh), Effect::Refresh);
+        assert_eq!(input::key(&mut app, refresh), Effect::Refresh);
         assert!(app.backups.listing());
         app.backups.wait_for_remote();
     }

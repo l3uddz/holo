@@ -6,11 +6,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, List, ListItem, Paragraph, Wrap};
 
 use crate::action::Action;
+use crate::app::{App, Overlay, Palette};
 use crate::form::{Field, FieldValue, Form};
 use crate::menu::{Command, Item, Menu};
 use crate::palette::Catalog;
 use crate::screen::fit_cell;
-use crate::state::{App, Overlay, Palette};
 use crate::theme::Theme;
 
 pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Theme) {
