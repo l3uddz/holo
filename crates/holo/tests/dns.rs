@@ -93,7 +93,14 @@ impl Cloudflare {
             return error(404);
         };
         if rest == "/zones" {
-            let zone = json!([{"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}]);
+            let zone = if self.dir.join("pending-duplicate-zone").exists() {
+                json!([
+                    {"id": "zpending", "name": "example.com", "status": "pending", "account": {"id": "a1"}},
+                    {"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}
+                ])
+            } else {
+                json!([{"id": "z1", "name": "example.com", "status": "active", "account": {"id": "a1"}}])
+            };
             let found = query.contains("name=example.com&") || query.ends_with("name=example.com");
             return ok(if found { zone } else { json!([]) });
         }
@@ -1159,4 +1166,15 @@ fn non_utf8_regular_file_in_other_stack_does_not_block_dns_cleanup() {
     assert!(ok, "{stderr}");
     assert_eq!(fx.dns_requests("DELETE").len(), 1, "{stderr}");
     assert!(fx.records().is_empty(), "{stderr}");
+}
+
+#[test]
+fn pending_duplicate_zone_is_skipped_for_active_zone() {
+    let fx = Fixture::new();
+    fx.write("pending-duplicate-zone", "");
+    fx.resolve("media", &[("plex", PLEX)]);
+    let (ok, stderr) = fx.up();
+    assert!(ok, "{stderr}");
+    assert_eq!(fx.dns_requests("POST").len(), 1, "{stderr}");
+    assert_eq!(fx.records().len(), 1, "{stderr}");
 }

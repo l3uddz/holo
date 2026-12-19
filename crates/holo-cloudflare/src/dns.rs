@@ -153,7 +153,7 @@ fn parse(value: &Value) -> Result<Record> {
 }
 
 /// `value` as one path segment: an ID of letters and digits only.
-fn segment(value: &str) -> Result<&str> {
+pub(crate) fn segment(value: &str) -> Result<&str> {
     ensure!(
         !value.is_empty() && value.bytes().all(|b| b.is_ascii_alphanumeric()),
         "an ID holds characters other than letters and digits"

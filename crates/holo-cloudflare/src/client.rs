@@ -174,6 +174,10 @@ impl Client {
                 return Err(anyhow!("a page is not a list")).with_context(incomplete);
             };
             let pages = page_count(info, page, batch.len(), total).with_context(incomplete)?;
+            ensure!(
+                pages <= PAGE_LIMIT,
+                "could not read every item while {what}: it has more than {PAGE_LIMIT} pages"
+            );
             count = item_count(info, batch.len(), page, count).with_context(incomplete)?;
             total = Some(pages);
             items.extend(batch);
@@ -569,6 +573,7 @@ mod tests {
         fake.fallback(Reply::ok(json!([1])).info(json!({"total_pages": 1000})));
         let err = fake.client().list("/things", "listing things").unwrap_err();
         assert!(err.to_string().contains("more than 100 pages"), "{err}");
+        assert_eq!(fake.seen().len(), 1);
     }
 
     #[cfg(debug_assertions)]
