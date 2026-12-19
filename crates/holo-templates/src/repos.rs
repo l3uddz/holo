@@ -767,14 +767,16 @@ pub fn list(config: &Config, json: bool) -> Result<ExitCode> {
     let mut repos = Repos::new(config, &client);
     let mut rows: Vec<_> = Template::ALL
         .into_iter()
-        .map(|template| Row {
-            template: template.name().to_owned(),
-            source: "built-in".to_owned(),
-            version: template.version().to_string(),
-            description: template.description().to_owned(),
-            questions: Questions::default(),
+        .map(|template| {
+            Ok(Row {
+                template: template.name().to_owned(),
+                source: "built-in".to_owned(),
+                version: template.version().to_string(),
+                description: template.description().to_owned(),
+                questions: template.questions()?,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>>>()?;
     let mut seen: BTreeSet<_> = Template::ALL
         .into_iter()
         .map(|template| template.name().to_owned())

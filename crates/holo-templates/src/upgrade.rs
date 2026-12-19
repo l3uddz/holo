@@ -238,7 +238,13 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
 }
 
 fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateStatus {
-    let contents = managed::managed(template, &file.header.service);
+    let contents = match managed::managed(template, &file.header.service) {
+        Ok(contents) => contents,
+        Err(err) => {
+            error!("template of {id}: {err:#}");
+            return TemplateStatus::Failed;
+        }
+    };
     match managed::replace(file, &contents) {
         Ok(()) => {
             done!(

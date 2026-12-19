@@ -7,6 +7,7 @@
 //! user's to edit. A file from `--template` is managed: its header records
 //! the template and version, and `holo update` rewrites it.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -20,6 +21,8 @@ use holo_docker_core::registry;
 use holo_docker_core::stack::{OLD_GROUPS, SERVICE_FILE, Stack, is_dns_label};
 
 use crate::managed;
+use crate::questions::{Answers, Metadata, Questions};
+use crate::render;
 
 /// A built-in template, chosen with `--template`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -74,15 +77,44 @@ impl Template {
             .find(|template| template.name() == name)
     }
 
-    /// The template's version. Raise it with every change to its text, so
-    /// `holo update` rewrites the files made from an older one.
+    /// The template's version. Raise it with every change to its text or
+    /// questions, so `holo update` rewrites the files made from an older one.
     #[must_use]
     pub const fn version(self) -> u32 {
         match self {
             Self::Dockflare => 10,
-            Self::Caddy => 7,
+            Self::Caddy => 8,
             Self::Autoheal => 5,
         }
+    }
+
+    /// The first template version that records `# holo-answers:` on line 3, or
+    /// `None` for built-in templates without questions.
+    #[must_use]
+    pub const fn first_answers_version(self) -> Option<u32> {
+        match self {
+            Self::Caddy => Some(8),
+            Self::Dockflare | Self::Autoheal => None,
+        }
+    }
+
+    /// Whether this built-in template defines questions.
+    #[must_use]
+    pub const fn has_questions(self) -> bool {
+        self.first_answers_version().is_some()
+    }
+
+    /// The questions declared by this built-in template.
+    pub(crate) fn questions(self) -> Result<Questions> {
+        match self {
+            Self::Dockflare | Self::Autoheal => Ok(Questions::default()),
+            Self::Caddy => Ok(Metadata::parse(CADDY_QUESTIONS)?.questions),
+        }
+    }
+
+    /// The default answers for this built-in template.
+    pub(crate) fn default_answers(self, name: &str) -> Result<Answers> {
+        Ok(self.questions()?.update(name, &BTreeMap::new())?.answers)
     }
 
     /// The suffixes of the helper services that the template defines beside
@@ -95,14 +127,25 @@ impl Template {
         }
     }
 
-    /// The template's text for the service `name`, a DNS label.
-    #[must_use]
-    pub fn render(self, name: &str) -> String {
+    /// The template's rendered text for `name` using explicit `answers`.
+    pub(crate) fn render_with_answers(self, name: &str, answers: &Answers) -> Result<String> {
         match self {
-            Self::Dockflare => DOCKFLARE.replace(NAME, name),
-            Self::Caddy => CADDY.replace(NAME, name),
-            Self::Autoheal => AUTOHEAL.replace(NAME, name),
+            Self::Dockflare => Ok(DOCKFLARE.replace(NAME, name)),
+            Self::Autoheal => Ok(AUTOHEAL.replace(NAME, name)),
+            Self::Caddy => render::render_builtin(CADDY, name, answers),
         }
+    }
+
+    /// The template's text for the service `name` (a DNS label) rendered with
+    /// its default answers.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if rendering the template or resolving its default
+    /// answers fails.
+    pub fn render(self, name: &str) -> Result<String> {
+        let answers = self.default_answers(name)?;
+        self.render_with_answers(name, &answers)
     }
 }
 
@@ -112,8 +155,19 @@ const NAME: &str = "__NAME__";
 /// The Dockflare template. Its only placeholder is [`NAME`].
 const DOCKFLARE: &str = include_str!("templates/dockflare.yml");
 
-/// The Caddy template. Its only placeholder is [`NAME`].
+/// The Caddy template, rendered through [`render::render_builtin`].
 const CADDY: &str = include_str!("templates/caddy.yml");
+
+/// Question metadata for the built-in Caddy template.
+const CADDY_QUESTIONS: &str = r#"
+description = "Serve direct routes through Caddy"
+
+[[questions]]
+name = "http3"
+ask = "Enable HTTP/3 (QUIC over UDP 443)?"
+type = "yes-no"
+default = false
+"#;
 
 /// The autoheal template. Its only placeholder is [`NAME`].
 const AUTOHEAL: &str = include_str!("templates/autoheal.yml");
@@ -251,7 +305,7 @@ pub fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> 
     }
     let contents = match source {
         Source::Image { image, ingress } => render(name, image, ingress),
-        Source::Template(template) => managed::managed(template, name),
+        Source::Template(template) => managed::managed(template, name)?,
     };
     write(stack, name, &contents)
 }
@@ -554,20 +608,21 @@ mod tests {
         }
     }
 
-    /// Lines of the Caddy template that hold for every service name.
-    const CADDY_LINES: [&str; 14] = [
+    /// Lines of the Caddy template that hold for every service name with
+    /// default `http3 = false`.
+    const CADDY_LINES: [&str; 15] = [
         "    image: \"lucaslorentz/caddy-docker-proxy:2.13.1\"\n",
         "    user: \"${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config \
          set gid <gid>}\"\n    read_only: true\n    cap_drop: [\"ALL\"]\n    \
          security_opt: [\"no-new-privileges:true\"]\n    sysctls:\n      \
          net.ipv4.ip_unprivileged_port_start: \"0\"\n",
         "      holo.ingress.controller: \"direct\"\n",
+        "      holo.caddy.servers.protocols: \"h1 h2\"\n",
         "      CADDY_DOCKER_LABEL_PREFIX: \"holo.caddy\"\n",
         "      CADDY_INGRESS_NETWORKS: \"${HOLO_DIRECT_NETWORK:?run it through holo docker}\"\n",
         "      XDG_DATA_HOME: \"/data\"\n      XDG_CONFIG_HOME: \"/data/config\"\n",
         "    ports:\n      - target: \"80\"\n        published: \"80\"\n        protocol: \"tcp\"\n      \
-         - target: \"443\"\n        published: \"443\"\n        protocol: \"tcp\"\n      \
-         - target: \"443\"\n        published: \"443\"\n        protocol: \"udp\"\n",
+         - target: \"443\"\n        published: \"443\"\n        protocol: \"tcp\"\n",
         "        source: \"/var/run/docker.sock\"\n        target: \"/var/run/docker.sock\"\n        \
          read_only: true\n",
         "      CADDY_ADMIN: \"off\"\n",
@@ -614,11 +669,36 @@ mod tests {
                 .collect();
             assert_eq!(missing, Vec::<&str>::new(), "{name}");
             assert!(!text.contains(NAME), "{name}");
+            assert!(!text.contains("protocol: \"udp\""), "{name}");
+            assert_eq!(
+                text.lines().nth(2),
+                Some(r#"# holo-answers: {"http3":false}"#),
+                "{name}"
+            );
             // One volume besides the socket, no version endpoint, no volumes.
             assert_eq!(text.matches("type: \"bind\"").count(), 2, "{name}");
             assert!(!text.contains("version|") && !text.contains("\nvolumes:"));
             assert_managed(Template::Caddy, name, &text);
         }
+    }
+
+    #[test]
+    fn caddy_template_enables_http3_and_udp_port_when_requested() {
+        let answers = Template::Caddy
+            .questions()
+            .unwrap()
+            .resolve_answers("caddy", None, &["http3=true".to_owned()])
+            .unwrap();
+        let text = managed::managed_with_answers(Template::Caddy, "caddy", &answers).unwrap();
+        assert_managed(Template::Caddy, "caddy", &text);
+        assert_eq!(
+            text.lines().nth(2),
+            Some(r#"# holo-answers: {"http3":true}"#)
+        );
+        assert!(text.contains("protocol: \"udp\"\n"));
+        assert!(!text.contains("holo.caddy.servers.protocols"));
+        assert!(text.contains("net.core.rmem_max"));
+        assert!(text.contains("net.core.wmem_max"));
     }
 
     #[test]
@@ -751,7 +831,7 @@ mod tests {
     #[test]
     fn helpers_list_the_compose_services_of_each_template() {
         for template in Template::ALL {
-            let text = template.render("svc");
+            let text = template.render("svc").unwrap();
             let services: Vec<&str> = text
                 .lines()
                 .skip_while(|line| *line != "services:")
@@ -789,16 +869,17 @@ mod tests {
             ),
             "dockflare.yml changed: raise Template::Dockflare's version and update this hash"
         );
+        let caddy_input = format!("{CADDY}\0{CADDY_QUESTIONS}");
         assert_eq!(
             (
                 Template::Caddy.version(),
-                managed::sha256(CADDY.as_bytes()).as_str()
+                managed::sha256(caddy_input.as_bytes()).as_str()
             ),
             (
-                7,
-                "d250e818b54fa6d966282aca05449f3ee5cc2a0079c42b678f2c99e1d721b250"
+                8,
+                "8748c47d84d4846830bf34139a49a14a616521bfdfd9ec762be79656565d8a2a"
             ),
-            "caddy.yml changed: raise Template::Caddy's version and update this hash"
+            "caddy.yml or its questions changed: raise Template::Caddy's version and update this hash"
         );
         assert_eq!(
             (

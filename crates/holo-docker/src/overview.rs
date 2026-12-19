@@ -481,7 +481,7 @@ mod tests {
         let compose = svc.join("compose.yml");
         let current = Builtin::Caddy.version();
         let older = current - 1;
-        let managed = managed::managed(Builtin::Caddy, "caddy").replacen(
+        let managed = managed::managed(Builtin::Caddy, "caddy").unwrap().replacen(
             &format!("version={current}"),
             &format!("version={older}"),
             1,

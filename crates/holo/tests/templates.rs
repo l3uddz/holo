@@ -489,6 +489,18 @@ secret = true
     );
     assert_eq!(rows[0]["questions"], serde_json::json!([]));
     assert_eq!(
+        rows[1]["questions"],
+        serde_json::json!([
+            {
+                "name": "http3",
+                "ask": "Enable HTTP/3 (QUIC over UDP 443)?",
+                "type": "yes-no",
+                "default": false
+            }
+        ])
+    );
+    assert_eq!(rows[2]["questions"], serde_json::json!([]));
+    assert_eq!(
         rows[3]["questions"],
         serde_json::json!([
             {
