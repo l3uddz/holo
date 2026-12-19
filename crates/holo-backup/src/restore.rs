@@ -287,7 +287,7 @@ fn prune_relative_dirs(dirs: &mut Vec<PathBuf>) {
     for candidate in dirs.drain(..) {
         if kept
             .iter()
-            .any(|anc| anc == Path::new(".") || candidate.starts_with(anc))
+            .any(|ancestor| ancestor == Path::new(".") || candidate.starts_with(ancestor))
         {
             continue;
         }
