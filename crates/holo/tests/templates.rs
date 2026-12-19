@@ -3122,3 +3122,62 @@ fn configure_built_in_caddy_respects_hand_edits_damaged_answers_and_newer_versio
     assert_has(&stderr, &["version 99", "newer"]);
     assert_eq!(fs::read_to_string(&path).unwrap(), newer);
 }
+
+#[test]
+fn templates_check_validates_holo_btrfs_nocow_entries() {
+    let fx = Fixture::new();
+    let repo = fx.path("repo");
+    fs::create_dir_all(repo.join("good-map")).unwrap();
+    fs::write(
+        repo.join("good-map/template.toml"),
+        "description = 'Good map'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("good-map/compose.yml"),
+        concat!(
+            "services:\n",
+            "  [[ name ]]:\n",
+            "    # json: \"labels\":{\"holo.btrfs.nocow\":\"/config/Library/Databases\"}\n",
+            "    # json: \"volumes\":[{\"type\":\"volume\",\"source\":\"${HOLO_DATA_DIR}/[[ name ]]/config\",\"target\":\"/config\"}]\n",
+        ),
+    )
+    .unwrap();
+    fs::create_dir_all(repo.join("good-list")).unwrap();
+    fs::write(
+        repo.join("good-list/template.toml"),
+        "description = 'Good list'\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("good-list/compose.yml"),
+        concat!(
+            "services:\n",
+            "  [[ name ]]:\n",
+            "    # json: \"labels\":[\"holo.btrfs.nocow=/config/Library/Databases\"]\n",
+            "    # json: \"volumes\":[{\"type\":\"bind\",\"source\":\"${HOLO_DATA_DIR}/[[ name ]]/config\",\"target\":\"/config\"}]\n",
+        ),
+    )
+    .unwrap();
+    fx.ok(&["docker", "templates", "check", repo.to_str().unwrap()]);
+
+    // Shadowed tmpfs path fails with exit 1 naming template, service, and line
+    // number, without echoing the path value.
+    let bad = fx.path("bad-repo");
+    fs::create_dir_all(bad.join("plex")).unwrap();
+    fs::write(bad.join("plex/template.toml"), "description = 'Bad'\n").unwrap();
+    fs::write(
+        bad.join("plex/compose.yml"),
+        concat!(
+            "services:\n",
+            "  [[ name ]]:\n",
+            "    # json: \"labels\":{\"holo.btrfs.nocow\":\"/config/cache/secret-db\"}\n",
+            "    # json: \"volumes\":[{\"type\":\"bind\",\"source\":\"${HOLO_DATA_DIR}/[[ name ]]/config\",\"target\":\"/config\"}]\n",
+            "    # json: \"tmpfs\":[\"/config/cache\"]\n",
+        ),
+    )
+    .unwrap();
+    let stderr = fx.fails(&["docker", "templates", "check", bad.to_str().unwrap()]);
+    assert_has(&stderr, &["\"plex\"", "service `plex`", "line 1", "tmpfs"]);
+    assert_lacks(&stderr, &["secret-db"]);
+}
