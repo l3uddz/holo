@@ -80,7 +80,7 @@ pub(crate) struct Before {
     images: BTreeMap<String, BTreeSet<String>>,
 }
 
-/// Runs `docker` for this step, with the environment of `docker compose`.
+/// Runs `docker` for this step, with host preference variables.
 pub(crate) struct Docker<'a> {
     env: &'a [(String, String)],
     root: &'a Path,
@@ -106,14 +106,11 @@ impl<'a> Docker<'a> {
     /// The image ID that `reference` resolves to. The reference can hold a
     /// value from `.env`, so logs show it masked.
     fn resolve(&self, reference: &str) -> Result<String> {
-        let out = Cmd::new(
-            "docker",
-            ["image", "inspect", "--format", "{{.Id}}", reference],
-        )
-        .interrupt(&self.interrupt)
-        .secret_arg(4)
-        .envs(self.env)
-        .output(self.root)?;
+        let out = Cmd::new("docker", ["image", "inspect", "--format", "{{.Id}}", "--"])
+            .secret_arg(reference)
+            .interrupt(&self.interrupt)
+            .envs(self.env)
+            .output(self.root)?;
         let id = out.trim();
         ensure!(
             is_image_id(id),

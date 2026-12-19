@@ -12,14 +12,26 @@ use tracing::{debug, trace};
 
 use crate::interrupt::Interrupt;
 
+/// One argument passed to a child process.
+enum Arg {
+    Plain(String),
+    Secret(String),
+}
+
+impl Arg {
+    fn value(&self) -> &str {
+        match self {
+            Self::Plain(value) | Self::Secret(value) => value,
+        }
+    }
+}
+
 /// A program invocation. `stdin` is never logged, so it can carry secrets.
 pub(crate) struct Cmd {
     program: &'static str,
-    args: Vec<String>,
+    args: Vec<Arg>,
     envs: Vec<(String, String)>,
     stdin: Option<String>,
-    /// Indexes of arguments that logs and errors show masked.
-    secret_args: Vec<usize>,
     own_group: bool,
     /// Output lines that [`Cmd::run`] does not show.
     hidden: fn(&[u8]) -> bool,
@@ -34,14 +46,25 @@ impl Cmd {
     {
         Self {
             program,
-            args: args.into_iter().map(Into::into).collect(),
+            args: args.into_iter().map(|arg| Arg::Plain(arg.into())).collect(),
             envs: Vec::new(),
             stdin: None,
-            secret_args: Vec::new(),
             own_group: false,
             hidden: |_| false,
             interrupt: Interrupt::noop(),
         }
+    }
+
+    /// Appends a plain argument.
+    pub(crate) fn arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(Arg::Plain(arg.into()));
+        self
+    }
+
+    /// Appends an argument that logs and errors show masked.
+    pub(crate) fn secret_arg(mut self, arg: impl Into<String>) -> Self {
+        self.args.push(Arg::Secret(arg.into()));
+        self
     }
 
     pub(crate) fn interrupt(mut self, interrupt: &Interrupt) -> Self {
@@ -62,12 +85,6 @@ impl Cmd {
     /// Hides the output lines for which `hidden` returns true.
     pub(crate) fn hide_lines(mut self, hidden: fn(&[u8]) -> bool) -> Self {
         self.hidden = hidden;
-        self
-    }
-
-    /// Shows argument `index` masked wherever the command is displayed.
-    pub(crate) fn secret_arg(mut self, index: usize) -> Self {
-        self.secret_args.push(index);
         self
     }
 
@@ -193,7 +210,7 @@ impl Cmd {
             command.stdin(Stdio::null());
         }
         command
-            .args(&self.args)
+            .args(self.args.iter().map(Arg::value))
             .envs(self.envs.iter().map(|(k, v)| (k, v)))
             .current_dir(dir);
         command
@@ -265,7 +282,7 @@ fn copy_indented(
 /// Whether Compose's error in `line` can quote a value on the next lines.
 /// Such an error ends Compose's output.
 fn value_can_follow(line: &[u8]) -> bool {
-    line.starts_with(ENV_ERROR) || find(line, INTERPOLATION_ERROR).is_some()
+    find(line, ENV_ERROR).is_some() || find(line, INTERPOLATION_ERROR).is_some()
 }
 
 /// The text of `output`, without the values that [`copy_indented`] hides.
@@ -316,24 +333,28 @@ fn without_value(line: &[u8]) -> Cow<'_, [u8]> {
 /// Compose's error for a malformed env file, such as `failed to read
 /// /srv/app/.env: line 2: unterminated quoted value <value>`, can quote a
 /// value of that file. Such a line keeps the file and the line number, and
-/// holo hides the rest. Other lines stay as they are.
+/// holo hides the rest. If no `: ` separates the path from the error detail,
+/// holo fails closed and hides everything after `failed to read `. Other
+/// lines stay as they are.
 fn without_env_value(line: &[u8]) -> Cow<'_, [u8]> {
     let Some(path) = find(line, ENV_ERROR).map(|start| start + ENV_ERROR.len()) else {
         return Cow::Borrowed(line);
     };
-    let Some(mut end) = find(&line[path..], b": ").map(|colon| path + colon) else {
-        return Cow::Borrowed(line);
-    };
-    if let Some(number) = line[end + 2..].strip_prefix(b"line ") {
-        let digits = number
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        if digits > 0 {
-            end += 2 + b"line ".len() + digits;
+    let mut shown = match find(&line[path..], b": ").map(|colon| path + colon) {
+        Some(mut end) => {
+            if let Some(number) = line[end + 2..].strip_prefix(b"line ") {
+                let digits = number
+                    .iter()
+                    .take_while(|byte| byte.is_ascii_digit())
+                    .count();
+                if digits > 0 {
+                    end += 2 + b"line ".len() + digits;
+                }
+            }
+            line[..end].to_vec()
         }
-    }
-    let mut shown = line[..end].to_vec();
+        None => line[..path].trim_ascii_end().to_vec(),
+    };
     shown.extend_from_slice(b" (holo hides the rest: it can quote a value)");
     Cow::Owned(shown)
 }
@@ -365,11 +386,10 @@ fn write_indented(output: &mut impl Write, line: &[u8]) -> io::Result<()> {
 impl fmt::Display for Cmd {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}", self.program)?;
-        for (index, arg) in self.args.iter().enumerate() {
-            if self.secret_args.contains(&index) {
-                write!(f, " {}", holo_config::mask(arg))?;
-            } else {
-                write!(f, " {arg}")?;
+        for arg in &self.args {
+            match arg {
+                Arg::Secret(value) => write!(f, " {}", holo_config::mask(value))?,
+                Arg::Plain(value) => write!(f, " {value}")?,
             }
         }
         Ok(())
@@ -482,12 +502,36 @@ mod tests {
             indented(input),
             b"    failed to read /srv/app/web/app.env (holo hides the rest: it can quote a value)\n"
         );
-        let mid_line =
-            b"Error: failed to read /srv/app/.env: line 2: x\nContainer app-web-1 Started\n";
+        let mid_line = b"Error: failed to read /srv/app/.env: line 2: unterminated \"secret\n\
+            secret-line-2\n";
         assert_eq!(
             indented(mid_line),
-            b"    Error: failed to read /srv/app/.env: line 2 (holo hides the rest: it can quote a value)\n    Container app-web-1 Started\n"
+            b"    Error: failed to read /srv/app/.env: line 2 (holo hides the rest: it can quote a value)\n"
         );
+        let no_colon = b"failed to read /srv/app/.env secret-value\nsecond-secret\n";
+        assert_eq!(
+            indented(no_colon),
+            b"    failed to read (holo hides the rest: it can quote a value)\n"
+        );
+        let prefixed_no_colon =
+            b"Error: failed to read /srv/app/.env secret-value\nsecond-secret\n";
+        assert_eq!(
+            indented(prefixed_no_colon),
+            b"    Error: failed to read (holo hides the rest: it can quote a value)\n"
+        );
+    }
+
+    #[test]
+    fn typed_secret_args_mask_in_display_but_pass_raw_value_to_process() {
+        let dir = TempDir::new().unwrap();
+        let cmd = Cmd::new("sh", ["-c", "printf '%s' \"$1\"", "sh"])
+            .secret_arg("top-secret-arg")
+            .arg("ignored");
+        let shown = cmd.to_string();
+        assert!(!shown.contains("top-secret-arg"), "{shown}");
+        assert!(shown.contains("ignored"), "{shown}");
+        let output = cmd.output(dir.path()).unwrap();
+        assert_eq!(output, "top-secret-arg");
     }
 
     #[test]
