@@ -88,6 +88,14 @@ impl Host {
         &self.data
     }
 
+    pub(crate) fn mounts(&self) -> &[Mount] {
+        &self.mounts
+    }
+
+    pub(crate) fn is_mount_point(&self, path: &Path) -> bool {
+        self.mounts.iter().any(|mount| mount.path == path)
+    }
+
     pub(crate) fn eligible(&self) -> std::result::Result<(), &str> {
         self.eligible.as_ref().copied().map_err(String::as_str)
     }

@@ -456,7 +456,7 @@ fn pax_fields(path: &Path, meta: &Metadata) -> Result<PaxFields> {
     })
 }
 
-fn list_xattr_names(path: &Path) -> Result<Vec<u8>> {
+pub(crate) fn list_xattr_names(path: &Path) -> Result<Vec<u8>> {
     for _ in 0..XATTR_ATTEMPTS {
         let size = match rustix::fs::llistxattr_query(path) {
             Ok(size) => size,
@@ -487,7 +487,7 @@ fn list_xattr_names(path: &Path) -> Result<Vec<u8>> {
     )
 }
 
-fn read_xattr_value(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
+pub(crate) fn read_xattr_value(path: &Path, name: &str) -> Result<Option<Vec<u8>>> {
     read_xattr_with(
         || rustix::fs::lgetxattr_query(path, name),
         |buf| rustix::fs::lgetxattr(path, name, buf),

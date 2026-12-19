@@ -124,6 +124,29 @@ impl Containers {
         self.select(app, data, false, warned)
     }
 
+    /// Running containers affected by migrating any of `targets` (all strictly
+    /// inside canonical `data`) to btrfs `nodatacow`, in start order.
+    ///
+    /// Matches both ancestor and descendant binds (writable or read-only),
+    /// ignores `holo.backup.stop: "false"`, includes `container:` dependents,
+    /// refuses `--rm`, paused, and writable broad binds of `data` or above,
+    /// and warns on read-only broad binds.
+    pub(crate) fn for_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<Vec<Target>> {
+        let mut chosen = BTreeSet::new();
+        let mut warned = BTreeSet::new();
+        for (i, container) in self.0.iter().enumerate() {
+            if container.applies_nocow(targets, data, &mut warned)? {
+                chosen.insert(i);
+            }
+        }
+        let providers = self.providers();
+        add_dependents(&providers, &mut chosen);
+        for container in chosen.iter().map(|&i| &self.0[i]) {
+            container.check_restorable()?;
+        }
+        ordered(&self.0, &providers, &chosen)
+    }
+
     fn select(
         &self,
         app: &Path,
@@ -264,6 +287,40 @@ impl Container {
                 source.display()
             );
         }
+    }
+
+    fn applies_nocow(
+        &self,
+        targets: &[PathBuf],
+        data: &Path,
+        warned: &mut BTreeSet<String>,
+    ) -> Result<bool> {
+        let mut affected = false;
+        let mut ro_broad = None;
+        for mount in self.mounts.iter().filter(|mount| mount.kind == "bind") {
+            let source = crate::rules::bind_source(&mount.source)?;
+            if data.starts_with(&source) {
+                ensure!(
+                    !mount.writable,
+                    "container {} has a writable bind of {} covering data_dir {}; \
+                     stop it before migrating",
+                    self.name(),
+                    source.display(),
+                    data.display()
+                );
+                ro_broad.get_or_insert(source);
+            } else if source.starts_with(data)
+                && targets
+                    .iter()
+                    .any(|target| source.starts_with(target) || target.starts_with(&source))
+            {
+                affected = true;
+            }
+        }
+        if !affected && let Some(source) = ro_broad {
+            self.warn_broad(&source, warned);
+        }
+        Ok(affected)
     }
 }
 
@@ -675,5 +732,83 @@ mod tests {
         // Ambiguous hex prefix `ab` does not pick arbitrarily.
         assert_eq!(containers.resolve_provider("ab"), None);
         assert_eq!(containers.resolve_provider("ab22"), Some(3));
+    }
+
+    #[test]
+    fn for_nocow_matches_ancestor_descendant_and_readonly_ignoring_stop_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let target = data.join("plex/config/Library/Databases");
+        fs::create_dir_all(target.join("wal")).unwrap();
+        let containers = Containers(
+            serde_json::from_value(serde_json::json!([
+                ["aa", "/plex", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", "false", false, false],
+                ["bb", "/reader", [{"Type": "bind", "Source": target.join("wal"), "RW": false}], "bridge", "false", false, false],
+                ["cc", "/dep", [], "container:aa", null, false, false],
+                ["dd", "/other", [{"Type": "bind", "Source": data.join("sonarr"), "RW": true}], "bridge", null, false, false],
+                ["ee", "/ro-all", [{"Type": "bind", "Source": &data, "RW": false}], "bridge", null, false, false]
+            ]))
+            .unwrap(),
+        );
+        let names: Vec<_> = containers
+            .for_nocow(&[target], &data)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["plex", "reader", "dep"]);
+    }
+
+    #[test]
+    fn for_nocow_refuses_writable_broad_bind_rm_and_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let target = data.join("plex/config/Databases");
+        fs::create_dir_all(&target).unwrap();
+
+        let broad = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "aa", "/broad", [{"Type": "bind", "Source": &data, "RW": true}], "bridge", null, false, false
+            ]]))
+            .unwrap(),
+        );
+        let err = broad
+            .for_nocow(std::slice::from_ref(&target), &data)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("broad") && err.contains("writable bind"),
+            "{err}"
+        );
+
+        let rm = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "bb", "/temp", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, true, false
+            ]]))
+            .unwrap(),
+        );
+        assert!(
+            rm.for_nocow(std::slice::from_ref(&target), &data)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--rm")
+        );
+
+        let paused = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "cc", "/hold", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, false, true
+            ]]))
+            .unwrap(),
+        );
+        assert!(
+            paused
+                .for_nocow(&[target], &data)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("paused")
+        );
     }
 }

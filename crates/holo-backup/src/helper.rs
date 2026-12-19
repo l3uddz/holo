@@ -1,6 +1,6 @@
 use std::ffi::OsString;
 use std::fs::File;
-use std::io::{self, Write as _};
+use std::io::{self, BufRead as _, BufReader, Write as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Output, Stdio};
@@ -9,12 +9,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{Progress, Total};
+use serde::de::DeserializeOwned;
 use sha2::{Digest as _, Sha256};
 use tracing::{debug, warn};
 
 use crate::apps::App;
 use crate::archive::Stats;
 use crate::extract::Remap;
+use crate::nocow::{CopyStats, ScanReport, SwapResult};
 use crate::restore::Paths;
 use crate::signals::{Interrupt, Ticket};
 use crate::{manifest, proc};
@@ -208,6 +210,7 @@ impl<'a> Helper<'a> {
         app: &str,
         input: ExtractInput,
         remap: Remap,
+        nocow_dirs: &[PathBuf],
     ) -> Result<()> {
         let name = self.next_name();
         let mut command = self.command(
@@ -216,22 +219,114 @@ impl<'a> Helper<'a> {
             &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
             false,
         )?;
-        command
-            .arg("extract")
-            .arg(dest)
-            .args([
-                remap.from.uid.to_string(),
-                remap.from.gid.to_string(),
-                remap.to.uid.to_string(),
-                remap.to.gid.to_string(),
-            ])
-            .stdin(Stdio::piped());
+        command.arg("extract").arg(dest).args([
+            remap.from.uid.to_string(),
+            remap.from.gid.to_string(),
+            remap.to.uid.to_string(),
+            remap.to.gid.to_string(),
+        ]);
+        for dir in nocow_dirs {
+            command.arg("--nocow-dir").arg(dir);
+        }
+        command.stdin(Stdio::piped());
         self.run_restore_helper(
             &name,
             &mut command,
             "extract app archive",
             Some((app, input)),
         )
+    }
+
+    pub(crate) fn nocow_scan(
+        &self,
+        data: &Path,
+        bind_source: &Path,
+        target: &Path,
+    ) -> Result<ScanReport> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_READ_SEARCH"], true)?;
+        command
+            .arg("nocow-scan")
+            .arg(bind_source)
+            .arg(target)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let (child, ticket) = self.spawn(&name, &mut command)?;
+        let output = ticket.wait_with_output(child)?;
+        self.interrupt.check()?;
+        parse_helper_json(&output, "scan btrfs nodatacow target")
+    }
+
+    pub(crate) fn nocow_copy(
+        &self,
+        data: &Path,
+        bind_source: &Path,
+        live: &Path,
+        stage: &Path,
+        total_bytes: u64,
+    ) -> Result<CopyStats> {
+        let name = self.next_name();
+        let mut command = self.command(
+            data,
+            &name,
+            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
+            false,
+        )?;
+        command
+            .arg("nocow-copy")
+            .arg(bind_source)
+            .arg(live)
+            .arg(stage)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let stdout = child
+            .stdout
+            .take()
+            .context("the backup helper stdout is missing")?;
+        let label = live.file_name().map_or_else(
+            || "nodatacow".to_owned(),
+            |n| n.to_string_lossy().into_owned(),
+        );
+        let progress = Progress::start(&label, Total::Exact(total_bytes));
+        let output = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| read_progress(stdout, &progress));
+            let output = ticket.wait_with_output(child);
+            let _ = reader.join();
+            output
+        })?;
+        drop(progress);
+        self.interrupt.check()?;
+        parse_helper_json(&output, "copy btrfs nodatacow target")
+    }
+
+    pub(crate) fn nocow_swap(
+        &self,
+        data: &Path,
+        bind_source: &Path,
+        live: &Path,
+        stage: &Path,
+        old_slot: &Path,
+        time: &str,
+    ) -> Result<SwapResult> {
+        let name = self.next_name();
+        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        command
+            .arg("nocow-swap")
+            .arg(bind_source)
+            .arg(live)
+            .arg(stage)
+            .arg(old_slot)
+            .arg(time)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped());
+        let (child, ticket) = self.spawn(&name, &mut command)?;
+        let output = ticket.wait_with_output(child)?;
+        self.interrupt.check()?;
+        parse_helper_json(&output, "swap btrfs nodatacow target")
     }
 
     pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
@@ -377,7 +472,7 @@ pub(crate) fn hash_copy(
     Ok((hex(&sha.finalize()), bytes))
 }
 
-fn copy_blocks(
+pub(crate) fn copy_blocks(
     mut input: impl io::Read,
     mut output: impl io::Write,
     mut copied: impl FnMut(&[u8], u64),
@@ -397,8 +492,18 @@ fn copy_blocks(
 }
 
 fn result(output: &Output, bytes: u64) -> Result<Stats> {
+    let stats: Stats = parse_helper_json(output, "the backup helper")?;
+    ensure!(
+        stats.bytes == bytes,
+        "the backup helper reported {} bytes but sent {bytes}",
+        stats.bytes
+    );
+    Ok(stats)
+}
+
+fn parse_helper_json<T: DeserializeOwned>(output: &Output, operation: &str) -> Result<T> {
     let stderr = String::from_utf8_lossy(&output.stderr);
-    require_success(output, "the backup helper")?;
+    require_success(output, operation)?;
     let mut lines = stderr.lines();
     let result = lines
         .next_back()
@@ -407,13 +512,16 @@ fn result(output: &Output, bytes: u64) -> Result<Stats> {
     for line in lines {
         warn!("{}", holo_log::strip_icon(line));
     }
-    let stats: Stats = serde_json::from_str(result).context("invalid backup helper result")?;
-    ensure!(
-        stats.bytes == bytes,
-        "the backup helper reported {} bytes but sent {bytes}",
-        stats.bytes
-    );
-    Ok(stats)
+    serde_json::from_str(result).context("invalid backup helper result")
+}
+
+fn read_progress(stdout: impl io::Read, progress: &Progress) {
+    let reader = BufReader::new(stdout);
+    for line in reader.lines().map_while(std::result::Result::ok) {
+        if let Ok(bytes) = line.trim().parse::<u64>() {
+            progress.set(bytes);
+        }
+    }
 }
 
 /// The helper's error with `source` replaced by the app folder `shown`.

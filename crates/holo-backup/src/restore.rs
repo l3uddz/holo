@@ -7,8 +7,9 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use holo_config::{BackupLock, Config};
+use holo_docker_core::nocow;
 use holo_log::{detail, done, note, step};
-use tracing::warn;
+use tracing::{debug, warn};
 
 use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
@@ -185,21 +186,135 @@ fn restore(
     let status = plan.status();
     interrupt.check()?;
     let mut wrote_config = false;
+    let mut post_config = None;
     if let Some(staged) = plan.config {
         wrote_config = staged.apply(interrupt)?;
         let restored =
             Config::load().map_err(|_| anyhow::anyhow!("could not read the restored config"))?;
         config_archive::report_preferences(&restored);
+        post_config = Some(restored);
     }
+    let nocow_by_app = resolve_restore_nocow(
+        post_config.as_ref().unwrap_or(config),
+        &plan.data,
+        &plan.apps,
+    );
     let idle = RestoreContext {
         config,
         data: &plan.data,
         remap,
         discard: args.discard_old,
+        nocow_by_app: &nocow_by_app,
         interrupt,
     }
     .execute(plan.apps)?;
     Ok((status, Hint::new(wrote_config, idle)))
+}
+
+fn resolve_restore_nocow(
+    config: &Config,
+    data: &Path,
+    apps: &[AppRestore],
+) -> BTreeMap<String, Vec<PathBuf>> {
+    if apps.is_empty() || !has_btrfs_for_restore(data) {
+        return BTreeMap::new();
+    }
+    let Ok(views) = holo_docker_core::view::backup_view(config) else {
+        debug!("skipping restore nodatacow resolution: could not read stack views");
+        return BTreeMap::new();
+    };
+    let mut by_app: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+    for stack in views {
+        let Ok(services) = stack.compose else {
+            continue;
+        };
+        for service in services {
+            collect_service_nocow(&service, data, &mut by_app);
+        }
+    }
+    for dirs in by_app.values_mut() {
+        prune_relative_dirs(dirs);
+    }
+    by_app
+}
+
+fn collect_service_nocow(
+    service: &holo_docker_core::view::ComposeService,
+    data: &Path,
+    by_app: &mut BTreeMap<String, Vec<PathBuf>>,
+) {
+    let Ok(res) = nocow::resolve_service(
+        &service.name,
+        service.nocow_label.as_deref(),
+        &service.mounts,
+        data,
+    ) else {
+        return;
+    };
+    for target in res.targets {
+        let Ok(rel) = target.host_path.strip_prefix(data) else {
+            continue;
+        };
+        let mut parts = rel.components();
+        let Some(std::path::Component::Normal(app)) = parts.next() else {
+            continue;
+        };
+        let Some(app_name) = app.to_str() else {
+            continue;
+        };
+        let sub: PathBuf = parts.collect();
+        let entry = if sub.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            sub
+        };
+        by_app.entry(app_name.to_owned()).or_default().push(entry);
+    }
+}
+
+fn prune_relative_dirs(dirs: &mut Vec<PathBuf>) {
+    dirs.sort_by(|a, b| {
+        let depth = |p: &Path| {
+            if p == Path::new(".") {
+                0
+            } else {
+                p.components().count()
+            }
+        };
+        depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))
+    });
+    let mut kept: Vec<PathBuf> = Vec::with_capacity(dirs.len());
+    for candidate in dirs.drain(..) {
+        if kept
+            .iter()
+            .any(|anc| anc == Path::new(".") || candidate.starts_with(anc))
+        {
+            continue;
+        }
+        kept.push(candidate);
+    }
+    *dirs = kept;
+}
+
+fn has_btrfs_for_restore(data: &Path) -> bool {
+    let mut probe = data;
+    loop {
+        match holo_sys::btrfs::is_btrfs_path(probe) {
+            Ok(true) => return true,
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let Some(parent) = probe.parent() else {
+                    break;
+                };
+                probe = parent;
+            }
+            Ok(false) | Err(_) => break,
+        }
+    }
+    crate::walk::read_mountinfo().is_ok_and(|raw| {
+        holo_sys::mountinfo::parse(&raw)
+            .into_iter()
+            .any(|mount| mount.fstype == "btrfs" && mount.path.starts_with(data))
+    })
 }
 
 struct Plan {
@@ -366,7 +481,7 @@ impl PlanContext<'_> {
 
 /// The configuration can sit beside the app. Only a path the exchange
 /// would take away or replace prevents the restore.
-fn protect_config(paths: &[PathBuf], name: &str, live: &Path) -> Result<()> {
+pub(crate) fn protect_config(paths: &[PathBuf], name: &str, live: &Path) -> Result<()> {
     for path in paths {
         ensure!(
             !path.starts_with(live),
@@ -380,7 +495,7 @@ fn protect_config(paths: &[PathBuf], name: &str, live: &Path) -> Result<()> {
 
 /// Protect both the configuration folder (even a link out of the app)
 /// and the targets of individual links into the app.
-fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
+pub(crate) fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     let [preferences, backup] = holo_config::lock_paths(config.path())?;
     for entry in [
@@ -489,6 +604,7 @@ struct RestoreContext<'a> {
     data: &'a Path,
     remap: Remap,
     discard: bool,
+    nocow_by_app: &'a BTreeMap<String, Vec<PathBuf>>,
     interrupt: &'a Interrupt,
 }
 
@@ -512,9 +628,19 @@ impl RestoreContext<'_> {
 
     fn restore_app(&self, helper: &Helper<'_>, app: AppRestore) -> Result<bool> {
         let paths = app.paths;
+        let nocow_dirs = self
+            .nocow_by_app
+            .get(&app.name)
+            .map_or(&[][..], Vec::as_slice);
         step!("extracting {}", app.name);
-        if let Err(err) = helper.extract(self.data, &paths.stage, &app.name, app.input, self.remap)
-        {
+        if let Err(err) = helper.extract(
+            self.data,
+            &paths.stage,
+            &app.name,
+            app.input,
+            self.remap,
+            nocow_dirs,
+        ) {
             cleanup_extract_stage(helper, self.data, &paths.stage);
             return Err(err).with_context(|| format!("extract {}", app.name));
         }
@@ -621,6 +747,10 @@ fn leftover_note(name: &str) -> Option<&'static str> {
     } else if name.contains(".restore-") {
         Some(
             "is left from an interrupted restore; it holds an unfinished copy, or your old data if the restore stopped at its last step; check it before you remove it",
+        )
+    } else if name.contains(".nocow-old-") {
+        Some(
+            "holds old Copy-on-Write data from an earlier nocow migration; remove it when you no longer need it",
         )
     } else {
         None

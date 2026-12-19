@@ -2,12 +2,13 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind};
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{
-    self as at, AtFlags, CWD, Gid, Mode, RenameFlags, Timespec, Timestamps, Uid, XattrFlags,
+    self as at, AtFlags, CWD, Gid, Mode, OFlags, RenameFlags, Timespec, Timestamps, Uid, XattrFlags,
 };
 use rustix::io::Errno;
 use tar::{Entry, EntryType};
@@ -71,9 +72,30 @@ struct Metadata {
     hard_link: Option<PathBuf>,
 }
 
+#[cfg(test)]
 pub(crate) fn unpack(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
+    unpack_with_nocow(input, dest, remap, &[])
+}
+
+pub(crate) fn unpack_with_nocow(
+    input: impl io::Read,
+    dest: &Path,
+    remap: Remap,
+    nocow_dirs: &[PathBuf],
+) -> Result<()> {
+    let nocow_dirs: Vec<PathBuf> = nocow_dirs
+        .iter()
+        .map(|dir| checked_member(dir))
+        .collect::<Result<_>>()?;
     crate::manifest::private_dir(dest)?;
-    let extraction = clear_inherited_acl(dest).and_then(|()| unpack_members(input, dest, remap));
+    let extraction = clear_inherited_acl(dest).and_then(|()| {
+        let on_btrfs =
+            !nocow_dirs.is_empty() && holo_sys::btrfs::is_btrfs_path(dest).unwrap_or(false);
+        let nocow = NocowPlan {
+            dirs: if on_btrfs { nocow_dirs } else { Vec::new() },
+        };
+        unpack_members(input, dest, remap, &nocow)
+    });
     extraction.map_err(|err| match remove(dest) {
         Ok(()) => err,
         Err(cleanup) => err.context(format!(
@@ -82,7 +104,7 @@ pub(crate) fn unpack(input: impl io::Read, dest: &Path, remap: Remap) -> Result<
     })
 }
 
-fn clear_inherited_acl(dest: &Path) -> Result<()> {
+pub(crate) fn clear_inherited_acl(dest: &Path) -> Result<()> {
     for name in ["system.posix_acl_access", "system.posix_acl_default"] {
         match at::lremovexattr(dest, name) {
             Ok(()) | Err(Errno::NODATA | Errno::NOTSUP) => (),
@@ -98,7 +120,85 @@ fn clear_inherited_acl(dest: &Path) -> Result<()> {
         .with_context(|| format!("set private permissions on {}", dest.display()))
 }
 
-fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()> {
+struct NocowPlan {
+    dirs: Vec<PathBuf>,
+}
+
+impl NocowPlan {
+    fn active(&self) -> bool {
+        !self.dirs.is_empty()
+    }
+
+    fn covers(&self, rel: &Path) -> bool {
+        self.dirs
+            .iter()
+            .any(|dir| dir == Path::new(".") || rel.starts_with(dir))
+    }
+}
+
+fn mark_dir_nocow(path: &Path) -> Result<()> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = at::openat(CWD, path, flags, Mode::empty())
+        .with_context(|| format!("open {} to set nodatacow", path.display()))?;
+    holo_sys::btrfs::set_nocow(fd.as_fd())
+        .with_context(|| format!("set nodatacow on {}", path.display()))?;
+    Ok(())
+}
+
+fn ensure_nocow_parents(dest: &Path, rel: &Path, nocow: &NocowPlan) -> Result<()> {
+    let Some(parent) = rel.parent() else {
+        return Ok(());
+    };
+    if parent.as_os_str().is_empty() || !nocow.covers(parent) {
+        return Ok(());
+    }
+    let mut cur_rel = PathBuf::new();
+    let mut cur_abs = dest.to_path_buf();
+    for part in parent.components() {
+        let prev = cur_abs.clone();
+        cur_rel.push(part.as_os_str());
+        cur_abs.push(part.as_os_str());
+        if fs::symlink_metadata(&cur_abs).is_err() {
+            fs::create_dir(&cur_abs).with_context(|| format!("create {}", cur_abs.display()))?;
+            holo_sys::btrfs::note_created_at_path(&prev, &cur_abs)?;
+        }
+        if nocow.covers(&cur_rel) {
+            mark_dir_nocow(&cur_abs)?;
+        }
+    }
+    Ok(())
+}
+
+fn note_unpacked_nocow(dest: &Path, meta: &Metadata, nocow: &NocowPlan) -> Result<()> {
+    if !nocow.active() {
+        return Ok(());
+    }
+    let path = if meta.path == Path::new(".") {
+        dest.to_path_buf()
+    } else {
+        dest.join(&meta.path)
+    };
+    if meta.path != Path::new(".")
+        && (meta.kind.is_dir() || regular(meta.kind))
+        && let Some(parent) = path.parent()
+    {
+        holo_sys::btrfs::note_created_at_path(parent, &path)?;
+    }
+    if meta.kind.is_dir() && nocow.covers(&meta.path) {
+        mark_dir_nocow(&path)?;
+    }
+    Ok(())
+}
+
+fn unpack_members(
+    input: impl io::Read,
+    dest: &Path,
+    remap: Remap,
+    nocow: &NocowPlan,
+) -> Result<()> {
+    if nocow.covers(Path::new(".")) {
+        mark_dir_nocow(dest)?;
+    }
     let mut archive = tar::Archive::new(zstd::Decoder::new(input)?);
     archive.set_preserve_permissions(false);
     archive.set_preserve_ownerships(false);
@@ -112,22 +212,27 @@ fn unpack_members(input: impl io::Read, dest: &Path, remap: Remap) -> Result<()>
         let mut entry = entry?;
         let meta = read_entry(&mut entry, remap)?;
         if meta.kind.is_dir() {
-            unpack_member(&mut entry, dest, &meta)?;
+            unpack_member(&mut entry, dest, &meta, nocow)?;
             folders.push(meta);
         } else {
-            unpack_member(&mut entry, dest, &meta)?;
+            unpack_member(&mut entry, dest, &meta, nocow)?;
             if !meta.kind.is_hard_link() {
-                meta.apply_at(dest)?;
+                meta.apply_at(dest, nocow.covers(&meta.path))?;
             }
         }
     }
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
-    finish_metadata(dest, folders)
+    finish_metadata(dest, folders, nocow)
 }
 
-fn unpack_member(entry: &mut Entry<'_, impl io::Read>, dest: &Path, meta: &Metadata) -> Result<()> {
+fn unpack_member(
+    entry: &mut Entry<'_, impl io::Read>,
+    dest: &Path,
+    meta: &Metadata,
+    nocow: &NocowPlan,
+) -> Result<()> {
     if meta.path == Path::new(".") {
-        return Ok(());
+        return note_unpacked_nocow(dest, meta, nocow);
     }
     check_parents(dest, &meta.path)?;
     let path = dest.join(&meta.path);
@@ -140,12 +245,15 @@ fn unpack_member(entry: &mut Entry<'_, impl io::Read>, dest: &Path, meta: &Metad
             target.display()
         );
     }
+    if nocow.active() {
+        ensure_nocow_parents(dest, &meta.path, nocow)?;
+    }
     ensure!(
         entry.unpack_in(dest)?,
         "refused archive member {}",
         meta.path.display()
     );
-    Ok(())
+    note_unpacked_nocow(dest, meta, nocow)
 }
 
 fn check_destination(path: &Path, kind: EntryType) -> Result<()> {
@@ -280,7 +388,7 @@ pub(crate) fn check_parents(root: &Path, relative: &Path) -> Result<()> {
     Ok(())
 }
 
-fn finish_metadata(dest: &Path, mut deferred: Vec<Metadata>) -> Result<()> {
+fn finish_metadata(dest: &Path, mut deferred: Vec<Metadata>, nocow: &NocowPlan) -> Result<()> {
     deferred.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let duplicate = deferred.windows(2).find_map(|pair| match pair {
         [a, b] if a.path == b.path => Some(&a.path),
@@ -297,7 +405,7 @@ fn finish_metadata(dest: &Path, mut deferred: Vec<Metadata>) -> Result<()> {
         })
     });
     for meta in deferred {
-        meta.apply_at(dest)?;
+        meta.apply_at(dest, nocow.covers(&meta.path))?;
     }
     Ok(())
 }
@@ -345,12 +453,12 @@ impl Metadata {
         })
     }
 
-    fn apply_at(&self, dest: &Path) -> Result<()> {
-        self.apply(&dest.join(&self.path))
+    fn apply_at(&self, dest: &Path, skip_btrfs_xattrs: bool) -> Result<()> {
+        self.apply(&dest.join(&self.path), skip_btrfs_xattrs)
             .with_context(|| format!("restore metadata of {}", self.path.display()))
     }
 
-    fn apply(&self, path: &Path) -> Result<()> {
+    fn apply(&self, path: &Path, skip_btrfs_xattrs: bool) -> Result<()> {
         let flags = AtFlags::SYMLINK_NOFOLLOW;
         let old = fs::symlink_metadata(path)?;
         if (self.owner.uid, self.owner.gid) != (old.uid(), old.gid()) {
@@ -366,6 +474,9 @@ impl Metadata {
             at::chmodat(CWD, path, self.mode, AtFlags::empty())?;
         }
         for (name, value) in &self.attrs {
+            if skip_btrfs_xattrs && name.starts_with("btrfs.") {
+                continue;
+            }
             at::lsetxattr(path, name, value, XattrFlags::empty())?;
         }
         at::utimensat(
@@ -761,7 +872,13 @@ mod tests {
         tar.append_data(&mut header, "unsupported", io::empty())
             .unwrap();
         let bytes = zstd::encode_all(tar.into_inner().unwrap().as_slice(), 1).unwrap();
-        let err = unpack_members(bytes.as_slice(), dir.path(), identity()).unwrap_err();
+        let err = unpack_members(
+            bytes.as_slice(),
+            dir.path(),
+            identity(),
+            &NocowPlan { dirs: Vec::new() },
+        )
+        .unwrap_err();
         assert!(err.to_string().contains("unsupported archive member"));
         let meta = fs::metadata(dir.path().join("first")).unwrap();
         assert_eq!((meta.mtime(), meta.mtime_nsec()), (123, 456));
@@ -1020,5 +1137,50 @@ mod tests {
             assert!(!stage.exists());
             remove(&live).unwrap();
         }
+    }
+
+    #[test]
+    fn nocow_plan_covers_exact_descendants_and_root_dot() {
+        let nested = NocowPlan {
+            dirs: vec![PathBuf::from("config/db")],
+        };
+        assert!(!nested.covers(Path::new("config")));
+        assert!(nested.covers(Path::new("config/db")));
+        assert!(nested.covers(Path::new("config/db/library.db")));
+        assert!(!nested.covers(Path::new("config/db2/file")));
+
+        let root = NocowPlan {
+            dirs: vec![PathBuf::from(".")],
+        };
+        assert!(root.covers(Path::new(".")));
+        assert!(root.covers(Path::new("anything/file")));
+    }
+
+    #[test]
+    fn unpack_with_nocow_does_not_create_absent_dir_or_break_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        fs::create_dir_all(src.join("config")).unwrap();
+        std::os::unix::fs::symlink("/elsewhere", src.join("config/db")).unwrap();
+
+        let mut stream = Vec::new();
+        let rules = ignore::gitignore::Gitignore::empty();
+        crate::archive::write(&src, 1, false, &rules, &mut stream).unwrap();
+
+        let dest = dir.path().join("dest");
+        unpack_with_nocow(
+            stream.as_slice(),
+            &dest,
+            identity(),
+            &[PathBuf::from("config/db"), PathBuf::from("config/missing")],
+        )
+        .unwrap();
+        assert!(
+            fs::symlink_metadata(dest.join("config/db"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!dest.join("config/missing").exists());
     }
 }

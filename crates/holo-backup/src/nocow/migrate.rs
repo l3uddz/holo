@@ -1,0 +1,609 @@
+//! Privileged copy/verify and atomic-swap helpers executed inside
+//! `holo __helper` (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETFCAP`).
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context as _, Result, bail, ensure};
+use holo_sys::btrfs::{
+    Ancestor, deepest_existing_ancestor, is_btrfs_fd, is_subvolume_root, note_created_in_dir,
+    scan_cow_tree, set_nocow,
+};
+use holo_sys::fs::{hidden_sibling, parent_dir, sync_dir};
+use rustix::fs::{
+    self as at, AtFlags, CWD, FileType, Gid, Mode, OFlags, RenameFlags, Timespec, Timestamps, Uid,
+    XattrFlags, fstat,
+};
+use rustix::io::Errno;
+use serde::{Deserialize, Serialize};
+
+use super::scan::{detect_nested_boundaries, find_leftover_stages, read_entry_names};
+use crate::archive::{list_xattr_names, read_xattr_value};
+use crate::extract::{clear_inherited_acl, directory, remove};
+use crate::helper::copy_blocks;
+use crate::manifest::private_dir;
+
+const SUBDIR_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::DIRECTORY)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+const SRC_FILE_FLAGS: OFlags = OFlags::RDONLY
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+const DST_FILE_FLAGS: OFlags = OFlags::WRONLY
+    .union(OFlags::CREATE)
+    .union(OFlags::EXCL)
+    .union(OFlags::NOFOLLOW)
+    .union(OFlags::CLOEXEC);
+
+const PROGRESS_STRIDE: u64 = 1024 * 1024;
+
+/// Summary returned by `HelperCommand::NocowCopy`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct CopyStats {
+    pub files: usize,
+    pub unique_bytes: u64,
+}
+
+/// Summary returned by `HelperCommand::NocowSwap`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SwapResult {
+    pub old_path: PathBuf,
+    pub exdev_fallback: bool,
+}
+
+struct DirMeta {
+    dst: PathBuf,
+    uid: u32,
+    gid: u32,
+    mode: Mode,
+    atime: Timespec,
+    mtime: Timespec,
+    xattrs: Vec<(String, Vec<u8>)>,
+}
+
+/// Copies `live` into a new `0o700` `+C` sibling `stage` without reflinks,
+/// verifies `+C`, counts, and sizes, and syncs everything. Cleans up `stage`
+/// on any error (guaranteed pre-swap).
+pub(crate) fn copy_target(
+    bind_source: &Path,
+    live: &Path,
+    stage: &Path,
+    progress: &mut impl Write,
+) -> Result<CopyStats> {
+    let (live_fd, root_dev) = validate_live(bind_source, live, true)?;
+    ensure!(
+        !stage.try_exists()?,
+        "staging folder {} already exists",
+        stage.display()
+    );
+    private_dir(stage)?;
+    let outcome = copy_and_verify(live, live_fd.as_fd(), root_dev, stage, progress);
+    outcome.map_err(|err| match remove(stage) {
+        Ok(()) => err,
+        Err(cleanup) => err.context(format!(
+            "could not clean up staging folder {}: {cleanup:#}",
+            stage.display()
+        )),
+    })
+}
+
+/// Atomically exchanges verified `stage` with `live` via `RENAME_EXCHANGE`,
+/// then moves the old directory into `old_slot` (or a `0o700` sibling wrapper
+/// on `EXDEV`).
+pub(crate) fn swap_target(
+    bind_source: &Path,
+    live: &Path,
+    stage: &Path,
+    old_slot: &Path,
+    time: &str,
+) -> Result<SwapResult> {
+    let _ = validate_live(bind_source, live, false)?;
+    ensure!(
+        directory(stage)?,
+        "staging folder {} is missing",
+        stage.display()
+    );
+    ensure!(
+        !old_slot.try_exists()?,
+        "old-copy slot {} already exists",
+        old_slot.display()
+    );
+    let old_root = parent_dir(old_slot);
+    ensure_private_old_root(old_root)?;
+
+    at::renameat_with(CWD, stage, CWD, live, RenameFlags::EXCHANGE)
+        .with_context(|| format!("exchange {} with {}", live.display(), stage.display()))?;
+    sync_dir(parent_dir(live))?;
+
+    move_old_copy(live, stage, old_slot, old_root, time)
+}
+
+fn validate_live(bind_source: &Path, live: &Path, check_leftovers: bool) -> Result<(OwnedFd, u64)> {
+    let live_fd = open_live_dir(bind_source, live)?;
+    ensure!(
+        is_btrfs_fd(live_fd.as_fd(), live)?,
+        "{} is no longer on btrfs",
+        live.display()
+    );
+    let stat = fstat(&live_fd).context("stat live target")?;
+    let parent = parent_dir(live);
+    let parent_meta = fs::symlink_metadata(parent)?;
+    let live_meta = fs::symlink_metadata(live)?;
+    ensure!(
+        stat.st_dev == parent_meta.dev() && !is_subvolume_root(&live_meta, live_fd.as_fd(), live)?,
+        "{} is a mount point or btrfs subvolume root",
+        live.display()
+    );
+    if check_leftovers {
+        check_pre_copy_invariants(live_fd.as_fd(), parent, live, stat.st_dev)?;
+    }
+    Ok((live_fd, stat.st_dev))
+}
+
+fn open_live_dir(bind_source: &Path, live: &Path) -> Result<OwnedFd> {
+    match deepest_existing_ancestor(bind_source, live)? {
+        Ancestor::Exists(fd) => Ok(fd),
+        Ancestor::Missing { .. } => bail!("{} is missing", live.display()),
+        Ancestor::Symlink(path) => bail!("{} is a symbolic link", path.display()),
+        Ancestor::NotDir(path) => bail!("{} is not a directory", path.display()),
+        Ancestor::Unreadable { path, err } => {
+            Err(err).with_context(|| format!("open {}", path.display()))
+        }
+    }
+}
+
+fn check_pre_copy_invariants(
+    live_fd: BorrowedFd<'_>,
+    parent: &Path,
+    live: &Path,
+    root_dev: u64,
+) -> Result<()> {
+    let stages = find_leftover_stages(parent, live)?;
+    ensure!(
+        stages.is_empty(),
+        "leftover staging folder {} exists next to {}",
+        stages[0],
+        live.display()
+    );
+    let (nested_mount, nested_subvol) = detect_nested_boundaries(live_fd, live, root_dev)?;
+    ensure!(
+        !nested_mount && !nested_subvol,
+        "{} contains a nested mount point or btrfs subvolume",
+        live.display()
+    );
+    let scan = scan_cow_tree(live_fd, None)?;
+    ensure!(
+        scan.immutable_or_append == 0,
+        "{} contains {} immutable or append-only entries (+i/+a)",
+        live.display(),
+        scan.immutable_or_append
+    );
+    Ok(())
+}
+
+fn copy_and_verify(
+    live: &Path,
+    live_fd: BorrowedFd<'_>,
+    root_dev: u64,
+    stage: &Path,
+    progress: &mut impl Write,
+) -> Result<CopyStats> {
+    clear_inherited_acl(stage)?;
+    let stage_fd = at::openat(CWD, stage, SUBDIR_FLAGS, Mode::empty())
+        .with_context(|| format!("open staging folder {}", stage.display()))?;
+    set_nocow(stage_fd.as_fd())
+        .with_context(|| format!("set +C on staging folder {}", stage.display()))?;
+
+    let root_meta = capture_dir_meta(live, stage)?;
+    let mut copier = Copier {
+        root_dev,
+        inodes: HashMap::new(),
+        dirs: vec![root_meta],
+        files: 0,
+        unique_bytes: 0,
+        copied_bytes: 0,
+        reported_bytes: 0,
+        progress,
+    };
+    copier.copy_dir(live_fd, live, stage_fd.as_fd(), stage)?;
+    copier.flush_progress();
+    apply_dirs_bottom_up(copier.dirs)?;
+
+    let verified = scan_cow_tree(stage_fd.as_fd(), None)
+        .with_context(|| format!("verify {}", stage.display()))?;
+    ensure!(
+        verified.dirs_missing_nocow == 0 && verified.cow_files == 0 && verified.unreadable == 0,
+        "verification failed on {}: {} dirs missing +C, {} CoW files, {} unreadable",
+        stage.display(),
+        verified.dirs_missing_nocow,
+        verified.cow_files,
+        verified.unreadable
+    );
+    ensure!(
+        verified.total_files == copier.files && verified.total_bytes == copier.unique_bytes,
+        "verification mismatch on {}: expected {} files ({} bytes), found {} files ({} bytes)",
+        stage.display(),
+        copier.files,
+        copier.unique_bytes,
+        verified.total_files,
+        verified.total_bytes
+    );
+    sync_dir(stage)?;
+    sync_dir(parent_dir(stage))?;
+    Ok(CopyStats {
+        files: copier.files,
+        unique_bytes: copier.unique_bytes,
+    })
+}
+
+struct Copier<'a, W: Write> {
+    root_dev: u64,
+    inodes: HashMap<(u64, u64), PathBuf>,
+    dirs: Vec<DirMeta>,
+    files: usize,
+    unique_bytes: u64,
+    copied_bytes: u64,
+    reported_bytes: u64,
+    progress: &'a mut W,
+}
+
+impl<W: Write> Copier<'_, W> {
+    fn copy_dir(
+        &mut self,
+        src_fd: BorrowedFd<'_>,
+        src_path: &Path,
+        dst_fd: BorrowedFd<'_>,
+        dst_path: &Path,
+    ) -> Result<()> {
+        for name in read_entry_names(src_fd)? {
+            let child_src = src_path.join(&name);
+            let child_dst = dst_path.join(&name);
+            let stat = at::statat(src_fd, &name, AtFlags::SYMLINK_NOFOLLOW)
+                .with_context(|| format!("stat {}", child_src.display()))?;
+            ensure!(
+                stat.st_dev == self.root_dev,
+                "{} crosses a mount point or subvolume boundary",
+                child_src.display()
+            );
+            match FileType::from_raw_mode(stat.st_mode) {
+                FileType::RegularFile => {
+                    self.copy_file(src_fd, dst_fd, &name, &child_src, &child_dst, stat)?;
+                }
+                FileType::Directory => {
+                    self.copy_subdir(src_fd, dst_fd, &name, &child_src, &child_dst)?;
+                }
+                FileType::Symlink => copy_symlink(&child_src, &child_dst)?,
+                _ => bail!(
+                    "unsupported special file {} cannot be migrated",
+                    child_src.display()
+                ),
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_subdir(
+        &mut self,
+        src_fd: BorrowedFd<'_>,
+        dst_fd: BorrowedFd<'_>,
+        name: &Path,
+        child_src: &Path,
+        child_dst: &Path,
+    ) -> Result<()> {
+        let child_src_fd = at::openat(src_fd, name, SUBDIR_FLAGS, Mode::empty())
+            .with_context(|| format!("open {}", child_src.display()))?;
+        let child_stat = fstat(&child_src_fd)?;
+        let child_meta = fs::symlink_metadata(child_src)?;
+        ensure!(
+            child_stat.st_dev == self.root_dev
+                && !is_subvolume_root(&child_meta, child_src_fd.as_fd(), child_src)?,
+            "{} is a nested mount point or btrfs subvolume",
+            child_src.display()
+        );
+        at::mkdirat(dst_fd, name, Mode::RWXU)
+            .with_context(|| format!("create {}", child_dst.display()))?;
+        let child_dst_fd = at::openat(dst_fd, name, SUBDIR_FLAGS, Mode::empty())
+            .with_context(|| format!("open {}", child_dst.display()))?;
+        note_created_in_dir(dst_fd, child_dst_fd.as_fd())?;
+        set_nocow(child_dst_fd.as_fd())
+            .with_context(|| format!("set +C on {}", child_dst.display()))?;
+        self.dirs.push(capture_dir_meta(child_src, child_dst)?);
+        self.copy_dir(
+            child_src_fd.as_fd(),
+            child_src,
+            child_dst_fd.as_fd(),
+            child_dst,
+        )
+    }
+
+    fn copy_file(
+        &mut self,
+        src_dir: BorrowedFd<'_>,
+        dst_dir: BorrowedFd<'_>,
+        name: &Path,
+        src_path: &Path,
+        dst_path: &Path,
+        stat: at::Stat,
+    ) -> Result<()> {
+        let key = (stat.st_dev, stat.st_ino);
+        if let Some(existing) = self.inodes.get(&key) {
+            fs::hard_link(existing, dst_path).with_context(|| {
+                format!("link {} -> {}", dst_path.display(), existing.display())
+            })?;
+            self.files += 1;
+            return Ok(());
+        }
+        let src_fd = at::openat(src_dir, name, SRC_FILE_FLAGS, Mode::empty())
+            .with_context(|| format!("open {}", src_path.display()))?;
+        let src_stat = fstat(&src_fd)?;
+        let expected_len = u64::try_from(src_stat.st_size).unwrap_or(0);
+        let dst_fd = at::openat(dst_dir, name, DST_FILE_FLAGS, Mode::RUSR | Mode::WUSR)
+            .with_context(|| format!("create {}", dst_path.display()))?;
+        note_created_in_dir(dst_dir, dst_fd.as_fd())?;
+
+        let src_file = File::from(src_fd);
+        let dst_file = File::from(dst_fd);
+        let base_bytes = self.copied_bytes;
+        let written = copy_blocks(src_file, &dst_file, |_, chunk_total| {
+            self.copied_bytes = base_bytes.saturating_add(chunk_total);
+            if self.copied_bytes.saturating_sub(self.reported_bytes) >= PROGRESS_STRIDE {
+                self.flush_progress();
+            }
+        })
+        .with_context(|| format!("copy {} to {}", src_path.display(), dst_path.display()))?;
+        ensure!(
+            written == expected_len,
+            "file {} changed size while copying ({expected_len} -> {written} bytes)",
+            src_path.display()
+        );
+        dst_file
+            .sync_all()
+            .with_context(|| format!("sync {}", dst_path.display()))?;
+        drop(dst_file);
+
+        let xattrs = read_filtered_xattrs(src_path)?;
+        apply_entry_meta(
+            dst_path,
+            false,
+            src_stat.st_uid,
+            src_stat.st_gid,
+            Mode::from_raw_mode(src_stat.st_mode),
+            timespec_of(
+                src_stat.st_atime,
+                i64::try_from(src_stat.st_atime_nsec).unwrap_or(0),
+            ),
+            timespec_of(
+                src_stat.st_mtime,
+                i64::try_from(src_stat.st_mtime_nsec).unwrap_or(0),
+            ),
+            &xattrs,
+        )?;
+        self.inodes.insert(key, dst_path.to_path_buf());
+        self.files += 1;
+        self.unique_bytes = self.unique_bytes.saturating_add(written);
+        Ok(())
+    }
+
+    fn flush_progress(&mut self) {
+        self.reported_bytes = self.copied_bytes;
+        let _ = writeln!(self.progress, "{}", self.copied_bytes);
+        let _ = self.progress.flush();
+    }
+}
+
+fn copy_symlink(src: &Path, dst: &Path) -> Result<()> {
+    let target = fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
+    symlink(&target, dst).with_context(|| format!("create link {}", dst.display()))?;
+    let meta = fs::symlink_metadata(src)?;
+    let xattrs = read_filtered_xattrs(src)?;
+    apply_entry_meta(
+        dst,
+        true,
+        meta.uid(),
+        meta.gid(),
+        Mode::from_raw_mode(meta.mode()),
+        timespec_of(meta.atime(), meta.atime_nsec()),
+        timespec_of(meta.mtime(), meta.mtime_nsec()),
+        &xattrs,
+    )
+}
+
+fn capture_dir_meta(src: &Path, dst: &Path) -> Result<DirMeta> {
+    let meta = fs::symlink_metadata(src).with_context(|| format!("inspect {}", src.display()))?;
+    let xattrs = read_filtered_xattrs(src)?;
+    Ok(DirMeta {
+        dst: dst.to_path_buf(),
+        uid: meta.uid(),
+        gid: meta.gid(),
+        mode: Mode::from_raw_mode(meta.mode()),
+        atime: timespec_of(meta.atime(), meta.atime_nsec()),
+        mtime: timespec_of(meta.mtime(), meta.mtime_nsec()),
+        xattrs,
+    })
+}
+
+fn apply_dirs_bottom_up(mut dirs: Vec<DirMeta>) -> Result<()> {
+    dirs.sort_by_key(|dir| std::cmp::Reverse(dir.dst.components().count()));
+    for dir in dirs {
+        apply_entry_meta(
+            &dir.dst,
+            false,
+            dir.uid,
+            dir.gid,
+            dir.mode,
+            dir.atime,
+            dir.mtime,
+            &dir.xattrs,
+        )?;
+        sync_dir(&dir.dst)?;
+    }
+    Ok(())
+}
+
+/// Reads extended attributes of `path`, keeping POSIX ACLs and file
+/// capabilities while skipping other `security.*` attributes and `btrfs.*`
+/// attributes (setting `btrfs.compression` on `+C` inodes fails with `EINVAL`).
+fn read_filtered_xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+    let raw = list_xattr_names(path)?;
+    let mut out = Vec::new();
+    for name_bytes in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
+        let name = std::str::from_utf8(name_bytes).context("invalid xattr name")?;
+        if !keep_xattr(name) {
+            continue;
+        }
+        if let Some(value) = read_xattr_value(path, name)? {
+            out.push((name.to_owned(), value));
+        }
+    }
+    Ok(out)
+}
+
+fn keep_xattr(name: &str) -> bool {
+    let allowed_security = !name.starts_with("security.") || name == "security.capability";
+    allowed_security && !name.starts_with("btrfs.")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_entry_meta(
+    path: &Path,
+    is_symlink: bool,
+    uid: u32,
+    gid: u32,
+    mode: Mode,
+    atime: Timespec,
+    mtime: Timespec,
+    xattrs: &[(String, Vec<u8>)],
+) -> Result<()> {
+    let flags = AtFlags::SYMLINK_NOFOLLOW;
+    let cur = fs::symlink_metadata(path)?;
+    if (uid, gid) != (cur.uid(), cur.gid()) {
+        at::chownat(
+            CWD,
+            path,
+            Some(Uid::from_raw(uid)),
+            Some(Gid::from_raw(gid)),
+            flags,
+        )
+        .with_context(|| format!("set owner of {}", path.display()))?;
+    }
+    if !is_symlink {
+        at::chmodat(CWD, path, mode, AtFlags::empty())
+            .with_context(|| format!("set mode of {}", path.display()))?;
+    }
+    for (name, value) in xattrs {
+        match at::lsetxattr(path, name, value, XattrFlags::empty()) {
+            Ok(()) => {}
+            Err(Errno::NOTSUP | Errno::PERM) if is_symlink => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("set xattr {name} on {}", path.display()));
+            }
+        }
+    }
+    at::utimensat(
+        CWD,
+        path,
+        &Timestamps {
+            last_access: atime,
+            last_modification: mtime,
+        },
+        flags,
+    )
+    .with_context(|| format!("set timestamps of {}", path.display()))?;
+    Ok(())
+}
+
+const fn timespec_of(sec: i64, nsec: i64) -> Timespec {
+    Timespec {
+        tv_sec: sec,
+        tv_nsec: nsec,
+    }
+}
+
+fn ensure_private_old_root(old_root: &Path) -> Result<()> {
+    match fs::symlink_metadata(old_root) {
+        Ok(meta) => {
+            ensure!(
+                meta.is_dir(),
+                "old-copy folder {} must be a real directory",
+                old_root.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            private_dir(old_root)?;
+            clear_inherited_acl(old_root)
+        }
+        Err(err) => Err(err).with_context(|| format!("inspect {}", old_root.display())),
+    }
+}
+
+fn move_old_copy(
+    live: &Path,
+    stage: &Path,
+    old_slot: &Path,
+    old_root: &Path,
+    time: &str,
+) -> Result<SwapResult> {
+    match at::renameat_with(CWD, stage, CWD, old_slot, RenameFlags::NOREPLACE) {
+        Ok(()) => {
+            sync_dir(parent_dir(live))?;
+            sync_dir(old_root)?;
+            Ok(SwapResult {
+                old_path: old_slot.to_path_buf(),
+                exdev_fallback: false,
+            })
+        }
+        Err(Errno::XDEV) => {
+            let wrapper = hidden_sibling(live, &format!(".nocow-old-{time}"))?;
+            private_dir(&wrapper)?;
+            clear_inherited_acl(&wrapper)?;
+            let inner = wrapper.join("data");
+            at::renameat_with(CWD, stage, CWD, &inner, RenameFlags::NOREPLACE).with_context(
+                || {
+                    format!(
+                        "new nodatacow data is live at {}, but moving old data from {} failed",
+                        live.display(),
+                        stage.display()
+                    )
+                },
+            )?;
+            sync_dir(parent_dir(live))?;
+            sync_dir(&wrapper)?;
+            Ok(SwapResult {
+                old_path: wrapper,
+                exdev_fallback: true,
+            })
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "new nodatacow data is live at {}, but moving old data from {} to {} failed",
+                live.display(),
+                stage.display(),
+                old_slot.display()
+            )
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keep_xattr_allows_user_acls_and_capabilities_but_drops_btrfs_and_other_security() {
+        assert!(keep_xattr("user.note"));
+        assert!(keep_xattr("system.posix_acl_access"));
+        assert!(keep_xattr("system.posix_acl_default"));
+        assert!(keep_xattr("security.capability"));
+        assert!(!keep_xattr("security.selinux"));
+        assert!(!keep_xattr("btrfs.compression"));
+        assert!(!keep_xattr("btrfs.other"));
+    }
+}

@@ -7667,3 +7667,252 @@ fn zero_local_retention_refuses_config_named_backup_last_run() {
         assert_eq!(fs::read_to_string(&cfg).unwrap(), contents);
     }
 }
+
+fn btrfs_state_inodes(state: &Path, kind: &str) -> Vec<String> {
+    let prefix = format!("{kind} ");
+    fs::read_to_string(state)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .collect()
+}
+
+fn inode_tag(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(path).unwrap();
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+#[test]
+fn restore_marks_declared_nocow_directories_on_btrfs_after_config_restore() {
+    let fx = Fixture::new();
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/Library/Databases"},
+                    "volumes": [{
+                        "type": "bind",
+                        "source": fx.path("data/plex/config"),
+                        "target": "/config"
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    );
+    fx.write(
+        "data/plex/config/Library/Databases/library.db",
+        "sqlite-bytes",
+    );
+    fx.write("data/plex/config/Preferences.xml", "<prefs/>");
+    fx.create().assert().success();
+
+    // Wipe host config, stack, and app data to simulate a full restore onto a
+    // brand-new btrfs host.
+    fs::remove_dir_all(fx.path("data/plex")).unwrap();
+    fs::remove_dir_all(fx.path("stack")).unwrap();
+    fs::remove_file(fx.path("config/config.toml")).unwrap();
+    fs::remove_file(fx.path("config/env.toml")).unwrap();
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", fx.path("data").display())).unwrap();
+
+    fx.holo()
+        .args(["restore", "latest"])
+        .env("HOLO_BACKUP_DIR", fx.path("backups"))
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .assert()
+        .success();
+
+    let nocow = btrfs_state_inodes(&state, "nocow");
+    let db_dir = fx.path("data/plex/config/Library/Databases");
+    let db_file = db_dir.join("library.db");
+    let parent_dir = fx.path("data/plex/config/Library");
+    assert!(
+        nocow.contains(&inode_tag(&db_dir)),
+        "db dir missing +C: {nocow:?}"
+    );
+    assert!(
+        nocow.contains(&inode_tag(&db_file)),
+        "db file missing +C: {nocow:?}"
+    );
+    assert!(
+        !nocow.contains(&inode_tag(&parent_dir)),
+        "parent dir must not receive +C: {nocow:?}"
+    );
+    assert_eq!(fs::read_to_string(&db_file).unwrap(), "sqlite-bytes");
+}
+
+#[test]
+fn restore_handles_missing_and_symlink_nocow_paths_and_notes_nocow_old_leftovers() {
+    let fx = Fixture::new();
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    fx.write(
+        "stack/resolved.json",
+        &serde_json::json!({
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/Missing\n/config/Linked"},
+                    "volumes": [{
+                        "type": "bind",
+                        "source": fx.path("data/plex/config"),
+                        "target": "/config"
+                    }]
+                }
+            }
+        })
+        .to_string(),
+    );
+    fs::create_dir_all(fx.path("data/plex/config")).unwrap();
+    std::os::unix::fs::symlink("/elsewhere", fx.path("data/plex/config/Linked")).unwrap();
+    fx.create().assert().success();
+
+    fs::remove_dir_all(fx.path("data/plex")).unwrap();
+    fs::create_dir_all(fx.path("data/.plex.nocow-old-20261201T030000Z")).unwrap();
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", fx.path("data").display())).unwrap();
+
+    fx.holo()
+        .args(["restore", "latest", "plex", "--dry-run"])
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(".plex.nocow-old-20261201T030000Z"))
+        .stderr(predicate::str::contains("old Copy-on-Write data"));
+
+    fx.holo()
+        .args(["restore", "latest", "plex"])
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .assert()
+        .success();
+
+    assert!(!fx.path("data/plex/config/Missing").exists());
+    assert!(
+        fs::symlink_metadata(fx.path("data/plex/config/Linked"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+}
+
+fn assert_migrated_tree(
+    btrfs_state: &Path,
+    live: &Path,
+    external: &Path,
+    old_root: &Path,
+    old_slot: &Path,
+    staging: &Path,
+) {
+    let nocow = btrfs_state_inodes(btrfs_state, "nocow");
+    for path in [
+        live.to_path_buf(),
+        live.join("library.db"),
+        live.join("sub"),
+    ] {
+        assert!(
+            nocow.contains(&inode_tag(&path)),
+            "missing +C: {}",
+            path.display()
+        );
+    }
+    // In-target hardlink preserved; external hardlink decoupled.
+    assert_eq!(
+        inode_tag(&live.join("library.db")),
+        inode_tag(&live.join("library.hard"))
+    );
+    assert_ne!(inode_tag(&live.join("external.hard")), inode_tag(external));
+    assert!(
+        fs::symlink_metadata(live.join("current.db"))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    // Private 0700 old-copy root holds the original copy.
+    assert_eq!(
+        fs::symlink_metadata(old_root).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert!(old_slot.join("library.db").is_file());
+    assert!(!staging.exists());
+}
+
+#[test]
+fn helper_nocow_scan_copy_and_swap_preserve_hardlinks_symlinks_and_private_old_root() {
+    let fx = Fixture::new();
+    let bind = fx.path("data/plex/config");
+    let live = bind.join("Databases");
+    fs::create_dir_all(live.join("sub")).unwrap();
+    let db = live.join("library.db");
+    let external = fx.path("data/plex/outside.db");
+    fs::write(&db, "1234567890").unwrap();
+    fs::hard_link(&db, live.join("library.hard")).unwrap();
+    fs::write(&external, "outside").unwrap();
+    fs::hard_link(&external, live.join("external.hard")).unwrap();
+    std::os::unix::fs::symlink("library.db", live.join("current.db")).unwrap();
+
+    let btrfs_state = fx.path("btrfs-state");
+    fs::write(
+        &btrfs_state,
+        format!("root {}\n", fx.path("data").display()),
+    )
+    .unwrap();
+
+    let scan = fx
+        .holo()
+        .args(["__helper", "nocow-scan"])
+        .args([&bind, &live])
+        .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
+        .output()
+        .unwrap();
+    assert!(
+        scan.status.success(),
+        "{}",
+        String::from_utf8_lossy(&scan.stderr)
+    );
+    let scan_stderr = String::from_utf8_lossy(&scan.stderr);
+    let json_line = scan_stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("holo-helper-result "))
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_str(json_line).unwrap();
+    assert_eq!(
+        (
+            report["on_btrfs"].as_bool(),
+            report["cow_files"].as_u64(),
+            report["total_bytes"].as_u64()
+        ),
+        (Some(true), Some(3), Some(17))
+    );
+
+    let staging = bind.join(".Databases.nocow-stage-20261201T030000Z");
+    let old_root = fx.path("data/.plex.nocow-old-20261201T030000Z");
+    let old_slot = old_root.join("0-Databases");
+
+    fx.holo()
+        .args(["__helper", "nocow-copy"])
+        .args([&bind, &live, &staging])
+        .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
+        .assert()
+        .success();
+
+    fx.holo()
+        .args(["__helper", "nocow-swap"])
+        .args([&bind, &live, &staging, &old_slot])
+        .arg("20261201T030000Z")
+        .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
+        .assert()
+        .success();
+
+    assert_migrated_tree(
+        &btrfs_state,
+        &live,
+        &external,
+        &old_root,
+        &old_slot,
+        &staging,
+    );
+}
