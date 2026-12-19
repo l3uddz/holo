@@ -6771,6 +6771,58 @@ mod notifications {
             && !end.ends_with('…');
         assert!(fitted, "{end}");
     }
+
+    #[test]
+    fn scheduled_backup_with_zero_local_retention_reports_local_copy_removed_after_upload() {
+        let fx = Fixture::with_rclone();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.remote_create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .success();
+        let end = backup_result(&server.received(2), "finished", "0");
+        assert!(
+            end.contains(
+                "\n<b>Remote</b> uploaded\n<b>Cleanup</b> removed local copy after upload\n"
+            ),
+            "{end}"
+        );
+
+        let fx = Fixture::with_rclone();
+        credentials(&fx);
+        fx.create()
+            .env("HOLO_HOSTNAME", "server1")
+            .assert()
+            .success();
+        fx.move_latest_run(FIRST_RUN);
+        let server = Server::accepting();
+        scheduled(&mut fx.remote_create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+            .assert()
+            .success();
+        let end = backup_result(&server.received(2), "finished", "0");
+        assert!(
+            end.contains(
+                "\n<b>Remote</b> uploaded\n<b>Cleanup</b> removed local copy and 1 older local run\n"
+            ),
+            "{end}"
+        );
+
+        let fx = Fixture::new();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .code(1);
+        let requests = server.received(1);
+        assert_eq!(
+            requests[0].assert_message("Backup failed on server1", "1"),
+            "planning failed"
+        );
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {

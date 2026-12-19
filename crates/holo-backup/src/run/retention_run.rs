@@ -116,7 +116,7 @@ pub(crate) fn delete_local_runs(
         match manifest::remove_run_dir(&base.join(name)) {
             Ok(()) => {
                 if let Some(summary) = summary.as_deref_mut() {
-                    summary.removed_local += 1;
+                    summary.record_local_removal(name);
                 }
                 note!("removed run {name}");
             }
