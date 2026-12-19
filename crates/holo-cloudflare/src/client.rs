@@ -21,7 +21,6 @@ const API: &str = "https://api.cloudflare.com";
 const PREFIX: &str = "/client/v4";
 
 /// Points a debug build, as the tests run it, at a local server.
-#[cfg(debug_assertions)]
 const API_VAR: &str = "HOLO_CLOUDFLARE_API";
 
 /// The largest answer holo reads.
@@ -109,16 +108,21 @@ impl Client {
     pub fn new(config: &Config) -> Result<Self> {
         let env = |name: &str| std::env::var(name).ok();
         let token = token(env, config)?;
-        let origin = api_origin(env)?;
-        Self::build(&origin, token)
+        let (origin, is_test) = holo_http::api_origin(API, API_VAR, env)?;
+        Self::build_with(&origin, is_test, token)
     }
 
+    #[cfg(test)]
     pub(crate) fn build(origin: &str, token: Secret) -> Result<Self> {
+        Self::build_with(origin, origin != API, token)
+    }
+
+    fn build_with(origin: &str, is_test: bool, token: Secret) -> Result<Self> {
         let uri: Uri = origin.parse().map_err(|_| anyhow!("invalid API address"))?;
         let api = Origin::of(&uri).context("invalid API address")?;
         Ok(Self {
             // Only the test API of a debug build differs from Cloudflare's.
-            agent: agent(origin != API)?,
+            agent: agent(is_test)?,
             base: format!("{origin}{PREFIX}"),
             api,
             token,
@@ -355,20 +359,9 @@ fn all_items(items: usize, total: Option<u64>) -> Result<()> {
 }
 
 /// The API origin: always Cloudflare's in a release build.
-#[cfg_attr(
-    not(debug_assertions),
-    expect(
-        unused_variables,
-        clippy::unnecessary_wraps,
-        reason = "only debug builds read the variable"
-    )
-)]
+#[cfg(test)]
 fn api_origin(env: impl Fn(&str) -> Option<String>) -> Result<String> {
-    #[cfg(debug_assertions)]
-    if let Some(value) = env(API_VAR).filter(|value| !value.is_empty()) {
-        return holo_http::test_origin(API_VAR, &value);
-    }
-    Ok(API.to_owned())
+    Ok(holo_http::api_origin(API, API_VAR, env)?.0)
 }
 
 #[cfg(test)]

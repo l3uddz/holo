@@ -11,7 +11,7 @@ use holo_agent::guidance::{self, GuidanceReport, GuidanceStatus};
 use holo_config::{BackupLock, Config};
 use holo_docker::{TemplateReport, TemplateStatus, update_templates};
 use holo_log::{done, note, step};
-use holo_release::{Client, RateLimited, Release, SUMS_LIMIT, Version};
+use holo_release::{Client, RateLimited, Release, Version};
 use tracing::{debug, error, warn};
 
 use crate::install::{self, EXECUTABLE, Exe, FileId};
@@ -327,11 +327,8 @@ pub(crate) fn fetch(
     release: &Release,
     binary: &str,
 ) -> Result<Vec<u8>> {
-    let assets = holo_release::assets(release, &release::archive_name(binary))?;
-    let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    let expected = holo_release::expected_sum(&sums, &assets.archive.name)?;
-    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
-    holo_release::verify_sum(&expected, &assets.archive.name, &archive)?;
+    let archive =
+        client.download_verified(repo, release, &release::archive_name(binary), ARCHIVE_LIMIT)?;
     release::extract(&archive, binary)
 }
 

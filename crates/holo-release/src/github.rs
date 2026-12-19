@@ -22,7 +22,6 @@ use crate::release::{Asset, Release};
 const API: &str = "https://api.github.com";
 
 /// Points a debug build, as the tests run it, at a local server.
-#[cfg(debug_assertions)]
 const API_VAR: &str = "HOLO_GITHUB_API";
 
 /// The REST API version holo was written against.
@@ -98,7 +97,7 @@ impl Client {
     ///
     /// Returns an error if the API address or the HTTP client is invalid.
     pub fn new(config: &Config, version: &str) -> Result<Self> {
-        let base = api_base(|name| std::env::var(name).ok())?;
+        let (base, is_test) = holo_http::api_origin(API, API_VAR, |name| std::env::var(name).ok())?;
         let api = Origin::of(&parse(&base)?).context("invalid API address")?;
         let token = token(|name| std::env::var(name).ok(), config);
         debug!(
@@ -111,7 +110,7 @@ impl Client {
         );
         Ok(Self {
             // Only the test API of a debug build differs from GitHub's.
-            agent: agent(base != API)?,
+            agent: agent(is_test)?,
             base,
             api,
             token,
@@ -142,6 +141,28 @@ impl Client {
         debug!("downloading `{}` from {repo}", asset.name);
         let what = format!("`{}`", asset.name);
         self.get(&asset.url, Accept::Binary, limit, repo, &what)
+    }
+
+    /// Downloads `SHA256SUMS`, verifies that it has an entry for `asset_name`,
+    /// downloads the archive within `archive_limit`, and checks its SHA-256.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either asset is missing, a download fails, or the
+    /// checksum does not match.
+    pub fn download_verified(
+        &self,
+        repo: &str,
+        release: &Release,
+        asset_name: &str,
+        archive_limit: u64,
+    ) -> Result<Vec<u8>> {
+        let assets = crate::release::assets(release, asset_name)?;
+        let sums = self.download(repo, assets.sums, crate::release::SUMS_LIMIT)?;
+        let expected = crate::release::expected_sum(&sums, &assets.archive.name)?;
+        let archive = self.download(repo, assets.archive, archive_limit)?;
+        crate::release::verify_sum(&expected, &assets.archive.name, &archive)?;
+        Ok(archive)
     }
 
     fn get(
@@ -276,26 +297,9 @@ fn token(env: impl Fn(&str) -> Option<String>, config: &Config) -> Option<Secret
 }
 
 /// The API address: always GitHub's in a release build.
-#[cfg_attr(
-    not(debug_assertions),
-    expect(
-        unused_variables,
-        clippy::unnecessary_wraps,
-        reason = "only debug builds read the variable"
-    )
-)]
+#[cfg(test)]
 fn api_base(env: impl Fn(&str) -> Option<String>) -> Result<String> {
-    #[cfg(debug_assertions)]
-    if let Some(value) = env(API_VAR).filter(|value| !value.is_empty()) {
-        return test_api(&value);
-    }
-    Ok(API.to_owned())
-}
-
-/// A test API address: `http://` on a loopback host, with no path.
-#[cfg(debug_assertions)]
-fn test_api(value: &str) -> Result<String> {
-    holo_http::test_origin(API_VAR, value)
+    Ok(holo_http::api_origin(API, API_VAR, env)?.0)
 }
 
 fn parse(url: &str) -> Result<Uri> {
@@ -549,14 +553,9 @@ mod tests {
     #[cfg(debug_assertions)]
     #[test]
     fn accepts_only_loopback_test_addresses() {
-        assert_eq!(
-            test_api("http://127.0.0.1:9/").unwrap(),
-            "http://127.0.0.1:9"
-        );
-        assert_eq!(
-            test_api("http://localhost:9").unwrap(),
-            "http://localhost:9"
-        );
+        let with = |value: &str| api_base(|_| Some(value.to_owned()));
+        assert_eq!(with("http://127.0.0.1:9/").unwrap(), "http://127.0.0.1:9");
+        assert_eq!(with("http://localhost:9").unwrap(), "http://localhost:9");
         for value in [
             "http://192.0.2.1",
             "https://example.com",
@@ -564,10 +563,10 @@ mod tests {
             "http://127.0.0.1:9/api",
             "nonsense",
         ] {
-            assert!(test_api(value).is_err(), "{value}");
+            assert!(with(value).is_err(), "{value}");
         }
         assert_eq!(api_base(|_| None).unwrap(), API);
-        assert_eq!(api_base(|_| Some(String::new())).unwrap(), API);
+        assert_eq!(with("").unwrap(), API);
     }
 
     #[test]

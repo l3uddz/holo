@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use flate2::read::MultiGzDecoder;
 use holo_config::Config;
-use holo_release::{Client, Limited, RateLimited, Release, SUMS_LIMIT, Version};
+use holo_release::{Client, Limited, RateLimited, Release, Version};
 use serde::Serialize;
 use tracing::{error, warn};
 
@@ -225,11 +225,7 @@ fn cached<'a, 'cache, T>(
 }
 
 fn download(client: &Client, repo: &str, release: &Release) -> Result<Templates> {
-    let assets = holo_release::assets(release, ARCHIVE)?;
-    let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    let expected = holo_release::expected_sum(&sums, ARCHIVE)?;
-    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
-    holo_release::verify_sum(&expected, ARCHIVE, &archive)?;
+    let archive = client.download_verified(repo, release, ARCHIVE, ARCHIVE_LIMIT)?;
     read_archive(&archive)
 }
 
