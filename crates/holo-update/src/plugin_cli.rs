@@ -57,11 +57,16 @@ pub(crate) fn add(
     Ok(())
 }
 
-fn check_name(name: &str, builtins: &[String]) -> Result<()> {
+fn check_plugin_name(name: &str) -> Result<()> {
     ensure!(
         plugins::is_plugin_name(name),
         "invalid plugin name `{name}`: use only ASCII letters, digits, `-` and `_`, and don't start with `-`"
     );
+    Ok(())
+}
+
+fn check_name(name: &str, builtins: &[String]) -> Result<()> {
+    check_plugin_name(name)?;
     ensure!(
         !builtins.iter().any(|builtin| builtin == name),
         "`{name}` is a built-in command"
@@ -152,13 +157,19 @@ pub(crate) fn ls(json: bool) -> Result<()> {
 
 /// Removes plugin `name`, installed or broken, in one rename.
 pub(crate) fn rm(config: &Config, name: &str) -> Result<()> {
+    check_plugin_name(name)?;
     let dir = plugins::require_dir()?;
     let _lock = BackupLock::take(config.path())?;
     let target = dir.join(name);
-    let meta = fs::symlink_metadata(&target)
-        .ok()
-        .filter(|_| plugins::is_plugin_name(name))
-        .with_context(|| format!("plugin `{name}` is not installed; see `holo plugin ls`"))?;
+    let meta = match fs::symlink_metadata(&target) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            bail!("plugin `{name}` is not installed; see `holo plugin ls`");
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("failed to inspect {}", target.display()));
+        }
+    };
     if meta.is_dir() {
         let trash = tempfile::Builder::new()
             .prefix(&format!(".{name}.rm-"))
@@ -250,6 +261,16 @@ mod tests {
         check_name("backup", &builtins).unwrap();
         for name in ["docker", "help", "a.b", "-x", ""] {
             assert!(check_name(name, &builtins).is_err(), "{name}");
+        }
+    }
+
+    #[test]
+    fn rm_validates_plugin_name_before_accessing_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = Config::load_from(tmp.path().join("config.toml"), |_| None).unwrap();
+        for name in ["../other", ".hidden", "-x", "a/b", ""] {
+            let err = rm(&config, name).unwrap_err().to_string();
+            assert!(err.contains("invalid plugin name"), "{name}: {err}");
         }
     }
 }

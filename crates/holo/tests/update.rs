@@ -1848,3 +1848,28 @@ fn plugin_ls_outputs_valid_json_when_empty_and_populated() {
     assert_eq!(json[0]["repo"], "owner/holo-hello");
     assert_eq!(json[0]["version"], "1.2.3");
 }
+
+#[test]
+fn plugin_rm_validates_name_and_reports_unreadable_plugins_dir() {
+    let fx = Fixture::new();
+    for bad in ["../other", ".hidden"] {
+        fx.holo()
+            .args(["plugin", "rm", bad])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("invalid plugin name"));
+    }
+
+    fx.plugin("health", "example/holo-health", "1.0.0");
+    let dir = fx.plugins();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let readable = fs::read_dir(&dir).is_ok();
+    let output = fx.holo().args(["plugin", "rm", "health"]).output().unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+    if !readable {
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("failed to inspect"), "{stderr}");
+        assert!(!stderr.contains("is not installed"), "{stderr}");
+    }
+}
