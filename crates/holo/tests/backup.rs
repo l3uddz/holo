@@ -60,6 +60,7 @@ case "$1" in
     if [ "$FAKE_STOP_FAIL" = "$2" ]; then echo 'test stop failure' >&2; exit 1; fi
     ;;
   start)
+    if [ "$FAKE_START_HANG" = "$2" ]; then touch "$FAKE_ROOT/start-hanging"; exec sleep 60; fi
     if [ "$FAKE_TERM_ON_START" = "$2" ]; then kill -TERM "$PPID"; sleep 0.1; fi
     if [ "$FAKE_START_MISSING" = "$2" ]; then
         echo "Error response from daemon: No such container: $2" >&2
@@ -176,6 +177,13 @@ missing_directory() {
 }
 
 block_if_requested() {
+    if [ "${FAKE_RCLONE_STUBBORN-}" = "$operation" ]; then
+        set +e
+        printf '%s\n' "$$" > "$FAKE_ROOT/rclone.pid"
+        trap 'touch "$FAKE_ROOT/rclone-first-sig"' INT TERM
+        touch "$FAKE_ROOT/rclone-ready"
+        while :; do sleep 0.05; done
+    fi
     if [ "${FAKE_RCLONE_BLOCK-}" = "$operation" ]; then
         trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
         sleep 60 &
@@ -7008,4 +7016,112 @@ fn partial_backup_rm_unlinks_manifest_first_so_ls_drops_the_damaged_run() {
     assert!(!stdout.contains(&name), "{stdout}");
 
     fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[test]
+fn inherited_sighup_ignore_is_preserved_during_backup() {
+    let fx = stop_fixture();
+    let create = fx.create();
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", r#"trap '' HUP; exec "$@""#, "sh"])
+        .arg(create.get_program())
+        .args(create.get_args())
+        .env_clear()
+        .envs(create.get_envs().filter_map(|(k, v)| Some((k, v?))))
+        .env("FAKE_HUP_ON_STOP", "aa");
+    let output = cmd.output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(fx.run().extension().is_none());
+}
+
+#[test]
+fn second_signal_escalates_stuck_cleanup_and_keeps_journal_with_hint() {
+    let fx = stop_fixture();
+    let child = fx
+        .create()
+        .env("FAKE_HANG", "1")
+        .env("FAKE_START_HANG", "aa")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    wait_for(&fx.path("ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for(&fx.path("start-hanging"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("backup-stopped"), "{stderr}");
+    assert!(stderr.contains("holo backup create"), "{stderr}");
+    assert!(stderr.contains("holo restore"), "{stderr}");
+    assert!(fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn second_signal_force_kills_stuck_rclone_and_exits_130() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+
+    let child = fx
+        .remote()
+        .args(["backup", "upload"])
+        .env("FAKE_RCLONE_STUBBORN", "copy")
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = child.id().to_string();
+    wait_for(&fx.path("rclone-ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_for(&fx.path("rclone-first-sig"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &pid])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(130));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("stopped at once"), "{stderr}");
+
+    let rclone_pid = fs::read_to_string(fx.path("rclone.pid")).unwrap();
+    let rclone_pid = rclone_pid.trim();
+    for _ in 0..50 {
+        if !Command::new("kill")
+            .args(["-0", rclone_pid])
+            .status()
+            .unwrap()
+            .success()
+        {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    panic!("rclone process {rclone_pid} survived second SIGINT");
 }

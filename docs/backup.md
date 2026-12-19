@@ -651,7 +651,12 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   yourself. Then run the backup or restore again.
 - If holo stops because of an interrupt, it starts the containers that it
   stopped. It reports any other error before it exits. After one signal,
-  a manual command or a scheduled backup exits with 130.
+  a manual command or a scheduled backup exits with 130. Signals that the
+  parent already ignores, such as `SIGHUP` under `nohup`, stay ignored. If a
+  second signal arrives while cleanup or `rclone` is still running, holo
+  force-stops active helpers and `rclone`, keeps `backup-stopped`, prints a
+  hint to rerun `holo backup create` or `holo restore` if stopped containers
+  remain, and exits at once with 130.
   If something kills holo while it has containers stopped, the next backup
   or restore starts them first. A backup does this before it reads
   `backup_dir`. holo notes `recovering containers for <app>`. If Docker

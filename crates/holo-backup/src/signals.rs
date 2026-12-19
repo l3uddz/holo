@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read as _;
+use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,12 +10,17 @@ use std::thread::JoinHandle;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use holo_sys::process::{kill_group, wait_exited_nowait};
+use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
+use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
 use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
 use signal_hook::iterator::{Handle, Signals};
+use signal_hook::low_level;
 use tracing::warn;
 
-use crate::proc;
+use crate::{proc, stops};
+
+const WATCHED: [i32; 3] = [SIGINT, SIGTERM, SIGHUP];
 
 /// A backup or restore command stopped by a signal.
 #[derive(Debug)]
@@ -71,6 +77,7 @@ pub(crate) struct Interrupt {
     state: Arc<State>,
     signals: Handle,
     thread: Option<JoinHandle<()>>,
+    defaults: ConditionalDefaults,
 }
 
 #[derive(Default)]
@@ -83,23 +90,43 @@ struct State {
 
 impl Interrupt {
     pub(crate) fn new(config: &Config) -> Result<Self> {
-        let mut signals =
-            Signals::new([SIGINT, SIGTERM, SIGHUP]).context("watch for interruption")?;
+        let watched = match unignored(&WATCHED) {
+            SignalFilter::Known(signals) => signals,
+            SignalFilter::Unknown => WATCHED.to_vec(),
+        };
+        let mut defaults = ConditionalDefaults::register(&watched, "watch for interruption")?;
+        let mut signals = Signals::new(&watched).context("watch for interruption")?;
+        defaults.suppress();
         let handle = signals.handle();
         let state = Arc::new(State::default());
         let thread_state = Arc::clone(&state);
         let env = config.preference_exports();
+        let journal = stops::journal(config);
         let thread = std::thread::spawn(move || {
-            if let Some(signal) = signals.forever().next() {
+            let mut first_seen = false;
+            let mut cancel_worker: Option<JoinHandle<()>> = None;
+            for signal in signals.forever() {
+                if first_seen {
+                    force_stop(&thread_state, signal, &journal);
+                }
+                first_seen = true;
                 thread_state.cancelled.store(true, Ordering::Release);
                 cancel_rclone(&thread_state, signal);
-                cancel_helpers(&env, &thread_state);
+                let helper_state = Arc::clone(&thread_state);
+                let helper_env = env.clone();
+                cancel_worker = Some(std::thread::spawn(move || {
+                    cancel_helpers(&helper_env, &helper_state);
+                }));
+            }
+            if let Some(worker) = cancel_worker {
+                let _ = worker.join();
             }
         });
         Ok(Self {
             state,
             signals: handle,
             thread: Some(thread),
+            defaults,
         })
     }
 
@@ -195,6 +222,52 @@ fn cancel_rclone(state: &State, signal: i32) {
     }
 }
 
+fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
+    if let Ok(tracked) = state.rclone.lock()
+        && let Some(pid) = *tracked
+    {
+        kill_group(pid, Signal::KILL);
+    }
+    force_kill_helpers(state);
+    stopped_at_once(signal, journal);
+    low_level::exit(130);
+}
+
+fn force_kill_helpers(state: &State) {
+    if let Ok(children) = state.children.lock() {
+        for &pid in children.values() {
+            if let Ok(raw) = i32::try_from(pid)
+                && let Some(pid) = Pid::from_raw(raw)
+            {
+                kill_group(pid, Signal::KILL);
+            }
+        }
+    }
+}
+
+fn stopped_message(signal: i32, has_journal: bool) -> String {
+    let name = low_level::signal_name(signal).unwrap_or("a signal");
+    if has_journal {
+        format!(
+            "interrupted by {name}; stopped at once — stopped containers remain recorded in \
+             backup-stopped; rerun `holo backup create` or `holo restore` to restart them"
+        )
+    } else {
+        format!("interrupted by {name}; stopped at once")
+    }
+}
+
+fn stopped_at_once(signal: i32, journal: &Path) {
+    let line = holo_log::error_line(&stopped_message(signal, journal.exists()));
+    let stderr = std::io::stderr();
+    let mut fds = [PollFd::new(&stderr, PollFlags::OUT)];
+    let ready = poll(&mut fds, Some(&Timespec::default()))
+        .is_ok_and(|count| count > 0 && fds[0].revents().contains(PollFlags::OUT));
+    if ready {
+        let _ = rustix::io::write(&stderr, line.as_bytes());
+    }
+}
+
 fn cancel_helpers(env: &[(String, String)], state: &State) {
     if let Ok(children) = state.children.lock() {
         for (name, &pid) in children.iter() {
@@ -219,6 +292,7 @@ impl Drop for Interrupt {
         {
             warn!("backup signal handler failed");
         }
+        self.defaults.restore();
     }
 }
 
@@ -280,5 +354,31 @@ impl Drop for Ticket<'_> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopped_message_includes_recovery_hint_only_when_journal_exists() {
+        let plain = stopped_message(SIGINT, false);
+        assert!(
+            plain.contains("interrupted by SIGINT; stopped at once"),
+            "{plain}"
+        );
+        assert!(!plain.contains("backup-stopped"), "{plain}");
+
+        let with_journal = stopped_message(SIGTERM, true);
+        assert!(
+            with_journal.contains("interrupted by SIGTERM; stopped at once"),
+            "{with_journal}"
+        );
+        assert!(with_journal.contains("backup-stopped"), "{with_journal}");
+        assert!(
+            with_journal.contains("holo backup create") && with_journal.contains("holo restore"),
+            "{with_journal}"
+        );
     }
 }
