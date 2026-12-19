@@ -304,11 +304,11 @@ impl<'a> Deployment<'a> {
     fn stop(&self, before: &Snapshot, changing: &Cell<bool>) -> Result<()> {
         let generated = self.generate(false)?;
         self.check_project_on_down(before)?;
-        self.note_removed(&generated);
         let records = self.dns_for_down()?;
 
         step!("stopping containers");
         changing.set(true);
+        self.note_removed(&generated);
         // Keep the old files through Compose in case this run is interrupted.
         let down = self.compose(["down", "--remove-orphans"], Overrides::NONE);
         if down.as_ref().is_err_and(anyhow::Error::is::<Interrupted>) {
@@ -316,8 +316,15 @@ impl<'a> Deployment<'a> {
         }
         // Preserve the existing removal on ordinary Compose failures.
         self.interrupt.check()?;
-        let removed = networks::remove(self.stack).and(ingress::remove(self.stack));
-        down.and(removed)?;
+        let removed = combine_removals(networks::remove(self.stack), ingress::remove(self.stack));
+        match (down, removed) {
+            (Ok(()), Ok(())) => {}
+            (Ok(()), Err(err)) | (Err(err), Ok(())) => return Err(err),
+            (Err(err), Err(remove_err)) => {
+                warn!("could not remove generated override files: {remove_err:#}");
+                return Err(err);
+            }
+        }
         if let Some(mut records) = records {
             records.run(Phase::AfterStart)?;
         }
@@ -341,22 +348,18 @@ impl<'a> Deployment<'a> {
     }
 
     /// The generated files as they are now, to put back when a check
-    /// before any change to Docker refuses the stack.
+    /// before any change to Docker refuses the stack or a signal arrives.
+    /// The staged auto file is only ever a leftover of a killed run, so holo
+    /// never puts it back.
     pub(crate) fn generated_files(&self) -> Result<Snapshot> {
-        self.snapshot(self.generated_paths()?)
+        let staged = self.stack.root().join(compose::STAGED_AUTO_FILE);
+        Ok(Snapshot::take(self.generated_paths()?)?.and_missing(staged))
     }
 
     /// Removes a staged auto file that a killed run left, so even a run
     /// that a signal stops before it starts leaves none.
     fn remove_leftover_staging(&self) -> Result<()> {
         files::remove_if_present(&self.stack.root().join(compose::STAGED_AUTO_FILE))
-    }
-
-    /// The files of `paths` as they are now. The staged auto file is only
-    /// ever a leftover of a killed run, so holo never puts it back.
-    fn snapshot(&self, paths: impl IntoIterator<Item = PathBuf>) -> Result<Snapshot> {
-        let staged = self.stack.root().join(compose::STAGED_AUTO_FILE);
-        Ok(Snapshot::take(paths)?.and_missing(staged))
     }
 
     fn generated_paths(&self) -> Result<impl Iterator<Item = PathBuf>> {
@@ -502,9 +505,7 @@ impl<'a> Deployment<'a> {
         if !self.interrupt.active() {
             return self.validate();
         }
-        // A directory at a generated path cannot be replaced. Let the
-        // publication step report that error, as it does without a snapshot.
-        let before = self.snapshot(self.generated_paths()?.filter(|path| !path.is_dir()))?;
+        let before = self.generated_files()?;
         self.keep_files_on_interrupt(&before, &Cell::new(false), || self.validate())
     }
 
@@ -1199,6 +1200,17 @@ impl<'a> Deployment<'a> {
         cmd.interrupt(&self.interrupt)
             .envs(self.docker_env())
             .output(self.stack.root())
+    }
+}
+
+fn combine_removals(networks: Result<bool>, ingress: Result<bool>) -> Result<()> {
+    match (networks, ingress) {
+        (Ok(_), Ok(_)) => Ok(()),
+        (Err(err), Ok(_)) | (Ok(_), Err(err)) => Err(err),
+        (Err(first), Err(second)) => {
+            warn!("could not remove {}: {second:#}", ingress::FILE);
+            Err(first)
+        }
     }
 }
 

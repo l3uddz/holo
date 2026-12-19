@@ -281,6 +281,10 @@ containers, holo creates the missing bind-mount sources inside `data_dir`.
   no more than read and enter.
 - holo never changes a folder that exists. To tighten an older one, run
   `chmod 750 <data_dir>/<name>`.
+- holo skips paths outside `data_dir`, paths with `..`, and any path that
+  already exists, including files, sockets, and symbolic links. If holo
+  cannot inspect a path because a parent folder denies permission, `up`
+  fails with that error.
 
 ### Replaced images
 

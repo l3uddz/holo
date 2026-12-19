@@ -99,6 +99,9 @@ case "$*" in
   *" up -d --remove-orphans")
     [ -e "$HOLO_TEST_DIR/terminate-up" ] && { kill -s TERM "$PPID"; exit 1; }
     true ;;
+  *" down --remove-orphans")
+    [ -e "$HOLO_TEST_DIR/down-fails" ] && exit 1
+    true ;;
   *"config --services"*)
     pwd > "$HOLO_TEST_DIR/listing-directory"
     if [ -e "$HOLO_TEST_DIR/slow-listing" ]; then
@@ -2797,6 +2800,42 @@ fn docker_up_creates_bind_mounts_inside_the_data_dir_only() {
             "\n    exists  {}/a\n✓ bind-mount paths ready: 0 created, 1 existed\n",
             data.display()
         )));
+}
+
+#[test]
+fn docker_up_fails_when_bind_mount_parent_denies_permission() {
+    let fx = Fixture::new();
+    let data = fx.path("data");
+    fs::create_dir_all(&data).unwrap();
+    fx.set("data_dir", data.to_str().unwrap());
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+    if fs::symlink_metadata(data.join("a"))
+        .err()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    {
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let output = fx.holo().args(["docker", "up"]).output().unwrap();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("failed to inspect"), "{stderr}");
+}
+
+#[test]
+fn docker_down_warns_about_secondary_override_removal_errors() {
+    let fx = Fixture::new();
+    fx.write("down-fails", "");
+    let blocked = fx.path("stack/.compose.auto.ingress.yml");
+    fs::create_dir_all(blocked.join("keep")).unwrap();
+    fx.holo()
+        .args(["docker", "down"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "could not remove generated override files",
+        ));
 }
 
 #[test]
