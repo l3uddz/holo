@@ -320,18 +320,158 @@ pub(crate) fn read_template(name: &str, files: Files) -> Result<Contents> {
     let compose = files.compose.context("missing compose.yml")??;
     let manifest = files.manifest.context("missing template.toml")??;
     ensure!(!compose.trim().is_empty(), "compose.yml is empty");
+    check_no_include_raw(&compose)?;
     ensure!(
         !compose.starts_with("# holo-template:"),
         "compose.yml already has a managed template header"
     );
     check_controller(&compose)?;
-    ensure!(
-        !compose.lines().any(|line| line.starts_with("include:")),
-        "compose.yml uses `include`, but a template is one file"
-    );
     let metadata = Metadata::parse(&manifest)?;
     render::validate(&compose)?;
     Ok(Contents { metadata, compose })
+}
+
+/// Rejects a UTF-8 BOM and any line break other than LF or CRLF.
+fn check_bom_and_breaks(text: &str) -> Result<()> {
+    ensure!(
+        !text.starts_with('\u{FEFF}'),
+        "compose.yml must not start with a UTF-8 BOM"
+    );
+    let bytes = text.as_bytes();
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte == b'\r' && bytes.get(index + 1) != Some(&b'\n') {
+            bail!("compose.yml uses a bare CR line break; use LF or CRLF");
+        }
+    }
+    ensure!(
+        !text.contains(['\u{0085}', '\u{2028}', '\u{2029}']),
+        "compose.yml uses a Unicode line break (NEL, LS, or PS); use LF or CRLF"
+    );
+    Ok(())
+}
+
+/// Checks raw template text before answers are substituted: forbids BOMs,
+/// non-LF/CRLF line breaks, and obvious top-level `include:` lines while
+/// still allowing `[% ... %]` template control lines at column 0.
+pub(crate) fn check_no_include_raw(text: &str) -> Result<()> {
+    check_bom_and_breaks(text)?;
+    for line in text.lines() {
+        let banned = line.starts_with("include:") || parse_allowed_top_key(line) == Some("include");
+        ensure!(
+            !banned,
+            "compose.yml uses `include`, but a template is one file"
+        );
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DocState {
+    BeforeDoc,
+    AfterStartMarker,
+    InContent,
+    AfterEndMarker,
+}
+
+/// Enforces the single-document top-level YAML allow-list on rendered
+/// `compose.yml` so no YAML spelling can smuggle a top-level `include`.
+pub(crate) fn check_no_include_rendered(text: &str) -> Result<()> {
+    check_bom_and_breaks(text)?;
+    let mut state = DocState::BeforeDoc;
+    for line in text.lines() {
+        check_top_level_line(line, &mut state)?;
+    }
+    Ok(())
+}
+
+fn check_top_level_line(line: &str, state: &mut DocState) -> Result<()> {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return Ok(());
+    }
+    ensure!(
+        *state != DocState::AfterEndMarker,
+        "compose.yml must be a single YAML document without content after `...`"
+    );
+    if is_standalone_marker(line, "---") {
+        ensure!(
+            *state == DocState::BeforeDoc,
+            "compose.yml must be a single YAML document; `---` is allowed only before content"
+        );
+        *state = DocState::AfterStartMarker;
+        return Ok(());
+    }
+    if is_standalone_marker(line, "...") {
+        *state = DocState::AfterEndMarker;
+        return Ok(());
+    }
+    if line.starts_with([' ', '\t']) {
+        ensure!(
+            *state == DocState::InContent,
+            "compose.yml must start its top-level mapping at column 0"
+        );
+        return Ok(());
+    }
+    let Some(key) = parse_allowed_top_key(line) else {
+        bail!("compose.yml uses disallowed top-level YAML syntax; a template is one file");
+    };
+    ensure!(
+        key != "include",
+        "compose.yml uses `include`, but a template is one file"
+    );
+    ensure!(
+        key != "<<",
+        "compose.yml uses top-level merge key `<<`; a template is one file"
+    );
+    *state = DocState::InContent;
+    Ok(())
+}
+
+/// A standalone `---` or `...` marker line: only spaces/tabs and an optional
+/// `#` comment may follow the marker.
+fn is_standalone_marker(line: &str, marker: &str) -> bool {
+    let Some(rest) = line.strip_prefix(marker) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    if !rest.starts_with([' ', '\t']) {
+        return false;
+    }
+    let trimmed = rest.trim_start_matches([' ', '\t']);
+    trimmed.is_empty() || trimmed.starts_with('#')
+}
+
+/// Parses an allowed column-0 top-level mapping key: plain (`[A-Za-z0-9_.-]+`,
+/// not starting with `-` or `.`) or simply quoted (`'[^']*'` or `"..."` with
+/// no `\`), followed by optional spaces and `:` (followed by space, `#`, or
+/// EOL).
+fn parse_allowed_top_key(line: &str) -> Option<&str> {
+    let (key, rest) = split_top_key(line)?;
+    let after_colon = rest.trim_start_matches(' ').strip_prefix(':')?;
+    let valid_after = after_colon.is_empty() || after_colon.starts_with([' ', '#']);
+    valid_after.then_some(key)
+}
+
+fn split_top_key(line: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = line.strip_prefix('\'') {
+        let (key, tail) = rest.split_once('\'')?;
+        return (!key.is_empty()).then_some((key, tail));
+    }
+    if let Some(rest) = line.strip_prefix('"') {
+        let (key, tail) = rest.split_once('"')?;
+        return (!key.is_empty() && !key.contains('\\')).then_some((key, tail));
+    }
+    let first = line.as_bytes().first().copied()?;
+    if !(first.is_ascii_alphanumeric() || first == b'_') {
+        return None;
+    }
+    let end = line
+        .bytes()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')))
+        .unwrap_or(line.len());
+    Some(line.split_at(end))
 }
 
 pub(crate) fn check_controller(text: &str) -> Result<()> {
@@ -747,5 +887,84 @@ mod tests {
         assert_local(repos.read("Holo.Local/Templates").unwrap_err());
         assert_local(repos.find(None, "notes").unwrap_err());
         assert!(repos.releases.is_empty() && repos.archives.is_empty());
+    }
+
+    #[test]
+    fn rendered_include_guard_rejects_every_top_level_bypass_spelling() {
+        let cases = [
+            "include:\n  - other.yml\n",
+            "\"include\":\n  - other.yml\n",
+            "'include':\n  - other.yml\n",
+            "\"incl\\x75de\":\n  - other.yml\n",
+            "'inc''lude':\n  - other.yml\n",
+            "&a include:\n  - other.yml\n",
+            "!!str include:\n  - other.yml\n",
+            "x-a: &a\n  include: [other.yml]\n<<: *a\n",
+            "\"<<\": *a\n",
+            "*alias: 1\n",
+            "%YAML 1.2\n---\nservices: {}\n",
+            "{include: [other.yml]}\n",
+            "[services]\n",
+            "? include\n: [other.yml]\n",
+            "- item\n",
+            "--- {include: [other.yml]}\n",
+            "--- !!map {include: [other.yml]}\n",
+            "---\t{include: [other.yml]}\n",
+            "--- {include: [other.yml],\nx-a: 1}\n",
+            "services:\n  app:\n    image: example/app:1\n---\n  include:\n    - other.yml\n",
+            "services:\n  app:\n    image: example/app:1\n...\n  include:\n    - other.yml\n",
+            "---\n  include:\n    - other.yml\n",
+            "  include:\n    - other.yml\n",
+            "\u{FEFF}services: {}\n",
+            "\u{FEFF}include:\n  - other.yml\n",
+            "# comment\rinclude:\n  - other.yml\n",
+            "# comment\u{0085}include:\n  - other.yml\n",
+            "# comment\u{2028}include:\n  - other.yml\n",
+            "# comment\u{2029}include:\n  - other.yml\n",
+            "include\t: [other.yml]\n",
+            "include:\t[other.yml]\n",
+            "services:\n  app:\n    command: |\n      echo hi\ninclude:\n  - other.yml\n",
+        ];
+        for text in cases {
+            assert!(
+                check_no_include_rendered(text).is_err(),
+                "expected rejection for:\n{text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rendered_include_guard_accepts_valid_single_document_and_nested_include() {
+        let cases = [
+            "services:\n  app:\n    image: example/app:1\n    develop:\n      watch:\n        - include:\n            - src\n",
+            "---\n# header comment\nservices:\n  app:\n    image: example/app:1\n...\n# trailing comment\n",
+            "--- # doc start\r\nservices:\r\n  app:\r\n    image: example/app:1\r\n... # doc end\r\n",
+            "\"services\":\n  app:\n    image: example/app:1\n'x-meta':\n  include: true\n",
+            "x-nested:\n  - item\nservices:\n  app:\n    environment:\n      include: yes\n",
+        ];
+        for text in cases {
+            check_no_include_rendered(text)
+                .unwrap_or_else(|err| panic!("unexpected error for {text:?}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn raw_include_guard_rejects_bom_breaks_and_include_but_allows_template_tags() {
+        for bad in [
+            "\u{FEFF}services: {}\n",
+            "# a\rservices: {}\n",
+            "# a\u{0085}services: {}\n",
+            "# a\u{2028}services: {}\n",
+            "# a\u{2029}services: {}\n",
+            "include:\n  - other.yml\n",
+            "\"include\": [other.yml]\n",
+            "'include': [other.yml]\n",
+        ] {
+            assert!(check_no_include_raw(bad).is_err(), "{bad:?}");
+        }
+        check_no_include_raw(
+            "[% if true %]\nservices:\n  app:\n    image: example/app:1\n[% endif %]\n",
+        )
+        .unwrap();
     }
 }

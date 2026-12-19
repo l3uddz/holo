@@ -8,7 +8,7 @@ use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, ErrorKind, UndefinedBehavior, context, escape_formatter};
 
 use crate::questions::Answers;
-use crate::repos::check_controller;
+use crate::repos::{check_controller, check_no_include_rendered};
 
 const RENDER_LIMIT: u64 = holo_sys::dir::FILE_LIMIT;
 const FUEL: u64 = 1_000_000;
@@ -64,6 +64,7 @@ pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<Stri
         )
         .map_err(|err| error(&err))?;
     let rendered = String::from_utf8(output.0)?;
+    check_no_include_rendered(&rendered)?;
     check_controller(&rendered)?;
     Ok(rendered)
 }
@@ -327,27 +328,36 @@ default = "example"
         );
         assert_eq!(
             render(
-                "a\r\n[% if true %]\r\nb\r\n[% endif %]\r\nc",
+                "a: 1\r\n[% if true %]\r\nb: 2\r\n[% endif %]\r\nc: 3",
                 "app",
                 &Answers::default()
             )
             .unwrap(),
-            "a\r\nb\r\nc"
+            "a: 1\r\nb: 2\r\nc: 3"
         );
     }
 
     #[test]
     fn reports_undefined_names_only_in_a_rendered_branch() {
-        let template = "[% if gpu %]\n[[ missing ]]\n[% else %]\noff\n[% endif %]\n";
+        let template = "[% if gpu %]\nx-on: [[ missing ]]\n[% else %]\nx-off: true\n[% endif %]\n";
         validate(template).unwrap();
         let off = answers(&["mode=lan", "gpu=false"]);
-        assert_eq!(render(template, "app", &off).unwrap(), "off\n");
+        assert_eq!(render(template, "app", &off).unwrap(), "x-off: true\n");
         let on = answers(&["mode=lan", "gpu=true"]);
         let error = render(template, "app", &on).unwrap_err().to_string();
         assert!(
             error.starts_with("line 2: it uses a name that has no answer"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn refuses_a_top_level_include_introduced_by_an_answer() {
+        let answers = answers(&["mode=lan", "gpu=false", "value=include"]);
+        let source = "[[ value ]]:\n  - other.yml\n";
+        validate(source).unwrap();
+        let error = render(source, "app", &answers).unwrap_err().to_string();
+        assert!(error.contains("`include`"), "{error}");
     }
 
     #[test]
@@ -450,10 +460,10 @@ default = "example"
 
     #[test]
     fn a_placeholder_holds_one_name() {
-        let source = "a: [[name]]-[[ name ]]\n[% if '[[' == '[[' %]\nb\n[% endif %]\n";
+        let source = "a: [[name]]-[[ name ]]\n[% if '[[' == '[[' %]\nb: 1\n[% endif %]\n";
         assert_eq!(
             render(source, "app", &Answers::default()).unwrap(),
-            "a: app-app\nb\n"
+            "a: app-app\nb: 1\n"
         );
         for source in ["[[ ]]", "[[ name", "[[\nname ]]", "[[ 'a' ]]", "[[ 1 ]]"] {
             let error = validate(source).unwrap_err().to_string();

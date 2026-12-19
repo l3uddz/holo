@@ -2649,3 +2649,61 @@ fn template_check_does_not_receive_env_toml_secrets() {
     assert!(docker_env.contains("HOLO_DATA_DIR="), "{docker_env}");
     assert!(!docker_env.contains("TUNNEL_TOKEN="), "{docker_env}");
 }
+
+#[test]
+fn top_level_include_spellings_are_rejected_without_docker_while_nested_include_passes() {
+    let fx = Fixture::new();
+    fx.template(
+        "nested",
+        concat!(
+            "services:\n",
+            "  nested:\n",
+            "    image: example/app:1\n",
+            "    develop:\n",
+            "      watch:\n",
+            "        - include:\n",
+            "            - src\n",
+        ),
+        "description = 'Nested include'\n",
+    );
+    fx.check().success();
+
+    for (name, compose, manifest) in [
+        (
+            "marker-flow",
+            "--- {include: [other.yml]}\nservices:\n  marker-flow:\n    image: example/app:1\n",
+            "description = 'Marker flow'\n",
+        ),
+        (
+            "rendered-include",
+            "[[ section ]]:\n  - other.yml\nservices:\n  rendered-include:\n    image: example/app:1\n",
+            concat!(
+                "description = 'Rendered include'\n",
+                "[[questions]]\n",
+                "name = 'section'\n",
+                "type = 'text'\n",
+                "ask = 'Section'\n",
+                "default = 'include'\n",
+            ),
+        ),
+    ] {
+        let fx = Fixture::new();
+        fx.template(name, compose, manifest);
+        fx.check().code(1);
+        assert!(!fx.docker_log().exists(), "{name} should not run docker");
+
+        let out = fx.path("rendered.yml");
+        fx.holo()
+            .args([
+                "docker",
+                "templates",
+                "render",
+                fx.path(&format!("folder/{name}")).to_str().unwrap(),
+                "--output",
+                out.to_str().unwrap(),
+            ])
+            .assert()
+            .code(1);
+        assert!(!out.exists(), "{name} should not write output");
+    }
+}
