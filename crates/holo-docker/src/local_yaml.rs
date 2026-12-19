@@ -1632,7 +1632,7 @@ services:
         for (line, expect_open, expect_flow) in [
             (&b"x: [!tag,\"ok\"]"[..], false, 0),
             (&b"x: [!tag,\"unterminated]"[..], true, 1),
-            (&b"x: {a: &anc}"[..], false, 0),
+            (&b"x: {a: &anchor}"[..], false, 0),
         ] {
             let mut flow = 0;
             assert_eq!(open_quote(line, &mut flow), expect_open);
