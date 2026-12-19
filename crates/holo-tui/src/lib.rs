@@ -65,7 +65,7 @@ fn interact(
     catalog: palette::Catalog,
     signals: &SessionSignals,
 ) -> Result<()> {
-    let refresh = Refresh::start()?;
+    let mut refresh = Refresh::start()?;
     let theme = Theme::terminal();
     let mut app = App {
         catalog,
@@ -73,7 +73,7 @@ fn interact(
     };
     let mut runner = None;
     loop {
-        for view in refresh.views.try_iter() {
+        for view in refresh.drain() {
             app.apply_refresh(view);
         }
         app.poll_remote();
@@ -87,13 +87,18 @@ fn interact(
             Effect::BackupsToggled => refresh.set_backups(app.show_backups),
             Effect::Run(action) => runner = start_runner(program, action, &mut app, &refresh),
             Effect::Handoff(action) => {
-                terminal::handoff(terminal, program, started_binary, &action, signals)?;
+                refresh.pause();
+                terminal::handoff(terminal, program, started_binary, &action, signals, || {
+                    refresh.stop();
+                    app.backups.stop();
+                })?;
+                refresh.resume();
                 refresh_after_command(&mut app, &refresh);
             }
             Effect::Interrupt => {
                 if let Some(runner) = &mut runner {
                     app.hint = Some(match runner.interrupt() {
-                        Ok(()) => "Interrupt sent. Press Ctrl-C again to stop it at once.".into(),
+                        Ok(hint) => hint.into(),
                         Err(error) => format!("{error:#}"),
                     });
                 }

@@ -267,6 +267,7 @@ pub(crate) fn handoff(
     started_binary: Option<BinaryId>,
     action: &Action,
     signals: &SessionSignals,
+    before_restart: impl FnOnce(),
 ) -> Result<()> {
     ScreenGuard::deactivate();
     terminal
@@ -283,6 +284,7 @@ pub(crate) fn handoff(
     if action.destination == Destination::Restart
         && should_restart(program, started_binary, &status)
     {
+        before_restart();
         return restart_tui(program);
     }
     execute!(terminal.backend_mut(), EnterAlternateScreen)

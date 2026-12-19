@@ -10,6 +10,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config, Key};
 use holo_log::{Progress, Total, detail, done, note, step};
+use holo_sys::process::CancelHandle;
 use serde::Deserialize;
 use tracing::{debug, warn};
 
@@ -597,8 +598,12 @@ pub(crate) fn maintain(
     Remote::new(config, host, interrupt)?.maintain(config, base, summary)
 }
 
-pub(crate) fn quiet_runs(address: &str, path: &str) -> Result<Vec<RunSummary>> {
-    Ok(summaries(host_runs(None, address, path)?).collect())
+pub(crate) fn quiet_runs(
+    address: &str,
+    path: &str,
+    cancel: Option<&CancelHandle>,
+) -> Result<Vec<RunSummary>> {
+    Ok(summaries(host_runs_with(None, cancel, address, path)?).collect())
 }
 
 #[derive(Deserialize)]
@@ -608,10 +613,23 @@ struct FolderStat {
 }
 
 fn host_runs(interrupt: Option<&Interrupt>, address: &str, path: &str) -> Result<Runs> {
-    if let Some(listing) = rclone::lsjson(interrupt, ["-R", path])? {
+    host_runs_with(interrupt, None, address, path)
+}
+
+fn host_runs_with(
+    interrupt: Option<&Interrupt>,
+    cancel: Option<&CancelHandle>,
+    address: &str,
+    path: &str,
+) -> Result<Runs> {
+    let ls = |args| match cancel {
+        Some(handle) => rclone::lsjson_cancellable(Some(handle), args),
+        None => rclone::lsjson(interrupt, args),
+    };
+    if let Some(listing) = ls(["-R", path])? {
         return parse_runs(&listing);
     }
-    if let Some(stat) = rclone::lsjson(interrupt, ["--stat", address])? {
+    if let Some(stat) = ls(["--stat", address])? {
         let info: Option<FolderStat> = serde_json::from_str(&stat)
             .with_context(|| format!("read rclone stat for {address}"))?;
         ensure!(

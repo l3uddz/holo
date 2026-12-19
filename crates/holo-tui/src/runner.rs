@@ -17,6 +17,13 @@ const MAX_LINE_BYTES: usize = 8 * 1024;
 const DEPLOYMENT_EXIT_WAIT: Duration = Duration::from_millis(800);
 const EXIT_POLL: Duration = Duration::from_millis(20);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InterruptStage {
+    None,
+    Soft,
+    Hard,
+}
+
 pub(crate) struct Runner {
     child: Child,
     output: BufReader<PipeReader>,
@@ -24,7 +31,7 @@ pub(crate) struct Runner {
     exited: Option<ExitStatus>,
     /// The pane has finished reading the output pipe.
     drained: bool,
-    interrupted: bool,
+    stage: InterruptStage,
     /// Deployments and restarts stop their own Docker process groups.
     docker_deployment: bool,
 }
@@ -101,7 +108,7 @@ impl Runner {
             pending: PendingLine::default(),
             exited: None,
             drained: false,
-            interrupted: false,
+            stage: InterruptStage::None,
             docker_deployment: matches!(
                 args,
                 [docker, verb, ..]
@@ -167,28 +174,40 @@ impl Runner {
         Ok(())
     }
 
-    /// Sends SIGINT first. Docker deployment commands need a second
-    /// catchable signal so they can kill the Docker group before exiting.
-    pub(crate) fn interrupt(&mut self) -> Result<()> {
+    /// Sends SIGINT first. Docker deployment commands get SIGTERM on the
+    /// second interrupt so they can stop their Docker group cleanly, and
+    /// SIGKILL on a third interrupt if they still ignore SIGTERM. Other
+    /// commands get SIGKILL on the second interrupt.
+    pub(crate) fn interrupt(&mut self) -> Result<&'static str> {
         if self.docker_deployment {
             self.reap()?;
         }
         if self.exited.is_some() {
             // Stop reading if a descendant is still writing after the command exited.
             self.drained = true;
-            return Ok(());
+            return Ok("Interrupt sent.");
         }
-        let signal = match (self.interrupted, self.docker_deployment) {
-            (false, _) => Signal::INT,
-            (true, true) => Signal::TERM,
-            (true, false) => Signal::KILL,
+        let (signal, next, hint) = match (self.stage, self.docker_deployment) {
+            (InterruptStage::None, _) => (
+                Signal::INT,
+                InterruptStage::Soft,
+                "Interrupt sent. Press Ctrl-C again to stop it at once.",
+            ),
+            (InterruptStage::Soft, true) => (
+                Signal::TERM,
+                InterruptStage::Hard,
+                "Stop signal sent. Press Ctrl-C again to force-kill it.",
+            ),
+            (InterruptStage::Soft, false) | (InterruptStage::Hard, _) => {
+                (Signal::KILL, InterruptStage::Hard, "Force-kill sent.")
+            }
         };
         match kill_process_group(Pid::from_child(&self.child), signal) {
-            Ok(()) => self.interrupted = true,
+            Ok(()) => self.stage = next,
             Err(Errno::SRCH) => {}
             Err(err) => return Err(err).context("failed to interrupt the holo command"),
         }
-        Ok(())
+        Ok(hint)
     }
 
     /// Whether the command exits before `limit`, so closing the screen
@@ -207,7 +226,7 @@ impl Runner {
     fn outcome(&self) -> Option<Outcome> {
         let status = self.exited.filter(|_| self.drained)?;
         Some(
-            if self.interrupted || status.signal() == Some(Signal::INT.as_raw()) {
+            if self.stage != InterruptStage::None || status.signal() == Some(Signal::INT.as_raw()) {
                 Outcome::Interrupted
             } else if status.success() {
                 Outcome::Done
@@ -359,6 +378,28 @@ mod tests {
         wait_for_ready(&mut runner);
         runner.interrupt().unwrap();
         runner.interrupt().unwrap();
+        let mut lines = Vec::new();
+        assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
+    }
+
+    #[test]
+    fn a_third_interrupt_force_kills_a_deployment_ignoring_sigint_and_sigterm() {
+        let tmp = TempDir::new().unwrap();
+        let mut runner = start(
+            &tmp,
+            "trap '' INT TERM\nsh -c 'echo ready; exec sleep 30'",
+            &[],
+        )
+        .unwrap();
+        runner.docker_deployment = true;
+        wait_for_ready(&mut runner);
+        let first = runner.interrupt().unwrap();
+        assert!(first.contains("Interrupt sent."), "{first}");
+        let second = runner.interrupt().unwrap();
+        assert!(second.contains("force-kill"), "{second}");
+        assert_eq!(runner.poll(|_| {}).unwrap(), None);
+        let third = runner.interrupt().unwrap();
+        assert!(third.contains("Force-kill"), "{third}");
         let mut lines = Vec::new();
         assert_eq!(finish(&mut runner, &mut lines), Outcome::Interrupted);
     }

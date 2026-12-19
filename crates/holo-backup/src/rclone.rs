@@ -5,6 +5,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 
 use anyhow::{Context as _, Result, bail};
 use holo_log::{Progress, Total, detail};
+use holo_sys::process::CancelHandle;
 use serde_json::Value;
 
 use crate::manifest::check_host_name;
@@ -87,7 +88,10 @@ pub(crate) fn run(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<String> {
-    read_stdout(operation, output(Some(interrupt), operation, args, None)?)
+    read_stdout(
+        operation,
+        output(Some(interrupt), None, operation, args, None)?,
+    )
 }
 
 /// Runs `rclone check` or `cryptcheck` like [`run`], and returns whether
@@ -98,7 +102,7 @@ pub(crate) fn check(
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
 ) -> Result<bool> {
-    let output = output(Some(interrupt), operation, args, None)?;
+    let output = output(Some(interrupt), None, operation, args, None)?;
     let unchecked = output.diagnostics.unchecked_hashes;
     read_stdout(operation, output)?;
     Ok(unchecked)
@@ -111,13 +115,28 @@ pub(crate) fn copy(
 ) -> Result<()> {
     read_stdout(
         "copy",
-        output(Some(interrupt), "copy", args, Some(progress))?,
+        output(Some(interrupt), None, "copy", args, Some(progress))?,
     )?;
     Ok(())
 }
 
 pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<Option<String>> {
-    let output = output(interrupt, "lsjson", args, None)?;
+    lsjson_with(interrupt, None, args)
+}
+
+pub(crate) fn lsjson_cancellable(
+    cancel: Option<&CancelHandle>,
+    args: [&str; 2],
+) -> Result<Option<String>> {
+    lsjson_with(None, cancel, args)
+}
+
+fn lsjson_with(
+    interrupt: Option<&Interrupt>,
+    cancel: Option<&CancelHandle>,
+    args: [&str; 2],
+) -> Result<Option<String>> {
+    let output = output(interrupt, cancel, "lsjson", args, None)?;
     if output.status.code() == Some(3) {
         return Ok(None);
     }
@@ -126,6 +145,7 @@ pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<O
 
 fn output(
     interrupt: Option<&Interrupt>,
+    cancel: Option<&CancelHandle>,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
     progress: Option<&Progress>,
@@ -138,7 +158,7 @@ fn output(
     }
     command.args(args);
     let Some(interrupt) = interrupt else {
-        return quiet_output(&mut command);
+        return quiet_output(&mut command, cancel);
     };
     let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
     let output = collect(child, ticket, progress, verbose)?;
@@ -153,8 +173,11 @@ struct Output {
     verbose: bool,
 }
 
-fn quiet_output(command: &mut Command) -> Result<Output> {
-    let captured = command.output().context("run rclone")?;
+fn quiet_output(command: &mut Command, cancel: Option<&CancelHandle>) -> Result<Output> {
+    let captured = match cancel {
+        Some(cancel) => cancel.output(command).context("run rclone")?,
+        None => command.output().context("run rclone")?,
+    };
     Ok(Output {
         status: captured.status,
         stdout: captured.stdout,
@@ -421,7 +444,7 @@ exit 7
         let first = "first error; run with -v to see every rclone message";
         for (logs, last) in [("errors", first), ("notice", "plain diagnostic")] {
             let mut command = command(&script, "lsjson", "NOTICE");
-            let error = read_stdout("lsjson", quiet_output(command.arg(logs)).unwrap())
+            let error = read_stdout("lsjson", quiet_output(command.arg(logs), None).unwrap())
                 .unwrap_err()
                 .to_string();
             assert_eq!(

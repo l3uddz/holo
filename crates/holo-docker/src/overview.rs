@@ -3,12 +3,13 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::process::Command;
 
 use anyhow::Context as _;
 use holo_config::Config;
+use holo_sys::process::CancelHandle;
 
-use crate::exec::Cmd;
 use crate::managed::{self, Action};
 use crate::stack::Service;
 use crate::target::{self, Order, Selected};
@@ -143,19 +144,14 @@ type Projects = BTreeMap<String, Services>;
 /// part of the snapshot so that the caller can still show the available facts.
 #[must_use]
 pub fn overview(config: &Config) -> Overview {
-    let ps = Cmd::new(
-        "docker",
-        [
-            "ps",
-            "-a",
-            "--filter",
-            "label=holo.managed=true",
-            "--format",
-            FORMAT,
-        ],
-    )
-    .envs(&config.preference_exports())
-    .output(Path::new("."));
+    overview_cancellable(config, &CancelHandle::new())
+}
+
+/// Like [`overview`], but runs `docker ps` under `cancel` so a TUI exit or
+/// restart stops and reaps any in-flight Docker probe without orphaning it.
+#[must_use]
+pub fn overview_cancellable(config: &Config, cancel: &CancelHandle) -> Overview {
+    let ps = docker_ps(config, cancel);
     let projects = ps.as_deref().map_or_default(parse);
     Overview {
         stacks: target::select(config, &[], Order::InfraFirst)
@@ -163,8 +159,28 @@ pub fn overview(config: &Config) -> Overview {
             .iter()
             .map(|stack| read_stack(stack, &projects))
             .collect(),
-        docker_available: ps.is_ok(),
+        docker_available: ps.is_some(),
     }
+}
+
+fn docker_ps(config: &Config, cancel: &CancelHandle) -> Option<String> {
+    let mut command = Command::new("docker");
+    command
+        .args([
+            "ps",
+            "-a",
+            "--filter",
+            "label=holo.managed=true",
+            "--format",
+            FORMAT,
+        ])
+        .envs(config.preference_exports());
+    let output = cancel.output(&mut command).ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8(output.stdout).ok())
+        .flatten()
 }
 
 fn read_stack(selected: &Selected, projects: &Projects) -> StackOverview {
@@ -333,6 +349,8 @@ fn container_state(state: &str, status: &str) -> ContainerState {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::scaffold::Template as Builtin;
     use tempfile::TempDir;
