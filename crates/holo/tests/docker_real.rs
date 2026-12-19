@@ -1427,3 +1427,178 @@ fn compose_checks_a_folder_of_templates() {
     expect_line(&stderr, "compose.yml: services.media");
     assert!(!stderr.contains("expose=caddy"), "{stderr}");
 }
+
+fn holo_static_bin() -> PathBuf {
+    std::env::var_os("HOLO_TEST_STATIC_BIN")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || PathBuf::from(assert_cmd::cargo::cargo_bin!("holo")),
+            PathBuf::from,
+        )
+}
+
+fn static_holo(fx: &Fixture, config: &str) -> Command {
+    let mut cmd = Command::new(holo_static_bin());
+    cmd.current_dir(fx.tmp.path())
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", std::env::var_os("HOME").unwrap_or_default())
+        .env("HOLO_CONFIG", fx.path(config))
+        .env("XDG_DATA_HOME", fx.path("data"))
+        .env("XDG_STATE_HOME", fx.path("state"));
+    cmd
+}
+
+fn assert_real_nocow(path: &Path, expected: bool) {
+    use std::os::fd::AsFd as _;
+    let file = fs::File::open(path).unwrap();
+    let actual = holo_sys::btrfs::has_nocow(file.as_fd()).unwrap();
+    assert_eq!(actual, expected, "+C mismatch on {}", path.display());
+}
+
+fn verify_two_ioctl_over_compr_and_nocomp(btrfs_work: &Path) {
+    use rustix::fs::{IFlags, ioctl_getflags, ioctl_setflags};
+    use std::os::fd::AsFd as _;
+
+    for (name, extra_flag) in [
+        ("with-compr", IFlags::COMPRESSED),
+        (
+            "with-nocomp",
+            IFlags::from_bits_retain(holo_sys::btrfs::FS_NOCOMP_FL),
+        ),
+    ] {
+        let dir = btrfs_work.join(name);
+        fs::create_dir(&dir).unwrap();
+        let file = fs::File::open(&dir).unwrap();
+        let old = ioctl_getflags(file.as_fd()).unwrap();
+        ioctl_setflags(file.as_fd(), old | extra_flag).unwrap();
+        assert!(holo_sys::btrfs::set_nocow(file.as_fd()).unwrap());
+        assert_real_nocow(&dir, true);
+    }
+}
+
+fn verify_migrate_compressed_tree_on_btrfs(fx: &Fixture, stack: &str, data: &Path) {
+    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, ioctl_setflags, lsetxattr};
+    use std::os::fd::AsFd as _;
+
+    let db_dir = data.join("app/config/Databases");
+    let db_file = db_dir.join("library.db");
+    fs::remove_dir_all(&db_dir).unwrap();
+    fs::create_dir_all(&db_dir).unwrap();
+    // Apply +c and btrfs.compression property so migration exercises both
+    // two-ioctl flag clearing and skipping btrfs.* xattrs (no EINVAL).
+    let fd = fs::File::open(&db_dir).unwrap();
+    let old = ioctl_getflags(fd.as_fd()).unwrap();
+    ioctl_setflags(fd.as_fd(), old | IFlags::COMPRESSED).unwrap();
+    let _ = lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty());
+    fs::write(&db_file, vec![b'x'; 64 * 1024]).unwrap();
+    assert_real_nocow(&db_file, false);
+
+    let out = static_holo(fx, "config.toml")
+        .args(["system", "btrfs", "nocow", &format!("{stack}/app")])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "nocow migrate failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_real_nocow(&db_dir, true);
+    assert_real_nocow(&db_file, true);
+    assert_eq!(fs::read(&db_file).unwrap().len(), 64 * 1024);
+}
+
+fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups: &Path) {
+    use rustix::fs::{IFlags, XattrFlags, ioctl_getflags, ioctl_setflags, lsetxattr};
+    use std::os::fd::AsFd as _;
+
+    // Replace Databases with a compressed +c / btrfs.compression tree, back it
+    // up, wipe it, and restore: restored Databases & library.db must have +C
+    // without EINVAL on btrfs.compression xattr.
+    let db_dir = data.join("app/config/Databases");
+    let db_file = db_dir.join("library.db");
+    fs::remove_dir_all(&db_dir).unwrap();
+    fs::create_dir_all(&db_dir).unwrap();
+    let fd = fs::File::open(&db_dir).unwrap();
+    let old = ioctl_getflags(fd.as_fd()).unwrap();
+    ioctl_setflags(fd.as_fd(), old | IFlags::COMPRESSED).unwrap();
+    let _ = lsetxattr(&db_dir, "btrfs.compression", b"zstd", XattrFlags::empty());
+    fs::write(&db_file, b"restored-db-payload").unwrap();
+
+    let backup = static_holo(fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", backups)
+        .args(["backup", "create"])
+        .output()
+        .unwrap();
+    assert!(
+        backup.status.success(),
+        "backup create failed:\n{}",
+        String::from_utf8_lossy(&backup.stderr)
+    );
+
+    fs::remove_dir_all(data.join("app")).unwrap();
+    let restore = static_holo(fx, "config.toml")
+        .env("HOLO_BACKUP_DIR", backups)
+        .args(["restore", "latest", "app", "--discard-old"])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "restore failed:\n{}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+    assert_real_nocow(&db_dir, true);
+    assert_real_nocow(&db_file, true);
+    assert_eq!(fs::read(&db_file).unwrap(), b"restored-db-payload");
+}
+
+#[test]
+#[ignore = "needs a real Docker daemon and HOLO_TEST_REAL_BTRFS_DIR; run `mise run test:docker`"]
+fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
+    let Ok(btrfs_root) = std::env::var("HOLO_TEST_REAL_BTRFS_DIR") else {
+        eprintln!("skipping real btrfs test: HOLO_TEST_REAL_BTRFS_DIR is not set");
+        return;
+    };
+    let fx = Fixture::new();
+    let btrfs_work = tempfile::Builder::new()
+        .prefix(&format!("{}-", fx.prefix))
+        .tempdir_in(&btrfs_root)
+        .unwrap();
+    let data = btrfs_work.path().join("appdata");
+    let backups = fx.path("backups");
+    fs::create_dir_all(&data).unwrap();
+    fx.holo("config.toml")
+        .args(["config", "set", "data_dir", data.to_str().unwrap()])
+        .assert()
+        .success();
+
+    // 1. Real two-ioctl set_nocow clearing +c and +m on btrfs.
+    verify_two_ioctl_over_compr_and_nocomp(btrfs_work.path());
+
+    // 2. Fresh deploy on btrfs creates Databases with +C and inherits +C on new files.
+    let image = fx.image("btrfs-app", "v1");
+    fx.publish("btrfs-app", "v1");
+    let stack_dir = fx.stack_dir("stacks", "btrfs");
+    Fixture::service(
+        &stack_dir,
+        "app",
+        &image,
+        "    labels:\n      holo.btrfs.nocow: /config/Databases\n    volumes:\n      - ${HOLO_DATA_DIR}/app/config:/config\n",
+    );
+    fx.add("config.toml", &stack_dir);
+    let stack = format!("{}-btrfs", fx.prefix);
+    fx.up(&stack);
+
+    let db_dir = data.join("app/config/Databases");
+    assert_real_nocow(&db_dir, true);
+    assert_real_nocow(&data.join("app/config"), false);
+    let fresh_file = db_dir.join("fresh.db");
+    fs::write(&fresh_file, "inherited").unwrap();
+    assert_real_nocow(&fresh_file, true);
+
+    // 3. Migrate a +c / btrfs.compression tree through real holo-helper:empty.
+    verify_migrate_compressed_tree_on_btrfs(&fx, &stack, &data);
+
+    // 4. Backup & restore a +c / btrfs.compression tree onto real btrfs with +C.
+    verify_restore_compressed_archive_on_btrfs(&fx, &data, &backups);
+}

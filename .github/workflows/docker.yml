@@ -50,7 +50,7 @@ jobs:
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $codename stable" |
             sudo tee /etc/apt/sources.list.d/docker.list >/dev/null
           sudo apt-get update
-          sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+          sudo apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin btrfs-progs musl-tools
 
       # Merge the store into the runner's daemon.json, restart Docker, and
       # check that it uses that store: a changed default would otherwise
@@ -94,10 +94,37 @@ jobs:
         with:
           key: docker
 
+      - name: Build static musl binary for helper tests
+        run: |
+          set -eu
+          mise run build-musl
+          echo "HOLO_TEST_STATIC_BIN=${CARGO_TARGET_DIR:-$PWD/target}/x86_64-unknown-linux-musl/debug/holo" >> "$GITHUB_ENV"
+
+      - name: Mount temporary btrfs image
+        run: |
+          set -eu
+          img="$RUNNER_TEMP/holo-btrfs.img"
+          mnt="$RUNNER_TEMP/holo-btrfs"
+          truncate -s 512M "$img"
+          mkfs.btrfs -q "$img"
+          mkdir -p "$mnt"
+          sudo mount -o loop,user_subvol_rm_allowed,compress=zstd:1 "$img" "$mnt"
+          sudo chown "$(id -u):$(id -g)" "$mnt"
+          echo "HOLO_TEST_REAL_BTRFS_DIR=$mnt" >> "$GITHUB_ENV"
+
       - name: Test against the real daemon
         env:
           HOLO_TEST_REAL_DOCKER: "1"
         run: mise run test:docker
+
+      - name: Unmount temporary btrfs image
+        if: always()
+        run: |
+          set -eu
+          if [ -n "${HOLO_TEST_REAL_BTRFS_DIR:-}" ]; then
+            sudo umount "$HOLO_TEST_REAL_BTRFS_DIR" || true
+          fi
+          rm -f "$RUNNER_TEMP/holo-btrfs.img"
 
       # The tests must remove everything they made.
       - name: Check that the tests left nothing behind
