@@ -405,7 +405,7 @@ fn add_config_path(paths: &mut Vec<PathBuf>, path: &Path) -> Result<()> {
         };
         // Resolve the parent only. Rejoining the name drops a trailing
         // slash and keeps the link itself visible even if its target is missing.
-        let parent = holo_config::parent_dir(entry);
+        let parent = holo_sys::fs::parent_dir(entry);
         let parent = match parent.canonicalize() {
             Ok(dir) => dir,
             // The walk will reach the missing folder or broken link next.

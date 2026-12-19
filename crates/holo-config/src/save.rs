@@ -5,8 +5,6 @@ use std::path::Path;
 use anyhow::Result;
 use holo_sys::fs::AtomicWrite;
 
-pub use holo_sys::fs::{parent_dir, sync_dir};
-
 /// Who may read a saved file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {

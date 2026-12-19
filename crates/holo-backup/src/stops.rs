@@ -429,7 +429,7 @@ fn start_containers(
 }
 
 fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
-    let parent = holo_config::parent_dir(path);
+    let parent = holo_sys::fs::parent_dir(path);
     let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     tmp.write_all(toml::to_string(journal)?.as_bytes())?;
     tmp.as_file().sync_all()?;
@@ -439,7 +439,7 @@ fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
         tmp.persist_noclobber(path)
     };
     written.with_context(|| format!("write {}", path.display()))?;
-    holo_config::sync_dir(parent)
+    holo_sys::fs::sync_dir(parent)
 }
 
 fn validate_ids(ids: &[String]) -> Result<()> {

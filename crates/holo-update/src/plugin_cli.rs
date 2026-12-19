@@ -91,7 +91,7 @@ fn place(dir: &Path, name: &str, binary: &[u8], installed: &Installed) -> Result
     rename_into_place(staging.path(), &dir.join(name), name)?;
     // The rename moved the staging directory, so there is nothing to delete.
     let _ = staging.keep();
-    holo_config::sync_dir(dir)
+    holo_sys::fs::sync_dir(dir)
 }
 
 fn rename_into_place(staging: &Path, target: &Path, name: &str) -> Result<()> {
@@ -185,7 +185,7 @@ pub(crate) fn rm(config: &Config, name: &str) -> Result<()> {
         fs::remove_file(&target)
             .with_context(|| format!("failed to remove {}", target.display()))?;
     }
-    holo_config::sync_dir(&dir)?;
+    holo_sys::fs::sync_dir(&dir)?;
     done!("removed plugin `{name}`");
     Ok(())
 }

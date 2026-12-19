@@ -204,14 +204,7 @@ impl UnitFiles {
     }
 
     fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self> {
-        let non_empty = |name| {
-            var(name)
-                .filter(|value| !value.is_empty())
-                .map(PathBuf::from)
-        };
-        let root = non_empty("XDG_CONFIG_HOME")
-            .filter(|dir| dir.is_absolute())
-            .or_else(|| non_empty("HOME").map(|dir| dir.join(".config")))
+        let root = holo_sys::xdg::config_home(var)
             .context("cannot find the systemd user unit folder. Set XDG_CONFIG_HOME or HOME")?;
         Ok(Self {
             folder: root.join("systemd/user"),

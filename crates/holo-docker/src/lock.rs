@@ -12,16 +12,15 @@
 //! `0600` (never following a symbolic link), and lock files are never removed.
 
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::thread;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use holo_sys::fs::parent_dir;
-use holo_sys::lock::{open_lock, try_lock, try_lock_shared};
+use holo_sys::lock::FileLock;
 use tracing::debug;
 
 use crate::interrupt::Interrupt;
@@ -31,16 +30,7 @@ const NETWORKS_LOCK_POLL: Duration = Duration::from_millis(20);
 /// Exclusive advisory lock for one registered stack. Released on drop.
 #[derive(Debug)]
 pub(crate) struct StackLock {
-    file: File,
-}
-
-impl Drop for StackLock {
-    fn drop(&mut self) {
-        // Explicitly unlock before closing so a concurrent thread mid-fork/exec
-        // cannot briefly keep the flock alive via the inherited open file
-        // description.
-        let _ = self.file.unlock();
-    }
+    _lock: FileLock,
 }
 
 impl StackLock {
@@ -55,12 +45,9 @@ impl StackLock {
     pub(crate) fn take(config: &Config, name: &str) -> Result<Self> {
         let path = path_for(config, name)?;
         ensure_locks_dir(parent_dir(&path))?;
-        let file = open_lock(&path)?;
-        if try_lock(&file, &path)? {
-            Ok(Self { file })
-        } else {
-            Err(StackLockHeld(name.to_owned()).into())
-        }
+        FileLock::try_exclusive(&path)?
+            .map(|lock| Self { _lock: lock })
+            .ok_or_else(|| StackLockHeld(name.to_owned()).into())
     }
 }
 
@@ -68,13 +55,7 @@ impl StackLock {
 /// network cleanup (`try_exclusive`). Released on drop.
 #[derive(Debug)]
 pub(crate) struct NetworksLock {
-    file: File,
-}
-
-impl Drop for NetworksLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
+    _lock: FileLock,
 }
 
 impl NetworksLock {
@@ -88,19 +69,13 @@ impl NetworksLock {
     pub(crate) fn shared(config: &Config, interrupt: &Interrupt) -> Result<Self> {
         let path = networks_lock_path(config);
         ensure_locks_dir(parent_dir(&path))?;
-        let file = open_lock(&path)?;
-        let mut logged = false;
-        loop {
-            interrupt.check()?;
-            if try_lock_shared(&file, &path)? {
-                return Ok(Self { file });
-            }
-            if !logged {
-                debug!("waiting for {}", path.display());
-                logged = true;
-            }
-            thread::sleep(NETWORKS_LOCK_POLL);
-        }
+        let lock = FileLock::lock_shared_until(
+            &path,
+            NETWORKS_LOCK_POLL,
+            || interrupt.check(),
+            || debug!("waiting for {}", path.display()),
+        )?;
+        Ok(Self { _lock: lock })
     }
 
     /// Attempts to take an exclusive non-blocking lock on `locks/networks.lock`.
@@ -114,12 +89,7 @@ impl NetworksLock {
     pub(crate) fn try_exclusive(config: &Config) -> Result<Option<Self>> {
         let path = networks_lock_path(config);
         ensure_locks_dir(parent_dir(&path))?;
-        let file = open_lock(&path)?;
-        if try_lock(&file, &path)? {
-            Ok(Some(Self { file }))
-        } else {
-            Ok(None)
-        }
+        Ok(FileLock::try_exclusive(&path)?.map(|lock| Self { _lock: lock }))
     }
 }
 

@@ -1,8 +1,8 @@
 //! Process-group signaling, PID-reserving waits, and cancellable probe commands.
 
 use std::io::{self, ErrorKind, Read as _};
-use std::os::unix::process::CommandExt as _;
-use std::process::{Child, Command, Output, Stdio};
+use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+use std::process::{Child, Command, ExitCode, ExitStatus, Output, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rustix::io::retry_on_intr;
@@ -29,6 +29,16 @@ pub fn wait_exited_nowait(child: &Child) -> rustix::io::Result<()> {
 /// already-exited group.
 pub fn kill_group(group: Pid, signal: Signal) {
     let _ = kill_process_group(group, signal);
+}
+
+/// Mirrors a child process exit code; termination by signal maps to
+/// `128 + signal` as in POSIX shells.
+pub fn exit_code(status: ExitStatus) -> ExitCode {
+    let code = status
+        .code()
+        .or_else(|| status.signal().map(|sig| 128 + sig));
+    code.and_then(|code| u8::try_from(code).ok())
+        .map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
 /// Shared cancellation handle for read-only background probe commands.

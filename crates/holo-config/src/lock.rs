@@ -8,18 +8,17 @@
 //! through a link. The kernel releases the lock when its process ends.
 
 use std::fmt;
-use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use holo_log::note;
 use holo_sys::fs::hidden_sibling;
-use holo_sys::lock::{lock_waiting, open_lock, try_lock};
+use holo_sys::lock::FileLock;
 
 /// Exclusive lock shared by backups, restores, updates, and plugin changes.
 #[derive(Debug)]
 pub struct BackupLock {
-    _file: File,
+    _lock: FileLock,
 }
 
 impl BackupLock {
@@ -31,12 +30,9 @@ impl BackupLock {
     /// the lock file cannot be opened or locked.
     pub fn take(config: &Path) -> Result<Self> {
         let path = backup_path(config);
-        let file = open_lock(&path)?;
-        if try_lock(&file, &path)? {
-            Ok(Self { _file: file })
-        } else {
-            Err(BackupLockHeld.into())
-        }
+        FileLock::try_exclusive(&path)?
+            .map(|lock| Self { _lock: lock })
+            .ok_or_else(|| BackupLockHeld.into())
     }
 }
 
@@ -68,7 +64,7 @@ impl std::error::Error for BackupLockHeld {}
 /// Holds the lock until it is dropped.
 #[derive(Debug)]
 pub(crate) struct Lock {
-    _file: File,
+    _lock: FileLock,
 }
 
 impl Lock {
@@ -82,14 +78,13 @@ impl Lock {
     /// example because it is a link), or cannot be locked.
     pub(crate) fn take(config: &Path, changing: &Path) -> Result<Self> {
         let path = path_for(config)?;
-        let file = open_lock(&path)?;
-        lock_waiting(&file, &path, || {
+        let lock = FileLock::lock_waiting(&path, || {
             note!(
                 "waiting for another holo command to finish changing {}",
                 changing.display()
             );
         })?;
-        Ok(Self { _file: file })
+        Ok(Self { _lock: lock })
     }
 }
 

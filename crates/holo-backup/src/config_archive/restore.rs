@@ -379,7 +379,7 @@ fn rewrite_config(
     table.insert("stacks".to_owned(), toml::Value::Table(registered));
     table.insert("uid".to_owned(), owner.uid.to_string().into());
     table.insert("gid".to_owned(), owner.gid.to_string().into());
-    fs::create_dir_all(holo_config::parent_dir(path))?;
+    fs::create_dir_all(holo_sys::fs::parent_dir(path))?;
     fs::write(
         path,
         toml::to_string(&table)
@@ -551,13 +551,13 @@ impl WritePlan {
             Action::Write => rename(stage.path(), &self.target)?,
             Action::Skip => return Ok(()),
         }
-        holo_config::sync_dir(holo_config::parent_dir(&self.target))?;
+        holo_sys::fs::sync_dir(holo_sys::fs::parent_dir(&self.target))?;
         detail!("wrote {}", self.target.display());
         Ok(())
     }
 
     fn stage(&self) -> Result<Stage> {
-        let parent = holo_config::parent_dir(&self.target);
+        let parent = holo_sys::fs::parent_dir(&self.target);
         fs::create_dir_all(parent)?;
         if self.source.is_dir() {
             let stage = Stage::directory(private_dir_in(parent)?);

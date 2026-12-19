@@ -4,14 +4,14 @@
 //! through `docker`, without regenerating Compose files or taking a stack lock.
 
 use std::io::{self, ErrorKind, IsTerminal as _, Write as _};
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
 use holo_config::Config;
 use holo_log::{done, note, step};
+use holo_sys::process::exit_code;
 use holo_sys::signals::ConditionalDefaults;
 use tracing::debug;
 
@@ -600,14 +600,6 @@ fn run_passthrough(config: &Config, args: &[String], label: &str) -> Result<Exit
         Err(err) if err.kind() == ErrorKind::NotFound => bail!("`docker` not found on PATH"),
         Err(err) => Err(err).with_context(|| format!("failed to run `{label}`")),
     }
-}
-
-fn exit_code(status: ExitStatus) -> ExitCode {
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|sig| 128 + sig));
-    code.and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from)
 }
 
 #[cfg(test)]

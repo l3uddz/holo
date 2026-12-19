@@ -2,12 +2,12 @@
 
 use std::ffi::OsString;
 use std::io::ErrorKind;
-use std::os::unix::process::ExitStatusExt as _;
 use std::path::PathBuf;
-use std::process::{Command, ExitCode, ExitStatus};
+use std::process::{Command, ExitCode};
 
 use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
+use holo_sys::process::exit_code;
 use holo_sys::signals::ConditionalDefaults;
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, trace};
@@ -55,13 +55,4 @@ pub(crate) fn run(
         }
         Err(err) => Err(err).with_context(|| format!("failed to run `{program}`")),
     }
-}
-
-/// Mirrors the plugin's exit code; a signal maps to 128 + signal as in shells.
-fn exit_code(status: ExitStatus) -> ExitCode {
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|sig| 128 + sig));
-    code.and_then(|code| u8::try_from(code).ok())
-        .map_or(ExitCode::FAILURE, ExitCode::from)
 }

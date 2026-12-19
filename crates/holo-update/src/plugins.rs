@@ -32,14 +32,7 @@ const RECORD_LIMIT: u64 = 4096;
 /// Where managed plugins live: `$XDG_DATA_HOME/holo/plugins`, or
 /// `$HOME/.local/share/holo/plugins`. `None` when neither is set.
 pub(crate) fn dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        env(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let data = absolute("XDG_DATA_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/share")))?;
-    Some(data.join("holo").join("plugins"))
+    Some(holo_sys::xdg::data_home(env)?.join("holo").join("plugins"))
 }
 
 /// The plugins directory of this process, or an error that says how to

@@ -193,17 +193,10 @@ fn render(contents: &Contents) -> Result<String> {
 ///
 /// Returns an error when none of those variables is set.
 pub(crate) fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf> {
-    let non_empty = |name: &str| {
-        var(name)
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-    };
-    if let Some(path) = non_empty("HOLO_CONFIG") {
-        return Ok(path);
+    if let Some(path) = var("HOLO_CONFIG").filter(|value| !value.is_empty()) {
+        return Ok(PathBuf::from(path));
     }
-    let base = non_empty("XDG_CONFIG_HOME")
-        .filter(|path| path.is_absolute())
-        .or_else(|| non_empty("HOME").map(|home| home.join(".config")))
+    let base = holo_sys::xdg::config_home(var)
         .context("cannot locate the config file: set HOLO_CONFIG or HOME")?;
     Ok(base.join("holo").join("config.toml"))
 }

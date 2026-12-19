@@ -2,15 +2,94 @@
 
 use std::fs::{self, File, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags};
 use rustix::io::Errno;
 
-use crate::fs::{hidden_sibling, parent, parent_dir};
+use crate::fs::{create_unique_temp, parent};
 
-static LOCK_TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
+/// Advisory file lock (`flock`) that explicitly unlocks on drop so a
+/// concurrent thread mid-fork/exec cannot briefly keep the lock alive via an
+/// inherited open file description.
+#[derive(Debug)]
+pub struct FileLock {
+    file: File,
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+impl FileLock {
+    /// Opens `path` safely and tries to acquire an exclusive non-blocking lock.
+    /// Returns `Ok(None)` when another holder already holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` cannot be opened safely or locking returns an error
+    /// other than `WouldBlock`.
+    pub fn try_exclusive(path: &Path) -> Result<Option<Self>> {
+        let file = open_lock(path)?;
+        Ok(try_lock(&file, path)?.then_some(Self { file }))
+    }
+
+    /// Opens `path` safely and acquires an exclusive lock, invoking `on_wait`
+    /// once before blocking when another holder currently holds the lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` cannot be opened safely or locking fails.
+    pub fn lock_waiting(path: &Path, on_wait: impl FnOnce()) -> Result<Self> {
+        let file = open_lock(path)?;
+        lock_waiting(&file, path, on_wait)?;
+        Ok(Self { file })
+    }
+
+    /// Opens `path` safely and tries to acquire a shared non-blocking lock.
+    /// Returns `Ok(None)` when another holder currently holds an exclusive lock.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` cannot be opened safely or locking returns an error
+    /// other than `WouldBlock`.
+    pub fn try_shared(path: &Path) -> Result<Option<Self>> {
+        let file = open_lock(path)?;
+        Ok(try_lock_shared(&file, path)?.then_some(Self { file }))
+    }
+
+    /// Opens `path` safely and polls for a shared lock every `poll` interval,
+    /// calling `check` before each attempt (so an interrupt stops waiting) and
+    /// invoking `on_wait` once on the first contention.
+    ///
+    /// # Errors
+    ///
+    /// Fails when `path` cannot be opened safely, `check` returns an error, or
+    /// locking returns an error other than `WouldBlock`.
+    pub fn lock_shared_until(
+        path: &Path,
+        poll: Duration,
+        mut check: impl FnMut() -> Result<()>,
+        on_wait: impl FnOnce(),
+    ) -> Result<Self> {
+        let file = open_lock(path)?;
+        let mut on_wait = Some(on_wait);
+        loop {
+            check()?;
+            if try_lock_shared(&file, path)? {
+                return Ok(Self { file });
+            }
+            if let Some(notify) = on_wait.take() {
+                notify();
+            }
+            thread::sleep(poll);
+        }
+    }
+}
 
 /// Opens or creates a private (`0600`) regular lock file at `path` without
 /// following a symbolic link, creating missing parent directories first.
@@ -77,33 +156,18 @@ fn create_private_lock(path: &Path) -> Result<Option<File>> {
 }
 
 fn create_temp_lock(path: &Path, mode: Mode) -> Result<(PathBuf, rustix::fd::OwnedFd)> {
-    const ATTEMPTS: u32 = 100;
-    const NAME_MAX: usize = 255;
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    for _ in 0..ATTEMPTS {
-        let n = LOCK_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let suffix = format!(".{}.{n}.tmp", std::process::id());
-        let candidate = hidden_sibling(path, &suffix)?;
-        let tmp = if candidate
-            .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().len() > NAME_MAX)
-        {
-            parent_dir(path).join(format!(".holo-lock{suffix}"))
-        } else {
-            candidate
-        };
-        match rustix::fs::open(&tmp, flags, mode) {
-            Ok(fd) => return Ok((tmp, fd)),
-            Err(Errno::EXIST) => {}
-            Err(err) => {
-                return Err(std::io::Error::from(err))
-                    .with_context(|| format!("failed to create {}", tmp.display()));
-            }
-        }
-    }
-    bail!(
-        "failed to create a temporary lock file next to {}",
-        path.display()
+    create_unique_temp(
+        path,
+        true,
+        ".holo-lock",
+        "temporary lock file",
+        |tmp| match rustix::fs::open(tmp, flags, mode) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(Errno::EXIST) => Ok(None),
+            Err(err) => Err(std::io::Error::from(err))
+                .with_context(|| format!("failed to create {}", tmp.display())),
+        },
     )
 }
 
@@ -258,7 +322,7 @@ mod tests {
         let (done_tx, done_rx) = mpsc::channel();
         let worker = {
             let path = path.clone();
-            std::thread::spawn(move || {
+            thread::spawn(move || {
                 let file = open_lock(&path).unwrap();
                 lock_waiting(&file, &path, || {
                     wait_tx.send(()).unwrap();
@@ -296,5 +360,20 @@ mod tests {
         assert!(!try_lock_shared(&reader, &path).unwrap());
         drop(writer);
         assert!(try_lock_shared(&reader, &path).unwrap());
+    }
+
+    #[test]
+    fn file_lock_unlocks_on_drop_and_supports_shared_and_exclusive() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("locks/raii.lock");
+        let first = FileLock::try_shared(&path).unwrap().unwrap();
+        let second = FileLock::try_shared(&path).unwrap().unwrap();
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+        drop(first);
+        drop(second);
+        let writer = FileLock::try_exclusive(&path).unwrap().unwrap();
+        assert!(FileLock::try_shared(&path).unwrap().is_none());
+        drop(writer);
+        assert!(FileLock::try_shared(&path).unwrap().is_some());
     }
 }

@@ -295,14 +295,7 @@ fn lacks_block(folder: &Path) -> bool {
 /// or `$HOME/.local/state/holo/agent-guidance-offered`. `None` when
 /// neither is set to an absolute path.
 fn record_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let absolute = |name: &str| {
-        env(name)
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-    };
-    let state = absolute("XDG_STATE_HOME")
-        .or_else(|| absolute("HOME").map(|home| home.join(".local/state")))?;
-    Some(state.join(RECORD))
+    Some(holo_sys::xdg::state_home(env)?.join(RECORD))
 }
 
 /// The folders that holo already offered the guidance for, one absolute

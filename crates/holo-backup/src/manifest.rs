@@ -267,12 +267,12 @@ impl Run {
         file.write_all(toml::to_string(manifest)?.as_bytes())?;
         file.sync_all()?;
         Manifest::read(&self.partial)?;
-        holo_config::sync_dir(&self.partial.join("apps"))?;
+        holo_sys::fs::sync_dir(&self.partial.join("apps"))?;
         self.publish()
     }
 
     pub(crate) fn publish(self) -> Result<()> {
-        holo_config::sync_dir(&self.partial)?;
+        holo_sys::fs::sync_dir(&self.partial)?;
         rustix::fs::renameat_with(
             rustix::fs::CWD,
             &self.partial,
@@ -281,7 +281,7 @@ impl Run {
             rustix::fs::RenameFlags::NOREPLACE,
         )
         .context("publish the backup run")?;
-        holo_config::sync_dir(holo_config::parent_dir(&self.final_path))?;
+        holo_sys::fs::sync_dir(holo_sys::fs::parent_dir(&self.final_path))?;
         Ok(())
     }
 }
@@ -307,7 +307,7 @@ pub(crate) fn backup_dir(config: &Config) -> Result<PathBuf> {
         .backup_dir()
         .context("set backup_dir with `holo config set backup_dir <path>`")?;
     let dir = existing_prefix(&path)?;
-    let config_dir = holo_config::parent_dir(config.path());
+    let config_dir = holo_sys::fs::parent_dir(config.path());
     let protected = [
         ("data_dir", config.data_dir()),
         ("the config folder", config_dir.to_path_buf()),
@@ -354,7 +354,7 @@ pub(crate) fn existing_prefix(path: &Path) -> Result<PathBuf> {
                 ErrorKind::NotFound | ErrorKind::PermissionDenied
             ) =>
         {
-            let parent = holo_config::parent_dir(path);
+            let parent = holo_sys::fs::parent_dir(path);
             let name = path
                 .file_name()
                 .with_context(|| format!("resolve {}", path.display()))?;
