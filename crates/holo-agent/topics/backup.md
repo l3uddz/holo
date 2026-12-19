@@ -37,6 +37,14 @@ A run holds the configuration, `env.toml`, every registered stack and the
 app data. It leaves out `.compose.auto*.yml`. Runs contain secrets: never
 copy or share one.
 
+With `backup_remote` set, `backup_keep_local` can be `0` to stage one run at
+a time and remove the local copy only after upload and post-upload
+verification succeed. On upload or check failure, the run stays in
+`backup_dir` until `holo backup upload` succeeds. While `backup_keep_local`
+is `0`, holo caches non-secret last-run sizes in `backup-last-run.toml`
+next to `config.toml` so free-space checks, `backup_min_free`, `--dry-run`,
+and missing-data checks keep working when `backup_dir` is empty.
+
 ## List and verify runs
 
 - `holo backup ls`: local runs, newest first.
@@ -59,13 +67,18 @@ Restore only when the user asks.
 2. Show the user the result and get a yes.
 3. Run `holo restore <run> <service>`.
 
+If `backup_keep_local` is `0` and `backup_dir` is empty, run
+`holo backup download latest` (or `holo backup download <run>`) before
+`holo restore latest`.
+
 An app restore stops the app's containers and keeps the old data as
 `.<service>.replaced-<time>` in `data_dir`. Never add `--discard-old`,
 `--overwrite-config`, `--config` or `--apps` unless the user asks. A restore
 without an address also writes the configuration and stacks.
 
-Keep the active configuration, `env.toml`, locks and recovery journal outside
-the app folder. A restore checks both links and their targets.
+Keep the active configuration, `env.toml`, `backup-last-run.toml`, locks and
+recovery journal outside the app folder. A restore checks both links and
+their targets.
 
 ## Schedule
 

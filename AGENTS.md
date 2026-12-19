@@ -93,8 +93,10 @@ Cargo workspace; run commands from the repository root.
   `__helper` entry point (depends on `holo-docker-core` rather than
   `holo-docker`). `apps.rs` selects registered apps and reports
   uncovered mounts. `rules.rs` combines backup files, Compose labels and
-  command-line exclusions. `run/` (`mod.rs`, `archive_run.rs` and
-  `retention_run.rs`) plans or writes one backup and applies retention.
+  command-line exclusions. `run/` (`mod.rs`, `archive_run.rs`, `estimate.rs`
+  and `retention_run.rs`) plans or writes one backup, caches per-host last-run
+  estimates in `backup-last-run.toml` beside `config.toml` when
+  `backup_keep_local` is `0`, and applies retention.
   `snapshot.rs` handles btrfs checks, snapshot creation and cleanup.
   `stops.rs` plans the order of container stops and starts and writes
   the recovery journal. `signals.rs` tracks helpers and rclone process
