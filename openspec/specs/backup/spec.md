@@ -157,7 +157,7 @@ An app is one service with data in `<data_dir>/<name>`. holo SHALL archive paths
 
 ### Requirement: Preserve earlier app data when all selected app folders are missing
 
-holo SHALL refuse if all selected app folders are missing and this host's newest healthy local run archived any of them. Recreated folders count as present. holo SHALL refuse if the config file is missing and that run recorded a registered stack. For a missing config file, a real run SHALL first recover containers listed in `backup-stopped`, before it reads `backup_dir`. holo SHALL stop before free space checks, creating `backup_dir`, writing a run or retention. A dry run SHALL warn and exit 0.
+holo SHALL refuse if all selected app folders are missing and this host's newest healthy local or cached run archived any of them. Recreated folders count as present. holo SHALL refuse if the config file is missing and a healthy local run recorded a stack. For a missing config file, a real run SHALL first recover `backup-stopped` containers before reading `backup_dir`. holo SHALL stop before free space checks, creating `backup_dir`, writing a run or retention. A dry run SHALL warn and exit 0.
 
 #### Scenario: Data filesystem is unavailable
 
@@ -173,7 +173,7 @@ holo SHALL refuse if all selected app folders are missing and this host's newest
 
 #### Scenario: First run or earlier run with only configuration
 
-- **GIVEN** no selected app has a data folder, and this host has no earlier healthy local run or its newest healthy local run holds only configuration
+- **GIVEN** no selected app has a data folder, and this host has no earlier healthy local or cached run, or that run holds only configuration
 - **WHEN** the user runs `holo backup create`
 - **THEN** holo writes a healthy run with only the config archive
 
@@ -784,7 +784,7 @@ The dry run SHALL give the free space of `backup_dir` in binary units with one d
 
 ### Requirement: Local retention
 
-After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs of this host in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs of this host, holo SHALL delete nothing.
+After each `holo backup create` that writes a run, and after `holo backup upload`, holo SHALL keep the newest `backup_keep_local` healthy runs of this host in `backup_dir` (runs whose manifest marks every archive complete), and every run and `.partial` folder newer than the oldest of them. Older runs and `.partial` folders whose names are run times are candidates for deletion. With fewer healthy runs of this host, holo SHALL delete nothing. For `backup_keep_local` `0`, see Zero local retention.
 
 #### Scenario: Old runs removed
 
@@ -812,13 +812,19 @@ After each `holo backup create` that writes a run, and after `holo backup upload
 
 ### Requirement: Local retention in the dry run
 
-A dry run SHALL list the local removals that the real run would make and SHALL delete nothing. A plan with a failed app SHALL count as an unhealthy new run, so it pushes out no healthy run. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command.
+A dry run SHALL list the local removals that the real run would make and SHALL delete nothing. A plan with a failed app SHALL count as an unhealthy new run, so it pushes out no healthy run. With `backup_remote` set, it SHALL say that the removals depend on a successful remote listing and uploads and SHALL run no rclone command; when `backup_keep_local` is `0`, a healthy plan SHALL also report that the new run will be removed locally after the remote listing and verified upload succeed.
 
 #### Scenario: Preview local removals with a remote set
 
 - **GIVEN** `backup_keep_local` is `1`, `backup_remote` is set, and there is one older healthy local run of this host
 - **WHEN** the user runs `holo backup create --dry-run`
 - **THEN** holo names the older run as a local removal if the remote listing and uploads succeed, runs no rclone command, and leaves the older run in place
+
+#### Scenario: Preview zero local retention with a remote set
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
+- **WHEN** the user runs `holo backup create --dry-run`
+- **THEN** holo notes that the run would be uploaded to `<backup_remote>/<host>` and that the new run would be removed locally after the remote listing and verified upload succeed, runs no rclone command, and deletes nothing
 
 #### Scenario: Retention after a planning failure
 
@@ -828,7 +834,7 @@ A dry run SHALL list the local removals that the real run would make and SHALL d
 
 ### Requirement: Runs that are not on the remote stay
 
-While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only if it is uploaded or outside the remote window. If the host listing fails, holo SHALL delete no local run. Local retention SHALL keep and note each run whose manifest names another host. If finished local runs of this host in the remote window still need upload, holo SHALL warn once with that count and how many retention kept.
+While `backup_remote` is set, local retention SHALL delete a finished candidate run of this host only if it is uploaded or outside the remote window. If the host listing fails, holo SHALL delete no local run. Local retention SHALL keep and note each run whose manifest names another host. If finished local runs of this host in the remote window still need upload, holo SHALL warn once with that count and how many retention kept. Zero local retention uses confirmed remote runs.
 
 #### Scenario: Upload failed
 
@@ -906,7 +912,7 @@ On a terminal, holo SHALL update one line for the oldest running step at most fi
 
 ### Requirement: Space check before a backup
 
-Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run for this host in `backup_dir`: the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
+Before it stops any container or writes any archive, `holo backup create` SHALL estimate the size of the new run from the newest healthy run for this host in `backup_dir` (or `backup-last-run.toml` if none is local): the size of its `holo.tar.zst` plus the size of each selected app's archive in it. When the free space of `backup_dir` is smaller than that estimate, holo SHALL fail, name both sizes, and write no run. When it has no earlier run to estimate from, holo SHALL note so and go on.
 
 #### Scenario: Disk too small
 
@@ -928,11 +934,11 @@ Before it stops any container or writes any archive, `holo backup create` SHALL 
 
 ### Requirement: Archive progress
 
-While holo archives an app, the progress line SHALL count the compressed bytes that holo has written. Its total SHALL be an estimate: the size of that app's complete archive in the newest healthy run for this host in `backup_dir`. Without such a run, the line SHALL show the bytes done and the speed only.
+While holo archives an app, the progress line SHALL count the compressed bytes that holo has written. Its total SHALL be an estimate: the size of that app's complete archive in the newest healthy run for this host in `backup_dir` (or from `backup-last-run.toml` when no healthy run for this host is in `backup_dir`). Without such a run, the line SHALL show the bytes done and the speed only.
 
 #### Scenario: First backup of an app
 
-- **GIVEN** no earlier run in `backup_dir` holds an archive of `plex`
+- **GIVEN** no earlier run in `backup_dir` or cached metadata holds an archive of `plex`
 - **WHEN** holo archives `plex`
 - **THEN** the progress line shows the bytes done and the speed, without a total
 
@@ -1102,3 +1108,57 @@ When an extended attribute of a live file grows between its size check and read,
 - **GIVEN** an extended attribute listed on a file disappears before its value is read
 - **WHEN** holo archives the app
 - **THEN** holo warns and skips that extended attribute while completing the app archive
+
+### Requirement: Zero local retention requires a backup remote
+
+When `backup_keep_local` is `0` and `backup_remote` is unset, `holo backup create` (with or without `--dry-run`) SHALL fail before stopping containers, writing any run, or deleting any local run, naming `backup_remote` and `backup_keep_local`.
+
+#### Scenario: Zero local retention without backup_remote is refused
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is unset
+- **WHEN** the user runs `holo backup create` or `holo backup create --dry-run`
+- **THEN** holo fails before stopping any container, writing any run, or deleting any local run, and the error names `backup_remote` and `backup_keep_local`
+
+### Requirement: Zero local retention
+
+When `backup_keep_local` is `0` and `backup_remote` is set, local retention SHALL delete a finished run of this host only if it is confirmed uploaded or, with no failed pre-upload check in this pass, strictly older than the newest `backup_keep_remote` confirmed healthy remote runs. `.partial` and manifestless folders SHALL be deleted only with no failed check and a strictly newer healthy remote run. Without a remote listing, it SHALL delete nothing.
+
+#### Scenario: Zero local retention removes local copy after verified upload
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
+- **WHEN** `holo backup create` writes a run, uploads it to `backup_remote`, and passes post-upload verification (`rclone check` or `rclone cryptcheck` and remote `manifest.toml` verification)
+- **THEN** holo removes the local run folder (and any older uploaded local runs of this host), leaving `backup_dir` free of those runs, and logs `· removed run <name>` for each
+
+#### Scenario: Zero local retention removes older partial run once a newer healthy run is on the remote
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, and `backup_dir` holds `20261201T030000Z.partial`
+- **WHEN** `holo backup create` writes and uploads the healthy run `20261202T030000Z`
+- **THEN** holo removes both `20261201T030000Z.partial` and `20261202T030000Z` locally
+
+#### Scenario: Upload or verification fails with zero local retention
+
+- **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
+- **WHEN** `holo backup create` writes a run, and its upload (such as a Google Drive daily upload limit) or post-upload check fails
+- **THEN** holo keeps the run in `backup_dir`, warns that 1 local run is not on the remote yet and that local retention kept 1 of them, tells the user to run `holo backup upload` when the remote works, and exits with 1
+
+#### Scenario: Pre-upload check failure keeps older un-uploaded local run under zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_keep_remote` is `1`, the remote has no confirmed healthy run, `backup_dir` holds an older healthy local run A and a newer local run B whose archive changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns that B failed its pre-upload check, deletes neither A nor B, and exits with 1
+
+### Requirement: Cached last healthy run estimate
+
+When `backup_keep_local` is `0`, holo SHALL save non-secret per-host run size and stack/app metadata in `backup-last-run.toml` beside the config file (mode `0600`, atomic symlink-safe write) after a healthy run and before `remote::maintain` deletes local runs. When `backup_dir` holds a healthy local run for this host, holo SHALL use it; otherwise it SHALL fall back to `backup-last-run.toml` (ignoring corrupt or symlinked files with a warning) without invoking `rclone`.
+
+#### Scenario: Estimate survives empty backup_dir under zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, an earlier healthy run for this host had a 250.0 GiB archive of `plex` and was removed locally after verified upload so `backup_dir` is empty, and `backup_min_free` is `100G`
+- **WHEN** `backup_dir` has 300.0 GiB free and the user runs `holo backup create --dry-run` or `holo backup create`
+- **THEN** holo uses the cached 250.0 GiB estimate without invoking `rclone`, reports the estimated run size and 50.0 GiB left after the run, and skips the backup because 50.0 GiB is below `backup_min_free`
+
+#### Scenario: Data filesystem is unavailable when backup_dir is empty under zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_remote` is set, an earlier healthy run archived `plex` and was removed locally after verified upload so `backup_dir` is empty (while `backup-last-run.toml` holds its metadata), and `data_dir` is missing or empty
+- **WHEN** the user runs `holo backup create`
+- **THEN** holo reports that no app has a data folder and names the cached earlier run, stops no container, writes no run, and exits with 1
