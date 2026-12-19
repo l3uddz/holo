@@ -269,19 +269,47 @@ fn stopped_at_once(signal: i32, journal: &Path) {
 }
 
 fn cancel_helpers(env: &[(String, String)], state: &State) {
-    if let Ok(children) = state.children.lock() {
-        for (name, &pid) in children.iter() {
-            if proc::output(proc::docker_env(env).args(["kill", name])).is_err() {
-                // The Docker client can still be starting the container.
-                // Terminate its process group so its streams close.
-                if let Ok(raw) = i32::try_from(pid)
-                    && let Some(pid) = Pid::from_raw(raw)
-                {
-                    kill_group(pid, Signal::KILL);
-                }
-            }
+    cancel_helpers_with(state, |name| {
+        proc::output(proc::docker_env(env).args(["kill", name])).is_ok()
+    });
+}
+
+fn cancel_helpers_with(state: &State, mut kill_container: impl FnMut(&str) -> bool) {
+    let snapshot: Vec<(String, u32)> = match state.children.lock() {
+        Ok(children) => children
+            .iter()
+            .map(|(name, &pid)| (name.clone(), pid))
+            .collect(),
+        Err(_) => return,
+    };
+    for (name, pid) in snapshot {
+        if kill_container(&name) {
+            continue;
+        }
+        // The Docker client may still be starting the container. Kill its
+        // process group while holding `children` so the PID stays reserved,
+        // then retry `docker kill` once outside the lock in case the daemon
+        // created the container right before the client exited.
+        if kill_tracked_group(state, &name, pid) {
+            let _ = kill_container(&name);
         }
     }
+}
+
+fn kill_tracked_group(state: &State, name: &str, pid: u32) -> bool {
+    let Ok(children) = state.children.lock() else {
+        return false;
+    };
+    if children.get(name) != Some(&pid) {
+        return false;
+    }
+    if let Ok(raw) = i32::try_from(pid)
+        && let Some(pgid) = Pid::from_raw(raw)
+    {
+        kill_group(pgid, Signal::KILL);
+        return true;
+    }
+    false
 }
 
 impl Drop for Interrupt {
@@ -380,5 +408,59 @@ mod tests {
             with_journal.contains("holo backup create") && with_journal.contains("holo restore"),
             "{with_journal}"
         );
+    }
+
+    #[test]
+    fn cancel_helpers_releases_children_lock_during_docker_kill() {
+        let state = State::default();
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert("holo-helper-1".to_owned(), 999_999);
+        let mut calls = 0;
+        cancel_helpers_with(&state, |name| {
+            calls += 1;
+            // Lock must be free during the blocking `docker kill` call so
+            // parallel worker threads can unregister finished helpers.
+            let mut guard = state
+                .children
+                .try_lock()
+                .expect("children lock must not be held across docker kill");
+            assert_eq!(guard.remove(name), Some(999_999));
+            false
+        });
+        // Because the helper finished and unregistered before re-check,
+        // neither `kill_group` nor a retry `docker kill` runs.
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn cancel_helpers_kills_group_and_retries_docker_kill_once() {
+        use std::os::unix::process::{CommandExt as _, ExitStatusExt as _};
+
+        let mut child = Command::new("sleep")
+            .arg("60")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let state = State::default();
+        state
+            .children
+            .lock()
+            .unwrap()
+            .insert("holo-helper-2".to_owned(), child.id());
+
+        let mut attempts = 0;
+        cancel_helpers_with(&state, |name| {
+            assert_eq!(name, "holo-helper-2");
+            assert!(state.children.try_lock().is_ok());
+            attempts += 1;
+            false
+        });
+
+        let status = child.wait().unwrap();
+        assert_eq!(attempts, 2);
+        assert_eq!(status.signal(), Some(Signal::KILL.as_raw()));
     }
 }
