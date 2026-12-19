@@ -8,6 +8,7 @@ use holo_config::{Config, dangling_link_error};
 use serde_json::Value;
 
 use crate::compose;
+use crate::nocow::{self, Mount};
 use crate::registry::{StackNesting, stack_nesting};
 use crate::stack::Stack;
 
@@ -31,16 +32,22 @@ pub struct ServiceView {
     pub enabled: bool,
 }
 
-/// A Compose service projected to backup labels and mounts.
+/// A Compose service projected to backup labels, `holo.btrfs.nocow` label, and
+/// mounts.
 pub struct ComposeService {
     /// Compose service name.
     pub name: String,
     /// Labels whose names start with `holo.backup.`.
     pub backup_labels: BTreeMap<String, String>,
+    /// Unescaped `holo.btrfs.nocow` label value, if present as a string.
+    pub nocow_label: Option<String>,
     /// Host bind sources.
     pub binds: Vec<Bind>,
     /// Names of named volumes.
     pub volumes: Vec<String>,
+    /// All container mounts (`volumes` and `tmpfs`) for resolving
+    /// `holo.btrfs.nocow` paths during restore.
+    pub mounts: Vec<Mount>,
 }
 
 /// A resolved bind source.
@@ -156,12 +163,16 @@ fn project(value: &Value) -> Vec<ComposeService> {
                     Some((name.clone(), compose::unescape(value.as_str()?)))
                 })
                 .collect();
+            let nocow_label = nocow::extract_label(name, service, true).ok().flatten();
+            let mounts = nocow::mounts_from_resolved(service);
             let volumes = service["volumes"].as_array().into_iter().flatten();
             let mut projected = ComposeService {
                 name: name.clone(),
                 backup_labels,
+                nocow_label,
                 binds: Vec::new(),
                 volumes: Vec::new(),
+                mounts,
             };
             for mount in volumes {
                 let Some(source) = mount["source"].as_str() else {

@@ -229,6 +229,68 @@ pub fn hidden_sibling(path: &Path, suffix: &str) -> Result<PathBuf> {
     Ok(path.with_file_name(hidden))
 }
 
+/// Resolves existing ancestors too, so a folder that does not exist yet
+/// cannot bypass a containment check through a symlink at its parent.
+/// When a folder blocks traversal, keeps the names below it as written.
+///
+/// # Errors
+///
+/// Fails when `path` is a dangling or unreadable symlink, or when
+/// canonicalization fails for another OS error.
+pub fn existing_prefix(path: &Path) -> Result<PathBuf> {
+    match path.canonicalize() {
+        Ok(real) => Ok(real),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let parent = parent_dir(path);
+            let name = path
+                .file_name()
+                .with_context(|| format!("resolve {}", path.display()))?;
+            // `parent` and `name` drop a trailing `/` or `/.`, which would make
+            // `lstat` follow the link.
+            if fs::symlink_metadata(parent.join(name)).is_ok_and(|meta| meta.is_symlink()) {
+                if err.kind() == io::ErrorKind::NotFound {
+                    bail!("{} is a dangling link", path.display());
+                }
+                bail!("cannot resolve the link {}: {err}", path.display());
+            }
+            Ok(existing_prefix(parent)?.join(name))
+        }
+        Err(err) => Err(err).with_context(|| format!("resolve {}", path.display())),
+    }
+}
+
+/// Like [`existing_prefix`], but a dangling link at `path` itself resolves
+/// to its real parent folder joined with its name.
+///
+/// # Errors
+///
+/// Fails when an ancestor cannot be resolved or `path` fails for a reason
+/// other than being a dangling symbolic link.
+pub fn existing_prefix_or_dangling(path: &Path) -> Result<PathBuf> {
+    existing_prefix(path).or_else(|err| {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(err);
+        };
+        let link = parent.join(name);
+        let dangling = fs::symlink_metadata(&link).is_ok_and(|meta| meta.is_symlink())
+            && matches!(fs::metadata(&link), Err(err) if err.kind() == io::ErrorKind::NotFound);
+        if !dangling {
+            return Err(err);
+        }
+        let parent = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        Ok(existing_prefix(parent)?.join(name))
+    })
+}
+
 /// Whether `path` exists as a regular file without following a symbolic link.
 ///
 /// # Errors
