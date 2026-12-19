@@ -196,7 +196,8 @@ GITHUB_TOKEN="$(gh auth token)" holo update
 A token that you store with `holo env`, or export for your whole shell, also
 reaches `docker compose` and plugins, as every key setting does. holo sends
 the token only to `https://api.github.com`. When GitHub redirects a download
-to its asset storage, holo drops the token. holo never logs the token or a
+to another origin, holo drops the token and API version header and never
+re-attaches them on any later redirect. holo never logs the token or a
 download URL.
 
 ## If something goes wrong

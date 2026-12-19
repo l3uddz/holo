@@ -7,7 +7,7 @@
 //! header, because download URLs carry signed query strings.
 
 use std::fmt;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
@@ -39,6 +39,12 @@ const ERROR_LIMIT: u64 = 4096;
 
 /// The largest release description holo reads.
 const JSON_LIMIT: u64 = 1024 * 1024;
+
+/// Total deadline for JSON metadata and small downloads (such as `SHA256SUMS`).
+const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Total deadline across redirect hops for larger release archive downloads.
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// GitHub's rate limit stopped a request, so later requests would fail too.
 #[derive(Debug)]
@@ -117,8 +123,10 @@ impl Client {
     ///
     /// # Errors
     ///
-    /// Returns an error if the release request fails or the response is invalid.
+    /// Returns an error if `repo` is not a valid `owner/name`, the release
+    /// request fails, or the response is invalid.
     pub fn latest(&self, repo: &str) -> Result<Release> {
+        holo_config::check_repository(repo)?;
         debug!("reading the latest release of {repo}");
         let url = format!("{}/repos/{repo}/releases/latest", self.base);
         let json = self.get(&url, Accept::Json, JSON_LIMIT, repo, "the latest release")?;
@@ -145,9 +153,27 @@ impl Client {
         what: &str,
     ) -> Result<Vec<u8>> {
         let mut uri = parse(url)?;
+        // Once a redirect leaves the API origin, never re-attach API headers even
+        // if a subsequent redirect bounces back to it.
+        let mut on_api = may_send_token(&uri, &self.api);
+        let total = if accept == Accept::Json || limit <= JSON_LIMIT {
+            METADATA_TIMEOUT
+        } else {
+            DOWNLOAD_TIMEOUT
+        };
+        let deadline = Instant::now() + total;
         for _ in 0..=MAX_REDIRECTS {
-            match self.hop(&uri, accept, repo, what)? {
-                Hop::Redirect(next) => uri = next,
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or_else(|| {
+                    anyhow!("failed to request {what} of {repo}: the request timed out")
+                })?;
+            match self.hop(&uri, accept, on_api, remaining, repo, what)? {
+                Hop::Redirect(next) => {
+                    on_api &= may_send_token(&next, &self.api);
+                    uri = next;
+                }
                 Hop::Done(mut response) => {
                     return response
                         .body_mut()
@@ -164,10 +190,18 @@ impl Client {
     }
 
     /// Sends one request and decides what its answer means.
-    fn hop(&self, uri: &Uri, accept: Accept, repo: &str, what: &str) -> Result<Hop> {
+    fn hop(
+        &self,
+        uri: &Uri,
+        accept: Accept,
+        on_api: bool,
+        timeout: Duration,
+        repo: &str,
+        what: &str,
+    ) -> Result<Hop> {
         check_transport(uri, LOOPBACK_HTTP)?;
         let mut response = self
-            .send(uri, accept)
+            .send(uri, accept, on_api, timeout)
             .map_err(|err| anyhow!("failed to request {what} of {repo}: {}", describe(&err)))?;
         let status = response.status().as_u16();
         if (300..400).contains(&status) {
@@ -204,19 +238,25 @@ impl Client {
         &self,
         uri: &Uri,
         accept: Accept,
+        on_api: bool,
+        timeout: Duration,
     ) -> Result<ureq::http::Response<ureq::Body>, ureq::Error> {
         let mut request = self
             .agent
             .get(uri.clone())
             .header("Accept", accept.header())
-            .header("User-Agent", &self.user_agent)
-            .header("X-GitHub-Api-Version", API_VERSION);
-        if let Some(token) = &self.token
-            && may_send_token(uri, &self.api)
-        {
-            request = request.header("Authorization", format!("Bearer {}", token.expose()));
+            .header("User-Agent", &self.user_agent);
+        if on_api {
+            request = request.header("X-GitHub-Api-Version", API_VERSION);
+            if let Some(token) = &self.token {
+                request = request.header("Authorization", format!("Bearer {}", token.expose()));
+            }
         }
-        request.call()
+        request
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
+            .call()
     }
 }
 
@@ -638,5 +678,101 @@ mod tests {
         };
         let err = client.download("a/b", &asset, 10).unwrap_err();
         assert!(err.to_string().contains("more than 5 times"), "{err}");
+    }
+
+    #[test]
+    fn latest_rejects_invalid_repo_names_before_requesting() {
+        let client = Client {
+            agent: agent(true).unwrap(),
+            api: github(),
+            base: API.to_owned(),
+            token: None,
+            user_agent: "holo/test".to_owned(),
+        };
+        for repo in [
+            "",
+            "only-one",
+            "../escape",
+            "owner/repo/extra",
+            "owner/repo?foo=1",
+            "owner/repo#frag",
+        ] {
+            let err = client.latest(repo).unwrap_err();
+            assert!(err.to_string().contains("owner/name"), "{repo}: {err:#}");
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    fn read_http_request(stream: &mut std::net::TcpStream) -> (String, String) {
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut first = String::new();
+        reader.read_line(&mut first).unwrap();
+        let mut headers = String::new();
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap() > 2 {
+            headers.push_str(&line);
+            line.clear();
+        }
+        (first, headers.to_ascii_lowercase())
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn bounced_redirect_never_reattaches_token_or_api_version() {
+        let api_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_base = format!("http://{}", api_listener.local_addr().unwrap());
+        let other_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_base = format!("http://{}", other_listener.local_addr().unwrap());
+
+        let api_for_other = api_base.clone();
+        let other_handle = thread::spawn(move || {
+            let (mut stream, _) = other_listener.accept().unwrap();
+            let (_, headers) = read_http_request(&mut stream);
+            assert!(!headers.contains("authorization:"), "{headers}");
+            assert!(!headers.contains("x-github-api-version:"), "{headers}");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {api_for_other}/bounced\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(reply.as_bytes()).unwrap();
+        });
+
+        let api_handle = thread::spawn(move || {
+            let (mut first, _) = api_listener.accept().unwrap();
+            let (_, headers) = read_http_request(&mut first);
+            assert!(
+                headers.contains("authorization: bearer secret-tok"),
+                "{headers}"
+            );
+            assert!(headers.contains("x-github-api-version:"), "{headers}");
+            let reply = format!(
+                "HTTP/1.1 302 Found\r\nLocation: {other_base}/storage\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            first.write_all(reply.as_bytes()).unwrap();
+
+            let (mut second, _) = api_listener.accept().unwrap();
+            let (req, headers) = read_http_request(&mut second);
+            assert!(req.starts_with("GET /bounced "), "{req}");
+            assert!(!headers.contains("authorization:"), "{headers}");
+            assert!(!headers.contains("x-github-api-version:"), "{headers}");
+            second
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+
+        let client = Client {
+            agent: agent(true).unwrap(),
+            api: Origin::of(&uri(&api_base)).unwrap(),
+            base: api_base.clone(),
+            token: Some(Secret::new("secret-tok".to_owned())),
+            user_agent: "holo/test".to_owned(),
+        };
+        let asset = Asset {
+            name: "SHA256SUMS".to_owned(),
+            url: format!("{api_base}/asset"),
+        };
+        let body = client.download("a/b", &asset, 64).unwrap();
+        assert_eq!(body, b"ok");
+        api_handle.join().unwrap();
+        other_handle.join().unwrap();
     }
 }

@@ -341,10 +341,65 @@ fn the_token_goes_to_the_api_only() {
     for seen in &storage {
         assert_eq!(seen.headers.get("authorization"), None, "{}", seen.path);
         assert_eq!(
+            seen.headers.get("x-github-api-version"),
+            None,
+            "{}",
+            seen.path
+        );
+        assert_eq!(
             seen.headers.get("accept").map(String::as_str),
             Some("application/octet-stream")
         );
     }
+}
+
+#[test]
+fn bounced_redirect_never_reattaches_token_or_api_version() {
+    let fx = Fixture::new();
+    let archive_bytes = archive(&[("holo-hello", b"#!/bin/sh\necho hi\n")]);
+    let sums = format!("{}  holo-hello-{TARGET}.tar.gz\n", hex(&archive_bytes));
+    let api_base = fx.github.api.base();
+    let storage_base = fx.github.storage.base();
+    let release = serde_json::json!({
+        "tag_name": "v1.0.0",
+        "assets": [
+            { "name": format!("holo-hello-{TARGET}.tar.gz"), "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/example/holo-hello/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route("/assets/sums", Reply::ok(sums));
+    // API -> storage -> bounced back to API `/bounced-archive`.
+    fx.github.api.route(
+        "/assets/archive",
+        Reply::status(302).header("Location", &format!("{storage_base}/hop")),
+    );
+    fx.github.storage.route(
+        "/hop",
+        Reply::status(302).header("Location", &format!("{api_base}/bounced-archive")),
+    );
+    fx.github
+        .api
+        .route("/bounced-archive", Reply::ok(archive_bytes));
+
+    fx.holo()
+        .env("GITHUB_TOKEN", TOKEN)
+        .args(["plugin", "add", "hello", "example/holo-hello"])
+        .assert()
+        .success();
+
+    let bounced = fx
+        .github
+        .api
+        .seen()
+        .into_iter()
+        .find(|seen| seen.path == "/bounced-archive")
+        .expect("bounced request reached API");
+    assert_eq!(bounced.headers.get("authorization"), None);
+    assert_eq!(bounced.headers.get("x-github-api-version"), None);
 }
 
 #[test]
