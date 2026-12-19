@@ -44,6 +44,16 @@ const FILTERS: &[&str] = &[
     "RCLONE_HASH_FILTER",
     "RCLONE_COMPARE_DEST",
     "RCLONE_COPY_DEST",
+    "RCLONE_LOG_FILE",
+    "RCLONE_SYSLOG",
+    "RCLONE_IGNORE_ERRORS",
+    "RCLONE_BACKUP_DIR",
+    "RCLONE_SUFFIX",
+    "RCLONE_SUFFIX_KEEP_EXTENSION",
+    "RCLONE_IMMUTABLE",
+    "RCLONE_MAX_DELETE",
+    "RCLONE_MAX_DELETE_SIZE",
+    "RCLONE_NO_CHECK_DEST",
 ];
 
 pub(crate) fn host_path(remote: &str, host: &str) -> Result<String> {
@@ -378,6 +388,16 @@ mod tests {
             "RCLONE_METADATA_FILTER",
             "RCLONE_FILES_FROM0",
             "RCLONE_UPDATE",
+            "RCLONE_LOG_FILE",
+            "RCLONE_SYSLOG",
+            "RCLONE_IGNORE_ERRORS",
+            "RCLONE_BACKUP_DIR",
+            "RCLONE_SUFFIX",
+            "RCLONE_SUFFIX_KEEP_EXTENSION",
+            "RCLONE_IMMUTABLE",
+            "RCLONE_MAX_DELETE",
+            "RCLONE_MAX_DELETE_SIZE",
+            "RCLONE_NO_CHECK_DEST",
         ] {
             assert!(removed.contains(variable));
         }

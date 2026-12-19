@@ -170,6 +170,9 @@ esac
 const RCLONE: &str = r#"#!/bin/sh
 set -eu
 printf '%s\n' "$*" >> "$FAKE_ROOT/rclone.log"
+if [ -n "${FAKE_RCLONE_ENV_LOG-}" ]; then
+    env > "$FAKE_RCLONE_ENV_LOG"
+fi
 [ -z "${TOKEN-}" ]
 operation=$1
 [ "$2" = --log-level ] && [ "$4" = --use-json-log ]
@@ -305,6 +308,7 @@ print(json.dumps([
         case "${FAKE_RCLONE_DAMAGE-}" in
             size) truncate -s 1 "$target/holo.tar.zst" ;;
             hash) dd if=/dev/zero of="$target/holo.tar.zst" bs=1 count=1 conv=notrunc status=none ;;
+            host) sed -i 's/^host = "[^"]*"/host = "other"/' "$target/manifest.toml" ;;
         esac
         ;;
     check)
@@ -7253,4 +7257,90 @@ fn backup_schedule_ignores_relative_xdg_config_home() {
         !fx.path("config/here/systemd/user/holo-backup.timer")
             .exists()
     );
+}
+
+#[test]
+fn rclone_strips_disruptive_logging_and_backup_dir_env_vars() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    let env_log = fx.path("rclone-env.log");
+    fx.remote()
+        .args(["backup", "ls", "--remote"])
+        .env("FAKE_RCLONE_ENV_LOG", &env_log)
+        .env("RCLONE_LOG_FILE", "/tmp/rclone.log")
+        .env("RCLONE_SYSLOG", "true")
+        .env("RCLONE_IGNORE_ERRORS", "true")
+        .env("RCLONE_BACKUP_DIR", "copy:trash")
+        .env("RCLONE_SUFFIX", ".bak")
+        .env("RCLONE_NO_CHECK_DEST", "true")
+        .env("RCLONE_CONFIG", "/srv/rclone.conf")
+        .assert()
+        .success();
+    let seen = fs::read_to_string(&env_log).unwrap();
+    for stripped in [
+        "RCLONE_LOG_FILE=",
+        "RCLONE_SYSLOG=",
+        "RCLONE_IGNORE_ERRORS=",
+        "RCLONE_BACKUP_DIR=",
+        "RCLONE_SUFFIX=",
+        "RCLONE_NO_CHECK_DEST=",
+    ] {
+        assert!(!seen.contains(stripped), "leaked {stripped} in:\n{seen}");
+    }
+    assert!(seen.contains("RCLONE_CONFIG=/srv/rclone.conf"), "{seen}");
+}
+
+#[test]
+fn download_rejects_mismatched_manifest_host_after_copy() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    fx.move_to_remote(FIRST_RUN, "host");
+    fx.remote()
+        .args(["backup", "download", FIRST_RUN])
+        .env("FAKE_RCLONE_DAMAGE", "host")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "downloaded manifest names another host (other)",
+        ));
+    assert!(!fx.path("backups").join(FIRST_RUN).exists());
+    assert!(
+        fx.path("backups")
+            .join(format!("{FIRST_RUN}.partial"))
+            .is_dir()
+    );
+}
+
+#[test]
+fn combined_listing_keeps_same_timestamp_finished_and_partial_runs_distinct() {
+    let fx = Fixture::with_rclone();
+    fx.seed_run(FIRST_RUN);
+    let partial = fx.path("backups").join(format!("{FIRST_RUN}.partial"));
+    fs::create_dir(&partial).unwrap();
+    fs::write(partial.join("holo.tar.zst"), "partial").unwrap();
+    fx.write(
+        &format!("remote/servers/host/{FIRST_RUN}/manifest.toml"),
+        "marker",
+    );
+    let output = fx
+        .remote()
+        .args(["backup", "ls", "--all"])
+        .output()
+        .unwrap();
+    output.clone().assert().success();
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let lines = columns(&stdout);
+    assert_eq!(lines.len(), 3, "{stdout}");
+    assert!(
+        lines[0].starts_with(&format!("{FIRST_RUN}.partial local incomplete")),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        lines[1].starts_with(&format!("{FIRST_RUN} local+remote complete")),
+        "{}",
+        lines[1]
+    );
+    assert!(lines[2].starts_with("total 2 runs "), "{}", lines[2]);
 }

@@ -116,18 +116,21 @@ pub(crate) fn write_json(
 fn join(
     local: impl IntoIterator<Item = LocalRun>,
     remote: impl IntoIterator<Item = RemoteRun>,
-) -> BTreeMap<String, Entry> {
+) -> BTreeMap<(String, bool), Entry> {
     let mut runs = BTreeMap::new();
     for run in local {
-        let key = run.base_name().to_owned();
-        runs.insert(key, Entry::Local(run, None));
+        let base = run.base_name().to_owned();
+        let partial = run.name != base;
+        runs.insert((base, partial), Entry::Local(run, None));
     }
     for run in remote {
-        match runs.get_mut(&run.name) {
-            Some(Entry::Local(_, copy)) => *copy = Some(run.uploaded),
-            _ => {
-                runs.insert(run.name.clone(), Entry::Remote(run));
-            }
+        let key = (run.name.clone(), false);
+        if let Some(Entry::Local(_, copy)) = runs.get_mut(&key) {
+            *copy = Some(run.uploaded);
+        } else if let Some(Entry::Local(_, copy)) = runs.get_mut(&(run.name.clone(), true)) {
+            *copy = Some(run.uploaded);
+        } else {
+            runs.insert(key, Entry::Remote(run));
         }
     }
     runs
@@ -206,5 +209,36 @@ mod tests {
     #[test]
     fn no_runs_print_nothing() {
         assert_eq!(render(Vec::new(), Vec::new()), "");
+    }
+
+    #[test]
+    fn same_timestamp_finished_and_partial_local_runs_stay_distinct() {
+        let text = render(
+            vec![
+                local("20261202T030000Z.partial", LocalRunState::Incomplete, 10),
+                local("20261202T030000Z", LocalRunState::Complete, 2048),
+            ],
+            vec![remote("20261202T030000Z", true, 2100)],
+        );
+        assert_eq!(
+            text,
+            "20261202T030000Z.partial (1d ago)  local         incomplete  2 apps  10 B     snapshot\n\
+             20261202T030000Z (1d ago)          local+remote  complete    2 apps  2.0 KiB  snapshot\n\
+             total  2 runs  2.0 KiB\n"
+        );
+
+        let local_only = render(
+            vec![
+                local("20261202T030000Z", LocalRunState::Complete, 2048),
+                local("20261202T030000Z.partial", LocalRunState::Incomplete, 10),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            local_only,
+            "20261202T030000Z.partial (1d ago)  local  incomplete  2 apps  10 B     snapshot\n\
+             20261202T030000Z (1d ago)          local  complete    2 apps  2.0 KiB  snapshot\n\
+             total  2 runs  2.0 KiB\n"
+        );
     }
 }

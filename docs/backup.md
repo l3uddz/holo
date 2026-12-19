@@ -212,6 +212,12 @@ run on this host. The next backup, or `holo backup upload`, uploads it
 later. holo sets `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=true` for this, and
 other remote types ignore it. To let rclone keep retrying instead, set
 `RCLONE_DRIVE_STOP_ON_UPLOAD_LIMIT=false` in the environment of holo.
+When holo runs rclone, it clears `RCLONE_*` variables that filter, skip,
+redirect, or reroute files or logs (such as `RCLONE_EXCLUDE`,
+`RCLONE_MAX_SIZE`, `RCLONE_LOG_FILE`, `RCLONE_SYSLOG`,
+`RCLONE_IGNORE_ERRORS`, `RCLONE_BACKUP_DIR`, `RCLONE_SUFFIX*`,
+`RCLONE_IMMUTABLE`, `RCLONE_MAX_DELETE*`, and `RCLONE_NO_CHECK_DEST`), and
+keeps backend settings such as `RCLONE_CONFIG`.
 
 holo copies runs into the host's folder on the remote. If you want to use
 a subfolder, set `backup_remote` to a value such as `holo_backup:servers`.
@@ -267,7 +273,9 @@ total  3 runs  4.9 GiB
 Each run gets one line. The word after the age says where the run is:
 `local`, `remote`, or `local+remote` for a run in both places. A run with a
 local copy shows the fields of `holo backup ls`. If the remote copy of such a
-run has no manifest, the place is `local+remote(incomplete)`. The remote half
+run has no manifest, the place is `local+remote(incomplete)`. When
+`backup_dir` holds both `<run>` and `<run>.partial` with the same time,
+holo lists both as separate lines. The remote half
 lists only this host's folder, so you can't combine `--all` with `--remote`
 or `--host`. The local half lists every run in `backup_dir`, as
 `holo backup ls` does, including a run that you downloaded from another
@@ -294,9 +302,11 @@ holo restore 20261201T030000Z --dry-run
 holo restore 20261201T030000Z
 ```
 
-holo downloads the run to `backup_dir` and checks each archive that the
+holo downloads the run to `backup_dir`, checks that the downloaded manifest
+belongs to the requested host, and checks each archive that the
 manifest marks complete. The checks show paths inside the run, such as
-`apps/plex.tar.zst`. holo reports the download when the checks pass.
+`apps/plex.tar.zst`. If you interrupt holo during the checks, it stops
+promptly, leaves `<run>.partial` unpublished, and exits with 130. holo reports the download when the checks pass.
 If the download fails, holo leaves a `.partial` folder. Remove that folder
 before you download the same run again.
 

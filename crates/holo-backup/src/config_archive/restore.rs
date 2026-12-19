@@ -167,22 +167,22 @@ fn unpack_config(file: File, parent: &Path, stacks: usize) -> Result<(TempDir, D
     Ok((dir, modes))
 }
 
-pub(crate) fn verify(file: File, stacks: usize) -> Result<()> {
-    config_members(file, stacks, |entry, _| {
+pub(crate) fn verify(input: impl io::Read, stacks: usize) -> Result<()> {
+    config_members(input, stacks, |entry, _| {
         io::copy(entry, &mut io::sink())?;
         Ok(())
     })
 }
 
-fn config_members(
-    file: File,
+fn config_members<R: io::Read>(
+    input: R,
     stacks: usize,
     mut consume: impl FnMut(
-        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<File>>>,
+        &mut tar::Entry<'_, zstd::Decoder<'_, io::BufReader<R>>>,
         &Path,
     ) -> Result<()>,
 ) -> Result<()> {
-    let mut archive = tar::Archive::new(zstd::Decoder::new(file)?);
+    let mut archive = tar::Archive::new(zstd::Decoder::new(input)?);
     archive.set_preserve_permissions(true);
     archive.set_overwrite(false);
     let mut seen = HashMap::new();

@@ -166,31 +166,66 @@ pub(crate) fn archives_valid<'a>(
     archives: impl Iterator<Item = &'a Archive>,
     display_root: &Path,
 ) -> bool {
-    let mut valid = true;
-    for archive in archives {
-        let relative = archive_path(Path::new(""), archive);
-        let label = display_root.join(&relative);
-        if let Err(err) = verify_archive(archive, &dir.join(relative), &label, manifest) {
-            warn!("{}: {err:#}", label.display());
-            valid = false;
-        } else {
-            done!("verified {}", label.display());
-        }
-    }
-    valid
+    archives_valid_until(dir, manifest, archives, display_root, &|| false).unwrap_or(false)
 }
 
-fn verify_archive(archive: &Archive, path: &Path, label: &Path, manifest: &Manifest) -> Result<()> {
-    let file = checked_file_as(archive, path, label, &|| false)?;
+pub(crate) fn archives_valid_until<'a>(
+    dir: &Path,
+    manifest: &Manifest,
+    archives: impl Iterator<Item = &'a Archive>,
+    display_root: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<bool> {
+    let mut valid = true;
+    for archive in archives {
+        if cancelled() {
+            return Err(Cancelled.into());
+        }
+        let relative = archive_path(Path::new(""), archive);
+        let label = display_root.join(&relative);
+        match verify_archive(archive, &dir.join(relative), &label, manifest, cancelled) {
+            Ok(()) => done!("verified {}", label.display()),
+            Err(err) if is_cancelled(&err) || cancelled() => return Err(Cancelled.into()),
+            Err(err) => {
+                warn!("{}: {err:#}", label.display());
+                valid = false;
+            }
+        }
+    }
+    Ok(valid)
+}
+
+fn is_cancelled(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause.is::<Cancelled>()
+            || cause
+                .downcast_ref::<io::Error>()
+                .and_then(io::Error::get_ref)
+                .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Cancelled>)
+    })
+}
+
+fn verify_archive(
+    archive: &Archive,
+    path: &Path,
+    label: &Path,
+    manifest: &Manifest,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<()> {
+    let file = checked_file_as(archive, path, label, cancelled)?;
+    let input = Cancellable {
+        inner: file,
+        cancelled,
+    };
     if archive.kind == Kind::Config {
-        return config_archive::verify(file, manifest.stacks.len());
+        return config_archive::verify(input, manifest.stacks.len());
     }
     let owner = Owner {
         uid: manifest.uid,
         gid: manifest.gid,
     };
     extract::verify(
-        file,
+        input,
         Remap {
             from: owner,
             to: owner,
@@ -306,5 +341,46 @@ mod tests {
         let inner = err.downcast_ref::<io::Error>().and_then(io::Error::get_ref);
         assert!(inner.is_some_and(<dyn std::error::Error + Send + Sync>::is::<Cancelled>));
         assert_eq!(checks.get(), 3);
+    }
+
+    #[test]
+    fn archives_valid_until_stops_before_and_during_archive_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_file = dir.path().join("config.toml");
+        std::fs::write(&config_file, "").unwrap();
+        let config = Config::load_from(config_file, |_| None).unwrap();
+        let run = dir.path().join("run");
+        std::fs::create_dir(&run).unwrap();
+        let mut manifest = Manifest::new(&config, "0.10.0", "20261201T030000Z".to_owned()).unwrap();
+        manifest
+            .archives
+            .push(config_archive::write(&config, &run).unwrap());
+
+        let err = archives_valid_until(
+            &run,
+            &manifest,
+            manifest.archives.iter(),
+            Path::new(""),
+            &|| true,
+        )
+        .unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
+
+        // Let the SHA-256 pass finish and cancel during the zstd/tar verification pass.
+        let checks = Cell::new(0);
+        let cancel_on_decompress = || {
+            let count = checks.get() + 1;
+            checks.set(count);
+            count > 3
+        };
+        let err = archives_valid_until(
+            &run,
+            &manifest,
+            manifest.archives.iter(),
+            Path::new(""),
+            &cancel_on_decompress,
+        )
+        .unwrap_err();
+        assert!(err.is::<Cancelled>(), "{err:#}");
     }
 }
