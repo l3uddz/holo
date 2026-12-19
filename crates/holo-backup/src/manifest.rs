@@ -470,6 +470,20 @@ fn civil_date(days: u64) -> (u64, u64, u64) {
     )
 }
 
+/// Unlinks `manifest.toml` and syncs the run folder before removing archive
+/// files so a failed or interrupted deletion cannot leave a damaged run
+/// counted as healthy.
+pub(crate) fn remove_run_dir(path: &Path) -> Result<()> {
+    let manifest = path.join(MANIFEST_FILE);
+    match fs::remove_file(&manifest) {
+        Ok(()) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => {}
+        Err(err) => return Err(err).with_context(|| format!("remove {}", manifest.display())),
+    }
+    holo_sys::fs::sync_dir(path)?;
+    fs::remove_dir_all(path).with_context(|| format!("remove {}", path.display()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -567,6 +581,40 @@ mod tests {
             existing_prefix_or_dangling(&link).unwrap(),
             real.join("app")
         );
+    }
+
+    #[test]
+    fn remove_run_dir_unlinks_manifest_before_deleting_archives() {
+        let dir = tempdir().unwrap();
+        let run = dir.path().join("20261201T030000Z");
+        let apps = run.join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        let manifest = run.join(MANIFEST_FILE);
+        let archive = apps.join("alpha.tar.zst");
+        fs::write(&manifest, "format = 1\n").unwrap();
+        fs::write(&archive, "payload").unwrap();
+
+        // Make `apps` non-writable so removing the archive fails after manifest removal.
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o500)).unwrap();
+        let can_bypass = fs::remove_file(&archive).is_ok();
+        if can_bypass {
+            // Root can delete inside 0500 directories; verify normal removal still succeeds.
+            fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+            remove_run_dir(&run).unwrap();
+            assert!(!run.exists());
+            return;
+        }
+
+        let err = remove_run_dir(&run).unwrap_err();
+        assert!(
+            !manifest.exists(),
+            "manifest must be unlinked first: {err:#}"
+        );
+        assert!(archive.exists(), "archive should remain on failed remove");
+
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o700)).unwrap();
+        remove_run_dir(&run).unwrap();
+        assert!(!run.exists());
     }
 
     #[test]

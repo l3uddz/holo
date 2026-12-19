@@ -57,7 +57,7 @@ pub(crate) fn rm(config: &Config, run: &str) -> Result<ExitCode> {
         "refusing to remove `{run}`: {} is not a directory",
         target.display()
     );
-    fs::remove_dir_all(&target)
+    manifest::remove_run_dir(&target)
         .with_context(|| format!("remove backup run `{run}` at {}", target.display()))?;
     done!("removed local run {run} from {}", base.display());
     Ok(ExitCode::SUCCESS)

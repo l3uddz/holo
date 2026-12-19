@@ -337,7 +337,7 @@ pub(crate) fn delete_local_runs(
     let mut failed = false;
     for name in &plan.delete {
         interrupt.check()?;
-        match fs::remove_dir_all(base.join(name)) {
+        match manifest::remove_run_dir(&base.join(name)) {
             Ok(()) => {
                 if let Some(summary) = summary.as_deref_mut() {
                     summary.removed_local += 1;
@@ -345,7 +345,7 @@ pub(crate) fn delete_local_runs(
                 note!("removed run {name}");
             }
             Err(err) => {
-                warn!("cannot remove run {name}: {err}");
+                warn!("cannot remove run {name}: {err:#}");
                 failed = true;
             }
         }

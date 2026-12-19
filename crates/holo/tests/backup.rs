@@ -6979,3 +6979,33 @@ fn backup_docker_subprocesses_never_receive_env_toml_secrets() {
     assert!(plain_env.contains("HOLO_DATA_DIR="), "{plain_env}");
     assert!(!plain_env.contains("BACKUP_SECRET="), "{plain_env}");
 }
+
+#[test]
+fn partial_backup_rm_unlinks_manifest_first_so_ls_drops_the_damaged_run() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.create().arg("--live").assert().success();
+    let run = fx.run();
+    let name = run.file_name().unwrap().to_str().unwrap().to_owned();
+    let apps_dir = run.join("apps");
+    let manifest = run.join("manifest.toml");
+
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let probe = apps_dir.join("probe");
+    if fs::write(&probe, "").is_ok() {
+        // Root bypasses 0500 directory permissions; restore and return.
+        let _ = fs::remove_file(&probe);
+        fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        return;
+    }
+
+    fx.holo().args(["backup", "rm", &name]).assert().failure();
+    assert!(!manifest.exists(), "manifest.toml must be removed first");
+
+    let ls = fx.holo().args(["backup", "ls"]).output().unwrap();
+    assert!(ls.status.success());
+    let stdout = String::from_utf8(ls.stdout).unwrap();
+    assert!(!stdout.contains(&name), "{stdout}");
+
+    fs::set_permissions(&apps_dir, fs::Permissions::from_mode(0o700)).unwrap();
+}
