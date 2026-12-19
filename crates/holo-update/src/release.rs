@@ -4,7 +4,7 @@ use std::io::{self, Read};
 use std::path::{Component, Path};
 
 use anyhow::{Context as _, Result, bail, ensure};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use holo_release::Limited;
 
 /// The only target that releases are built for.
@@ -27,7 +27,7 @@ pub(crate) fn archive_name(binary: &str) -> String {
 /// Takes the one regular file `binary` at the top level out of a gzip tar
 /// archive. Nothing is written to disk, so no path in the archive matters.
 pub(crate) fn extract(archive: &[u8], binary: &str) -> Result<Vec<u8>> {
-    let inflated = Limited::new(GzDecoder::new(archive), INFLATED_LIMIT);
+    let inflated = Limited::new(MultiGzDecoder::new(archive), INFLATED_LIMIT);
     let mut tar = tar::Archive::new(inflated);
     let mut found = None;
     for entry in tar.entries().context("failed to read the archive")? {
@@ -171,5 +171,22 @@ mod tests {
             format!("{err:#}").contains("inflates to more than"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn extracts_binary_from_multi_member_gzip_archive() {
+        let mut builder = tar::Builder::new(Vec::new());
+        let mut header = tar::Header::new_gnu();
+        header.set_size(12);
+        header.set_mode(0o755);
+        header.set_entry_type(tar::EntryType::Regular);
+        builder
+            .append_data(&mut header, "holo", &b"#!/bin/sh\n#x"[..])
+            .unwrap();
+        let tar = builder.into_inner().unwrap();
+        let mid = tar.len() / 2;
+        let mut multi = gzip(&tar[..mid]);
+        multi.extend_from_slice(&gzip(&tar[mid..]));
+        assert_eq!(extract(&multi, "holo").unwrap(), b"#!/bin/sh\n#x");
     }
 }

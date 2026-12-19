@@ -226,9 +226,10 @@ fn cached<'a, 'cache, T>(
 
 fn download(client: &Client, repo: &str, release: &Release) -> Result<Templates> {
     let assets = holo_release::assets(release, ARCHIVE)?;
-    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
     let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    holo_release::check_sum(&sums, ARCHIVE, &archive)?;
+    let expected = holo_release::expected_sum(&sums, ARCHIVE)?;
+    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
+    holo_release::verify_sum(&expected, ARCHIVE, &archive)?;
     read_archive(&archive)
 }
 

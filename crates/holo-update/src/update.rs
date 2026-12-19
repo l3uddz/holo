@@ -328,9 +328,10 @@ pub(crate) fn fetch(
     binary: &str,
 ) -> Result<Vec<u8>> {
     let assets = holo_release::assets(release, &release::archive_name(binary))?;
-    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
     let sums = client.download(repo, assets.sums, SUMS_LIMIT)?;
-    holo_release::check_sum(&sums, &assets.archive.name, &archive)?;
+    let expected = holo_release::expected_sum(&sums, &assets.archive.name)?;
+    let archive = client.download(repo, assets.archive, ARCHIVE_LIMIT)?;
+    holo_release::verify_sum(&expected, &assets.archive.name, &archive)?;
     release::extract(&archive, binary)
 }
 

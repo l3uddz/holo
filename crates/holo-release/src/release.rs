@@ -106,15 +106,34 @@ pub fn assets<'a>(release: &'a Release, name: &str) -> Result<Assets<'a>> {
 ///
 /// Returns an error if the checksum file is invalid or the checksum differs.
 pub fn check_sum(sums: &[u8], name: &str, archive: &[u8]) -> Result<()> {
+    let expected = expected_sum(sums, name)?;
+    verify_sum(&expected, name, archive)
+}
+
+/// Reads the expected SHA-256 hex digest for `name` from `sums`.
+///
+/// # Errors
+///
+/// Returns an error if `sums` exceeds [`SUMS_LIMIT`], is not UTF-8, or has
+/// no entry for `name`.
+pub fn expected_sum(sums: &[u8], name: &str) -> Result<String> {
     ensure!(
         u64::try_from(sums.len()).is_ok_and(|len| len <= SUMS_LIMIT),
         "`{SUMS}` is larger than {SUMS_LIMIT} bytes"
     );
     let sums = std::str::from_utf8(sums).with_context(|| format!("`{SUMS}` is not text"))?;
-    let expected = sums
-        .lines()
+    sums.lines()
         .find_map(|line| sum_for(line, name))
-        .with_context(|| format!("`{SUMS}` has no line for `{name}`"))?;
+        .map(str::to_owned)
+        .with_context(|| format!("`{SUMS}` has no line for `{name}`"))
+}
+
+/// Checks the SHA-256 of `archive` against an expected digest from [`expected_sum`].
+///
+/// # Errors
+///
+/// Returns an error if the digest of `archive` differs from `expected`.
+pub fn verify_sum(expected: &str, name: &str, archive: &[u8]) -> Result<()> {
     let actual = hex(&Sha256::digest(archive));
     ensure!(
         expected.eq_ignore_ascii_case(&actual),

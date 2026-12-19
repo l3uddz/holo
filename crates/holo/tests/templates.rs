@@ -331,11 +331,11 @@ fn docker_templates_orders_repositories_and_qualifies_shadowed_names() {
         fx.github.api.paths(),
         [
             "/repos/example/first/releases/latest",
-            "/assets/example/first/holo-templates.tar.gz",
             "/assets/example/first/SHA256SUMS",
+            "/assets/example/first/holo-templates.tar.gz",
             "/repos/example/second/releases/latest",
-            "/assets/example/second/holo-templates.tar.gz",
             "/assets/example/second/SHA256SUMS",
+            "/assets/example/second/holo-templates.tar.gz",
         ]
     );
     assert!(!fx.docker_log().exists());

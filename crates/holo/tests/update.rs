@@ -42,6 +42,7 @@ const COPIES: &[&str] = &[
     "noexec",
     "locked-update",
     "lock-handoff",
+    "missing-sum-line",
 ];
 
 /// Copies of the built holo, and a directory with a fake `holo-update`, all
@@ -1872,4 +1873,96 @@ fn plugin_rm_validates_name_and_reports_unreadable_plugins_dir() {
         assert!(stderr.contains("failed to inspect"), "{stderr}");
         assert!(!stderr.contains("is not installed"), "{stderr}");
     }
+}
+
+#[test]
+fn multi_member_gzip_release_archive_updates_plugin() {
+    use std::io::Write as _;
+
+    let fx = Fixture::new();
+    let mut builder = tar::Builder::new(Vec::new());
+    let body = b"#!/bin/sh\necho multi-member\n";
+    let mut header = tar::Header::new_gnu();
+    header.set_size(body.len() as u64);
+    header.set_mode(0o755);
+    header.set_entry_type(tar::EntryType::Regular);
+    builder
+        .append_data(&mut header, "holo-hello", &body[..])
+        .unwrap();
+    let raw_tar = builder.into_inner().unwrap();
+    let mid = raw_tar.len() / 2;
+    let gzip_part = |part: &[u8]| {
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        enc.write_all(part).unwrap();
+        enc.finish().unwrap()
+    };
+    let mut multi = gzip_part(&raw_tar[..mid]);
+    multi.extend_from_slice(&gzip_part(&raw_tar[mid..]));
+
+    let api_base = fx.github.api.base();
+    let archive_name = format!("holo-hello-{TARGET}.tar.gz");
+    let sums = format!("{}  {archive_name}\n", hex(&multi));
+    let release = serde_json::json!({
+        "tag_name": "v1.0.0",
+        "assets": [
+            { "name": archive_name, "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/example/holo-hello/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route("/assets/sums", Reply::ok(sums));
+    fx.github.api.route("/assets/archive", Reply::ok(multi));
+
+    fx.holo()
+        .args(["plugin", "add", "hello", "example/holo-hello"])
+        .assert()
+        .success();
+    fx.holo()
+        .arg("hello")
+        .assert()
+        .success()
+        .stdout("multi-member\n");
+}
+
+#[test]
+fn missing_sha256sums_entry_skips_archive_download() {
+    let fx = Fixture::new();
+    let api_base = fx.github.api.base();
+    let archive_name = format!("holo-{TARGET}.tar.gz");
+    let release = serde_json::json!({
+        "tag_name": NEWER,
+        "assets": [
+            { "name": archive_name, "url": format!("{api_base}/assets/archive") },
+            { "name": "SHA256SUMS", "url": format!("{api_base}/assets/sums") },
+        ],
+    });
+    fx.github.api.route(
+        "/repos/l3uddz/holo/releases/latest",
+        Reply::ok(release.to_string()),
+    );
+    fx.github.api.route(
+        "/assets/sums",
+        Reply::ok(
+            "0000000000000000000000000000000000000000000000000000000000000000  other.tar.gz\n",
+        ),
+    );
+    fx.github
+        .api
+        .route("/assets/archive", Reply::ok(b"should not download"));
+
+    let holo = copy("missing-sum-line");
+    fx.holo_at(&holo)
+        .arg("update")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "`SHA256SUMS` has no line for `{archive_name}`"
+        )));
+    assert_eq!(
+        fx.github.api.paths(),
+        ["/repos/l3uddz/holo/releases/latest", "/assets/sums"]
+    );
 }
