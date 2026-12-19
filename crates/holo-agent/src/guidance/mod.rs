@@ -2,12 +2,14 @@
 //! repository: a versioned block in `AGENTS.md` that `holo agent init`
 //! writes and `holo update` refreshes.
 
+mod block;
+mod record;
+
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::{self, IsTerminal as _, Write as _};
-use std::ops::Range;
-use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -15,35 +17,16 @@ use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
 use holo_log::{done, note};
 use holo_sys::dir::{Dir, Entry, FILE_LIMIT, Version, cannot_read, read_rest};
-use holo_sys::fs::{AtomicWrite, parent_dir, replace};
 use tracing::level_filters::LevelFilter;
 use tracing::{debug, error, warn};
 
-/// The text inside the block. A change raises [`VERSION`].
-const TEXT: &str = include_str!("guidance.md");
+use self::block::{Found, IMPORTS, appended, block, find, has_marker, imports_agents, with_block};
+use self::record::{Record, record_path};
 
-/// The version of the guidance text. `holo update` replaces an older block.
-pub const VERSION: u32 = 2;
+pub use self::block::{VERSION, text};
 
 /// The file that holds the block.
 const AGENTS: &str = "AGENTS.md";
-/// The files that import [`AGENTS`], with the line that imports it.
-const IMPORTS: [(&str, &str); 2] = [("CLAUDE.md", "@AGENTS.md"), ("GEMINI.md", "@./AGENTS.md")];
-
-/// The record of offered folders, under the state folder.
-const RECORD: &str = "holo/agent-guidance-offered";
-
-/// The start of the block's first line, before the version.
-const START: &str = "<!-- holo-agent-guidance";
-/// The block's last line.
-const END: &str = "<!-- /holo-agent-guidance -->";
-
-/// The text of the block, for the test that parses the commands of the
-/// agent texts.
-#[must_use]
-pub fn text() -> &'static str {
-    TEXT
-}
 
 /// Runs `holo agent init`: writes the guidance into the folder of every
 /// registered stack. Returns whether every folder succeeded; it logs each
@@ -191,22 +174,6 @@ fn plan_import(dir: &Dir, name: &'static str, line: &str) -> Result<Option<Write
     }))
 }
 
-/// Whether a line of `text`, without its surrounding spaces, imports
-/// `AGENTS.md`.
-fn imports_agents(text: &str) -> bool {
-    text.lines()
-        .any(|line| IMPORTS.iter().any(|(_, import)| line.trim() == *import))
-}
-
-/// `text` with a blank line and `line` appended.
-fn appended(text: &str, line: &str) -> String {
-    if text.is_empty() {
-        return format!("{line}\n");
-    }
-    let newline = if text.ends_with('\n') { "" } else { "\n" };
-    format!("{text}{newline}\n{line}\n")
-}
-
 /// Offers `holo agent init` once for each guidance folder of `stacks`
 /// whose `AGENTS.md` has no block, after `holo docker up` or `down`. It
 /// asks on a terminal and notes the command otherwise, and records the
@@ -246,7 +213,7 @@ fn offer_with(
         Err(err) => return warn!("{err:#}"),
     };
     for folder in pending {
-        if record.folders.contains(&folder) {
+        if record.contains(&folder) {
             continue;
         }
         if let Err(err) = record.add(&folder) {
@@ -288,105 +255,6 @@ fn lacks_block(folder: &Path) -> bool {
         }
         Ok(_) => false,
         Err(err) => err.kind() == io::ErrorKind::NotFound,
-    }
-}
-
-/// Where the record lives: `$XDG_STATE_HOME/holo/agent-guidance-offered`,
-/// or `$HOME/.local/state/holo/agent-guidance-offered`. `None` when
-/// neither is set to an absolute path.
-fn record_path(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    Some(holo_sys::xdg::state_home(env)?.join(RECORD))
-}
-
-/// The folders that holo already offered the guidance for, one absolute
-/// path per line.
-struct Record {
-    path: PathBuf,
-    folders: BTreeSet<PathBuf>,
-}
-
-impl Record {
-    fn load(path: PathBuf) -> Result<Self> {
-        let bytes = read_record_file(&path).with_context(|| {
-            format!(
-                "cannot read the record of offered agent guidance {}",
-                path.display()
-            )
-        })?;
-        let folders = bytes
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| PathBuf::from(OsString::from_vec(line.to_vec())))
-            .collect();
-        Ok(Self { path, folders })
-    }
-
-    /// Adds `folder` and saves the record.
-    fn add(&mut self, folder: &Path) -> Result<()> {
-        self.folders.insert(folder.to_owned());
-        let mut bytes = Vec::new();
-        for folder in &self.folders {
-            bytes.extend_from_slice(folder.as_os_str().as_bytes());
-            bytes.push(b'\n');
-        }
-        self.save(&bytes).with_context(|| {
-            format!(
-                "cannot save the record of offered agent guidance {}",
-                self.path.display()
-            )
-        })
-    }
-
-    /// Writes `bytes` durably through a new sibling temporary file, refusing
-    /// a symbolic link at the record path.
-    fn save(&self, bytes: &[u8]) -> Result<()> {
-        match fs::symlink_metadata(&self.path) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                bail!(
-                    "{} is a link, which holo refuses to follow",
-                    self.path.display()
-                );
-            }
-            Ok(meta) if !meta.file_type().is_file() => {
-                bail!("{} is not a regular file", self.path.display());
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to inspect {}", self.path.display()));
-            }
-        }
-        replace(&self.path, bytes, AtomicWrite::durable())
-    }
-}
-
-fn read_record_file(path: &Path) -> Result<Vec<u8>> {
-    let dir_path = parent_dir(path);
-    let Some(name) = path.file_name().and_then(OsStr::to_str) else {
-        bail!("{} has no file name", path.display());
-    };
-    let dir = match Dir::open_following(dir_path) {
-        Ok(dir) => dir,
-        Err(err)
-            if err
-                .downcast_ref::<io::Error>()
-                .is_some_and(|io_err| io_err.kind() == io::ErrorKind::NotFound) =>
-        {
-            return Ok(Vec::new());
-        }
-        Err(err) => return Err(err),
-    };
-    match dir.entry(name)? {
-        Entry::Missing => Ok(Vec::new()),
-        Entry::Link => bail!("{} is a link, which holo refuses to follow", path.display()),
-        Entry::File(file) => {
-            let meta = file.metadata().with_context(|| cannot_read(path))?;
-            ensure!(meta.is_file(), "{} is not a regular file", path.display());
-            let mut bytes = Vec::new();
-            read_rest(&file, path, &mut bytes)?;
-            Ok(bytes)
-        }
     }
 }
 
@@ -513,16 +381,6 @@ fn up_to_date(path: &Path, version: u32, check: bool) -> (u32, GuidanceStatus) {
     (version, GuidanceStatus::UpToDate)
 }
 
-/// Whether `bytes` holds a marker of the block.
-fn has_marker(bytes: &[u8]) -> bool {
-    bytes
-        .windows(START.len())
-        .any(|window| window == START.as_bytes())
-        || bytes
-            .windows(END.len())
-            .any(|window| window == END.as_bytes())
-}
-
 /// The status of an `AGENTS.md` that is a link. holo never writes through
 /// it, so an older or malformed block is an error. A target that is not a
 /// regular file, is larger than holo reads, or has no block is nothing to
@@ -585,100 +443,6 @@ fn folders<'a>(
         }
     }
     folders
-}
-
-/// What [`find`] found in the text of an `AGENTS.md`.
-#[derive(Debug, PartialEq, Eq)]
-enum Found {
-    /// No block.
-    Absent,
-    /// One block, at `range`, the bytes of its lines with the last newline.
-    Block { version: u32, range: Range<usize> },
-    /// Marker lines that do not form one block.
-    Malformed(&'static str),
-}
-
-/// Finds the block in `text`. A marker is a whole line.
-fn find(text: &str) -> Found {
-    let mut scan = Scan::default();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        if let Err(reason) = scan.line(line.trim_end(), offset..offset + line.len()) {
-            return Found::Malformed(reason);
-        }
-        offset += line.len();
-    }
-    scan.finish()
-}
-
-/// The state of [`find`]: an open block, and the block found.
-#[derive(Default)]
-struct Scan {
-    open: Option<(u32, usize)>,
-    found: Option<(u32, Range<usize>)>,
-}
-
-impl Scan {
-    fn line(&mut self, line: &str, bytes: Range<usize>) -> Result<(), &'static str> {
-        if line == END {
-            let (version, start) = self.open.take().ok_or("an end line without a start line")?;
-            self.found = Some((version, start..bytes.end));
-        } else if is_start(line) {
-            let version = start_version(line).ok_or("a start line holo cannot read")?;
-            if self.open.is_some() || self.found.is_some() {
-                return Err("more than one block");
-            }
-            self.open = Some((version, bytes.start));
-        }
-        Ok(())
-    }
-
-    fn finish(self) -> Found {
-        match (self.open, self.found) {
-            (Some(_), _) => Found::Malformed("a start line without an end line"),
-            (None, Some((version, range))) => Found::Block { version, range },
-            (None, None) => Found::Absent,
-        }
-    }
-}
-
-/// Whether `line` is meant as a start line: [`START`] followed by a space
-/// or the end of the line. Another comment that only shares the prefix,
-/// such as `<!-- holo-agent-guidance-notes -->`, is not one.
-fn is_start(line: &str) -> bool {
-    line.strip_prefix(START)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-}
-
-/// The version of a start line `<!-- holo-agent-guidance version=<n> -->`.
-fn start_version(line: &str) -> Option<u32> {
-    let digits = line
-        .strip_prefix(START)?
-        .strip_prefix(" version=")?
-        .strip_suffix(" -->")?;
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    digits.parse().ok()
-}
-
-/// The block at this holo's version, ending with a newline.
-fn block() -> String {
-    format!("{START} version={VERSION} -->\n{TEXT}{END}\n")
-}
-
-/// `text` with the block in place of `range`, or with a blank line and the
-/// block appended when `range` is `None`.
-fn with_block(text: &str, range: Option<Range<usize>>) -> String {
-    let block = block();
-    match range {
-        Some(range) => [&text[..range.start], &block, &text[range.end..]].concat(),
-        None if text.is_empty() => block,
-        None => {
-            let newline = if text.ends_with('\n') { "" } else { "\n" };
-            [text, newline, "\n", &block].concat()
-        }
-    }
 }
 
 /// Whether holo offers at the log `level`. With `-q` it shows only
@@ -747,25 +511,17 @@ fn git_top(root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod tests {
-    use std::fmt::Write as _;
     use std::fs;
 
-    use sha2::{Digest as _, Sha256};
     use tempfile::TempDir;
 
+    use super::block::END;
+    use super::record::RECORD;
     use super::*;
 
     fn git_init(dir: &Path) {
         let status = git(dir).args(["init", "-q"]).status().unwrap();
         assert!(status.success());
-    }
-
-    fn sha256(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(64);
-        for byte in Sha256::digest(bytes) {
-            let _ = write!(out, "{byte:02x}");
-        }
-        out
     }
 
     fn stacks(roots: &[(&str, PathBuf)]) -> Vec<(String, PathBuf)> {
@@ -812,167 +568,6 @@ mod tests {
         let found = folders(stacks.iter().map(|(n, r)| (n, r)), Some(&dir));
         assert_eq!(found.found, BTreeSet::from([dir]));
         assert_eq!(found.without, ["api"]);
-    }
-
-    #[test]
-    fn guidance_version_matches_its_text() {
-        assert_eq!(
-            (VERSION, sha256(TEXT.as_bytes()).as_str()),
-            (
-                2,
-                "e3ef23287a5983d587974c6721cb86d396889aff607fafb1fd50cce10124cff9"
-            ),
-            "guidance.md changed: raise guidance::VERSION and update this hash"
-        );
-    }
-
-    #[test]
-    fn finds_no_block() {
-        assert_eq!(find(""), Found::Absent);
-        assert_eq!(find("# Notes\n\nRun the tests.\n"), Found::Absent);
-    }
-
-    #[test]
-    fn finds_a_block_and_its_version() {
-        let text = format!("# Notes\n\n{}After\n", block());
-        let start = "# Notes\n\n".len();
-        assert_eq!(
-            find(&text),
-            Found::Block {
-                version: VERSION,
-                range: start..start + block().len()
-            }
-        );
-        let old = "<!-- holo-agent-guidance version=0 -->\nold\n<!-- /holo-agent-guidance -->";
-        assert_eq!(
-            find(old),
-            Found::Block {
-                version: 0,
-                range: 0..old.len()
-            }
-        );
-    }
-
-    #[test]
-    fn refuses_marker_lines_that_form_no_block() {
-        let start = "<!-- holo-agent-guidance version=1 -->\n";
-        let end = "<!-- /holo-agent-guidance -->\n";
-        for (text, reason) in [
-            (start.to_owned(), "a start line without an end line"),
-            (end.to_owned(), "an end line without a start line"),
-            (format!("{start}{end}{start}{end}"), "more than one block"),
-            (format!("{start}{start}{end}"), "more than one block"),
-            (
-                "<!-- holo-agent-guidance version=x -->\n".to_owned(),
-                "a start line holo cannot read",
-            ),
-            (
-                "<!-- holo-agent-guidance -->\n".to_owned(),
-                "a start line holo cannot read",
-            ),
-        ] {
-            assert_eq!(find(&text), Found::Malformed(reason), "{text:?}");
-        }
-    }
-
-    #[test]
-    fn ignores_comments_that_only_share_the_prefix() {
-        let text = "<!-- holo-agent-guidance-notes -->\nNotes\n";
-        assert_eq!(find(text), Found::Absent);
-        let with = format!("{text}{}", block());
-        assert!(matches!(
-            find(&with),
-            Found::Block {
-                version: VERSION,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn finds_a_block_with_crlf_line_endings() {
-        let text = "Before\r\n<!-- holo-agent-guidance version=0 -->\r\nold\r\n<!-- /holo-agent-guidance -->\r\nAfter\r\n";
-        let Found::Block { version: 0, range } = find(text) else {
-            panic!("no block in {text:?}");
-        };
-        assert_eq!(
-            with_block(text, Some(range)),
-            format!("Before\r\n{}After\r\n", block())
-        );
-    }
-
-    #[test]
-    fn finds_markers_in_bytes() {
-        assert!(has_marker(b"\xff<!-- holo-agent-guidance version=1 -->"));
-        assert!(has_marker(b"\xff<!-- /holo-agent-guidance -->"));
-        assert!(!has_marker(b"\xff plain notes"));
-    }
-
-    #[test]
-    fn appends_the_block_after_a_blank_line() {
-        assert_eq!(with_block("", None), block());
-        assert_eq!(
-            with_block("# Notes\n", None),
-            format!("# Notes\n\n{}", block())
-        );
-        assert_eq!(
-            with_block("# Notes", None),
-            format!("# Notes\n\n{}", block())
-        );
-    }
-
-    #[test]
-    fn replaces_an_older_block_and_keeps_the_rest() {
-        let text = "Before\n<!-- holo-agent-guidance version=0 -->\nold\n<!-- /holo-agent-guidance -->\nAfter\n";
-        let Found::Block { version: 0, range } = find(text) else {
-            panic!("no block in {text:?}");
-        };
-        assert_eq!(
-            with_block(text, Some(range)),
-            format!("Before\n{}After\n", block())
-        );
-    }
-
-    #[test]
-    fn finds_an_import_of_agents_md() {
-        assert!(imports_agents("# Claude\n  @AGENTS.md  \n"));
-        assert!(imports_agents("@./AGENTS.md"));
-        assert!(!imports_agents("See @AGENTS.md for more\n"));
-        assert!(!imports_agents("@docs/AGENTS.md\n"));
-    }
-
-    #[test]
-    fn appends_an_import_after_a_blank_line() {
-        assert_eq!(appended("", "@AGENTS.md"), "@AGENTS.md\n");
-        assert_eq!(
-            appended("# Claude", "@AGENTS.md"),
-            "# Claude\n\n@AGENTS.md\n"
-        );
-        assert_eq!(
-            appended("# Claude\n", "@AGENTS.md"),
-            "# Claude\n\n@AGENTS.md\n"
-        );
-    }
-
-    #[test]
-    fn the_record_lives_in_the_state_folder() {
-        let env = |pairs: &'static [(&str, &str)]| {
-            move |name: &str| {
-                pairs
-                    .iter()
-                    .find(|(key, _)| *key == name)
-                    .map(|(_, value)| OsString::from(value))
-            }
-        };
-        assert_eq!(
-            record_path(env(&[("XDG_STATE_HOME", "/s"), ("HOME", "/h")])),
-            Some(PathBuf::from("/s/holo/agent-guidance-offered"))
-        );
-        assert_eq!(
-            record_path(env(&[("XDG_STATE_HOME", "s"), ("HOME", "/h")])),
-            Some(PathBuf::from("/h/.local/state/holo/agent-guidance-offered"))
-        );
-        assert_eq!(record_path(env(&[("XDG_STATE_HOME", "")])), None);
     }
 
     /// A stack `media` in a git repository, a config, and a record path.
@@ -1125,10 +720,7 @@ mod tests {
         assert!(fx.record().is_symlink());
 
         // Saving directly to a symlink also refuses without touching the victim.
-        let mut record = Record {
-            path: fx.record(),
-            folders: BTreeSet::new(),
-        };
+        let mut record = Record::empty(fx.record());
         assert!(record.add(&fx.repo).is_err());
         assert_eq!(fs::read_to_string(&victim).unwrap(), "keep\n");
         assert!(fx.record().is_symlink());
@@ -1147,19 +739,5 @@ mod tests {
         fs::write(fx.tmp.path().join("state"), "a file, not a folder").unwrap();
         assert_eq!(fx.offer(Some(true)), Vec::<String>::new());
         assert!(!fx.repo.join(AGENTS).exists());
-    }
-
-    #[test]
-    fn the_block_names_the_rules() {
-        for phrase in [
-            "https://l3uddz.github.io/holo/",
-            "`holo agent`",
-            "`holo stack ls`",
-            "on a branch in that checkout",
-            "git worktree",
-            "only when the user asks",
-        ] {
-            assert!(TEXT.contains(phrase), "{phrase}");
-        }
     }
 }
