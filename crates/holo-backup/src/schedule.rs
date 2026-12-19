@@ -200,13 +200,18 @@ struct UnitFiles {
 
 impl UnitFiles {
     fn new() -> Result<Self> {
-        let home = |name| {
-            env::var_os(name)
+        Self::from_env(|name| env::var_os(name))
+    }
+
+    fn from_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Result<Self> {
+        let non_empty = |name| {
+            var(name)
                 .filter(|value| !value.is_empty())
                 .map(PathBuf::from)
         };
-        let root = home("XDG_CONFIG_HOME")
-            .or_else(|| home("HOME").map(|dir| dir.join(".config")))
+        let root = non_empty("XDG_CONFIG_HOME")
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| non_empty("HOME").map(|dir| dir.join(".config")))
             .context("cannot find the systemd user unit folder. Set XDG_CONFIG_HOME or HOME")?;
         Ok(Self {
             folder: root.join("systemd/user"),
@@ -543,6 +548,27 @@ fn escape_unit_value(value: &OsStr) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unit_files_ignore_relative_xdg_config_home() {
+        let units = UnitFiles::from_env(|name| match name {
+            "XDG_CONFIG_HOME" => Some("relative/cfg".into()),
+            "HOME" => Some("/home/alice".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(
+            units.folder,
+            PathBuf::from("/home/alice/.config/systemd/user")
+        );
+        let units = UnitFiles::from_env(|name| match name {
+            "XDG_CONFIG_HOME" => Some("/srv/xdg".into()),
+            "HOME" => Some("/home/alice".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(units.folder, PathBuf::from("/srv/xdg/systemd/user"));
+    }
 
     #[test]
     fn command_args_reinstall_the_same_day_and_time() {

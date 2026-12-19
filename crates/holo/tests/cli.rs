@@ -8669,3 +8669,20 @@ fn docker_up_handles_concurrent_network_create_race_idempotently() {
     let log = fx.read("docker.log");
     assert!(log.contains("network create"), "{log}");
 }
+
+#[test]
+fn config_path_ignores_relative_xdg_config_home() {
+    let fx = Fixture::unregistered();
+    let home = fx.path("alice");
+    fx.holo()
+        .env_remove("HOLO_CONFIG")
+        .env("XDG_CONFIG_HOME", "relative/config")
+        .env("HOME", &home)
+        .args(["config", "path"])
+        .assert()
+        .success()
+        .stdout(format!(
+            "{}\n",
+            home.join(".config/holo/config.toml").display()
+        ));
+}

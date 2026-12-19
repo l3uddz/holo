@@ -5,6 +5,14 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Relative `XDG_CONFIG_HOME` is ignored
+
+holo now ignores `XDG_CONFIG_HOME` when its value is a relative path and
+falls back to `$HOME/.config`, following the XDG Base Directory
+Specification. This affects both `config.toml` and backup schedule systemd
+unit files. If you set a relative `XDG_CONFIG_HOME`, change it to an
+absolute path or set `HOLO_CONFIG` directly.
+
 ## `locks` cannot be a symbolic link
 
 `holo docker up`, `down`, and `config` now fail if the `locks` directory

@@ -7143,3 +7143,24 @@ fn repeated_sighup_restarts_containers_instead_of_escalating() {
     assert!(log.contains("stop bb\nstart bb\n"), "{log}");
     assert!(!fx.path("config/backup-stopped").exists());
 }
+
+#[test]
+fn backup_schedule_ignores_relative_xdg_config_home() {
+    let fx = Fixture::with_systemd();
+    let home = fx.path("alice");
+    fs::create_dir_all(&home).unwrap();
+    fx.holo()
+        .env("XDG_CONFIG_HOME", "config/here")
+        .env("HOME", &home)
+        .args(["backup", "schedule", "daily"])
+        .assert()
+        .success();
+    assert!(
+        home.join(".config/systemd/user/holo-backup.timer")
+            .is_file()
+    );
+    assert!(
+        !fx.path("config/here/systemd/user/holo-backup.timer")
+            .exists()
+    );
+}

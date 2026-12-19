@@ -21,8 +21,8 @@ holo config path
 ```
 
 holo stores preferences in `~/.config/holo/config.toml`. If
-`$XDG_CONFIG_HOME` is set, holo uses it instead of `~/.config`. If
-`$HOLO_CONFIG` is set, holo uses that path for the file.
+`$XDG_CONFIG_HOME` is set to an absolute path, holo uses it instead of
+`~/.config`. If `$HOLO_CONFIG` is set, holo uses that path for the file.
 
 holo makes sure that a value is valid when you set it. `holo config unset`
 removes a key, so the key gets its default again.

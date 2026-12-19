@@ -186,8 +186,8 @@ fn render(contents: &Contents) -> Result<String> {
     toml::to_string(&table).context("failed to serialize config")
 }
 
-/// `$HOLO_CONFIG`, else `$XDG_CONFIG_HOME/holo/config.toml`, else
-/// `$HOME/.config/holo/config.toml`.
+/// `$HOLO_CONFIG`, else `$XDG_CONFIG_HOME/holo/config.toml` (when
+/// `XDG_CONFIG_HOME` is absolute), else `$HOME/.config/holo/config.toml`.
 ///
 /// # Errors
 ///
@@ -202,6 +202,7 @@ pub(crate) fn default_path(var: impl Fn(&str) -> Option<OsString>) -> Result<Pat
         return Ok(path);
     }
     let base = non_empty("XDG_CONFIG_HOME")
+        .filter(|path| path.is_absolute())
         .or_else(|| non_empty("HOME").map(|home| home.join(".config")))
         .context("cannot locate the config file: set HOLO_CONFIG or HOME")?;
     Ok(base.join("holo").join("config.toml"))
@@ -258,6 +259,11 @@ mod tests {
             default_path(vars(&[("XDG_CONFIG_HOME", ""), ("HOME", "/h")])).unwrap(),
             PathBuf::from("/h/.config/holo/config.toml")
         );
+        assert_eq!(
+            default_path(vars(&[("XDG_CONFIG_HOME", "relative/cfg"), ("HOME", "/h")])).unwrap(),
+            PathBuf::from("/h/.config/holo/config.toml")
+        );
+        assert!(default_path(vars(&[("XDG_CONFIG_HOME", "relative/cfg")])).is_err());
         assert!(default_path(vars(&[])).is_err());
     }
 
