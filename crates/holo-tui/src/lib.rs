@@ -16,6 +16,7 @@ mod theme;
 
 use std::io::{self, IsTerminal as _};
 use std::path::Path;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use crossterm::event::Event;
@@ -77,11 +78,16 @@ fn interact(
             app.apply_refresh(view);
         }
         app.poll_remote();
-        poll_runner(&mut runner, &mut app, &refresh)?;
+        let more_pending = poll_runner(&mut runner, &mut app, &refresh)?;
         terminal
             .draw(|frame| screen::draw(frame, &mut app, theme))
             .context("failed to draw the terminal screen")?;
-        match next_effect(&mut app, signals)? {
+        let wait = if more_pending {
+            Duration::from_millis(1)
+        } else {
+            terminal::EVENT_WAIT
+        };
+        match next_effect(&mut app, signals, wait)? {
             Effect::Quit => return Ok(()),
             Effect::Refresh => refresh.request(),
             Effect::BackupsToggled => refresh.set_backups(app.show_backups),
@@ -127,17 +133,19 @@ fn start_runner(
     }
 }
 
-fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) -> Result<()> {
+fn poll_runner(runner: &mut Option<Runner>, app: &mut App, refresh: &Refresh) -> Result<bool> {
     let Some(active) = runner else {
-        return Ok(());
+        return Ok(false);
     };
-    if let Some(outcome) = active.poll(|line| app.output.push(&line))? {
+    let polled = active.poll(|line| app.output.push(&line))?;
+    if let Some(outcome) = polled.outcome {
         app.output.status = Some(Status::Finished(outcome));
         app.hint = None;
         *runner = None;
         refresh_after_command(app, refresh);
+        return Ok(false);
     }
-    Ok(())
+    Ok(polled.more_pending)
 }
 
 fn refresh_after_command(app: &mut App, refresh: &Refresh) {
@@ -145,8 +153,8 @@ fn refresh_after_command(app: &mut App, refresh: &Refresh) {
     app.backups.after_command(app.show_backups);
 }
 
-fn next_effect(app: &mut App, signals: &SessionSignals) -> Result<Effect> {
-    match terminal::next_event(signals, terminal::EVENT_WAIT)? {
+fn next_effect(app: &mut App, signals: &SessionSignals, wait: Duration) -> Result<Effect> {
+    match terminal::next_event(signals, wait)? {
         Some(Event::Key(key)) => Ok(state::key(app, key)),
         Some(Event::Mouse(mouse)) => Ok(state::mouse(app, mouse)),
         _ => Ok(Effect::None),

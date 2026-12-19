@@ -178,7 +178,7 @@ fn local_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
     let Some(facts) = facts else {
         return Ok("loading…".into());
     };
-    let runs = facts.local.as_ref().map_err(|err| clean(err))?;
+    let runs = facts.local.as_ref().map_err(|err| one_line(err))?;
     let total = runs
         .iter()
         .map(|run| run.bytes)
@@ -186,7 +186,7 @@ fn local_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
     let folder = facts
         .folder
         .as_ref()
-        .map_or_else(String::new, |folder| clean(&folder.to_string_lossy()));
+        .map_or_else(String::new, |folder| one_line(&folder.to_string_lossy()));
     Ok(format!(
         "{} · {} · {folder}",
         run_count(runs.len()),
@@ -204,7 +204,7 @@ fn remote_summary(backups: &Backups) -> Result<String, String> {
     let Some(list) = report
         .list
         .as_ref()
-        .map_err(|err| format!("cannot list · {}", clean(err)))?
+        .map_err(|err| format!("cannot list · {}", one_line(err)))?
     else {
         return Ok("not set".into());
     };
@@ -223,7 +223,7 @@ fn remote_summary(backups: &Backups) -> Result<String, String> {
         "{} · {} · listed {when} · {}",
         run_count(list.runs.len()),
         size(total),
-        clean(&list.location)
+        one_line(&list.location)
     ))
 }
 
@@ -231,7 +231,7 @@ fn schedule_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
     let Some(facts) = facts else {
         return Ok("loading…".into());
     };
-    let status = facts.schedule.as_ref().map_err(|err| clean(err))?;
+    let status = facts.schedule.as_ref().map_err(|err| one_line(err))?;
     Ok(match status {
         ScheduleStatus::Off => "off".into(),
         ScheduleStatus::On {
@@ -242,8 +242,8 @@ fn schedule_summary(facts: Option<&BackupFacts>) -> Result<String, String> {
         } => {
             format!(
                 "{text} · next {} · last {} {last_result}",
-                clean(next_run),
-                clean(last_start)
+                one_line(next_run),
+                one_line(last_start)
             )
         }
     })
@@ -2002,5 +2002,59 @@ mod tests {
         assert!(last.contains("x rm"), "{last}");
         assert!(last.contains("q quit"), "{last}");
         assert!(!last.contains("d down "), "{last}");
+    }
+
+    #[test]
+    fn multi_line_backup_summary_errors_stay_on_one_line() {
+        use std::time::Instant;
+
+        use crate::backups::RemoteReport;
+
+        let mut app = example();
+        app.show_backups = true;
+        app.focus = Pane::Backups;
+        app.backups.facts = Some(BackupFacts {
+            folder: None,
+            local: Err("local failed\nline two".into()),
+            schedule: Err("systemd failed\r\nsecond\x1b[31m line".into()),
+        });
+        app.backups.last_remote = Some(RemoteReport {
+            at: Instant::now(),
+            list: Err("rclone failed\nsecond line".into()),
+        });
+        let buffer = render(&mut app, 120, 24, Theme::plain());
+        let text = screen_text(&buffer);
+        assert!(text.contains("local failed line two"), "{text}");
+        assert!(
+            text.contains("cannot list · rclone failed second line"),
+            "{text}"
+        );
+        assert!(text.contains("systemd failed  second line"), "{text}");
+        assert!(
+            buffer
+                .content
+                .iter()
+                .all(|cell| !cell.symbol().contains('\n'))
+        );
+    }
+
+    #[test]
+    fn confirmation_scroll_clamps_to_wrapped_height_and_handles_tiny_areas() {
+        use crate::action::Action;
+
+        let mut app = mouse_example();
+        let long = Action::plugin((0..20).map(|i| format!("argument-number-{i:02}")).collect());
+        app.overlay = Some(state::Overlay::Confirm {
+            action: long,
+            scroll: 500,
+            return_to: None,
+        });
+        render(&mut app, 60, 16, Theme::plain());
+        let clamped = app.confirmation_scroll().unwrap();
+        assert!(clamped < 500, "scroll was not clamped: {clamped}");
+        assert!(clamped > 0, "expected wrapped command to allow scrolling");
+
+        // Tiny terminal size must never panic on u16 subtraction.
+        let _ = render(&mut app, 2, 2, Theme::plain());
     }
 }

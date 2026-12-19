@@ -17,7 +17,7 @@ pub(crate) fn draw(frame: &mut Frame<'_>, area: Rect, app: &mut App, theme: Them
     match &mut app.overlay {
         Some(Overlay::Help) => draw_help(frame, area, theme, &app.catalog.version),
         Some(Overlay::Confirm { action, scroll, .. }) => {
-            draw_confirmation(frame, theme, action, *scroll);
+            draw_confirmation(frame, theme, action, scroll);
         }
         Some(Overlay::Form { form, .. }) => draw_form(frame, theme, &app.catalog, form),
         Some(Overlay::Palette(palette)) => draw_palette(frame, theme, &app.catalog, palette),
@@ -39,7 +39,13 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, theme: Theme, menu: &mut Menu) {
     let width = u16::try_from(width).unwrap_or(u16::MAX).min(area.width);
     let rows: Vec<_> = labels
         .iter()
-        .map(|label| menu_lines(label, width - 2, area.height - 2))
+        .map(|label| {
+            menu_lines(
+                label,
+                width.saturating_sub(2),
+                area.height.saturating_sub(2),
+            )
+        })
         .collect();
     let heights: Vec<_> = rows
         .iter()
@@ -50,8 +56,8 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, theme: Theme, menu: &mut Menu) {
         .fold(2_u16, |total, next| total.saturating_add(*next))
         .min(area.height);
     let popup = Rect::new(
-        menu.anchor.x.min(area.right() - width),
-        menu.anchor.y.min(area.bottom() - height),
+        menu.anchor.x.min(area.right().saturating_sub(width)),
+        menu.anchor.y.min(area.bottom().saturating_sub(height)),
         width,
         height,
     );
@@ -72,7 +78,7 @@ fn draw_menu(frame: &mut Frame<'_>, area: Rect, theme: Theme, menu: &mut Menu) {
         .enumerate()
         .skip(menu.selection.offset())
     {
-        if height > inner.bottom() - y {
+        if height > inner.bottom().saturating_sub(y) {
             break;
         }
         menu.item_areas
@@ -109,17 +115,17 @@ fn menu_lines(label: &str, width: u16, height: u16) -> Vec<Line<'static>> {
             remaining = width;
         }
         row.push_str(character.symbol);
-        remaining -= cells;
+        remaining = remaining.saturating_sub(cells);
     }
     rows.push(Line::from(row));
     rows
 }
 
-fn draw_confirmation(frame: &mut Frame<'_>, theme: Theme, action: &Action, scroll: u16) {
+fn draw_confirmation(frame: &mut Frame<'_>, theme: Theme, action: &Action, scroll: &mut u16) {
     let area = frame.area();
-    let width = (area.width - 4).min(72);
+    let width = area.width.saturating_sub(4).min(72);
     let command = action.to_string();
-    let wraps = Line::from(command.as_str()).width() > usize::from(width - 2);
+    let wraps = Line::from(command.as_str()).width() > usize::from(width.saturating_sub(2));
     let height = if wraps { area.height.min(12) } else { 5 };
     let popup = centered(area, width, height);
     let block = theme.pane(true).title(" Run command? ");
@@ -131,19 +137,39 @@ fn draw_confirmation(frame: &mut Frame<'_>, theme: Theme, action: &Action, scrol
     .areas(block.inner(popup));
     frame.render_widget(Clear, popup);
     frame.render_widget(block, popup);
-    let scroll = if wraps { scroll } else { 0 };
-    frame.render_widget(
-        Paragraph::new(command)
-            .wrap(Wrap { trim: false })
-            .scroll((scroll, 0)),
-        body,
-    );
+    let max_scroll = wrapped_line_count(&command, body.width).saturating_sub(body.height);
+    let paragraph = Paragraph::new(command).wrap(Wrap { trim: false });
+    *scroll = if wraps { (*scroll).min(max_scroll) } else { 0 };
+    frame.render_widget(paragraph.scroll((*scroll, 0)), body);
     let label = if wraps {
         "y confirm   n / Esc cancel   ↑↓ scroll"
     } else {
         "y confirm   n / Esc cancel"
     };
     frame.render_widget(Line::styled(label, Theme::DIM), keys);
+}
+
+fn wrapped_line_count(text: &str, width: u16) -> u16 {
+    let width = usize::from(width);
+    if width == 0 {
+        return 0;
+    }
+    let mut lines = 1_usize;
+    let mut col = 0_usize;
+    for part in text.split_inclusive(' ') {
+        let len = Line::from(part).width();
+        if col > 0 && col + len > width {
+            lines += 1;
+            col = 0;
+        }
+        if len > width {
+            lines += (len - 1) / width;
+            col = (len - 1) % width + 1;
+        } else {
+            col += len;
+        }
+    }
+    u16::try_from(lines).unwrap_or(u16::MAX)
 }
 
 fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
@@ -175,8 +201,8 @@ fn draw_help(frame: &mut Frame<'_>, area: Rect, theme: Theme, version: &str) {
 
 const fn centered(area: Rect, width: u16, height: u16) -> Rect {
     Rect::new(
-        area.x + (area.width - width) / 2,
-        area.y + (area.height - height) / 2,
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
         width,
         height,
     )
@@ -347,7 +373,7 @@ fn input_suffix(text: &str, width: u16) -> (String, u16) {
         .iter()
         .map(|character| character.symbol)
         .collect();
-    (visible, width - remaining)
+    (visible, width.saturating_sub(remaining))
 }
 
 fn one_line(text: &str) -> String {
@@ -355,5 +381,9 @@ fn one_line(text: &str) -> String {
 }
 
 fn dialog_area(area: Rect) -> Rect {
-    centered(area, (area.width - 2).min(100), (area.height - 2).min(28))
+    centered(
+        area,
+        area.width.saturating_sub(2).min(100),
+        area.height.saturating_sub(2).min(28),
+    )
 }

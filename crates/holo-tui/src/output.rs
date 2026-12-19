@@ -64,7 +64,12 @@ impl Output {
     }
 
     pub(crate) fn scroll(&mut self, delta: isize) {
-        self.top = Some(self.top().saturating_add_signed(delta).min(self.last_top()));
+        if delta >= 0 && self.top.is_none() {
+            return;
+        }
+        let last = self.last_top();
+        let next = self.top().saturating_add_signed(delta).min(last);
+        self.top = (next < last || delta < 0).then_some(next);
     }
 
     pub(crate) fn page(&mut self, down: bool) {
@@ -172,5 +177,38 @@ mod tests {
         assert_eq!(output.visible(2).collect::<Vec<_>>(), ["3", "4"]);
         output.follow();
         assert_eq!(output.visible(2).collect::<Vec<_>>(), ["2000", "2001"]);
+    }
+
+    #[test]
+    fn downward_scroll_at_bottom_preserves_follow_mode() {
+        let mut output = Output::default();
+        for index in 0..5 {
+            output.push(&format!("line {index}"));
+        }
+        assert_eq!(
+            output.visible(3).collect::<Vec<_>>(),
+            ["line 2", "line 3", "line 4"]
+        );
+        // Scrolling down while already following keeps follow mode active.
+        output.scroll(1);
+        output.push("line 5");
+        assert_eq!(
+            output.visible(3).collect::<Vec<_>>(),
+            ["line 3", "line 4", "line 5"]
+        );
+
+        // Scrolling up pauses follow mode; scrolling all the way back down resumes it.
+        output.scroll(-2);
+        output.push("line 6");
+        assert_eq!(
+            output.visible(3).collect::<Vec<_>>(),
+            ["line 1", "line 2", "line 3"]
+        );
+        output.scroll(100);
+        output.push("line 7");
+        assert_eq!(
+            output.visible(3).collect::<Vec<_>>(),
+            ["line 5", "line 6", "line 7"]
+        );
     }
 }

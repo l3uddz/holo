@@ -784,8 +784,7 @@ fn accepts_key(app: &App, key: KeyEvent) -> bool {
         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         || (key.code == KeyCode::Char('u')
             && key.modifiers == KeyModifiers::CONTROL
-            && !app.too_small
-            && (matches!(app.overlay, Some(Overlay::Form { .. })) || app.is_editing_filter()))
+            && editing(app))
 }
 
 fn filter_key(app: &mut App, key: KeyEvent) -> Effect {
@@ -807,7 +806,9 @@ fn filter_key(app: &mut App, key: KeyEvent) -> Effect {
         KeyCode::Char('u') if key.modifiers == KeyModifiers::CONTROL => {
             edit_filter_query(app, pane, String::clear);
         }
-        _ => edit_filter_query(app, pane, |query| edit_text(query, key)),
+        _ => edit_filter_query(app, pane, |query| {
+            let _ = edit_text(query, key);
+        }),
     }
     Effect::None
 }
@@ -923,9 +924,10 @@ fn palette_key(app: &mut App, key: KeyEvent) -> Effect {
             }
         }
         _ => {
-            edit_text(&mut palette.query, key);
-            let found = app.catalog.matching(&palette.query).next().is_some();
-            palette.selection = ListState::default().with_selected(found.then_some(0));
+            if edit_text(&mut palette.query, key) {
+                let found = app.catalog.matching(&palette.query).next().is_some();
+                palette.selection = ListState::default().with_selected(found.then_some(0));
+            }
         }
     }
     Effect::None
@@ -2128,6 +2130,41 @@ mod tests {
             KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
         );
         assert_eq!(selected(&app), (Some("media"), Some("jellyfin")));
+    }
+
+    #[test]
+    fn palette_ctrl_u_clears_query_and_unhandled_keys_preserve_selection() {
+        let mut app = App {
+            catalog: crate::palette::tests::fixture(),
+            ..App::default()
+        };
+        send(&mut app, KeyCode::Char(':'));
+        type_text(&mut app, "docker");
+        send(&mut app, KeyCode::Down);
+        send(&mut app, KeyCode::Down);
+        let selected_before = app.palette().unwrap().selection.selected();
+        assert_eq!(selected_before, Some(2));
+
+        // Unhandled navigation/function keys leave query and selection untouched.
+        for code in [KeyCode::Left, KeyCode::Right, KeyCode::Home, KeyCode::F(1)] {
+            send(&mut app, code);
+            assert_eq!(app.palette().unwrap().selection.selected(), selected_before);
+            assert_eq!(app.palette().unwrap().query, "docker");
+        }
+
+        // Ctrl-U clears the palette filter and resets selection to the top match.
+        key(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.palette().unwrap().query, "");
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(0));
+
+        // Backspace on an empty query does not reset a moved selection.
+        send(&mut app, KeyCode::Down);
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
+        send(&mut app, KeyCode::Backspace);
+        assert_eq!(app.palette().unwrap().selection.selected(), Some(1));
     }
 
     fn view(names: &[&str]) -> Overview {

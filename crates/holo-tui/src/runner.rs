@@ -83,6 +83,15 @@ pub(crate) enum Outcome {
     Interrupted,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Poll {
+    pub(crate) outcome: Option<Outcome>,
+    /// True when the batch limit was reached without hitting EOF or `WouldBlock`,
+    /// so the caller should poll again right away rather than waiting a full
+    /// idle tick.
+    pub(crate) more_pending: bool,
+}
+
 impl Runner {
     pub(crate) fn start(program: &Path, args: &[String]) -> Result<Self> {
         let (read, write) = io::pipe().context("failed to create a command output pipe")?;
@@ -117,19 +126,24 @@ impl Runner {
         })
     }
 
-    pub(crate) fn poll(&mut self, mut line: impl FnMut(String)) -> Result<Option<Outcome>> {
+    pub(crate) fn poll(&mut self, mut line: impl FnMut(String)) -> Result<Poll> {
         if self.docker_deployment {
             self.reap()?;
         }
-        if !self.drained {
+        let more_pending = if self.drained {
+            false
+        } else {
             self.poll_output(&mut line)
-                .context("failed to read the holo command output")?;
-        }
+                .context("failed to read the holo command output")?
+        };
         if self.drained && !self.docker_deployment {
             // Other commands may still need their group signalled until EOF.
             self.reap()?;
         }
-        Ok(self.outcome())
+        Ok(Poll {
+            outcome: self.outcome(),
+            more_pending,
+        })
     }
 
     fn reap(&mut self) -> Result<()> {
@@ -142,13 +156,13 @@ impl Runner {
         Ok(())
     }
 
-    fn poll_output(&mut self, line: &mut impl FnMut(String)) -> io::Result<()> {
+    fn poll_output(&mut self, line: &mut impl FnMut(String)) -> io::Result<bool> {
         for _ in 0..BATCH_SIZE {
             let chunk = match self.output.fill_buf() {
                 Ok(chunk) => chunk,
                 Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock && self.exited.is_none() => {
-                    return Ok(());
+                    return Ok(false);
                 }
                 // A descendant may still hold the pipe after deployment ends.
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock => &[],
@@ -159,7 +173,7 @@ impl Runner {
                 if let Some(text) = self.pending.finish() {
                     line(text);
                 }
-                return Ok(());
+                return Ok(false);
             }
             let consumed = if let Some(end) = chunk.iter().position(|&byte| byte == b'\n') {
                 self.pending.append(&chunk[..end]);
@@ -171,7 +185,7 @@ impl Runner {
             };
             self.output.consume(consumed);
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Sends SIGINT first. Docker deployment commands get SIGTERM on the
@@ -349,9 +363,14 @@ mod tests {
             WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
         )
         .unwrap();
-        assert_eq!(runner.poll(|_| {}).unwrap(), None);
+        let first = runner.poll(|_| {}).unwrap();
+        assert_eq!(first.outcome, None);
+        assert!(first.more_pending);
         runner.interrupt().unwrap();
-        assert_eq!(runner.poll(|_| {}).unwrap(), Some(Outcome::Failed(7)));
+        assert_eq!(
+            runner.poll(|_| {}).unwrap().outcome,
+            Some(Outcome::Failed(7))
+        );
     }
 
     #[test]
@@ -397,7 +416,7 @@ mod tests {
         assert!(first.contains("Interrupt sent."), "{first}");
         let second = runner.interrupt().unwrap();
         assert!(second.contains("force-kill"), "{second}");
-        assert_eq!(runner.poll(|_| {}).unwrap(), None);
+        assert_eq!(runner.poll(|_| {}).unwrap().outcome, None);
         let third = runner.interrupt().unwrap();
         assert!(third.contains("Force-kill"), "{third}");
         let mut lines = Vec::new();
@@ -417,7 +436,7 @@ mod tests {
     fn finish(runner: &mut Runner, lines: &mut Vec<String>) -> Outcome {
         let start = Instant::now();
         loop {
-            if let Some(outcome) = runner.poll(|line| lines.push(line)).unwrap() {
+            if let Some(outcome) = runner.poll(|line| lines.push(line)).unwrap().outcome {
                 return outcome;
             }
             assert!(start.elapsed() < TIMEOUT, "command did not finish");
@@ -429,7 +448,13 @@ mod tests {
         let start = Instant::now();
         loop {
             let mut ready = false;
-            assert_eq!(runner.poll(|line| ready |= line == "ready").unwrap(), None);
+            assert_eq!(
+                runner
+                    .poll(|line| ready |= line == "ready")
+                    .unwrap()
+                    .outcome,
+                None
+            );
             if ready {
                 return;
             }
