@@ -8930,3 +8930,54 @@ fn override_refuses_top_level_sequence_and_keeps_block_scalar_tokens() {
     assert!(updated.starts_with(scalar), "{updated}");
     assert!(updated.contains("\"a\": \"1\""), "{updated}");
 }
+
+#[test]
+fn config_allows_backup_keep_local_zero_and_warns_without_remote() {
+    let fx = Fixture::new();
+
+    // Setting backup_keep_local = 0 without backup_remote saves and warns.
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "! backup_remote is required for `holo backup create` while backup_keep_local is 0",
+        ));
+    fx.holo()
+        .args(["config", "get", "backup_keep_local"])
+        .assert()
+        .success()
+        .stdout("0\n");
+
+    // With backup_remote set, setting backup_keep_local = 0 logs no warning.
+    fx.holo()
+        .args(["config", "set", "backup_remote", "holo_backup:"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("! ").not());
+
+    // Unsetting backup_remote while backup_keep_local = 0 warns.
+    fx.holo()
+        .args(["config", "unset", "backup_remote"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "! backup_remote is required for `holo backup create` while backup_keep_local is 0",
+        ));
+
+    // Invalid ranges name the exact range per key.
+    fx.holo()
+        .args(["config", "set", "backup_keep_remote", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("1 to 1000"));
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "many"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0 to 1000"));
+}
