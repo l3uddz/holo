@@ -58,9 +58,11 @@ Update only when the user asks.
   `--force` replaces every edited file whose template changed.
 - When the error names `holo docker configure <service>`, `--force` does not
   help. Run the command that the error shows.
-- A file from a community template also records its repository and the answers
-  of the user. An update keeps the answers. It can add access, such as a port
-  or a host folder, so show the user the change before `holo docker up`.
+- A file from a community template (and a built-in template with questions,
+  such as `caddy`) also records the answers of the user on line 3. An update
+  keeps the answers (and migrates pre-answer Caddy files using `http3 = false`).
+  A community release can add access, such as a port or a host folder, so show
+  the user the change before `holo docker up`.
 
 ## Plugins
 

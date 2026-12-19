@@ -6,8 +6,10 @@ answers later, and publish templates of your own. For other terms, see
 
 A community template is a ready Compose file for one app, such as a media
 server, in a GitHub repository. It can ask questions, so that the file suits
-your host. The [built-in templates](services.md#use-a-built-in-template)
-`dockflare`, `caddy` and `autoheal` come with holo and ask nothing.
+your host. Among the [built-in templates](services.md#use-a-built-in-template),
+`dockflare` and `autoheal` ask nothing, while `caddy` asks one yes-no question
+(`http3`, off by default) and works with `--set` and `holo docker configure`
+without network access.
 
 ## Find a template: `holo docker templates`
 

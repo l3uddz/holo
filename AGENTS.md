@@ -46,15 +46,18 @@ Cargo workspace; run commands from the repository root.
   `infra` for the infra templates: where `new` puts them, one per host, and
   the refusal of `up` outside it), `repos.rs` finds and reads release archives
   of template repositories, `questions/` (`schema.rs` and `prompt.rs`) checks
-  `template.toml` and collects answers, `render.rs` fills in `[[ ]]` and
-  `[% %]` and enforces rendered `include` and controller-label guards,
+  `template.toml` and collects answers (for both community templates and
+  built-in templates with questions such as `caddy`), `render.rs` fills in
+  `[[ ]]` and `[% %]` and enforces rendered `include`, `extends` and
+  controller-label guards (with `render_builtin` for built-in templates),
   `template_check.rs` reads a rendered file with Compose for its service
   names, labels and the access it asks for, `template_folder.rs` is
   `holo docker templates check` and `holo docker templates render` (which
   records the reserved local sentinel `holo.local/templates`, rejected by
-  `Repos::listed` and `Repos::read`), `community.rs` creates and configures
-  services from the templates of the repositories in `template_repos`, and
-  `upgrade.rs` with `upgrade_repo.rs` is the template step of `holo update`.
+  `Repos::listed` and `Repos::read`), `community.rs` creates services from
+  repository templates in `template_repos` and configures both repository
+  templates and built-in templates with questions, and `upgrade.rs` with
+  `upgrade_repo.rs` is the template step of `holo update`.
 - `crates/holo-docker`: `holo docker` and `holo stack` CLI and deployment
   orchestration, built on `holo-docker-core` and `holo-templates`. `stacks.rs`
   is the `holo stack` registry CLI (`new` creates a stack in `stacks_dir`),
@@ -247,9 +250,10 @@ syntax. Published templates and the files they made must keep working. A
 template can only change the text of one Compose file. It never runs code.
 
 `holo update` rewrites managed template files on every host. Any change to a
-file in `crates/holo-templates/src/templates/` must raise that template's
-`Template::version` and update the hash pinned in
-`template_versions_match_their_text`, or existing services never get it. The
+file in `crates/holo-templates/src/templates/` or its built-in question
+definitions in `scaffold.rs` must raise that template's `Template::version`
+and update the hash pinned in `template_versions_match_their_text`, or
+existing services never get it. The
 new version must keep existing services working: their data in `data_dir`,
 their `compose.local.yml` overrides, and the names other services use.
 In the same way, any change to `crates/holo-agent/src/guidance.md` must
