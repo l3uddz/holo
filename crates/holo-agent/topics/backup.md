@@ -72,9 +72,10 @@ If `backup_keep_local` is `0` and `backup_dir` is empty, run
 `holo restore latest`.
 
 An app restore stops the app's containers and keeps the old data as
-`.<service>.replaced-<time>` in `data_dir`. Never add `--discard-old`,
-`--overwrite-config`, `--config` or `--apps` unless the user asks. A restore
-without an address also writes the configuration and stacks.
+`.<service>.replaced-<time>` in `data_dir`. On btrfs, restore also preserves
+`+C` (`nodatacow`) on directories declared with `holo.btrfs.nocow`. Never add
+`--discard-old`, `--overwrite-config`, `--config` or `--apps` unless the user
+asks. A restore without an address also writes the configuration and stacks.
 
 Keep the active configuration, `env.toml`, `backup-last-run.toml`, locks and
 recovery journal outside the app folder. A restore checks both links and

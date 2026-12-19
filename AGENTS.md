@@ -34,9 +34,13 @@ Cargo workspace; run commands from the repository root.
   (`name` or `stack/name`) across registered stacks, `registry.rs` holds
   non-CLI stack creation, nesting checks and cross-stack service lookups,
   `compose.rs` writes `.compose.auto.yml`, holds generated file names, and
-  resolves Compose with profile fallback (`resolved_for_backup`), and
-  `view.rs` resolves Compose quietly for backups and exposes only backup
-  labels and mounts from the resolved configuration.
+  resolves Compose with profile fallback (`resolved_for_backup`),
+  `nocow.rs` parses and validates `holo.btrfs.nocow` labels and resolves
+  container paths across all mounts (`volumes` binds, named volumes, read-only
+  binds, and `tmpfs`) for resolved Compose, uninterpolated templates, and
+  `docker inspect`, and
+  `view.rs` resolves Compose quietly for backups and exposes backup labels,
+  `holo.btrfs.nocow`, and mounts from the resolved configuration.
 - `crates/holo-templates`: built-in and community template engine shared by
   `holo-docker` and `holo-update`. `scaffold.rs` is `holo docker new`
   scaffolding and `check_new_name`, with its built-in templates (`dockflare`,
@@ -61,7 +65,8 @@ Cargo workspace; run commands from the repository root.
 - `crates/holo-docker`: `holo docker` and `holo stack` CLI and deployment
   orchestration, built on `holo-docker-core` and `holo-templates`. `stacks.rs`
   is the `holo stack` registry CLI (`new` creates a stack in `stacks_dir`),
-  `mounts.rs` creates bind-mount paths, `project.rs` refuses a Compose project
+  `mounts.rs` creates bind-mount paths, `nocow.rs` validates `holo.btrfs.nocow`
+  and prepares btrfs `nodatacow` (`+C`) directories on `up`, `project.rs` refuses a Compose project
   whose containers come from another folder, `images.rs` removes the images
   that `up` replaced, `ghcr.rs` handles GHCR login, `cleanup.rs` removes the
   link networks and the networks of unregistered stacks that no container
@@ -105,7 +110,12 @@ Cargo workspace; run commands from the repository root.
   `helper.rs` runs only holo's own static binary in the helper container.
   Keep the archive stream on stdout and away from container logs.
   `walk.rs` reads entries ahead of the writer in `archive.rs`.
-  `extract.rs` unpacks app data and exchanges folders.
+  `extract.rs` unpacks app data (including lazy btrfs `+C` marking for
+  `holo.btrfs.nocow` directories, skipping `btrfs.*` xattrs under marked paths)
+  and exchanges folders.
+  `nocow/` (`mod.rs`, `scan.rs`, `migrate.rs`) implements `run_nocow` and the
+  `nocow-scan`, `nocow-copy`, and `nocow-swap` helper subcommands for
+  `holo system btrfs nocow`.
   `config_archive/` (`backup.rs` and `restore.rs`) saves and restores host
   preferences and stack files.
   `manifest.rs` records archives and publishes finished runs.
@@ -131,9 +141,13 @@ Cargo workspace; run commands from the repository root.
   and refreshes it for `holo update`.
 - `crates/holo-sys`: shared OS-level primitives with no dependencies on
   holo's domain crates: `fs.rs` (unique symlink-safe atomic writes, `parent_dir`,
-  `sync_dir`, `shell_path`), `dir.rs` (directory-relative fd operations keeping
-  owner, mode and ACL), `lock.rs` (`FileLock` RAII symlink-safe `0600` advisory
-  locks with exclusive, waiting and shared modes),
+  `sync_dir`, `shell_path`, `existing_prefix`, `existing_prefix_or_dangling`),
+  `dir.rs` (directory-relative fd operations keeping owner, mode and ACL),
+  `lock.rs` (`FileLock` RAII symlink-safe `0600` advisory locks with exclusive,
+  waiting and shared modes), `mountinfo.rs` (`/proc/self/mountinfo` parser),
+  `btrfs.rs` (safe Linux `fstatfs` btrfs detection, two-ioctl `FS_NOCOW_FL`
+  setting, symlink-safe traversal/creation, and bounded CoW scanning, with
+  debug-only `HOLO_TEST_BTRFS_NOCOW` in `btrfs_fake.rs`),
   `process.rs` (PID-reserving `waitid(NOWAIT)`, process-group signalling,
   `exit_code`, and `CancelHandle` for background probes),
   `signals.rs` (unignored signal filtering and once-only conditional
@@ -161,12 +175,13 @@ Cargo workspace; run commands from the repository root.
   `update.rs` is `holo update` (holo, then plugins, then templates, with a
   hand-off to the new binary after a self-update), and `plugin_cli.rs` is
   `holo plugin`.
-- `crates/holo-system`: `holo system`. `btrfs.rs` is `holo system btrfs
+- `crates/holo-system`: `holo system` (depends on `holo-sys`,
+  `holo-docker-core`, and `holo-backup`). `btrfs.rs` is `holo system btrfs
   status`, which reads `/sys/fs/btrfs` and the mount table as the user and
-  reports the btrfs filesystem that holds `data_dir`. `doctor.rs` is `holo
-  system doctor`, which runs read-only host diagnostic checks.
-  `mountinfo.rs` parses `/proc/self/mountinfo` for this command and for
-  `holo-backup`.
+  reports the btrfs filesystem that holds `data_dir`. `btrfs_nocow.rs` is
+  `holo system btrfs nocow`, which delegates to `holo_backup::run_nocow`.
+  `doctor.rs` and `doctor_nocow.rs` implement `holo system doctor`, which runs
+  read-only host diagnostic checks including `btrfs_nocow`.
 - `crates/holo-tui`: `holo tui`. It uses `holo-backup` for the Backups view.
   `refresh.rs` reloads configuration and reads the stacks, local backup runs
   and schedule in the background. `backups.rs` keeps the backup rows and
@@ -185,7 +200,7 @@ Cargo workspace; run commands from the repository root.
   `compose-generation`, `stack-deployment`, `service-management`,
   `community-templates`, `service-ingress`, `stack-env`, `updates`, `plugin-registry`,
   `direct-dns`, `backup`, `backup-remote`,
-  `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`,
+  `backup-schedule`, `restore`, `terminal-ui`, `btrfs-status`, `btrfs-nocow`,
   `system-doctor`, `agent-guide` and `agent-guidance-files`.
   `changes/<name>/` holds a planned change, and `changes/archive/` finished
   ones. `config.yaml` holds the project context and the rules for each
@@ -385,7 +400,12 @@ needs no Docker:
   between detail lines when stderr goes to a log. `HOLO_TEST_PARALLEL_ARCHIVES=1`
   enables parallel archives on hosts with fewer than four CPUs.
   `HOLO_TEST_PROBE_TIMEOUT_MS` overrides the subprocess probe timeout of
-  `holo system doctor`. The `holo-tui`
+  `holo system doctor`. `HOLO_TEST_BTRFS_NOCOW` points to a debug-only state
+  file simulating btrfs detection and per-inode flags (`nocow`, `compr`,
+  `nocomp`, `immut`, `append`, `subvol`, `fail_set`) on non-btrfs runners.
+  In `.github/workflows/docker.yml`, `HOLO_TEST_REAL_BTRFS_DIR` points to a
+  loop-mounted btrfs image and `HOLO_TEST_STATIC_BIN` points to the static musl
+  binary for real-btrfs helper tests. The `holo-tui`
   tests use the `ratatui` test backend and shell scripts. They need no terminal
   or Docker.
 - `mise run deny`: `cargo deny check`.

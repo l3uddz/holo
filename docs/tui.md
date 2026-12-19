@@ -273,9 +273,10 @@ you something, opens an editor, or prints a secret always gets the
 terminal. Examples are `holo env get`, `holo env set`,
 `holo docker override`, `holo docker configure`, `holo docker new` with
 `--template`, `holo backup create`,
-`holo restore`, `holo update`, and every plugin. `holo backup create` runs
-in the terminal, so that a second Ctrl-C cannot kill it while it starts
-the containers that it stopped.
+`holo restore`, `holo system btrfs nocow`, `holo update`, and every plugin.
+`holo backup create` and `holo system btrfs nocow` run in the terminal, so
+that a second Ctrl-C cannot kill them while they start the containers that
+they stopped.
 
 The screen closes, and the terminal shows the command, its output, and
 then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. For
@@ -306,7 +307,8 @@ The screen shows the full command and asks before it runs one of these:
 - `holo stack rm`.
 - `holo plugin rm`.
 - `holo env unset`.
-- `holo backup create` and `holo restore`, without `--dry-run`.
+- `holo backup create`, `holo restore`, and `holo system btrfs nocow`,
+  without `--dry-run`.
 - `holo backup rm`, `holo backup upload`, and `holo backup schedule off`.
 - `holo update`, without `--check`.
 

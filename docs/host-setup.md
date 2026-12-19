@@ -436,8 +436,8 @@ holo uses `/opt` as `data_dir` by default, so you do not need to set it.
 ## Check the host
 
 Run read-only diagnostic checks across Docker, Compose, configuration,
-`env.toml` permissions, `data_dir`, btrfs, registered stacks, `rclone`,
-and credential presence:
+`env.toml` permissions, `data_dir`, btrfs, `btrfs_nocow`, registered stacks,
+`rclone`, and credential presence:
 
 ```sh
 holo system doctor
@@ -490,6 +490,21 @@ verdict     no balance needed
   still shows free space.
 
 The command only reads. It needs no `sudo`.
+
+### Convert existing database folders to `nodatacow`
+
+If a service declares `holo.btrfs.nocow` and already has Copy-on-Write files
+inside that folder on btrfs, preview and convert them with:
+
+```sh
+holo system btrfs nocow media/plex --dry-run
+holo system btrfs nocow media/plex
+```
+
+`holo system doctor` also reports non-`+C` files, unreadable folders, and
+leftover migration folders in its `btrfs_nocow` row. For the label format and
+btrfs trade-offs, see
+[Disable btrfs copy-on-write for database folders](services.md#disable-btrfs-copy-on-write-for-database-folders).
 
 Then create your first stack, as [Getting started](getting-started.md#make-a-stack)
 describes, and see whether a backup can use a snapshot:

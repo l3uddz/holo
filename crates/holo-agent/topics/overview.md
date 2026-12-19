@@ -40,7 +40,8 @@ DNS records, preferences, key settings, backups and restores.
 - After every change, run `holo docker config <stack>`. Fix every error and
   warning before you go on.
 - Deploy with `holo docker up <stack>` only when the user asks for it.
-- Ask the user before `holo docker down`, before any restore, and before you
+- Ask the user before `holo docker down`, before any restore, before
+  `holo system btrfs nocow <service>` without `--dry-run`, and before you
   remove app data or a service folder.
 - If the stack folders are in a git repository, never discard local changes
   to managed template files with `git reset --hard`, `git checkout` or
@@ -63,8 +64,8 @@ DNS records, preferences, key settings, backups and restores.
 - `holo config list`: preferences, their `HOLO_*` variables and values.
 - `holo env list`: key settings, with masked values.
 - `holo system doctor`: read-only host diagnostic checks (Docker, Compose,
-  config, `env.toml` mode, `data_dir`, btrfs, stacks, `rclone`, and
-  credential presence).
+  config, `env.toml` mode, `data_dir`, btrfs, `btrfs_nocow`, stacks, `rclone`,
+  and credential presence).
 
 ## Topics
 

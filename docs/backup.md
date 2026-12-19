@@ -505,7 +505,10 @@ these steps:
 See the [btrfs mount options](https://btrfs.readthedocs.io/en/latest/ch-mount-options.html).
 
 When the host supports snapshots, holo makes one read-only snapshot, and
-uses it for the apps that it contains. Apps on separate mounts or
+uses it for the apps that it contains. For folders marked `nodatacow` (`+C`)
+via `holo.btrfs.nocow`, blocks written while the temporary snapshot exists do
+a one-time copy-on-write; once holo deletes the snapshot, unshared extents
+return to in-place `nodatacow` writes. Apps on separate mounts or
 subvolumes and apps that contain a mount use stop-per-app mode. holo saves
 each mount point inside an app as an empty folder. To back up an app with a subvolume
 deeper inside its folder, exclude the subvolume with a [backup rule](#backup-rules).
@@ -631,6 +634,11 @@ then restores the app data.
   and skips an attribute if its name contains `=` or a line feed. Restore skips
   those with names that start with `security.`, except `security.capability`.
   The target host can apply its own SELinux labels.
+- When restoring an app onto btrfs, holo reads `holo.btrfs.nocow` from the
+  active (or freshly restored) configuration and marks declared directories
+  `+C` as they are unpacked (skipping `btrfs.*` extended attributes under
+  marked paths), so restored database files keep `nodatacow` without creating
+  absent folders or altering archived links.
 
 ## Replace files that exist
 
@@ -650,6 +658,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 
 - `.<name>.replaced-<time>` holds the old data of an earlier restore.
   Remove it when you no longer need it.
+- `.<name>.nocow-old-<time>` holds old copy-on-write data from an earlier
+  `holo system btrfs nocow --keep-old` or failed migration. Remove it (with
+  `sudo` if created by the helper) when you no longer need it.
 - A folder with `.restore-` in its name is left from an interrupted restore.
   It holds an unfinished copy, or your old data if the restore stopped at
   its last step. Check it before you remove it.

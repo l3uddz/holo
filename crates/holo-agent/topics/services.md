@@ -77,6 +77,13 @@ Follow the next steps that holo prints.
 - If autoheal runs, give the service a healthcheck that really passes in
   that image, or none at all. A failing check makes autoheal restart it
   over and over.
+- For database folders on btrfs that suffer copy-on-write fragmentation, set
+  `holo.btrfs.nocow` to absolute container directory paths (one per line;
+  `none` or empty disables it). On btrfs, `holo docker up` creates missing
+  declared folders (`0750`) and sets `+C`; on non-btrfs it is a silent no-op.
+  To inspect or convert existing copy-on-write files, preview with
+  `holo system btrfs nocow <service> --dry-run` and ask the user before
+  running `holo system btrfs nocow <service>`.
 
 ## Turn a service off or on
 

@@ -117,6 +117,67 @@ labels:
 holo does not check the services of its built-in templates, because holo
 writes them. It checks the services of community templates.
 
+## Disable btrfs copy-on-write for database folders
+
+Databases such as SQLite and PostgreSQL rewrite small pages in place. On a
+btrfs filesystem with copy-on-write enabled, those writes can split a large
+database file into tens of thousands of fragments and slow down queries.
+
+To tell holo to mark one or more database folders as `nodatacow` (`+C`) on
+btrfs, add the `holo.btrfs.nocow` label with absolute container directory
+paths, one per line:
+
+```yaml
+labels:
+  holo.btrfs.nocow: |
+    /config/Library/Application Support/Plex Media Server/Plug-in Support/Databases
+```
+
+- Set `holo.btrfs.nocow` to `none` or an empty string (for example in
+  `compose.local.yml`) to turn it off for one host.
+- holo matches each path against the longest container mount target across all
+  mounts (`volumes` binds, named volumes, read-only binds, and `tmpfs`). It
+  acts only when the winning mount is a writable bind inside `data_dir`.
+- On non-btrfs filesystems, holo validates the label syntax and does nothing
+  else, with no warning or extra folder.
+- On btrfs, `holo docker up` creates missing declared folders with mode `0750`
+  (owned by the user who runs holo) and sets `+C` on the declared folder and
+  its existing subfolders before starting containers. Parent folders above the
+  declared path do not receive `+C`.
+- On btrfs, setting `+C` on a folder applies only to new files created inside
+  it; existing files stay copy-on-write. If `holo docker up` finds existing
+  files without `+C`, it leaves them untouched and warns you to run:
+
+```sh
+holo system btrfs nocow media/plex --dry-run
+holo system btrfs nocow media/plex
+```
+
+`holo system btrfs nocow <service>` stops containers that bind the target
+folder, copies the folder without reflinks into a private `0700` `+C` staging
+folder, verifies `+C`, file counts, and sizes, swaps it into place atomically,
+and restarts the containers. It removes the old copy after every stopped
+container restarts cleanly, unless you pass `--keep-old` (in which case the old
+copy stays under `<data_dir>/.<service>.nocow-old-<time>/`; because the helper
+container creates it as root, remove it with `sudo` when you no longer need
+it).
+
+### Btrfs `nodatacow` trade-offs
+
+Turning on `+C` for a folder changes how btrfs handles files inside that
+folder:
+
+- **No btrfs compression:** files use their full uncompressed size on disk.
+  Make sure `data_dir` has room for both the uncompressed database and one
+  temporary copy during `holo system btrfs nocow`.
+- **No btrfs per-block data checksums or multi-device data self-healing:**
+  btrfs keeps metadata checksums on, and `holo backup` still compresses and
+  SHA-256-verifies every archive.
+- **Snapshot backups:** while `holo backup create` holds a temporary read-only
+  btrfs snapshot of `data_dir`, blocks written during that snapshot do a
+  one-time copy-on-write. Once holo deletes the snapshot, unshared blocks
+  return to in-place writes.
+
 ## Local overrides
 
 A local override is the file `compose.local.yml` in a service folder. It
