@@ -390,6 +390,7 @@ fn active_config_paths(config: &Config) -> Result<Vec<PathBuf>> {
         &backup,
         &holo_docker_core::stack_locks_dir(config),
         &crate::stops::journal(config),
+        &crate::run::estimate_cache_path(config),
     ] {
         add_config_path(&mut paths, &std::path::absolute(entry)?)?;
     }
@@ -660,6 +661,16 @@ mod tests {
             let err = protect_config(&paths, name, &dir.path().join(name)).unwrap_err();
             assert!(err.to_string().contains(&format!("app `{name}`")));
         }
+    }
+
+    #[test]
+    fn restore_protects_backup_last_run_estimate_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = Config::load_from(dir.path().join("config.toml"), |_| None).unwrap();
+        let paths = active_config_paths(&config).unwrap();
+        let cache = dir.path().join("backup-last-run.toml");
+        let err = protect_config(&paths, "cache-app", &cache).unwrap_err();
+        assert!(err.to_string().contains("backup-last-run.toml"), "{err}");
     }
 
     #[test]

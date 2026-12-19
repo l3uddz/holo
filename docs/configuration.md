@@ -38,7 +38,7 @@ paths. Each path must name a folder below `/` and contain no `..` part.
 | `stacks_dir` | `HOLO_STACKS_DIR` | `$HOME/holo` | Folder in which `holo stack new` creates stacks |
 | `backup_dir` | `HOLO_BACKUP_DIR` | `$HOME/holo-backups` | Folder that holds backup runs |
 | `backup_remote` | `HOLO_BACKUP_REMOTE` | | rclone destination as `name:` or `name:path` |
-| `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `1` | Number of healthy runs to keep on this host (1 to 1000) |
+| `backup_keep_local` | `HOLO_BACKUP_KEEP_LOCAL` | `1` | Number of healthy runs to keep on this host (0 to 1000; 0 requires `backup_remote` and removes each local copy after verified upload) |
 | `backup_keep_remote` | `HOLO_BACKUP_KEEP_REMOTE` | `14` | Number of healthy runs to keep on the remote (1 to 1000) |
 | `backup_min_free` | `HOLO_BACKUP_MIN_FREE` | | Free space to leave after a backup. Use a whole number of bytes or add `K`, `M`, `G` or `T` (with optional `iB`) for binary units. Use `0` for no minimum. |
 | `backup_notify` | `HOLO_BACKUP_NOTIFY` | | Notification service for scheduled backups. Use `pushover` to turn it on. |

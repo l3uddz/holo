@@ -2,10 +2,12 @@
 //! the registered stacks whose template this holo has in a newer version, or
 //! whose repository has a newer release (see `upgrade_repo.rs`).
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
 
+use anyhow::Result;
 use holo_config::Config;
 use holo_docker_core::stack::{LOCAL_FILE, SERVICE_FILE, Service, Stack};
 use holo_log::{done, note};
@@ -13,6 +15,7 @@ use holo_release::Client;
 use tracing::{debug, error, warn};
 
 use crate::managed::{self, Action, Inspected, Origin};
+use crate::questions::Answers;
 use crate::scaffold::Template;
 use crate::upgrade_repo::{RepoFile, RepoUpdates};
 
@@ -238,7 +241,15 @@ fn act(id: &str, dir: &Path, file: &Inspected, mode: Mode) -> TemplateStatus {
 }
 
 fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateStatus {
-    let contents = managed::managed(template, &file.header.service);
+    let contents =
+        match render_builtin_upgrade(id, file, template, to, template.first_answers_version()) {
+            Ok(Some(contents)) => contents,
+            Ok(None) => return TemplateStatus::Failed,
+            Err(err) => {
+                error!("template of {id}: {err:#}");
+                return TemplateStatus::Failed;
+            }
+        };
     match managed::replace(file, &contents) {
         Ok(()) => {
             done!(
@@ -252,5 +263,111 @@ fn rewrite(id: &str, file: &Inspected, template: Template, to: u32) -> TemplateS
             error!("template of {id}: {err:#}");
             TemplateStatus::Failed
         }
+    }
+}
+
+/// Renders the replacement contents for a built-in template upgrade from the
+/// file's recorded version to `target_version`. Returns `Ok(None)` when an
+/// answer-bearing version has a damaged `# holo-answers:` line (after logging
+/// an error pointing to `holo docker configure --force`).
+fn render_builtin_upgrade(
+    id: &str,
+    file: &Inspected,
+    template: Template,
+    target_version: u32,
+    first_answers_version: Option<u32>,
+) -> Result<Option<String>> {
+    let Origin::BuiltIn(installed) = file.header.origin else {
+        return Ok(None);
+    };
+    let service = &file.header.service;
+    let Some(first) = first_answers_version else {
+        return managed::managed_with_version(
+            template,
+            target_version,
+            service,
+            &Answers::default(),
+        )
+        .map(Some);
+    };
+    let stored = if installed < first {
+        BTreeMap::new()
+    } else if let Some(answers) = file.answers() {
+        answers
+    } else {
+        error!(
+            "template of {id}: cannot read the line `# holo-answers:` of its compose.yml; run \
+             `holo docker configure --force {id}`, which asks the questions again"
+        );
+        return Ok(None);
+    };
+    let answers = template.questions()?.update(service, &stored)?;
+    managed::managed_with_version(template, target_version, service, &answers.answers).map(Some)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_inspected(contents: &str) -> (tempfile::TempDir, Inspected) {
+        let tmp = tempfile::tempdir().unwrap();
+        fs::write(tmp.path().join(SERVICE_FILE), contents).unwrap();
+        let file = managed::inspect(tmp.path()).unwrap().unwrap();
+        (tmp, file)
+    }
+
+    #[test]
+    fn migrates_pre_answer_caddy_v7_to_v8_with_http3_false() {
+        let body = "# caddy v7 body without answers\nservices: {}\n";
+        let v7 = format!(
+            "# holo-template: template=caddy version=7 service=caddy sha256={}\n{body}",
+            managed::sha256(body.as_bytes())
+        );
+        let (_tmp, file) = write_inspected(&v7);
+        assert!(!file.edited);
+        let updated = render_builtin_upgrade("infra/caddy", &file, Template::Caddy, 8, Some(8))
+            .unwrap()
+            .unwrap();
+        assert!(updated.starts_with("# holo-template: template=caddy version=8 service=caddy "));
+        assert_eq!(
+            updated.lines().nth(2),
+            Some(r#"# holo-answers: {"http3":false}"#)
+        );
+        assert!(!updated.contains("protocol: \"udp\""));
+        assert!(updated.contains("holo.caddy.servers.protocols: \"h1 h2\""));
+    }
+
+    #[test]
+    fn preserves_stored_http3_true_across_future_caddy_versions() {
+        let answers = Template::Caddy
+            .questions()
+            .unwrap()
+            .resolve_answers("caddy", None, &["http3=true".to_owned()])
+            .unwrap();
+        let v8 = managed::managed_with_version(Template::Caddy, 8, "caddy", &answers).unwrap();
+        let (_tmp, file) = write_inspected(&v8);
+        assert!(!file.edited);
+
+        let v9 = render_builtin_upgrade("infra/caddy", &file, Template::Caddy, 9, Some(8))
+            .unwrap()
+            .unwrap();
+        assert!(v9.starts_with("# holo-template: template=caddy version=9 service=caddy "));
+        assert_eq!(v9.lines().nth(2), Some(r#"# holo-answers: {"http3":true}"#));
+        assert!(v9.contains("protocol: \"udp\""));
+        assert!(!v9.contains("holo.caddy.servers.protocols"));
+    }
+
+    #[test]
+    fn fails_upgrade_when_answer_bearing_caddy_file_has_damaged_answers() {
+        let body = "# line 2\n# holo-answers: not-json\nservices: {}\n";
+        let damaged_v8 = format!(
+            "# holo-template: template=caddy version=8 service=caddy sha256={}\n{body}",
+            managed::sha256(body.as_bytes())
+        );
+        let (_tmp, file) = write_inspected(&damaged_v8);
+        assert!(!file.edited);
+        let result =
+            render_builtin_upgrade("infra/caddy", &file, Template::Caddy, 9, Some(8)).unwrap();
+        assert!(result.is_none());
     }
 }

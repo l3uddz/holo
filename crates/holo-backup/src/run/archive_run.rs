@@ -11,8 +11,9 @@ use holo_config::Config;
 use holo_log::{Total, done, note, step};
 use tracing::warn;
 
+use super::estimate::{self, Estimate};
 use super::retention_run::record_free_space;
-use super::{Estimate, check_free_space, report_kept};
+use super::{check_free_space, report_kept};
 use crate::apps::{App, Plan, Resolved};
 use crate::config_archive;
 use crate::helper::Helper;
@@ -59,7 +60,7 @@ impl ArchiveRun<'_> {
 
     fn archive(&self, resolved: &Resolved, manifest: &mut Manifest) -> Result<bool> {
         self.interrupt.check()?;
-        let estimate = Estimate::read(self.base, &manifest.host)?;
+        let estimate = Estimate::read(self.base, self.config, &manifest.host)?;
         estimate.check_app_data(resolved, &manifest.data_dir)?;
         let apps = &resolved.apps;
         check_free_space(self.config, self.base, estimate.run_size(apps))?;
@@ -88,6 +89,7 @@ impl ArchiveRun<'_> {
         if failed {
             warn!("backup run {} finished with failures", manifest.time);
         } else {
+            estimate::save_for_manifest(self.config, manifest);
             done!("backup run {}", manifest.time);
         }
         Ok(failed)

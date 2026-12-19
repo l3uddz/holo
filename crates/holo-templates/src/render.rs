@@ -8,7 +8,7 @@ use minijinja::value::{Value, ValueKind};
 use minijinja::{Environment, ErrorKind, UndefinedBehavior, context, escape_formatter};
 
 use crate::questions::Answers;
-use crate::repos::{check_controller, check_no_include_rendered};
+use crate::repos::{check_controller, check_no_extends, check_no_include_rendered};
 
 const RENDER_LIMIT: u64 = holo_sys::dir::FILE_LIMIT;
 const FUEL: u64 = 1_000_000;
@@ -50,9 +50,23 @@ pub(crate) fn validate(source: &str) -> Result<()> {
     Ok(())
 }
 
-/// Render the Compose text. The caller checks the complete managed file,
-/// including its header and answers, before saving it.
+/// Render the Compose text of a community template. The caller checks the
+/// complete managed file, including its header and answers, before saving it.
 pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<String> {
+    let rendered = render_raw(source, name, answers)?;
+    check_no_include_rendered(&rendered)?;
+    check_no_extends(&rendered)?;
+    check_controller(&rendered)?;
+    Ok(rendered)
+}
+
+/// Render the Compose text of a built-in template, reusing the same template
+/// syntax and limits without forbidding built-in controller labels.
+pub(crate) fn render_builtin(source: &str, name: &str, answers: &Answers) -> Result<String> {
+    render_raw(source, name, answers)
+}
+
+fn render_raw(source: &str, name: &str, answers: &Answers) -> Result<String> {
     let source = checked_source(source)?;
     let env = environment()?;
     let template = env.template_from_str(&source).map_err(|err| error(&err))?;
@@ -63,10 +77,7 @@ pub(crate) fn render(source: &str, name: &str, answers: &Answers) -> Result<Stri
             &mut output,
         )
         .map_err(|err| error(&err))?;
-    let rendered = String::from_utf8(output.0)?;
-    check_no_include_rendered(&rendered)?;
-    check_controller(&rendered)?;
-    Ok(rendered)
+    Ok(String::from_utf8(output.0)?)
 }
 
 /// The engine's error with the line in front, as in holo's own errors. The
@@ -358,6 +369,21 @@ default = "example"
         validate(source).unwrap();
         let error = render(source, "app", &answers).unwrap_err().to_string();
         assert!(error.contains("`include`"), "{error}");
+    }
+
+    #[test]
+    fn refuses_extends_introduced_by_an_answer_or_named_tag_directive() {
+        let answers = answers(&["mode=lan", "gpu=false", "value=extends"]);
+        let source =
+            "services:\n  app:\n    [[ value ]]:\n      file: other.yml\n      service: a\n";
+        validate(source).unwrap();
+        let error = render(source, "app", &answers).unwrap_err().to_string();
+        assert!(error.contains("`extends`"), "{error}");
+
+        // Soundness dependency: column-0 `%TAG` is blocked by check_no_include_rendered
+        // so `!e!binary ZXh0ZW5kcw==` cannot introduce `extends`.
+        let tag_directive = "%TAG !e! tag:yaml.org,2002:\nservices:\n  app:\n    !e!binary ZXh0ZW5kcw==: {file: other.yml, service: a}\n";
+        assert!(render(tag_directive, "app", &Answers::default()).is_err());
     }
 
     #[test]

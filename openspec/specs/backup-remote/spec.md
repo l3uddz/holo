@@ -227,7 +227,7 @@ When an rclone command fails, holo SHALL report the first error message, which n
 
 ### Requirement: Upload what is missing
 
-After `holo backup create` writes a run, and when the user runs `holo backup upload`, holo SHALL upload, oldest first, each local run in the remote window whose manifest names this host and that is not uploaded. It SHALL not upload expired runs, `.partial` folders, or runs of another host. When an upload fails, holo SHALL warn with the run and the error, go on with the next run, and exit with 1 at the end.
+After `holo backup create` writes a run, and when the user runs `holo backup upload`, holo SHALL upload, oldest first, each local run in the remote window whose manifest names this host and that is not uploaded. It SHALL not upload expired runs, `.partial` folders, or runs of another host. When an upload fails, holo SHALL warn with the run and the error, go on with the next run, and exit with 1 at the end. With `backup_keep_local` `0`, upload refreshes the estimate cache before local retention.
 
 #### Scenario: Catch up after a failed upload
 
@@ -240,6 +240,12 @@ After `holo backup create` writes a run, and when the user runs `holo backup upl
 - **GIVEN** two local runs in the window that are not uploaded
 - **WHEN** the user runs `holo backup upload`
 - **THEN** holo uploads both, makes no new run, applies remote expiry and local retention, and exits with 0
+
+#### Scenario: Upload by hand with zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, and `20261201T030000Z` remained in `backup_dir` after an earlier failed upload
+- **WHEN** the user runs `holo backup upload` and the upload plus post-upload verification succeed
+- **THEN** holo uploads and verifies `20261201T030000Z`, updates the cached last healthy run metadata, removes the local folder `20261201T030000Z` from `backup_dir`, and exits with 0
 
 #### Scenario: Nothing to upload
 
@@ -460,3 +466,13 @@ When `backup_dir` contains both a finished run `<run>` and an incomplete folder 
 - **GIVEN** `backup_dir` contains both `20261202T030000Z` and `20261202T030000Z.partial`
 - **WHEN** the user runs `holo backup ls --all`
 - **THEN** stdout lists both runs without overwriting one entry with the other
+
+### Requirement: Failed upload checks with zero local retention
+
+When `backup_keep_local` is `0` and any run fails its pre-upload archive check in this pass, local retention SHALL delete only local runs confirmed on the remote, keeping every un-uploaded local run (including older healthy local runs outside the pending remote window).
+
+#### Scenario: The last good local run stays with zero local retention
+
+- **GIVEN** `backup_keep_local` is `0`, `backup_keep_remote` is `1`, an older healthy local run, an empty remote, and a newer local run whose archive changed after the backup
+- **WHEN** the user runs `holo backup upload`
+- **THEN** holo warns that the archive failed its check, exits 1, and keeps both local runs

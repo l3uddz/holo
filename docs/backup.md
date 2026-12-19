@@ -64,7 +64,8 @@ second remains.
 
 While holo archives an app, it counts the compressed bytes it writes.
 The size of that app's archive in the newest healthy run for this host gives
-an estimate.
+an estimate. When `backup_dir` holds no healthy local run for this host,
+holo reads the cached estimate from `backup-last-run.toml` if present.
 A `~` marks this estimate, as in `12.4 GiB of ~38.2 GiB`. Once the bytes
 written pass the estimate, holo shows the bytes written and the speed.
 
@@ -142,14 +143,20 @@ After it writes a run, holo keeps the newest healthy run by default. A
 healthy run has every archive marked complete in its manifest. A run of
 one app counts the same as a full run.
 
-holo removes the old run only after the new run is complete. So
-`backup_dir` needs room for two runs while a backup runs.
+holo removes the old run only after the new run is complete. With the
+default `backup_keep_local` of `1`, `backup_dir` needs room for two runs
+while a backup runs. If you copy runs to a remote, you can set
+`backup_keep_local` to `0` so `backup_dir` needs room for only one run at a
+time.
 
 Before holo writes a run or stops any containers, it checks the free space
-in `backup_dir`. It uses this host's newest healthy run to estimate the space for
-`holo.tar.zst` and any selected app archives in that run. If holo has no
-earlier archive to estimate from, it uses zero for the check below. A dry run
-shows the estimate next to the free space when holo has one.
+in `backup_dir`. It uses this host's newest healthy run in `backup_dir` to
+estimate the space for `holo.tar.zst` and any selected app archives in that
+run. If `backup_dir` has no healthy local run for this host, holo falls back
+to `backup-last-run.toml` next to `config.toml` without calling `rclone`.
+If holo has no earlier archive to estimate from, it uses zero for the check
+below. A dry run shows the estimate next to the free space when holo has
+one.
 If the estimate exceeds the free space, the dry run warns that the real
 run will fail. The warning includes both sizes, and the preview ends there,
 before it lists container stops or the runs it would remove.
@@ -169,7 +176,7 @@ If the backup would skip, the dry run warns and lists no stops, uploads or
 removals.
 Use `0` or unset `backup_min_free` to turn off the minimum.
 
-To keep more healthy runs on this host, set `backup_keep_local`.
+To keep more healthy runs on this host, set `backup_keep_local`:
 
 ```sh
 holo config set backup_keep_local 5
@@ -181,10 +188,45 @@ there are fewer healthy runs than the count you set, holo keeps all of them.
 If a removal fails, holo warns and exits with 1 after trying the other
 removals.
 
+If you use `backup_remote` and want `backup_dir` to hold only one run while
+a backup stages, set `backup_keep_local` to `0`:
+
+```sh
+holo config set backup_remote holo_backup:
+holo config set backup_keep_local 0
+```
+
+- `holo backup create` (including `--dry-run`) requires `backup_remote` when
+  `backup_keep_local` is `0`. If `backup_remote` is unset, holo stops before
+  it stops containers, writes a run, or removes any run.
+- holo writes the local run first, uploads it, and verifies the remote copy
+  (`rclone check` or `rclone cryptcheck` and the remote `manifest.toml`
+  check). Only after verification succeeds does holo remove the local run
+  (and any older uploaded local runs or older `.partial` folders).
+- If the upload or post-upload check fails (such as a Google Drive daily
+  upload limit), holo keeps the local run in `backup_dir` and warns you to
+  run `holo backup upload` when the remote works. `holo backup upload`
+  removes the local copy once upload and verification succeed.
+- If a pre-upload archive check fails, holo keeps every un-uploaded local
+  run, including older healthy runs, and deletes only runs already confirmed
+  on the remote.
+- While `backup_keep_local` is `0`, holo saves non-secret size and app/stack
+  metadata from the newest healthy run in `backup-last-run.toml` next to
+  `config.toml` (mode 0600). When `backup_dir` is empty, holo uses that file
+  for free-space checks, `backup_min_free`, `--dry-run` estimates, archive
+  progress totals, and the missing-app-data check. A healthy local run in
+  `backup_dir` always takes precedence over the cache. Remove
+  `backup-last-run.toml` to clear a stale cache (for example, if you wipe
+  all app data on purpose or switch back to `backup_keep_local` of `1` or
+  more).
+
 Use `holo backup create --dry-run` to see which folders a healthy new run
 can remove. If `backup_remote` is set, the preview lists the local folders
 that holo can remove after it lists the remote and completes the uploads.
-The preview uses only the local runs to make this list.
+When `backup_keep_local` is `0`, a healthy preview also reports that the new
+run will be removed locally after the remote listing and verified upload
+succeed. The preview uses only the local runs to make this list and runs no
+rclone command.
 
 If you no longer need a run whose manifest names another host,
 remove its folder by hand. holo keeps it and reports its host.
@@ -291,7 +333,9 @@ suggests `-v`. With `-v`, holo shows the diagnostic messages as they arrive.
 ## Restore a run from the remote
 
 Choose an uploaded run from the remote list. To copy the newest uploaded
-run, use `latest`. If the run belongs to another host, pass `--host`.
+run, use `latest`. If `backup_keep_local` is `0` and `backup_dir` is empty,
+run `holo backup download latest` before `holo restore latest`. If the run
+belongs to another host, pass `--host`.
 holo reads the run's manifest first. With `latest`, holo skips a run whose
 manifest it cannot read, warns, and takes the next older one.
 
@@ -395,7 +439,11 @@ containers again: they stay stopped until you fix the Docker error and run
 a backup or restore, as in [If something goes
 wrong](#if-something-goes-wrong). The `Remote` line also counts older runs
 still waiting for upload. The `Cleanup` line appears only when holo
-removed runs. An interrupted run reports whether holo saved it. If
+removed runs. When `backup_keep_local` is `0` and holo removes the local
+copy of the new run after upload, the `Cleanup` line says
+`removed local copy after upload` (or
+`removed local copy and <N> older local run(s)` when older local runs were
+also removed). An interrupted run reports whether holo saved it. If
 `backup_min_free` skips a scheduled run, Pushover shows `skipped` and
 lists the free space and the minimum. When holo has an estimate, it also
 lists the estimated run size and the space left after the run. `holo
@@ -621,8 +669,9 @@ Each restore lists the folders that earlier restores left in `data_dir`:
 - If holo reports that an app data folder overlaps a stack, set `data_dir`
   to a folder outside the stacks. Move the app data there.
 - If restoring an app would replace the active configuration, keep the
-  configuration file, `env.toml`, locks and recovery journal outside that
-  app folder. Check both the links and their targets, then preview again.
+  configuration file, `env.toml`, `backup-last-run.toml`, locks and
+  recovery journal outside that app folder. Check both the links and their
+  targets, then preview again.
 - If holo reports that a registered folder is not a stack, mount its
   filesystem if it is missing. If you no longer use the stack, remove it
   from the registry with `holo stack rm <name>`.
@@ -637,19 +686,24 @@ Each restore lists the folders that earlier restores left in `data_dir`:
   run `holo stack rm <name>` with its name. The failed backup keeps earlier runs.
 - If holo reports `no app has a data folder in data_dir`, mount the
   filesystem that holds the data. If the data is gone for good, create the
-  app folders again. `holo docker up` creates them for enabled services.
-  The failed backup keeps the earlier run.
+  app folders again. `holo docker up` creates them for enabled services. If
+  `backup_keep_local` is `0` and `backup_dir` is empty, holo reads the
+  earlier run from `backup-last-run.toml` next to `config.toml`; remove that
+  file to clear the cached check. The failed backup keeps the earlier run.
 - If the configuration file is missing and the newest healthy local run for
   this host recorded registered stacks, holo stops the backup. It keeps the
   earlier run. If the folder is on another filesystem, mount that filesystem.
   To restore the file, run `holo restore <time> --config` with the time that
   holo reports. If you removed it on purpose, use `holo config set` or
   `holo stack add` to write a new file. Then run the backup again.
-  holo looks for that earlier run in the `backup_dir` and under the host
-  name that apply without the file. If you set `backup_dir` or `hostname`
-  only in the file, holo does not find the earlier run. It then writes a
-  new run in the default folder. To get the file back in that case, run
-  `holo restore <run folder> --config` with the path of the earlier run.
+  holo looks for that earlier run only in `backup_dir` (not in
+  `backup-last-run.toml`) and under the host name that apply without the
+  file. If `backup_keep_local` is `0` and `backup_dir` is empty, or if you
+  set `backup_dir` or `hostname` only in the file, holo finds no local run
+  there. It then writes a new run in the default folder. To get the file
+  back from a remote in that case, download a run with `holo backup download`
+  first, or run `holo restore <run folder> --config` with the path of an
+  earlier local run.
 - If a run has failed apps, a whole restore or `--apps` skips their
   archives. It warns about each one, restores the rest, and exits with 1. If
   you name a failed app, the restore stops during its checks.

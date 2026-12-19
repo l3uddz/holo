@@ -90,6 +90,10 @@ https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
 - A private route is public if Dockflare cannot find its Access group.
   Ask the user to open it in a private browser window and confirm the
   Cloudflare Access login.
+- Caddy defaults to HTTP/2 over TCP (`http3` off) so direct routes use kernel
+  TCP BBR instead of QUIC; change it with
+  `holo docker configure caddy --set http3=true` or
+  `holo docker configure caddy --set http3=false` when the user asks.
 - Caddy sends to clients with the TCP congestion control of its container,
   which it takes from the host when it starts. Both should be BBR:
   `sysctl -n net.ipv4.tcp_congestion_control` shows `bbr`, and so does

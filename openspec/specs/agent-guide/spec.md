@@ -88,3 +88,12 @@ The rules in the overview of `holo agent` SHALL say that holo acts only on the r
 - **AND** stdout tells the agent to ask the user before adding `holo.networks` across stacks, naming both services, both stacks, and the link name
 - **AND** stdout tells the agent to ask which `holo.ingress` kind a new service needs and never to set `caddy_ingress_network` or attach ingress networks by hand
 - **AND** stdout ends with `https://l3uddz.github.io/holo/networks.html`
+
+### Requirement: Backup topic covers zero local retention
+
+`holo agent backup` SHALL explain `backup_keep_local = 0` when `backup_remote` is configured: holo stages one run in `backup_dir`, removes the local copy only after upload and post-upload verification succeed, keeps failed uploads locally for retry with `holo backup upload`, and retains the last-known run size for `backup_min_free` and `--dry-run` estimates.
+
+#### Scenario: Backup topic explains backup_keep_local 0
+
+- **WHEN** a user or coding agent runs `holo agent backup`
+- **THEN** stdout describes `backup_keep_local` set to `0` with `backup_remote`, including post-upload local removal and keeping failed uploads for `holo backup upload`

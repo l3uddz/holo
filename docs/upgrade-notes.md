@@ -5,6 +5,34 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Caddy template disables HTTP/3 by default
+
+`holo update` raises the built-in Caddy template from version 7 to version 8
+and adds an `http3` question that defaults to `false`. Existing unedited
+Caddy files switch to `http3 = false`: holo omits `443/udp`, adds
+`holo.caddy.servers.protocols: "h1 h2"`, and records
+`# holo-answers: {"http3":false}` on line 3. Run `holo docker up infra` to
+apply the update.
+
+- If you already worked around HTTP/3 with
+  `holo.caddy.servers.protocols: "h1 h2"` in `caddy/compose.local.yml`, that
+  override stays compatible and you can now remove it.
+- To keep HTTP/3 enabled on UDP 443, run:
+
+  ```sh
+  holo docker configure infra/caddy --set http3=true
+  holo docker up infra
+  ```
+
+## Community templates cannot use `extends`
+
+holo now rejects `extends` in community templates across every template
+command, including `holo docker templates render` and `holo update`, because a
+template must stay a single self-contained file. Existing deployed stacks and
+hand-written `compose.yml` or `compose.local.yml` files are not affected. If a
+community template used `extends` to share settings within one file, replace it
+with standard YAML anchors (`x-common: &common` and `<<: *common`).
+
 ## Relative `XDG_CONFIG_HOME` is ignored
 
 holo now ignores `XDG_CONFIG_HOME` when its value is a relative path and

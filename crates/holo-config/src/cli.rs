@@ -54,6 +54,7 @@ fn set(config: &mut Config, key: Key, value: &str) -> Result<()> {
         config.path().display()
     );
     warn_if_overridden(config, key);
+    warn_if_zero_local_without_remote(config, key);
     Ok(())
 }
 
@@ -64,6 +65,7 @@ fn unset(config: &mut Config, key: Key) -> Result<()> {
         note!("{} was not set in {}", key.name(), config.path().display());
     }
     warn_if_overridden(config, key);
+    warn_if_zero_local_without_remote(config, key);
     Ok(())
 }
 
@@ -234,5 +236,17 @@ fn warn_if_overridden(config: &Config, key: Key) {
             "{} is set in the environment and overrides the file",
             key.env_var()
         );
+    }
+}
+
+fn warn_if_zero_local_without_remote(config: &Config, key: Key) {
+    if !matches!(key, Key::BackupKeepLocal | Key::BackupRemote) {
+        return;
+    }
+    let zero_local = config
+        .get(Key::BackupKeepLocal)
+        .is_some_and(|value| value.parse::<u16>() == Ok(0));
+    if zero_local && config.get(Key::BackupRemote).is_none() {
+        warn!("backup_remote is required for `holo backup create` while backup_keep_local is 0");
     }
 }

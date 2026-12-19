@@ -21,7 +21,9 @@ overwrites a service that exists.
 ## Add a host-wide service from a template
 
 - `holo docker new dockflare --template dockflare`: the Cloudflare tunnel.
-- `holo docker new caddy --template caddy`: direct routes through Caddy.
+- `holo docker new caddy --template caddy`: direct routes through Caddy
+  (asks `http3`, default `false`; pass `--set http3=true` or change later with
+  `holo docker configure caddy --set http3=true`).
 - `holo docker new autoheal --template autoheal`: restarts unhealthy containers.
 
 holo puts these in the infra stack. A host has one of each. A template takes

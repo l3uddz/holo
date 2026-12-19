@@ -287,9 +287,9 @@ sudo btrfs balance start -dusage=50 /opt
 
 ### UDP buffers for QUIC
 
-cloudflared and Caddy use QUIC, which runs over UDP. Larger UDP buffers
-stop the warning about the buffer size that cloudflared logs, and help
-fast transfers:
+cloudflared uses QUIC, which runs over UDP, and Caddy also uses QUIC if you
+enable its `http3` option. Larger UDP buffers stop the warning about the
+buffer size that cloudflared logs, and help fast QUIC transfers:
 
 ```sh
 sudo tee /etc/sysctl.d/90-quic.conf > /dev/null <<'EOF'
@@ -314,9 +314,10 @@ with the `fq` queue, which spaces out the packets that BBR sends. Both
 come with the Debian and Ubuntu kernels. Turn them on for every host,
 before you create any containers.
 
-BBR applies to TCP. A client that uses HTTP/3 talks to Caddy over QUIC,
-which runs over UDP and has its own congestion control in Caddy, so this
-setting does not change it.
+BBR applies to TCP. By default, holo's Caddy template keeps HTTP/3 off so
+direct routes use HTTP/2 over TCP and benefit from BBR. If you enable `http3`
+on Caddy, HTTP/3 clients talk to Caddy over QUIC (UDP), which uses Caddy's
+own congestion control instead of TCP BBR.
 
 Load the BBR module now and at each boot, and make BBR and `fq` the
 defaults:

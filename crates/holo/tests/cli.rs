@@ -5259,13 +5259,13 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .success()
         // The numbered next steps are details of the line before them.
         .stderr(predicate::str::contains(
-            "\n· next steps for caddy:\n    1. allow TCP 80",
+            "\n· next steps for caddy:\n    1. allow TCP 80 and TCP 443 to this host",
         ))
+        .stderr(predicate::str::contains("UDP 443").not())
         .stderr(predicate::str::contains("\n    4. run `holo docker up infra`\n"))
         .stderr(predicate::str::contains(
             "holo docker new <stack>/<name> --image <image> --direct <port>",
         ))
-        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
         .stderr(predicate::str::contains(
             "install -d -o <uid> -g <gid> <data_dir>/caddy",
         ))
@@ -5276,12 +5276,47 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
     let compose = fx.read("home/holo/infra/caddy/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=caddy version=7 service=caddy "));
+    assert!(compose.starts_with("# holo-template: template=caddy version=8 service=caddy "));
+    assert_eq!(
+        compose.lines().nth(2),
+        Some(r#"# holo-answers: {"http3":false}"#)
+    );
+    assert!(!compose.contains("protocol: \"udp\""));
+    assert!(compose.contains("holo.caddy.servers.protocols: \"h1 h2\""));
     fx.holo()
         .args(["docker", "ls", "infra"])
         .assert()
         .success()
         .stdout(predicate::str::contains("enabled   caddy"));
+}
+
+#[test]
+fn docker_new_caddy_with_http3_true_publishes_udp_and_logs_tuning() {
+    let fx = Fixture::new();
+    holo_at_home(&fx)
+        .args([
+            "docker",
+            "new",
+            "caddy",
+            "--template",
+            "caddy",
+            "--set",
+            "http3=true",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
+        .stderr(predicate::str::contains("net.core.rmem_max"))
+        .stderr(predicate::str::contains("net.core.wmem_max"));
+    let compose = fx.read("home/holo/infra/caddy/compose.yml");
+    assert_eq!(
+        compose.lines().nth(2),
+        Some(r#"# holo-answers: {"http3":true}"#)
+    );
+    assert!(compose.contains("protocol: \"udp\""));
+    assert!(!compose.contains("holo.caddy.servers.protocols"));
+    assert!(compose.contains("net.core.rmem_max"));
+    assert!(compose.contains("net.core.wmem_max"));
 }
 
 #[test]
@@ -8894,4 +8929,55 @@ fn override_refuses_top_level_sequence_and_keeps_block_scalar_tokens() {
     let updated = fx.read(REDIS_LOCAL);
     assert!(updated.starts_with(scalar), "{updated}");
     assert!(updated.contains("\"a\": \"1\""), "{updated}");
+}
+
+#[test]
+fn config_allows_backup_keep_local_zero_and_warns_without_remote() {
+    let fx = Fixture::new();
+
+    // Setting backup_keep_local = 0 without backup_remote saves and warns.
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "! backup_remote is required for `holo backup create` while backup_keep_local is 0",
+        ));
+    fx.holo()
+        .args(["config", "get", "backup_keep_local"])
+        .assert()
+        .success()
+        .stdout("0\n");
+
+    // With backup_remote set, setting backup_keep_local = 0 logs no warning.
+    fx.holo()
+        .args(["config", "set", "backup_remote", "holo_backup:"])
+        .assert()
+        .success();
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "0"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("! ").not());
+
+    // Unsetting backup_remote while backup_keep_local = 0 warns.
+    fx.holo()
+        .args(["config", "unset", "backup_remote"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "! backup_remote is required for `holo backup create` while backup_keep_local is 0",
+        ));
+
+    // Invalid ranges name the exact range per key.
+    fx.holo()
+        .args(["config", "set", "backup_keep_remote", "0"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("1 to 1000"));
+    fx.holo()
+        .args(["config", "set", "backup_keep_local", "many"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("0 to 1000"));
 }

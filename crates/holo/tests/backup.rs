@@ -6771,6 +6771,58 @@ mod notifications {
             && !end.ends_with('…');
         assert!(fitted, "{end}");
     }
+
+    #[test]
+    fn scheduled_backup_with_zero_local_retention_reports_local_copy_removed_after_upload() {
+        let fx = Fixture::with_rclone();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.remote_create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .success();
+        let end = backup_result(&server.received(2), "finished", "0");
+        assert!(
+            end.contains(
+                "\n<b>Remote</b> uploaded\n<b>Cleanup</b> removed local copy after upload\n"
+            ),
+            "{end}"
+        );
+
+        let fx = Fixture::with_rclone();
+        credentials(&fx);
+        fx.create()
+            .env("HOLO_HOSTNAME", "server1")
+            .assert()
+            .success();
+        fx.move_latest_run(FIRST_RUN);
+        let server = Server::accepting();
+        scheduled(&mut fx.remote_create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+            .assert()
+            .success();
+        let end = backup_result(&server.received(2), "finished", "0");
+        assert!(
+            end.contains(
+                "\n<b>Remote</b> uploaded\n<b>Cleanup</b> removed local copy and 1 older local run\n"
+            ),
+            "{end}"
+        );
+
+        let fx = Fixture::new();
+        credentials(&fx);
+        let server = Server::accepting();
+        scheduled(&mut fx.create(), &server)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .code(1);
+        let requests = server.received(1);
+        assert_eq!(
+            requests[0].assert_message("Backup failed on server1", "1"),
+            "planning failed"
+        );
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -7343,4 +7395,275 @@ fn combined_listing_keeps_same_timestamp_finished_and_partial_runs_distinct() {
         lines[1]
     );
     assert!(lines[2].starts_with("total 2 runs "), "{}", lines[2]);
+}
+
+#[test]
+fn zero_local_retention_without_remote_refuses_create_and_dry_run() {
+    let fx = stop_fixture();
+    let old = fx.seed_run(FIRST_RUN);
+    fs::remove_file(fx.path("docker.log")).unwrap();
+    for extra in [&[][..], &["--dry-run"]] {
+        fx.create()
+            .args(extra)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("backup_keep_local"))
+            .stderr(predicate::str::contains("backup_remote"));
+        assert_eq!(fx.run(), old);
+        assert!(!fx.path("docker.log").exists());
+    }
+}
+
+#[test]
+fn zero_local_retention_removes_local_copy_and_older_partial_after_verified_upload() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    let partial = fx.path(&format!("backups/{FIRST_RUN}.partial"));
+    fs::rename(&old, &partial).unwrap();
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("✓ uploaded "))
+        .stderr(predicate::str::contains(format!(
+            "· removed run {FIRST_RUN}.partial"
+        )))
+        .stderr(predicate::str::contains("· removed run ").count(2));
+
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 0);
+    let uploaded: Vec<_> = fs::read_dir(fx.remote_host("host"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(uploaded.len(), 1);
+    assert!(uploaded[0].join("manifest.toml").is_file());
+    assert!(uploaded[0].join("apps/alpha.tar.zst").is_file());
+
+    let cache = fx.path("config/backup-last-run.toml");
+    assert!(cache.is_file());
+    assert_eq!(
+        fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn zero_local_retention_keeps_run_on_upload_or_check_failure_until_upload_succeeds() {
+    for (env_key, env_value) in [
+        ("FAKE_RCLONE_FAIL_COPY", "all"),
+        ("FAKE_RCLONE_DAMAGE", "hash"),
+    ] {
+        let fx = Fixture::with_rclone();
+        fx.remote_create()
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .env(env_key, env_value)
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "1 local run is not on the remote yet; local retention kept 1 of them. Run `holo backup upload` when the remote works",
+            ));
+        let local_run = fx.run();
+        let run_name = local_run
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        assert!(local_run.join("manifest.toml").is_file());
+
+        fx.remote()
+            .args(["backup", "upload"])
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(format!("✓ uploaded {run_name}")))
+            .stderr(predicate::str::contains(format!(
+                "· removed run {run_name}"
+            )));
+        assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 0);
+        assert!(
+            fx.remote_host("host")
+                .join(&run_name)
+                .join("manifest.toml")
+                .is_file()
+        );
+        assert!(fx.path("config/backup-last-run.toml").is_file());
+    }
+}
+
+#[test]
+fn zero_local_retention_keeps_older_run_on_pre_upload_check_failure() {
+    let fx = Fixture::with_rclone();
+    let first = fx.seed_run(FIRST_RUN);
+    let second = fx.seed_run(SECOND_RUN);
+    fs::write(second.join("apps/alpha.tar.zst"), "damaged").unwrap();
+
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("local archive apps/alpha.tar.zst"));
+    assert!(first.join("manifest.toml").is_file());
+    assert!(second.join("manifest.toml").is_file());
+    assert!(!fx.remote_host("host").join(FIRST_RUN).exists());
+    assert!(!fx.remote_host("host").join(SECOND_RUN).exists());
+}
+
+#[test]
+fn zero_local_retention_empty_backup_dir_uses_cached_estimate_and_checks_missing_data() {
+    let fx = Fixture::with_rclone();
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .assert()
+        .success();
+    assert_eq!(fs::read_dir(fx.path("backups")).unwrap().count(), 0);
+    fs::remove_file(fx.path("rclone.log")).unwrap();
+
+    let remote_run = fs::read_dir(fx.remote_host("host"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let run_name = remote_run
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let estimate: u64 = ["holo.tar.zst", "apps/alpha.tar.zst"]
+        .iter()
+        .map(|archive| fs::metadata(remote_run.join(archive)).unwrap().len())
+        .sum();
+    let free = estimate + (512_u64 << 20);
+
+    fx.remote_create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
+        .env("HOLO_TEST_FREE_SPACE", free.to_string())
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(format!(
+            "estimated run size {}, 512.0 MiB left after the run",
+            holo_log::size(estimate)
+        )))
+        .stderr(predicate::str::contains("! the run would be skipped:"));
+    assert!(!fx.path("rclone.log").exists());
+
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .env("HOLO_BACKUP_MIN_FREE", "1G")
+        .env("HOLO_TEST_FREE_SPACE", free.to_string())
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("! skipped the backup:"));
+    assert!(!fx.path("rclone.log").exists());
+
+    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+    fx.remote_create()
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(format!(
+            "no app has a data folder in data_dir {}, but run {run_name} holds app data",
+            fx.path("data").display()
+        )));
+    assert!(!fx.path("rclone.log").exists());
+}
+
+#[test]
+fn zero_local_retention_dry_run_previews_local_removal_without_calling_rclone() {
+    let fx = Fixture::with_rclone();
+    let old = fx.seed_run(FIRST_RUN);
+    fx.create().env("HOLO_HOSTNAME", "old").assert().success();
+    let other = fx.move_latest_run(SECOND_RUN);
+    assert!(!fx.path("rclone.log").exists());
+
+    fx.remote_create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "would upload the run to copy:servers/host",
+        ))
+        .stderr(predicate::str::contains(format!(
+            "keeping run {SECOND_RUN}: it belongs to the host old"
+        )))
+        .stderr(predicate::str::contains(format!(
+            "would remove run {FIRST_RUN} locally after the remote listing and verified upload succeed"
+        )))
+        .stderr(
+            predicate::str::contains(
+                "locally after the remote listing and verified upload succeed",
+            )
+            .count(2),
+        );
+    assert!(!fx.path("rclone.log").exists());
+    assert!(old.join("manifest.toml").is_file());
+    assert!(other.join("manifest.toml").is_file());
+
+    // Planning failure keeps existing local runs and lists no removals.
+    fs::remove_dir_all(fx.path("data/alpha")).unwrap();
+    std::os::unix::fs::symlink(fx.path("missing-target"), fx.path("data/alpha")).unwrap();
+    fx.remote_create()
+        .arg("--dry-run")
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("would remove run").not());
+    assert!(old.join("manifest.toml").is_file());
+}
+
+#[test]
+fn zero_local_retention_without_remote_refuses_dry_run_when_config_is_missing() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.seed_run(FIRST_RUN);
+    let backups = fx.path("backups");
+    let config = fx.path("config/config.toml");
+    let host = fs::read_to_string(&config)
+        .unwrap()
+        .lines()
+        .find_map(|line| line.strip_prefix("hostname = "))
+        .map(|value| value.trim_matches('"').to_owned());
+    fs::remove_file(&config).unwrap();
+
+    let mut cmd = fx.create();
+    cmd.arg("--dry-run")
+        .env("HOLO_BACKUP_DIR", &backups)
+        .env("HOLO_BACKUP_KEEP_LOCAL", "0");
+    if let Some(host) = host {
+        cmd.env("HOLO_HOSTNAME", host);
+    }
+    cmd.assert()
+        .code(1)
+        .stderr(predicate::str::contains("backup_keep_local"))
+        .stderr(predicate::str::contains("backup_remote"));
+}
+
+#[test]
+fn zero_local_retention_refuses_config_named_backup_last_run() {
+    let fx = Fixture::with_rclone();
+    let cfg = fx.path("config/backup-last-run.toml");
+    let contents = fs::read_to_string(fx.path("config/config.toml")).unwrap();
+    fs::write(&cfg, &contents).unwrap();
+    fx.seed_run(FIRST_RUN);
+
+    for args in [
+        &["backup", "create"][..],
+        &["backup", "create", "--dry-run"][..],
+        &["backup", "upload"][..],
+    ] {
+        fx.remote()
+            .args(args)
+            .env("HOLO_CONFIG", &cfg)
+            .env("HOLO_BACKUP_KEEP_LOCAL", "0")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains("backup-last-run.toml"));
+        assert_eq!(fs::read_to_string(&cfg).unwrap(), contents);
+    }
 }

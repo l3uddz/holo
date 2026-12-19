@@ -230,6 +230,7 @@ impl Notification {
                 upload,
                 older_pending: 0,
                 removed_local: 0,
+                removed_current_local: false,
                 removed_remote: 0,
                 free: None,
             },
@@ -270,6 +271,7 @@ pub(crate) struct Summary {
     upload: Upload,
     older_pending: usize,
     pub removed_local: usize,
+    pub removed_current_local: bool,
     pub removed_remote: usize,
     pub free: Option<u64>,
 }
@@ -314,6 +316,13 @@ impl Summary {
         self.published = true;
         if self.upload == Upload::NotStarted {
             self.upload = Upload::Pending;
+        }
+    }
+
+    pub(crate) fn record_local_removal(&mut self, name: &str) {
+        self.removed_local += 1;
+        if name == self.name {
+            self.removed_current_local = true;
         }
     }
 
@@ -448,15 +457,38 @@ impl Summary {
     }
 
     fn cleanup(&self) -> Option<String> {
-        let parts = [
-            (self.removed_local, "local"),
-            (self.removed_remote, "remote"),
-        ]
-        .into_iter()
-        .filter(|(count, _)| *count > 0)
-        .map(|(count, place)| format!("{count} {place} {}", runs(count)))
-        .collect::<Vec<_>>();
+        let local = self.local_cleanup();
+        let remote = (self.removed_remote > 0).then(|| {
+            format!(
+                "{} remote {}",
+                self.removed_remote,
+                runs(self.removed_remote)
+            )
+        });
+        let parts: Vec<_> = [local, remote].into_iter().flatten().collect();
         (!parts.is_empty()).then(|| format!("removed {}", parts.join(" and ")))
+    }
+
+    fn local_cleanup(&self) -> Option<String> {
+        if self.removed_local == 0 {
+            return None;
+        }
+        if !self.removed_current_local {
+            return Some(format!(
+                "{} local {}",
+                self.removed_local,
+                runs(self.removed_local)
+            ));
+        }
+        let older = self.removed_local - 1;
+        if older == 0 {
+            Some("local copy after upload".to_owned())
+        } else {
+            Some(format!(
+                "local copy and {older} older local {}",
+                runs(older)
+            ))
+        }
     }
 }
 
@@ -555,6 +587,7 @@ mod tests {
             upload: Upload::Uploaded,
             older_pending: 0,
             removed_local: 1,
+            removed_current_local: false,
             removed_remote: 0,
             free: Some(59 << 30),
         }
@@ -588,6 +621,46 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("Cleanup"), "{body}");
+    }
+
+    #[test]
+    fn formats_zero_local_retention_cleanup_wording_and_keeps_older_wording() {
+        for (local, current, remote, expected) in [
+            (1, true, 0, Some("removed local copy after upload")),
+            (
+                1,
+                true,
+                2,
+                Some("removed local copy after upload and 2 remote runs"),
+            ),
+            (2, true, 0, Some("removed local copy and 1 older local run")),
+            (
+                3,
+                true,
+                1,
+                Some("removed local copy and 2 older local runs and 1 remote run"),
+            ),
+            (2, false, 1, Some("removed 2 local runs and 1 remote run")),
+            (0, false, 0, None),
+        ] {
+            let mut summary = summary();
+            summary.removed_local = local;
+            summary.removed_current_local = current;
+            summary.removed_remote = remote;
+            assert_eq!(summary.cleanup().as_deref(), expected);
+        }
+
+        let mut summary = summary();
+        summary.removed_local = 0;
+        summary.record_local_removal("20261202T060045Z");
+        assert!(!summary.removed_current_local);
+        assert_eq!(summary.cleanup().as_deref(), Some("removed 1 local run"));
+        summary.record_local_removal("20261203T060045Z");
+        assert!(summary.removed_current_local);
+        assert_eq!(
+            summary.cleanup().as_deref(),
+            Some("removed local copy and 1 older local run")
+        );
     }
 
     fn long_summary(apps: u64, failures: usize) -> Summary {

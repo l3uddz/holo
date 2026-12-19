@@ -1,0 +1,15 @@
+# Tasks
+
+## 1. Docker-free `extends` guard
+
+- [x] 1.1 `fix(templates): reject extends in raw and rendered community templates` — Implement stateless `check_no_extends` / `check_no_extends_raw` in `crates/holo-templates/src/repos.rs` (reusing `decode_yaml_escapes`, enforcing the quoted and plain/block scalar boundary rules with `in_unquoted_comment`, and omitting standalone `[% ... %]` lines on raw text), call `check_no_extends_raw` in `repos::read_template` (which also backs `template_folder.rs`), and call `check_no_extends` inside `render::render()` on every rendered output while keeping `COMPOSE_EXPERIMENTAL_GIT_REMOTE=false` and `COMPOSE_EXPERIMENTAL_OCI_REMOTE=false` in `template_check.rs`. Add focused unit tests in `repos.rs` and `render.rs` covering all reject spellings (plain, flow, single/double-quoted, `\x`/`\u`/`\U`, escaped line breaks, tight-window incomplete escapes, explicit `?` single- and multi-line, anchor/alias keys, block-scalar anchors, tab-separated forms, same-file `extends`, multiline-quote `#`-leading line `{"hello\n  # world": &k extends}`, quoted key containing ` # ` (`{"a # b": &k extends}`), unspaced `#` (`{foo#bar: &k extends}`), `%TAG !e! tag:yaml.org,2002:` + `!e!binary ZXh0ZW5kcw==`, and placeholders rendering to `extends:`) and accept cases (`# This image extends alpine`, `# Not supported here: extends`, `# No build, extends, or include is used`, `# - extends`, `restart: always # see: extends`, `DESCRIPTION: "This extends the default timeout"`, `command: ["sh", "-c", "echo extends foo"]`, and raw `[% if mode == "extends" %]`). Verify with `cargo test -p holo-templates`.
+- [x] 1.2 `test(templates): cover extends rejections and real Compose check` — Add end-to-end tests in `crates/holo/tests/templates.rs` proving `extends` is rejected without writing files or invoking Docker across `templates`, `templates check`, `templates render`, `new`, `configure`, and `holo update`, and update `compose_checks_a_folder_of_templates` in `crates/holo/tests/docker_real.rs` to assert pre-Compose refusal on `extends` with a URL. Verify with `cargo test --test templates` and `cargo test --test docker_real -- --ignored compose_`.
+
+## 2. Documentation
+
+- [x] 2.1 `docs(templates): document extends restriction and anchor alternative` — Update `docs/templates.md` to state that community templates cannot use `extends` (recommending standard YAML anchors `x-common: &common` and `<<: *common` for intra-file reuse) and note the standalone `extends` scalar / quoted-punctuation constraint alongside the existing `include`/tag notes; add a brief entry in `docs/upgrade-notes.md`. Verify with `mise run docs && mise run links && typos`.
+
+## 3. Verification and archive
+
+- [x] 3.1 Run `openspec validate --all --strict` and `mise run ci` (verification only, no file edits or commit).
+- [x] 3.2 `docs(openspec): archive guard-template-extends change` — Sync delta specs into `openspec/specs/` and archive `guard-template-extends` once implementation and review pass. Verify with `openspec validate --all --strict`.

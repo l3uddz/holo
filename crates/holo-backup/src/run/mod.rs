@@ -2,30 +2,36 @@
 //! `holo backup create`.
 
 mod archive_run;
+mod estimate;
 mod retention_run;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
-use holo_config::{BackupLock, Config};
+use holo_config::{BackupLock, Config, Key};
 use holo_log::{detail, note};
 use tracing::warn;
 
 use self::archive_run::{ArchiveRun, BackupMode, mode_for};
+use self::estimate::Estimate;
 use self::retention_run::{maintain, preview_retention};
 use crate::CreateArgs;
-use crate::apps::{App, Plan, Resolved};
+use crate::apps::Plan;
 use crate::helper;
-use crate::manifest::{self, Kind, Manifest, Status};
+use crate::manifest::{self, Manifest, Status};
 use crate::notify::Notification;
-use crate::overview::{is_partial, run_folders, size};
+use crate::overview::size;
 use crate::signals::Interrupt;
 use crate::snapshot::Host;
 use crate::stops::{self, Containers};
 use crate::verify;
 
+pub(crate) use self::estimate::{
+    cache_path as estimate_cache_path, check_cache_path as check_estimate_cache_path,
+    refresh_from_local as refresh_estimate_cache,
+};
 pub(crate) use self::retention_run::{delete_local_runs, keep_count, read_local_runs};
 
 pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Result<ExitCode> {
@@ -35,6 +41,7 @@ pub(crate) fn create(config: &Config, version: &str, args: &CreateArgs) -> Resul
         args,
     };
     if args.dry_run {
+        request.check_zero_local_config()?;
         if let Some(message) = request.missing_config_message()? {
             warn!("the run would fail: {message}");
             return Ok(ExitCode::SUCCESS);
@@ -89,7 +96,7 @@ impl Create<'_> {
         }
         let base = manifest::backup_dir(self.config)?;
         let host = manifest::host_name(self.config)?;
-        let estimate = Estimate::read(&base, &host)?;
+        let estimate = Estimate::read_local(&base, &host)?.unwrap_or_default();
         let Some(time) = estimate.run.filter(|_| estimate.stacks) else {
             return Ok(None);
         };
@@ -102,6 +109,17 @@ impl Create<'_> {
     fn prepare(&self) -> Result<Prepared> {
         let lock = BackupLock::take(self.config.path())?;
         self.prepare_with_lock(lock)
+    }
+
+    fn check_zero_local_config(&self) -> Result<()> {
+        if keep_count(self.config, Key::BackupKeepLocal)? == 0 {
+            ensure!(
+                self.config.get(Key::BackupRemote).is_some(),
+                "backup_keep_local is 0, which requires backup_remote to be set. Set backup_remote, or raise backup_keep_local to at least 1"
+            );
+            check_estimate_cache_path(self.config)?;
+        }
+        Ok(())
     }
 
     fn prepare_with_lock(&self, lock: BackupLock) -> Result<Prepared> {
@@ -133,6 +151,7 @@ impl Create<'_> {
         } else {
             None
         };
+        interrupt.finish("backup", self.check_zero_local_config())?;
         if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
             anyhow::bail!("{message}");
         }
@@ -186,7 +205,7 @@ fn preview(
 ) -> Result<ExitCode> {
     let mut manifest = Manifest::new(config, version, manifest::now()?)?;
     let resolved = plan.resolve(config, &mut manifest)?;
-    let estimate = Estimate::read(base, &manifest.host)?;
+    let estimate = Estimate::read(base, config, &manifest.host)?;
     if let Err(err) = estimate.check_app_data(&resolved, &manifest.data_dir) {
         warn!("the run would fail: {err}");
         return Ok(preview_status(&manifest));
@@ -232,74 +251,6 @@ fn preview(
     }
     preview_retention(config, base, &manifest)?;
     Ok(preview_status(&manifest))
-}
-
-#[derive(Default)]
-pub(super) struct Estimate {
-    run: Option<String>,
-    stacks: bool,
-    config: Option<u64>,
-    pub(super) apps: BTreeMap<String, u64>,
-}
-
-impl Estimate {
-    pub(super) fn read(base: &Path, host: &str) -> Result<Self> {
-        for (name, dir) in run_folders(base)? {
-            if is_partial(&dir) {
-                continue;
-            }
-            if let Ok(manifest) = Manifest::read(&dir)
-                && manifest.host == host
-                && manifest.healthy()
-            {
-                return Ok(Self::from_manifest(name, manifest));
-            }
-        }
-        Ok(Self::default())
-    }
-
-    fn from_manifest(name: String, manifest: Manifest) -> Self {
-        let mut estimate = Self {
-            run: Some(name),
-            stacks: !manifest.stacks.is_empty(),
-            ..Self::default()
-        };
-        for archive in manifest.archives {
-            match archive.kind {
-                Kind::Config => estimate.config = Some(archive.size),
-                Kind::App => {
-                    estimate.apps.insert(archive.name, archive.size);
-                }
-            }
-        }
-        estimate
-    }
-
-    pub(super) fn check_app_data(&self, resolved: &Resolved, data: &Path) -> Result<()> {
-        if let Some(time) = &self.run
-            && resolved.apps.is_empty()
-            && resolved
-                .missing
-                .iter()
-                .any(|name| self.apps.contains_key(name))
-        {
-            anyhow::bail!(
-                "no app has a data folder in data_dir {}, but run {time} holds app data; if data_dir is on another filesystem, mount it; if the data is gone for good, create the app folders again (holo docker up does it for enabled services)",
-                data.display()
-            );
-        }
-        Ok(())
-    }
-
-    pub(super) fn run_size(&self, apps: &[App]) -> Option<u64> {
-        self.config
-            .into_iter()
-            .chain(
-                apps.iter()
-                    .filter_map(|app| self.apps.get(&app.name).copied()),
-            )
-            .reduce(u64::saturating_add)
-    }
 }
 
 /// A run that would leave less than the configured free-space minimum.

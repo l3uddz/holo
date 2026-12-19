@@ -331,7 +331,7 @@ While holo extracts an app's archive, it SHALL show the progress line of the `ba
 
 ### Requirement: Active configuration during app restore
 
-Before applying a restore, holo SHALL refuse any selected app destination that would move or remove the active configuration file, `env.toml` or locks beside them. It SHALL also protect the stack lock folder and the stop recovery journal. It SHALL check the locations of the entries and their resolved paths. It SHALL exit with 1, name the app and the conflict and leave the live configuration, containers and app data alone. The same check SHALL apply to a dry run.
+Before applying a restore, holo SHALL refuse any selected app destination that would move or remove the active configuration file, `env.toml` or locks beside them. It SHALL also protect the stack lock folder, the stop recovery journal, and `backup-last-run.toml`. It SHALL check the locations of the entries and their resolved paths. It SHALL exit with 1, name the app and the conflict and leave the live configuration, containers and app data alone. The same check SHALL apply to a dry run.
 
 #### Scenario: Configuration inside an app
 
@@ -354,8 +354,8 @@ Before applying a restore, holo SHALL refuse any selected app destination that w
 #### Scenario: An app would occupy a reserved path
 
 - **GIVEN** the active configuration sits directly in the data folder
-- **WHEN** a restore would put an app at the stack lock folder `locks` or the journal path `backup-stopped`
-- **THEN** holo refuses that restore and preserves existing locks and recovery state
+- **WHEN** a restore would put an app at the stack lock folder `locks`, the journal path `backup-stopped`, or the cache path `backup-last-run.toml`
+- **THEN** holo refuses that restore and preserves existing locks, recovery state, and estimate cache
 
 ### Requirement: Staging directory cleanup on interrupted restore
 

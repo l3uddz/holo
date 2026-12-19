@@ -210,7 +210,8 @@ impl Key {
         match self {
             Self::DataDir | Self::StacksDir | Self::BackupDir => check_host_dir(name, value)?,
             Self::BackupRemote => check_backup_remote(value)?,
-            Self::BackupKeepLocal | Self::BackupKeepRemote => check_backup_keep(name, value)?,
+            Self::BackupKeepLocal => check_backup_keep(name, value, 0)?,
+            Self::BackupKeepRemote => check_backup_keep(name, value, 1)?,
             Self::BackupMinFree => ensure!(
                 parse_size(value).is_some(),
                 "{name} must be a whole number of bytes or a whole number with K, M, G or T \
@@ -265,13 +266,13 @@ fn check_template_repos(value: &str) -> Result<()> {
     Ok(())
 }
 
-fn check_backup_keep(name: &str, value: &str) -> Result<()> {
+fn check_backup_keep(name: &str, value: &str, min: u16) -> Result<()> {
     ensure!(
         value.bytes().all(|byte| byte.is_ascii_digit())
             && value
                 .parse::<u16>()
-                .is_ok_and(|count| (1..=1000).contains(&count)),
-        "{name} must be a number from 1 to 1000"
+                .is_ok_and(|count| (min..=1000).contains(&count)),
+        "{name} must be a number from {min} to 1000"
     );
     Ok(())
 }
@@ -438,16 +439,35 @@ mod tests {
 
     #[test]
     fn backup_retention_counts_accept_only_whole_numbers_in_range() {
-        for key in [Key::BackupKeepLocal, Key::BackupKeepRemote] {
-            for value in ["1", "1000"] {
-                assert!(key.validate(value).is_ok(), "{key:?}={value}");
-            }
-            for value in ["0", "1001", "-1", "1.5", "many", " 2", ""] {
-                assert_eq!(
-                    key.validate(value).unwrap_err().to_string(),
-                    format!("{} must be a number from 1 to 1000", key.name())
-                );
-            }
+        for value in ["0", "1", "1000"] {
+            assert!(
+                Key::BackupKeepLocal.validate(value).is_ok(),
+                "local={value}"
+            );
+        }
+        for value in ["1001", "-1", "1.5", "many", " 2", ""] {
+            assert_eq!(
+                Key::BackupKeepLocal
+                    .validate(value)
+                    .unwrap_err()
+                    .to_string(),
+                "backup_keep_local must be a number from 0 to 1000"
+            );
+        }
+        for value in ["1", "1000"] {
+            assert!(
+                Key::BackupKeepRemote.validate(value).is_ok(),
+                "remote={value}"
+            );
+        }
+        for value in ["0", "1001", "-1", "1.5", "many", " 2", ""] {
+            assert_eq!(
+                Key::BackupKeepRemote
+                    .validate(value)
+                    .unwrap_err()
+                    .to_string(),
+                "backup_keep_remote must be a number from 1 to 1000"
+            );
         }
     }
 

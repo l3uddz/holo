@@ -83,7 +83,10 @@ built-in template:
 
 These three are infra templates. Each creates a service for the whole host,
 which goes to the [infra stack](stacks.md#the-infra-stack). A template takes
-no `--public`, `--private`, or `--direct`. The same name rules apply.
+no `--public`, `--private`, or `--direct`. The same name rules apply. The
+`caddy` template asks whether to enable HTTP/3 (off by default); pass
+`--set http3=true` or `--set http3=false` on `holo docker new`, or change it
+later with `holo docker configure caddy`.
 
 ### Use a community template
 

@@ -81,8 +81,10 @@ Some traffic must not pass through the Cloudflare proxy or tunnel, such as
 media streaming. A direct route serves a service on ports 80 and 443 of the
 host through [Caddy](https://caddyserver.com) and
 [caddy-docker-proxy](https://github.com/lucaslorentz/caddy-docker-proxy),
-with a TLS certificate from Let's Encrypt. To set up Caddy, see
-[Caddy](caddy.md).
+with a TLS certificate from Let's Encrypt. Caddy defaults to HTTP/2 over TCP
+so WAN media streams use kernel TCP BBR instead of QUIC; see
+[HTTP/3 and media streaming](caddy.md#http3-and-media-streaming). To set up
+Caddy, see [Caddy](caddy.md).
 
 ```yaml
 services:

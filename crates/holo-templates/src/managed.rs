@@ -174,18 +174,58 @@ pub(crate) fn sha256(bytes: &[u8]) -> String {
         })
 }
 
-/// The managed file for `template` and the service `name`: its header line,
-/// then the rendered template.
-#[must_use]
-pub fn managed(template: Template, name: &str) -> String {
-    let body = template.render(name);
+/// The managed file for `template` and the service `name` using the template's
+/// default answers: its header line, then the rendered template (with line 2
+/// managed notice and line 3 `# holo-answers:` when the built-in template has
+/// questions).
+///
+/// # Errors
+///
+/// Returns an error if rendering the built-in template or serializing its
+/// answers fails.
+pub fn managed(template: Template, name: &str) -> Result<String> {
+    let answers = template.default_answers(name)?;
+    managed_with_answers(template, name, &answers)
+}
+
+/// The managed file for `template`, `name`, and explicit `answers` at
+/// `template.version()`.
+pub(crate) fn managed_with_answers(
+    template: Template,
+    name: &str,
+    answers: &Answers,
+) -> Result<String> {
+    managed_with_version(template, template.version(), name, answers)
+}
+
+/// The managed file for `template`, `name`, and `answers` stamped with an
+/// explicit `version`.
+pub(crate) fn managed_with_version(
+    template: Template,
+    version: u32,
+    name: &str,
+    answers: &Answers,
+) -> Result<String> {
+    let rendered = template.render_with_answers(name, answers)?;
+    let body = if template.first_answers_version().is_some() {
+        let stored = serde_json::to_string(answers).context("failed to write the answers")?;
+        format!(
+            "# {name}: managed by holo from the {} template. Its header decides how holo renders \
+             it, and `holo update` rewrites it; put changes in compose.local.yml.\n\
+             {ANSWERS}{stored}\n\
+             {rendered}",
+            template.name()
+        )
+    } else {
+        rendered
+    };
     let header = Header {
         template: template.name().to_owned(),
-        origin: Origin::BuiltIn(template.version()),
+        origin: Origin::BuiltIn(version),
         service: name.to_owned(),
         sha256: sha256(body.as_bytes()),
     };
-    format!("{}\n{body}", header.render())
+    Ok(format!("{}\n{body}", header.render()))
 }
 
 /// The second line of a file from a repository template.
@@ -557,7 +597,7 @@ mod tests {
     #[test]
     fn plans_each_state() {
         let current = Template::Dockflare.version();
-        let body = Template::Dockflare.render("dockflare");
+        let body = Template::Dockflare.render("dockflare").unwrap();
         let at = |version: u32| Header {
             template: "dockflare".to_owned(),
             origin: Origin::BuiltIn(version),
@@ -585,6 +625,30 @@ mod tests {
         let mut unknown = at(0);
         unknown.template = "traefik".to_owned();
         assert_eq!(plan(&unknown, false), Action::Unknown);
+    }
+
+    #[test]
+    fn round_trips_built_in_caddy_header_and_answers() {
+        for flag in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let answers = Template::Caddy
+                .questions()
+                .unwrap()
+                .resolve_answers("caddy", None, &[format!("http3={flag}")])
+                .unwrap();
+            let contents = managed_with_answers(Template::Caddy, "caddy", &answers).unwrap();
+            fs::write(tmp.path().join(SERVICE_FILE), &contents).unwrap();
+            let inspected = inspect(tmp.path()).unwrap().unwrap();
+            assert!(!inspected.edited);
+            assert_eq!(
+                inspected.header.origin,
+                Origin::BuiltIn(Template::Caddy.version())
+            );
+            assert_eq!(inspected.header.template, "caddy");
+            assert_eq!(inspected.header.service, "caddy");
+            let stored = inspected.answers().unwrap();
+            assert_eq!(stored.get("http3"), Some(&Answer::Bool(flag)));
+        }
     }
 
     #[test]

@@ -17,10 +17,10 @@ use holo_release::Client;
 use tracing::warn;
 
 use crate::infra::{self, Names};
-use crate::managed::{self, Origin};
+use crate::managed::{self, Inspected, Origin};
 use crate::questions::{Answer, Prompts};
 use crate::repos::{RepoTemplate, Repos};
-use crate::scaffold::{self, check_new_name};
+use crate::scaffold::{self, Template, check_new_name};
 use crate::template_check::ComposeFile;
 
 /// Creates the service at `target` from the template `name` of `repo`, or
@@ -76,36 +76,120 @@ pub fn create(
 }
 
 /// Asks the questions of the service at `address` again, with the latest
-/// release of its template, and rewrites its file. `force` also replaces a
-/// file that was edited by hand.
+/// release of its repository template or with its built-in template, and
+/// rewrites its file. `force` also replaces a file that was edited by hand.
 ///
 /// # Errors
 ///
-/// Fails if the service is not found or not managed by a repository template,
-/// was hand-edited without `force`, fails template/Compose checks, or cannot
-/// be rewritten.
+/// Fails if the service is not found or has no questions, was hand-edited
+/// without `force`, fails template/Compose checks, or cannot be rewritten.
 pub fn configure(config: &mut Config, address: &str, set: &[String], force: bool) -> Result<()> {
     let found = address::find(config, &Address::parse(address)?)?;
     let id = found.id();
-    let file = managed::inspect(found.service.dir())?;
-    let Some((file, repo, installed)) = file.as_ref().and_then(|file| {
-        let Origin::Repository { repo, version } = &file.header.origin else {
-            return None;
-        };
-        Some((file, repo, *version))
-    }) else {
+    let Some(file) = managed::inspect(found.service.dir())? else {
         bail!(
-            "{id} does not come from a repository template, so it has no questions; change it \
-             with `holo docker override {id}`"
+            "{id} does not come from a template, so it has no questions; change it with `holo \
+             docker override {id}`"
         );
     };
+    match &file.header.origin {
+        Origin::BuiltIn(installed) => configure_builtin(&found, &file, *installed, set, force),
+        Origin::Repository { repo, version } => {
+            configure_repository(config, &found, &file, repo, *version, set, force)
+        }
+    }
+}
+
+fn configure_builtin(
+    found: &address::Found,
+    file: &Inspected,
+    installed: u32,
+    set: &[String],
+    force: bool,
+) -> Result<()> {
+    let id = found.id();
+    let Some(template) = Template::from_name(&file.header.template) else {
+        bail!(
+            "this holo has no built-in template `{}`; update holo first",
+            file.header.template
+        );
+    };
+    let questions = template.questions()?;
     ensure!(
-        force || !file.edited,
-        "{} was changed by hand; copy the changes you want to keep to {}, then run `holo docker \
-         configure --force {id}`, which replaces the file",
-        found.service.dir().join(SERVICE_FILE).display(),
-        found.service.dir().join(LOCAL_FILE).display(),
+        !questions.is_empty(),
+        "the built-in template {} has no questions; change {id} with `holo docker override {id}`",
+        template.name()
     );
+    ensure!(
+        template.version() >= installed,
+        "{id} comes from built-in template {} version {installed}, which is newer than this \
+         holo's version {}",
+        template.name(),
+        template.version()
+    );
+    ensure_not_edited(&id, found, file, force)?;
+    let stored = builtin_stored_answers(&id, file, template, installed);
+    let service = &file.header.service;
+    let stdin = io::stdin();
+    let terminal = stdin.is_terminal() && io::stderr().is_terminal();
+    let mut locked = stdin.lock();
+    let mut stderr = io::stderr();
+    let responses = questions.ask(
+        service,
+        set,
+        &stored,
+        |_| false,
+        &mut Prompts {
+            terminal,
+            echo_fd: terminal.then(|| stdin.as_fd()),
+            input: &mut locked,
+            output: &mut stderr,
+        },
+    )?;
+    let contents = managed::managed_with_answers(template, service, &responses.answers)?;
+    if !file.edited && installed == template.version() && file.has_body_of(&contents) {
+        note!("nothing changed in {id}");
+        return Ok(());
+    }
+    managed::replace(file, &contents)?;
+    done!(
+        "configured {id} with the built-in template {} {}; review it, then run `holo docker up {}`",
+        template.name(),
+        template.version(),
+        found.stack_name
+    );
+    Ok(())
+}
+
+fn builtin_stored_answers(
+    id: &str,
+    file: &Inspected,
+    template: Template,
+    installed: u32,
+) -> BTreeMap<String, Answer> {
+    if template
+        .first_answers_version()
+        .is_some_and(|first| installed < first)
+    {
+        return BTreeMap::new();
+    }
+    file.answers().unwrap_or_else(|| {
+        warn!("cannot read the old answers of {id}, so the questions start from their defaults");
+        BTreeMap::new()
+    })
+}
+
+fn configure_repository(
+    config: &mut Config,
+    found: &address::Found,
+    file: &Inspected,
+    repo: &str,
+    installed: holo_release::Version,
+    set: &[String],
+    force: bool,
+) -> Result<()> {
+    let id = found.id();
+    ensure_not_edited(&id, found, file, force)?;
     let client = Client::new(config, env!("CARGO_PKG_VERSION"))?;
     let mut repos = Repos::new(config, &client);
     repos.listed(repo)?;
@@ -144,6 +228,22 @@ pub fn configure(config: &mut Config, address: &str, set: &[String], force: bool
         found.stack_name
     );
     draft.note_access();
+    Ok(())
+}
+
+fn ensure_not_edited(
+    id: &str,
+    found: &address::Found,
+    file: &Inspected,
+    force: bool,
+) -> Result<()> {
+    ensure!(
+        force || !file.edited,
+        "{} was changed by hand; copy the changes you want to keep to {}, then run `holo docker \
+         configure --force {id}`, which replaces the file",
+        found.service.dir().join(SERVICE_FILE).display(),
+        found.service.dir().join(LOCAL_FILE).display(),
+    );
     Ok(())
 }
 

@@ -14,11 +14,14 @@ see [Direct routes](routes.md#direct-routes-direct).
 the service in the [infra stack](stacks.md#the-infra-stack).
 
 - Caddy (caddy-docker-proxy 2.13.1). It runs as `uid`:`gid`, with a
-  read-only filesystem and no capabilities. It publishes TCP 80, TCP 443,
-  and UDP 443 (HTTP/3). It keeps its certificates, its ACME account (the
-  account that gets its certificates), and its saved configuration in
-  `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir` covers it. Its admin API is off, unless a
-  `holo.caddy` label turns it on.
+  read-only filesystem and no capabilities. It publishes TCP 80 and TCP 443,
+  and keeps HTTP/3 off by default (`holo.caddy.servers.protocols: "h1 h2"`) so
+  direct streams use HTTP/2 over kernel TCP congestion control (such as BBR).
+  Enabling the `http3` option publishes UDP 443 and turns HTTP/3 on. It keeps
+  its certificates, its ACME account (the account that gets its certificates),
+  and its saved configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of
+  `data_dir` covers it. Its admin API is off, unless a `holo.caddy` label
+  turns it on.
 - A Docker socket proxy, on a network of its own. Only Caddy can connect to
   it. It allows only ping, info, events, the container list, and the network
   list.
@@ -35,15 +38,19 @@ you start, turn on BBR as
 describes. BBR can make TCP streams faster for clients on lossy links,
 such as satellite or mobile connections.
 
-1. Allow TCP 80, TCP 443, and UDP 443 to the host, in its firewall and in
-   any port forwarding. Docker opens published ports past `ufw` and
-   `firewalld`. These ports are open as soon as Caddy runs, whatever those
-   firewalls say.
+1. Allow TCP 80 and TCP 443 to the host, in its firewall and in any port
+   forwarding (also allow UDP 443 if you enable HTTP/3). Docker opens
+   published ports past `ufw` and `firewalld`. These ports are open as soon
+   as Caddy runs, whatever those firewalls say.
 2. Create the service:
 
    ```sh
    holo docker new caddy --template caddy
    ```
+
+   On a terminal, holo asks whether to enable HTTP/3 (default: no). In a
+   script, pass `--set http3=true` to enable it or omit `--set` to keep it
+   off.
 
 3. Create the data folder, owned by `uid`:`gid`. Do this after a restore
    too. If you do not, holo creates the folder as the user who runs holo.
@@ -68,6 +75,30 @@ Each routed stack gets its own `--internal` direct network
 (`<direct_network>_<stack>`). Caddy reaches Let's Encrypt over its own egress
 network (`holo_<name>_egress`), which the template creates for it. See
 [Networks](networks.md).
+
+## HTTP/3 and media streaming
+
+HTTP/2 over kernel TCP BBR is usually faster and steadier than HTTP/3 for WAN
+media streaming behind Caddy. When HTTP/3 is on, Caddy sends an `Alt-Svc`
+header and browsers and Apple clients upgrade direct streams to QUIC over UDP.
+Caddy's `quic-go` stack uses loss-based congestion control instead of kernel
+TCP BBR, so high-bitrate media streams can slow down even when UDP buffers
+are tuned.
+
+For this reason, the Caddy template turns `http3` off by default: it omits
+`443/udp` and sets `holo.caddy.servers.protocols: "h1 h2"`, so clients stay
+on TCP (and clients with a cached `Alt-Svc` fall back to TCP right away).
+
+To turn HTTP/3 on or off later, reconfigure Caddy and deploy `infra`:
+
+```sh
+holo docker configure caddy --set http3=true
+holo docker up infra
+```
+
+If you turn HTTP/3 on, allow UDP 443 to the host and raise the host UDP
+buffer limits (`net.core.rmem_max` and `net.core.wmem_max`) as
+[UDP buffers for QUIC](host-setup.md#udp-buffers-for-quic) describes.
 
 ## DNS records
 
@@ -283,4 +314,6 @@ services, a token without DNS permissions logs only at `debug`.
   slow upstream service can cause the same symptoms. Check that the host
   and Caddy use BBR, as
   [Use BBR congestion control](host-setup.md#use-bbr-congestion-control)
-  describes. BBR helps only streams over TCP, not over HTTP/3.
+  describes. If you enabled `http3`, try turning it off with
+  `holo docker configure caddy --set http3=false` and `holo docker up infra`,
+  because BBR applies only to TCP, not to HTTP/3.
