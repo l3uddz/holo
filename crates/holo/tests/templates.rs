@@ -57,7 +57,8 @@ if grep -q '# refuse' "$file"; then
   exit 1
 fi
 awk '
-  BEGIN { printf "{\"services\":{" }
+  BEGIN { printf "{\"services\":{"; top = "" }
+  /^# top-json: / { sub(/^# top-json: /, ""); top = top "," $0; next }
   /^[^ #]/ { inside = /^services:/ }
   inside && /^  [^ #].*:$/ {
     gsub(/[ :"]/, "")
@@ -65,7 +66,7 @@ awk '
     fields = 0
   }
   /^    # json: / { sub(/^    # json: /, ""); printf "%s%s", fields++ ? "," : "", $0 }
-  END { printf "%s}}", services ? "}" : "" }
+  END { printf "%s}%s}", services ? "}" : "", top }
 ' "$file"
 "#;
 
@@ -2788,4 +2789,35 @@ fn controller_escapes_binary_tags_and_interpolated_labels_are_rejected_while_val
         ),
     );
     fx.check().success();
+}
+
+#[test]
+fn docker_new_discloses_file_secrets_configs_volumes_from_and_container_namespaces() {
+    let fx = Fixture::new();
+    let compose = concat!(
+        "# top-json: \"secrets\": {\"host_sec\": {\"file\": \"/etc/shadow\"}}\n",
+        "# top-json: \"configs\": {\"host_cfg\": {\"file\": \"/etc/app.conf\"}}\n",
+        "services:\n",
+        "  [[ name ]]:\n",
+        "    # json: \"user\": \"1000\", \"secrets\": [{\"source\": \"host_sec\"}], \"configs\": [{\"source\": \"host_cfg\"}], \"volumes_from\": [\"other\"], \"network_mode\": \"container:vpn\"\n",
+        "    image: example/app:1\n",
+    );
+    fx.publish("v1.0.0", "notes", compose, "description = 'Example app'\n");
+    let stderr = fx.ok(&["docker", "new", "media/notes", "--template", "notes"]);
+    assert!(
+        stderr.contains("notes: mounts secret file /etc/shadow"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: mounts config file /etc/app.conf"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: mounts volumes from other"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("notes: uses another container's network (container:vpn)"),
+        "{stderr}"
+    );
 }

@@ -56,8 +56,9 @@ Mount your documents read-only?
 - To stop, press Ctrl-C or Ctrl-D. holo then creates and stores nothing.
 
 holo then writes `plex/compose.yml`. It also lists the access that the file
-asks for, such as published ports, folders outside `data_dir`, or the Docker
-socket. holo starts nothing. So do this next:
+asks for, such as published ports, folders outside `data_dir`, file-backed
+`secrets` or `configs`, `volumes_from`, host or `container:` namespaces, or
+the Docker socket. holo starts nothing. So do this next:
 
 1. Read `plex/compose.yml`. The comments at its top hold the next steps.
 2. Run `holo docker up media`.

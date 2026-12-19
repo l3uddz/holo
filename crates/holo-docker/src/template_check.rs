@@ -133,7 +133,7 @@ impl ComposeFile {
     pub(crate) fn access(&self) -> Vec<String> {
         self.services()
             .flat_map(|(name, service)| {
-                access(service, &self.0["volumes"])
+                access(service, &self.0)
                     .into_iter()
                     .map(move |access| printable(&format!("{name}: {access}")))
             })
@@ -141,15 +141,51 @@ impl ComposeFile {
     }
 }
 
-/// The access of `service`, with the named `volumes` of the file.
-fn access(service: &Value, volumes: &Value) -> Vec<String> {
+/// The access of `service`, with the top-level definitions of `root`.
+fn access(service: &Value, root: &Value) -> Vec<String> {
+    let volumes = &root["volumes"];
     let mut found = Vec::new();
     found.extend(list(service, "ports").map(|port| format!("publishes port {}", show_port(port))));
     found.extend(list(service, "devices").map(|device| format!("uses device {}", source(device))));
     found.extend(list(service, "volumes").filter_map(|volume| mount(volume, volumes)));
+    found.extend(file_mounts(service, root, "secrets", "secret"));
+    found.extend(file_mounts(service, root, "configs", "config"));
+    found.extend(
+        list(service, "volumes_from").map(|entry| format!("mounts volumes from {}", scalar(entry))),
+    );
     found.extend(privileged(service));
     found
         .extend(list(service, "cap_add").map(|cap| format!("adds the capability {}", scalar(cap))));
+    found.extend(namespace_access(service));
+    if text(service, "user").is_empty() {
+        found.push("sets no user, so the image chooses it, often root".to_owned());
+    }
+    found
+}
+
+/// Reports host file mounts referenced through service `secrets` or `configs`
+/// entries whose top-level definition names a `file`.
+fn file_mounts(service: &Value, root: &Value, field: &str, kind: &str) -> Vec<String> {
+    let top = &root[field];
+    list(service, field)
+        .filter_map(|item| {
+            let name = source(item);
+            let file = text(top.get(&name)?, "file");
+            if file.is_empty() {
+                return None;
+            }
+            if file.contains("docker.sock") {
+                return Some(format!(
+                    "gets the Docker socket ({file}), which can control the host"
+                ));
+            }
+            Some(format!("mounts {kind} file {file}"))
+        })
+        .collect()
+}
+
+fn namespace_access(service: &Value) -> Vec<String> {
+    let mut found = Vec::new();
     for (field, what) in [
         ("network_mode", "network"),
         ("pid", "process list (PID namespace)"),
@@ -158,12 +194,18 @@ fn access(service: &Value, volumes: &Value) -> Vec<String> {
         let value = text(service, field);
         if value == "host" {
             found.push(format!("uses the host's {what}"));
-        } else if can_be_host(value) {
-            found.push(format!("uses the host's {what} when {value} is host"));
+        } else if value.starts_with("container:") {
+            found.push(format!("uses another container's {what} ({value})"));
+        } else {
+            if can_be_host(value) {
+                found.push(format!("uses the host's {what} when {value} is host"));
+            }
+            if can_be_container(value) {
+                found.push(format!(
+                    "uses another container's {what} when {value} starts with container:"
+                ));
+            }
         }
-    }
-    if text(service, "user").is_empty() {
-        found.push("sets no user, so the image chooses it, often root".to_owned());
     }
     found
 }
@@ -173,6 +215,13 @@ fn can_be_host(value: &str) -> bool {
     value
         .split_once('$')
         .is_some_and(|(start, _)| "host".starts_with(start))
+}
+
+/// Whether the variables in `value` can make it start with `container:`.
+fn can_be_container(value: &str) -> bool {
+    value
+        .split_once('$')
+        .is_some_and(|(start, _)| "container:".starts_with(start))
 }
 
 fn label_keys(service: &Value) -> Vec<&str> {
@@ -435,7 +484,53 @@ mod tests {
                 "notes: mounts ${HOLO_DATA_DIR}/notes/$SUB",
                 "notes: mounts /etc",
                 "notes: uses the host's network when ${NET:-host} is host",
+                "notes: uses another container's network when ${NET:-host} starts with container:",
                 "notes: uses the host's process list (PID namespace) when ho${P:-st} is host",
+            ]
+        );
+    }
+
+    #[test]
+    fn discloses_file_backed_secrets_configs_volumes_from_and_container_namespaces() {
+        let file = file(
+            r#"{
+              "services": {
+                "app": {
+                  "user": "1000",
+                  "secrets": [
+                    {"source": "host_secret", "target": "/run/secrets/s"},
+                    {"source": "env_secret"}
+                  ],
+                  "configs": [
+                    {"source": "host_config", "target": "/etc/app.conf"},
+                    {"source": "inline_config"}
+                  ],
+                  "volumes_from": ["other", "container:sidecar:ro"],
+                  "network_mode": "container:vpn",
+                  "pid": "container:${TARGET}",
+                  "ipc": "con${IPC_REST}"
+                }
+              },
+              "secrets": {
+                "host_secret": {"file": "/etc/shadow"},
+                "env_secret": {"environment": "APP_SECRET"}
+              },
+              "configs": {
+                "host_config": {"file": "/etc/app.conf"},
+                "inline_config": {"content": "ok"}
+              }
+            }"#,
+        );
+        assert_eq!(
+            file.access(),
+            [
+                "app: mounts secret file /etc/shadow",
+                "app: mounts config file /etc/app.conf",
+                "app: mounts volumes from other",
+                "app: mounts volumes from container:sidecar:ro",
+                "app: uses another container's network (container:vpn)",
+                "app: uses another container's process list (PID namespace) (container:${TARGET})",
+                "app: uses another container's shared memory (IPC namespace) when con${IPC_REST} starts with container:",
             ]
         );
     }
