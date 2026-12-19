@@ -37,6 +37,24 @@ const LOST_FOUND: &str = "lost+found";
 /// whole stack in its root.
 pub(crate) const DISABLED_MARKER: &str = ".disabled";
 
+/// A visible stack entry whose own symlink or required `compose.yml` symlink
+/// points to a missing target.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum DanglingEntry {
+    /// The service directory entry itself is a dangling symlink.
+    Dir(PathBuf),
+    /// The directory exists, and its required `compose.yml` is a dangling symlink.
+    Compose { dir: PathBuf, file: PathBuf },
+}
+
+impl DanglingEntry {
+    fn dir(&self) -> &Path {
+        match self {
+            Self::Dir(path) | Self::Compose { dir: path, .. } => path,
+        }
+    }
+}
+
 /// A located stack root.
 #[derive(Clone)]
 pub(crate) struct Stack {
@@ -156,11 +174,16 @@ impl Stack {
     /// deployment must reject it: links out of a staged restore can dangle.
     pub(crate) fn deployment_services(&self) -> Result<Vec<Service>> {
         let services = self.services_checked()?;
-        for name in self.linked_services()? {
-            let dir = self.root.join(name);
-            let file = dir.join(SERVICE_FILE);
-            if file.is_symlink() && !dir.join(DISABLED_MARKER).is_file() {
-                return Err(holo_config::dangling_link_error(&file, "check it"));
+        for entry in self.dangling_entries()? {
+            match entry {
+                DanglingEntry::Dir(path) => {
+                    return Err(holo_config::dangling_link_error(&path, "check it"));
+                }
+                DanglingEntry::Compose { dir, file } => {
+                    if !dir.join(DISABLED_MARKER).is_file() {
+                        return Err(holo_config::dangling_link_error(&file, "check it"));
+                    }
+                }
             }
         }
         Ok(services)
@@ -190,31 +213,43 @@ impl Stack {
         Ok(None)
     }
 
-    /// The names of visible root entries that are, or whose `compose.yml`
-    /// is, a link to a missing target. In a copy of a stack, such as one a
-    /// restore unpacked, a relative link that points outside the stack
-    /// misses its target although the stack has that service.
-    pub(crate) fn linked_services(&self) -> Result<Vec<String>> {
+    /// Visible root entries that are, or whose `compose.yml` is, a link to a
+    /// missing target, preserving non-UTF-8 paths.
+    pub(crate) fn dangling_entries(&self) -> Result<Vec<DanglingEntry>> {
         let read_error = || format!("failed to read {}", self.root.display());
-        let mut names = Vec::new();
+        let mut entries = Vec::new();
         for entry in fs::read_dir(&self.root).with_context(read_error)? {
             let entry = entry.with_context(read_error)?;
-            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            if is_skipped(&name) {
+            if entry.file_name().to_str().is_some_and(is_skipped) {
                 continue;
             }
             let path = entry.path();
             let kind = entry
                 .file_type()
                 .with_context(|| format!("cannot read {}", path.display()))?;
-            if (kind.is_symlink() && !Lookup::Strict.exists(&path)?)
-                || is_dangling_link(&path.join(SERVICE_FILE))?
-            {
-                names.push(name);
+            if kind.is_symlink() && !Lookup::Strict.exists(&path)? {
+                entries.push(DanglingEntry::Dir(path));
+                continue;
+            }
+            let file = path.join(SERVICE_FILE);
+            if is_dangling_link(&file)? {
+                entries.push(DanglingEntry::Compose { dir: path, file });
             }
         }
+        entries.sort_by(|a, b| a.dir().as_os_str().cmp(b.dir().as_os_str()));
+        Ok(entries)
+    }
+
+    /// The UTF-8 names of visible root entries from [`Self::dangling_entries`].
+    /// In a copy of a stack, such as one a restore unpacked, a relative link
+    /// that points outside the stack misses its target although the stack has
+    /// that service.
+    pub(crate) fn linked_service_names(&self) -> Result<Vec<String>> {
+        let mut names: Vec<String> = self
+            .dangling_entries()?
+            .into_iter()
+            .filter_map(|entry| entry.dir().file_name()?.to_str().map(str::to_owned))
+            .collect();
         names.sort();
         Ok(names)
     }
@@ -467,7 +502,46 @@ mod tests {
         let stack = Stack {
             root: dir.to_path_buf(),
         };
-        assert_eq!(stack.linked_services().unwrap(), ["beta", "gamma"]);
+        assert_eq!(
+            stack.dangling_entries().unwrap(),
+            vec![
+                DanglingEntry::Compose {
+                    dir: dir.join("beta"),
+                    file: dir.join("beta/compose.yml"),
+                },
+                DanglingEntry::Dir(dir.join("gamma")),
+            ]
+        );
+        assert_eq!(stack.linked_service_names().unwrap(), ["beta", "gamma"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn deployment_refuses_dangling_service_directory_links_including_non_utf8() {
+        use std::os::unix::ffi::OsStrExt as _;
+
+        let tmp = stack(&["alpha"]);
+        let root = tmp.path();
+        let broken_dir = root.join("beta");
+        std::os::unix::fs::symlink("../missing", &broken_dir).unwrap();
+        let err = Stack::open(root)
+            .unwrap()
+            .deployment_services()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("beta is a link to a missing target"), "{err}");
+
+        fs::remove_file(&broken_dir).unwrap();
+        let non_utf8 = root.join(std::ffi::OsStr::from_bytes(b"broken-\xff"));
+        std::os::unix::fs::symlink("../missing", &non_utf8).unwrap();
+        let err = Stack::open(root)
+            .unwrap()
+            .deployment_services()
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(err.contains("is a link to a missing target"), "{err}");
     }
     use tempfile::TempDir;
 
@@ -633,7 +707,7 @@ mod tests {
             )
             .unwrap();
             let stack = Stack::open(tmp.path()).unwrap();
-            assert_eq!(stack.linked_services().unwrap(), [name]);
+            assert_eq!(stack.linked_service_names().unwrap(), [name]);
         }
     }
 

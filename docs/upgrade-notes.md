@@ -5,6 +5,15 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## `up` and `config` refuse a broken service-folder link
+
+`holo docker up` and `holo docker config` now fail when a visible link in
+the stack folder points to a missing target. Before, holo skipped that
+link, so `up` removed the containers of a linked service when its target
+mount was down. If a stack has such a link, restore its target or mount
+the filesystem to keep the service, or delete the link to remove it.
+`holo docker down` works as before.
+
 ## `up` and `config` refuse a folder holo cannot enter
 
 `holo docker up` and `holo docker config` now fail when holo cannot enter a

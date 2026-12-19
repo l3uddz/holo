@@ -1096,3 +1096,27 @@ fn a_slow_pull_leaves_the_deadline_of_the_next_phase() {
     assert!(ok, "{stderr}");
     assert_eq!(fx.dns_requests("DELETE").len(), 1, "{stderr}");
 }
+
+#[test]
+fn down_keeps_dns_records_when_a_service_directory_link_is_broken() {
+    let fx = Fixture::new();
+    fx.record(marked("r1", "media", "plex"));
+    fs::remove_dir_all(fx.path("media/plex")).unwrap();
+    std::os::unix::fs::symlink("../unmounted/plex", fx.path("media/plex")).unwrap();
+    fx.resolve("media", &[("web", WEB)]);
+
+    // `up` refuses the broken service-directory link before touching DNS.
+    let (ok, stderr) = fx.up();
+    assert!(!ok, "{stderr}");
+    assert!(stderr.contains("is a link to a missing target"), "{stderr}");
+    assert!(fx.requests().is_empty(), "{stderr}");
+
+    // `down` succeeds and deletes no DNS record because the stack cannot be read cleanly.
+    let (ok, stderr) = fx.down();
+    assert!(ok, "{stderr}");
+    assert!(fx.dns_requests("DELETE").is_empty(), "{stderr}");
+    assert!(
+        stderr.contains("the stack has no service or cannot be read"),
+        "{stderr}"
+    );
+}

@@ -2255,6 +2255,41 @@ fn a_dangling_required_link_precedes_the_empty_stack_check() {
 }
 
 #[test]
+fn deployment_refuses_a_dangling_service_directory_link_before_compose() {
+    let fx = Fixture::new();
+    fx.holo().args(["docker", "config"]).assert().success();
+    let auto = fx.read("stack/.compose.auto.yml");
+    fs::remove_file(fx.path("docker.log")).unwrap();
+
+    std::os::unix::fs::symlink("../missing", fx.path("stack/beta")).unwrap();
+    for verb in ["up", "config"] {
+        fx.holo()
+            .args(["docker", verb])
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "beta is a link to a missing target",
+            ));
+        assert_eq!(fx.read("stack/.compose.auto.yml"), auto);
+    }
+    assert!(!fx.sandbox.read_or_empty("docker.log").contains("compose"));
+    fx.holo().args(["docker", "down"]).assert().success();
+    assert!(fx.read("docker.log").contains(" down --remove-orphans"));
+
+    // Also precedes the empty-stack check when only the broken dir symlink remains.
+    fx.write("solo/.holo-stack", "");
+    fx.register("solo");
+    std::os::unix::fs::symlink("../missing", fx.path("solo/beta")).unwrap();
+    fx.holo()
+        .args(["docker", "up", "solo"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "beta is a link to a missing target",
+        ));
+}
+
+#[test]
 fn docker_up_and_down_fail_when_the_folder_listing_fails() {
     let fx = Fixture::new();
     fx.write("project-ps-fails", "");

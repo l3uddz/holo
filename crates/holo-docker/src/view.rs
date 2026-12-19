@@ -79,7 +79,7 @@ pub fn staged_services(root: &Path) -> Result<BTreeSet<String>> {
         .into_iter()
         .map(|service| service.name)
         .collect();
-    names.extend(Stack::open(root)?.linked_services()?);
+    names.extend(Stack::open(root)?.linked_service_names()?);
     Ok(names)
 }
 
