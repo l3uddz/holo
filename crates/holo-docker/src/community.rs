@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, IsTerminal as _};
+use std::os::fd::AsFd as _;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::Config;
@@ -170,16 +171,20 @@ impl Draft {
         stored: &BTreeMap<String, Answer>,
     ) -> Result<Self> {
         let env_file = dotenv::read(&stack.root().join(".env"))?;
+        let stdin = io::stdin();
+        let terminal = stdin.is_terminal() && io::stderr().is_terminal();
+        let mut locked = stdin.lock();
+        let mut stderr = io::stderr();
         let responses = template.metadata.questions.ask(
             service,
             set,
             stored,
             |variable| is_set(config, &env_file, variable),
             &mut Prompts {
-                terminal: io::stdin().is_terminal() && io::stderr().is_terminal(),
-                input: &mut io::stdin().lock(),
-                output: &mut io::stderr(),
-                secret_input: Prompts::read_secret,
+                terminal,
+                echo_fd: terminal.then(|| stdin.as_fd()),
+                input: &mut locked,
+                output: &mut stderr,
             },
         )?;
         let contents = managed::from_repository(template, service, &responses.answers)

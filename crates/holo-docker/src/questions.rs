@@ -1,11 +1,13 @@
 //! Template metadata, validation and collection of answers.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::{self, BufRead, Write};
+use std::os::fd::BorrowedFd;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_log::note;
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use serde::ser::SerializeMap as _;
 use serde::{Deserialize, Serialize, Serializer};
 use tracing::warn;
@@ -163,9 +165,9 @@ impl Questions {
         let mut output = io::sink();
         let mut prompts = Prompts {
             terminal: false,
+            echo_fd: None,
             input: &mut input,
             output: &mut output,
-            secret_input: Prompts::read_secret,
         };
         let responses =
             self.resolve_provided(service, provided, &BTreeMap::new(), None, &mut prompts)?;
@@ -419,8 +421,14 @@ impl Question {
             (2..=20).contains(&choices.len()),
             "a choice question needs 2 to 20 choices"
         );
+        let mut seen = BTreeSet::new();
         for choice in choices {
             check_text(&choice.value, 1).context("invalid choice value")?;
+            ensure!(
+                seen.insert(choice.value.as_str()),
+                "duplicate choice value {:?}",
+                choice.value
+            );
             if let Some(label) = &choice.label {
                 check_line(label, 0, 100, "a choice label")?;
             }
@@ -744,22 +752,35 @@ pub(crate) struct Update {
 
 pub(crate) struct Prompts<'a> {
     pub(crate) terminal: bool,
+    pub(crate) echo_fd: Option<BorrowedFd<'a>>,
     pub(crate) input: &'a mut dyn BufRead,
     pub(crate) output: &'a mut dyn Write,
-    pub(crate) secret_input: fn() -> io::Result<String>,
+}
+
+/// Disables terminal echo while reading a secret answer and restores the
+/// previous terminal settings on drop, even on I/O errors or EOF.
+struct EchoGuard<'a> {
+    fd: BorrowedFd<'a>,
+    saved: Termios,
+}
+
+impl<'a> EchoGuard<'a> {
+    fn disable(fd: BorrowedFd<'a>) -> io::Result<Self> {
+        let saved = tcgetattr(fd).map_err(io::Error::from)?;
+        let mut next = saved.clone();
+        next.local_modes.remove(LocalModes::ECHO);
+        tcsetattr(fd, OptionalActions::Now, &next).map_err(io::Error::from)?;
+        Ok(Self { fd, saved })
+    }
+}
+
+impl Drop for EchoGuard<'_> {
+    fn drop(&mut self) {
+        let _ = tcsetattr(self.fd, OptionalActions::Now, &self.saved);
+    }
 }
 
 impl Prompts<'_> {
-    /// Reads from the terminal with echo disabled. The prompt itself goes to
-    /// the same writer as all other prompts.
-    pub(crate) fn read_secret() -> io::Result<String> {
-        let config = rpassword::ConfigBuilder::new()
-            .input_file_path("/dev/stdin")
-            .output_discard()
-            .build();
-        rpassword::read_password_with_config(config)
-    }
-
     fn answer(&mut self, question: &Question, default: Option<Answer>) -> Result<Option<Answer>> {
         if !self.terminal {
             if let Some(answer) = &default {
@@ -831,15 +852,25 @@ impl Prompts<'_> {
     }
 
     fn read(&mut self, secret: bool) -> Result<String> {
-        if secret {
-            let input = (self.secret_input)().context("failed to read the secret answer")?;
-            writeln!(self.output)?;
-            return Ok(input);
-        }
+        let echo = if secret {
+            self.echo_fd
+                .map(EchoGuard::disable)
+                .transpose()
+                .context("failed to disable terminal echo for the secret answer")?
+        } else {
+            None
+        };
         let mut input = String::new();
-        self.input
-            .read_line(&mut input)
-            .context("failed to read an answer")?;
+        let read = self.input.read_line(&mut input);
+        drop(echo);
+        if secret {
+            writeln!(self.output)?;
+        }
+        read.context(if secret {
+            "failed to read the secret answer"
+        } else {
+            "failed to read an answer"
+        })?;
         ensure!(
             input.ends_with('\n'),
             "reached the end of input while reading an answer"
@@ -902,9 +933,9 @@ secret = true
         let mut output = Vec::new();
         let mut prompts = Prompts {
             terminal,
+            echo_fd: None,
             input: &mut input,
             output: &mut output,
-            secret_input: Prompts::read_secret,
         };
         let set: Vec<_> = set.iter().map(ToString::to_string).collect();
         let result = metadata(questions).unwrap().questions.ask(
@@ -1236,15 +1267,15 @@ secret = true
     }
 
     #[test]
-    fn variables_are_separate_and_secret_input_uses_the_hidden_reader() {
+    fn variables_are_separate_and_secret_input_uses_the_shared_reader() {
         let questions = metadata(&format!("{BOOL}{VAR}")).unwrap().questions;
-        let mut input = &b"n\n"[..];
+        let mut input = &b"n\nexample-claim\n"[..];
         let mut output = Vec::new();
         let mut prompts = Prompts {
             terminal: true,
+            echo_fd: None,
             input: &mut input,
             output: &mut output,
-            secret_input: || Ok("example-claim".to_owned()),
         };
         let responses = questions
             .ask("app", &[], &BTreeMap::new(), |_| false, &mut prompts)
@@ -1262,6 +1293,22 @@ secret = true
             output.contains("Enter the claim") && !output.contains("example-claim"),
             "{output}"
         );
+
+        // EOF during a secret prompt aborts uniformly with normal prompts.
+        let (eof, _) = ask_test(VAR, &[], &BTreeMap::new(), true, "");
+        assert!(eof.err().unwrap().to_string().contains("end of input"));
+    }
+
+    #[test]
+    fn rejects_duplicate_choice_values() {
+        let dup = r#"
+[[questions]]
+name = "access"
+ask = "How?"
+type = "choice"
+choices = [{ value = "lan" }, { value = "lan", label = "Again" }]
+"#;
+        assert_bad(dup, "duplicate choice value \"lan\"");
     }
 
     struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -1310,13 +1357,13 @@ secret = true
             (true, true, false),
             (true, false, true),
         ] {
-            let mut input = io::empty();
+            let mut input = if prompted { &b"\n"[..] } else { &b""[..] };
             let mut output = Vec::new();
             let mut prompts = Prompts {
                 terminal,
+                echo_fd: None,
                 input: &mut input,
                 output: &mut output,
-                secret_input: || Ok(String::new()),
             };
             let responses = questions
                 .ask(

@@ -26,7 +26,6 @@ holo-log.workspace = true
 holo-release.workspace = true
 holo-sys.workspace = true
 minijinja.workspace = true
-rpassword.workspace = true
 rustix.workspace = true
 serde.workspace = true
 serde_json.workspace = true

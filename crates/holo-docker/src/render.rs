@@ -271,9 +271,9 @@ default = "example"
                 |_| false,
                 &mut Prompts {
                     terminal: false,
+                    echo_fd: None,
                     input: &mut io::empty(),
                     output: &mut io::sink(),
-                    secret_input: Prompts::read_secret,
                 },
             )
             .unwrap()

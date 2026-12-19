@@ -710,7 +710,6 @@ dependencies = [
  "holo-release",
  "holo-sys",
  "minijinja",
- "rpassword",
  "rustix",
  "serde",
  "serde_json",

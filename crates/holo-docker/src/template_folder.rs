@@ -10,10 +10,12 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 use holo_config::Config;
 use holo_log::done;
 use holo_release::Version as ReleaseVersion;
+use rustix::fs::{self as sys, CWD, Mode, OFlags};
+use rustix::io::Errno;
 use tracing::{error, warn};
 
 use crate::files;
@@ -161,27 +163,38 @@ fn read_file(dir: &Path, name: &str) -> Option<Result<String>> {
 
 fn read_file_with_id(dir: &Path, name: &str) -> Option<Result<(String, FileId)>> {
     let path = dir.join(name);
-    let meta = match path.symlink_metadata() {
-        Err(err) if err.kind() == ErrorKind::NotFound => return None,
-        meta => meta,
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = match sys::openat(CWD, &path, flags, Mode::empty()) {
+        Ok(fd) => File::from(fd),
+        Err(Errno::NOENT) => return None,
+        Err(Errno::LOOP) => {
+            return Some(Err(anyhow!("`{name}` must be a regular file, not a link")));
+        }
+        Err(err) => {
+            return Some(
+                Err(io::Error::from(err)).with_context(|| format!("cannot read `{name}`")),
+            );
+        }
     };
-    let read = || {
-        let meta = meta.with_context(|| format!("cannot read `{name}`"))?;
-        ensure!(meta.is_file(), "`{name}` must be a regular file");
-        ensure!(
-            meta.len() <= TEMPLATE_FILE_LIMIT,
-            "`{name}` is larger than 256 KiB"
-        );
-        let mut file = File::open(&path).with_context(|| format!("cannot read `{name}`"))?;
-        let opened = file
-            .metadata()
-            .with_context(|| format!("cannot read `{name}`"))?;
-        let mut text = String::new();
-        file.read_to_string(&mut text)
-            .with_context(|| format!("cannot read `{name}` as UTF-8 text"))?;
-        Ok((text, (opened.dev(), opened.ino())))
-    };
-    Some(read())
+    Some(read_regular_bounded(file, &format!("`{name}`")))
+}
+
+fn read_regular_bounded(file: File, label: &str) -> Result<(String, FileId)> {
+    let meta = file
+        .metadata()
+        .with_context(|| format!("cannot read {label}"))?;
+    ensure!(meta.is_file(), "{label} must be a regular file");
+    let id = (meta.dev(), meta.ino());
+    let mut bytes = Vec::new();
+    file.take(TEMPLATE_FILE_LIMIT + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {label}"))?;
+    ensure!(
+        u64::try_from(bytes.len()).is_ok_and(|len| len <= TEMPLATE_FILE_LIMIT),
+        "{label} is larger than 256 KiB"
+    );
+    let text = String::from_utf8(bytes).with_context(|| format!("{label} is not UTF-8 text"))?;
+    Ok((text, id))
 }
 
 /// Rebuilds `folder` from its components so trailing slashes or `/.` cannot
@@ -234,23 +247,12 @@ fn read_local_template(dir: &Path, name: &str) -> Result<(Contents, Vec<(&'stati
 }
 
 fn read_answers_file(path: &Path) -> Result<(String, FileId)> {
-    let file = File::open(path).with_context(|| format!("cannot read {}", path.display()))?;
-    let meta = file
-        .metadata()
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = sys::openat(CWD, path, flags, Mode::empty())
+        .map(File::from)
+        .map_err(io::Error::from)
         .with_context(|| format!("cannot read {}", path.display()))?;
-    let id = (meta.dev(), meta.ino());
-    let mut bytes = Vec::new();
-    file.take(TEMPLATE_FILE_LIMIT + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("cannot read {}", path.display()))?;
-    ensure!(
-        u64::try_from(bytes.len()).is_ok_and(|len| len <= TEMPLATE_FILE_LIMIT),
-        "{} is larger than 256 KiB",
-        path.display()
-    );
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("{} is not UTF-8 text", path.display()))?;
-    Ok((text, id))
+    read_regular_bounded(file, &path.display().to_string())
 }
 
 fn check_output_not_input(output: &Path, inputs: &[(&str, FileId)]) -> Result<()> {

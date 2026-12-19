@@ -1,6 +1,7 @@
 //! Running external programs (`docker`) from the stack root.
 
 use std::borrow::Cow;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
 use std::io::{self, BufRead, BufReader, ErrorKind, Read as _, Write};
 use std::os::unix::process::CommandExt as _;
@@ -14,14 +15,15 @@ use crate::interrupt::Interrupt;
 
 /// One argument passed to a child process.
 enum Arg {
-    Plain(String),
+    Plain(OsString),
     Secret(String),
 }
 
 impl Arg {
-    fn value(&self) -> &str {
+    fn value(&self) -> &OsStr {
         match self {
-            Self::Plain(value) | Self::Secret(value) => value,
+            Self::Plain(value) => value.as_os_str(),
+            Self::Secret(value) => OsStr::new(value),
         }
     }
 }
@@ -42,11 +44,14 @@ impl Cmd {
     pub(crate) fn new<I, S>(program: &'static str, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
-        S: Into<String>,
+        S: AsRef<OsStr>,
     {
         Self {
             program,
-            args: args.into_iter().map(|arg| Arg::Plain(arg.into())).collect(),
+            args: args
+                .into_iter()
+                .map(|arg| Arg::Plain(arg.as_ref().to_os_string()))
+                .collect(),
             envs: Vec::new(),
             stdin: None,
             own_group: false,
@@ -56,8 +61,8 @@ impl Cmd {
     }
 
     /// Appends a plain argument.
-    pub(crate) fn arg(mut self, arg: impl Into<String>) -> Self {
-        self.args.push(Arg::Plain(arg.into()));
+    pub(crate) fn arg(mut self, arg: impl AsRef<OsStr>) -> Self {
+        self.args.push(Arg::Plain(arg.as_ref().to_os_string()));
         self
     }
 
@@ -416,7 +421,7 @@ impl fmt::Display for Cmd {
         for arg in &self.args {
             match arg {
                 Arg::Secret(value) => write!(f, " {}", holo_config::mask(value))?,
-                Arg::Plain(value) => write!(f, " {value}")?,
+                Arg::Plain(value) => write!(f, " {}", value.to_string_lossy())?,
             }
         }
         Ok(())

@@ -541,7 +541,8 @@ impl RouteTarget<'_> {
         };
         let mut labels = match self.kind {
             Kind::Public | Kind::Private => {
-                let target = lan_ip.unwrap_or_else(|| tunnel_target(self.name, self.service));
+                let target =
+                    lan_ip.map_or_else(|| tunnel_target(self.name, self.service), str::to_owned);
                 let group = if self.kind == Kind::Public {
                     settings.public_group
                 } else {
@@ -552,7 +553,7 @@ impl RouteTarget<'_> {
                     ("dockflare.hostname", self.hostname.to_owned()),
                     (
                         "dockflare.service",
-                        format!("http://{}", socket(target, self.port)),
+                        format!("http://{}", socket(&target, self.port)),
                     ),
                     ("dockflare.access.groups", group.to_owned()),
                 ]
@@ -644,13 +645,14 @@ fn port(name: &str, labels: Option<&Map<String, Value>>) -> Result<u16, Skip> {
 }
 
 /// The address cloudflared uses on the tunnel network: the service's own
-/// hostname, else its Compose service name.
-fn tunnel_target<'a>(name: &'a str, service: &'a Value) -> &'a str {
+/// hostname (unescaped from `docker compose config`'s `$$` doubling), else
+/// its Compose service name.
+fn tunnel_target(name: &str, service: &Value) -> String {
     service
         .get("hostname")
         .and_then(Value::as_str)
         .filter(|hostname| !hostname.is_empty())
-        .unwrap_or(name)
+        .map_or_else(|| name.to_owned(), crate::compose::unescape)
 }
 
 /// Renders the ingress file. Every name and value is quoted, with `$`
@@ -1015,6 +1017,18 @@ mod tests {
         assert!(out.contains("name: \"tun$$net_apps\""));
         assert!(out.contains("dockflare.service: \"http://web$$x:80\""));
         assert_eq!(out, fx.render(&services));
+
+        // Compose doubles literal `$` as `$$` in resolved config; unescaping prevents `$$$$`.
+        let escaped = json!({"web": {
+            "labels": {"holo.ingress": "public", "holo.port": "80"},
+            "hostname": "web$$x", "networks": {"default": null}
+        }});
+        let out = fx.render(&escaped);
+        assert!(
+            out.contains("dockflare.service: \"http://web$$x:80\""),
+            "{out}"
+        );
+        assert!(!out.contains("$$$$"), "{out}");
     }
 
     #[test]

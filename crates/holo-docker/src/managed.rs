@@ -132,10 +132,12 @@ impl Header {
 }
 
 pub(crate) fn is_template_name(name: &str) -> bool {
-    (1..=TEMPLATE_NAME_LIMIT).contains(&name.len())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = name.as_bytes();
+    (1..=TEMPLATE_NAME_LIMIT).contains(&bytes.len())
+        && bytes.first().copied().is_some_and(edge)
+        && bytes.last().copied().is_some_and(edge)
+        && bytes.iter().all(|&b| edge(b) || b == b'-')
 }
 
 fn decimal(text: &str) -> Option<u32> {
@@ -482,6 +484,8 @@ mod tests {
             good.replace("service=dockflare", "service=a$b"),
             good.replace("service=dockflare", "service=Dockflare"),
             good.replace("template=dockflare", "template=Dock_flare"),
+            good.replace("template=dockflare", "template=-dockflare"),
+            good.replace("template=dockflare", "template=dockflare-"),
             good.replace(
                 "template=dockflare",
                 &format!("template={}", "a".repeat(33)),

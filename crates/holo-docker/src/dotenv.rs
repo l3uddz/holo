@@ -13,6 +13,9 @@ pub(crate) fn read(path: &Path) -> Result<HashMap<String, String>> {
     let iter = match dotenvy::from_path_iter(path) {
         Ok(iter) => iter,
         Err(dotenvy::Error::Io(err)) if err.kind() == ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(path).is_ok() {
+                anyhow::bail!("{} is a link to a missing file", path.display());
+            }
             return Ok(HashMap::new());
         }
         Err(dotenvy::Error::Io(err)) => {
@@ -65,5 +68,15 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let err = read(tmp.path()).unwrap_err();
         assert!(err.to_string().contains("failed to read"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_symlink_is_an_error() {
+        let tmp = TempDir::new().unwrap();
+        let link = tmp.path().join(".env");
+        std::os::unix::fs::symlink(tmp.path().join("missing"), &link).unwrap();
+        let err = read(&link).unwrap_err().to_string();
+        assert!(err.contains("is a link to a missing file"), "{err}");
     }
 }

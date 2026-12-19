@@ -108,13 +108,10 @@ impl<'a> RepoUpdates<'a> {
             warn!("template of {id}: not updated, because {err:#}");
             TemplateStatus::NotListed
         })?;
-        // The error of the repository that met the limit covers this file.
-        if self.repos.rate_limited() {
-            return Err(TemplateStatus::Failed);
-        }
+        let was_limited = self.repos.rate_limited();
         let tag = match self.repos.tag(repo) {
             Ok(tag) => tag.to_owned(),
-            Err(err) => return Err(self.fail(repo, &err)),
+            Err(err) => return Err(self.fail(repo, &err, was_limited)),
         };
         let Some(latest) = Version::from_tag(&tag) else {
             warn!(
@@ -126,9 +123,10 @@ impl<'a> RepoUpdates<'a> {
         if latest <= service.installed {
             return Err(self.current(service));
         }
+        let was_limited = self.repos.rate_limited();
         let template = match self.repos.template(repo, name) {
             Ok(template) => template,
-            Err(err) => return Err(self.fail(repo, &err)),
+            Err(err) => return Err(self.fail(repo, &err, was_limited)),
         };
         match template {
             Some(Ok(template)) => Ok(template),
@@ -148,9 +146,11 @@ impl<'a> RepoUpdates<'a> {
         }
     }
 
-    /// Logs that holo cannot read `repo`, once for all its files.
-    fn fail(&mut self, repo: &'a str, err: &anyhow::Error) -> TemplateStatus {
-        if self.failed.insert(repo) {
+    /// Logs that holo cannot read `repo`, once for all its files. Suppresses
+    /// duplicate logging when the error came from a cache-miss after another
+    /// repository already hit GitHub's rate limit.
+    fn fail(&mut self, repo: &'a str, err: &anyhow::Error, was_limited: bool) -> TemplateStatus {
+        if !was_limited && self.failed.insert(repo) {
             error!("cannot read templates from {repo}: {err:#}");
         }
         TemplateStatus::Failed

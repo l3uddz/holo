@@ -1,6 +1,7 @@
 //! Reads the Compose file of a repository template with Compose: which
 //! services it defines, and what access to the host they ask for.
 
+use std::ffi::OsStr;
 use std::fs;
 
 use anyhow::{Context as _, Result, anyhow, ensure};
@@ -47,23 +48,22 @@ impl ComposeFile {
             .context("failed to create a temporary folder")?;
         let path = dir.path().join(SERVICE_FILE);
         fs::write(&path, text).with_context(|| format!("failed to write {}", path.display()))?;
-        let folder = dir.path().display().to_string();
         let file = path.display().to_string();
         let json = Cmd::new(
             "docker",
             [
-                "compose",
-                "--project-name",
-                "holo",
-                "--project-directory",
-                &folder,
-                "-f",
-                &file,
-                "config",
-                "--no-interpolate",
-                "--no-path-resolution",
-                "--format",
-                "json",
+                OsStr::new("compose"),
+                OsStr::new("--project-name"),
+                OsStr::new("holo"),
+                OsStr::new("--project-directory"),
+                dir.path().as_os_str(),
+                OsStr::new("-f"),
+                path.as_os_str(),
+                OsStr::new("config"),
+                OsStr::new("--no-interpolate"),
+                OsStr::new("--no-path-resolution"),
+                OsStr::new("--format"),
+                OsStr::new("json"),
             ],
         )
         .envs(envs)

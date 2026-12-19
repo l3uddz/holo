@@ -11,7 +11,7 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 
-use anyhow::{Result, anyhow, ensure};
+use anyhow::{Context as _, Result, anyhow, bail, ensure};
 
 use crate::compose::yaml_string;
 use crate::files;
@@ -207,15 +207,20 @@ pub(crate) fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<Pa
     write(stack, name, &contents)
 }
 
-/// Refuses the name of a folder or file that `stack` already has.
+/// Refuses the name of a folder, file, or symbolic link (including a dangling
+/// link) that `stack` already has.
 pub(crate) fn check_free(stack: &Stack, name: &str) -> Result<()> {
     let dir = stack.root().join(name);
-    ensure!(!dir.exists(), "{} already exists", dir.display());
-    Ok(())
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => bail!("{} already exists", dir.display()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| format!("failed to inspect {}", dir.display())),
+    }
 }
 
 /// Creates `<name>/compose.yml` in `stack` with `contents` and returns its
-/// path.
+/// path. Removes the newly created empty directory if writing the file fails
+/// before it is published.
 pub(crate) fn write(stack: &Stack, name: &str, contents: &str) -> Result<PathBuf> {
     let dir = stack.root().join(name);
     // Another holo can create the folder at the same time, so this step also
@@ -225,7 +230,12 @@ pub(crate) fn write(stack: &Stack, name: &str, contents: &str) -> Result<PathBuf
         _ => anyhow!(err).context(format!("failed to create {}", dir.display())),
     })?;
     let path = dir.join(SERVICE_FILE);
-    files::write_durable(&path, contents)?;
+    if let Err(err) = files::write_durable(&path, contents) {
+        if !path.exists() {
+            let _ = fs::remove_dir(&dir);
+        }
+        return Err(err);
+    }
     Ok(path)
 }
 
@@ -244,15 +254,37 @@ fn is_image_reference(image: &str) -> bool {
 }
 
 fn is_repository(repository: &str) -> bool {
-    !repository.is_empty()
-        && repository.split('/').all(|part| {
-            !part.is_empty()
-                && part.chars().all(|c| {
-                    c.is_ascii_lowercase()
-                        || c.is_ascii_digit()
-                        || matches!(c, '.' | '_' | '-' | ':')
-                })
-        })
+    let mut parts = repository.split('/');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    let rest: Vec<&str> = parts.collect();
+    let first_ok = if !rest.is_empty() && first.contains(':') {
+        is_registry_with_port(first)
+    } else {
+        is_repo_segment(first)
+    };
+    first_ok && rest.into_iter().all(is_repo_segment)
+}
+
+fn is_registry_with_port(part: &str) -> bool {
+    part.split_once(':').is_some_and(|(host, port)| {
+        is_repo_segment(host)
+            && !host.contains('_')
+            && !port.is_empty()
+            && port.bytes().all(|b| b.is_ascii_digit())
+    })
+}
+
+fn is_repo_segment(part: &str) -> bool {
+    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let bytes = part.as_bytes();
+    !bytes.is_empty()
+        && bytes.first().copied().is_some_and(edge)
+        && bytes.last().copied().is_some_and(edge)
+        && bytes
+            .iter()
+            .all(|&b| edge(b) || matches!(b, b'.' | b'_' | b'-'))
 }
 
 fn is_tag(tag: &str) -> bool {
@@ -263,9 +295,20 @@ fn is_tag(tag: &str) -> bool {
 }
 
 fn is_digest(digest: &str) -> bool {
-    digest
-        .split_once(':')
-        .is_some_and(|(algorithm, hex)| !algorithm.is_empty() && !hex.is_empty())
+    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    digest.split_once(':').is_some_and(|(algorithm, hex)| {
+        let alg = algorithm.as_bytes();
+        !alg.is_empty()
+            && alg.first().copied().is_some_and(edge)
+            && alg.last().copied().is_some_and(edge)
+            && alg
+                .iter()
+                .all(|&b| edge(b) || matches!(b, b'+' | b'.' | b'_' | b'-'))
+            && !hex.is_empty()
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
 }
 
 /// The `user:` value that runs a service as the host user. It fails with
@@ -917,9 +960,33 @@ mod tests {
         ] {
             assert!(is_image_reference(image), "{image}");
         }
-        for image in ["", "nginx:", "nginx@", "Nginx", "/nginx", "a//b", "x@sha"] {
+        for image in [
+            "",
+            "nginx:",
+            "nginx@",
+            "Nginx",
+            "/nginx",
+            "nginx/",
+            "-nginx",
+            "nginx-",
+            "a//b",
+            "a/b:c/d",
+            "registry:abc/app",
+            "x@sha",
+            "nginx@sha256:nothex",
+            "nginx@SHA256:abc",
+            "nginx@-sha256:abc",
+        ] {
             assert!(!is_image_reference(image), "{image}");
         }
+    }
+
+    #[test]
+    fn check_free_refuses_dangling_symlink() {
+        let (tmp, stack) = empty_stack();
+        std::os::unix::fs::symlink(tmp.path().join("missing"), tmp.path().join("web")).unwrap();
+        let err = check_free(&stack, "web").unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
     }
 
     #[test]

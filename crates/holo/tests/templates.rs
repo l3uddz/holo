@@ -1959,13 +1959,15 @@ fn a_failed_repository_fails_only_its_own_files() {
 #[test]
 fn a_rate_limit_fails_the_other_repositories_without_requests() {
     let (rows, errors, requests) = check_with_a_failed_repository(429);
+    // `media/plex` shares `apps/aa`'s repository, which was already cached before
+    // `apps/first` hit 429, so it stays up to date while uncached `media/second` fails.
     assert_eq!(
         rows,
         [
             "apps/aa date",
             "apps/first failed",
             "infra/caddy date",
-            "media/plex failed",
+            "media/plex date",
             "media/second failed"
         ]
     );
@@ -1973,6 +1975,53 @@ fn a_rate_limit_fails_the_other_repositories_without_requests() {
     assert_has(&errors[0], &["rate limit is reached"]);
     // One for holo, one for `apps/aa` and one that met the limit.
     assert_eq!(requests, 3);
+}
+
+#[test]
+fn templates_check_and_render_reject_duplicate_choices_and_symlinked_files() {
+    let fx = Fixture::new();
+    let repo = fx.path("local-templates");
+
+    // Duplicate choice value is rejected by `templates check`.
+    let dup = repo.join("dup");
+    fs::create_dir_all(&dup).unwrap();
+    fs::write(
+        dup.join("compose.yml"),
+        "services:\n  [[ name ]]:\n    image: nginx\n",
+    )
+    .unwrap();
+    fs::write(
+        dup.join("template.toml"),
+        "description = 'Dup'\n\
+         [[questions]]\nname = 'mode'\nask = 'Mode?'\ntype = 'choice'\n\
+         choices = [{ value = 'lan' }, { value = 'lan' }]\n",
+    )
+    .unwrap();
+    fx.holo()
+        .args(["docker", "templates", "check", repo.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("duplicate choice value \"lan\""));
+
+    // Symlinked template file inside a template directory is refused by both check and render.
+    fs::remove_dir_all(&dup).unwrap();
+    let linked = repo.join("linked");
+    fs::create_dir_all(&linked).unwrap();
+    let external = fx.path("external.yml");
+    fs::write(&external, "services:\n  [[ name ]]:\n    image: nginx\n").unwrap();
+    std::os::unix::fs::symlink(&external, linked.join("compose.yml")).unwrap();
+    fs::write(linked.join("template.toml"), "description = 'Linked'\n").unwrap();
+
+    fx.holo()
+        .args(["docker", "templates", "check", repo.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
+    fx.holo()
+        .args(["docker", "templates", "render", linked.to_str().unwrap()])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("must be a regular file"));
 }
 
 // ---------------------------------------------------------------- render
