@@ -427,46 +427,80 @@ fn new_from_template(
     set: &[String],
 ) -> Result<()> {
     match Selector::parse(template)? {
-        Selector::BuiltIn(template) => {
-            ensure!(
-                set.is_empty(),
-                "the built-in template {} has no questions, so it takes no --set",
-                template.name()
-            );
-            new_service(config, text, Source::Template(template))
-        }
+        Selector::BuiltIn(template) => new_built_in(config, text, template, set),
         Selector::Repository { repo, name } => community::create(config, text, repo, name, set),
     }
+}
+
+fn new_built_in(config: &mut Config, text: &str, template: Template, set: &[String]) -> Result<()> {
+    ensure!(
+        template.has_questions() || set.is_empty(),
+        "the built-in template {} has no questions, so it takes no --set",
+        template.name()
+    );
+    let address = Address::parse(text)?;
+    let name = address.name;
+    let source = Source::Template(template);
+    let stack_name = new_stack_name(config, &address, source)?;
+    let domain = check_new(config, &stack_name, name, source)?;
+    let existing = match config.stacks().get(&stack_name) {
+        Some(path) => {
+            let stack = Stack::open_registered(&stack_name, path)?;
+            check_existing_names(&stack, config, &stack_name, name, Some(template))?;
+            Some(stack)
+        }
+        None => None,
+    };
+    let answers = template.ask_answers(name, set)?;
+    let stack = match existing {
+        Some(stack) => stack,
+        None => infra::ensure(config)?,
+    };
+    let path = scaffold::create_with_answers(&stack, name, template, &answers)?;
+    done!(
+        "created {}; review it, then run `holo docker up {stack_name}`",
+        path.display()
+    );
+    match (template, domain) {
+        (Template::Dockflare, Some(domain)) => dockflare_next_steps(name, &stack_name, &domain),
+        (Template::Caddy, _) => caddy_next_steps(name, &stack_name, answers.flag("http3")),
+        (Template::Autoheal, _) => autoheal_next_steps(name),
+        (Template::Dockflare, None) => {}
+    }
+    Ok(())
 }
 
 fn new_service(config: &mut Config, text: &str, source: Source<'_>) -> Result<()> {
     let address = Address::parse(text)?;
     let name = address.name;
     let stack_name = new_stack_name(config, &address, source)?;
-    let domain = check_new(config, &stack_name, name, source)?;
+    let _domain = check_new(config, &stack_name, name, source)?;
     let stack = match config.stacks().get(&stack_name) {
         Some(path) => Stack::open_registered(&stack_name, path)?,
         None => infra::ensure(config)?,
     };
-    let names = Names::read(&stack, config, None)?;
-    names.check_service(&stack_name, name)?;
-    if let Some(template) = source.template() {
-        for suffix in template.helpers() {
-            names.check_helper(&stack_name, template.name(), &format!("{name}{suffix}"))?;
-        }
-    }
+    check_existing_names(&stack, config, &stack_name, name, source.template())?;
     let path = scaffold::create(&stack, name, source)?;
     done!(
         "created {}; review it, then run `holo docker up {stack_name}`",
         path.display()
     );
-    match (source, domain) {
-        (Source::Template(Template::Dockflare), Some(domain)) => {
-            dockflare_next_steps(name, &stack_name, &domain);
+    Ok(())
+}
+
+fn check_existing_names(
+    stack: &Stack,
+    config: &Config,
+    stack_name: &str,
+    name: &str,
+    template: Option<Template>,
+) -> Result<()> {
+    let names = Names::read(stack, config, None)?;
+    names.check_service(stack_name, name)?;
+    if let Some(template) = template {
+        for suffix in template.helpers() {
+            names.check_helper(stack_name, template.name(), &format!("{name}{suffix}"))?;
         }
-        (Source::Template(Template::Caddy), _) => caddy_next_steps(name, &stack_name),
-        (Source::Template(Template::Autoheal), _) => autoheal_next_steps(name),
-        _ => {}
     }
     Ok(())
 }
@@ -503,11 +537,17 @@ fn autoheal_next_steps(name: &str) {
 }
 
 /// What the user does after creating a Caddy service.
-fn caddy_next_steps(name: &str, stack: &str) {
+fn caddy_next_steps(name: &str, stack: &str, http3: bool) {
     note!("next steps for {name}:");
-    detail!(
-        "1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port forwarding"
-    );
+    if http3 {
+        detail!(
+            "1. allow TCP 80, TCP 443 and UDP 443 to this host, in its firewall and port \
+             forwarding (for fast HTTP/3 transfers, raise host UDP buffers with \
+             net.core.rmem_max=7500000 and net.core.wmem_max=7500000)"
+        );
+    } else {
+        detail!("1. allow TCP 80 and TCP 443 to this host, in its firewall and port forwarding");
+    }
     detail!(
         "2. create the data folder owned by your uid and gid before the first deploy: \
          `install -d -o <uid> -g <gid> <data_dir>/{name}`"

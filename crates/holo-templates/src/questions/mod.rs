@@ -359,7 +359,7 @@ impl Answers {
         self.0.is_empty()
     }
 
-    pub(super) fn get(&self, name: &str) -> Option<&Answer> {
+    pub(crate) fn get(&self, name: &str) -> Option<&Answer> {
         self.0
             .iter()
             .find_map(|(key, answer)| (key == name).then_some(answer))

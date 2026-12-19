@@ -835,15 +835,35 @@ fn set_needs_a_template_with_questions() {
     let stderr = fx.fails(&[
         "docker",
         "new",
-        "caddy",
+        "dockflare",
         "--template",
-        "caddy",
+        "dockflare",
         "--set",
         "s3cret",
     ]);
     assert_has(&stderr, &["has no questions"]);
     assert_lacks(&stderr, &["s3cret"]);
     assert!(!fx.path("stacks/infra").exists());
+
+    // Invalid --set on built-in caddy fails before creating or registering infra.
+    let stderr = fx.fails(&[
+        "docker",
+        "new",
+        "caddy",
+        "--template",
+        "caddy",
+        "--set",
+        "http3=maybe",
+    ]);
+    assert_has(&stderr, &["invalid --set answer for `http3`"]);
+    assert_lacks(&stderr, &["maybe"]);
+    assert!(!fx.path("stacks/infra").exists());
+    fx.holo()
+        .args(["stack", "ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("infra").not());
+
     fx.holo()
         .args([
             "docker", "new", "web", "--image", "nginx", "--set", "s3cret",
@@ -1290,9 +1310,9 @@ fn services_that_holo_cannot_configure_stay_as_they_are() {
     fx.publish("v1.4.0", "notes", NOTES, NOTES_TOML);
     fx.ok(&["docker", "new", "media/notes", "--template", "notes"]);
     fx.ok(&["docker", "new", "media/web", "--image", "nginx:1.27"]);
-    fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    fx.ok(&["docker", "new", "autoheal", "--template", "autoheal"]);
     let requests = fx.github.api.paths().len();
-    for id in ["media/web", "infra/caddy"] {
+    for id in ["media/web", "infra/autoheal"] {
         let stderr = fx.fails(&["docker", "configure", id]);
         assert_has(
             &stderr,
@@ -3018,4 +3038,87 @@ fn extends_is_rejected_by_configure_and_update() {
         assert!(stderr.contains("uses `extends`"), "{stderr}");
         assert!(!fx.docker_log().exists());
     }
+}
+
+fn assert_caddy_http3(compose: &str, enabled: bool) {
+    let expected = format!(r#"# holo-answers: {{"http3":{enabled}}}"#);
+    assert_eq!(compose.lines().nth(2), Some(expected.as_str()));
+    assert_eq!(compose.contains("protocol: \"udp\""), enabled);
+    assert_eq!(
+        compose.contains("holo.caddy.servers.protocols: \"h1 h2\""),
+        !enabled
+    );
+}
+
+#[test]
+fn configure_toggles_http3_on_built_in_caddy_without_network_or_docker() {
+    let fx = Fixture::new();
+    fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    assert_caddy_http3(&fx.compose("infra/caddy"), false);
+
+    let stderr = fx.ok(&["docker", "configure", "infra/caddy", "--set", "http3=true"]);
+    assert_has(&stderr, &["holo docker up infra"]);
+    let enabled = fx.compose("infra/caddy");
+    assert_caddy_http3(&enabled, true);
+
+    // Same answers leave the file unchanged.
+    let stderr = fx.ok(&["docker", "configure", "infra/caddy", "--set", "http3=true"]);
+    assert_has(&stderr, &["nothing changed"]);
+    assert_eq!(fx.compose("infra/caddy"), enabled);
+
+    // Toggle back to false without any network request or Docker invocation.
+    fx.ok(&["docker", "configure", "infra/caddy", "--set", "http3=false"]);
+    assert_caddy_http3(&fx.compose("infra/caddy"), false);
+    assert_eq!(fx.github.api.paths(), [] as [String; 0]);
+    assert!(!fx.docker_log().exists());
+}
+
+#[test]
+fn configure_built_in_caddy_respects_hand_edits_damaged_answers_and_newer_versions() {
+    let fx = Fixture::new();
+    fx.ok(&["docker", "new", "caddy", "--template", "caddy"]);
+    let path = fx.path("stacks/infra/caddy/compose.yml");
+    let original = fs::read_to_string(&path).unwrap();
+
+    // Hand edit is refused without --force and replaced with --force.
+    let edited = format!("{original}# hand edit\n");
+    fs::write(&path, &edited).unwrap();
+    let stderr = fx.fails(&["docker", "configure", "infra/caddy", "--set", "http3=true"]);
+    assert_has(&stderr, &["compose.local.yml", "--force"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+
+    fx.ok(&[
+        "docker",
+        "configure",
+        "infra/caddy",
+        "--force",
+        "--set",
+        "http3=true",
+    ]);
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("protocol: \"udp\"")
+    );
+
+    // Damaged line 3 with --force warns and starts from defaults (http3=false).
+    let damaged = original.replacen(
+        r#"# holo-answers: {"http3":false}"#,
+        "# holo-answers: broken",
+        1,
+    );
+    fs::write(&path, &damaged).unwrap();
+    let stderr = fx.ok(&["docker", "configure", "infra/caddy", "--force"]);
+    assert_has(&stderr, &["cannot read the old answers"]);
+    assert_eq!(
+        fs::read_to_string(&path).unwrap().lines().nth(2),
+        Some(r#"# holo-answers: {"http3":false}"#)
+    );
+
+    // A file written by a newer holo version is refused.
+    let newer = original.replacen("version=8", "version=99", 1);
+    fs::write(&path, &newer).unwrap();
+    let stderr = fx.fails(&["docker", "configure", "infra/caddy", "--force"]);
+    assert_has(&stderr, &["version 99", "newer"]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), newer);
 }

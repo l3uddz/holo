@@ -9,7 +9,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, IsTerminal as _};
+use std::os::fd::AsFd as _;
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, anyhow, bail, ensure};
@@ -21,7 +22,7 @@ use holo_docker_core::registry;
 use holo_docker_core::stack::{OLD_GROUPS, SERVICE_FILE, Stack, is_dns_label};
 
 use crate::managed;
-use crate::questions::{Answers, Metadata, Questions};
+use crate::questions::{Answer, Answers, Metadata, Prompts, Questions};
 use crate::render;
 
 /// A built-in template, chosen with `--template`.
@@ -146,6 +147,54 @@ impl Template {
     pub fn render(self, name: &str) -> Result<String> {
         let answers = self.default_answers(name)?;
         self.render_with_answers(name, &answers)
+    }
+
+    /// Collects answers to this built-in template's questions from `--set` and
+    /// interactive terminal prompts (or defaults without a terminal).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the template has no questions and `set` is non-empty,
+    /// if a `--set` argument is invalid, or if terminal prompting fails.
+    pub fn ask_answers(self, name: &str, set: &[String]) -> Result<BuiltInAnswers> {
+        let questions = self.questions()?;
+        if questions.is_empty() {
+            ensure!(
+                set.is_empty(),
+                "the built-in template {} has no questions, so it takes no --set",
+                self.name()
+            );
+            return Ok(BuiltInAnswers::default());
+        }
+        let stdin = io::stdin();
+        let terminal = stdin.is_terminal() && io::stderr().is_terminal();
+        let mut locked = stdin.lock();
+        let mut stderr = io::stderr();
+        let responses = questions.ask(
+            name,
+            set,
+            &BTreeMap::new(),
+            |_| false,
+            &mut Prompts {
+                terminal,
+                echo_fd: terminal.then(|| stdin.as_fd()),
+                input: &mut locked,
+                output: &mut stderr,
+            },
+        )?;
+        Ok(BuiltInAnswers(responses.answers))
+    }
+}
+
+/// Validated answers collected for a built-in template.
+#[derive(Clone, Default)]
+pub struct BuiltInAnswers(Answers);
+
+impl BuiltInAnswers {
+    /// Returns the boolean answer for `name`, or `false` if absent.
+    #[must_use]
+    pub fn flag(&self, name: &str) -> bool {
+        matches!(self.0.get(name), Some(Answer::Bool(true)))
     }
 }
 
@@ -307,6 +356,24 @@ pub fn create(stack: &Stack, name: &str, source: Source<'_>) -> Result<PathBuf> 
         Source::Image { image, ingress } => render(name, image, ingress),
         Source::Template(template) => managed::managed(template, name)?,
     };
+    write(stack, name, &contents)
+}
+
+/// Creates `<name>/compose.yml` in `stack` from a built-in `template` using
+/// collected `answers`, returning its path.
+///
+/// # Errors
+///
+/// Returns an error if the service name is invalid, rendering fails, the
+/// directory already exists, or writing the file fails.
+pub fn create_with_answers(
+    stack: &Stack,
+    name: &str,
+    template: Template,
+    answers: &BuiltInAnswers,
+) -> Result<PathBuf> {
+    check_name(name, Some(template))?;
+    let contents = managed::managed_with_answers(template, name, &answers.0)?;
     write(stack, name, &contents)
 }
 

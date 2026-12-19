@@ -5259,13 +5259,13 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .success()
         // The numbered next steps are details of the line before them.
         .stderr(predicate::str::contains(
-            "\n· next steps for caddy:\n    1. allow TCP 80",
+            "\n· next steps for caddy:\n    1. allow TCP 80 and TCP 443 to this host",
         ))
+        .stderr(predicate::str::contains("UDP 443").not())
         .stderr(predicate::str::contains("\n    4. run `holo docker up infra`\n"))
         .stderr(predicate::str::contains(
             "holo docker new <stack>/<name> --image <image> --direct <port>",
         ))
-        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
         .stderr(predicate::str::contains(
             "install -d -o <uid> -g <gid> <data_dir>/caddy",
         ))
@@ -5288,6 +5288,35 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .assert()
         .success()
         .stdout(predicate::str::contains("enabled   caddy"));
+}
+
+#[test]
+fn docker_new_caddy_with_http3_true_publishes_udp_and_logs_tuning() {
+    let fx = Fixture::new();
+    holo_at_home(&fx)
+        .args([
+            "docker",
+            "new",
+            "caddy",
+            "--template",
+            "caddy",
+            "--set",
+            "http3=true",
+        ])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("TCP 80, TCP 443 and UDP 443"))
+        .stderr(predicate::str::contains("net.core.rmem_max"))
+        .stderr(predicate::str::contains("net.core.wmem_max"));
+    let compose = fx.read("home/holo/infra/caddy/compose.yml");
+    assert_eq!(
+        compose.lines().nth(2),
+        Some(r#"# holo-answers: {"http3":true}"#)
+    );
+    assert!(compose.contains("protocol: \"udp\""));
+    assert!(!compose.contains("holo.caddy.servers.protocols"));
+    assert!(compose.contains("net.core.rmem_max"));
+    assert!(compose.contains("net.core.wmem_max"));
 }
 
 #[test]
