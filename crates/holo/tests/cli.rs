@@ -1785,6 +1785,27 @@ fn docker_up_failure_skips_the_git_offer() {
         .stderr(predicate::str::contains("changed files").not());
 }
 
+#[test]
+fn docker_up_skips_the_git_offer_during_a_merge_in_progress() {
+    let fx = Fixture::new();
+    if !init_stack_git(&fx) {
+        return;
+    }
+    fx.write("stack/redis/compose.yml", "services: {}\n# resolved\n");
+    fx.write(
+        "stack/.git/MERGE_HEAD",
+        "0000000000000000000000000000000000000000\n",
+    );
+
+    fx.holo()
+        .envs(GIT_TEST_ENV)
+        .args(["docker", "up"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("a merge is in progress"))
+        .stderr(predicate::str::contains("git -C").not());
+}
+
 /// The folder listing of the project `stack`, as holo runs it.
 const PROJECT_PS: &str = "ps -a --no-trunc --filter label=com.docker.compose.project=stack \
      --format {{.ID}} {{.Label \"com.docker.compose.project.working_dir\"}}\n";
@@ -6772,21 +6793,26 @@ fn override_removes_a_file_left_empty() {
 
 #[test]
 fn override_puts_back_a_deleted_file_when_the_check_fails() {
+    use std::os::unix::fs::MetadataExt as _;
+
     let fx = override_fixture();
     let local = "services:\n  redis:\n    labels:\n      a: \"1\"\n";
     fx.write(REDIS_LOCAL, local);
     let path = fx.path(REDIS_LOCAL);
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let ino_before = fs::metadata(&path).unwrap().ino();
     fail_quiet(&fx, "1\n");
     fx.holo()
         .args(["docker", "override", "redis", "--unset-label", "a"])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("nothing was left in it"))
+        .stderr(predicate::str::contains("removed label").not())
+        .stderr(predicate::str::contains("nothing was left in it").not())
         .stderr(predicate::str::contains(
             "the change makes the stack's configuration invalid",
         ));
     assert_eq!(fx.read(REDIS_LOCAL), local);
+    assert_ne!(fs::metadata(&path).unwrap().ino(), ino_before);
     assert_eq!(
         fs::metadata(&path).unwrap().permissions().mode() & 0o7777,
         0o600
@@ -7171,6 +7197,7 @@ fn override_says_when_the_stack_fails_without_the_change_too() {
         .args(["docker", "override", "redis", "--label", "a=1"])
         .assert()
         .failure()
+        .stderr(predicate::str::contains("set label").not())
         .stderr(predicate::str::contains("also without the change"))
         .stderr(predicate::str::contains(
             "run `holo docker config stack` to see why",

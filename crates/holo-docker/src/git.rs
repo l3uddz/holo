@@ -110,6 +110,10 @@ impl Repository<'_> {
         if changes.is_empty() {
             return Ok(());
         }
+        if let Some(reason) = self.skip_state() {
+            note!("skipping the git offer in {}: {reason}", self.top.display());
+            return Ok(());
+        }
         let Some(ask) = ask else {
             self.print_commands(changes.len());
             return Ok(());
@@ -174,6 +178,32 @@ impl Repository<'_> {
         Ok(())
     }
 
+    fn skip_state(&self) -> Option<&'static str> {
+        if let Ok(raw) = read_git(&self.top, &["rev-parse", "--git-dir"]) {
+            let dir = Path::new(OsStr::from_bytes(without_newline(&raw)));
+            let git_dir = if dir.is_absolute() {
+                dir.to_path_buf()
+            } else {
+                self.top.join(dir)
+            };
+            for (marker, reason) in [
+                ("MERGE_HEAD", "a merge is in progress"),
+                ("CHERRY_PICK_HEAD", "a cherry-pick is in progress"),
+                ("REVERT_HEAD", "a revert is in progress"),
+                ("rebase-merge", "a rebase is in progress"),
+                ("rebase-apply", "a rebase is in progress"),
+            ] {
+                if git_dir.join(marker).symlink_metadata().is_ok() {
+                    return Some(reason);
+                }
+            }
+        }
+        if read_git(&self.top, &["symbolic-ref", "-q", "HEAD"]).is_err() {
+            return Some("HEAD is detached");
+        }
+        None
+    }
+
     fn offer_push(&self, ask: &mut impl FnMut(&str) -> bool) -> Result<()> {
         let Ok(label) = read_git(
             &self.top,
@@ -183,16 +213,30 @@ impl Repository<'_> {
         };
         let upstream = OsStr::from_bytes(without_newline(&label));
         let branch = read_git(&self.top, &["symbolic-ref", "HEAD"])?;
-        let target = read_git(
+        let short = without_newline(&branch)
+            .strip_prefix(b"refs/heads/")
+            .context("HEAD is not a local branch")?;
+        let remote = read_git(
             &self.top,
             &[
-                OsStr::new("for-each-ref"),
-                OsStr::new("--format=%(upstream:remotename)%00%(upstream:remoteref)"),
-                OsStr::from_bytes(without_newline(&branch)),
+                OsStr::new("config"),
+                OsStr::new("--get"),
+                &branch_config_key(short, b"remote"),
             ],
         )?;
-        let (remote, reference) = push_target(&target)?;
-        if ask(&format!("Push to {}? [y/N]", upstream.to_string_lossy())) {
+        let merge = read_git(
+            &self.top,
+            &[
+                OsStr::new("config"),
+                OsStr::new("--get"),
+                &branch_config_key(short, b"merge"),
+            ],
+        )?;
+        let (remote, reference) = push_target(&remote, &merge)?;
+        if ask(&format!(
+            "Push to {}? [y/N]",
+            upstream.to_string_lossy().escape_debug()
+        )) {
             step!("pushing stack changes");
             run_git(
                 git(&self.top)
@@ -207,16 +251,20 @@ impl Repository<'_> {
     }
 }
 
-fn push_target(output: &[u8]) -> Result<(&OsStr, OsString)> {
-    let mut fields = without_newline(output).split(|byte| *byte == 0);
-    let remote = fields
-        .next()
-        .filter(|field| !field.is_empty())
-        .context("missing upstream remote")?;
-    let target = fields
-        .next()
-        .filter(|field| field.starts_with(b"refs/"))
-        .context("missing upstream ref")?;
+fn branch_config_key(short: &[u8], field: &[u8]) -> OsString {
+    let mut key = Vec::with_capacity(b"branch.".len() + short.len() + 1 + field.len());
+    key.extend_from_slice(b"branch.");
+    key.extend_from_slice(short);
+    key.push(b'.');
+    key.extend_from_slice(field);
+    OsStr::from_bytes(&key).to_owned()
+}
+
+fn push_target<'a>(remote: &'a [u8], merge: &[u8]) -> Result<(&'a OsStr, OsString)> {
+    let remote = without_newline(remote);
+    ensure!(!remote.is_empty(), "missing upstream remote");
+    let target = without_newline(merge);
+    ensure!(target.starts_with(b"refs/"), "missing upstream ref");
     let mut reference = OsString::from("HEAD:");
     reference.push(OsStr::from_bytes(target));
     Ok((OsStr::from_bytes(remote), reference))
@@ -697,5 +745,45 @@ mod tests {
             read_git(bare.path(), &["rev-parse", "refs/heads/deployed"]).unwrap(),
             repo.head().as_bytes()
         );
+    }
+
+    #[test]
+    fn push_resolves_upstream_literally_for_branch_with_special_characters() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.run(&["checkout", "-qb", "feat/{1,2}.v1"]);
+        let bare = repo.upstream();
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+
+        let questions = repo.offer(&["y", "y"]);
+        assert_eq!(questions[1], "Push to origin/deployed? [y/N]");
+        assert_eq!(
+            read_git(bare.path(), &["rev-parse", "refs/heads/deployed"]).unwrap(),
+            repo.head().as_bytes()
+        );
+    }
+
+    #[test]
+    fn skips_offer_during_detached_head_and_in_progress_git_operations() {
+        let Some(repo) = TestRepo::new() else { return };
+        repo.write("media/compose.yml", "services: {}\n# hand edit\n");
+        let head = repo.head();
+
+        for marker in [
+            "MERGE_HEAD",
+            "CHERRY_PICK_HEAD",
+            "REVERT_HEAD",
+            "rebase-merge",
+            "rebase-apply",
+        ] {
+            let marker_path = repo.path().join(".git").join(marker);
+            fs::write(&marker_path, head.as_bytes()).unwrap();
+            assert_eq!(repo.offer(&[]), Vec::<String>::new(), "{marker}");
+            assert_eq!(repo.head(), head, "{marker}");
+            fs::remove_file(&marker_path).unwrap();
+        }
+
+        repo.run(&["checkout", "-q", "--detach", "HEAD"]);
+        assert_eq!(repo.offer(&[]), Vec::<String>::new());
+        assert_eq!(repo.head(), head);
     }
 }

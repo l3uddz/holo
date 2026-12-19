@@ -375,8 +375,9 @@ tracks.
 
 holo makes no offer when the repository has unmerged files, such as after
 a `git stash pop` with a conflict, because adding them would mark the
-conflict as resolved. Resolve them first. holo also makes no offer with
-`-q`, which shows only warnings and errors. holo always uses the
+conflict as resolved. Resolve them first. holo also skips the offer during
+a merge, cherry-pick, revert, rebase, or detached HEAD. holo also makes no
+offer with `-q`, which shows only warnings and errors. holo always uses the
 repository that holds the stack folder, even when `GIT_DIR` is set.
 
 If standard input or standard error is not connected to a terminal, holo

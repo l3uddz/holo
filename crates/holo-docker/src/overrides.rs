@@ -230,14 +230,22 @@ impl Override<'_> {
         }
     }
 
-    fn validated_with(&self, lock: &StackLock) -> Result<()> {
+    fn validate_only(&self, lock: &StackLock) -> Result<()> {
         self.warn_if_disabled();
-        Deployment::new(self.stack_name, self.stack, self.config).config_with_lock(lock)?;
+        Deployment::new(self.stack_name, self.stack, self.config).config_with_lock(lock)
+    }
+
+    fn note_apply(&self) {
         note!(
             "run `holo docker up {}` to apply the override of {}",
             self.stack_name,
             self.id
         );
+    }
+
+    fn validated_with(&self, lock: &StackLock) -> Result<()> {
+        self.validate_only(lock)?;
+        self.note_apply();
         Ok(())
     }
 
@@ -271,14 +279,19 @@ impl Override<'_> {
                 self.editor_hint()
             )
         })?;
-        self.log(edits, &applied);
         if new == text {
+            self.log(edits, &applied);
             note!("no change to {}", self.path().display());
             return Ok(());
         }
         let lock = StackLock::take(self.config, self.stack_name)?;
         let written = self.publish(&dir, old.as_ref(), &new)?;
-        let Err(err) = self.validated_with(&lock) else {
+        let Err(err) = self.validate_only(&lock) else {
+            self.log(edits, &applied);
+            if written.is_none() {
+                done!("removed {}: nothing was left in it", self.path().display());
+            }
+            self.note_apply();
             return Ok(());
         };
         let restored = self.restore(&dir, old.as_ref(), written.as_ref());
@@ -328,7 +341,6 @@ impl Override<'_> {
         let published = match old {
             Some(old) if new.trim().is_empty() => {
                 dir.remove(LOCAL_FILE, old)?;
-                done!("removed {}: nothing was left in it", self.path().display());
                 return Ok(None);
             }
             Some(old) => dir.replace(LOCAL_FILE, old, new.as_bytes())?,
