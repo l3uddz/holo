@@ -32,6 +32,9 @@ pub(crate) fn local_plan<'a>(
     keep: usize,
     remote: Option<&RemotePlan<'_>>,
 ) -> LocalPlan<'a> {
+    if keep == 0 {
+        return local_plan_zero(local, host, remote);
+    }
     let oldest = oldest_healthy(
         local
             .iter()
@@ -59,12 +62,94 @@ pub(crate) fn local_plan<'a>(
     plan
 }
 
+struct ZeroCutoffs<'a> {
+    confirmed_oldest: Option<&'a str>,
+    newest_healthy: Option<&'a str>,
+    checks_ok: bool,
+}
+
+fn local_plan_zero<'a>(
+    local: &'a [LocalRun],
+    host: &str,
+    remote: Option<&RemotePlan<'_>>,
+) -> LocalPlan<'a> {
+    let mut plan = LocalPlan::default();
+    let cutoffs = remote.map(|remote| ZeroCutoffs {
+        confirmed_oldest: remote.confirmed_oldest(),
+        newest_healthy: remote.newest_healthy_uploaded(),
+        checks_ok: remote.failed_checks.is_empty(),
+    });
+    for run in local {
+        let Some(time) = run.time() else { continue };
+        if let Some(other) = run.host.as_deref().filter(|&name| name != host) {
+            plan.other_hosts.push((&run.name, other));
+            continue;
+        }
+        if let (Some(remote), Some(cutoffs)) = (remote, cutoffs.as_ref()) {
+            classify_zero_local(run, host, time, remote, cutoffs, &mut plan);
+        }
+    }
+    plan
+}
+
+fn zero_deletes_finished(
+    name: &str,
+    time: &str,
+    remote: &RemotePlan<'_>,
+    cutoffs: &ZeroCutoffs<'_>,
+) -> bool {
+    remote.uploaded.contains_key(name)
+        || (cutoffs.checks_ok && cutoffs.confirmed_oldest.is_some_and(|cutoff| time < cutoff))
+}
+
+fn classify_zero_local<'a>(
+    run: &'a LocalRun,
+    host: &str,
+    time: &str,
+    remote: &RemotePlan<'_>,
+    cutoffs: &ZeroCutoffs<'_>,
+    plan: &mut LocalPlan<'a>,
+) {
+    if run.finished() && run.host.as_deref() == Some(host) {
+        if zero_deletes_finished(&run.name, time, remote, cutoffs) {
+            plan.delete.push(&run.name);
+        } else if remote.protects(time) {
+            plan.kept_not_uploaded += 1;
+        }
+    } else if cutoffs.checks_ok && cutoffs.newest_healthy.is_some_and(|newest| time < newest) {
+        plan.delete.push(&run.name);
+    }
+}
+
+pub(crate) fn preview_zero_plan<'a>(
+    local: &'a [LocalRun],
+    host: &str,
+    planned_time: &str,
+    planned_healthy: bool,
+) -> LocalPlan<'a> {
+    let mut plan = LocalPlan::default();
+    for run in local {
+        let Some(time) = run.time() else { continue };
+        if let Some(other) = run.host.as_deref().filter(|&name| name != host) {
+            plan.other_hosts.push((&run.name, other));
+        } else if planned_healthy && preview_zero_deletes(run, host, time, planned_time) {
+            plan.delete.push(&run.name);
+        }
+    }
+    plan
+}
+
+fn preview_zero_deletes(run: &LocalRun, host: &str, time: &str, planned_time: &str) -> bool {
+    (run.finished() && run.host.as_deref() == Some(host)) || time < planned_time
+}
+
 pub(crate) struct RemotePlan<'a> {
     pub uploads: Vec<&'a LocalRun>,
     pub uploaded: BTreeMap<String, bool>,
     /// Runs that failed their check before the upload in this pass.
     pub failed_checks: BTreeSet<String>,
     oldest: Option<String>,
+    keep: usize,
 }
 
 impl<'a> RemotePlan<'a> {
@@ -100,6 +185,7 @@ impl<'a> RemotePlan<'a> {
             uploaded,
             failed_checks: BTreeSet::new(),
             oldest,
+            keep,
         }
     }
 
@@ -115,6 +201,26 @@ impl<'a> RemotePlan<'a> {
         !self.uploaded.contains_key(time) && in_window(time, self.oldest.as_deref())
     }
 
+    fn confirmed_oldest(&self) -> Option<&str> {
+        self.confirmed_oldest_for(self.keep)
+    }
+
+    fn confirmed_oldest_for(&self, keep: usize) -> Option<&str> {
+        oldest_healthy(
+            self.uploaded
+                .iter()
+                .filter_map(|(name, &healthy)| healthy.then_some(name.as_str())),
+            keep,
+        )
+    }
+
+    fn newest_healthy_uploaded(&self) -> Option<&str> {
+        self.uploaded
+            .iter()
+            .filter_map(|(name, &healthy)| healthy.then_some(name.as_str()))
+            .max()
+    }
+
     pub(crate) fn pending_count(&self) -> usize {
         self.uploads
             .iter()
@@ -125,12 +231,7 @@ impl<'a> RemotePlan<'a> {
     pub(crate) fn expiries(&self, keep: usize) -> Vec<&str> {
         // Count only confirmed uploads. A newer run that failed to upload
         // cannot push a healthy remote copy out.
-        let oldest = oldest_healthy(
-            self.uploaded
-                .iter()
-                .filter_map(|(name, &healthy)| healthy.then_some(name.as_str())),
-            keep,
-        );
+        let oldest = self.confirmed_oldest_for(keep);
         self.uploaded
             .keys()
             .map(String::as_str)
@@ -365,5 +466,139 @@ mod tests {
         ]);
         let plan = RemotePlan::new(&[], uploaded, "new", 2);
         assert_eq!(plan.expiries(2), [FIRST, SECOND]);
+    }
+
+    #[test]
+    fn zero_local_retention_without_remote_deletes_nothing_and_notes_other_hosts() {
+        let local = [
+            run("keep-me", true),
+            other_host(FIRST),
+            run(PARTIAL, false),
+            run(SECOND, true),
+        ];
+        let plan = local_plan(&local, "new", 0, None);
+        assert_eq!(plan.delete, [] as [&str; 0]);
+        assert_eq!(plan.other_hosts, [(FIRST, "old")]);
+        assert_eq!(plan.kept_not_uploaded, 0);
+    }
+
+    #[test]
+    fn zero_local_retention_deletes_confirmed_upload_and_preserves_other_hosts() {
+        let local = [run("keep-me", true), other_host(FIRST), run(SECOND, true)];
+        let uploaded = BTreeMap::from([(SECOND.into(), true)]);
+        let remote = RemotePlan::new(&local, uploaded, "new", 1);
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [SECOND]);
+        assert_eq!(plan.other_hosts, [(FIRST, "old")]);
+        assert_eq!(plan.kept_not_uploaded, 0);
+    }
+
+    #[test]
+    fn zero_local_retention_keeps_older_run_when_newer_fails_pre_upload_check() {
+        let local = [run(FIRST, true), run(SECOND, true)];
+        let mut remote = RemotePlan::new(&local, BTreeMap::new(), "new", 1);
+        remote.failed_checks.insert(SECOND.into());
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [] as [&str; 0]);
+        assert_eq!(plan.kept_not_uploaded, 1);
+        assert_eq!(remote.pending_count(), 1);
+    }
+
+    #[test]
+    fn zero_local_retention_keeps_older_run_when_newer_fails_network_upload() {
+        let local = [run(FIRST, true), run(SECOND, true)];
+        let remote = RemotePlan::new(&local, BTreeMap::new(), "new", 1);
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [] as [&str; 0]);
+        assert_eq!(plan.kept_not_uploaded, 1);
+        assert_eq!(remote.pending_count(), 1);
+    }
+
+    #[test]
+    fn zero_local_retention_deletes_expired_run_only_when_confirmed_window_is_full() {
+        let local = [run(FIRST, true), run(SECOND, true)];
+        let mut remote = RemotePlan::new(&local, BTreeMap::new(), "new", 1);
+        complete_uploads(&mut remote);
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [FIRST, SECOND]);
+        assert_eq!(plan.kept_not_uploaded, 0);
+
+        let local = [run(FIRST, true), run(SECOND, true), run(THIRD, true)];
+        let uploaded = BTreeMap::from([(THIRD.into(), true)]);
+        let remote = RemotePlan::new(&local, uploaded, "new", 2);
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [THIRD]);
+        assert_eq!(plan.kept_not_uploaded, 1);
+        assert_eq!(remote.pending_count(), 1);
+    }
+
+    #[test]
+    fn zero_local_retention_with_failed_check_deletes_only_confirmed_uploads() {
+        let local = [run(FIRST, true), run(SECOND, true), run(THIRD, true)];
+        let uploaded = BTreeMap::from([(SECOND.into(), true)]);
+        let mut remote = RemotePlan::new(&local, uploaded, "new", 1);
+        remote.failed_checks.insert(THIRD.into());
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [SECOND]);
+        assert_eq!(plan.kept_not_uploaded, 1);
+    }
+
+    #[test]
+    fn zero_local_retention_deletes_partials_only_before_confirmed_healthy_remote() {
+        let manifestless = LocalRun {
+            host: None,
+            ..run(FIRST, false)
+        };
+        let newer_partial = "20000104T000000Z.partial";
+        let local = [
+            manifestless,
+            run(PARTIAL, false),
+            run(SECOND, true),
+            run(newer_partial, false),
+        ];
+        let uploaded = BTreeMap::from([(SECOND.into(), true)]);
+        let remote = RemotePlan::new(&local, uploaded, "new", 1);
+        let plan = local_plan(&local, "new", 0, Some(&remote));
+        assert_eq!(plan.delete, [FIRST, PARTIAL, SECOND]);
+
+        let mut with_check_fail =
+            RemotePlan::new(&local, BTreeMap::from([(SECOND.into(), true)]), "new", 1);
+        with_check_fail.failed_checks.insert(THIRD.into());
+        assert_eq!(
+            local_plan(&local, "new", 0, Some(&with_check_fail)).delete,
+            [SECOND]
+        );
+
+        let unhealthy_only =
+            RemotePlan::new(&local, BTreeMap::from([(SECOND.into(), false)]), "new", 1);
+        assert_eq!(
+            local_plan(&local, "new", 0, Some(&unhealthy_only)).delete,
+            [SECOND]
+        );
+    }
+
+    #[test]
+    fn preview_zero_plan_lists_new_and_older_runs_only_when_healthy() {
+        let manifestless = LocalRun {
+            host: None,
+            ..run(FIRST, false)
+        };
+        let newer_partial = "20000105T000000Z.partial";
+        let local = [
+            run("keep-me", true),
+            other_host(SECOND),
+            manifestless,
+            run(PARTIAL, false),
+            run(THIRD, true),
+            run(FOURTH, true),
+            run(newer_partial, false),
+        ];
+        let healthy = preview_zero_plan(&local, "new", FOURTH, true);
+        assert_eq!(healthy.delete, [FIRST, PARTIAL, THIRD, FOURTH]);
+        assert_eq!(healthy.other_hosts, [(SECOND, "old")]);
+
+        let unhealthy = preview_zero_plan(&local, "new", FOURTH, false);
+        assert_eq!(unhealthy.delete, [] as [&str; 0]);
+        assert_eq!(unhealthy.other_hosts, [(SECOND, "old")]);
     }
 }

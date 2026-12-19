@@ -130,13 +130,9 @@ pub(crate) fn delete_local_runs(
 }
 
 pub(super) fn preview_retention(config: &Config, base: &Path, manifest: &Manifest) -> Result<()> {
-    let removal_condition = if let Some(remote) = config.get(Key::BackupRemote) {
-        let path = rclone::host_path(remote, &manifest.host)?;
-        note!("would upload the run to {path}");
-        " locally if the remote listing and uploads succeed"
-    } else {
-        ""
-    };
+    let keep = keep_count(config, Key::BackupKeepLocal)?;
+    let remote = config.get(Key::BackupRemote);
+    let removal_condition = preview_removal_condition(remote, &manifest.host, keep)?;
     let mut local = read_local_runs(base)?;
     if !local.iter().any(|run| run.name == manifest.time) {
         local.push(LocalRun {
@@ -145,10 +141,33 @@ pub(super) fn preview_retention(config: &Config, base: &Path, manifest: &Manifes
             healthy: manifest.healthy(),
         });
     }
-    let keep = keep_count(config, Key::BackupKeepLocal)?;
-    let plan = retention::local_plan(&local, &manifest.host, keep, None);
+    let plan = if keep == 0 && remote.is_some() {
+        retention::preview_zero_plan(&local, &manifest.host, &manifest.time, manifest.healthy())
+    } else {
+        retention::local_plan(&local, &manifest.host, keep, None)
+    };
+    for (name, host) in &plan.other_hosts {
+        note!("keeping run {name}: it belongs to the host {host}");
+    }
     for name in plan.delete {
         note!("would remove run {name}{removal_condition}");
     }
     Ok(())
+}
+
+fn preview_removal_condition(
+    remote: Option<&str>,
+    host: &str,
+    keep: usize,
+) -> Result<&'static str> {
+    let Some(remote) = remote else {
+        return Ok("");
+    };
+    let path = rclone::host_path(remote, host)?;
+    note!("would upload the run to {path}");
+    if keep == 0 {
+        Ok(" locally after the remote listing and verified upload succeed")
+    } else {
+        Ok(" locally if the remote listing and uploads succeed")
+    }
 }

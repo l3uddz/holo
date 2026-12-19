@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use anyhow::{Context as _, Result, ensure};
-use holo_config::{BackupLock, Config};
+use holo_config::{BackupLock, Config, Key};
 use holo_log::{detail, note};
 use tracing::warn;
 
@@ -110,6 +110,11 @@ impl Create<'_> {
     }
 
     fn prepare_with_lock(&self, lock: BackupLock) -> Result<Prepared> {
+        ensure!(
+            keep_count(self.config, Key::BackupKeepLocal)? > 0
+                || self.config.get(Key::BackupRemote).is_some(),
+            "backup_keep_local is 0, which requires backup_remote to be set. Set backup_remote, or raise backup_keep_local to at least 1"
+        );
         let host = prepare(self.config, self.args.dry_run)?;
         let base = manifest::backup_dir(self.config)?;
         let plan = Plan::load(
