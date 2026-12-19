@@ -244,6 +244,16 @@ fi
 case "$1" in
   version) echo "28.1.0" ;;
   compose) echo "2.35.1" ;;
+  ps)
+    if [ "${HOLO_DOCTOR_PS_HANG:-}" = 1 ]; then PATH=/usr/bin:/bin exec sleep 30; fi
+    [ -n "${HOLO_DOCTOR_PS_FILE:-}" ] && [ -f "$HOLO_DOCTOR_PS_FILE" ] && PATH=/usr/bin:/bin cat "$HOLO_DOCTOR_PS_FILE"
+    true
+    ;;
+  inspect)
+    if [ "${HOLO_DOCTOR_INSPECT_HANG:-}" = 1 ]; then PATH=/usr/bin:/bin exec sleep 30; fi
+    [ -n "${HOLO_DOCTOR_INSPECT_FILE:-}" ] && [ -f "$HOLO_DOCTOR_INSPECT_FILE" ] && PATH=/usr/bin:/bin cat "$HOLO_DOCTOR_INSPECT_FILE"
+    true
+    ;;
   *) exit 1 ;;
 esac
 "#;
@@ -322,18 +332,21 @@ fn doctor_passes_on_healthy_host_and_never_exposes_secrets() {
         .assert()
         .success()
         .stdout(
-            predicate::str::contains("ok  docker       daemon 28.1.0\n")
-                .and(predicate::str::contains("ok  compose      v2.35.1\n"))
-                .and(predicate::str::contains("ok  config       "))
-                .and(predicate::str::contains("ok  env          "))
-                .and(predicate::str::contains("ok  data_dir     "))
-                .and(predicate::str::contains("ok  btrfs        "))
-                .and(predicate::str::contains("ok  stacks       1 registered\n"))
+            predicate::str::contains("ok    docker       daemon 28.1.0\n")
+                .and(predicate::str::contains("ok    compose      v2.35.1\n"))
+                .and(predicate::str::contains("ok    config       "))
+                .and(predicate::str::contains("ok    env          "))
+                .and(predicate::str::contains("ok    data_dir     "))
+                .and(predicate::str::contains("ok    btrfs        "))
+                .and(predicate::str::contains("skip  btrfs_nocow  "))
                 .and(predicate::str::contains(
-                    "ok  rclone       rclone v1.69.0\n",
+                    "ok    stacks       1 registered\n",
                 ))
                 .and(predicate::str::contains(
-                    "ok  credentials  set: CLOUDFLARE_API_TOKEN, TUNNEL_TOKEN\n",
+                    "ok    rclone       rclone v1.69.0\n",
+                ))
+                .and(predicate::str::contains(
+                    "ok    credentials  set: CLOUDFLARE_API_TOKEN, TUNNEL_TOKEN\n",
                 ))
                 .and(predicate::str::contains("cf-super-secret-value").not())
                 .and(predicate::str::contains("tunnel-super-secret-value").not()),
@@ -455,7 +468,7 @@ fn system_doctor_outputs_valid_json_with_exit_codes() {
     let ok_json: serde_json::Value = serde_json::from_str(&ok_text).unwrap();
     assert_eq!(
         (&ok_json["ok"], ok_json["checks"].as_array().unwrap().len()),
-        (&serde_json::json!(true), 9)
+        (&serde_json::json!(true), 10)
     );
 
     let mut fail_cmd = doctor_cmd(&host, &broken);
@@ -953,4 +966,99 @@ fn system_btrfs_nocow_cleans_stage_on_copy_failure_and_retains_old_on_partial_fa
     );
     assert!(fx.docker_log().contains("start aa11"));
     assert_eq!(entries_containing(&fx.path("data"), ".nocow-old-").len(), 1);
+}
+
+#[test]
+fn doctor_btrfs_nocow_reports_ok_warn_skip_and_timeout_fail() {
+    use std::io::Write as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let host = Host::new();
+    let opt = host.path("opt");
+    let healthy = doctor_bin("healthy");
+    let broken = doctor_bin("broken");
+    let apps = host.path("stacks/apps");
+    fs::create_dir_all(apps.join("plex")).unwrap();
+    fs::write(apps.join("plex/compose.yml"), "services: {}\n").unwrap();
+    for args in [
+        vec!["config", "set", "uid", "1000"],
+        vec!["config", "set", "gid", "1000"],
+        vec!["config", "set", "data_dir", opt.to_str().unwrap()],
+        vec!["stack", "add", apps.to_str().unwrap()],
+    ] {
+        host.sandbox.holo(&[]).args(args).assert().success();
+    }
+
+    // Unreachable Docker daemon skips btrfs_nocow.
+    doctor_cmd(&host, &broken)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "skip  btrfs_nocow  docker daemon not reachable",
+        ));
+
+    // Setup managed container with a btrfs target and a tmpfs-shadowed target.
+    let bind = opt.join("plex/config");
+    let db = bind.join("Databases");
+    let db_file = db.join("library.db");
+    fs::create_dir_all(&db).unwrap();
+    fs::write(&db_file, "sqlite").unwrap();
+    let ps_file = host.path("ps.txt");
+    let inspect_file = host.path("inspect.txt");
+    let state = host.path("btrfs-state");
+    fs::write(&ps_file, "aa11\n").unwrap();
+    fs::write(
+        &inspect_file,
+        format!(
+            r#""/plex" [{{"Type":"bind","Source":"{}","Destination":"/config","RW":true}}] {{"/config/tmp":"rw,size=64m"}} "/config/Databases\n/config/tmp/work""#,
+            bind.display()
+        ),
+    )
+    .unwrap();
+    fs::write(&state, format!("root {}\n", opt.display())).unwrap();
+
+    // Non-+C file + leftover .nocow-old-* -> warn, exit 0.
+    fs::create_dir_all(opt.join(".plex.nocow-old-20261201T000000Z")).unwrap();
+    doctor_cmd(&host, &healthy)
+        .env("HOLO_DOCTOR_PS_FILE", &ps_file)
+        .env("HOLO_DOCTOR_INSPECT_FILE", &inspect_file)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .assert()
+        .success()
+        .stdout(
+            predicate::str::contains("warn  btrfs_nocow  ")
+                .and(predicate::str::contains("1 non-+C file(s)"))
+                .and(predicate::str::contains(".nocow-old-*"))
+                .and(predicate::str::contains("holo system btrfs nocow")),
+        );
+
+    // Mark dir & file +C and remove leftover -> ok!
+    fs::remove_dir_all(opt.join(".plex.nocow-old-20261201T000000Z")).unwrap();
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&state).unwrap();
+        for path in [&db, &db_file] {
+            let meta = fs::symlink_metadata(path).unwrap();
+            writeln!(f, "nocow {}:{}", meta.dev(), meta.ino()).unwrap();
+        }
+    }
+    doctor_cmd(&host, &healthy)
+        .env("HOLO_DOCTOR_PS_FILE", &ps_file)
+        .env("HOLO_DOCTOR_INSPECT_FILE", &inspect_file)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(
+            "ok    btrfs_nocow  1 target clean (+C)",
+        ));
+
+    // Probe timeout on inspect -> fail, exit 1.
+    doctor_cmd(&host, &healthy)
+        .env("HOLO_DOCTOR_PS_FILE", &ps_file)
+        .env("HOLO_DOCTOR_INSPECT_HANG", "1")
+        .env("HOLO_TEST_PROBE_TIMEOUT_MS", "100")
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "fail  btrfs_nocow  timed out inspecting managed containers",
+        ));
 }

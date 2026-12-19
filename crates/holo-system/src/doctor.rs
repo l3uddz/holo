@@ -33,7 +33,7 @@ const CREDENTIAL_NAMES: [&str; 7] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Ok,
     Warn,
     Fail,
@@ -52,14 +52,14 @@ impl Status {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-struct Check {
-    status: Status,
-    name: &'static str,
-    detail: String,
+pub(crate) struct Check {
+    pub(crate) status: Status,
+    pub(crate) name: &'static str,
+    pub(crate) detail: String,
 }
 
 impl Check {
-    fn new(status: Status, name: &'static str, detail: impl Into<String>) -> Self {
+    pub(crate) fn new(status: Status, name: &'static str, detail: impl Into<String>) -> Self {
         Self {
             status,
             name,
@@ -84,6 +84,7 @@ struct CheckJson<'a> {
 /// Runs every host diagnostic check and writes aligned rows or JSON to `out`.
 pub(crate) fn run(config: &Config, out: &mut impl Write, json: bool) -> Result<ExitCode> {
     let (docker, docker_present) = check_docker();
+    let docker_reachable = docker.status == Status::Ok;
     let checks = [
         docker,
         check_compose(docker_present),
@@ -91,6 +92,7 @@ pub(crate) fn run(config: &Config, out: &mut impl Write, json: bool) -> Result<E
         check_env(config),
         check_data_dir(config),
         check_btrfs(config),
+        crate::doctor_nocow::check(config, docker_reachable),
         check_stacks(config),
         check_rclone(config),
         check_credentials(|name| has_credential(config, name)),
@@ -413,7 +415,7 @@ fn check_credentials(present: impl Fn(&str) -> bool) -> Check {
     )
 }
 
-enum Probe {
+pub(crate) enum Probe {
     Ok(String),
     Failed,
     TimedOut,
@@ -434,7 +436,7 @@ fn probe_timeout() -> Duration {
 
 /// Runs a diagnostic command without forwarding stored `holo env` secrets and
 /// discards stderr so host diagnostics cannot leak sensitive context text.
-fn run_probe(program: &str, args: &[&str]) -> Probe {
+pub(crate) fn run_probe(program: &str, args: &[&str]) -> Probe {
     run_probe_with_timeout(program, args, probe_timeout())
 }
 

@@ -3,6 +3,7 @@
 mod btrfs;
 mod btrfs_nocow;
 mod doctor;
+mod doctor_nocow;
 
 use std::process::ExitCode;
 
