@@ -103,7 +103,7 @@ impl FileLock {
 ///
 /// Fails when parent directories cannot be created or `path` cannot be opened
 /// as a regular, non-symlink file.
-pub fn open_lock(path: &Path) -> Result<File> {
+fn open_lock(path: &Path) -> Result<File> {
     const ATTEMPTS: u32 = 8;
     if let Some(dir) = parent(path) {
         fs::create_dir_all(dir).with_context(|| format!("failed to create {}", dir.display()))?;
@@ -211,7 +211,7 @@ fn open_lock_error(path: &Path, err: Errno) -> anyhow::Error {
 /// # Errors
 ///
 /// Fails when the OS returns a locking error other than `WouldBlock`.
-pub fn try_lock(file: &File, path: &Path) -> Result<bool> {
+fn try_lock(file: &File, path: &Path) -> Result<bool> {
     match file.try_lock() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
@@ -229,7 +229,7 @@ pub fn try_lock(file: &File, path: &Path) -> Result<bool> {
 /// # Errors
 ///
 /// Fails when the OS returns a locking error other than `WouldBlock`.
-pub fn try_lock_shared(file: &File, path: &Path) -> Result<bool> {
+fn try_lock_shared(file: &File, path: &Path) -> Result<bool> {
     match file.try_lock_shared() {
         Ok(()) => Ok(true),
         Err(TryLockError::WouldBlock) => Ok(false),
@@ -245,7 +245,7 @@ pub fn try_lock_shared(file: &File, path: &Path) -> Result<bool> {
 /// # Errors
 ///
 /// Fails when locking `file` fails.
-pub fn lock_waiting(file: &File, path: &Path, on_wait: impl FnOnce()) -> Result<()> {
+fn lock_waiting(file: &File, path: &Path, on_wait: impl FnOnce()) -> Result<()> {
     if try_lock(file, path)? {
         return Ok(());
     }
@@ -268,14 +268,11 @@ mod tests {
     fn nonblocking_lock_reports_contention_and_mode_0600() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("locks/test.lock");
-        let first = open_lock(&path).unwrap();
-        assert!(try_lock(&first, &path).unwrap());
-
-        let second = open_lock(&path).unwrap();
-        assert!(!try_lock(&second, &path).unwrap());
+        let first = FileLock::try_exclusive(&path).unwrap().unwrap();
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
 
         drop(first);
-        assert!(try_lock(&second, &path).unwrap());
+        let _second = FileLock::try_exclusive(&path).unwrap().unwrap();
 
         let meta = fs::symlink_metadata(&path).unwrap();
         assert!(meta.file_type().is_file());
@@ -290,7 +287,7 @@ mod tests {
         fs::write(&target, "").unwrap();
         symlink(&target, &link).unwrap();
 
-        let err = open_lock(&link).unwrap_err();
+        let err = FileLock::try_exclusive(&link).unwrap_err();
         assert!(err.to_string().contains("not a link"), "{err}");
     }
 
@@ -307,7 +304,7 @@ mod tests {
         )
         .unwrap();
 
-        let err = open_lock(&fifo).unwrap_err();
+        let err = FileLock::try_exclusive(&fifo).unwrap_err();
         assert!(err.to_string().contains("regular file"), "{err}");
     }
 
@@ -315,16 +312,14 @@ mod tests {
     fn waiting_lock_invokes_callback_and_unblocks_on_release() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("wait.lock");
-        let first = open_lock(&path).unwrap();
-        assert!(try_lock(&first, &path).unwrap());
+        let first = FileLock::try_exclusive(&path).unwrap().unwrap();
 
         let (wait_tx, wait_rx) = mpsc::channel();
         let (done_tx, done_rx) = mpsc::channel();
         let worker = {
             let path = path.clone();
             thread::spawn(move || {
-                let file = open_lock(&path).unwrap();
-                lock_waiting(&file, &path, || {
+                let _lock = FileLock::lock_waiting(&path, || {
                     wait_tx.send(()).unwrap();
                 })
                 .unwrap();
@@ -342,36 +337,16 @@ mod tests {
     fn shared_locks_allow_multiple_readers_and_block_exclusive() {
         let tmp = TempDir::new().unwrap();
         let path = tmp.path().join("locks/shared.lock");
-        let first = open_lock(&path).unwrap();
-        let second = open_lock(&path).unwrap();
-        let writer = open_lock(&path).unwrap();
-
-        assert!(try_lock_shared(&first, &path).unwrap());
-        assert!(try_lock_shared(&second, &path).unwrap());
-        assert!(!try_lock(&writer, &path).unwrap());
-
-        drop(first);
-        assert!(!try_lock(&writer, &path).unwrap());
-
-        drop(second);
-        assert!(try_lock(&writer, &path).unwrap());
-
-        let reader = open_lock(&path).unwrap();
-        assert!(!try_lock_shared(&reader, &path).unwrap());
-        drop(writer);
-        assert!(try_lock_shared(&reader, &path).unwrap());
-    }
-
-    #[test]
-    fn file_lock_unlocks_on_drop_and_supports_shared_and_exclusive() {
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("locks/raii.lock");
         let first = FileLock::try_shared(&path).unwrap().unwrap();
         let second = FileLock::try_shared(&path).unwrap().unwrap();
         assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+
         drop(first);
+        assert!(FileLock::try_exclusive(&path).unwrap().is_none());
+
         drop(second);
         let writer = FileLock::try_exclusive(&path).unwrap().unwrap();
+
         assert!(FileLock::try_shared(&path).unwrap().is_none());
         drop(writer);
         assert!(FileLock::try_shared(&path).unwrap().is_some());

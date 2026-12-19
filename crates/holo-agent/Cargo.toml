@@ -23,5 +23,6 @@ holo-sys.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+holo-sys = { workspace = true, features = ["test-hooks"] }
 sha2.workspace = true
 tempfile.workspace = true

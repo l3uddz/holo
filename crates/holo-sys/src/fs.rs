@@ -19,6 +19,7 @@ use anyhow::{Context as _, Result, bail};
 static TEMP_COUNTER: AtomicU32 = AtomicU32::new(0);
 
 /// Returns the next counter value used for sibling temporary file names.
+#[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)]
 #[must_use]
 pub fn next_temp_counter() -> u32 {

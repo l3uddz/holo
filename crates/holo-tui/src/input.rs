@@ -1,6 +1,6 @@
 //! Keyboard and mouse event routing for panes, filters, menus, and dialogs.
 
-use ratatui::crossterm::event::{
+use crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Position;

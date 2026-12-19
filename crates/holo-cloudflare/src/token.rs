@@ -9,7 +9,7 @@ use holo_http::Secret;
 pub const TOKEN_VAR: &str = "CLOUDFLARE_API_TOKEN";
 
 /// The permissions holo needs for the DNS records of direct routes.
-pub const PERMISSIONS: [&str; 2] = ["Zone: Zone: Read", "Zone: DNS: Edit"];
+pub(crate) const PERMISSIONS: [&str; 2] = ["Zone: Zone: Read", "Zone: DNS: Edit"];
 
 /// The permissions, formatted for messages.
 #[must_use]

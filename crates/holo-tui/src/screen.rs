@@ -212,6 +212,9 @@ pub(crate) fn fit_cell(text: &str, width: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{
+        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
     use holo_backup::overview::{LocalRun, LocalRunState, RemoteList, RemoteRun, ScheduleStatus};
     use holo_docker::overview::{
         ContainerState, Containers, Directory, Route, ServiceRow, StackOverview, Template,
@@ -219,9 +222,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
-    use ratatui::crossterm::event::{
-        KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-    };
     use ratatui::style::{Color, Modifier};
 
     use crate::app::{Effect, Overlay, PaneFilter};
