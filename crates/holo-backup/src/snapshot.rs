@@ -7,7 +7,7 @@ use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_log::{detail, note};
-use holo_system::mountinfo::Mount;
+use holo_sys::mountinfo::Mount;
 use tracing::{debug, warn};
 
 use crate::manifest::is_timestamp;
@@ -72,7 +72,7 @@ pub(crate) struct Host {
 impl Host {
     pub(crate) fn read(data: &Path) -> Result<Self> {
         let data = crate::manifest::existing_prefix(data)?;
-        let mounts = holo_system::mountinfo::parse(&walk::read_mountinfo()?);
+        let mounts = holo_sys::mountinfo::parse(&walk::read_mountinfo()?);
         let info = fs::metadata(&data);
         let device = info.as_ref().ok().map(MetadataExt::dev);
         let eligible = check(&data, &mounts, info.as_ref().ok()).map_err(|err| err.to_string());
@@ -207,7 +207,7 @@ fn btrfs_available() -> bool {
 }
 
 fn mount_allows_delete(data: &Path, mounts: &[Mount]) -> bool {
-    holo_system::mountinfo::containing(mounts, data).is_some_and(|mount| mount.user_delete)
+    holo_sys::mountinfo::containing(mounts, data).is_some_and(|mount| mount.user_delete)
 }
 
 fn remove(path: &Path) -> Result<()> {
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn snapshot_requires_the_option_on_the_deepest_mount() {
-        let mounts = holo_system::mountinfo::parse(b"1 0 0:1 / / rw,user_subvol_rm_allowed - btrfs /dev/example rw\n2 1 0:2 / /app rw - btrfs /dev/example rw\n3 2 0:3 / /app/data rw - btrfs /dev/example rw,user_subvol_rm_allowed\n");
+        let mounts = holo_sys::mountinfo::parse(b"1 0 0:1 / / rw,user_subvol_rm_allowed - btrfs /dev/example rw\n2 1 0:2 / /app rw - btrfs /dev/example rw\n3 2 0:3 / /app/data rw - btrfs /dev/example rw,user_subvol_rm_allowed\n");
         assert!(mount_allows_delete(Path::new("/app/data/store"), &mounts));
         assert!(!mount_allows_delete(Path::new("/app/store"), &mounts));
         assert!(mount_allows_delete(Path::new("/appdata"), &mounts));

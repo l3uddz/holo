@@ -1,9 +1,7 @@
-//! `holo system`: checks of the host that holo runs on, and the mount
-//! table that other crates read.
+//! `holo system`: checks of the host that holo runs on.
 
 mod btrfs;
 mod doctor;
-pub mod mountinfo;
 
 use std::process::ExitCode;
 

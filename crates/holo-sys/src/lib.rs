@@ -7,6 +7,7 @@
 pub mod dir;
 pub mod fs;
 pub mod lock;
+pub mod mountinfo;
 pub mod process;
 pub mod signals;
 pub mod xdg;
