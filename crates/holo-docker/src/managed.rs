@@ -132,12 +132,11 @@ impl Header {
 }
 
 pub(crate) fn is_template_name(name: &str) -> bool {
-    let edge = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    let start = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
     let bytes = name.as_bytes();
     (1..=TEMPLATE_NAME_LIMIT).contains(&bytes.len())
-        && bytes.first().copied().is_some_and(edge)
-        && bytes.last().copied().is_some_and(edge)
-        && bytes.iter().all(|&b| edge(b) || b == b'-')
+        && bytes.first().copied().is_some_and(start)
+        && bytes.iter().all(|&b| start(b) || b == b'-')
 }
 
 fn decimal(text: &str) -> Option<u32> {
@@ -485,7 +484,6 @@ mod tests {
             good.replace("service=dockflare", "service=Dockflare"),
             good.replace("template=dockflare", "template=Dock_flare"),
             good.replace("template=dockflare", "template=-dockflare"),
-            good.replace("template=dockflare", "template=dockflare-"),
             good.replace(
                 "template=dockflare",
                 &format!("template={}", "a".repeat(33)),
@@ -497,6 +495,8 @@ mod tests {
         for line in cases {
             assert_eq!(Header::parse(&line), None, "{line}");
         }
+        // Trailing '-' remains valid for published template compatibility.
+        assert!(Header::parse(&good.replace("template=dockflare", "template=app-")).is_some());
     }
 
     #[test]
