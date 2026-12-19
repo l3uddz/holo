@@ -19,6 +19,12 @@ use tempfile::TempDir;
 
 const DOCKER: &str = r#"#!/bin/sh
 printf '%s\n' "$*" >> "$DOCKER_LOG"
+env_snapshot=$(env | grep -E '^(HOLO_|BACKUP_SECRET=)' | sort)
+if [ "$1" = compose ]; then
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$FAKE_ROOT/docker-compose.env"
+else
+    printf '=== %s ===\n%s\n' "$*" "$env_snapshot" >> "$FAKE_ROOT/docker-plain.env"
+fi
 case "$1" in
   compose)
     if [ "$FAKE_COMPOSE_FAILURE" = 1 ]; then exit 1; fi
@@ -6933,4 +6939,43 @@ fn backup_show_outputs_valid_json_and_masks_stored_env_values() {
         .find(|archive| archive["target"] == "media/alpha")
         .unwrap();
     assert_eq!(alpha["rules"][0]["pattern"], "/tokens/********/cache");
+}
+
+#[test]
+fn backup_docker_subprocesses_never_receive_env_toml_secrets() {
+    let fx = Fixture::new();
+    fx.app("alpha");
+    fx.holo()
+        .args(["env", "set", "BACKUP_SECRET", "s3cr3t-backup-val"])
+        .assert()
+        .success();
+    fx.write("running", "aa\n");
+    fx.write(
+        "inspected",
+        &container_line(&fx, "aa", "alpha", "data/alpha", "bridge", "null", false),
+    );
+
+    fx.create().assert().success();
+
+    let compose_env = fs::read_to_string(fx.path("docker-compose.env")).unwrap();
+    assert!(
+        compose_env.contains("BACKUP_SECRET=s3cr3t-backup-val\n"),
+        "{compose_env}"
+    );
+
+    let plain_env = fs::read_to_string(fx.path("docker-plain.env")).unwrap();
+    for expected in [
+        "=== ps ",
+        "=== inspect ",
+        "=== stop ",
+        "=== start ",
+        "=== run ",
+    ] {
+        assert!(
+            plain_env.contains(expected),
+            "missing {expected} in:\n{plain_env}"
+        );
+    }
+    assert!(plain_env.contains("HOLO_DATA_DIR="), "{plain_env}");
+    assert!(!plain_env.contains("BACKUP_SECRET="), "{plain_env}");
 }

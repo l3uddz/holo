@@ -88,7 +88,7 @@ impl Interrupt {
         let handle = signals.handle();
         let state = Arc::new(State::default());
         let thread_state = Arc::clone(&state);
-        let env = config.exports();
+        let env = config.preference_exports();
         let thread = std::thread::spawn(move || {
             if let Some(signal) = signals.forever().next() {
                 thread_state.cancelled.store(true, Ordering::Release);
@@ -136,7 +136,7 @@ impl Interrupt {
 
     pub(crate) fn abort_helpers(&self, config: &Config) {
         self.state.aborted.store(true, Ordering::Release);
-        cancel_helpers(&config.exports(), &self.state);
+        cancel_helpers(&config.preference_exports(), &self.state);
     }
 
     pub(crate) fn spawn<'a>(
