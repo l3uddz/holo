@@ -5,6 +5,15 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Community templates cannot use `extends`
+
+holo now rejects `extends` in community templates across every template
+command, including `holo docker templates render` and `holo update`, because a
+template must stay a single self-contained file. Existing deployed stacks and
+hand-written `compose.yml` or `compose.local.yml` files are not affected. If a
+community template used `extends` to share settings within one file, replace it
+with standard YAML anchors (`x-common: &common` and `<<: *common`).
+
 ## Relative `XDG_CONFIG_HOME` is ignored
 
 holo now ignores `XDG_CONFIG_HOME` when its value is a relative path and

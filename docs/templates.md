@@ -261,10 +261,16 @@ services:
 - If the file needs `[[` for something else, such as a shell test or a nested
   list, put those lines between `[% raw %]` and `[% endraw %]`.
 - A template is one file, so it cannot use a top-level `include` (nested
-  `include` keys inside a service stay valid). Rendered `compose.yml` must
-  be a single YAML document with LF or CRLF line endings, no UTF-8 BOM, and
-  plain or simply quoted top-level keys. Indent sequence items (`- item`)
-  under their top-level key instead of starting them at column 0.
+  `include` keys inside a service stay valid) or `extends`. For reuse inside
+  the same file, use YAML anchors (`x-common: &common` and `<<: *common`).
+  Rendered `compose.yml` must be a single YAML document with LF or CRLF line
+  endings, no UTF-8 BOM, and plain or simply quoted top-level keys. Indent
+  sequence items (`- item`) under their top-level key instead of starting them
+  at column 0. Because holo checks for `extends` without Docker, avoid a lone
+  `extends` scalar (`MODE: extends` or `MODE: "extends"`), a quoted `"extends"`
+  in a comment, an inline `#` comment mentioning `extends` after a quote on the
+  same line (such as `image: "nginx" # see: extends`), or quoted prose placing
+  `extends` between YAML punctuation (such as `"Modes: extends, replaces"`).
 - One service must have the name `[[ name ]]`. The name of each other service
   must start with `[[ name ]]-`, such as `[[ name ]]-db`.
 - Follow [the conventions that holo checks](services.md#conventions-that-holo-checks).
