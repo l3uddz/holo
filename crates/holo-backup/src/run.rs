@@ -17,7 +17,7 @@ use crate::manifest::{self, Archive, Kind, Manifest, Run, Status};
 use crate::notify::{Notification, Summary};
 use crate::overview::{is_partial, run_folders, size};
 use crate::retention::{self, LocalPlan, LocalRun};
-use crate::signals::{Cancelled, Interrupt};
+use crate::signals::{Aborted, Cancelled, Interrupt};
 use crate::snapshot::{Host, Snapshot};
 use crate::stops::{self, Containers, Stopped};
 use crate::verify;
@@ -96,6 +96,10 @@ impl Create<'_> {
 
     fn prepare(&self) -> Result<Prepared> {
         let lock = BackupLock::take(self.config.path())?;
+        self.prepare_with_lock(lock)
+    }
+
+    fn prepare_with_lock(&self, lock: BackupLock) -> Result<Prepared> {
         let host = prepare(self.config, self.args.dry_run)?;
         let base = manifest::backup_dir(self.config)?;
         let plan = Plan::load(
@@ -117,19 +121,26 @@ impl Create<'_> {
         interrupt: &Interrupt,
         mut notification: Option<&mut Notification>,
     ) -> Result<ExitCode> {
-        if stops::pending(self.config) {
-            let _lock = BackupLock::take(self.config.path())?;
+        let lock = if stops::pending(self.config) {
+            let lock = BackupLock::take(self.config.path())?;
             interrupt.finish("backup", stops::recover(self.config))?;
-        }
+            Some(lock)
+        } else {
+            None
+        };
         if let Some(message) = interrupt.finish("backup", self.missing_config_message())? {
             anyhow::bail!("{message}");
         }
+        let lock = match lock {
+            Some(lock) => lock,
+            None => BackupLock::take(self.config.path())?,
+        };
         let Prepared {
             _lock,
             base,
             host,
             plan,
-        } = interrupt.finish("backup", self.prepare())?;
+        } = interrupt.finish("backup", self.prepare_with_lock(lock))?;
         let archive = ArchiveRun {
             config: self.config,
             base: &base,
@@ -510,10 +521,11 @@ impl Backup<'_> {
                     })
                     .collect::<Vec<_>>()
             });
-            // A worker cancelled by a full filesystem may finish before the
-            // writer that reported it. Keep the original cause.
+            // A worker cancelled or aborted by a full filesystem may finish
+            // before the writer that reported it. Keep the original cause.
             let mut failure = None;
             let mut cancelled = None;
+            let mut aborted = None;
             for result in results {
                 match result {
                     Ok(archive) => manifest.archives.push(archive),
@@ -521,12 +533,15 @@ impl Backup<'_> {
                     Err(err) if err.is::<Cancelled>() => {
                         cancelled.get_or_insert(err);
                     }
+                    Err(err) if err.is::<Aborted>() => {
+                        aborted.get_or_insert(err);
+                    }
                     Err(err) => {
                         failure.get_or_insert(err);
                     }
                 }
             }
-            if let Some(err) = failure.or(cancelled) {
+            if let Some(err) = failure.or(cancelled).or(aborted) {
                 return Err(err);
             }
         }
@@ -969,7 +984,7 @@ fn app_failed(name: &str, path: &Path, archive: &mut Archive, err: anyhow::Error
     if path.try_exists()? {
         fs::remove_file(path)?;
     }
-    if err.is::<Cancelled>() {
+    if err.is::<Cancelled>() || err.is::<Aborted>() {
         return Err(err);
     }
     record_failure(name, archive, &err);
@@ -1034,5 +1049,24 @@ mod tests {
         assert!(err.to_string().contains("backup disk is full"));
         assert!(path.exists());
         assert!(!dir.path().join("20260301T000000Z").exists());
+    }
+
+    #[test]
+    fn aborted_worker_is_not_recorded_as_a_failed_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = Run::start(dir.path(), "20260301T000000Z").unwrap();
+        let path = run.partial.join("apps/beta.tar.zst");
+        fs::write(&path, "partial").unwrap();
+        let mut archive = Archive::new(
+            Kind::App,
+            "beta".to_owned(),
+            Some("media".to_owned()),
+            "snapshot",
+        );
+        let err = app_failed("beta", &path, &mut archive, Aborted.into()).unwrap_err();
+        assert!(err.is::<Aborted>());
+        assert!(!path.exists());
+        assert_eq!(archive.status, Status::Complete);
+        assert!(archive.error.is_none());
     }
 }

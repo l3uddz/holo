@@ -5566,6 +5566,27 @@ fn full_disk_keeps_a_partial_run_and_restarts_containers() {
 }
 
 #[test]
+fn parallel_full_disk_does_not_record_aborted_siblings_as_app_failures() {
+    let fx = Fixture::new();
+    for app in ["alpha", "beta", "gamma"] {
+        fx.app(app);
+    }
+    fx.create()
+        .env("HOLO_TEST_SNAPSHOT", "1")
+        .env("HOLO_TEST_PARALLEL_ARCHIVES", "1")
+        .env("HOLO_TEST_ARCHIVE_ENOSPC", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("the backup disk is full"))
+        .stderr(predicate::str::contains("app alpha failed").not())
+        .stderr(predicate::str::contains("app beta failed").not())
+        .stderr(predicate::str::contains("app gamma failed").not());
+    let path = fx.run();
+    assert_eq!(path.extension().unwrap(), "partial");
+    assert!(!path.join("manifest.toml").exists());
+}
+
+#[test]
 fn verify_rejects_invalid_pax_metadata_even_with_a_valid_digest() {
     use sha2::{Digest as _, Sha256};
     use std::fmt::Write as _;

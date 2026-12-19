@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result};
 use holo_config::Config;
 use holo_sys::process::{kill_group, wait_exited_nowait};
 use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
@@ -72,6 +72,17 @@ impl fmt::Display for Cancelled {
 }
 
 impl std::error::Error for Cancelled {}
+
+#[derive(Debug)]
+pub(crate) struct Aborted;
+
+impl fmt::Display for Aborted {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        out.write_str("backup stopped after an archive write failed")
+    }
+}
+
+impl std::error::Error for Aborted {}
 
 pub(crate) struct Interrupt {
     state: Arc<State>,
@@ -145,10 +156,9 @@ impl Interrupt {
         if self.cancelled() {
             return Err(Cancelled.into());
         }
-        ensure!(
-            !self.state.aborted.load(Ordering::Acquire),
-            "backup stopped after an archive write failed"
-        );
+        if self.state.aborted.load(Ordering::Acquire) {
+            return Err(Aborted.into());
+        }
         Ok(())
     }
 

@@ -158,11 +158,14 @@ fn record(path: &Path, flags: EntryFlags) -> Result<Entry> {
             "{} is no longer a regular file",
             path.display()
         );
-        let mut bytes = Vec::new();
-        file.take(meta.len().min(READ_AHEAD))
-            .read_to_end(&mut bytes)?;
-        // If it grew past the read-ahead cap, let the writer stream it.
-        (meta.len() <= READ_AHEAD).then_some(bytes)
+        // Re-check after opening in case the file grew past READ_AHEAD or became sparse.
+        if should_buffer(&meta) {
+            let mut bytes = Vec::new();
+            file.take(meta.len()).read_to_end(&mut bytes)?;
+            Some(bytes)
+        } else {
+            None
+        }
     } else {
         None
     };
