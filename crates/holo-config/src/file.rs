@@ -256,6 +256,11 @@ mod tests {
             default_path(vars(&[("XDG_CONFIG_HOME", "relative/cfg"), ("HOME", "/h")])).unwrap(),
             PathBuf::from("/h/.config/holo/config.toml")
         );
+        assert_eq!(
+            default_path(vars(&[("HOME", "relhome")])).unwrap(),
+            PathBuf::from("relhome/.config/holo/config.toml")
+        );
+        assert!(default_path(vars(&[("HOME", "")])).is_err());
         assert!(default_path(vars(&[("XDG_CONFIG_HOME", "relative/cfg")])).is_err());
         assert!(default_path(vars(&[])).is_err());
     }
