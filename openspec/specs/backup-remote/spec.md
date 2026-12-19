@@ -327,12 +327,24 @@ holo SHALL download into a new folder `<run>.partial` with mode 0700 and set eac
 
 ### Requirement: Interrupted remote commands
 
-On SIGINT, SIGTERM or SIGHUP, holo SHALL send the signal to rclone's process group, wait for it, stop the check before an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`.
+On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the parent), holo SHALL send the signal to rclone's process group, wait for it, stop the check before an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`. A second signal SHALL send SIGKILL to rclone's process group and exit at once.
 
 #### Scenario: Signal during a download
 
 - **WHEN** the user presses Ctrl-C during `holo backup download`
 - **THEN** rclone stops, the folder stays `<run>.partial`, and holo exits with 130
+
+#### Scenario: Second signal during a stuck remote transfer
+
+- **GIVEN** `holo backup upload` received a first SIGINT and rclone has not exited yet
+- **WHEN** a second SIGINT arrives
+- **THEN** holo sends SIGKILL to rclone's process group and exits at once with 130
+
+#### Scenario: Inherited SIGHUP ignore during remote upload
+
+- **GIVEN** `holo backup upload` is started with `SIGHUP` ignored (such as under `nohup`)
+- **WHEN** `SIGHUP` arrives during the upload
+- **THEN** holo ignores `SIGHUP` and finishes the upload normally
 
 #### Scenario: Signal after a written backup
 

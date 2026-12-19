@@ -400,13 +400,25 @@ With `--live`, holo SHALL make no snapshot, stop no container, read the live fol
 
 ### Requirement: Containers come back
 
-holo SHALL journal planned stops in `backup-stopped` beside the config and start stopped containers after failure or interruption. On SIGINT, SIGTERM or SIGHUP, it SHALL report any other error before it exits with 130. Before planning a backup or restore, holo SHALL try each journal ID and skip missing containers. It SHALL warn for failed IDs, retain only those IDs, and tell the user to fix the Docker errors and rerun. On full recovery it SHALL remove the journal. Dry runs SHALL leave it alone.
+holo SHALL journal planned stops in `backup-stopped` beside config and restart them after failure or caught SIGINT/SIGTERM/SIGHUP (keeping inherited ignores), reporting other errors before exit 130; a second signal exits at once, keeping the journal with a rerun hint. Before planning backup or restore, it SHALL try each ID, skip missing ones, warn and retain only failed IDs, tell the user to fix the Docker errors and rerun, and remove it on full recovery. Dry runs leave it alone.
 
 #### Scenario: Ctrl-C during a stop
 
 - **GIVEN** holo stopped `plex` to back it up
 - **WHEN** the user presses Ctrl-C
 - **THEN** holo stops its helper, starts `plex`, keeps the run as `.partial`, and exits with 130
+
+#### Scenario: Second signal escalates a stuck cleanup
+
+- **GIVEN** a backup or restore received a first SIGINT while stopping or restarting containers and cleanup is still waiting on Docker
+- **WHEN** a second SIGINT arrives
+- **THEN** holo force-stops active helpers, keeps `backup-stopped`, prints a hint to rerun `holo backup create` or `holo restore` to restart stopped containers, and exits immediately with 130
+
+#### Scenario: Inherited SIGHUP ignore is preserved
+
+- **GIVEN** `holo backup create` is started with `SIGHUP` ignored (such as under `nohup`)
+- **WHEN** `SIGHUP` arrives during the backup
+- **THEN** holo ignores `SIGHUP` and completes the backup normally
 
 #### Scenario: Killed during a stop
 
@@ -1054,3 +1066,13 @@ Before deleting archive files from a local backup run folder during retention or
 - **GIVEN** `holo backup rm 20261201T030000Z` fails partway through deleting archive files
 - **WHEN** the user runs `holo backup ls`
 - **THEN** `20261201T030000Z` is no longer listed as a healthy run because `manifest.toml` was removed first
+
+### Requirement: Backup signal handler restoration
+
+After a backup or restore command exits its signal scope, holo SHALL restore default handling for every signal it registered.
+
+#### Scenario: Default handlers restored after backup scope
+
+- **GIVEN** `holo backup create` finishes or fails normally
+- **WHEN** the process leaves the backup signal scope
+- **THEN** signals registered for the backup return to their default handling

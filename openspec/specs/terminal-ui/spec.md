@@ -64,7 +64,7 @@ The screen SHALL list registered stacks in the order of `holo docker ls`. It SHA
 
 ### Requirement: Refresh
 
-The screen SHALL reload configuration and refresh every three seconds. It SHALL also refresh when the user presses `r` or an action ends. Each refresh SHALL use one host-wide `docker ps -a` filtered by `label=holo.managed=true`. While another command holds the terminal, at most one refresh SHALL wait, and no further refresh SHALL run.
+The screen SHALL reload configuration and refresh every three seconds. It SHALL also refresh when the user presses `r` or an action ends. Each refresh SHALL use one host-wide `docker ps -a` filtered by `label=holo.managed=true`. While another command holds the terminal, at most one refresh SHALL wait, and no further refresh SHALL run. When the TUI exits or restarts, holo SHALL stop any running background refresh or backup-probe subprocess.
 
 #### Scenario: Docker unavailable
 
@@ -87,6 +87,12 @@ The screen SHALL reload configuration and refresh every three seconds. It SHALL 
 - **GIVEN** the user started `holo backup create` from the screen, and the terminal waits for Enter
 - **WHEN** a minute passes
 - **THEN** no more than two refreshes have run since the command started
+
+#### Scenario: TUI exits while a background probe is running
+
+- **GIVEN** a background `docker ps` or `rclone lsjson` probe is still running
+- **WHEN** the user quits `holo tui` or restarts after an update
+- **THEN** holo terminates and reaps the background probe without leaving it orphaned
 
 ### Requirement: Keyboard navigation
 
@@ -115,7 +121,7 @@ The screen SHALL support keyboard movement and focus in the stacks, services, an
 
 ### Requirement: Stack actions
 
-The screen SHALL run one action at a time. Space SHALL toggle the selected service directory from the services pane. The keys `c`, `u`, and `d` SHALL run `holo docker config`, `up`, or `down` for the selected stack from either pane. The key `v` SHALL run `holo update --check`.
+The screen SHALL run one action at a time. Space SHALL toggle the selected service directory from the services pane. The keys `c`, `u`, and `d` SHALL run `holo docker config`, `up`, or `down` for the selected stack from either pane. The key `v` SHALL run `holo update --check`. A third Ctrl-C on a still-running Docker deployment action SHALL send SIGKILL to its process group.
 
 #### Scenario: Confirm up or down
 
@@ -137,9 +143,8 @@ The screen SHALL run one action at a time. Space SHALL toggle the selected servi
 
 - **WHEN** an action is running and the user presses Ctrl-C with no dialog open
 - **THEN** the screen sends SIGINT to the action's process group
-- **AND** a second Ctrl-C with no dialog open while the action still runs stops the action at once
-- **AND** for `holo docker up`, `down`, `config` or `restart`, the screen sends SIGTERM so that the action can stop its Docker command before it exits
-- **AND** for other actions the screen sends SIGKILL to the action's process group
+- **AND** a second Ctrl-C with no dialog open while the action still runs sends SIGTERM for `holo docker up`, `down`, `config`, or `restart` (or SIGKILL for other actions)
+- **AND** a third Ctrl-C while a Docker deployment action still ignores SIGTERM sends SIGKILL to its process group
 
 #### Scenario: A deployment exits while another process holds its output pipe
 
@@ -226,7 +231,7 @@ The screen SHALL use named ANSI colors, with words or symbols for each state. It
 
 ### Requirement: Command palette
 
-The screen SHALL open a command palette with `:` while idle. It SHALL list every visible leaf command except `help` and `tui`, and every group that also runs with arguments of its own, such as `holo agent`, with its full command path and summary, plus a plugin entry.
+The screen SHALL open a command palette with `:` while idle. It SHALL list every visible leaf command except `help` and `tui`, and every group that also runs with arguments of its own, such as `holo agent`, with its full command path and summary, plus a plugin entry. `Ctrl-U` SHALL clear the palette filter, and unhandled keys SHALL leave the selected item unchanged.
 
 #### Scenario: Find a command
 
@@ -235,7 +240,7 @@ The screen SHALL open a command palette with `:` while idle. It SHALL list every
 - **AND** in a letters-in-order match, each later letter comes later in the same word or starts a later word
 - **AND** it lists the best matches first: the whole path, a whole word of the path, the start of the path, the start of a word, any part, then the characters in order
 - **AND** equal matches, and all entries while the query is empty, keep the order of the CLI
-- **AND** Up and Down move the selection, Enter opens the form, and Esc closes the palette
+- **AND** Up and Down move the selection, `Ctrl-U` clears the filter, unhandled keys keep the current selection, Enter opens the form, and Esc closes the palette
 
 #### Scenario: Run a plugin
 
@@ -290,8 +295,7 @@ The screen SHALL show a command's usage, editable fields, focused help, and a pr
 
 ### Requirement: Commands in the terminal
 
-The screen SHALL run prompts, editors, env get and set, Docker logs and exec, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access.
-Before it starts the command, holo SHALL print the command and its arguments in clear on the terminal, except the command arguments of `docker exec`, which SHALL be shown as `<command>`.
+The screen SHALL run prompts, editors, env get and set, Docker logs and exec, backup creation, restore, real updates, plugins, and unfamiliar commands with direct terminal access. Before starting, holo SHALL print the command and arguments (except `docker exec` command args as `<command>`). While handed off, background panics SHALL NOT alter terminal mode. After `holo update`, holo SHALL restart into the new binary whenever it changed on disk, even if a later step failed.
 
 #### Scenario: Return from a command
 
@@ -303,7 +307,7 @@ Before it starts the command, holo SHALL print the command and its arguments in 
 
 #### Scenario: Finish an update
 
-- **WHEN** an update without `--check` succeeds and the user presses Enter
+- **WHEN** an update without `--check` replaces the `holo` binary (whether or not a later plugin or template step exits non-zero) and the user presses Enter
 - **THEN** the new holo binary opens the terminal UI with its own command palette
 
 ### Requirement: Confirm destructive commands
@@ -436,7 +440,7 @@ The focused input SHALL keep its end and the cursor visible on one row when the 
 
 ### Requirement: End a lost terminal session
 
-While `holo tui` shows the screen or waits for Enter, it SHALL exit with a nonzero status within about one second on SIGHUP, SIGTERM, EOF or EIO on terminal input, or a failed terminal write. It SHALL stop any running Output pane process group and attempt to restore terminal settings, cursor, mouse capture, and the alternate screen. The error SHALL be `terminal session ended` on SIGHUP, EOF, EIO or a failed terminal write, and `received SIGTERM` when SIGTERM arrived without any of these.
+While `holo tui` shows the screen or waits for Enter, it SHALL exit nonzero within about one second on SIGHUP, SIGTERM, external SIGINT/SIGQUIT (keeping inherited ignores), EOF/EIO on input, or a write error. It SHALL stop any Output pane process group and restore terminal settings, cursor, mouse capture, and alternate screen. The error SHALL be `terminal session ended` on SIGHUP/EOF/EIO/write error, `received SIGTERM` on SIGTERM alone, and name the signal on external SIGINT/SIGQUIT alone.
 
 #### Scenario: Terminal closes
 
@@ -449,6 +453,11 @@ While `holo tui` shows the screen or waits for Enter, it SHALL exit with a nonze
 - **WHEN** the TUI receives SIGTERM while the terminal remains open
 - **THEN** holo restores the terminal and exits with the error `received SIGTERM`
 - **AND** if a pane command runs, holo stops its process group
+
+#### Scenario: External SIGINT with the terminal open
+
+- **WHEN** `holo tui` receives SIGINT or SIGQUIT directly from another process while the screen is open
+- **THEN** holo restores terminal settings, stops any running Output pane process group, and exits with a nonzero status
 
 #### Scenario: Terminal lost during restart
 
@@ -607,3 +616,13 @@ The screen SHALL run `docker new` with `--template`, and `docker configure`, wit
 - **WHEN** the user runs `docker new` from the command palette with `media/plex` and the template `plex`
 - **THEN** the command runs in the terminal and asks the questions
 - **AND** the screen waits for Enter before it returns and refreshes
+
+### Requirement: Single-line backup summary errors
+
+The Backups summary `Remote` and `Schedule` lines SHALL collapse multi-line error messages and sanitize control characters onto a single line so errors cannot wrap or corrupt the summary header.
+
+#### Scenario: Multi-line schedule or remote error stays on one line
+
+- **GIVEN** the schedule check or remote list returns a multi-line error message
+- **WHEN** the Backups summary renders
+- **THEN** the error appears sanitized on one line without line breaks

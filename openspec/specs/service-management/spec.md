@@ -451,7 +451,7 @@ holo SHALL treat a file as managed only when its first line, of at most 512 byte
 
 ### Requirement: Edit a local override in an editor
 
-`holo docker override <service>` without edit flags SHALL open the service's `compose.local.yml` in the editor that `VISUAL` names, else `EDITOR`, else `vi`, skipping an empty variable. holo SHALL run the variable's value as shell text through `sh`, with the file's path as its argument, so it may hold options. holo SHALL wait for the editor to exit.
+`holo docker override <service>` without edit flags SHALL open the service's `compose.local.yml` in the editor that `VISUAL` names, else `EDITOR`, else `vi`, skipping empty or whitespace-only variables. holo SHALL run the variable's value as shell text through `sh`, with the file's path as its argument, so it may hold options. holo SHALL wait for the editor to exit.
 
 #### Scenario: Editor from the environment
 
@@ -464,6 +464,12 @@ holo SHALL treat a file as managed only when its first line, of at most 512 byte
 - **GIVEN** `web/compose.local.yml` is a directory
 - **WHEN** the user runs `holo docker override web`
 - **THEN** holo fails with an error that names the path, and opens no editor
+
+#### Scenario: Whitespace-only VISUAL falls back to EDITOR
+
+- **GIVEN** `VISUAL` is `"   "` and `EDITOR` is `nano -w`
+- **WHEN** the user runs `holo docker override web`
+- **THEN** holo ignores `VISUAL` and launches `nano -w`
 
 ### Requirement: Skeleton of a new local override
 
@@ -1313,23 +1319,18 @@ exits.
 
 ### Requirement: Hangup or termination during an override edit
 
-While the override editor runs, holo SHALL record SIGHUP and SIGTERM and
-wait for the editor's shell to exit. On SIGTERM, holo SHALL forward the
-signal to the shell if it is still running. On interruption, holo SHALL
-remove only an unchanged skeleton it created, skip validation, and fail
-with an error naming the signal. Default handling SHALL resume after the
-editor exits.
+While the override editor runs, holo SHALL record unignored SIGHUP and SIGTERM (preserving inherited ignores) and wait for the editor to exit. On SIGTERM or SIGHUP targeting holo, holo SHALL forward the signal so the editor terminates without being orphaned behind `sh`. On interruption, holo SHALL remove only an unchanged skeleton it created, skip validation, and fail with an error naming the signal. Default handling SHALL resume after the editor exits.
 
 #### Scenario: Terminal hangup without a save
 
 - **GIVEN** holo created a skeleton
-- **WHEN** the editor session ends after a terminal hangup
-- **THEN** holo removes the skeleton, runs no Docker command, and fails with an error naming SIGHUP
+- **WHEN** the editor session ends after a terminal hangup or holo alone receives SIGHUP
+- **THEN** holo stops the editor without leaving it orphaned, removes the skeleton, runs no Docker command, and fails with an error naming SIGHUP
 
 #### Scenario: Termination after a save
 
 - **WHEN** the editor has saved a change and holo alone receives SIGTERM
-- **THEN** holo forwards SIGTERM to the shell, keeps the edited file, runs no Docker command, and fails with an error naming SIGTERM
+- **THEN** holo terminates the editor cleanly without leaving it orphaned, keeps the edited file, runs no Docker command, and fails with an error naming SIGTERM
 
 ### Requirement: Show managed containers
 

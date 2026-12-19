@@ -754,7 +754,7 @@ holo SHALL log `generated .compose.auto.yml for network <network> with <n> servi
 
 ### Requirement: Interrupted Docker deployment commands
 
-During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL stop holo at the next safe point. Holo SHALL send the signal once to the active Docker command and wait for it to exit. It SHALL write `interrupted by <signal>` to stderr and exit with 128 plus the signal number. An interrupted step SHALL start no fallback or later Docker step. A second signal SHALL force the active Docker command to stop and end holo at once.
+During `holo docker up`, `down` or `config`, caught SIGINT, SIGTERM or SIGHUP (preserving inherited ignores) SHALL stop holo at the next safe point. Holo SHALL send the signal once to the active Docker command and wait for it to exit. It SHALL write `interrupted by <signal>` to stderr and exit with 128 plus the signal number. An interrupted step SHALL start no fallback or later Docker step. A second signal SHALL force the active Docker command to stop and end holo at once.
 
 #### Scenario: Ctrl-C interrupts a running Compose command
 
@@ -767,6 +767,12 @@ During `holo docker up`, `down` or `config`, SIGINT, SIGTERM or SIGHUP SHALL sto
 - **WHEN** SIGTERM or SIGHUP is sent to holo's PID during a Docker command
 - **THEN** holo sends the signal to the Docker command and waits for it to exit
 - **AND** holo writes `interrupted by SIGTERM` and exits with 143 for SIGTERM, or writes `interrupted by SIGHUP` and exits with 129 for SIGHUP
+
+#### Scenario: Inherited SIGHUP ignore survives deployment
+
+- **GIVEN** `holo docker up` is started with `SIGHUP` ignored (such as under `nohup`)
+- **WHEN** `SIGHUP` is sent to holo during the deployment
+- **THEN** holo does not treat `SIGHUP` as an interrupt and completes the deployment normally
 
 #### Scenario: A service listing or route inspection is interrupted
 
@@ -1266,13 +1272,19 @@ When `up` deployed a stack or `down` acted on one, and no stack failed, holo SHA
 
 ### Requirement: Remove unused networks
 
-When there is a candidate, holo SHALL run `docker ps -a --format {{.Networks}}` once. It SHALL remove each candidate that no container uses, in any state, with `docker network rm <network>`, and log `removing unused docker network <network>` for it. When a listing or a removal fails, holo SHALL warn and go on, and the command SHALL still succeed.
+When there is a candidate, holo SHALL acquire an exclusive non-blocking lock on `locks/networks.lock` (skipping removal if another deploy holds a shared lock), then run `docker ps -a --format {{.Networks}}` once. It SHALL remove each candidate that no container uses, in any state, with `docker network rm <network>`, and log `removing unused docker network <network>` for it. When a listing or a removal fails, holo SHALL warn and go on, and the command SHALL still succeed.
 
 #### Scenario: Last service leaves a link
 
 - **GIVEN** `docker_network` is `holo`, a network `holo_link_postgres` with the labels `holo.managed=true` and `holo.link=postgres`, and no container on it
 - **WHEN** the user runs `holo docker up apps`
 - **THEN** holo runs `docker network rm holo_link_postgres` after the stack is up, and logs `removing unused docker network holo_link_postgres`
+
+#### Scenario: Another stack deploy is in flight
+
+- **GIVEN** another `holo docker up` holds a shared lock on `locks/networks.lock` while creating networks and starting containers
+- **WHEN** a concurrent `holo docker down` or `holo docker up` reaches unused-network cleanup
+- **THEN** holo skips unused-network removal for this run without deleting the in-flight stack's networks
 
 #### Scenario: Link still in use
 
@@ -1311,7 +1323,7 @@ Before writing generated files or running `docker` for stack `<name>`, `holo doc
 
 ### Requirement: Stack lock file
 
-The stack lock file SHALL be `locks/stack-<name>.lock` in the configuration file's directory. holo SHALL create `locks` with mode `0700` and the lock file with mode `0600` when missing, SHALL follow no symbolic link at the lock file, and SHALL never remove the lock file. holo SHALL write no lock file inside the stack's directory.
+The stack lock file SHALL be `locks/stack-<name>.lock` (and the network lifecycle lock `locks/networks.lock`) in the configuration file's directory. holo SHALL create `locks` with mode `0700` and each lock file with mode `0600` when missing, SHALL refuse a symbolic link at `locks` or at a lock file, and SHALL never remove the lock file. Waiting for a shared `networks.lock` SHALL remain interruptible by Ctrl-C. holo SHALL write no lock file inside the stack's directory.
 
 #### Scenario: Lock file is private and outside the stack
 
@@ -1322,6 +1334,12 @@ The stack lock file SHALL be `locks/stack-<name>.lock` in the configuration file
 #### Scenario: Lock file is a symbolic link
 
 - **GIVEN** `<config_dir>/locks/stack-apps.lock` is a symbolic link
+- **WHEN** the user runs `holo docker config apps`
+- **THEN** holo fails without following the link and runs no `docker` command for `apps`
+
+#### Scenario: Locks directory is a symbolic link
+
+- **GIVEN** `<config_dir>/locks` is a symbolic link to another directory
 - **WHEN** the user runs `holo docker config apps`
 - **THEN** holo fails without following the link and runs no `docker` command for `apps`
 
