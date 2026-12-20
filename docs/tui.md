@@ -274,9 +274,10 @@ terminal. Examples are `holo env get`, `holo env set`,
 `holo docker override`, `holo docker configure`, `holo docker new` with
 `--template`, `holo backup create`,
 `holo restore`, `holo system btrfs nocow`, `holo update`, and every plugin.
-`holo backup create` and `holo system btrfs nocow` run in the terminal, so
-that a second Ctrl-C cannot kill them while they start the containers that
-they stopped.
+`holo backup create` and `holo system btrfs nocow` run in the terminal so they
+handle Ctrl-C directly: a first Ctrl-C requests a clean stop and restarts any
+stopped containers, while a second Ctrl-C forces exit and leaves container
+recovery in the stop journal.
 
 The screen closes, and the terminal shows the command, its output, and
 then `✓ done`, `✗ interrupted`, or `✗ failed (exit <code>)`. For

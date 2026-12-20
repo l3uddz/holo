@@ -79,9 +79,12 @@ Follow the next steps that holo prints.
   over and over.
 - For database folders on btrfs that suffer copy-on-write fragmentation, set
   `holo.btrfs.nocow` to absolute container directory paths (one per line;
-  `none` or empty disables it). On btrfs, `holo docker up` creates missing
-  declared folders (`0750`) and sets `+C`; on non-btrfs it is a silent no-op.
-  To inspect or convert existing copy-on-write files, preview with
+  `none` or empty disables it). It applies only when the most specific mount
+  covering the path (across binds, named volumes, and `tmpfs`) is a writable
+  bind inside canonical `data_dir`. Label syntax validation runs on every
+  filesystem; directory creation (`0750`) and `+C` preparation run only on
+  btrfs and are skipped quietly on non-btrfs. To inspect or convert existing
+  copy-on-write files, preview with
   `holo system btrfs nocow <service> --dry-run` and ask the user before
   running `holo system btrfs nocow <service>`.
 

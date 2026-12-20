@@ -109,7 +109,7 @@ Before stopping containers or writing to disk, holo SHALL inspect targets (using
 
 ### Requirement: Safe copy, verification, and atomic swap
 
-While containers are stopped, the helper SHALL re-check targets on `O_NOFOLLOW` fds, create a `0700` `+C` sibling stage, copy without reflinks (keeping in-target hard links, symlinks, owners, modes, ACLs, timestamps, and xattrs except `btrfs.*`; external hard links copy independently; sparse files become dense), verify `+C`, counts, and sizes, sync, and swap via `RENAME_EXCHANGE`. Failures before swap SHALL remove staging and keep live data intact.
+While containers are stopped, the helper SHALL re-check targets on `O_NOFOLLOW` fds, create a `0700` `+C` stage, copy without reflinks (keeping in-target hard links, symlinks, owners, modes, ACLs, times, and xattrs except `btrfs.*` and `security.*` other than `security.capability`; external links copy independently; sparse files become dense), verify `+C`, counts, and sizes, sync, and swap via `RENAME_EXCHANGE`. Pre-swap failures SHALL remove staging and keep live data intact.
 
 #### Scenario: Successful migration converts existing files to nodatacow
 

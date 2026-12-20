@@ -158,9 +158,10 @@ folder, copies the folder without reflinks into a private `0700` `+C` staging
 folder, verifies `+C`, file counts, and sizes, swaps it into place atomically,
 and restarts the containers. It removes the old copy after every stopped
 container restarts cleanly, unless you pass `--keep-old` (in which case the old
-copy stays under `<data_dir>/.<service>.nocow-old-<time>/`; because the helper
-container creates it as root, remove it with `sudo` when you no longer need
-it).
+copy stays under `<data_dir>/.<service>.nocow-old-<time>/`, or in a
+`<parent>/.<basename>.nocow-old-<time>/data` sibling if moving across
+filesystems or subvolumes returns `EXDEV`; check the retained path that holo
+prints and remove it with `sudo` when you no longer need it).
 
 ### Btrfs `nodatacow` trade-offs
 
