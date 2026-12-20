@@ -1,0 +1,62 @@
+# Spec Delta: system-doctor
+
+## MODIFIED Requirements
+
+### Requirement: Host diagnostic report
+
+`holo system doctor` SHALL run read-only host checks (`docker`, `compose`, `config`, `env`, `data_dir`, `btrfs`, `btrfs_nocow`, `stacks`, `rclone`, and `credentials`) without changing files, containers, or networks, and SHALL print aligned rows of `status`, `check`, and `detail` (`ok`, `warn`, `fail`, or `skip`) on stdout. Each subprocess probe SHALL time out after 10 seconds and report `fail`. It SHALL exit with 0 when no check fails and with 1 when one or more checks fail.
+
+#### Scenario: Healthy host
+
+- **GIVEN** `docker` and `docker compose` are available, `config.toml` sets `uid` and `gid`, `env.toml` has mode `0600`, `data_dir` and registered stacks exist, and `backup_remote` is unset
+- **WHEN** the user runs `holo system doctor`
+- **THEN** stdout prints aligned rows for each check with `ok` or `skip` statuses and holo exits with 0
+
+#### Scenario: Hung diagnostic probe times out
+
+- **GIVEN** `docker version` hangs indefinitely
+- **WHEN** the user runs `holo system doctor`
+- **THEN** holo terminates the hung probe after 10 seconds, prints `fail` for the `docker` check noting the timeout, and exits with 1
+
+#### Scenario: Broken dependency or missing stack
+
+- **GIVEN** the Docker daemon cannot be reached or a registered stack directory is missing
+- **WHEN** the user runs `holo system doctor`
+- **THEN** the affected check row shows `fail` and holo exits with 1
+
+#### Scenario: Warnings do not fail exit code
+
+- **GIVEN** `env.toml` is group-readable (mode `0644`) or only one Pushover credential is set, while all required checks pass
+- **WHEN** the user runs `holo system doctor`
+- **THEN** the affected check row shows `warn` with remediation guidance and holo exits with 0
+
+## ADDED Requirements
+
+### Requirement: btrfs nodatacow diagnostic check
+
+When Docker is reachable and `data_dir` sits on or contains a btrfs mount, `btrfs_nocow` SHALL inspect `holo.managed=true` containers with JSON `docker inspect` (names, mounts, tmpfs, `holo.btrfs.nocow` only—no env vars, secrets, or file writes) and check btrfs targets via `fstatfs`. It SHALL report `skip` if unreachable, non-btrfs, or unlabelled with no leftovers; `fail` on timeout; `ok` when all btrfs targets and files have `+C` with no leftovers; and `warn` otherwise.
+
+#### Scenario: Unreachable Docker or non-btrfs host skips btrfs_nocow
+
+- **GIVEN** the Docker daemon is unreachable, OR neither `data_dir` nor any mount beneath it is btrfs
+- **WHEN** the user runs `holo system doctor`
+- **THEN** the `btrfs_nocow` row shows `skip` without inspecting containers
+
+#### Scenario: Managed container has non-+C files, unreadable folder, capped scan, or leftovers
+
+- **GIVEN** a managed container `plex` on btrfs declares `holo.btrfs.nocow` on a directory with 3 non-`+C` files, or an unreadable foreign-owned folder, or a leftover `.nocow-stage-*` / `.nocow-old-*` directory, or hits the 10,000-entry scan cap
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `warn` distinguishing confirmed non-`+C` files from unreadable/capped checks or leftovers and naming `holo system btrfs nocow`
+- **AND** holo writes no files, exposes no secrets, and exits with 0
+
+#### Scenario: Probe timeout fails btrfs_nocow
+
+- **GIVEN** `data_dir` is on btrfs, Docker version succeeded, and `docker ps` or `docker inspect` hangs past 10 seconds
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `fail` noting the timeout and holo exits with 1
+
+#### Scenario: All declared btrfs nodatacow directories and files have +C
+
+- **GIVEN** every declared btrfs `holo.btrfs.nocow` directory and regular file on managed containers has `+C` with no leftover migration directories
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `ok` and holo exits with 0

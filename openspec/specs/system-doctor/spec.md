@@ -8,7 +8,7 @@ Define what `holo system doctor` checks on a host, what it prints on stdout, and
 
 ### Requirement: Host diagnostic report
 
-`holo system doctor` SHALL run read-only host checks (`docker`, `compose`, `config`, `env`, `data_dir`, `btrfs`, `stacks`, `rclone`, and `credentials`) without changing files, containers, or networks, and SHALL print aligned rows of `status`, `check`, and `detail` (`ok`, `warn`, `fail`, or `skip`) on stdout. Each subprocess probe SHALL time out after 10 seconds and report `fail`. It SHALL exit with 0 when no check fails and with 1 when one or more checks fail.
+`holo system doctor` SHALL run read-only host checks (`docker`, `compose`, `config`, `env`, `data_dir`, `btrfs`, `btrfs_nocow`, `stacks`, `rclone`, and `credentials`) without changing files, containers, or networks, and SHALL print aligned rows of `status`, `check`, and `detail` (`ok`, `warn`, `fail`, or `skip`) on stdout. Each subprocess probe SHALL time out after 10 seconds and report `fail`. It SHALL exit with 0 when no check fails and with 1 when one or more checks fail.
 
 #### Scenario: Healthy host
 
@@ -44,3 +44,32 @@ The `env` and `credentials` checks of `holo system doctor` SHALL report only fil
 - **WHEN** the user runs `holo system doctor`
 - **THEN** stdout names `CLOUDFLARE_API_TOKEN`, `TUNNEL_TOKEN`, and `GITHUB_TOKEN` under `credentials`
 - **AND** neither stdout nor stderr contains any part of their secret values
+
+### Requirement: btrfs nodatacow diagnostic check
+
+When Docker is reachable and `data_dir` sits on or contains a btrfs mount, `btrfs_nocow` SHALL inspect `holo.managed=true` containers with JSON `docker inspect` (names, mounts, tmpfs, `holo.btrfs.nocow` only—no env vars, secrets, or file writes) and check btrfs targets via `fstatfs`. It SHALL report `skip` if unreachable, non-btrfs, or unlabelled with no leftovers; `fail` on timeout; `ok` when all btrfs targets and files have `+C` with no leftovers; and `warn` otherwise.
+
+#### Scenario: Unreachable Docker or non-btrfs host skips btrfs_nocow
+
+- **GIVEN** the Docker daemon is unreachable, OR neither `data_dir` nor any mount beneath it is btrfs
+- **WHEN** the user runs `holo system doctor`
+- **THEN** the `btrfs_nocow` row shows `skip` without inspecting containers
+
+#### Scenario: Managed container has non-+C files, unreadable folder, capped scan, or leftovers
+
+- **GIVEN** a managed container `plex` on btrfs declares `holo.btrfs.nocow` on a directory with 3 non-`+C` files, or an unreadable foreign-owned folder, or a leftover `.nocow-stage-*` / `.nocow-old-*` directory, or hits the 10,000-entry scan cap
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `warn` distinguishing confirmed non-`+C` files from unreadable/capped checks or leftovers and naming `holo system btrfs nocow`
+- **AND** holo writes no files, exposes no secrets, and exits with 0
+
+#### Scenario: Probe timeout fails btrfs_nocow
+
+- **GIVEN** `data_dir` is on btrfs, Docker version succeeded, and `docker ps` or `docker inspect` hangs past 10 seconds
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `fail` noting the timeout and holo exits with 1
+
+#### Scenario: All declared btrfs nodatacow directories and files have +C
+
+- **GIVEN** every declared btrfs `holo.btrfs.nocow` directory and regular file on managed containers has `+C` with no leftover migration directories
+- **WHEN** the user runs `holo system doctor`
+- **THEN** `btrfs_nocow` shows `ok` and holo exits with 0
