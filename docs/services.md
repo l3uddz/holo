@@ -156,9 +156,12 @@ holo system btrfs nocow media/plex
 `holo system btrfs nocow <service>` stops containers that bind the target
 folder, copies the folder without reflinks into a private `0700` `+C` staging
 folder, verifies `+C`, file counts, and sizes, swaps it into place atomically,
-and restarts the containers. It removes the old copy after every stopped
-container restarts cleanly, unless you pass `--keep-old` (in which case the old
-copy stays under `<data_dir>/.<service>.nocow-old-<time>/`, or in a
+and restarts the containers. Do not run overlapping deployments or other
+writers against the service's folders while a migration runs; pass `--keep-old`
+if you want to verify the service before removing the old copy. It removes the
+old copy after every stopped container restarts cleanly, unless you pass
+`--keep-old` (in which case the old copy stays under
+`<data_dir>/.<service>.nocow-old-<time>/`, or in a
 `<parent>/.<basename>.nocow-old-<time>/data` sibling if moving across
 filesystems or subvolumes returns `EXDEV`; check the retained path that holo
 prints and remove it with `sudo` when you no longer need it).

@@ -786,15 +786,24 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let live = tmp.path().join(OsStr::from_bytes(b"db-\xff"));
         let stage = tmp.path().join("stage");
+        fs::create_dir(&live).unwrap();
+        fs::create_dir(&stage).unwrap();
         let old_slot = tmp.path().join("old/0-db");
-        let err = swap_target(
+        match swap_target(
             tmp.path(),
             &live,
             &stage,
             &old_slot,
             "20261220T000000Z",
             "fp",
-        );
-        assert!(matches!(err, Err(SwapError::PreExchange(_))));
+        ) {
+            Err(SwapError::PreExchange(err)) => {
+                assert!(err.to_string().contains("non-UTF-8"), "{err:#}");
+            }
+            other => panic!(
+                "expected PreExchange non-UTF-8 error, got {}",
+                other.is_ok()
+            ),
+        }
     }
 }

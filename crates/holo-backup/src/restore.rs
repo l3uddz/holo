@@ -9,7 +9,7 @@ use clap::Args;
 use holo_config::{BackupLock, Config};
 use holo_docker_core::nocow;
 use holo_log::{detail, done, note, step};
-use tracing::{debug, warn};
+use tracing::warn;
 
 use crate::config_archive::{self, ConfigPlan};
 use crate::extract::{self, Owner, Remap};
@@ -229,13 +229,22 @@ fn resolve_restore_nocow(
     });
     interrupt.check()?;
     let Ok(views) = views_result else {
-        debug!("skipping restore nodatacow resolution: could not read stack views");
+        warn!(
+            "could not read stack views for btrfs nodatacow; restored files may stay \
+             copy-on-write — check `holo system doctor` or run `holo system btrfs nocow`"
+        );
         return Ok(BTreeMap::new());
     };
     let raw_data_dir = config.data_dir();
     let mut by_app: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for stack in views {
         let Ok(services) = stack.compose else {
+            warn!(
+                "could not resolve stack `{}` for btrfs nodatacow; restored files for its \
+                 services may stay copy-on-write — check `holo system doctor` or run \
+                 `holo system btrfs nocow`",
+                stack.name
+            );
             continue;
         };
         for service in services {

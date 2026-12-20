@@ -586,7 +586,7 @@ case "$1" in
     ;;
   ps)
     case "$*" in
-      *holo.helper=1*) : ;;
+      *holo.helper=1*) if [ -f "$FAKE_ROOT/stale_helpers" ]; then cat "$FAKE_ROOT/stale_helpers"; fi ;;
       *-aq*) [ -f "$FAKE_ROOT/existing" ] && cat "$FAKE_ROOT/existing" ;;
       *)
         if [ "$FAKE_HANG_RECHECK" = 1 ] && [ -f "$FAKE_ROOT/copied" ]; then
@@ -1339,6 +1339,38 @@ fn system_btrfs_nocow_aborts_on_silent_same_len_write_and_hung_recheck() {
             .contains("aa11")
     );
     fs::remove_file(fx.path("copied")).unwrap();
+}
+
+#[test]
+fn system_btrfs_nocow_sweeps_stale_helpers_before_restarting_stop_journal() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.mark_flag("nocow", &db_dir);
+    fs::write(fx.path("stale_helpers"), "deadbeef\n").unwrap();
+    fs::write(fx.path("existing"), "aa11\n").unwrap();
+    fs::write(
+        fx.path("config/backup-stopped"),
+        "app = \"media/plex\"\nids = [\"aa11\"]\nnames = [\"plex\"]\n",
+    )
+    .unwrap();
+
+    fx.nocow(&["media/plex"]).assert().success();
+
+    let log = fx.docker_log();
+    let kill_pos = log
+        .find("kill deadbeef")
+        .unwrap_or_else(|| panic!("expected stale helper sweep in docker log:\n{log}"));
+    let start_pos = log.find("start aa11").unwrap_or_else(|| {
+        panic!("expected stop-journal container recovery in docker log:\n{log}")
+    });
+    assert!(
+        kill_pos < start_pos,
+        "stale helpers must be killed before restarting stopped containers:\n{log}"
+    );
 }
 
 #[test]

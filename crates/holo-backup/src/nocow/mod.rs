@@ -115,8 +115,11 @@ pub fn run_nocow(config: &Config, request: &NocowRequest) -> Result<ExitCode> {
 }
 
 fn prepare_live(config: &Config) -> Result<()> {
-    stops::recover(config)?;
-    crate::helper::sweep(config)
+    // Kill any surviving helper from a prior crash before restarting stopped
+    // containers from the stop journal so a stale swap helper cannot exchange
+    // a target directory while a restarted container is already writing to it.
+    crate::helper::sweep(config)?;
+    stops::recover(config)
 }
 
 fn run_plan(
