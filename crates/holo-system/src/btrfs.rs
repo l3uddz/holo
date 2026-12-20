@@ -8,9 +8,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 use holo_log::size;
+use holo_sys::mountinfo::{self, Mount};
 use serde::Serialize;
-
-use crate::mountinfo::{self, Mount};
 
 const GIB: u64 = 1024 * 1024 * 1024;
 

@@ -203,7 +203,7 @@ These read-only listing and status commands accept `--json`:
 - `holo system btrfs status --json` and `holo system doctor --json`
 - `holo plugin ls --json`
 
-`holo env` does not accept `--json`, and `holo backup show --json` masks stored
+`holo env` and `holo system btrfs nocow` do not accept `--json`, and `holo backup show --json` masks stored
 `holo env` values in exclusion rules and archive errors. `holo system doctor --json`
 keeps its exit code (`0` when all checks pass or warn, `1` when any check fails).
 

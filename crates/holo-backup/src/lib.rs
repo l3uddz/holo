@@ -8,6 +8,7 @@ mod extract;
 mod helper;
 mod inspect;
 mod manifest;
+mod nocow;
 mod notify;
 pub mod overview;
 mod proc;
@@ -34,6 +35,7 @@ use clap::{Args, Subcommand};
 use holo_config::Config;
 
 use crate::extract::{Owner, Remap};
+pub use crate::nocow::{NocowRequest, run_nocow};
 pub use crate::restore::RestoreArgs;
 pub use crate::run::Skipped;
 pub use crate::signals::Interrupted;
@@ -142,6 +144,8 @@ enum HelperCommand {
         from_gid: u32,
         to_uid: u32,
         to_gid: u32,
+        #[arg(long = "nocow-dir")]
+        nocow_dirs: Vec<PathBuf>,
     },
     Exchange {
         stage: PathBuf,
@@ -150,6 +154,23 @@ enum HelperCommand {
     },
     Remove {
         path: PathBuf,
+    },
+    NocowScan {
+        bind_source: PathBuf,
+        target: PathBuf,
+    },
+    NocowCopy {
+        bind_source: PathBuf,
+        live: PathBuf,
+        stage: PathBuf,
+    },
+    NocowSwap {
+        bind_source: PathBuf,
+        live: PathBuf,
+        stage: PathBuf,
+        old_slot: PathBuf,
+        time: String,
+        fingerprint: String,
     },
 }
 
@@ -222,6 +243,7 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
             from_gid,
             to_uid,
             to_gid,
+            nocow_dirs,
         } => {
             let remap = Remap {
                 from: Owner {
@@ -233,10 +255,64 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
                     gid: to_gid,
                 },
             };
-            extract::unpack(std::io::stdin().lock(), &dest, remap)?;
+            extract::unpack_with_nocow(std::io::stdin().lock(), &dest, remap, &nocow_dirs)?;
         }
         HelperCommand::Exchange { stage, live, old } => extract::exchange(&stage, &live, &old)?,
         HelperCommand::Remove { path } => extract::remove(&path)?,
+        HelperCommand::NocowScan {
+            bind_source,
+            target,
+        } => {
+            let report = nocow::scan_target(&bind_source, &target)?;
+            writeln!(
+                std::io::stderr().lock(),
+                "{}{}",
+                helper::RESULT_PREFIX,
+                serde_json::to_string(&report)?
+            )?;
+        }
+        HelperCommand::NocowCopy {
+            bind_source,
+            live,
+            stage,
+        } => {
+            let stats =
+                nocow::copy_target(&bind_source, &live, &stage, &mut std::io::stdout().lock())?;
+            writeln!(
+                std::io::stderr().lock(),
+                "{}{}",
+                helper::RESULT_PREFIX,
+                serde_json::to_string(&stats)?
+            )?;
+        }
+        HelperCommand::NocowSwap {
+            bind_source,
+            live,
+            stage,
+            old_slot,
+            time,
+            fingerprint,
+        } => {
+            match nocow::swap_target(&bind_source, &live, &stage, &old_slot, &time, &fingerprint) {
+                Ok(result) => {
+                    writeln!(
+                        std::io::stderr().lock(),
+                        "{}{}",
+                        helper::RESULT_PREFIX,
+                        serde_json::to_string(&result)?
+                    )?;
+                }
+                Err(nocow::SwapError::PreExchange(err)) => {
+                    writeln!(
+                        std::io::stderr().lock(),
+                        "{}{err:#}",
+                        helper::PRE_EXCHANGE_PREFIX
+                    )?;
+                    return Err(err);
+                }
+                Err(nocow::SwapError::PostExchange(err)) => return Err(err),
+            }
+        }
     }
     Ok(ExitCode::SUCCESS)
 }

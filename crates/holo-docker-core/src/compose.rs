@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::{Config, Key};
+use holo_sys::process::CancelHandle;
 use serde_json::Value;
 use tracing::{debug, warn};
 
@@ -113,6 +114,33 @@ pub fn resolved_for_backup(
     config: &Config,
     quiet: bool,
 ) -> Result<Value> {
+    resolved_for_backup_with(name, stack, config, quiet, None)
+}
+
+/// Like [`resolved_for_backup`], running Compose through `cancel` so an active
+/// signal handler can terminate the Compose process group immediately.
+///
+/// # Errors
+///
+/// Fails if cancelled, staging the temporary auto file, running Compose, or
+/// parsing JSON fails.
+pub fn resolved_for_backup_cancellable(
+    name: &str,
+    stack: &Stack,
+    config: &Config,
+    quiet: bool,
+    cancel: &CancelHandle,
+) -> Result<Value> {
+    resolved_for_backup_with(name, stack, config, quiet, Some(cancel))
+}
+
+fn resolved_for_backup_with(
+    name: &str,
+    stack: &Stack,
+    config: &Config,
+    quiet: bool,
+    cancel: Option<&CancelHandle>,
+) -> Result<Value> {
     let network = stack_default(config, name);
     let view_file = view_auto_file();
     let (staged, _) = stage_as(stack, &network, &view_file)?;
@@ -120,12 +148,19 @@ pub fn resolved_for_backup(
     let docker_env = config.preference_exports();
     let env = resolve_exports(config, &docker_env, stack.root(), &interrupt);
     let run = |args: &[&str]| {
-        command_for_view(stack, &view_file, args.iter().copied())
+        let cmd = command_for_view(stack, &view_file, args.iter().copied())
             .own_group(quiet)
-            .envs(&env)
-            .output(stack.root())
+            .envs(&env);
+        if let Some(cancel) = cancel {
+            cmd.output_cancellable(stack.root(), cancel)
+        } else {
+            cmd.output(stack.root())
+        }
     };
     let json = run_with_profile_fallback(&["config", "--format", "json"], run, |err| {
+        if cancel.is_some_and(CancelHandle::is_cancelled) {
+            return Err(err);
+        }
         debug!("resolving all profiles failed ({err:#}), retrying active profiles");
         Ok(())
     });

@@ -278,6 +278,7 @@ impl<'a> Deployment<'a> {
                 .and_then(|()| self.inspect(Overrides::NONE))
                 .and_then(|resolved| {
                     compose::check_default_network(&resolved)?;
+                    crate::nocow::validate(self.config, &resolved)?;
                     Ok(resolved)
                 }),
         )?;

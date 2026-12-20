@@ -377,6 +377,7 @@ mod tests {
                     "logs\n!logs/current".to_owned(),
                 ),
             ]),
+            nocow_label: None,
             binds: folders
                 .iter()
                 .map(|folder| Bind {
@@ -384,6 +385,7 @@ mod tests {
                 })
                 .collect(),
             volumes: Vec::new(),
+            mounts: Vec::new(),
         }
     }
 

@@ -5,9 +5,11 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 use holo_config::{Config, dangling_link_error};
+use holo_sys::process::CancelHandle;
 use serde_json::Value;
 
 use crate::compose;
+use crate::nocow::{self, Mount};
 use crate::registry::{StackNesting, stack_nesting};
 use crate::stack::Stack;
 
@@ -31,16 +33,22 @@ pub struct ServiceView {
     pub enabled: bool,
 }
 
-/// A Compose service projected to backup labels and mounts.
+/// A Compose service projected to backup labels, `holo.btrfs.nocow` label, and
+/// mounts.
 pub struct ComposeService {
     /// Compose service name.
     pub name: String,
     /// Labels whose names start with `holo.backup.`.
     pub backup_labels: BTreeMap<String, String>,
+    /// Unescaped `holo.btrfs.nocow` label value, if present as a string.
+    pub nocow_label: Option<String>,
     /// Host bind sources.
     pub binds: Vec<Bind>,
     /// Names of named volumes.
     pub volumes: Vec<String>,
+    /// All container mounts (`volumes` and `tmpfs`) for resolving
+    /// `holo.btrfs.nocow` paths during restore.
+    pub mounts: Vec<Mount>,
 }
 
 /// A resolved bind source.
@@ -92,6 +100,21 @@ pub fn staged_services(root: &Path) -> Result<BTreeSet<String>> {
 /// be read, a visible entry or one of its Compose files links to a missing
 /// target, or one registered stack is inside another.
 pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
+    backup_view_with(config, None)
+}
+
+/// Like [`backup_view`], stopping between stacks and terminating running
+/// Compose lookups when `cancel` is triggered.
+///
+/// # Errors
+///
+/// Returns an error if cancelled or on the same validation errors as
+/// [`backup_view`].
+pub fn backup_view_cancellable(config: &Config, cancel: &CancelHandle) -> Result<Vec<StackView>> {
+    backup_view_with(config, Some(cancel))
+}
+
+fn backup_view_with(config: &Config, cancel: Option<&CancelHandle>) -> Result<Vec<StackView>> {
     // Refuse nested stacks before resolving Compose for any stack.
     let stacks = config
         .stacks()
@@ -105,16 +128,24 @@ pub fn backup_view(config: &Config) -> Result<Vec<StackView>> {
     stacks
         .into_iter()
         .map(|(name, stack)| {
+            if cancel.is_some_and(CancelHandle::is_cancelled) {
+                bail!("backup view lookup cancelled");
+            }
             let services = backup_services(stack.root())?;
             // Restore also reads services from staged stacks, where external links can dangle.
             if let Some(link) = stack.dangling_link()? {
                 return Err(dangling_link_error(&link, "check it"));
             }
-            let compose =
-                compose::resolved_for_backup(name, &stack, config, true).and_then(|value| {
-                    compose::check_default_network(&value)?;
-                    Ok(project(&value))
-                });
+            let resolved = match cancel {
+                Some(cancel) => {
+                    compose::resolved_for_backup_cancellable(name, &stack, config, true, cancel)
+                }
+                None => compose::resolved_for_backup(name, &stack, config, true),
+            };
+            let compose = resolved.and_then(|value| {
+                compose::check_default_network(&value)?;
+                Ok(project(&value))
+            });
             Ok(StackView {
                 name: name.clone(),
                 services,
@@ -156,12 +187,16 @@ fn project(value: &Value) -> Vec<ComposeService> {
                     Some((name.clone(), compose::unescape(value.as_str()?)))
                 })
                 .collect();
+            let nocow_label = nocow::extract_label(name, service, true).ok().flatten();
+            let mounts = nocow::mounts_from_resolved(service);
             let volumes = service["volumes"].as_array().into_iter().flatten();
             let mut projected = ComposeService {
                 name: name.clone(),
                 backup_labels,
+                nocow_label,
                 binds: Vec::new(),
                 volumes: Vec::new(),
+                mounts,
             };
             for mount in volumes {
                 let Some(source) = mount["source"].as_str() else {

@@ -224,11 +224,11 @@ pub(crate) fn open_file_as(path: &Path, label: &Path) -> Result<File> {
 }
 
 pub(crate) fn read_mountinfo() -> io::Result<Vec<u8>> {
-    holo_system::mountinfo::read()
+    holo_sys::mountinfo::read()
 }
 
 pub(crate) fn mount_points(input: &[u8]) -> HashSet<PathBuf> {
-    holo_system::mountinfo::parse(input)
+    holo_sys::mountinfo::parse(input)
         .into_iter()
         .map(|mount| mount.path)
         .collect()

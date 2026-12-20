@@ -277,6 +277,11 @@ services:
 - One service must have the name `[[ name ]]`. The name of each other service
   must start with `[[ name ]]-`, such as `[[ name ]]-db`.
 - Follow [the conventions that holo checks](services.md#conventions-that-holo-checks).
+- If a template marks database folders with `holo.btrfs.nocow`, each literal
+  path without `$` must resolve across all `volumes` and `tmpfs` mounts to a
+  writable bind under `${HOLO_DATA_DIR}/`. `holo docker templates check`
+  checks both map and list label forms. See
+  [Disable btrfs copy-on-write for database folders](services.md#disable-btrfs-copy-on-write-for-database-folders).
 - If you add another service to a template, publish a major release and say so
   in its notes. `holo update` does not check that the new service name is free
   in the stack.

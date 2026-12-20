@@ -80,7 +80,8 @@ holo docker config media
 `config` writes the generated files and asks Compose to read the stack. It
 starts nothing. It logs `configuration is valid` when every check passes. If
 Compose finds a problem, holo shows the Compose error message, so that you
-can fix it. It also warns about services that break holo's
+can fix it. It also validates `holo.btrfs.nocow` labels (without creating
+folders or changing flags) and warns about services that break holo's
 [conventions](services.md#conventions-that-holo-checks), and so does `up`.
 Both commands check and show bind mounts using the path on the host.
 For example, if Compose reports `/other/a$$b`, the warning shows `/other/a$b`.
@@ -162,13 +163,17 @@ with `no service selected`, no service is left in the stack: run
 3. It reads the resolved configuration of the stack.
 4. It stops if containers of another folder use the Compose project of the
    stack. See [Shared hosts](stacks.md#shared-hosts).
-5. It checks the default network configuration, validates `holo.networks` and
-   network name collisions, and writes `.compose.auto.networks.yml` if any
-   service uses a cross-stack link. See [Networks](networks.md).
+5. It checks the default network configuration, validates `holo.btrfs.nocow`
+   labels, validates `holo.networks` and network name collisions, and writes
+   `.compose.auto.networks.yml` if any service uses a cross-stack link. See
+   [Networks](networks.md).
 6. It writes the routes into `.compose.auto.ingress.yml`. See
    [Routes](routes.md).
-7. It creates the missing bind-mount paths under `data_dir`. See
-   [Bind mounts](#bind-mounts).
+7. It creates the missing bind-mount paths under `data_dir`, and on btrfs
+   creates and flags declared `holo.btrfs.nocow` folders with `+C` (skipping
+   non-btrfs paths quietly and warning about existing non-`+C` or unreadable
+   files without modifying them). See [Bind mounts](#bind-mounts) and
+   [Disable btrfs copy-on-write for database folders](services.md#disable-btrfs-copy-on-write-for-database-folders).
 8. It creates the networks that are missing, and attaches running or stopped
    ingress controllers (`cloudflared` or `caddy`) to this stack's ingress
    networks. If the stack has a controller without `network_mode`, holo

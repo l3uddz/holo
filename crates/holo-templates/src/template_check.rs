@@ -9,6 +9,7 @@ use serde_json::Value;
 
 use holo_docker_core::compose::parse_config;
 use holo_docker_core::exec::Cmd;
+use holo_docker_core::nocow;
 use holo_docker_core::stack::{SERVICE_FILE, is_dns_label};
 
 use crate::scaffold::MAX_LABEL;
@@ -115,8 +116,8 @@ impl ComposeFile {
         Ok(())
     }
 
-    /// Refuses any service label equal to `holo.ingress.controller` or using
-    /// variable interpolation whose prefix before `$` can expand to it.
+    /// Refuses any service label equal to `holo.ingress.controller` (or
+    /// expandable to it) and validates `holo.btrfs.nocow` entries.
     pub(crate) fn check_labels(&self) -> Result<()> {
         for (_, service) in self.services() {
             for key in label_keys(service) {
@@ -126,7 +127,7 @@ impl ComposeFile {
                 );
             }
         }
-        Ok(())
+        nocow::check_template(&self.0)
     }
 
     /// The access to the host that each service asks for, one line each,
@@ -628,6 +629,49 @@ mod tests {
             file(good)
                 .check_labels()
                 .unwrap_or_else(|err| panic!("unexpected error for {good}: {err:#}"));
+        }
+    }
+
+    #[test]
+    fn check_labels_validates_holo_btrfs_nocow_in_map_and_list_forms() {
+        for good in [
+            r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"/config/Library/Databases"},"volumes":[{"type":"volume","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"}]}}}"#,
+            r#"{"services":{"plex":{"labels":["holo.btrfs.nocow=/config/Library/Databases"],"volumes":[{"type":"bind","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"}]}}}"#,
+            r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"none"}}}}"#,
+        ] {
+            file(good)
+                .check_labels()
+                .unwrap_or_else(|err| panic!("unexpected error for {good}: {err:#}"));
+        }
+        for (bad, forbidden) in [
+            (
+                r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"relative/secret"}}}}"#,
+                "secret",
+            ),
+            (
+                r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"/config/../secret"},"volumes":[{"type":"bind","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"}]}}}"#,
+                "secret",
+            ),
+            (
+                r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"/unmapped/secret"},"volumes":[{"type":"bind","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"}]}}}"#,
+                "secret",
+            ),
+            (
+                r#"{"services":{"plex":{"labels":{"holo.btrfs.nocow":"/config/cache/secret"},"volumes":[{"type":"bind","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"}],"tmpfs":["/config/cache"]}}}"#,
+                "secret",
+            ),
+            (
+                r#"{"services":{"plex":{"labels":["holo.btrfs.nocow=/config/ro/secret"],"volumes":[{"type":"bind","source":"${HOLO_DATA_DIR}/plex/config","target":"/config"},{"type":"bind","source":"${HOLO_DATA_DIR}/plex/ro","target":"/config/ro","read_only":true}]}}}"#,
+                "secret",
+            ),
+        ] {
+            let err = file(bad).check_labels().unwrap_err().to_string();
+            assert!(
+                err.contains("service `plex`")
+                    && err.contains("line 1")
+                    && !err.contains(forbidden),
+                "{bad}: {err}"
+            );
         }
     }
 }

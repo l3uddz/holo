@@ -1,9 +1,9 @@
-//! `holo system`: checks of the host that holo runs on, and the mount
-//! table that other crates read.
+//! `holo system`: checks of the host that holo runs on.
 
 mod btrfs;
+mod btrfs_nocow;
 mod doctor;
-pub mod mountinfo;
+mod doctor_nocow;
 
 use std::process::ExitCode;
 
@@ -44,6 +44,8 @@ enum BtrfsCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Convert existing files in a service's `holo.btrfs.nocow` directories to nodatacow (+C)
+    Nocow(btrfs_nocow::NocowArgs),
 }
 
 /// Runs `holo system`.
@@ -53,11 +55,12 @@ enum BtrfsCommand {
 /// Fails when the command fails, such as when `data_dir` is not on btrfs.
 pub fn run(args: &SystemArgs, config: &Config) -> Result<ExitCode> {
     match &args.command {
-        SystemCommand::Btrfs(btrfs) => match btrfs.command {
+        SystemCommand::Btrfs(btrfs) => match &btrfs.command {
             BtrfsCommand::Status { json } => {
-                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock(), json)?;
+                btrfs::status(&config.data_dir(), &mut std::io::stdout().lock(), *json)?;
                 Ok(ExitCode::SUCCESS)
             }
+            BtrfsCommand::Nocow(nocow) => btrfs_nocow::run(nocow, config),
         },
         SystemCommand::Doctor { json } => doctor::run(config, &mut std::io::stdout().lock(), *json),
     }

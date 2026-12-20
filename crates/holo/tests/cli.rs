@@ -8981,3 +8981,313 @@ fn config_allows_backup_keep_local_zero_and_warns_without_remote() {
         .failure()
         .stderr(predicate::str::contains("0 to 1000"));
 }
+
+fn nocow_inode_tag(path: &Path) -> String {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = fs::symlink_metadata(path).unwrap();
+    format!("{}:{}", meta.dev(), meta.ino())
+}
+
+fn has_nocow_in_state(state: &Path, path: &Path) -> bool {
+    let needle = format!("nocow {}", nocow_inode_tag(path));
+    fs::read_to_string(state)
+        .unwrap_or_default()
+        .lines()
+        .any(|line| line == needle)
+}
+
+#[test]
+fn docker_config_and_up_reject_invalid_nocow_without_creating_dirs_or_echoing_value() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    let bind = data.join("plex/config");
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "relative/s3cr3t-db"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+    for verb in ["config", "up"] {
+        fx.holo()
+            .env("HOLO_DATA_DIR", &data)
+            .args(["docker", verb, "stack"])
+            .assert()
+            .failure()
+            .stderr(predicate::str::contains("service `plex`"))
+            .stderr(predicate::str::contains("line 1"))
+            .stderr(predicate::str::contains("s3cr3t-db").not());
+        assert!(!bind.exists(), "{verb} must not create bind dirs on error");
+    }
+    assert!(!fx.read("docker.log").contains(" pull"));
+}
+
+#[test]
+fn docker_config_never_creates_nocow_directories_and_masks_unmapped_warnings() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    fs::create_dir_all(&data).unwrap();
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.holo()
+        .args(["env", "set", "DB_TOKEN", "my-secret-segment"])
+        .assert()
+        .success();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "plex": {
+                    "labels": {
+                        "holo.btrfs.nocow": "/config/Library/Databases\n/unmapped/my-secret-segment"
+                    },
+                    "volumes": [{"type": "bind", "source": data.join("plex/config"), "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "config", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("configuration is valid"))
+        .stderr(predicate::str::contains(
+            "does not map to a writable bind mount",
+        ))
+        .stderr(predicate::str::contains("my-secret-segment").not());
+    assert!(!data.join("plex/config/Library/Databases").exists());
+}
+
+#[test]
+fn docker_up_prepares_btrfs_nocow_directories_and_skips_non_btrfs_silently() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    let bind = data.join("plex/config");
+    let db_dir = bind.join("Library/Databases");
+    fs::create_dir_all(&data).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/Library/Databases"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    // Non-btrfs target: silent no-op without creating nested Databases dir.
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("nonbtrfs {}\n", data.display())).unwrap();
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("nodatacow").not());
+    assert!(bind.is_dir());
+    assert!(!db_dir.exists());
+
+    // Btrfs target: creates Databases (0750), sets +C on Databases only, not Library.
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "btrfs nodatacow ready: 1 created, 1 flagged, 0 already set",
+        ));
+    assert!(db_dir.is_dir());
+    assert_eq!(
+        fs::metadata(&db_dir).unwrap().permissions().mode() & 0o027,
+        0
+    );
+    assert!(has_nocow_in_state(&state, &db_dir));
+    assert!(!has_nocow_in_state(&state, &bind.join("Library")));
+}
+
+#[test]
+fn docker_up_warns_about_cow_files_symlink_and_unreadable_without_failing() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/plex/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    let bind = data.join("plex/config");
+    let db_dir = bind.join("Databases");
+    let linked_dir = bind.join("Linked");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "1234567890").unwrap();
+    std::os::unix::fs::symlink("/elsewhere", &linked_dir).unwrap();
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/Databases\n/config/Linked"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "1 existing file(s) (10 B) without btrfs nodatacow",
+        ))
+        .stderr(predicate::str::contains(
+            "holo system btrfs nocow stack/plex",
+        ))
+        .stderr(predicate::str::contains("is a symbolic link"));
+    assert!(has_nocow_in_state(&state, &db_dir));
+    assert!(!has_nocow_in_state(&state, &db_dir.join("library.db")));
+
+    // Foreign-owned / EPERM directory reports as "could not be checked" with --dry-run.
+    let eperm_dir = bind.join("Protected");
+    fs::create_dir_all(&eperm_dir).unwrap();
+    {
+        let mut f = fs::OpenOptions::new().append(true).open(&state).unwrap();
+        writeln!(f, "fail_set {} EPERM", nocow_inode_tag(&eperm_dir)).unwrap();
+    }
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "plex": {
+                    "labels": {"holo.btrfs.nocow": "/config/Protected"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("could not be checked or updated"))
+        .stderr(predicate::str::contains(
+            "holo system btrfs nocow stack/plex --dry-run",
+        ));
+}
+
+#[test]
+fn docker_up_nocow_hints_use_owning_service_folder_for_helper_services() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/nextcloud/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    let pg = data.join("nextcloud/pgdata");
+    fs::create_dir_all(&pg).unwrap();
+    fs::write(pg.join("PG_VERSION"), "16\n").unwrap();
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "nextcloud": {
+                    "volumes": [{"type": "bind", "source": data.join("nextcloud/app"), "target": "/app"}],
+                    "networks": {"default": null}
+                },
+                "nextcloud-db": {
+                    "labels": {"holo.btrfs.nocow": "/var/lib/postgresql/data"},
+                    "volumes": [{"type": "bind", "source": pg, "target": "/var/lib/postgresql/data"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "holo system btrfs nocow stack/nextcloud`",
+        ))
+        .stderr(predicate::str::contains("stack/nextcloud-db").not());
+}
+
+#[test]
+fn docker_up_prepares_dotted_bind_nocow_dir_and_masks_stored_env_values() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/app/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["env", "set", "DB_SUB", "s3cr3t-folder"])
+        .assert()
+        .success();
+    let data = fx.path("data");
+    let bind = data.join("app/config.d");
+    let db_dir = bind.join("s3cr3t-folder");
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "app": {
+                    "labels": {"holo.btrfs.nocow": "/config/s3cr3t-folder"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "btrfs nodatacow ready: 1 created, 1 flagged, 0 already set",
+        ))
+        .stderr(predicate::str::contains("s3cr3t-folder").not());
+    assert!(db_dir.is_dir());
+    assert!(has_nocow_in_state(&state, &db_dir));
+}

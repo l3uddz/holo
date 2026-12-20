@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
@@ -85,16 +86,49 @@ struct Mount {
 
 impl Containers {
     pub(crate) fn read(config: &Config) -> Result<Self> {
-        let list = proc::docker_output(config, ["ps", "-q"])?;
+        Self::read_with(
+            || proc::docker_output(config, ["ps", "-q"]),
+            |ids| {
+                proc::containers(
+                    config,
+                    ["inspect", "--format", INSPECT]
+                        .into_iter()
+                        .chain(ids.iter().copied()),
+                    |stderr| stderr.lines().all(|line| missing(line, "object")),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn read_cancellable(
+        config: &Config,
+        interrupt: &Interrupt,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::read_with(
+            || proc::docker_output_cancellable(config, ["ps", "-q"], interrupt, timeout),
+            |ids| {
+                proc::containers_cancellable(
+                    config,
+                    ["inspect", "--format", INSPECT]
+                        .into_iter()
+                        .chain(ids.iter().copied()),
+                    |stderr| stderr.lines().all(|line| missing(line, "object")),
+                    interrupt,
+                    timeout,
+                )
+            },
+        )
+    }
+
+    fn read_with(
+        list_ids: impl FnOnce() -> Result<String>,
+        inspect_chunk: impl Fn(&[&str]) -> Result<String>,
+    ) -> Result<Self> {
+        let list = list_ids()?;
         let mut containers = Vec::new();
         for ids in list.split_whitespace().collect::<Vec<_>>().chunks(128) {
-            let output = proc::containers(
-                config,
-                ["inspect", "--format", INSPECT]
-                    .into_iter()
-                    .chain(ids.iter().copied()),
-                |stderr| stderr.lines().all(|line| missing(line, "object")),
-            )?;
+            let output = inspect_chunk(ids)?;
             for line in output.lines() {
                 let mut parts =
                     serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>();
@@ -122,6 +156,39 @@ impl Containers {
         warned: &mut BTreeSet<String>,
     ) -> Result<Selection> {
         self.select(app, data, false, warned)
+    }
+
+    /// Running containers affected by migrating any of `targets` (all strictly
+    /// inside canonical `data`) to btrfs `nodatacow`, in start order.
+    ///
+    /// Matches both ancestor and descendant binds (writable or read-only),
+    /// ignores `holo.backup.stop: "false"`, includes `container:` dependents,
+    /// refuses `--rm`, paused, and writable broad binds of `data` or above,
+    /// and warns on read-only broad binds.
+    pub(crate) fn for_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<Vec<Target>> {
+        let mut chosen = BTreeSet::new();
+        let mut ro_broad = Vec::new();
+        for (i, container) in self.0.iter().enumerate() {
+            match container.applies_nocow(targets, data)? {
+                NocowMatch::Stop => {
+                    chosen.insert(i);
+                }
+                NocowMatch::ReadOnlyBroad(source) => ro_broad.push((i, source)),
+                NocowMatch::Ignore => {}
+            }
+        }
+        let providers = self.providers();
+        add_dependents(&providers, &mut chosen);
+        let mut warned = BTreeSet::new();
+        for (i, source) in ro_broad {
+            if !chosen.contains(&i) {
+                self.0[i].warn_broad(&source, &mut warned);
+            }
+        }
+        for container in chosen.iter().map(|&i| &self.0[i]) {
+            container.check_restorable()?;
+        }
+        ordered(&self.0, &providers, &chosen)
     }
 
     fn select(
@@ -265,6 +332,44 @@ impl Container {
             );
         }
     }
+
+    fn applies_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<NocowMatch> {
+        let mut affected = false;
+        let mut ro_broad = None;
+        for mount in self.mounts.iter().filter(|mount| mount.kind == "bind") {
+            let source = crate::rules::bind_source(&mount.source)?;
+            if data.starts_with(&source) {
+                ensure!(
+                    !mount.writable,
+                    "container {} has a writable bind of {} covering data_dir {}; \
+                     stop it before migrating",
+                    self.name(),
+                    source.display(),
+                    data.display()
+                );
+                ro_broad.get_or_insert(source);
+            } else if source.starts_with(data)
+                && targets
+                    .iter()
+                    .any(|target| source.starts_with(target) || target.starts_with(&source))
+            {
+                affected = true;
+            }
+        }
+        Ok(if affected {
+            NocowMatch::Stop
+        } else if let Some(source) = ro_broad {
+            NocowMatch::ReadOnlyBroad(source)
+        } else {
+            NocowMatch::Ignore
+        })
+    }
+}
+
+enum NocowMatch {
+    Stop,
+    ReadOnlyBroad(PathBuf),
+    Ignore,
 }
 
 fn add_dependents(providers: &BTreeMap<usize, usize>, chosen: &mut BTreeSet<usize>) {
@@ -399,19 +504,40 @@ fn start_containers(
     app: &str,
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<()> {
+    start_containers_mode(config, app, targets, false)
+}
+
+fn start_containers_mode(
+    config: &Config,
+    app: &str,
+    targets: impl IntoIterator<Item = Target>,
+    fail_on_missing: bool,
+) -> Result<()> {
     let mut failed = Vec::new();
+    let mut missing_names = Vec::new();
     let mut error = None;
     for target in targets {
         let id = &target.id;
         detail!("starting {}", target.name);
+        let vanished = std::cell::Cell::new(false);
         let result = proc::containers(config, ["start", id], |stderr| {
             let summary = format!("Error: failed to start containers: {id}");
-            stderr.lines().any(|line| missing(line, "container"))
+            let is_missing = stderr.lines().any(|line| missing(line, "container"))
                 && stderr
                     .lines()
-                    .all(|line| missing(line, "container") || line == summary)
+                    .all(|line| missing(line, "container") || line == summary);
+            if is_missing {
+                vanished.set(true);
+            }
+            is_missing
         });
-        if let Err(err) = result {
+        if vanished.get() && fail_on_missing {
+            warn!(
+                "container {} no longer exists and could not be restarted",
+                target.name
+            );
+            missing_names.push(target.name);
+        } else if let Err(err) = result {
             warn!("cannot start container {}: {err:#}", target.name);
             failed.push(target);
             error.get_or_insert(err);
@@ -425,7 +551,13 @@ fn start_containers(
             path.display()
         ));
     }
-    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    ensure!(
+        missing_names.is_empty(),
+        "stopped container(s) vanished before restart: {}",
+        missing_names.join(", ")
+    );
+    Ok(())
 }
 
 fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
@@ -493,6 +625,17 @@ impl<'a> Stopped<'a> {
     }
 
     pub(crate) fn start(&mut self) -> Result<()> {
+        self.start_with_mode(false)
+    }
+
+    /// Restarts stopped containers like [`Self::start`], but fails (after
+    /// clearing vanished containers from the journal) if a stopped container
+    /// disappeared before it could be restarted.
+    pub(crate) fn start_strict(&mut self) -> Result<()> {
+        self.start_with_mode(true)
+    }
+
+    fn start_with_mode(&mut self, fail_on_missing: bool) -> Result<()> {
         if !self.active {
             return Ok(());
         }
@@ -503,7 +646,12 @@ impl<'a> Stopped<'a> {
             ids: self.journal.ids.drain(first..).collect(),
             names: self.journal.names.drain(first..).collect(),
         };
-        start_containers(self.config, &self.journal.app, stopped.into_targets())
+        start_containers_mode(
+            self.config,
+            &self.journal.app,
+            stopped.into_targets(),
+            fail_on_missing,
+        )
     }
 }
 
@@ -675,5 +823,83 @@ mod tests {
         // Ambiguous hex prefix `ab` does not pick arbitrarily.
         assert_eq!(containers.resolve_provider("ab"), None);
         assert_eq!(containers.resolve_provider("ab22"), Some(3));
+    }
+
+    #[test]
+    fn for_nocow_matches_ancestor_descendant_and_readonly_ignoring_stop_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let target = data.join("plex/config/Library/Databases");
+        fs::create_dir_all(target.join("wal")).unwrap();
+        let containers = Containers(
+            serde_json::from_value(serde_json::json!([
+                ["aa", "/plex", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", "false", false, false],
+                ["bb", "/reader", [{"Type": "bind", "Source": target.join("wal"), "RW": false}], "bridge", "false", false, false],
+                ["cc", "/dep", [], "container:aa", null, false, false],
+                ["dd", "/other", [{"Type": "bind", "Source": data.join("sonarr"), "RW": true}], "bridge", null, false, false],
+                ["ee", "/ro-all", [{"Type": "bind", "Source": &data, "RW": false}], "bridge", null, false, false]
+            ]))
+            .unwrap(),
+        );
+        let names: Vec<_> = containers
+            .for_nocow(&[target], &data)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        assert_eq!(names, ["plex", "reader", "dep"]);
+    }
+
+    #[test]
+    fn for_nocow_refuses_writable_broad_bind_rm_and_paused() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().canonicalize().unwrap();
+        let target = data.join("plex/config/Databases");
+        fs::create_dir_all(&target).unwrap();
+
+        let broad = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "aa", "/broad", [{"Type": "bind", "Source": &data, "RW": true}], "bridge", null, false, false
+            ]]))
+            .unwrap(),
+        );
+        let err = broad
+            .for_nocow(std::slice::from_ref(&target), &data)
+            .err()
+            .unwrap()
+            .to_string();
+        assert!(
+            err.contains("broad") && err.contains("writable bind"),
+            "{err}"
+        );
+
+        let rm = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "bb", "/temp", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, true, false
+            ]]))
+            .unwrap(),
+        );
+        assert!(
+            rm.for_nocow(std::slice::from_ref(&target), &data)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("--rm")
+        );
+
+        let paused = Containers(
+            serde_json::from_value(serde_json::json!([[
+                "cc", "/hold", [{"Type": "bind", "Source": data.join("plex/config"), "RW": true}], "bridge", null, false, true
+            ]]))
+            .unwrap(),
+        );
+        assert!(
+            paused
+                .for_nocow(&[target], &data)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("paused")
+        );
     }
 }
