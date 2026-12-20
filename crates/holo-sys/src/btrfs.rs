@@ -13,8 +13,8 @@ use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use rustix::fs::{
-    self as sys, AtFlags, CWD, FileType, FsWord, IFlags, Mode, OFlags, RawDir, fstat, fstatfs,
-    ioctl_getflags, ioctl_setflags,
+    self as sys, AtFlags, CWD, FileType, FsWord, IFlags, Mode, OFlags, RawDir, StatxFlags, fstat,
+    fstatfs, ioctl_getflags, ioctl_setflags,
 };
 use rustix::io::Errno;
 
@@ -83,6 +83,22 @@ pub fn is_btrfs_fd(fd: BorrowedFd<'_>, path: &Path) -> io::Result<bool> {
 pub fn is_btrfs_path(path: &Path) -> io::Result<bool> {
     let fd = sys::openat(CWD, path, FILE_FLAGS, Mode::empty()).map_err(io::Error::from)?;
     is_btrfs_fd(fd.as_fd(), path)
+}
+
+/// Whether `path` sits on a btrfs filesystem using `statfs(path)`, which needs
+/// only search permission on parent directories and does not open `path`.
+///
+/// # Errors
+///
+/// Fails when `statfs` fails (for example `ENOENT` or `EACCES` on a parent).
+pub fn is_btrfs_statfs(path: &Path) -> io::Result<bool> {
+    #[cfg(debug_assertions)]
+    if let Some(result) = fake::is_btrfs(path) {
+        return result;
+    }
+    Ok(is_btrfs_magic(
+        sys::statfs(path).map_err(io::Error::from)?.f_type,
+    ))
 }
 
 /// Whether `meta` and `fd` represent a btrfs subvolume root (inode 256 on btrfs).
@@ -160,7 +176,12 @@ pub fn set_nocow(fd: BorrowedFd<'_>) -> io::Result<bool> {
     if old.intersects(COMPR_MASK) {
         set_flags(fd, cleared)?;
     }
-    set_flags(fd, cleared | IFlags::NOCOW)?;
+    if let Err(err) = set_flags(fd, cleared | IFlags::NOCOW) {
+        if old.intersects(COMPR_MASK) {
+            let _ = set_flags(fd, old);
+        }
+        return Err(err);
+    }
     Ok(true)
 }
 
@@ -374,8 +395,51 @@ pub struct FlagReport {
     pub unreadable: usize,
 }
 
+#[derive(Clone, Copy)]
+struct MountScope {
+    dev: u64,
+    mnt_id: Option<u64>,
+}
+
+impl MountScope {
+    fn of(fd: BorrowedFd<'_>) -> io::Result<Self> {
+        let dev = fstat(fd).map_err(io::Error::from)?.st_dev;
+        Ok(Self {
+            dev,
+            mnt_id: mount_id(fd),
+        })
+    }
+
+    fn contains(self, fd: BorrowedFd<'_>) -> io::Result<bool> {
+        if fstat(fd).map_err(io::Error::from)?.st_dev != self.dev {
+            return Ok(false);
+        }
+        Ok(match (self.mnt_id, mount_id(fd)) {
+            (Some(root), Some(child)) => root == child,
+            _ => true,
+        })
+    }
+}
+
+fn mount_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    let mask = StatxFlags::MNT_ID;
+    let stx = sys::statx(fd, "", AtFlags::EMPTY_PATH, mask).ok()?;
+    ((stx.stx_mask & mask.bits()) != 0).then_some(stx.stx_mnt_id)
+}
+
+/// Whether two open file descriptors belong to the same filesystem device and
+/// (when the kernel exposes `STATX_MNT_ID`) the same mount ID.
+///
+/// # Errors
+///
+/// Fails when `fstat` fails on either descriptor.
+pub fn same_mount_fd(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
+    MountScope::of(a)?.contains(b)
+}
+
 /// Sets `+C` on `target_fd` and any existing subdirectories on the same
-/// filesystem (`st_dev`) without following symlinks.
+/// filesystem mount (`st_dev` and, when available, `STATX_MNT_ID`) without
+/// following symlinks.
 ///
 /// Fails if flagging `target_fd` itself fails; permission failures on nested
 /// subdirectories are counted in [`FlagReport::unreadable`].
@@ -384,34 +448,41 @@ pub struct FlagReport {
 ///
 /// Fails when inspecting or flagging `target_fd` fails.
 pub fn set_nocow_tree(target_fd: BorrowedFd<'_>) -> io::Result<FlagReport> {
-    let root_dev = fstat(target_fd).map_err(io::Error::from)?.st_dev;
+    let scope = MountScope::of(target_fd)?;
     let mut report = FlagReport::default();
     if set_nocow(target_fd)? {
         report.updated += 1;
     } else {
         report.already_set += 1;
     }
-    flag_children(target_fd, root_dev, &mut report)?;
+    flag_children(target_fd, scope, &mut report)?;
     Ok(report)
 }
 
-fn flag_children(dir: BorrowedFd<'_>, root_dev: u64, report: &mut FlagReport) -> io::Result<()> {
-    let names = read_dir_names(dir)?;
+fn flag_children(
+    dir: BorrowedFd<'_>,
+    scope: MountScope,
+    report: &mut FlagReport,
+) -> io::Result<()> {
+    let names = match read_dir_names(dir) {
+        Ok(names) => names,
+        Err(err) if is_permission(&err) => {
+            report.unreadable += 1;
+            return Ok(());
+        }
+        Err(err) => return Err(err),
+    };
     for name in names {
-        let Some(child) = open_same_dev_subdir(dir, &name, root_dev, &mut report.unreadable)?
-        else {
+        let Some(child) = open_same_mount_subdir(dir, &name, scope, &mut report.unreadable)? else {
             continue;
         };
         match set_nocow(child.as_fd()) {
             Ok(true) => report.updated += 1,
             Ok(false) => report.already_set += 1,
-            Err(err) if is_permission(&err) => {
-                report.unreadable += 1;
-                continue;
-            }
+            Err(err) if is_permission(&err) => report.unreadable += 1,
             Err(err) => return Err(err),
         }
-        flag_children(child.as_fd(), root_dev, report)?;
+        flag_children(child.as_fd(), scope, report)?;
     }
     Ok(())
 }
@@ -461,9 +532,9 @@ impl CowScan {
 ///
 /// Fails when inspecting `target_fd` itself fails with a non-permission error.
 pub fn scan_cow_tree(target_fd: BorrowedFd<'_>, cap: Option<usize>) -> io::Result<CowScan> {
-    let root_dev = fstat(target_fd).map_err(io::Error::from)?.st_dev;
+    let scope = MountScope::of(target_fd)?;
     let mut state = ScanState {
-        root_dev,
+        scope,
         cap,
         seen_inodes: HashSet::new(),
         scan: CowScan::default(),
@@ -474,7 +545,7 @@ pub fn scan_cow_tree(target_fd: BorrowedFd<'_>, cap: Option<usize>) -> io::Resul
 }
 
 struct ScanState {
-    root_dev: u64,
+    scope: MountScope,
     cap: Option<usize>,
     seen_inodes: HashSet<(u64, u64)>,
     scan: CowScan,
@@ -509,19 +580,27 @@ impl ScanState {
     }
 
     fn walk_dir(&mut self, dir: BorrowedFd<'_>) -> io::Result<()> {
-        let names = match read_dir_names(dir) {
-            Ok(names) => names,
-            Err(err) if is_permission(&err) => {
+        let stream = match sys::openat(dir, ".", ROOT_DIR_FLAGS, Mode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::ACCESS | Errno::PERM) => {
                 self.scan.unreadable += 1;
                 return Ok(());
             }
-            Err(err) => return Err(err),
+            Err(err) => return Err(io::Error::from(err)),
         };
-        for name in names {
+        let mut buf = [MaybeUninit::<u8>::uninit(); 8192];
+        let mut iter = RawDir::new(&stream, &mut buf);
+        while let Some(entry) = iter.next() {
+            let entry = entry.map_err(io::Error::from)?;
+            let bytes = entry.file_name().to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
             if self.hit_cap() {
                 return Ok(());
             }
-            self.visit_entry(dir, &name)?;
+            self.scan.entries_checked += 1;
+            self.visit_entry(dir, OsStr::from_bytes(bytes))?;
         }
         Ok(())
     }
@@ -536,10 +615,9 @@ impl ScanState {
             }
             Err(err) => return Err(io::Error::from(err)),
         };
-        if stat.st_dev != self.root_dev {
+        if stat.st_dev != self.scope.dev {
             return Ok(());
         }
-        self.scan.entries_checked += 1;
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => self.visit_subdir(dir, name),
             FileType::RegularFile => self.visit_file(dir, name),
@@ -561,8 +639,7 @@ impl ScanState {
             }
             Err(err) => return Err(io::Error::from(err)),
         };
-        let stat = fstat(&child).map_err(io::Error::from)?;
-        if stat.st_dev != self.root_dev {
+        if !self.scope.contains(child.as_fd())? {
             return Ok(());
         }
         self.check_dir_flags(child.as_fd())?;
@@ -580,7 +657,7 @@ impl ScanState {
             Err(err) => return Err(io::Error::from(err)),
         };
         let stat = fstat(&file).map_err(io::Error::from)?;
-        if stat.st_dev != self.root_dev
+        if stat.st_dev != self.scope.dev
             || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
         {
             return Ok(());
@@ -619,10 +696,10 @@ impl ScanState {
     }
 }
 
-fn open_same_dev_subdir(
+fn open_same_mount_subdir(
     dir: BorrowedFd<'_>,
     name: &OsStr,
-    root_dev: u64,
+    scope: MountScope,
     unreadable: &mut usize,
 ) -> io::Result<Option<OwnedFd>> {
     let stat = match sys::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW) {
@@ -634,14 +711,11 @@ fn open_same_dev_subdir(
         }
         Err(err) => return Err(io::Error::from(err)),
     };
-    if stat.st_dev != root_dev || FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
+    if stat.st_dev != scope.dev || FileType::from_raw_mode(stat.st_mode) != FileType::Directory {
         return Ok(None);
     }
     match sys::openat(dir, name, SUBDIR_FLAGS, Mode::empty()) {
-        Ok(fd) => {
-            let child_stat = fstat(&fd).map_err(io::Error::from)?;
-            Ok((child_stat.st_dev == root_dev).then_some(fd))
-        }
+        Ok(fd) => Ok(scope.contains(fd.as_fd())?.then_some(fd)),
         Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => Ok(None),
         Err(Errno::ACCESS | Errno::PERM) => {
             *unreadable += 1;
@@ -671,7 +745,7 @@ fn read_dir_names(dir: BorrowedFd<'_>) -> io::Result<Vec<OsString>> {
 
 #[cfg(test)]
 mod tests {
-    use std::fs::{self, File};
+    use std::fs;
     use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     use tempfile::TempDir;
@@ -754,6 +828,7 @@ mod tests {
         assert!(matches!(outcome, Ancestor::Unreadable { path, .. } if path == locked));
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn set_nocow_clears_compr_and_nocomp_in_two_ioctls_and_is_idempotent() {
         let tmp = TempDir::new().unwrap();
@@ -764,7 +839,7 @@ mod tests {
         fake::mark_test_flag(&state, "nocomp", &dir);
 
         fake::with_state(&state, || {
-            let file = File::open(&dir).unwrap();
+            let file = fs::File::open(&dir).unwrap();
             // Single ioctl setting NOCOW while COMPR/NOCOMP exist must fail with EINVAL.
             let single = set_flags(file.as_fd(), IFlags::NOCOW).unwrap_err();
             assert_eq!(single.raw_os_error(), Some(Errno::INVAL.raw_os_error()));
@@ -776,6 +851,27 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn set_nocow_restores_compression_flags_when_second_ioctl_fails() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let dir = tmp.path().join("zoned");
+        fs::create_dir(&dir).unwrap();
+        fake::mark_test_flag(&state, "compr", &dir);
+        fake::mark_test_flag(&state, "fail_nocow_eperm", &dir);
+
+        fake::with_state(&state, || {
+            let file = fs::File::open(&dir).unwrap();
+            let err = set_nocow(file.as_fd()).unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+            let restored = get_flags(file.as_fd()).unwrap();
+            assert!(restored.contains(IFlags::COMPRESSED));
+            assert!(!restored.contains(IFlags::NOCOW));
+        });
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn per_target_btrfs_respects_nonbtrfs_submount_and_subvolume_root() {
         let tmp = TempDir::new().unwrap();
@@ -794,13 +890,16 @@ mod tests {
 
         fake::with_state(&state, || {
             assert!(is_btrfs_path(&root).unwrap());
+            assert!(is_btrfs_statfs(&root).unwrap());
             assert!(!is_btrfs_path(&sub).unwrap());
-            let fd = File::open(&subvol).unwrap();
+            assert!(!is_btrfs_statfs(&sub).unwrap());
+            let fd = fs::File::open(&subvol).unwrap();
             let meta = fs::symlink_metadata(&subvol).unwrap();
             assert!(is_subvolume_root(&meta, fd.as_fd(), &subvol).unwrap());
         });
     }
 
+    #[cfg(debug_assertions)]
     fn setup_scan_fixture(tmp: &Path) -> (PathBuf, PathBuf) {
         let state = tmp.join("state");
         let db = tmp.join("db");
@@ -822,13 +921,14 @@ mod tests {
         (state, db)
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn scan_cow_tree_counts_cow_hardlinks_and_immutable() {
         let tmp = TempDir::new().unwrap();
         let (state, db) = setup_scan_fixture(tmp.path());
 
         fake::with_state(&state, || {
-            let fd = File::open(&db).unwrap();
+            let fd = fs::File::open(&db).unwrap();
             let full = scan_cow_tree(fd.as_fd(), None).unwrap();
             // `sub` lacks +C; cow_a, cow_link, immut lack +C (3 files);
             // deduplicated cow bytes = 10 (cow_a+hardlink) + 2 (immut) = 12.
@@ -851,6 +951,7 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn scan_cow_tree_counts_special_files() {
         let tmp = TempDir::new().unwrap();
@@ -861,20 +962,21 @@ mod tests {
         fake::mark_test_flag(&state, "nocow", &db);
 
         fake::with_state(&state, || {
-            let fd = File::open(&db).unwrap();
+            let fd = fs::File::open(&db).unwrap();
             let scan = scan_cow_tree(fd.as_fd(), None).unwrap();
             assert_eq!(scan.special_files, 1);
             assert!(scan.is_clean());
         });
     }
 
+    #[cfg(debug_assertions)]
     #[test]
     fn scan_cow_tree_respects_cap_and_set_nocow_tree_flags_subdirs() {
         let tmp = TempDir::new().unwrap();
         let (state, db) = setup_scan_fixture(tmp.path());
 
         fake::with_state(&state, || {
-            let fd = File::open(&db).unwrap();
+            let fd = fs::File::open(&db).unwrap();
             let capped = scan_cow_tree(fd.as_fd(), Some(2)).unwrap();
             assert!(capped.capped);
             assert!(!capped.is_clean());
@@ -891,6 +993,34 @@ mod tests {
         });
     }
 
+    #[cfg(debug_assertions)]
+    #[test]
+    fn set_nocow_tree_continues_into_readable_dir_after_flag_eperm() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let db = tmp.path().join("db");
+        let foreign = db.join("foreign");
+        let owned = foreign.join("owned");
+        fs::create_dir_all(&owned).unwrap();
+        fake::mark_test_flag(&state, "fail_eperm", &foreign);
+
+        fake::with_state(&state, || {
+            let fd = fs::File::open(&db).unwrap();
+            let report = set_nocow_tree(fd.as_fd()).unwrap();
+            assert_eq!(
+                report,
+                FlagReport {
+                    updated: 2,
+                    already_set: 0,
+                    unreadable: 1,
+                }
+            );
+            let owned_fd = fs::File::open(&owned).unwrap();
+            assert!(has_nocow(owned_fd.as_fd()).unwrap());
+        });
+    }
+
+    #[cfg(debug_assertions)]
     #[test]
     fn set_nocow_propagates_injected_eperm() {
         let tmp = TempDir::new().unwrap();
@@ -899,7 +1029,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         fake::mark_test_flag(&state, "fail_eperm", &dir);
         fake::with_state(&state, || {
-            let file = File::open(&dir).unwrap();
+            let file = fs::File::open(&dir).unwrap();
             let err = set_nocow(file.as_fd()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         });

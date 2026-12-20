@@ -33,6 +33,7 @@ struct State {
     append: BTreeSet<(u64, u64)>,
     subvol: BTreeSet<(u64, u64)>,
     fail_set: BTreeMap<(u64, u64), i32>,
+    fail_nocow: BTreeMap<(u64, u64), i32>,
 }
 
 #[cfg(test)]
@@ -98,6 +99,7 @@ fn parse_line(line: &str, state: &mut State) {
         "append" => insert_inode(&mut state.append, rest),
         "subvol" => insert_inode(&mut state.subvol, rest),
         "fail_set" => parse_fail_set(&mut state.fail_set, rest),
+        "fail_nocow" => parse_fail_set(&mut state.fail_nocow, rest),
         _ => {}
     }
 }
@@ -149,6 +151,9 @@ fn write_state(path: &Path, state: &State) -> io::Result<()> {
     write_inodes(&mut out, "subvol", &state.subvol);
     for ((dev, ino), errno) in &state.fail_set {
         let _ = writeln!(out, "fail_set {dev}:{ino} {errno}");
+    }
+    for ((dev, ino), errno) in &state.fail_nocow {
+        let _ = writeln!(out, "fail_nocow {dev}:{ino} {errno}");
     }
     replace(path, out.as_bytes(), AtomicWrite::ephemeral()).map_err(io::Error::other)
 }
@@ -244,6 +249,11 @@ fn set_flags_inner(file: &Path, fd: BorrowedFd<'_>, flags: IFlags) -> io::Result
     if let Some(&errno) = state.fail_set.get(&inode) {
         return Err(io::Error::from_raw_os_error(errno));
     }
+    if flags.contains(IFlags::NOCOW)
+        && let Some(&errno) = state.fail_nocow.get(&inode)
+    {
+        return Err(io::Error::from_raw_os_error(errno));
+    }
     let old_has_compr = state.compr.contains(&inode) || state.nocomp.contains(&inode);
     if flags.contains(IFlags::NOCOW) && old_has_compr {
         return Err(io::Error::from(Errno::INVAL));
@@ -331,6 +341,9 @@ pub(super) fn mark_test_flag(state_file: &Path, kind: &str, path: &Path) {
         }
         "fail_eperm" => {
             state.fail_set.insert(inode, Errno::PERM.raw_os_error());
+        }
+        "fail_nocow_eperm" => {
+            state.fail_nocow.insert(inode, Errno::PERM.raw_os_error());
         }
         other => panic!("unknown flag {other}"),
     }
