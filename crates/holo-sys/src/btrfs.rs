@@ -448,6 +448,21 @@ pub fn same_mount_fd(a: BorrowedFd<'_>, b: BorrowedFd<'_>) -> io::Result<bool> {
 ///
 /// Fails when inspecting or flagging `target_fd` fails.
 pub fn set_nocow_tree(target_fd: BorrowedFd<'_>) -> io::Result<FlagReport> {
+    set_nocow_tree_until(target_fd, || false)
+}
+
+/// Like [`set_nocow_tree`], stopping early with [`io::ErrorKind::Interrupted`]
+/// whenever `cancelled` returns `true` between directory updates.
+///
+/// # Errors
+///
+/// Fails when inspecting or flagging `target_fd` fails, or with
+/// [`io::ErrorKind::Interrupted`] if `cancelled` returns `true`.
+pub fn set_nocow_tree_until(
+    target_fd: BorrowedFd<'_>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<FlagReport> {
+    check_cancelled(&cancelled)?;
     let scope = MountScope::of(target_fd)?;
     let mut report = FlagReport::default();
     if set_nocow(target_fd)? {
@@ -455,15 +470,24 @@ pub fn set_nocow_tree(target_fd: BorrowedFd<'_>) -> io::Result<FlagReport> {
     } else {
         report.already_set += 1;
     }
-    flag_children(target_fd, scope, &mut report)?;
+    flag_children(target_fd, scope, &mut report, &cancelled)?;
     Ok(report)
+}
+
+fn check_cancelled(cancelled: &dyn Fn() -> bool) -> io::Result<()> {
+    if cancelled() {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "interrupted"));
+    }
+    Ok(())
 }
 
 fn flag_children(
     dir: BorrowedFd<'_>,
     scope: MountScope,
     report: &mut FlagReport,
+    cancelled: &dyn Fn() -> bool,
 ) -> io::Result<()> {
+    check_cancelled(cancelled)?;
     let names = match read_dir_names(dir) {
         Ok(names) => names,
         Err(err) if is_permission(&err) => {
@@ -473,6 +497,7 @@ fn flag_children(
         Err(err) => return Err(err),
     };
     for name in names {
+        check_cancelled(cancelled)?;
         let Some(child) = open_same_mount_subdir(dir, &name, scope, &mut report.unreadable)? else {
             continue;
         };
@@ -482,7 +507,7 @@ fn flag_children(
             Err(err) if is_permission(&err) => report.unreadable += 1,
             Err(err) => return Err(err),
         }
-        flag_children(child.as_fd(), scope, report)?;
+        flag_children(child.as_fd(), scope, report, cancelled)?;
     }
     Ok(())
 }
@@ -524,34 +549,59 @@ impl CowScan {
     }
 }
 
-/// Recursively inspects `target_fd` on the same `st_dev` without following
-/// symlinks or modifying files. When `cap` is `Some(limit)`, stops after
-/// checking `limit` entries and sets [`CowScan::capped`].
+/// Recursively inspects `target_fd` on the same mount (`st_dev` and, when
+/// available, `STATX_MNT_ID`) without following symlinks or modifying files.
+/// When `cap` is `Some(limit)`, stops after checking `limit` entries and sets
+/// [`CowScan::capped`].
 ///
 /// # Errors
 ///
 /// Fails when inspecting `target_fd` itself fails with a non-permission error.
 pub fn scan_cow_tree(target_fd: BorrowedFd<'_>, cap: Option<usize>) -> io::Result<CowScan> {
+    scan_cow_tree_until(target_fd, cap, || false)
+}
+
+/// Like [`scan_cow_tree`], stopping early with [`io::ErrorKind::Interrupted`]
+/// whenever `cancelled` returns `true`.
+///
+/// # Errors
+///
+/// Fails when inspecting `target_fd` itself fails with a non-permission error,
+/// or with [`io::ErrorKind::Interrupted`] if `cancelled` returns `true`.
+pub fn scan_cow_tree_until(
+    target_fd: BorrowedFd<'_>,
+    cap: Option<usize>,
+    cancelled: impl Fn() -> bool,
+) -> io::Result<CowScan> {
+    check_cancelled(&cancelled)?;
     let scope = MountScope::of(target_fd)?;
     let mut state = ScanState {
         scope,
         cap,
+        cancelled: &cancelled,
         seen_inodes: HashSet::new(),
         scan: CowScan::default(),
     };
     state.check_dir_flags(target_fd)?;
-    state.walk_dir(target_fd)?;
+    // Open one independent stream at the root so the caller's descriptor
+    // offset is untouched; subdirectories reuse their own open descriptor.
+    match sys::openat(target_fd, ".", ROOT_DIR_FLAGS, Mode::empty()) {
+        Ok(stream) => state.walk_dir(stream.as_fd())?,
+        Err(Errno::ACCESS | Errno::PERM) => state.scan.unreadable += 1,
+        Err(err) => return Err(io::Error::from(err)),
+    }
     Ok(state.scan)
 }
 
-struct ScanState {
+struct ScanState<'a> {
     scope: MountScope,
     cap: Option<usize>,
+    cancelled: &'a dyn Fn() -> bool,
     seen_inodes: HashSet<(u64, u64)>,
     scan: CowScan,
 }
 
-impl ScanState {
+impl ScanState<'_> {
     fn hit_cap(&mut self) -> bool {
         if self
             .cap
@@ -580,17 +630,10 @@ impl ScanState {
     }
 
     fn walk_dir(&mut self, dir: BorrowedFd<'_>) -> io::Result<()> {
-        let stream = match sys::openat(dir, ".", ROOT_DIR_FLAGS, Mode::empty()) {
-            Ok(fd) => fd,
-            Err(Errno::ACCESS | Errno::PERM) => {
-                self.scan.unreadable += 1;
-                return Ok(());
-            }
-            Err(err) => return Err(io::Error::from(err)),
-        };
         let mut buf = [MaybeUninit::<u8>::uninit(); 8192];
-        let mut iter = RawDir::new(&stream, &mut buf);
+        let mut iter = RawDir::new(dir, &mut buf);
         while let Some(entry) = iter.next() {
+            check_cancelled(self.cancelled)?;
             let entry = entry.map_err(io::Error::from)?;
             let bytes = entry.file_name().to_bytes();
             if bytes == b"." || bytes == b".." {
@@ -657,8 +700,8 @@ impl ScanState {
             Err(err) => return Err(io::Error::from(err)),
         };
         let stat = fstat(&file).map_err(io::Error::from)?;
-        if stat.st_dev != self.scope.dev
-            || FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || !self.scope.contains(file.as_fd())?
         {
             return Ok(());
         }
@@ -1032,6 +1075,40 @@ mod tests {
             let file = fs::File::open(&dir).unwrap();
             let err = set_nocow(file.as_fd()).unwrap_err();
             assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        });
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    fn set_nocow_tree_until_and_scan_cow_tree_until_stop_on_cancellation() {
+        use std::cell::Cell;
+
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let db = tmp.path().join("db");
+        fs::create_dir_all(db.join("a")).unwrap();
+        fs::create_dir_all(db.join("b")).unwrap();
+        fs::write(db.join("a/one.db"), b"1234").unwrap();
+
+        fake::with_state(&state, || {
+            let fd = fs::File::open(&db).unwrap();
+            let checks = Cell::new(0_usize);
+            let err = set_nocow_tree_until(fd.as_fd(), || {
+                let n = checks.get();
+                checks.set(n + 1);
+                n >= 2
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+
+            let scan_checks = Cell::new(0_usize);
+            let scan_err = scan_cow_tree_until(fd.as_fd(), None, || {
+                let n = scan_checks.get();
+                scan_checks.set(n + 1);
+                n >= 2
+            })
+            .unwrap_err();
+            assert_eq!(scan_err.kind(), io::ErrorKind::Interrupted);
         });
     }
 }
