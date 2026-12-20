@@ -2,16 +2,18 @@
 //! `holo __helper` (`CHOWN`, `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `SETFCAP`).
 
 use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::os::fd::{AsFd as _, BorrowedFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{MetadataExt as _, symlink};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_sys::btrfs::{
     Ancestor, deepest_existing_ancestor, is_btrfs_fd, is_subvolume_root, note_created_in_dir,
-    scan_cow_tree, set_nocow,
+    same_mount_fd, scan_cow_tree, set_nocow,
 };
 use holo_sys::fs::{hidden_sibling, parent_dir, sync_dir};
 use rustix::fs::{
@@ -65,7 +67,7 @@ struct DirMeta {
     mode: Mode,
     atime: Timespec,
     mtime: Timespec,
-    xattrs: Vec<(String, Vec<u8>)>,
+    xattrs: Vec<(OsString, Vec<u8>)>,
 }
 
 struct EntryMeta<'a> {
@@ -75,7 +77,7 @@ struct EntryMeta<'a> {
     mode: Mode,
     atime: Timespec,
     mtime: Timespec,
-    xattrs: &'a [(String, Vec<u8>)],
+    xattrs: &'a [(OsString, Vec<u8>)],
 }
 
 /// Copies `live` into a new `0o700` `+C` sibling `stage` without reflinks,
@@ -129,9 +131,19 @@ pub(crate) fn swap_target(
     let old_root = parent_dir(old_slot);
     ensure_private_old_root(old_root)?;
 
-    at::renameat_with(CWD, stage, CWD, live, RenameFlags::EXCHANGE)
-        .with_context(|| format!("exchange {} with {}", live.display(), stage.display()))?;
-    sync_dir(parent_dir(live))?;
+    if let Err(err) = at::renameat_with(CWD, stage, CWD, live, RenameFlags::EXCHANGE) {
+        let _ = fs::remove_dir(old_root);
+        return Err(err)
+            .with_context(|| format!("exchange {} with {}", live.display(), stage.display()));
+    }
+    sync_dir(parent_dir(live)).with_context(|| {
+        format!(
+            "new nodatacow data is already live at {}, original Copy-on-Write data remains at {}, \
+             but syncing parent directory failed",
+            live.display(),
+            stage.display()
+        )
+    })?;
 
     move_old_copy(live, stage, old_slot, old_root, time)
 }
@@ -147,8 +159,11 @@ fn open_validated_live(bind_source: &Path, live: &Path) -> Result<(OwnedFd, u64)
     let parent = parent_dir(live);
     let parent_meta = fs::symlink_metadata(parent)?;
     let live_meta = fs::symlink_metadata(live)?;
+    let same_mount_as_parent = File::open(parent)
+        .and_then(|parent_file| same_mount_fd(parent_file.as_fd(), live_fd.as_fd()))
+        .unwrap_or(stat.st_dev == parent_meta.dev());
     ensure!(
-        stat.st_dev == parent_meta.dev() && !is_subvolume_root(&live_meta, live_fd.as_fd(), live)?,
+        same_mount_as_parent && !is_subvolume_root(&live_meta, live_fd.as_fd(), live)?,
         "{} is a mount point or btrfs subvolume root",
         live.display()
     );
@@ -228,7 +243,6 @@ fn copy_and_verify(
     };
     copier.copy_dir(live_fd, live, stage_fd.as_fd(), stage)?;
     copier.flush_progress();
-    apply_dirs_bottom_up(copier.dirs)?;
 
     let verified = scan_cow_tree(stage_fd.as_fd(), None)
         .with_context(|| format!("verify {}", stage.display()))?;
@@ -249,6 +263,7 @@ fn copy_and_verify(
         verified.total_files,
         verified.total_bytes
     );
+    apply_dirs_bottom_up(copier.dirs)?;
     sync_dir(stage)?;
     sync_dir(parent_dir(stage))?;
     Ok(CopyStats {
@@ -317,6 +332,7 @@ impl<W: Write> Copier<'_, W> {
         let child_meta = fs::symlink_metadata(child_src)?;
         ensure!(
             child_stat.st_dev == self.root_dev
+                && same_mount_fd(src_fd, child_src_fd.as_fd())?
                 && !is_subvolume_root(&child_meta, child_src_fd.as_fd(), child_src)?,
             "{} is a nested mount point or btrfs subvolume",
             child_src.display()
@@ -377,10 +393,6 @@ impl<W: Write> Copier<'_, W> {
             "file {} changed size while copying ({expected_len} -> {written} bytes)",
             src_path.display()
         );
-        dst_file
-            .sync_all()
-            .with_context(|| format!("sync {}", dst_path.display()))?;
-        drop(dst_file);
 
         let xattrs = read_filtered_xattrs(src_path)?;
         apply_entry_meta(
@@ -401,6 +413,10 @@ impl<W: Write> Copier<'_, W> {
                 xattrs: &xattrs,
             },
         )?;
+        dst_file
+            .sync_all()
+            .with_context(|| format!("sync {}", dst_path.display()))?;
+        drop(dst_file);
         self.inodes.insert(key, dst_path.to_path_buf());
         self.files += 1;
         self.unique_bytes = self.unique_bytes.saturating_add(written);
@@ -467,27 +483,28 @@ fn apply_dirs_bottom_up(mut dirs: Vec<DirMeta>) -> Result<()> {
     Ok(())
 }
 
-/// Reads extended attributes of `path`, keeping POSIX ACLs and file
-/// capabilities while skipping other `security.*` attributes and `btrfs.*`
-/// attributes (setting `btrfs.compression` on `+C` inodes fails with `EINVAL`).
-fn read_filtered_xattrs(path: &Path) -> Result<Vec<(String, Vec<u8>)>> {
+/// Reads extended attributes of `path`, preserving raw non-UTF-8 names,
+/// POSIX ACLs, and file capabilities while skipping other `security.*`
+/// attributes and `btrfs.*` attributes (setting `btrfs.compression` on `+C`
+/// inodes fails with `EINVAL`).
+fn read_filtered_xattrs(path: &Path) -> Result<Vec<(OsString, Vec<u8>)>> {
     let raw = list_xattr_names(path)?;
     let mut out = Vec::new();
     for name_bytes in raw.split(|&b| b == 0).filter(|n| !n.is_empty()) {
-        let name = std::str::from_utf8(name_bytes).context("invalid xattr name")?;
-        if !keep_xattr(name) {
+        if !keep_xattr(name_bytes) {
             continue;
         }
+        let name = OsStr::from_bytes(name_bytes);
         if let Some(value) = read_xattr_value(path, name)? {
-            out.push((name.to_owned(), value));
+            out.push((name.to_os_string(), value));
         }
     }
     Ok(out)
 }
 
-fn keep_xattr(name: &str) -> bool {
-    let allowed_security = !name.starts_with("security.") || name == "security.capability";
-    allowed_security && !name.starts_with("btrfs.")
+fn keep_xattr(name: &[u8]) -> bool {
+    let allowed_security = !name.starts_with(b"security.") || name == b"security.capability";
+    allowed_security && !name.starts_with(b"btrfs.")
 }
 
 fn apply_entry_meta(path: &Path, meta: &EntryMeta<'_>) -> Result<()> {
@@ -512,7 +529,9 @@ fn apply_entry_meta(path: &Path, meta: &EntryMeta<'_>) -> Result<()> {
             Ok(()) => {}
             Err(Errno::NOTSUP | Errno::PERM) if meta.is_symlink => {}
             Err(err) => {
-                return Err(err).with_context(|| format!("set xattr {name} on {}", path.display()));
+                return Err(err).with_context(|| {
+                    format!("set xattr {} on {}", name.to_string_lossy(), path.display())
+                });
             }
         }
     }
@@ -611,12 +630,13 @@ mod tests {
 
     #[test]
     fn keep_xattr_allows_user_acls_and_capabilities_but_drops_btrfs_and_other_security() {
-        assert!(keep_xattr("user.note"));
-        assert!(keep_xattr("system.posix_acl_access"));
-        assert!(keep_xattr("system.posix_acl_default"));
-        assert!(keep_xattr("security.capability"));
-        assert!(!keep_xattr("security.selinux"));
-        assert!(!keep_xattr("btrfs.compression"));
-        assert!(!keep_xattr("btrfs.other"));
+        assert!(keep_xattr(b"user.note"));
+        assert!(keep_xattr(b"user.\xff"));
+        assert!(keep_xattr(b"system.posix_acl_access"));
+        assert!(keep_xattr(b"system.posix_acl_default"));
+        assert!(keep_xattr(b"security.capability"));
+        assert!(!keep_xattr(b"security.selinux"));
+        assert!(!keep_xattr(b"btrfs.compression"));
+        assert!(!keep_xattr(b"btrfs.other"));
     }
 }

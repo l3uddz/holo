@@ -7,9 +7,12 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::fs;
+use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use holo_sys::btrfs::is_btrfs_statfs;
 use holo_sys::fs::existing_prefix_or_dangling;
 use serde_json::Value;
 
@@ -353,6 +356,90 @@ pub fn resolve_service(
         targets: prune_targets(targets),
         skipped,
     })
+}
+
+/// Resolves `holo.btrfs.nocow` for `holo restore` without following live
+/// symlinks beneath `data_dir`, returning `(app_name, relative_dir)` pairs.
+///
+/// Matches container paths against all container mounts (same longest-prefix
+/// shadowing rules as [`resolve_service`]), then lexically strips `canon_data`
+/// or `raw_data_dir` from each winning writable bind source so a live symlink
+/// inside the app directory being replaced cannot redirect `+C` marking to
+/// another app.
+///
+/// # Errors
+///
+/// Fails on invalid `holo.btrfs.nocow` syntax.
+pub fn resolve_service_for_restore(
+    service: &str,
+    label: Option<&str>,
+    mounts: &[Mount],
+    raw_data_dir: &Path,
+    canon_data: &Path,
+) -> Result<Vec<(String, PathBuf)>> {
+    let Some(raw) = label else {
+        return Ok(Vec::new());
+    };
+    let entries = parse_entries(service, raw)?;
+    let mut out = Vec::new();
+    for entry in &entries {
+        if let Some(pair) = resolve_restore_entry(entry, mounts, raw_data_dir, canon_data) {
+            out.push(pair);
+        }
+    }
+    Ok(out)
+}
+
+fn resolve_restore_entry(
+    entry: &Entry,
+    mounts: &[Mount],
+    raw_data_dir: &Path,
+    canon_data: &Path,
+) -> Option<(String, PathBuf)> {
+    let mount = winning_mount(&entry.path, mounts)?;
+    let MountKind::Bind {
+        source,
+        read_only: false,
+    } = &mount.kind
+    else {
+        return None;
+    };
+    let normalized = normalize_host_path(source)?;
+    let rel_bind = normalized
+        .strip_prefix(canon_data)
+        .or_else(|_| normalized.strip_prefix(raw_data_dir))
+        .ok()?;
+    let suffix = entry.path.strip_prefix(&mount.target).ok()?;
+    let rel_full = if suffix.as_os_str().is_empty() {
+        rel_bind.to_path_buf()
+    } else {
+        rel_bind.join(suffix)
+    };
+    let mut parts = rel_full.components();
+    let Component::Normal(app) = parts.next()? else {
+        return None;
+    };
+    let app_name = app.to_str()?.to_owned();
+    let sub: PathBuf = parts.collect();
+    let rel_dir = if sub.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        sub
+    };
+    Some((app_name, rel_dir))
+}
+
+fn normalize_host_path(path: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => out.push(part),
+            Component::ParentDir | Component::Prefix(_) => return None,
+        }
+    }
+    out.is_absolute().then_some(out)
 }
 
 /// Adapter 2: validates `holo.btrfs.nocow` across every service of an
@@ -731,8 +818,10 @@ fn winning_mount<'a>(container_path: &Path, mounts: &'a [Mount]) -> Option<&'a M
     best.map(|(_, _, mount)| mount)
 }
 
-/// Prunes duplicates and nested descendants, returning targets sorted by
-/// `host_path`.
+/// Prunes duplicates and nested descendants on the same filesystem mount,
+/// returning targets sorted by `host_path`. Descendants on a different device
+/// or btrfs boundary (for example a btrfs submount under an ext4 parent) are
+/// kept so they are still inspected independently.
 #[must_use]
 pub fn prune_targets(mut targets: Vec<Target>) -> Vec<Target> {
     targets.sort_by(|a, b| {
@@ -745,16 +834,44 @@ pub fn prune_targets(mut targets: Vec<Target>) -> Vec<Target> {
     });
     let mut kept: Vec<Target> = Vec::with_capacity(targets.len());
     for candidate in targets {
-        if kept
-            .iter()
-            .any(|ancestor| candidate.host_path.starts_with(&ancestor.host_path))
-        {
+        let covered = kept.iter().any(|ancestor| {
+            candidate.host_path == ancestor.host_path
+                || (candidate.host_path.starts_with(&ancestor.host_path)
+                    && same_fs_boundary(&ancestor.host_path, &candidate.host_path))
+        });
+        if covered {
             continue;
         }
         kept.push(candidate);
     }
     kept.sort_by(|a, b| a.host_path.cmp(&b.host_path));
     kept
+}
+
+fn same_fs_boundary(ancestor: &Path, descendant: &Path) -> bool {
+    let Some((anc_path, anc_dev)) = deepest_existing_dev(ancestor) else {
+        return true;
+    };
+    let Some((desc_path, desc_dev)) = deepest_existing_dev(descendant) else {
+        return true;
+    };
+    if anc_dev != desc_dev {
+        return false;
+    }
+    match (is_btrfs_statfs(&anc_path), is_btrfs_statfs(&desc_path)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => true,
+    }
+}
+
+fn deepest_existing_dev(path: &Path) -> Option<(PathBuf, u64)> {
+    let mut cur = path;
+    loop {
+        if let Ok(meta) = fs::symlink_metadata(cur) {
+            return Some((cur.to_path_buf(), meta.dev()));
+        }
+        cur = cur.parent()?;
+    }
 }
 
 /// Normalizes an absolute container path for `holo.btrfs.nocow`.
@@ -1108,5 +1225,31 @@ mod tests {
             host_path: PathBuf::from("/opt/shared/pgdata"),
         };
         assert_eq!(target_service_folder(&orphan, data, &folders), None);
+    }
+
+    #[test]
+    fn resolve_service_for_restore_ignores_live_symlinks_inside_data_dir() {
+        let tmp = TempDir::new().unwrap();
+        let data = tmp.path().canonicalize().unwrap();
+        let plex_cfg = data.join("plex/config");
+        let other_cfg = data.join("other/config");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        fs::create_dir_all(&other_cfg).unwrap();
+        symlink(&other_cfg, &plex_cfg).unwrap();
+
+        let mounts = vec![Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: plex_cfg,
+                read_only: false,
+            },
+        }];
+        let resolved =
+            resolve_service_for_restore("plex", Some("/config/Databases"), &mounts, &data, &data)
+                .unwrap();
+        assert_eq!(
+            resolved,
+            vec![("plex".to_owned(), PathBuf::from("config/Databases"))]
+        );
     }
 }

@@ -137,17 +137,16 @@ fn run_plan(
     ensure!(
         canon_data.is_dir(),
         "data_dir {} does not exist; deploy the service first",
-        canon_data.display()
+        mask_path(config, &canon_data)
     );
     let host = Host::read(&canon_data)?;
-    check_overlaps(config, &host, found.service.name(), &targets)?;
-
     let helper = Helper::prepare(config, interrupt)?;
-    let planned = scan_and_filter(&helper, &canon_data, targets)?;
+    let planned = scan_and_filter(config, &helper, &canon_data, targets)?;
     if planned.is_empty() {
         done!("nothing to migrate for {}", found.id());
         return Ok(ExitCode::SUCCESS);
     }
+    check_overlaps(config, &host, found.service.name(), &planned)?;
     let fs_summaries = check_free_space(&host, &planned)?;
     let target_paths: Vec<PathBuf> = planned
         .iter()
@@ -157,6 +156,7 @@ fn run_plan(
 
     if request.dry_run {
         print_dry_run(
+            config,
             found,
             &planned,
             &fs_summaries,
@@ -176,6 +176,10 @@ fn run_plan(
     migration.execute(&planned, containers)
 }
 
+fn mask_path(config: &Config, path: &Path) -> String {
+    config.mask_stored_values(&path.display().to_string())
+}
+
 fn resolve_service_targets(
     config: &Config,
     found: &Found,
@@ -188,44 +192,57 @@ fn resolve_service_targets(
         .into_iter()
         .map(|svc| svc.name().to_owned())
         .collect();
-    let filtered =
-        filter_compose_for_service(&resolved, found.service.name(), &all_dirs, canon_data);
-    let res = nocow::resolve_compose(&filtered, canon_data)?;
-    for skipped in &res.skipped {
+    let target_dir = found.service.name();
+    let (named, unclaimed) =
+        partition_compose_for_service(&resolved, target_dir, &all_dirs, canon_data);
+
+    let named_res = nocow::resolve_compose(&named, canon_data)?;
+    let unclaimed_res = nocow::resolve_compose(&unclaimed, canon_data)?;
+    for skipped in named_res.skipped.iter().chain(&unclaimed_res.skipped) {
         warn!(
             "{}",
             config.mask_stored_values(&skipped.warning(canon_data))
         );
     }
-    Ok(res.targets)
+    let mut targets = named_res.targets;
+    targets.extend(unclaimed_res.targets.into_iter().filter(|target| {
+        nocow::target_service_folder(target, canon_data, &all_dirs) == Some(target_dir)
+    }));
+    Ok(nocow::prune_targets(targets))
 }
 
-fn filter_compose_for_service(
+fn partition_compose_for_service(
     resolved: &Value,
     target_dir: &str,
     all_dirs: &BTreeSet<String>,
     canon_data: &Path,
-) -> Value {
+) -> (Value, Value) {
     let target_root = canon_data.join(target_dir);
-    let mut kept = Map::new();
+    let mut named = Map::new();
+    let mut unclaimed = Map::new();
     for (name, svc) in resolved
         .get("services")
         .and_then(Value::as_object)
         .into_iter()
         .flatten()
     {
-        let belongs = match nocow::owning_folder_by_name(name, all_dirs) {
-            Some(owner) => owner == target_dir,
-            None => binds_under_service_data(svc, &target_root),
-        };
-        if belongs {
-            kept.insert(name.clone(), svc.clone());
+        match nocow::owning_folder_by_name(name, all_dirs) {
+            Some(owner) if owner == target_dir => {
+                named.insert(name.clone(), svc.clone());
+            }
+            None if binds_under_service_data(svc, &target_root) => {
+                unclaimed.insert(name.clone(), svc.clone());
+            }
+            Some(_) | None => {}
         }
     }
-    Value::Object(Map::from_iter([(
-        "services".to_owned(),
-        Value::Object(kept),
-    )]))
+    let wrap = |map| {
+        Value::Object(Map::from_iter([(
+            "services".to_owned(),
+            Value::Object(map),
+        )]))
+    };
+    (wrap(named), wrap(unclaimed))
 }
 
 fn binds_under_service_data(service: &Value, target_root: &Path) -> bool {
@@ -245,47 +262,51 @@ fn check_overlaps(
     config: &Config,
     host: &Host,
     service_name: &str,
-    targets: &[Target],
+    planned: &[PlannedTarget],
 ) -> Result<()> {
     let config_paths = active_config_paths(config)?;
-    let backup_dir = manifest::backup_dir(config)
-        .ok()
-        .and_then(|path| existing_prefix_or_dangling(&path).ok());
-    for target in targets {
-        let path = &target.host_path;
+    let backup_dir = match config.backup_dir() {
+        Some(raw) => Some(existing_prefix_or_dangling(&raw).with_context(|| {
+            format!("resolve configured backup_dir {}", mask_path(config, &raw))
+        })?),
+        None => None,
+    };
+    for item in planned {
+        let path = &item.target.host_path;
+        let shown = mask_path(config, path);
         protect_config(&config_paths, service_name, path)?;
         protect_stacks(config.stacks(), service_name, path)?;
         if let Some(backup) = &backup_dir {
             ensure!(
                 !backup.starts_with(path) && !path.starts_with(backup),
-                "migrating {} overlaps backup_dir {}; keep backups outside nodatacow targets",
-                path.display(),
-                backup.display()
+                "migrating {shown} overlaps backup_dir {}; keep backups outside nodatacow targets",
+                mask_path(config, backup)
             );
         }
         ensure!(
             !host.is_mount_point(path),
-            "{} is a mount point; refusing to migrate",
-            path.display()
+            "{shown} is a mount point; refusing to migrate"
         );
         ensure!(
             !host.has_mount_below(path),
-            "{} contains a mount point; refusing to migrate",
-            path.display()
+            "{shown} contains a mount point; refusing to migrate"
         );
     }
     Ok(())
 }
 
 fn scan_and_filter(
+    config: &Config,
     helper: &Helper<'_>,
     canon_data: &Path,
     targets: Vec<Target>,
 ) -> Result<Vec<PlannedTarget>> {
     let mut planned = Vec::new();
     for target in targets {
-        let scan = helper.nocow_scan(canon_data, &target.bind_source, &target.host_path)?;
-        if check_scan_result(&target.host_path, &scan)? {
+        let scan = helper
+            .nocow_scan(canon_data, &target.bind_source, &target.host_path)
+            .map_err(|err| anyhow::anyhow!("{}", config.mask_stored_values(&format!("{err:#}"))))?;
+        if check_scan_result(config, &target.host_path, &scan)? {
             planned.push(PlannedTarget { target, scan });
         }
     }
@@ -294,58 +315,48 @@ fn scan_and_filter(
 
 /// Validates a target's scan report and returns `Ok(true)` if the target needs
 /// migration or `Ok(false)` if it should be skipped cleanly.
-fn check_scan_result(path: &Path, scan: &ScanReport) -> Result<bool> {
+fn check_scan_result(config: &Config, path: &Path, scan: &ScanReport) -> Result<bool> {
+    let shown = mask_path(config, path);
     if matches!(scan.status, ScanStatus::Ok | ScanStatus::Missing) && !scan.on_btrfs {
-        note!("{} is not on btrfs; skipping", path.display());
+        note!("{shown} is not on btrfs; skipping");
         return Ok(false);
     }
     match scan.status {
-        ScanStatus::Missing => {
-            bail!(
-                "{} does not exist; deploy the service first",
-                path.display()
-            )
+        ScanStatus::Missing => bail!("{shown} does not exist; deploy the service first"),
+        ScanStatus::Symlink => {
+            bail!("{shown} traverses or is a symbolic link; refusing to migrate")
         }
-        ScanStatus::Symlink => bail!(
-            "{} traverses or is a symbolic link; refusing to migrate",
-            path.display()
-        ),
-        ScanStatus::NotDir => bail!("{} is not a directory", path.display()),
-        ScanStatus::Unreadable => bail!("cannot inspect {}", path.display()),
+        ScanStatus::NotDir => bail!("{shown} is not a directory"),
+        ScanStatus::Unreadable => bail!("cannot inspect {shown}"),
         ScanStatus::Ok => {}
     }
     ensure!(
         scan.boundary != Boundary::TargetRoot,
-        "{} is a mount point or btrfs subvolume root; refusing to migrate",
-        path.display()
+        "{shown} is a mount point or btrfs subvolume root; refusing to migrate"
     );
     ensure!(
         scan.boundary != Boundary::Nested,
-        "{} contains a nested mount point or btrfs subvolume; refusing to migrate",
-        path.display()
+        "{shown} contains a nested mount point or btrfs subvolume; refusing to migrate"
     );
     ensure!(
         scan.leftover_stages.is_empty(),
-        "leftover staging folder {} exists next to {}; it may hold an unfinished copy or \
+        "leftover staging folder {} exists next to {shown}; it may hold an unfinished copy or \
          previous live data from an interrupted migration — inspect and remove it before retrying",
-        scan.leftover_stages[0],
-        path.display()
+        config.mask_stored_values(&scan.leftover_stages[0])
     );
     ensure!(
         scan.immutable_or_append == 0,
-        "{} contains {} immutable or append-only entries (+i/+a); remove those flags before migrating",
-        path.display(),
+        "{shown} contains {} immutable or append-only entries (+i/+a); remove those flags before migrating",
         scan.immutable_or_append
     );
     if scan.is_already_nocow() {
-        note!("{} is already nodatacow; skipping", path.display());
+        note!("{shown} is already nodatacow; skipping");
         return Ok(false);
     }
     ensure!(
         scan.special_files == 0,
-        "{} contains {} unsupported special file(s) (socket, FIFO, or device); \
+        "{shown} contains {} unsupported special file(s) (socket, FIFO, or device); \
          remove or stop them before migrating",
-        path.display(),
         scan.special_files
     );
     Ok(true)
@@ -385,6 +396,7 @@ fn check_free_space(host: &Host, planned: &[PlannedTarget]) -> Result<Vec<FsSumm
 }
 
 fn print_dry_run(
+    config: &Config,
     found: &Found,
     planned: &[PlannedTarget],
     fs_summaries: &[FsSummary],
@@ -398,7 +410,7 @@ fn print_dry_run(
     for item in planned {
         detail!(
             "migrate {}: {} non-+C file(s), {} uncompressed total",
-            item.target.host_path.display(),
+            mask_path(config, &item.target.host_path),
             item.scan.cow_files,
             size(item.scan.total_bytes)
         );
@@ -434,14 +446,11 @@ impl LiveMigration<'_> {
         planned: &[PlannedTarget],
         containers: Vec<stops::Target>,
     ) -> Result<ExitCode> {
-        let time = manifest::now()?;
-        let old_root = self
-            .canon_data
-            .join(format!(".{}.nocow-old-{time}", self.found.service.name()));
+        let (run_id, old_root) = unique_run_id(self.canon_data, self.found.service.name())?;
         let mut stopped = Stopped::stop(self.config, &self.found.id(), containers, self.interrupt)?;
 
-        let (succeeded, failed) = self.migrate_all(planned, &old_root, &time);
-        let start_result = stopped.start();
+        let (succeeded, failed) = self.migrate_all(planned, &old_root, &run_id);
+        let start_result = stopped.start_strict();
         self.finish(&old_root, &succeeded, failed, start_result)
     }
 
@@ -449,7 +458,7 @@ impl LiveMigration<'_> {
         &self,
         planned: &[PlannedTarget],
         old_root: &Path,
-        time: &str,
+        run_id: &str,
     ) -> (Vec<Migrated>, Option<FailedStep>) {
         let mut succeeded = Vec::new();
         for (idx, item) in planned.iter().enumerate() {
@@ -462,7 +471,7 @@ impl LiveMigration<'_> {
                     }),
                 );
             }
-            match self.migrate_one(item, idx, old_root, time) {
+            match self.migrate_one(item, idx, old_root, run_id) {
                 Ok(migrated) => succeeded.push(migrated),
                 Err(error) => {
                     return (
@@ -492,44 +501,23 @@ impl LiveMigration<'_> {
         item: &PlannedTarget,
         idx: usize,
         old_root: &Path,
-        time: &str,
+        run_id: &str,
     ) -> Result<Migrated> {
         let live = &item.target.host_path;
+        let shown_live = mask_path(self.config, live);
         let base = live
             .file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("target");
-        let stage = hidden_sibling(live, &format!(".nocow-stage-{time}"))?;
+        let stage = hidden_sibling(live, &format!(".nocow-stage-{run_id}"))?;
         let old_slot = old_root.join(format!("{idx}-{base}"));
 
-        step!("migrating {} to nodatacow", live.display());
-        let stats = match self.helper.nocow_copy(
-            self.canon_data,
-            &item.target.bind_source,
-            live,
-            &stage,
-            item.scan.total_bytes,
-        ) {
-            Ok(stats) => stats,
-            Err(err) => {
-                cleanup_pre_swap_stage(self.helper, self.canon_data, &stage);
-                return Err(err).with_context(|| format!("copy {}", live.display()));
-            }
-        };
-        let swap = self
-            .helper
-            .nocow_swap(
-                self.canon_data,
-                &item.target.bind_source,
-                live,
-                &stage,
-                &old_slot,
-                time,
-            )
-            .with_context(|| format!("swap {}", live.display()))?;
+        step!("migrating {shown_live} to nodatacow");
+        let stats = self.copy_stage(item, live, &stage, &shown_live)?;
+        self.recheck_writers(live, &stage)?;
+        let swap = self.swap_stage(item, live, &stage, &old_slot, run_id, &shown_live)?;
         done!(
-            "migrated {} ({} file(s), {})",
-            live.display(),
+            "migrated {shown_live} ({} file(s), {})",
             stats.files,
             size(stats.unique_bytes)
         );
@@ -538,6 +526,82 @@ impl LiveMigration<'_> {
             swap,
             stats,
         })
+    }
+
+    fn copy_stage(
+        &self,
+        item: &PlannedTarget,
+        live: &Path,
+        stage: &Path,
+        shown_live: &str,
+    ) -> Result<CopyStats> {
+        match self.helper.nocow_copy(
+            self.canon_data,
+            &item.target.bind_source,
+            live,
+            stage,
+            item.scan.total_bytes,
+        ) {
+            Ok(stats) => Ok(stats),
+            Err(copy_err) => {
+                if copy_err.may_clean_stage {
+                    cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
+                }
+                Err(mask_error(self.config, copy_err.error))
+                    .with_context(|| format!("copy {shown_live}"))
+            }
+        }
+    }
+
+    fn recheck_writers(&self, live: &Path, stage: &Path) -> Result<()> {
+        let live_targets = [live.to_path_buf()];
+        let active = match Containers::read(self.config)
+            .and_then(|all| all.for_nocow(&live_targets, self.canon_data))
+        {
+            Ok(active) => active,
+            Err(err) => {
+                cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
+                return Err(mask_error(self.config, err));
+            }
+        };
+        if !active.is_empty() {
+            cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
+            let names: Vec<&str> = active.iter().map(|c| c.name.as_str()).collect();
+            bail!(
+                "container(s) {} started accessing {} before swap; aborting migration",
+                names.join(", "),
+                mask_path(self.config, live)
+            );
+        }
+        Ok(())
+    }
+
+    fn swap_stage(
+        &self,
+        item: &PlannedTarget,
+        live: &Path,
+        stage: &Path,
+        old_slot: &Path,
+        run_id: &str,
+        shown_live: &str,
+    ) -> Result<SwapResult> {
+        match self.helper.nocow_swap(
+            self.canon_data,
+            &item.target.bind_source,
+            live,
+            stage,
+            old_slot,
+            run_id,
+        ) {
+            Ok(swap) => Ok(swap),
+            Err(swap_err) => {
+                if !swap_err.started {
+                    cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
+                }
+                Err(mask_error(self.config, swap_err.error))
+                    .with_context(|| format!("swap {shown_live}"))
+            }
+        }
     }
 
     fn finish(
@@ -550,7 +614,7 @@ impl LiveMigration<'_> {
         let retained = collect_old_paths(old_root, succeeded);
         if failed.is_none() && start_result.is_ok() {
             if self.keep_old {
-                report_retained(&retained);
+                report_retained(self.config, &retained);
             } else {
                 for copy in &retained {
                     self.helper.remove(self.canon_data, &copy.path)?;
@@ -559,16 +623,20 @@ impl LiveMigration<'_> {
             done!("migrated {} to btrfs nodatacow", self.found.id());
             return Ok(ExitCode::SUCCESS);
         }
-        report_partial_outcome(succeeded, failed.as_ref(), &retained);
+        report_partial_outcome(self.config, succeeded, failed.as_ref(), &retained);
         match (failed, start_result) {
             (Some(step), Ok(())) => Err(step.error),
             (None, Err(start_err)) => Err(start_err),
             (Some(step), Err(start_err)) => {
                 if !step.error.is::<Cancelled>() {
+                    let msg = self.config.mask_stored_values(&format!("{:#}", step.error));
                     if let Some(path) = step.target {
-                        warn!("migration of {} failed: {:#}", path.display(), step.error);
+                        warn!(
+                            "migration of {} failed: {msg}",
+                            mask_path(self.config, &path)
+                        );
                     } else {
-                        warn!("migration failed: {:#}", step.error);
+                        warn!("migration failed: {msg}");
                     }
                 }
                 Err(start_err)
@@ -578,14 +646,43 @@ impl LiveMigration<'_> {
     }
 }
 
-fn cleanup_pre_swap_stage(helper: &Helper<'_>, canon_data: &Path, stage: &Path) {
+fn mask_error(config: &Config, err: anyhow::Error) -> anyhow::Error {
+    if err.is::<Cancelled>() {
+        return err;
+    }
+    anyhow::anyhow!("{}", config.mask_stored_values(&format!("{err:#}")))
+}
+
+fn unique_run_id(canon_data: &Path, service_name: &str) -> Result<(String, PathBuf)> {
+    let base = manifest::now()?;
+    for attempt in 0_u32..1000 {
+        let run_id = if attempt == 0 {
+            base.clone()
+        } else {
+            format!("{base}-{attempt}")
+        };
+        let old_root = canon_data.join(format!(".{service_name}.nocow-old-{run_id}"));
+        if !old_root.try_exists()? {
+            return Ok((run_id, old_root));
+        }
+    }
+    bail!(
+        "too many existing .{service_name}.nocow-old-{base}* folders in {}",
+        canon_data.display()
+    )
+}
+
+fn cleanup_pre_swap_stage(config: &Config, helper: &Helper<'_>, canon_data: &Path, stage: &Path) {
     // Always invoke the privileged helper (do not gate on unprivileged `lstat`,
     // which returns EACCES when the target sits inside a foreign-owned 0700
     // parent directory). `extract::remove` is a no-op if `stage` does not exist.
     if let Err(cleanup) = helper.remove_cleanup(canon_data, stage) {
         warn!(
-            "staging copy stays in {}; remove it ({cleanup:#})",
-            stage.display()
+            "{}",
+            config.mask_stored_values(&format!(
+                "staging copy stays in {}; remove it ({cleanup:#})",
+                stage.display()
+            ))
         );
     }
 }
@@ -607,23 +704,23 @@ fn collect_old_paths(old_root: &Path, succeeded: &[Migrated]) -> Vec<RetainedCop
     paths
 }
 
-fn report_retained(retained: &[RetainedCopy]) {
+fn report_retained(config: &Config, retained: &[RetainedCopy]) {
     for copy in retained {
+        let shown = mask_path(config, &copy.path);
         if copy.inside_app {
             warn!(
-                "old Copy-on-Write copy kept in {} (inside the app tree due to cross-filesystem rename; remove with sudo when no longer needed)",
-                copy.path.display()
+                "old Copy-on-Write copy kept in {shown} (inside the app tree due to cross-filesystem rename; remove with sudo when no longer needed)"
             );
         } else {
             note!(
-                "old Copy-on-Write copy kept in {} (remove with sudo when no longer needed)",
-                copy.path.display()
+                "old Copy-on-Write copy kept in {shown} (remove with sudo when no longer needed)"
             );
         }
     }
 }
 
 fn report_partial_outcome(
+    config: &Config,
     succeeded: &[Migrated],
     failed: Option<&FailedStep>,
     retained: &[RetainedCopy],
@@ -631,16 +728,19 @@ fn report_partial_outcome(
     for item in succeeded {
         note!(
             "already swapped and kept live: {} ({} file(s), {})",
-            item.host_path.display(),
+            mask_path(config, &item.host_path),
             item.stats.files,
             size(item.stats.unique_bytes)
         );
     }
     if let Some(path) = failed.and_then(|step| step.target.as_ref()) {
-        warn!("failed target: {}", path.display());
+        warn!("failed target: {}", mask_path(config, path));
     }
     for copy in retained {
-        note!("old Copy-on-Write copy retained at {}", copy.path.display());
+        note!(
+            "old Copy-on-Write copy retained at {}",
+            mask_path(config, &copy.path)
+        );
     }
 }
 
@@ -651,32 +751,29 @@ mod tests {
     use std::fs;
 
     #[test]
-    fn filter_compose_matches_helpers_and_unclaimed_services_under_service_data() {
+    fn unclaimed_service_binding_two_apps_only_resolves_targets_for_requested_app() {
         let tmp = tempfile::TempDir::new().unwrap();
         let data = tmp.path().canonicalize().unwrap();
-        let all = BTreeSet::from(["app".to_owned(), "app-worker".to_owned(), "plex".to_owned()]);
+        let all = BTreeSet::from(["plex".to_owned(), "sonarr".to_owned()]);
         let resolved = json!({
             "services": {
-                "app": {},
-                "app-db": {},
-                "app-worker": {},
-                "app-worker-sidecar": {},
-                "postgres": {
-                    "volumes": [{"type": "bind", "source": data.join("app/pg"), "target": "/pg"}]
-                },
-                "other-db": {
-                    "volumes": [{"type": "bind", "source": data.join("other/pg"), "target": "/pg"}]
+                "shared-worker": {
+                    "labels": {"holo.btrfs.nocow": "/sonarr/db"},
+                    "volumes": [
+                        {"type": "bind", "source": data.join("plex/data"), "target": "/plex"},
+                        {"type": "bind", "source": data.join("sonarr/db"), "target": "/sonarr/db"}
+                    ]
                 }
             }
         });
-        let kept = filter_compose_for_service(&resolved, "app", &all, &data);
-        let names: BTreeSet<&str> = kept["services"]
-            .as_object()
-            .unwrap()
-            .keys()
-            .map(String::as_str)
+        let (_, unclaimed) = partition_compose_for_service(&resolved, "plex", &all, &data);
+        let res = nocow::resolve_compose(&unclaimed, &data).unwrap();
+        let kept: Vec<_> = res
+            .targets
+            .into_iter()
+            .filter(|t| nocow::target_service_folder(t, &data, &all) == Some("plex"))
             .collect();
-        assert_eq!(names, BTreeSet::from(["app", "app-db", "postgres"]));
+        assert_eq!(kept, []);
     }
 
     #[test]

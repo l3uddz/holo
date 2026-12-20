@@ -592,14 +592,29 @@ case "$1" in
     esac
     ;;
   inspect)
-    [ -f "$FAKE_ROOT/inspected" ] && cat "$FAKE_ROOT/inspected"
+    if [ -f "$FAKE_ROOT/writer_inspected" ] && [ -f "$FAKE_ROOT/writer_active" ]; then
+        cat "$FAKE_ROOT/writer_inspected"
+    elif [ -f "$FAKE_ROOT/inspected" ]; then
+        cat "$FAKE_ROOT/inspected"
+    fi
     ;;
-  stop) : ;;
+  stop)
+    if [ -f "$FAKE_ROOT/running" ]; then
+        grep -vx -- "$2" "$FAKE_ROOT/running" > "$FAKE_ROOT/running.tmp" || :
+        mv "$FAKE_ROOT/running.tmp" "$FAKE_ROOT/running"
+    fi
+    ;;
   start)
+    if [ "$FAKE_START_MISSING" = "$2" ]; then
+        echo "Error response from daemon: No such container: $2" >&2
+        echo "Error: failed to start containers: $2" >&2
+        exit 1
+    fi
     if [ "$FAKE_START_FAIL" = "$2" ]; then
         echo "test start failure" >&2
         exit 1
     fi
+    printf '%s\n' "$2" >> "$FAKE_ROOT/running"
     ;;
   kill)
     if [ -f "$FAKE_ROOT/$2.pid" ]; then
@@ -642,6 +657,13 @@ case "$1" in
         rc=$?
         kill -INT "$PPID"
         sleep 0.05
+        exit "$rc"
+    fi
+    if [ "$2" = nocow-copy ] && [ "$FAKE_SPAWN_WRITER" = 1 ]; then
+        "$exe" "$@"
+        rc=$?
+        printf 'bb22\n' > "$FAKE_ROOT/running"
+        touch "$FAKE_ROOT/writer_active"
         exit "$rc"
     fi
     exec "$exe" "$@"
@@ -1182,6 +1204,63 @@ fn system_btrfs_nocow_sigint_after_swap_keeps_old_copy_without_misreporting_fail
         "original-db"
     );
     assert!(fx.docker_log().contains("start aa11"));
+}
+
+#[test]
+fn system_btrfs_nocow_aborts_before_swap_on_mid_copy_writer_and_keeps_old_on_missing_container() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "original-db").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+    let writer_line = serde_json::json!([
+        "bb22", "/rogue-writer", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]);
+    let writer_text = writer_line
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| serde_json::to_string(v).unwrap())
+        .collect::<Vec<_>>()
+        .join(" ");
+    fs::write(fx.path("writer_inspected"), format!("{writer_text}\n")).unwrap();
+
+    // A writer starting during copy aborts before swap, removes staging, and leaves live untouched.
+    fx.nocow(&["media/plex"])
+        .env("FAKE_SPAWN_WRITER", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("rogue-writer"))
+        .stderr(predicate::str::contains("before swap"));
+    assert!(!fx.has_nocow(&db_dir.join("library.db")));
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".nocow-stage-").len(),
+        0
+    );
+    fs::remove_file(fx.path("writer_active")).unwrap();
+
+    // A stopped container that vanishes before restart keeps the old copy instead of deleting it.
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+    fx.nocow(&["media/plex"])
+        .env("FAKE_START_MISSING", "aa11")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("vanished before restart"))
+        .stderr(predicate::str::contains("old Copy-on-Write copy retained"));
+    assert_eq!(
+        entries_containing(&fx.path("data"), ".plex.nocow-old-").len(),
+        1
+    );
 }
 
 #[test]

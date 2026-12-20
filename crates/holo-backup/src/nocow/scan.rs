@@ -12,7 +12,8 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use holo_sys::btrfs::{
-    Ancestor, deepest_existing_ancestor, is_btrfs_fd, is_subvolume_root, scan_cow_tree,
+    Ancestor, deepest_existing_ancestor, is_btrfs_fd, is_subvolume_root, same_mount_fd,
+    scan_cow_tree,
 };
 use rustix::fs::{self as at, AtFlags, Mode, OFlags, RawDir, fstat, fstatvfs};
 use rustix::io::Errno;
@@ -138,7 +139,10 @@ fn classify_boundary(
         .with_context(|| format!("inspect parent {}", parent.display()))?;
     let target_meta =
         fs::symlink_metadata(target).with_context(|| format!("inspect {}", target.display()))?;
-    if dev != parent_meta.dev() || is_subvolume_root(&target_meta, fd, target)? {
+    let same_mount_as_parent = fs::File::open(parent)
+        .and_then(|parent_file| same_mount_fd(parent_file.as_fd(), fd))
+        .unwrap_or(dev == parent_meta.dev());
+    if !same_mount_as_parent || is_subvolume_root(&target_meta, fd, target)? {
         return Ok(Boundary::TargetRoot);
     }
     let (nested_mount, nested_subvol) = detect_nested_boundaries(fd, target, dev)?;
@@ -148,19 +152,22 @@ fn classify_boundary(
     Ok(Boundary::None)
 }
 
-/// Lists any `.<basename>.nocow-stage-*` siblings in `parent`.
+/// Lists any `.<basename>.nocow-stage-*` siblings in `parent` using raw
+/// `OsStr` byte matching so non-UTF-8 target basenames are still detected.
 pub(crate) fn find_leftover_stages(parent: &Path, target: &Path) -> Result<Vec<String>> {
-    let Some(base) = target.file_name().and_then(OsStr::to_str) else {
+    let Some(base) = target.file_name() else {
         return Ok(Vec::new());
     };
-    let prefix = format!(".{base}.nocow-stage-");
+    let mut prefix = Vec::with_capacity(base.as_bytes().len() + 14);
+    prefix.push(b'.');
+    prefix.extend_from_slice(base.as_bytes());
+    prefix.extend_from_slice(b".nocow-stage-");
     let mut found = Vec::new();
     for entry in fs::read_dir(parent).with_context(|| format!("list {}", parent.display()))? {
         let entry = entry?;
         let name = entry.file_name();
-        let text = name.to_string_lossy();
-        if text.starts_with(&prefix) {
-            found.push(text.into_owned());
+        if name.as_bytes().starts_with(&prefix) {
+            found.push(name.to_string_lossy().into_owned());
         }
     }
     found.sort();
@@ -215,6 +222,10 @@ fn walk_boundaries(
             Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR) => continue,
             Err(err) => return Err(err).with_context(|| format!("open {}", child_path.display())),
         };
+        if !same_mount_fd(dir, child.as_fd())? {
+            *nested_mount = true;
+            continue;
+        }
         let meta = fs::symlink_metadata(&child_path)?;
         if is_subvolume_root(&meta, child.as_fd(), &child_path)? {
             *nested_subvol = true;

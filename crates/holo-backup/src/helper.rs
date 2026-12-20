@@ -226,7 +226,9 @@ impl<'a> Helper<'a> {
             remap.to.gid.to_string(),
         ]);
         for dir in nocow_dirs {
-            command.arg("--nocow-dir").arg(dir);
+            let mut flag = OsString::from("--nocow-dir=");
+            flag.push(dir);
+            command.arg(flag);
         }
         command.stdin(Stdio::piped());
         self.run_restore_helper(
@@ -265,14 +267,19 @@ impl<'a> Helper<'a> {
         live: &Path,
         stage: &Path,
         total_bytes: u64,
-    ) -> Result<CopyStats> {
+    ) -> std::result::Result<CopyStats, NocowCopyError> {
         let name = self.next_name();
-        let mut command = self.command(
-            data,
-            &name,
-            &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
-            false,
-        )?;
+        let mut command = self
+            .command(
+                data,
+                &name,
+                &["CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "SETFCAP"],
+                false,
+            )
+            .map_err(|error| NocowCopyError {
+                error,
+                may_clean_stage: false,
+            })?;
         command
             .arg("nocow-copy")
             .arg(bind_source)
@@ -281,25 +288,50 @@ impl<'a> Helper<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let (mut child, ticket) = self.spawn(&name, &mut command)?;
+        let (mut child, ticket) =
+            self.spawn(&name, &mut command)
+                .map_err(|error| NocowCopyError {
+                    error,
+                    may_clean_stage: false,
+                })?;
         let stdout = child
             .stdout
             .take()
-            .context("the backup helper stdout is missing")?;
-        let label = live.file_name().map_or_else(
+            .context("the backup helper stdout is missing")
+            .map_err(|error| NocowCopyError {
+                error,
+                may_clean_stage: true,
+            })?;
+        let raw_label = live.file_name().map_or_else(
             || "nodatacow".to_owned(),
             |n| n.to_string_lossy().into_owned(),
         );
+        let label = self.config.mask_stored_values(&raw_label);
         let progress = Progress::start(&label, Total::Exact(total_bytes));
         let output = std::thread::scope(|scope| {
             let reader = scope.spawn(|| read_progress(stdout, &progress));
             let output = ticket.wait_with_output(child);
             let _ = reader.join();
             output
+        })
+        .map_err(|error| NocowCopyError {
+            error,
+            may_clean_stage: true,
         })?;
         drop(progress);
-        self.interrupt.check()?;
-        parse_helper_json(&output, "copy btrfs nodatacow target")
+        if let Err(error) = self.interrupt.check() {
+            return Err(NocowCopyError {
+                error,
+                may_clean_stage: true,
+            });
+        }
+        parse_helper_json(&output, "copy btrfs nodatacow target").map_err(|error| {
+            let preexisting = helper_message(&output.stderr).contains("already exists");
+            NocowCopyError {
+                error,
+                may_clean_stage: !preexisting,
+            }
+        })
     }
 
     pub(crate) fn nocow_swap(
@@ -310,9 +342,14 @@ impl<'a> Helper<'a> {
         stage: &Path,
         old_slot: &Path,
         time: &str,
-    ) -> Result<SwapResult> {
+    ) -> std::result::Result<SwapResult, NocowSwapError> {
         let name = self.next_name();
-        let mut command = self.command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)?;
+        let mut command = self
+            .command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)
+            .map_err(|error| NocowSwapError {
+                error,
+                started: false,
+            })?;
         command
             .arg("nocow-swap")
             .arg(bind_source)
@@ -323,13 +360,36 @@ impl<'a> Helper<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        let (child, ticket) = self.spawn(&name, &mut command)?;
-        let output = ticket.wait_with_output(child)?;
+        let (child, ticket) = self
+            .spawn(&name, &mut command)
+            .map_err(|error| NocowSwapError {
+                error,
+                started: false,
+            })?;
+        let output = ticket
+            .wait_with_output(child)
+            .map_err(|error| NocowSwapError {
+                error,
+                started: true,
+            })?;
         if output.status.success() {
-            return parse_helper_json(&output, "swap btrfs nodatacow target");
+            return parse_helper_json(&output, "swap btrfs nodatacow target").map_err(|error| {
+                NocowSwapError {
+                    error,
+                    started: true,
+                }
+            });
         }
-        self.interrupt.check()?;
-        parse_helper_json(&output, "swap btrfs nodatacow target")
+        if let Err(error) = self.interrupt.check() {
+            return Err(NocowSwapError {
+                error,
+                started: true,
+            });
+        }
+        parse_helper_json(&output, "swap btrfs nodatacow target").map_err(|error| NocowSwapError {
+            error,
+            started: true,
+        })
     }
 
     pub(crate) fn exchange(&self, data: &Path, paths: &Paths) -> Result<()> {
@@ -386,6 +446,16 @@ impl<'a> Helper<'a> {
         sent?;
         require_success(&output, operation)
     }
+}
+
+pub(crate) struct NocowCopyError {
+    pub(crate) error: anyhow::Error,
+    pub(crate) may_clean_stage: bool,
+}
+
+pub(crate) struct NocowSwapError {
+    pub(crate) error: anyhow::Error,
+    pub(crate) started: bool,
 }
 
 fn wait_extract(

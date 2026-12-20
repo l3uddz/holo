@@ -133,14 +133,24 @@ impl Containers {
     /// and warns on read-only broad binds.
     pub(crate) fn for_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<Vec<Target>> {
         let mut chosen = BTreeSet::new();
-        let mut warned = BTreeSet::new();
+        let mut ro_broad = Vec::new();
         for (i, container) in self.0.iter().enumerate() {
-            if container.applies_nocow(targets, data, &mut warned)? {
-                chosen.insert(i);
+            match container.applies_nocow(targets, data)? {
+                NocowMatch::Stop => {
+                    chosen.insert(i);
+                }
+                NocowMatch::ReadOnlyBroad(source) => ro_broad.push((i, source)),
+                NocowMatch::Ignore => {}
             }
         }
         let providers = self.providers();
         add_dependents(&providers, &mut chosen);
+        let mut warned = BTreeSet::new();
+        for (i, source) in ro_broad {
+            if !chosen.contains(&i) {
+                self.0[i].warn_broad(&source, &mut warned);
+            }
+        }
         for container in chosen.iter().map(|&i| &self.0[i]) {
             container.check_restorable()?;
         }
@@ -289,12 +299,7 @@ impl Container {
         }
     }
 
-    fn applies_nocow(
-        &self,
-        targets: &[PathBuf],
-        data: &Path,
-        warned: &mut BTreeSet<String>,
-    ) -> Result<bool> {
+    fn applies_nocow(&self, targets: &[PathBuf], data: &Path) -> Result<NocowMatch> {
         let mut affected = false;
         let mut ro_broad = None;
         for mount in self.mounts.iter().filter(|mount| mount.kind == "bind") {
@@ -317,11 +322,20 @@ impl Container {
                 affected = true;
             }
         }
-        if !affected && let Some(source) = ro_broad {
-            self.warn_broad(&source, warned);
-        }
-        Ok(affected)
+        Ok(if affected {
+            NocowMatch::Stop
+        } else if let Some(source) = ro_broad {
+            NocowMatch::ReadOnlyBroad(source)
+        } else {
+            NocowMatch::Ignore
+        })
     }
+}
+
+enum NocowMatch {
+    Stop,
+    ReadOnlyBroad(PathBuf),
+    Ignore,
 }
 
 fn add_dependents(providers: &BTreeMap<usize, usize>, chosen: &mut BTreeSet<usize>) {
@@ -456,19 +470,40 @@ fn start_containers(
     app: &str,
     targets: impl IntoIterator<Item = Target>,
 ) -> Result<()> {
+    start_containers_mode(config, app, targets, false)
+}
+
+fn start_containers_mode(
+    config: &Config,
+    app: &str,
+    targets: impl IntoIterator<Item = Target>,
+    fail_on_missing: bool,
+) -> Result<()> {
     let mut failed = Vec::new();
+    let mut missing_names = Vec::new();
     let mut error = None;
     for target in targets {
         let id = &target.id;
         detail!("starting {}", target.name);
+        let vanished = std::cell::Cell::new(false);
         let result = proc::containers(config, ["start", id], |stderr| {
             let summary = format!("Error: failed to start containers: {id}");
-            stderr.lines().any(|line| missing(line, "container"))
+            let is_missing = stderr.lines().any(|line| missing(line, "container"))
                 && stderr
                     .lines()
-                    .all(|line| missing(line, "container") || line == summary)
+                    .all(|line| missing(line, "container") || line == summary);
+            if is_missing {
+                vanished.set(true);
+            }
+            is_missing
         });
-        if let Err(err) = result {
+        if vanished.get() && fail_on_missing {
+            warn!(
+                "container {} no longer exists and could not be restarted",
+                target.name
+            );
+            missing_names.push(target.name);
+        } else if let Err(err) = result {
             warn!("cannot start container {}: {err:#}", target.name);
             failed.push(target);
             error.get_or_insert(err);
@@ -482,7 +517,13 @@ fn start_containers(
             path.display()
         ));
     }
-    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))
+    fs::remove_file(&path).with_context(|| format!("remove {}", path.display()))?;
+    ensure!(
+        missing_names.is_empty(),
+        "stopped container(s) vanished before restart: {}",
+        missing_names.join(", ")
+    );
+    Ok(())
 }
 
 fn save(path: &Path, journal: &Journal, replace: bool) -> Result<()> {
@@ -550,6 +591,17 @@ impl<'a> Stopped<'a> {
     }
 
     pub(crate) fn start(&mut self) -> Result<()> {
+        self.start_with_mode(false)
+    }
+
+    /// Restarts stopped containers like [`Self::start`], but fails (after
+    /// clearing vanished containers from the journal) if a stopped container
+    /// disappeared before it could be restarted.
+    pub(crate) fn start_strict(&mut self) -> Result<()> {
+        self.start_with_mode(true)
+    }
+
+    fn start_with_mode(&mut self, fail_on_missing: bool) -> Result<()> {
         if !self.active {
             return Ok(());
         }
@@ -560,7 +612,12 @@ impl<'a> Stopped<'a> {
             ids: self.journal.ids.drain(first..).collect(),
             names: self.journal.names.drain(first..).collect(),
         };
-        start_containers(self.config, &self.journal.app, stopped.into_targets())
+        start_containers_mode(
+            self.config,
+            &self.journal.app,
+            stopped.into_targets(),
+            fail_on_missing,
+        )
     }
 }
 

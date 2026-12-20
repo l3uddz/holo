@@ -6,7 +6,9 @@
 //! bounded recursive scanning.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::os::fd::AsFd as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
 use holo_config::Config;
@@ -65,10 +67,8 @@ pub(crate) fn check(config: &Config, docker_reachable: bool) -> Check {
             "no btrfs mount at or beneath data_dir",
         );
     }
-    let mut summary = Summary {
-        leftover_olds: count_old_leftovers(&data_dir),
-        ..Summary::default()
-    };
+    let mut summary = Summary::default();
+    scan_old_leftovers(&data_dir, &mut summary);
     let ids = match list_managed_containers() {
         Ok(ids) => ids,
         Err(check) => return check,
@@ -230,45 +230,74 @@ fn inspect_existing_target(
     }
 }
 
-fn count_old_leftovers(data_dir: &Path) -> usize {
-    let Ok(entries) = fs::read_dir(data_dir) else {
-        return 0;
+fn scan_old_leftovers(data_dir: &Path, summary: &mut Summary) {
+    let entries = match fs::read_dir(data_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == ErrorKind::NotFound => return,
+        Err(_) => {
+            summary.unreadable += 1;
+            return;
+        }
     };
-    entries
-        .filter_map(Result::ok)
-        .filter(|entry| {
-            let name = entry.file_name();
-            let text = name.to_string_lossy();
-            text.starts_with('.')
-                && text.contains(".nocow-old-")
-                && entry.file_type().is_ok_and(|ft| ft.is_dir())
-        })
-        .count()
+    for entry in entries {
+        let Ok(entry) = entry else {
+            summary.unreadable += 1;
+            continue;
+        };
+        let name = entry.file_name();
+        let bytes = name.as_bytes();
+        if !bytes.starts_with(b".")
+            || !bytes
+                .windows(b".nocow-old-".len())
+                .any(|w| w == b".nocow-old-")
+        {
+            continue;
+        }
+        match entry.file_type() {
+            Ok(ft) if ft.is_dir() => summary.leftover_olds += 1,
+            Ok(_) => {}
+            Err(_) => summary.unreadable += 1,
+        }
+    }
 }
 
 fn count_sibling_leftovers(target: &Path, data_dir: &Path, summary: &mut Summary) {
-    let Some(base) = target.file_name().and_then(|n| n.to_str()) else {
+    let Some(base) = target.file_name() else {
         return;
     };
     let parent = parent_dir(target);
     let Ok(entries) = fs::read_dir(parent) else {
+        summary.unreadable += 1;
         return;
     };
-    let stage_prefix = format!(".{base}.nocow-stage-");
-    let old_prefix = format!(".{base}.nocow-old-");
+    let stage_prefix = prefixed_bytes(base.as_bytes(), b".nocow-stage-");
+    let old_prefix = prefixed_bytes(base.as_bytes(), b".nocow-old-");
     let count_sibling_olds = parent != data_dir;
-    for entry in entries.filter_map(Result::ok) {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            summary.unreadable += 1;
+            continue;
+        };
         let name = entry.file_name();
-        let text = name.to_string_lossy();
-        if text.starts_with(&stage_prefix) {
+        let bytes = name.as_bytes();
+        if bytes.starts_with(&stage_prefix) {
             summary.leftover_stages += 1;
-        } else if count_sibling_olds
-            && text.starts_with(&old_prefix)
-            && entry.file_type().is_ok_and(|ft| ft.is_dir())
-        {
-            summary.leftover_olds += 1;
+        } else if count_sibling_olds && bytes.starts_with(&old_prefix) {
+            match entry.file_type() {
+                Ok(ft) if ft.is_dir() => summary.leftover_olds += 1,
+                Ok(_) => {}
+                Err(_) => summary.unreadable += 1,
+            }
         }
     }
+}
+
+fn prefixed_bytes(base: &[u8], suffix: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(1 + base.len() + suffix.len());
+    out.push(b'.');
+    out.extend_from_slice(base);
+    out.extend_from_slice(suffix);
+    out
 }
 
 fn render_summary(summary: &Summary) -> Check {

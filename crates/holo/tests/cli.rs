@@ -9248,3 +9248,46 @@ fn docker_up_nocow_hints_use_owning_service_folder_for_helper_services() {
         ))
         .stderr(predicate::str::contains("stack/nextcloud-db").not());
 }
+
+#[test]
+fn docker_up_prepares_dotted_bind_nocow_dir_and_masks_stored_env_values() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/app/compose.yml", "services: {}\n");
+    fx.holo()
+        .args(["env", "set", "DB_SUB", "s3cr3t-folder"])
+        .assert()
+        .success();
+    let data = fx.path("data");
+    let bind = data.join("app/config.d");
+    let db_dir = bind.join("s3cr3t-folder");
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "app": {
+                    "labels": {"holo.btrfs.nocow": "/config/s3cr3t-folder"},
+                    "volumes": [{"type": "bind", "source": bind, "target": "/config"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "btrfs nodatacow ready: 1 created, 1 flagged, 0 already set",
+        ))
+        .stderr(predicate::str::contains("s3cr3t-folder").not());
+    assert!(db_dir.is_dir());
+    assert!(has_nocow_in_state(&state, &db_dir));
+}

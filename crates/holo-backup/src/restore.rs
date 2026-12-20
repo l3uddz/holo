@@ -223,13 +223,14 @@ fn resolve_restore_nocow(
         debug!("skipping restore nodatacow resolution: could not read stack views");
         return BTreeMap::new();
     };
+    let raw_data_dir = config.data_dir();
     let mut by_app: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for stack in views {
         let Ok(services) = stack.compose else {
             continue;
         };
         for service in services {
-            collect_service_nocow(&service, data, &mut by_app);
+            collect_service_nocow(&service, &raw_data_dir, data, &mut by_app);
         }
     }
     for dirs in by_app.values_mut() {
@@ -240,35 +241,21 @@ fn resolve_restore_nocow(
 
 fn collect_service_nocow(
     service: &holo_docker_core::view::ComposeService,
+    raw_data_dir: &Path,
     data: &Path,
     by_app: &mut BTreeMap<String, Vec<PathBuf>>,
 ) {
-    let Ok(res) = nocow::resolve_service(
+    let Ok(pairs) = nocow::resolve_service_for_restore(
         &service.name,
         service.nocow_label.as_deref(),
         &service.mounts,
+        raw_data_dir,
         data,
     ) else {
         return;
     };
-    for target in res.targets {
-        let Ok(rel) = target.host_path.strip_prefix(data) else {
-            continue;
-        };
-        let mut parts = rel.components();
-        let Some(std::path::Component::Normal(app)) = parts.next() else {
-            continue;
-        };
-        let Some(app_name) = app.to_str() else {
-            continue;
-        };
-        let sub: PathBuf = parts.collect();
-        let entry = if sub.as_os_str().is_empty() {
-            PathBuf::from(".")
-        } else {
-            sub
-        };
-        by_app.entry(app_name.to_owned()).or_default().push(entry);
+    for (app_name, rel_dir) in pairs {
+        by_app.entry(app_name).or_default().push(rel_dir);
     }
 }
 

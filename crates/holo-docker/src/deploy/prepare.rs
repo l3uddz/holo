@@ -172,11 +172,12 @@ impl Deployment<'_> {
         self.check_conventions(&config, raw.as_ref());
         self.bind_mounts(&config)?;
         nocow::prepare(
+            self.config,
             self.name,
             self.stack,
-            &self.config.data_dir(),
             &nocow_plan.targets,
-        );
+            &self.interrupt,
+        )?;
         Ok(Prepared {
             wired,
             inspected: Some((config, plan)),
