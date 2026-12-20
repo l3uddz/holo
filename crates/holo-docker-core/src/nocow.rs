@@ -404,14 +404,15 @@ fn resolve_restore_entry(
     else {
         return None;
     };
-    let normalized = normalize_host_path(source)?;
-    let rel_bind = normalized
-        .strip_prefix(canon_data)
-        .or_else(|_| normalized.strip_prefix(raw_data_dir))
-        .ok()?;
+    let rel_bind = strip_data_dir_for_restore(source, raw_data_dir, canon_data)?;
+    // Match deployment: a bind rooted at `data_dir` itself is not strictly
+    // inside `data_dir`.
+    if rel_bind.as_os_str().is_empty() {
+        return None;
+    }
     let suffix = entry.path.strip_prefix(&mount.target).ok()?;
     let rel_full = if suffix.as_os_str().is_empty() {
-        rel_bind.to_path_buf()
+        rel_bind
     } else {
         rel_bind.join(suffix)
     };
@@ -427,6 +428,43 @@ fn resolve_restore_entry(
         sub
     };
     Some((app_name, rel_dir))
+}
+
+/// Strips `data_dir` from `source` for restore without following symlinks
+/// beneath `data_dir`, while still honoring stable host aliases (e.g.
+/// `/alias -> /data`) outside the restored tree.
+fn strip_data_dir_for_restore(
+    source: &Path,
+    raw_data_dir: &Path,
+    canon_data: &Path,
+) -> Option<PathBuf> {
+    let normalized = normalize_host_path(source)?;
+    if let Ok(rel) = normalized
+        .strip_prefix(canon_data)
+        .or_else(|_| normalized.strip_prefix(raw_data_dir))
+    {
+        return Some(rel.to_path_buf());
+    }
+    let mut prefix = PathBuf::new();
+    let mut iter = normalized.components();
+    while let Some(comp) = iter.next() {
+        prefix.push(comp.as_os_str());
+        if matches!(comp, Component::RootDir) {
+            continue;
+        }
+        let Ok(canon) = prefix.canonicalize() else {
+            continue;
+        };
+        if let Ok(inner) = canon.strip_prefix(canon_data) {
+            let tail = iter.as_path();
+            return Some(if tail.as_os_str().is_empty() {
+                inner.to_path_buf()
+            } else {
+                inner.join(tail)
+            });
+        }
+    }
+    None
 }
 
 fn normalize_host_path(path: &Path) -> Option<PathBuf> {
@@ -1247,6 +1285,78 @@ mod tests {
         let resolved =
             resolve_service_for_restore("plex", Some("/config/Databases"), &mounts, &data, &data)
                 .unwrap();
+        assert_eq!(
+            resolved,
+            vec![("plex".to_owned(), PathBuf::from("config/Databases"))]
+        );
+    }
+
+    #[test]
+    fn resolve_service_for_restore_rejects_data_dir_root_and_preserves_outer_alias() {
+        let tmp = TempDir::new().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let data = root.join("real-data");
+        let alias = root.join("alias-data");
+        fs::create_dir_all(data.join("plex")).unwrap();
+        fs::create_dir_all(data.join("other/config")).unwrap();
+        symlink(&data, &alias).unwrap();
+        // Live symlink inside the app tree must still NOT redirect to `other`.
+        symlink(data.join("other/config"), data.join("plex/config")).unwrap();
+
+        // Bind rooted at `data_dir` itself (or its alias) must be rejected.
+        let root_bind = vec![Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: data.clone(),
+                read_only: false,
+            },
+        }];
+        assert_eq!(
+            resolve_service_for_restore(
+                "plex",
+                Some("/config/plex/Databases"),
+                &root_bind,
+                &data,
+                &data
+            )
+            .unwrap(),
+            Vec::new()
+        );
+        let alias_root_bind = vec![Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: alias.clone(),
+                read_only: false,
+            },
+        }];
+        assert_eq!(
+            resolve_service_for_restore(
+                "plex",
+                Some("/config/plex/Databases"),
+                &alias_root_bind,
+                &data,
+                &data
+            )
+            .unwrap(),
+            Vec::new()
+        );
+
+        // Bind through stable outer alias `/alias/plex/config` resolves to `plex`.
+        let alias_app_bind = vec![Mount {
+            target: PathBuf::from("/config"),
+            kind: MountKind::Bind {
+                source: alias.join("plex/config"),
+                read_only: false,
+            },
+        }];
+        let resolved = resolve_service_for_restore(
+            "plex",
+            Some("/config/Databases"),
+            &alias_app_bind,
+            &data,
+            &data,
+        )
+        .unwrap();
         assert_eq!(
             resolved,
             vec![("plex".to_owned(), PathBuf::from("config/Databases"))]

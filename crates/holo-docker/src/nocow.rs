@@ -15,8 +15,8 @@ use holo_docker_core::stack::Stack;
 use holo_log::{detail, done, note, step};
 use holo_sys::btrfs::{
     Ancestor, CowScan, DEFAULT_SCAN_CAP, DIR_MODE, FlagReport, create_dirs_under,
-    deepest_existing_ancestor, is_btrfs_fd, is_btrfs_path, is_btrfs_statfs, scan_cow_tree,
-    set_nocow_tree,
+    deepest_existing_ancestor, is_btrfs_fd, is_btrfs_path, is_btrfs_statfs, scan_cow_tree_until,
+    set_nocow_tree_until,
 };
 use holo_sys::fs::{existing_prefix_or_dangling, parent_dir};
 use serde_json::Value;
@@ -49,6 +49,7 @@ struct PrepareContext<'a> {
     stack_name: &'a str,
     canon_data: PathBuf,
     folders: BTreeSet<String>,
+    interrupt: &'a Interrupt,
 }
 
 impl PrepareContext<'_> {
@@ -89,11 +90,12 @@ pub(crate) fn prepare(
             .into_iter()
             .map(|svc| svc.name().to_owned())
             .collect(),
+        interrupt,
     };
     let mut stats = PrepareStats::default();
     for target in targets {
         interrupt.check()?;
-        prepare_one(&ctx, target, &mut stats);
+        prepare_one(&ctx, target, &mut stats)?;
     }
     if stats.btrfs_targets > 0 {
         if stats.incomplete == 0 {
@@ -126,7 +128,7 @@ fn walk_base_for<'a>(ctx: &'a PrepareContext<'_>, target: &'a Target) -> &'a Pat
     }
 }
 
-fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareStats) {
+fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareStats) -> Result<()> {
     let ancestor = match deepest_existing_ancestor(walk_base_for(ctx, target), &target.host_path) {
         Ok(ancestor) => ancestor,
         Err(err) => {
@@ -138,14 +140,15 @@ fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareSta
                     target.host_path.display()
                 ))
             );
-            return;
+            return Ok(());
         }
     };
     match ancestor {
         Ancestor::Missing { fd, path, missing } => {
             if !check_btrfs_or_warn(ctx, target, fd.as_fd(), &path) {
-                return;
+                return Ok(());
             }
+            ctx.interrupt.check()?;
             announce_step(stats);
             match create_dirs_under(fd, &missing, DIR_MODE) {
                 Ok(dir_fd) => {
@@ -154,7 +157,7 @@ fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareSta
                         "{}",
                         ctx.mask(&format!("created {}", target.host_path.display()))
                     );
-                    flag_and_scan(ctx, target, dir_fd.as_fd(), stats);
+                    flag_and_scan(ctx, target, dir_fd.as_fd(), stats)?;
                 }
                 Err(err) => {
                     stats.incomplete += 1;
@@ -171,10 +174,11 @@ fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareSta
         }
         Ancestor::Exists(dir_fd) => {
             if !check_btrfs_or_warn(ctx, target, dir_fd.as_fd(), &target.host_path) {
-                return;
+                return Ok(());
             }
+            ctx.interrupt.check()?;
             announce_step(stats);
-            flag_and_scan(ctx, target, dir_fd.as_fd(), stats);
+            flag_and_scan(ctx, target, dir_fd.as_fd(), stats)?;
         }
         Ancestor::Symlink(path) => warn_if_btrfs_parent(
             ctx,
@@ -200,6 +204,7 @@ fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareSta
         ),
         Ancestor::Unreadable { path, err } => warn_unreadable(ctx, target, &path, &err, stats),
     }
+    Ok(())
 }
 
 fn announce_step(stats: &mut PrepareStats) {
@@ -273,9 +278,14 @@ fn flag_and_scan(
     target: &Target,
     dir_fd: std::os::fd::BorrowedFd<'_>,
     stats: &mut PrepareStats,
-) {
-    let flag_report = match set_nocow_tree(dir_fd) {
+) -> Result<()> {
+    ctx.interrupt.check()?;
+    let flag_report = match set_nocow_tree_until(dir_fd, || ctx.interrupt.stopping()) {
         Ok(report) => report,
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+            ctx.interrupt.check()?;
+            return Ok(());
+        }
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
             stats.incomplete += 1;
             let addr = ctx.hint_addr(target);
@@ -288,7 +298,7 @@ fn flag_and_scan(
                     target.host_path.display()
                 ))
             );
-            return;
+            return Ok(());
         }
         Err(err) => {
             stats.incomplete += 1;
@@ -300,18 +310,22 @@ fn flag_and_scan(
                     target.host_path.display()
                 ))
             );
-            return;
+            return Ok(());
         }
     };
     stats.flagged += flag_report.updated;
     stats.already_set += flag_report.already_set;
 
-    match scan_cow_tree(dir_fd, Some(DEFAULT_SCAN_CAP)) {
+    ctx.interrupt.check()?;
+    match scan_cow_tree_until(dir_fd, Some(DEFAULT_SCAN_CAP), || ctx.interrupt.stopping()) {
         Ok(scan) => {
             if flag_report.unreadable > 0 || scan.unreadable > 0 || scan.capped {
                 stats.incomplete += 1;
             }
             warn_scan_findings(ctx, target, flag_report, &scan);
+        }
+        Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+            ctx.interrupt.check()?;
         }
         Err(err) => {
             stats.incomplete += 1;
@@ -325,6 +339,7 @@ fn flag_and_scan(
             );
         }
     }
+    Ok(())
 }
 
 fn warn_scan_findings(

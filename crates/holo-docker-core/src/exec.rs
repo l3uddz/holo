@@ -9,6 +9,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 
 use anyhow::{Context as _, Result, anyhow, bail};
+use holo_sys::process::CancelHandle;
 use tracing::{debug, trace};
 
 use crate::interrupt::Interrupt;
@@ -266,6 +267,35 @@ impl Cmd {
             bail!("`{self}` failed ({status})");
         }
         String::from_utf8(stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
+    }
+
+    /// Like [`Cmd::output`], running the child through `cancel` so an external
+    /// cancellation handle (such as `holo-backup`'s signal handler) can
+    /// terminate its process group immediately. Stderr is discarded without
+    /// logging because Compose diagnostics can contain resolved secrets.
+    ///
+    /// # Errors
+    ///
+    /// Fails if cancelled, spawning, reading stdout, waiting, or UTF-8 decoding
+    /// fails, or if the command exits non-zero.
+    pub fn output_cancellable(&self, dir: &Path, cancel: &CancelHandle) -> Result<String> {
+        debug!("running `{self}`");
+        for (name, value) in &self.envs {
+            trace!("  with {name}={}", holo_config::shown(name, value));
+        }
+        let mut command = self.command(dir);
+        let output = cancel.output(&mut command).map_err(|err| {
+            if err.kind() == ErrorKind::NotFound {
+                anyhow!("`{}` not found on PATH", self.program)
+            } else {
+                anyhow::Error::new(err).context(format!("failed to run `{self}`"))
+            }
+        })?;
+        debug!("`{self}` exited with {}", output.status);
+        if !output.status.success() {
+            bail!("`{self}` failed ({})", output.status);
+        }
+        String::from_utf8(output.stdout).with_context(|| format!("`{self}` printed invalid UTF-8"))
     }
 
     /// Runs, and returns stdout. On failure, the error is what the command
