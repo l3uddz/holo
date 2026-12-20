@@ -146,7 +146,7 @@ fn preview_zero_deletes(run: &LocalRun, host: &str, time: &str, planned_time: &s
 pub(crate) struct RemotePlan<'a> {
     pub uploads: Vec<&'a LocalRun>,
     pub uploaded: BTreeMap<String, bool>,
-    /// Runs that failed their check before the upload in this pass.
+    /// Runs whose archives failed their check in this pass.
     pub failed_checks: BTreeSet<String>,
     oldest: Option<String>,
     keep: usize,

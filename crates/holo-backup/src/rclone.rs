@@ -7,9 +7,10 @@ use anyhow::{Context as _, Result, bail};
 use holo_log::{Progress, Total, detail};
 use holo_sys::process::CancelHandle;
 use serde_json::Value;
+use tracing::debug;
 
 use crate::manifest::check_host_name;
-use crate::signals::{Interrupt, Ticket};
+use crate::signals::{Interrupt, Stop, Ticket};
 
 const FILTERS: &[&str] = &[
     "RCLONE_INCLUDE",
@@ -93,6 +94,42 @@ fn drive_upload_limit(current: Option<&OsStr>) -> Option<&'static str> {
     current.is_none().then_some("true")
 }
 
+/// The size of the chunks that rclone sends to Google Drive one by one,
+/// waiting for a reply after each. Other backends ignore it.
+const DRIVE_CHUNK_SIZE: &str = "RCLONE_DRIVE_CHUNK_SIZE";
+
+/// The chunk size holo sets for an upload, because rclone's default of
+/// 8 MiB makes large archives slow. It is `None` to keep the user's own
+/// size: the variable wins over `rclone.conf`, so holo must not set it when
+/// a Drive remote there has a size.
+pub(crate) fn drive_chunk_size(interrupt: &Interrupt) -> Result<Option<&'static str>> {
+    if std::env::var_os(DRIVE_CHUNK_SIZE).is_some() {
+        return Ok(None);
+    }
+    match run(interrupt, "config", ["redacted"]) {
+        Ok(config) => Ok((!sets_drive_chunk_size(&config)).then_some("128M")),
+        Err(err) => {
+            interrupt.check()?;
+            debug!("cannot read the rclone configuration: {err:#}");
+            Ok(None)
+        }
+    }
+}
+
+/// Whether a Google Drive remote in `config`, the text of an `rclone.conf`,
+/// sets `chunk_size`.
+fn sets_drive_chunk_size(config: &str) -> bool {
+    config.split("\n[").any(|section| {
+        let value = |key: &str| {
+            section.lines().find_map(|line| {
+                let (name, value) = line.split_once('=')?;
+                (name.trim() == key).then_some(value.trim())
+            })
+        };
+        value("type") == Some("drive") && value("chunk_size").is_some()
+    })
+}
+
 pub(crate) fn run(
     interrupt: &Interrupt,
     operation: &str,
@@ -118,25 +155,32 @@ pub(crate) fn check(
     Ok(unchecked)
 }
 
+/// How [`copy`] runs.
+pub(crate) struct Transfer<'a> {
+    pub progress: &'a Progress,
+    pub stop: Option<&'a Stop>,
+    pub drive_chunk_size: Option<&'static str>,
+}
+
 pub(crate) fn copy(
     interrupt: &Interrupt,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    progress: &Progress,
+    transfer: &Transfer<'_>,
 ) -> Result<()> {
     read_stdout(
         "copy",
-        output(Some(interrupt), None, "copy", args, Some(progress))?,
+        output(Some(interrupt), None, "copy", args, Some(transfer))?,
     )?;
     Ok(())
 }
 
-pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: [&str; 2]) -> Result<Option<String>> {
+pub(crate) fn lsjson(interrupt: Option<&Interrupt>, args: &[&str]) -> Result<Option<String>> {
     lsjson_with(interrupt, None, args)
 }
 
 pub(crate) fn lsjson_cancellable(
     cancel: Option<&CancelHandle>,
-    args: [&str; 2],
+    args: &[&str],
 ) -> Result<Option<String>> {
     lsjson_with(None, cancel, args)
 }
@@ -144,7 +188,7 @@ pub(crate) fn lsjson_cancellable(
 fn lsjson_with(
     interrupt: Option<&Interrupt>,
     cancel: Option<&CancelHandle>,
-    args: [&str; 2],
+    args: &[&str],
 ) -> Result<Option<String>> {
     let output = output(interrupt, cancel, "lsjson", args, None)?;
     if output.status.code() == Some(3) {
@@ -158,19 +202,24 @@ fn output(
     cancel: Option<&CancelHandle>,
     operation: &str,
     args: impl IntoIterator<Item = impl AsRef<OsStr>>,
-    progress: Option<&Progress>,
+    transfer: Option<&Transfer<'_>>,
 ) -> Result<Output> {
     let verbose = interrupt.is_some() && tracing::enabled!(tracing::Level::DEBUG);
     let level = if verbose { "INFO" } else { "NOTICE" };
     let mut command = command("rclone", operation, level);
-    if progress.is_some() {
+    if let Some(transfer) = transfer {
         command.args(["--stats", "1s", "--stats-log-level", "NOTICE"]);
+        if let Some(size) = transfer.drive_chunk_size {
+            command.env(DRIVE_CHUNK_SIZE, size);
+        }
     }
     command.args(args);
     let Some(interrupt) = interrupt else {
         return quiet_output(&mut command, cancel);
     };
-    let (child, ticket) = interrupt.spawn_rclone(&mut command)?;
+    let stop = transfer.and_then(|transfer| transfer.stop);
+    let (child, ticket) = interrupt.spawn_rclone(&mut command, stop)?;
+    let progress = transfer.map(|transfer| transfer.progress);
     let output = collect(child, ticket, progress, verbose)?;
     interrupt.check()?;
     Ok(output)
@@ -409,6 +458,21 @@ mod tests {
         assert_eq!(drive_upload_limit(None), Some("true"));
         assert_eq!(drive_upload_limit(Some(OsStr::new("false"))), None);
         assert_eq!(drive_upload_limit(Some(OsStr::new("true"))), None);
+    }
+
+    #[test]
+    fn only_a_chunk_size_of_a_drive_remote_counts_as_the_users_own() {
+        let drive = "[a]\ntype = drive\ntoken = XXX\n\n";
+        let s3 = "[b]\ntype = s3\nchunk_size = 16M\n";
+        for (config, sets) in [
+            (String::new(), false),
+            (format!("{drive}{s3}"), false),
+            (format!("{s3}\n{drive}"), false),
+            (format!("{s3}\n[c]\nchunk_size = 32M\ntype = drive\n"), true),
+            (format!("[c]\ntype = drive\nchunk_size = 32M\n\n{s3}"), true),
+        ] {
+            assert_eq!(sets_drive_chunk_size(&config), sets, "{config}");
+        }
     }
 
     #[test]

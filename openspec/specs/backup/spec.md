@@ -1121,12 +1121,12 @@ When `backup_keep_local` is `0` and `backup_remote` is unset, `holo backup creat
 
 ### Requirement: Zero local retention
 
-When `backup_keep_local` is `0` and `backup_remote` is set, local retention SHALL delete a finished run of this host only if it is confirmed uploaded or, with no failed pre-upload check in this pass, strictly older than the newest `backup_keep_remote` confirmed healthy remote runs. `.partial` and manifestless folders SHALL be deleted only with no failed check and a strictly newer healthy remote run. Without a remote listing, it SHALL delete nothing.
+When `backup_keep_local` is `0` and `backup_remote` is set, local retention SHALL delete a finished run of this host only if it is confirmed uploaded or, with no failed archive check in this pass, strictly older than the newest `backup_keep_remote` confirmed healthy remote runs. `.partial` and manifestless folders SHALL be deleted only with no failed check and a strictly newer healthy remote run. Without a remote listing, it SHALL delete nothing.
 
 #### Scenario: Zero local retention removes local copy after verified upload
 
 - **GIVEN** `backup_keep_local` is `0` and `backup_remote` is set
-- **WHEN** `holo backup create` writes a run, uploads it to `backup_remote`, and passes post-upload verification (`rclone check` or `rclone cryptcheck` and remote `manifest.toml` verification)
+- **WHEN** `holo backup create` writes a run, uploads it to `backup_remote`, and passes post-upload verification (the content check of the upload and the remote `manifest.toml` verification)
 - **THEN** holo removes the local run folder (and any older uploaded local runs of this host), leaving `backup_dir` free of those runs, and logs `· removed run <name>` for each
 
 #### Scenario: Zero local retention removes older partial run once a newer healthy run is on the remote
@@ -1141,11 +1141,11 @@ When `backup_keep_local` is `0` and `backup_remote` is set, local retention SHAL
 - **WHEN** `holo backup create` writes a run, and its upload (such as a Google Drive daily upload limit) or post-upload check fails
 - **THEN** holo keeps the run in `backup_dir`, warns that 1 local run is not on the remote yet and that local retention kept 1 of them, tells the user to run `holo backup upload` when the remote works, and exits with 1
 
-#### Scenario: Pre-upload check failure keeps older un-uploaded local run under zero local retention
+#### Scenario: Archive check failure keeps older un-uploaded local run under zero local retention
 
 - **GIVEN** `backup_keep_local` is `0`, `backup_keep_remote` is `1`, the remote has no confirmed healthy run, `backup_dir` holds an older healthy local run A and a newer local run B whose archive changed after the backup
 - **WHEN** the user runs `holo backup upload`
-- **THEN** holo warns that B failed its pre-upload check, deletes neither A nor B, and exits with 1
+- **THEN** holo warns that B failed its check, deletes neither A nor B, and exits with 1
 
 ### Requirement: Cached last healthy run estimate
 

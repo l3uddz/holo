@@ -253,7 +253,7 @@ transfer_files() {
 case "$operation" in
     lsjson)
         [ "${FAKE_RCLONE_LIST_FAILURE-}" != 1 ]
-        folder=$(path "$2")
+        if [ "$2" != --hash ]; then folder=$(path "$2"); fi
         if [ "$1" = --stat ]; then
             if [ "${FAKE_RCLONE_UNREADABLE-}" = 1 ]; then
                 echo '{"level":"error","msg":"failed to open directory"}' >&2
@@ -266,24 +266,39 @@ case "$operation" in
             exit 0
         fi
         [ "$1" = -R ]
+        hashes=
+        if [ "$2" = --hash ]; then
+            [ "$3 $4" = "--hash-type md5" ]
+            shift 3
+            folder=$(path "$2")
+            # A remote can list a hash but have none for some files.
+            if [ "${FAKE_RCLONE_UNCHECKED-}" != 1 ]; then hashes=1; fi
+        fi
         [ "${FAKE_RCLONE_UNREADABLE-}" != 1 ] || missing_directory
         [ -d "$folder" ] || missing_directory
         find "$folder" -mindepth 1 \( -type d -o -type f \) -printf '%P\0%s\0%y\0' |
             python3 -c '
+import hashlib
 import json
 import sys
 
+folder, hashes = sys.argv[1:]
 fields = iter(sys.stdin.read().split("\0")[:-1])
-print(json.dumps([
-    {"Path": path, "Size": -1 if kind == "d" else int(size), "IsDir": kind == "d"}
-    for path, size, kind in zip(fields, fields, fields)
-]))
-'
+entries = []
+for path, size, kind in zip(fields, fields, fields):
+    entry = {"Path": path, "Size": -1 if kind == "d" else int(size), "IsDir": kind == "d"}
+    if hashes and kind == "f":
+        with open(f"{folder}/{path}", "rb") as file:
+            entry["Hashes"] = {"md5": hashlib.md5(file.read()).hexdigest()}
+    entries.append(entry)
+print(json.dumps(entries))
+' "$folder" "$hashes"
         ;;
     cat) cat -- "$(path "$1")" ;;
     copy)
         [ "$1 $2 $3 $4" = "--stats 1s --stats-log-level NOTICE" ]
         shift 4
+        printf '%s\n' "${RCLONE_DRIVE_CHUNK_SIZE-unset}" >> "$FAKE_ROOT/rclone-chunk-size"
         source=$(path "$1")
         target=$(path "$2")
         exclusion=${3-}
@@ -319,6 +334,10 @@ print(json.dumps([
         transfer_files
         unchecked_if_requested
         echo '{"level":"notice","msg":"2 matching files"}' >&2
+        ;;
+    config)
+        [ "$*" = redacted ]
+        printf '%s\n' "${FAKE_RCLONE_CONFIG-; empty config}"
         ;;
     backend)
         [ "$1" = features ]
@@ -2445,7 +2464,7 @@ fn a_first_upload_checks_archives_and_publishes_the_manifest_last() {
     assert_eq!(
         operations,
         [
-            "lsjson", "lsjson", "copy", "lsjson", "backend", "check", "copyto", "lsjson"
+            "lsjson", "lsjson", "backend", "config", "copy", "lsjson", "copyto", "lsjson"
         ]
     );
     assert!(log.starts_with(
@@ -2682,10 +2701,7 @@ fn failed_uploads_count_all_pending_runs_in_the_window() {
 fn mismatching_remote_archives_never_get_a_manifest() {
     for (mode, error) in [
         ("size", "remote file holo.tar.zst"),
-        (
-            "hash",
-            "rclone check failed (exit status: 1): holo.tar.zst: md5 differ",
-        ),
+        ("hash", "remote file holo.tar.zst: md5 differ"),
     ] {
         let fx = Fixture::with_rclone();
         fx.remote_create()
@@ -2746,6 +2762,8 @@ fn a_check_that_could_not_compare_hashes_warns_once_and_uploads() {
             .assert()
             .success()
             .stderr(predicate::str::contains("the upload check compares only the sizes").count(1));
+        let check = if crypt { "cryptcheck" } else { "check" };
+        assert!(fx.rclone_log().contains(&format!("\n{check} --log-level ")));
         for run in [FIRST_RUN, SECOND_RUN] {
             assert!(
                 fx.remote_host("host")
@@ -2962,16 +2980,118 @@ fn a_changed_archive_never_replaces_the_last_good_remote_run() {
         .assert()
         .code(1)
         .stderr(predicate::str::contains(format!(
-            "checking {SECOND_RUN} before the upload"
+            "checking {SECOND_RUN} during the upload"
         )))
         .stderr(predicate::str::contains(
             "local archive apps/alpha.tar.zst failed its check",
         ));
     assert!(old.join("manifest.toml").is_file());
     let dest = fx.remote_host("host").join(SECOND_RUN);
-    assert!(!dest.join("manifest.toml").exists());
-    assert!(!dest.join("apps/alpha.tar.zst").exists());
-    assert!(!fx.rclone_log().contains("purge "));
+    assert!(!dest.exists());
+    let log = fx.rclone_log();
+    assert!(!log.contains("moveto "));
+    assert!(!log.contains(&format!("host/{FIRST_RUN}\n")));
+}
+
+/// Makes `archive` fail its check at the same size. The size is large enough
+/// that the check ends well after rclone has started.
+fn damage_large_archive(run: &Path) {
+    let archive = run.join("holo.tar.zst");
+    let size = 200 * 1024 * 1024;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&archive)
+        .unwrap()
+        .set_len(size)
+        .unwrap();
+    let manifest = run.join("manifest.toml");
+    let contents = fs::read_to_string(&manifest).unwrap();
+    let line = contents
+        .lines()
+        .find(|line| line.starts_with("size = "))
+        .unwrap();
+    fs::write(
+        &manifest,
+        contents.replacen(line, &format!("size = {size}"), 1),
+    )
+    .unwrap();
+}
+
+#[test]
+fn a_failed_check_stops_the_running_copy_and_removes_only_a_new_remote_folder() {
+    for resumed in [false, true] {
+        let fx = Fixture::with_rclone();
+        let local = fx.seed_run(FIRST_RUN);
+        damage_large_archive(&local);
+        let dest = fx.remote_host("host").join(FIRST_RUN);
+        if resumed {
+            fs::create_dir_all(dest.join("apps")).unwrap();
+            fs::copy(
+                local.join("apps/alpha.tar.zst"),
+                dest.join("apps/alpha.tar.zst"),
+            )
+            .unwrap();
+        }
+        fx.remote()
+            .args(["backup", "upload"])
+            .env("FAKE_RCLONE_BLOCK", "copy")
+            .assert()
+            .code(1)
+            .stderr(predicate::str::contains(
+                "local archive holo.tar.zst failed its check",
+            ));
+        assert!(fx.path("rclone-terminated").is_file());
+        assert!(!fx.rclone_log().contains("copyto "));
+        assert_eq!(dest.join("apps/alpha.tar.zst").exists(), resumed);
+        assert_eq!(dest.exists(), resumed);
+        assert!(local.join("manifest.toml").is_file());
+    }
+}
+
+#[test]
+fn a_failed_copy_does_not_hide_a_damaged_run() {
+    let fx = Fixture::with_rclone();
+    let older = fx.seed_run(FIRST_RUN);
+    let newer = fx.seed_run(SECOND_RUN);
+    damage_large_archive(&newer);
+    fx.remote()
+        .args(["backup", "upload"])
+        .env("HOLO_BACKUP_KEEP_LOCAL", "1")
+        .env("HOLO_BACKUP_KEEP_REMOTE", "1")
+        .env("FAKE_RCLONE_FAIL_COPY", "all")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains(
+            "local archive holo.tar.zst failed its check",
+        ));
+    assert!(older.join("manifest.toml").is_file());
+    assert!(newer.join("manifest.toml").is_file());
+}
+
+#[test]
+fn uploads_use_large_drive_chunks_unless_the_user_chose_a_size() {
+    let own = "[copy]\ntype = drive\nchunk_size = 32M\n";
+    for (config, variable, expected) in [
+        ("[copy]\ntype = drive\n", None, "128M"),
+        (own, None, "unset"),
+        ("[copy]\ntype = drive\n", Some("64M"), "64M"),
+    ] {
+        let fx = Fixture::with_rclone();
+        fx.seed_run(FIRST_RUN);
+        let mut command = fx.remote();
+        command
+            .args(["backup", "upload"])
+            .env("FAKE_RCLONE_CONFIG", config);
+        if let Some(size) = variable {
+            command.env("RCLONE_DRIVE_CHUNK_SIZE", size);
+        }
+        command.assert().success();
+        assert_eq!(
+            fs::read_to_string(fx.path("rclone-chunk-size")).unwrap(),
+            format!("{expected}\n"),
+            "{config}"
+        );
+    }
 }
 
 #[test]
@@ -3185,7 +3305,6 @@ fn manual_upload_applies_retention_without_creating_a_run_and_can_be_repeated() 
         .success()
         .stderr(predicate::str::contains("Config file not found"))
         .stderr(predicate::str::contains("directory not found"))
-        .stderr(predicate::str::contains("2 matching files"))
         .stderr(predicate::str::contains(r#""level":"notice""#).not());
     assert!(!old.exists());
     assert_eq!(fx.run(), recent);

@@ -6,6 +6,7 @@ use std::process::ExitCode;
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
 use holo_log::done;
+use md5::{Digest as _, Md5};
 use serde::Serialize;
 use tracing::warn;
 
@@ -212,7 +213,7 @@ fn verify_archive(
     manifest: &Manifest,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<()> {
-    let file = checked_file_as(archive, path, label, cancelled)?;
+    let file = checked_file_as(archive, path, label, io::sink(), cancelled)?;
     let input = Cancellable {
         inner: file,
         cancelled,
@@ -241,23 +242,43 @@ pub(crate) fn archive_path(dir: &Path, archive: &Archive) -> PathBuf {
 }
 
 pub(crate) fn checked_file(archive: &Archive, path: &Path) -> Result<File> {
-    checked_file_as(archive, path, path, &|| false)
+    checked_file_as(archive, path, path, io::sink(), &|| false)
 }
 
-/// Like [`checked_file`], but stops reading with [`Cancelled`] as soon as
-/// `cancelled` returns true.
-pub(crate) fn checked_file_until(
+/// Checks `archive` like [`checked_file`], and returns the MD5 of the same
+/// bytes when `with_md5` is set. It stops reading with [`Cancelled`] as soon
+/// as `cancelled` returns true.
+pub(crate) fn check_archive_until(
     archive: &Archive,
     path: &Path,
+    with_md5: bool,
     cancelled: &dyn Fn() -> bool,
-) -> Result<File> {
-    checked_file_as(archive, path, path, cancelled)
+) -> Result<Option<String>> {
+    let mut md5 = with_md5.then(Md5::new);
+    checked_file_as(archive, path, path, Md5Writer(md5.as_mut()), cancelled)?;
+    Ok(md5.map(|md5| helper::hex(&md5.finalize())))
+}
+
+struct Md5Writer<'a>(Option<&'a mut Md5>);
+
+impl io::Write for Md5Writer<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(md5) = &mut self.0 {
+            md5.update(buf);
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 fn checked_file_as(
     archive: &Archive,
     path: &Path,
     label: &Path,
+    copy: impl io::Write,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<File> {
     ensure!(
@@ -274,7 +295,7 @@ fn checked_file_as(
         inner: &mut file,
         cancelled,
     };
-    let (hash, size) = helper::hash_copy(input, io::sink(), |_| {})?;
+    let (hash, size) = helper::hash_copy(input, copy, |_| {})?;
     ensure!(
         Some(&hash) == archive.sha256.as_ref() && size == archive.size,
         "SHA-256 or size mismatch in {}",
