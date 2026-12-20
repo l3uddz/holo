@@ -285,19 +285,38 @@ sudo btrfs balance start -dusage=50 /opt
 
 ## Tune the host
 
-### UDP buffers for QUIC
+### Network buffers for TCP and QUIC
 
-cloudflared uses QUIC, which runs over UDP, and Caddy also uses QUIC if you
-enable its `http3` option. Larger UDP buffers stop the warning about the
-buffer size that cloudflared logs, and help fast QUIC transfers:
+Raise the host socket buffer limits, the TCP auto-tuning limits, and the
+receive backlog for WAN TCP streams and QUIC (UDP). cloudflared uses QUIC,
+and Caddy also uses QUIC if you enable its `http3` option:
 
 ```sh
-sudo tee /etc/sysctl.d/90-quic.conf > /dev/null <<'EOF'
-net.core.rmem_max=7500000
-net.core.wmem_max=7500000
+sudo tee /etc/sysctl.d/95-network-buffers.conf > /dev/null <<'EOF'
+net.core.rmem_max = 16777216
+net.core.wmem_max = 16777216
+net.core.netdev_max_backlog = 4096
+net.ipv4.tcp_rmem = 4096 131072 16777216
+net.ipv4.tcp_wmem = 4096 65536 16777216
 EOF
 sudo sysctl --system
 ```
+
+- `net.core.rmem_max` and `net.core.wmem_max` (16 MiB): raise the maximum
+  socket receive and send buffers for both TCP and UDP. This exceeds the
+  7.5 MiB UDP buffer size that cloudflared and Caddy HTTP/3 ask for, stops
+  the buffer-size warning that cloudflared logs, and matches the 16 MiB TCP
+  auto-tuning cap.
+- `net.core.netdev_max_backlog` (4096): raises the per-CPU receive queue
+  from 1000 packets to absorb short bursts on the network interface.
+- `net.ipv4.tcp_rmem` and `net.ipv4.tcp_wmem`: set the minimum, default, and
+  maximum sizes for Linux TCP buffer auto-tuning, with a 64 KiB initial send
+  buffer and a 16 MiB cap. Linux grows a connection's buffer only when its
+  speed and latency need it.
+
+If you previously created `/etc/sysctl.d/90-quic.conf`, this file overrides
+it because `95-` loads after `90-`. You can remove
+`/etc/sysctl.d/90-quic.conf`.
 
 ### Use BBR congestion control
 
@@ -366,17 +385,33 @@ sysctl net.ipv4.tcp_congestion_control
 It shows `net.ipv4.tcp_congestion_control = bbr`.
 
 Each container has its own network namespace, a separate copy of the
-network settings. Docker gives a container a new namespace each time it
-starts the container, and the new namespace takes the host's setting.
-Caddy accepts direct-route connections inside its own container, so
-Caddy's namespace decides how fast it sends to clients. Containers that
-Docker creates or starts after the change use BBR. The templates need no
-setting for it. A container with `network_mode: host` shares the host's
-namespace, so its new connections use BBR at once.
+network settings. Docker creates a new namespace each time it starts a
+container. Which host settings reach that container depends on the key:
 
-On a host that already ran containers before the change, those containers
-keep cubic until they start again. Restart them, or restart the host. For
-example, restart Caddy:
+- Host-level settings: `net.core.rmem_max`, `net.core.wmem_max`, and
+  `net.core.netdev_max_backlog` apply across the host. Containers use the
+  host's socket buffer limits and cannot change them per container.
+- Inherited per-namespace settings: `net.ipv4.tcp_congestion_control`,
+  `net.ipv4.tcp_rmem`, and `net.ipv4.tcp_wmem` are copied from the host when
+  Docker creates the container's network namespace. Containers that Docker
+  creates or starts after you apply the host settings inherit them, so
+  templates do not set them. A container with `network_mode: host` shares
+  the host's namespace and sees host changes at once.
+- Non-inherited per-namespace settings: Linux resets
+  `net.ipv4.tcp_slow_start_after_idle` (`1`), `net.ipv4.tcp_mtu_probing`
+  (`0`), and `net.ipv4.tcp_notsent_lowat` (`4294967295`) to kernel defaults
+  in every new container namespace, even if you set them on the host. holo's
+  Caddy template sets these three sysctls directly on the Caddy container so
+  direct routes keep them across restarts. See
+  [Container TCP defaults](caddy.md#container-tcp-defaults). Setting them on
+  the host still applies to host processes (such as `rclone` or SSH) and
+  `network_mode: host` containers, and does not conflict with Caddy.
+
+Caddy accepts direct-route connections inside its own container, so Caddy's
+namespace decides how fast it sends to clients. On a host that already ran
+containers before you turned on BBR or raised `tcp_rmem` and `tcp_wmem`,
+those containers keep their earlier values until they start again. Restart
+them, or restart the host. For example, restart Caddy:
 
 ```sh
 docker restart caddy

@@ -94,6 +94,10 @@ https://l3uddz.github.io/holo/dockflare.html#turn-the-ui-route-off
   TCP BBR instead of QUIC; change it with
   `holo docker configure caddy --set http3=true` or
   `holo docker configure caddy --set http3=false` when the user asks.
+- The Caddy template also sets the non-inherited per-namespace TCP sysctls
+  (`net.ipv4.tcp_slow_start_after_idle: "0"`, `net.ipv4.tcp_mtu_probing: "1"`,
+  `net.ipv4.tcp_notsent_lowat: "131072"`) on the Caddy container; override
+  individual keys in `caddy/compose.local.yml` when the user asks.
 - Caddy sends to clients with the TCP congestion control of its container,
   which it takes from the host when it starts. Both should be BBR:
   `sysctl -n net.ipv4.tcp_congestion_control` shows `bbr`, and so does

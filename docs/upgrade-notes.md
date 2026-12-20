@@ -5,6 +5,22 @@ holo. Each note explains what changed and what you must do. The other pages
 describe only the current behavior. For other terms, see
 [Words holo uses](README.md#words-holo-uses).
 
+## Caddy template sets per-namespace TCP defaults
+
+`holo update` raises the built-in Caddy template from version 8 to version 9
+and adds three per-namespace TCP `sysctls` to the Caddy container:
+`net.ipv4.tcp_slow_start_after_idle: "0"`, `net.ipv4.tcp_mtu_probing: "1"`,
+and `net.ipv4.tcp_notsent_lowat: "131072"`. Your stored `http3` answer stays
+the same. Run `holo docker up infra` to apply the update. Compose recreates
+the Caddy container, which briefly interrupts direct routes.
+
+- If you already set any of those keys under `sysctls` in
+  `caddy/compose.local.yml`, your override wins and stays compatible. You can
+  remove entries that match the new defaults.
+- To restore a kernel default or choose another value, override that key in
+  `caddy/compose.local.yml`. See
+  [Container TCP defaults](caddy.md#container-tcp-defaults).
+
 ## Caddy template disables HTTP/3 by default
 
 `holo update` raises the built-in Caddy template from version 7 to version 8
