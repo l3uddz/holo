@@ -849,16 +849,16 @@ pub fn prune_targets(mut targets: Vec<Target>) -> Vec<Target> {
 }
 
 fn same_fs_boundary(ancestor: &Path, descendant: &Path) -> bool {
-    let Some((anc_path, anc_dev)) = deepest_existing_dev(ancestor) else {
+    let Some((parent_path, parent_dev)) = deepest_existing_dev(ancestor) else {
         return true;
     };
-    let Some((desc_path, desc_dev)) = deepest_existing_dev(descendant) else {
+    let Some((child_path, child_dev)) = deepest_existing_dev(descendant) else {
         return true;
     };
-    if anc_dev != desc_dev {
+    if parent_dev != child_dev {
         return false;
     }
-    match (is_btrfs_statfs(&anc_path), is_btrfs_statfs(&desc_path)) {
+    match (is_btrfs_statfs(&parent_path), is_btrfs_statfs(&child_path)) {
         (Ok(a), Ok(b)) => a == b,
         _ => true,
     }
