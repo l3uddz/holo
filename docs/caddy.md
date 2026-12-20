@@ -136,8 +136,9 @@ Docker because Caddy uses private bridge networks, never
 
 To change a value or restore a kernel default (`1` for
 `tcp_slow_start_after_idle`, `0` for `tcp_mtu_probing`, or `4294967295` for
-`tcp_notsent_lowat`), override individual keys in `compose.local.yml` with
-`holo docker override caddy`:
+`tcp_notsent_lowat`), override individual keys in `<name>/compose.local.yml`
+with `holo docker override <name>` (replace `caddy` below if you chose
+another service name):
 
 ```yaml
 services:
