@@ -7892,17 +7892,31 @@ fn helper_nocow_scan_copy_and_swap_preserve_hardlinks_symlinks_and_private_old_r
     let old_root = fx.path("data/.plex.nocow-old-20261201T030000Z");
     let old_slot = old_root.join("0-Databases");
 
-    fx.holo()
+    let copy = fx
+        .holo()
         .args(["__helper", "nocow-copy"])
         .args([&bind, &live, &staging])
         .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
-        .assert()
-        .success();
+        .output()
+        .unwrap();
+    assert!(
+        copy.status.success(),
+        "{}",
+        String::from_utf8_lossy(&copy.stderr)
+    );
+    let copy_stderr = String::from_utf8_lossy(&copy.stderr);
+    let copy_json = copy_stderr
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix("holo-helper-result "))
+        .unwrap();
+    let copy_stats: serde_json::Value = serde_json::from_str(copy_json).unwrap();
+    let fingerprint = copy_stats["fingerprint"].as_str().unwrap();
 
     fx.holo()
         .args(["__helper", "nocow-swap"])
         .args([&bind, &live, &staging, &old_slot])
-        .arg("20261201T030000Z")
+        .args(["20261201T030000Z", fingerprint])
         .env("HOLO_TEST_BTRFS_NOCOW", &btrfs_state)
         .assert()
         .success();

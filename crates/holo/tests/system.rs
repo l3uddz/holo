@@ -588,7 +588,12 @@ case "$1" in
     case "$*" in
       *holo.helper=1*) : ;;
       *-aq*) [ -f "$FAKE_ROOT/existing" ] && cat "$FAKE_ROOT/existing" ;;
-      *) [ -f "$FAKE_ROOT/running" ] && cat "$FAKE_ROOT/running" ;;
+      *)
+        if [ "$FAKE_HANG_RECHECK" = 1 ] && [ -f "$FAKE_ROOT/copied" ]; then
+            exec sleep 30
+        fi
+        [ -f "$FAKE_ROOT/running" ] && cat "$FAKE_ROOT/running"
+        ;;
     esac
     ;;
   inspect)
@@ -664,6 +669,19 @@ case "$1" in
         rc=$?
         printf 'bb22\n' > "$FAKE_ROOT/running"
         touch "$FAKE_ROOT/writer_active"
+        exit "$rc"
+    fi
+    if [ "$2" = nocow-copy ] && [ -n "$FAKE_MUTATE_SAME_LEN" ]; then
+        "$exe" "$@"
+        rc=$?
+        sleep 0.02
+        printf '%s' "$FAKE_MUTATE_SAME_LEN" > "$4/library.db"
+        exit "$rc"
+    fi
+    if [ "$2" = nocow-copy ] && [ "$FAKE_HANG_RECHECK" = 1 ]; then
+        "$exe" "$@"
+        rc=$?
+        touch "$FAKE_ROOT/copied"
         exit "$rc"
     fi
     exec "$exe" "$@"
@@ -1261,6 +1279,66 @@ fn system_btrfs_nocow_aborts_before_swap_on_mid_copy_writer_and_keeps_old_on_mis
         entries_containing(&fx.path("data"), ".plex.nocow-old-").len(),
         1
     );
+}
+
+#[test]
+fn system_btrfs_nocow_aborts_on_silent_same_len_write_and_hung_recheck() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "sqlite-data").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    // A transient writer that overwrites a file with the exact same byte length
+    // and exits before recheck_writers is caught by the source fingerprint check
+    // in nocow-swap (pre-exchange), keeping the updated live bytes and removing
+    // this run's owned staging folder.
+    fx.nocow(&["media/plex"])
+        .env("FAKE_MUTATE_SAME_LEN", "CHANGED-DB!")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("changed after copy"))
+        .stderr(predicate::str::contains("before exchange"));
+    assert_eq!(
+        fs::read_to_string(db_dir.join("library.db")).unwrap(),
+        "CHANGED-DB!"
+    );
+    assert!(!fx.has_nocow(&db_dir.join("library.db")));
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".nocow-stage-").len(),
+        0
+    );
+    assert!(
+        fs::read_to_string(fx.path("running"))
+            .unwrap()
+            .contains("aa11")
+    );
+
+    // A stalled Docker daemon during post-copy writer recheck times out cleanly,
+    // removes staging, and restarts the stopped container.
+    fx.nocow(&["media/plex"])
+        .env("FAKE_HANG_RECHECK", "1")
+        .env("HOLO_TEST_NOCOW_RECHECK_TIMEOUT_MS", "150")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("timed out waiting for docker ps"));
+    assert!(!fx.has_nocow(&db_dir.join("library.db")));
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".nocow-stage-").len(),
+        0
+    );
+    assert!(
+        fs::read_to_string(fx.path("running"))
+            .unwrap()
+            .contains("aa11")
+    );
+    fs::remove_file(fx.path("copied")).unwrap();
 }
 
 #[test]

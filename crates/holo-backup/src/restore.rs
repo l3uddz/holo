@@ -194,13 +194,17 @@ fn restore(
         config_archive::report_preferences(&restored);
         post_config = Some(restored);
     }
+    interrupt.check()?;
     let nocow_by_app = resolve_restore_nocow(
         post_config.as_ref().unwrap_or(config),
         &plan.data,
         &plan.apps,
-    );
+        interrupt,
+    )?;
+    interrupt.check()?;
     let idle = RestoreContext {
         config,
+        post_config: post_config.as_ref(),
         data: &plan.data,
         remap,
         discard: args.discard_old,
@@ -215,13 +219,18 @@ fn resolve_restore_nocow(
     config: &Config,
     data: &Path,
     apps: &[AppRestore],
-) -> BTreeMap<String, Vec<PathBuf>> {
+    interrupt: &Interrupt,
+) -> Result<BTreeMap<String, Vec<PathBuf>>> {
     if apps.is_empty() || !has_btrfs_for_restore(data) {
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     }
-    let Ok(views) = holo_docker_core::view::backup_view(config) else {
+    let views_result = interrupt.with_cancel_handle(|cancel| {
+        holo_docker_core::view::backup_view_cancellable(config, cancel)
+    });
+    interrupt.check()?;
+    let Ok(views) = views_result else {
         debug!("skipping restore nodatacow resolution: could not read stack views");
-        return BTreeMap::new();
+        return Ok(BTreeMap::new());
     };
     let raw_data_dir = config.data_dir();
     let mut by_app: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
@@ -236,7 +245,7 @@ fn resolve_restore_nocow(
     for dirs in by_app.values_mut() {
         prune_relative_dirs(dirs);
     }
-    by_app
+    Ok(by_app)
 }
 
 fn collect_service_nocow(
@@ -588,6 +597,7 @@ fn dry_run(config: &Config, apps: &[AppRestore], data: &Path, discard: bool) -> 
 
 struct RestoreContext<'a> {
     config: &'a Config,
+    post_config: Option<&'a Config>,
     data: &'a Path,
     remap: Remap,
     discard: bool,
@@ -602,7 +612,8 @@ impl RestoreContext<'_> {
             return Ok(idle);
         }
         prepare_data(self.data)?;
-        let helper = Helper::prepare(self.config, self.interrupt)?;
+        let helper =
+            Helper::prepare(self.config, self.interrupt)?.with_extra_mask(self.post_config);
         for app in apps {
             self.interrupt.check()?;
             let name = app.name.clone();

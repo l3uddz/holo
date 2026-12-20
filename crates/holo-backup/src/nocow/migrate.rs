@@ -17,16 +17,17 @@ use holo_sys::btrfs::{
 };
 use holo_sys::fs::{hidden_sibling, parent_dir, sync_dir};
 use rustix::fs::{
-    self as at, AtFlags, CWD, FileType, Gid, Mode, OFlags, RenameFlags, Timespec, Timestamps, Uid,
-    XattrFlags, fstat,
+    self as at, AtFlags, CWD, FileType, Gid, Mode, OFlags, RenameFlags, Stat, Timespec, Timestamps,
+    Uid, XattrFlags, fstat,
 };
 use rustix::io::Errno;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest as _, Sha256};
 
 use super::scan::{detect_nested_boundaries, find_leftover_stages, read_entry_names};
 use crate::archive::{list_xattr_names, read_xattr_value};
 use crate::extract::{clear_inherited_acl, directory, remove};
-use crate::helper::copy_blocks;
+use crate::helper::{copy_blocks, hex};
 use crate::manifest::private_dir;
 
 const SUBDIR_FLAGS: OFlags = OFlags::RDONLY
@@ -51,6 +52,7 @@ const PROGRESS_STRIDE: u64 = 1024 * 1024;
 pub(crate) struct CopyStats {
     pub files: usize,
     pub unique_bytes: u64,
+    pub fingerprint: String,
 }
 
 /// Summary returned by `HelperCommand::NocowSwap`.
@@ -58,6 +60,14 @@ pub(crate) struct CopyStats {
 pub(crate) struct SwapResult {
     pub old_path: PathBuf,
     pub exdev_fallback: bool,
+}
+
+/// Distinguishes swap failures confirmed to precede `RENAME_EXCHANGE` (safe to
+/// remove the owned staging folder) from post-exchange finalization errors
+/// (where new data is already live and staging may hold the original copy).
+pub(crate) enum SwapError {
+    PreExchange(anyhow::Error),
+    PostExchange(anyhow::Error),
 }
 
 struct DirMeta {
@@ -97,7 +107,18 @@ pub(crate) fn copy_target(
         stage.display()
     );
     private_dir(stage)?;
-    let outcome = copy_and_verify(live, live_fd.as_fd(), root_dev, stage, progress);
+    let outcome = (|| -> Result<CopyStats> {
+        let before = source_fingerprint(live_fd.as_fd(), live, root_dev)?;
+        let mut stats = copy_and_verify(live, live_fd.as_fd(), root_dev, stage, progress)?;
+        let after = source_fingerprint(live_fd.as_fd(), live, root_dev)?;
+        ensure!(
+            before == after,
+            "{} changed while copying; aborting migration",
+            live.display()
+        );
+        stats.fingerprint = before;
+        Ok(stats)
+    })();
     outcome.map_err(|err| match remove(stage) {
         Ok(()) => err,
         Err(cleanup) => err.context(format!(
@@ -116,8 +137,56 @@ pub(crate) fn swap_target(
     stage: &Path,
     old_slot: &Path,
     time: &str,
-) -> Result<SwapResult> {
-    let _ = open_validated_live(bind_source, live)?;
+    expected_fingerprint: &str,
+) -> std::result::Result<SwapResult, SwapError> {
+    let old_root = parent_dir(old_slot);
+    prepare_swap(
+        bind_source,
+        live,
+        stage,
+        old_slot,
+        old_root,
+        expected_fingerprint,
+    )
+    .map_err(SwapError::PreExchange)?;
+
+    if let Err(err) = at::renameat_with(CWD, stage, CWD, live, RenameFlags::EXCHANGE) {
+        let _ = fs::remove_dir(old_root);
+        return Err(SwapError::PreExchange(anyhow::Error::new(err).context(
+            format!("exchange {} with {}", live.display(), stage.display()),
+        )));
+    }
+    sync_dir(parent_dir(live))
+        .with_context(|| {
+            format!(
+                "new nodatacow data is already live at {}, original Copy-on-Write data remains at {}, \
+                 but syncing parent directory failed",
+                live.display(),
+                stage.display()
+            )
+        })
+        .map_err(SwapError::PostExchange)?;
+
+    move_old_copy(live, stage, old_slot, old_root, time).map_err(SwapError::PostExchange)
+}
+
+fn prepare_swap(
+    bind_source: &Path,
+    live: &Path,
+    stage: &Path,
+    old_slot: &Path,
+    old_root: &Path,
+    expected_fingerprint: &str,
+) -> Result<()> {
+    // Reject non-UTF-8 paths before committing `RENAME_EXCHANGE` so JSON
+    // serialization of `SwapResult::old_path` (including the EXDEV fallback
+    // sibling wrapper) cannot fail post-exchange.
+    ensure!(
+        live.to_str().is_some() && old_slot.to_str().is_some(),
+        "cannot swap non-UTF-8 path {}",
+        live.display()
+    );
+    let (live_fd, root_dev) = open_validated_live(bind_source, live)?;
     ensure!(
         directory(stage)?,
         "staging folder {} is missing",
@@ -128,24 +197,79 @@ pub(crate) fn swap_target(
         "old-copy slot {} already exists",
         old_slot.display()
     );
-    let old_root = parent_dir(old_slot);
-    ensure_private_old_root(old_root)?;
+    let current = source_fingerprint(live_fd.as_fd(), live, root_dev)?;
+    ensure!(
+        current == expected_fingerprint,
+        "{} changed after copy; aborting migration before exchange",
+        live.display()
+    );
+    ensure_private_old_root(old_root)
+}
 
-    if let Err(err) = at::renameat_with(CWD, stage, CWD, live, RenameFlags::EXCHANGE) {
-        let _ = fs::remove_dir(old_root);
-        return Err(err)
-            .with_context(|| format!("exchange {} with {}", live.display(), stage.display()));
+/// Computes a deterministic SHA-256 fingerprint of all directory, file, and
+/// symlink metadata (including nanosecond `mtime` and `ctime`) under `live_fd`
+/// so concurrent modifications during copy or before exchange are caught even
+/// if the writer exits without changing file sizes.
+fn source_fingerprint(live_fd: BorrowedFd<'_>, live: &Path, root_dev: u64) -> Result<String> {
+    let mut hasher = Sha256::new();
+    let root_stat = fstat(live_fd).with_context(|| format!("stat {}", live.display()))?;
+    hash_entry(&mut hasher, b'R', b"", &root_stat);
+    fingerprint_dir(live_fd, live, root_dev, &mut hasher)?;
+    Ok(hex(&hasher.finalize()))
+}
+
+fn fingerprint_dir(
+    dir: BorrowedFd<'_>,
+    path: &Path,
+    root_dev: u64,
+    hasher: &mut Sha256,
+) -> Result<()> {
+    hasher.update(b"{");
+    for name in read_entry_names(dir)? {
+        let child_path = path.join(&name);
+        let stat = at::statat(dir, &name, AtFlags::SYMLINK_NOFOLLOW)
+            .with_context(|| format!("stat {}", child_path.display()))?;
+        ensure!(
+            stat.st_dev == root_dev,
+            "{} crosses a mount point or subvolume boundary",
+            child_path.display()
+        );
+        let tag = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => b'D',
+            FileType::RegularFile => b'F',
+            FileType::Symlink => b'L',
+            _ => b'?',
+        };
+        hash_entry(hasher, tag, name.as_os_str().as_bytes(), &stat);
+        if tag == b'D' {
+            let child_fd = at::openat(dir, &name, SUBDIR_FLAGS, Mode::empty())
+                .with_context(|| format!("open {}", child_path.display()))?;
+            ensure!(
+                same_mount_fd(dir, child_fd.as_fd())?,
+                "{} crosses a mount point boundary",
+                child_path.display()
+            );
+            fingerprint_dir(child_fd.as_fd(), &child_path, root_dev, hasher)?;
+        }
     }
-    sync_dir(parent_dir(live)).with_context(|| {
-        format!(
-            "new nodatacow data is already live at {}, original Copy-on-Write data remains at {}, \
-             but syncing parent directory failed",
-            live.display(),
-            stage.display()
-        )
-    })?;
+    hasher.update(b"}");
+    Ok(())
+}
 
-    move_old_copy(live, stage, old_slot, old_root, time)
+fn hash_entry(hasher: &mut Sha256, tag: u8, name: &[u8], stat: &Stat) {
+    hasher.update([tag]);
+    hasher.update((name.len() as u64).to_le_bytes());
+    hasher.update(name);
+    hasher.update(stat.st_mode.to_le_bytes());
+    hasher.update(stat.st_ino.to_le_bytes());
+    hasher.update(stat.st_size.to_le_bytes());
+    hasher.update(stat.st_nlink.to_le_bytes());
+    hasher.update(stat.st_uid.to_le_bytes());
+    hasher.update(stat.st_gid.to_le_bytes());
+    hasher.update(stat.st_mtime.to_le_bytes());
+    hasher.update(stat.st_mtime_nsec.to_le_bytes());
+    hasher.update(stat.st_ctime.to_le_bytes());
+    hasher.update(stat.st_ctime_nsec.to_le_bytes());
 }
 
 fn open_validated_live(bind_source: &Path, live: &Path) -> Result<(OwnedFd, u64)> {
@@ -269,6 +393,7 @@ fn copy_and_verify(
     Ok(CopyStats {
         files: copier.files,
         unique_bytes: copier.unique_bytes,
+        fingerprint: String::new(),
     })
 }
 
@@ -360,7 +485,7 @@ impl<W: Write> Copier<'_, W> {
         name: &Path,
         src_path: &Path,
         dst_path: &Path,
-        stat: at::Stat,
+        stat: Stat,
     ) -> Result<()> {
         let key = (stat.st_dev, stat.st_ino);
         if let Some(existing) = self.inodes.get(&key) {
@@ -638,5 +763,38 @@ mod tests {
         assert!(!keep_xattr(b"security.selinux"));
         assert!(!keep_xattr(b"btrfs.compression"));
         assert!(!keep_xattr(b"btrfs.other"));
+    }
+
+    #[test]
+    fn source_fingerprint_changes_on_same_length_overwrite() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let file = tmp.path().join("library.db");
+        fs::write(&file, b"sqlite-data").unwrap();
+        let dir_fd = File::open(tmp.path()).unwrap();
+        let root_dev = fstat(&dir_fd).unwrap().st_dev;
+
+        let before = source_fingerprint(dir_fd.as_fd(), tmp.path(), root_dev).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        fs::write(&file, b"CHANGED-DB!").unwrap();
+        let after = source_fingerprint(dir_fd.as_fd(), tmp.path(), root_dev).unwrap();
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn swap_target_rejects_non_utf8_path_as_pre_exchange() {
+        use std::os::unix::ffi::OsStrExt as _;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let live = tmp.path().join(OsStr::from_bytes(b"db-\xff"));
+        let stage = tmp.path().join("stage");
+        let old_slot = tmp.path().join("old/0-db");
+        let err = swap_target(
+            tmp.path(),
+            &live,
+            &stage,
+            &old_slot,
+            "20261220T000000Z",
+            "fp",
+        );
+        assert!(matches!(err, Err(SwapError::PreExchange(_))));
     }
 }

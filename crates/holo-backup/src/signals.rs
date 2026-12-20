@@ -3,13 +3,14 @@ use std::fmt;
 use std::io::Read as _;
 use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Output};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
+use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 use holo_config::Config;
-use holo_sys::process::{kill_group, wait_exited_nowait};
+use holo_sys::process::{CancelHandle, kill_group, wait_exited_nowait};
 use holo_sys::signals::{ConditionalDefaults, SignalFilter, unignored};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use rustix::process::{Pid, Signal};
@@ -97,6 +98,8 @@ struct State {
     aborted: AtomicBool,
     children: Mutex<BTreeMap<String, u32>>,
     rclone: Mutex<Option<Pid>>,
+    next_probe_id: AtomicU64,
+    probes: Mutex<Vec<(u64, CancelHandle)>>,
 }
 
 impl Interrupt {
@@ -129,6 +132,7 @@ impl Interrupt {
                 }
                 first_signal = Some(signal);
                 thread_state.cancelled.store(true, Ordering::Release);
+                cancel_probes(&thread_state);
                 cancel_rclone(&thread_state, signal);
                 let helper_state = Arc::clone(&thread_state);
                 let helper_env = env.clone();
@@ -228,6 +232,94 @@ impl Interrupt {
             },
         ))
     }
+
+    /// Runs `operation` with a scoped [`CancelHandle`] that is cancelled
+    /// immediately if a watched signal arrives (or has already arrived).
+    pub(crate) fn with_cancel_handle<T>(&self, operation: impl FnOnce(&CancelHandle) -> T) -> T {
+        let cancel = CancelHandle::new();
+        let id = self.state.next_probe_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut probes) = self.state.probes.lock() {
+            if self.cancelled() {
+                cancel.cancel();
+            } else {
+                probes.push((id, cancel.clone()));
+            }
+        }
+        let _guard = ProbeGuard {
+            state: &self.state,
+            id,
+        };
+        operation(&cancel)
+    }
+
+    /// Runs a read-only probe `command` in its own process group, bounded by
+    /// `timeout` and cancelled immediately on the first watched signal.
+    pub(crate) fn run_probe(
+        &self,
+        command: &mut Command,
+        timeout: Duration,
+        label: &str,
+    ) -> Result<Output> {
+        self.check()?;
+        let timed_out = AtomicBool::new(false);
+        let done = (Mutex::new(false), Condvar::new());
+        let output = self.with_cancel_handle(|cancel| {
+            std::thread::scope(|scope| {
+                let timer = scope.spawn(|| {
+                    let (lock, cond) = &done;
+                    if let Ok(guard) = lock.lock()
+                        && !*guard
+                    {
+                        let (guard, wait) = match cond.wait_timeout_while(guard, timeout, |d| !*d) {
+                            Ok(res) => res,
+                            Err(err) => err.into_inner(),
+                        };
+                        if !*guard && wait.timed_out() {
+                            timed_out.store(true, Ordering::Release);
+                            cancel.cancel();
+                        }
+                    }
+                });
+                let result = cancel.output(command);
+                if let Ok(mut guard) = done.0.lock() {
+                    *guard = true;
+                    done.1.notify_one();
+                }
+                let _ = timer.join();
+                result
+            })
+        });
+        self.check()?;
+        if timed_out.load(Ordering::Acquire) {
+            bail!("timed out waiting for {label}");
+        }
+        output.with_context(|| format!("run {label}"))
+    }
+}
+
+struct ProbeGuard<'a> {
+    state: &'a State,
+    id: u64,
+}
+
+impl Drop for ProbeGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut probes) = self.state.probes.lock()
+            && let Some(pos) = probes.iter().position(|(id, _)| *id == self.id)
+        {
+            probes.swap_remove(pos);
+        }
+    }
+}
+
+fn cancel_probes(state: &State) {
+    let handles: Vec<CancelHandle> = match state.probes.lock() {
+        Ok(probes) => probes.iter().map(|(_, handle)| handle.clone()).collect(),
+        Err(_) => return,
+    };
+    for handle in handles {
+        handle.cancel();
+    }
 }
 
 fn cancel_rclone(state: &State, signal: i32) {
@@ -248,6 +340,7 @@ const fn should_escalate(first_signal: i32, next_signal: i32) -> bool {
 }
 
 fn force_stop(state: &State, signal: i32, journal: &Path) -> ! {
+    cancel_probes(state);
     if let Ok(tracked) = state.rclone.lock()
         && let Some(pid) = *tracked
     {

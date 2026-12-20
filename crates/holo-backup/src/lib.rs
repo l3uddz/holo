@@ -170,6 +170,7 @@ enum HelperCommand {
         stage: PathBuf,
         old_slot: PathBuf,
         time: String,
+        fingerprint: String,
     },
 }
 
@@ -290,14 +291,27 @@ pub fn run_helper(args: HelperArgs) -> Result<ExitCode> {
             stage,
             old_slot,
             time,
+            fingerprint,
         } => {
-            let result = nocow::swap_target(&bind_source, &live, &stage, &old_slot, &time)?;
-            writeln!(
-                std::io::stderr().lock(),
-                "{}{}",
-                helper::RESULT_PREFIX,
-                serde_json::to_string(&result)?
-            )?;
+            match nocow::swap_target(&bind_source, &live, &stage, &old_slot, &time, &fingerprint) {
+                Ok(result) => {
+                    writeln!(
+                        std::io::stderr().lock(),
+                        "{}{}",
+                        helper::RESULT_PREFIX,
+                        serde_json::to_string(&result)?
+                    )?;
+                }
+                Err(nocow::SwapError::PreExchange(err)) => {
+                    writeln!(
+                        std::io::stderr().lock(),
+                        "{}{err:#}",
+                        helper::PRE_EXCHANGE_PREFIX
+                    )?;
+                    return Err(err);
+                }
+                Err(nocow::SwapError::PostExchange(err)) => return Err(err),
+            }
         }
     }
     Ok(ExitCode::SUCCESS)

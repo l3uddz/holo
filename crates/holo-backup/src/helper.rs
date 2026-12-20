@@ -23,9 +23,11 @@ use crate::{manifest, proc};
 
 const IMAGE: &str = "holo-helper:empty";
 pub(crate) const RESULT_PREFIX: &str = "holo-helper-result ";
+pub(crate) const PRE_EXCHANGE_PREFIX: &str = "holo-helper-pre-exchange ";
 
 pub(crate) struct Helper<'a> {
     config: &'a Config,
+    extra_mask: Option<&'a Config>,
     exe: PathBuf,
     interrupt: &'a Interrupt,
     next_id: AtomicUsize,
@@ -48,12 +50,28 @@ impl<'a> Helper<'a> {
             .context("find the holo executable")?;
         let helper = Self {
             config,
+            extra_mask: None,
             exe,
             interrupt,
             next_id: AtomicUsize::new(0),
         };
         helper.ensure_image()?;
         Ok(helper)
+    }
+
+    /// Also masks stored values from a second config snapshot (such as the
+    /// newly restored configuration during `holo restore`).
+    pub(crate) const fn with_extra_mask(mut self, extra_mask: Option<&'a Config>) -> Self {
+        self.extra_mask = extra_mask;
+        self
+    }
+
+    fn mask(&self, text: &str) -> String {
+        let masked = self.config.mask_stored_values(text);
+        match self.extra_mask {
+            Some(extra) => extra.mask_stored_values(&masked),
+            None => masked,
+        }
     }
 
     fn next_name(&self) -> String {
@@ -94,7 +112,7 @@ impl<'a> Helper<'a> {
     /// Exclusions can contain stored values from Compose labels. Mask
     /// the log line while passing the original arguments to the helper.
     fn spawn<'s>(&'s self, name: &'s str, command: &mut Command) -> Result<(Child, Ticket<'s>)> {
-        debug!("run {}", self.config.mask_stored_values(&shown(command)));
+        debug!("run {}", self.mask(&shown(command)));
         self.interrupt.spawn(name, command)
     }
 
@@ -306,7 +324,7 @@ impl<'a> Helper<'a> {
             || "nodatacow".to_owned(),
             |n| n.to_string_lossy().into_owned(),
         );
-        let label = self.config.mask_stored_values(&raw_label);
+        let label = self.mask(&raw_label);
         let progress = Progress::start(&label, Total::Exact(total_bytes));
         let output = std::thread::scope(|scope| {
             let reader = scope.spawn(|| read_progress(stdout, &progress));
@@ -334,6 +352,7 @@ impl<'a> Helper<'a> {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn nocow_swap(
         &self,
         data: &Path,
@@ -342,13 +361,14 @@ impl<'a> Helper<'a> {
         stage: &Path,
         old_slot: &Path,
         time: &str,
+        fingerprint: &str,
     ) -> std::result::Result<SwapResult, NocowSwapError> {
         let name = self.next_name();
         let mut command = self
             .command(data, &name, &["DAC_OVERRIDE", "FOWNER"], false)
             .map_err(|error| NocowSwapError {
                 error,
-                started: false,
+                may_clean_stage: true,
             })?;
         command
             .arg("nocow-swap")
@@ -357,6 +377,7 @@ impl<'a> Helper<'a> {
             .arg(stage)
             .arg(old_slot)
             .arg(time)
+            .arg(fingerprint)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
@@ -364,31 +385,32 @@ impl<'a> Helper<'a> {
             .spawn(&name, &mut command)
             .map_err(|error| NocowSwapError {
                 error,
-                started: false,
+                may_clean_stage: true,
             })?;
         let output = ticket
             .wait_with_output(child)
             .map_err(|error| NocowSwapError {
                 error,
-                started: true,
+                may_clean_stage: false,
             })?;
         if output.status.success() {
             return parse_helper_json(&output, "swap btrfs nodatacow target").map_err(|error| {
                 NocowSwapError {
                     error,
-                    started: true,
+                    may_clean_stage: false,
                 }
             });
         }
         if let Err(error) = self.interrupt.check() {
             return Err(NocowSwapError {
                 error,
-                started: true,
+                may_clean_stage: false,
             });
         }
+        let confirmed_pre_exchange = helper_confirmed_pre_exchange(&output.stderr);
         parse_helper_json(&output, "swap btrfs nodatacow target").map_err(|error| NocowSwapError {
             error,
-            started: true,
+            may_clean_stage: confirmed_pre_exchange,
         })
     }
 
@@ -421,7 +443,7 @@ impl<'a> Helper<'a> {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped());
-        debug!("run {}", self.config.mask_stored_values(&shown(&command)));
+        debug!("run {}", self.mask(&shown(&command)));
         let output = command
             .output()
             .context("run the backup helper to clean up staging")?;
@@ -455,7 +477,7 @@ pub(crate) struct NocowCopyError {
 
 pub(crate) struct NocowSwapError {
     pub(crate) error: anyhow::Error,
-    pub(crate) started: bool,
+    pub(crate) may_clean_stage: bool,
 }
 
 fn wait_extract(
@@ -635,7 +657,13 @@ fn require_success(output: &Output, operation: &str) -> Result<()> {
     Ok(())
 }
 
-fn hex(bytes: &[u8]) -> String {
+fn helper_confirmed_pre_exchange(stderr: &[u8]) -> bool {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .any(|line| line.starts_with(PRE_EXCHANGE_PREFIX))
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut text = String::with_capacity(bytes.len() * 2);
     for byte in bytes {

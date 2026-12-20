@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{ErrorKind, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
@@ -85,16 +86,49 @@ struct Mount {
 
 impl Containers {
     pub(crate) fn read(config: &Config) -> Result<Self> {
-        let list = proc::docker_output(config, ["ps", "-q"])?;
+        Self::read_with(
+            || proc::docker_output(config, ["ps", "-q"]),
+            |ids| {
+                proc::containers(
+                    config,
+                    ["inspect", "--format", INSPECT]
+                        .into_iter()
+                        .chain(ids.iter().copied()),
+                    |stderr| stderr.lines().all(|line| missing(line, "object")),
+                )
+            },
+        )
+    }
+
+    pub(crate) fn read_cancellable(
+        config: &Config,
+        interrupt: &Interrupt,
+        timeout: Duration,
+    ) -> Result<Self> {
+        Self::read_with(
+            || proc::docker_output_cancellable(config, ["ps", "-q"], interrupt, timeout),
+            |ids| {
+                proc::containers_cancellable(
+                    config,
+                    ["inspect", "--format", INSPECT]
+                        .into_iter()
+                        .chain(ids.iter().copied()),
+                    |stderr| stderr.lines().all(|line| missing(line, "object")),
+                    interrupt,
+                    timeout,
+                )
+            },
+        )
+    }
+
+    fn read_with(
+        list_ids: impl FnOnce() -> Result<String>,
+        inspect_chunk: impl Fn(&[&str]) -> Result<String>,
+    ) -> Result<Self> {
+        let list = list_ids()?;
         let mut containers = Vec::new();
         for ids in list.split_whitespace().collect::<Vec<_>>().chunks(128) {
-            let output = proc::containers(
-                config,
-                ["inspect", "--format", INSPECT]
-                    .into_iter()
-                    .chain(ids.iter().copied()),
-                |stderr| stderr.lines().all(|line| missing(line, "object")),
-            )?;
+            let output = inspect_chunk(ids)?;
             for line in output.lines() {
                 let mut parts =
                     serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>();

@@ -1,9 +1,12 @@
 use std::ffi::OsStr;
 use std::os::unix::process::CommandExt as _;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use holo_config::Config;
+
+use crate::signals::Interrupt;
 
 pub(crate) fn docker(config: &Config) -> Command {
     docker_env(&config.preference_exports())
@@ -24,6 +27,21 @@ pub(crate) fn docker_output(
     output(docker(config).args(args))
 }
 
+pub(crate) fn docker_output_cancellable(
+    config: &Config,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    interrupt: &Interrupt,
+    timeout: Duration,
+) -> Result<String> {
+    checked_cancellable(
+        docker(config).args(args),
+        false,
+        |_| false,
+        interrupt,
+        timeout,
+    )
+}
+
 pub(crate) fn output(command: &mut Command) -> Result<String> {
     checked(command, false, |_| false)
 }
@@ -36,6 +54,39 @@ pub(crate) fn containers(
     missing: impl Fn(&str) -> bool,
 ) -> Result<String> {
     checked(docker(config).args(args), true, missing)
+}
+
+pub(crate) fn containers_cancellable(
+    config: &Config,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    missing: impl Fn(&str) -> bool,
+    interrupt: &Interrupt,
+    timeout: Duration,
+) -> Result<String> {
+    checked_cancellable(docker(config).args(args), true, missing, interrupt, timeout)
+}
+
+fn checked_cancellable(
+    command: &mut Command,
+    diagnostics: bool,
+    missing: impl Fn(&str) -> bool,
+    interrupt: &Interrupt,
+    timeout: Duration,
+) -> Result<String> {
+    let operation = command
+        .get_args()
+        .next()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    let label = format!("docker {operation}");
+    let mut output = interrupt.run_probe(command, timeout, &label)?;
+    if !diagnostics {
+        output.stderr.clear();
+    }
+    check_status(&operation, &output, missing)?;
+    String::from_utf8(output.stdout)
+        .with_context(|| format!("docker {operation} gave invalid UTF-8"))
 }
 
 fn checked(

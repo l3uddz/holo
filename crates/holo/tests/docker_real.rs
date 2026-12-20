@@ -1564,6 +1564,12 @@ fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups
     assert_eq!(fs::read(&db_file).unwrap(), b"restored-db-payload");
 }
 
+/// Exercises real btrfs `set_nocow`, `holo docker up`, `holo system btrfs
+/// nocow`, `holo backup create`, and `holo restore`.
+///
+/// Requires a dedicated/idle Docker daemon (as in `docker.yml`) because the
+/// backup, restore, and migration entry points sweep any running
+/// `holo.helper=1` container and import `holo-helper:empty`.
 #[test]
 #[ignore = "needs a real Docker daemon and HOLO_TEST_REAL_BTRFS_DIR; run `mise run test:docker`"]
 fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
@@ -1573,6 +1579,13 @@ fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
         !btrfs_root.is_empty(),
         "HOLO_TEST_REAL_BTRFS_DIR must be set to a mounted btrfs directory when \
          running real_btrfs_nocow_deploy_migrate_and_restore_contract"
+    );
+    assert!(
+        docker(&["ps", "-q", "--filter", "label=holo.helper=1"])
+            .trim()
+            .is_empty(),
+        "refusing to run real_btrfs_nocow_deploy_migrate_and_restore_contract while \
+         holo.helper=1 containers are running; run against a dedicated Docker daemon"
     );
     let btrfs_work = tempfile::Builder::new()
         .prefix(&format!("{}-", fx.prefix))

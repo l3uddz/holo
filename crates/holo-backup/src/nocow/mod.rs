@@ -11,6 +11,7 @@ mod scan;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use holo_config::{BackupLock, Config};
@@ -32,7 +33,7 @@ use crate::signals::{Cancelled, Interrupt};
 use crate::snapshot::Host;
 use crate::stops::{self, Containers, Stopped};
 
-pub(crate) use self::migrate::{CopyStats, SwapResult, copy_target, swap_target};
+pub(crate) use self::migrate::{CopyStats, SwapError, SwapResult, copy_target, swap_target};
 pub(crate) use self::scan::{Boundary, ScanReport, ScanStatus, scan_target};
 
 /// Options for `holo system btrfs nocow`.
@@ -141,12 +142,12 @@ fn run_plan(
     );
     let host = Host::read(&canon_data)?;
     let helper = Helper::prepare(config, interrupt)?;
-    let planned = scan_and_filter(config, &helper, &canon_data, targets)?;
+    let planned = scan_and_filter(config, &host, &helper, &canon_data, targets)?;
     if planned.is_empty() {
         done!("nothing to migrate for {}", found.id());
         return Ok(ExitCode::SUCCESS);
     }
-    check_overlaps(config, &host, found.service.name(), &planned)?;
+    check_overlaps(config, found.service.name(), &planned)?;
     let fs_summaries = check_free_space(&host, &planned)?;
     let target_paths: Vec<PathBuf> = planned
         .iter()
@@ -258,12 +259,7 @@ fn binds_under_service_data(service: &Value, target_root: &Path) -> bool {
         })
 }
 
-fn check_overlaps(
-    config: &Config,
-    host: &Host,
-    service_name: &str,
-    planned: &[PlannedTarget],
-) -> Result<()> {
+fn check_overlaps(config: &Config, service_name: &str, planned: &[PlannedTarget]) -> Result<()> {
     let config_paths = active_config_paths(config)?;
     let backup_dir = match config.backup_dir() {
         Some(raw) => Some(existing_prefix_or_dangling(&raw).with_context(|| {
@@ -283,20 +279,13 @@ fn check_overlaps(
                 mask_path(config, backup)
             );
         }
-        ensure!(
-            !host.is_mount_point(path),
-            "{shown} is a mount point; refusing to migrate"
-        );
-        ensure!(
-            !host.has_mount_below(path),
-            "{shown} contains a mount point; refusing to migrate"
-        );
     }
     Ok(())
 }
 
 fn scan_and_filter(
     config: &Config,
+    host: &Host,
     helper: &Helper<'_>,
     canon_data: &Path,
     targets: Vec<Target>,
@@ -306,7 +295,7 @@ fn scan_and_filter(
         let scan = helper
             .nocow_scan(canon_data, &target.bind_source, &target.host_path)
             .map_err(|err| anyhow::anyhow!("{}", config.mask_stored_values(&format!("{err:#}"))))?;
-        if check_scan_result(config, &target.host_path, &scan)? {
+        if check_scan_result(config, host, &target.host_path, &scan)? {
             planned.push(PlannedTarget { target, scan });
         }
     }
@@ -315,7 +304,7 @@ fn scan_and_filter(
 
 /// Validates a target's scan report and returns `Ok(true)` if the target needs
 /// migration or `Ok(false)` if it should be skipped cleanly.
-fn check_scan_result(config: &Config, path: &Path, scan: &ScanReport) -> Result<bool> {
+fn check_scan_result(config: &Config, host: &Host, path: &Path, scan: &ScanReport) -> Result<bool> {
     let shown = mask_path(config, path);
     if matches!(scan.status, ScanStatus::Ok | ScanStatus::Missing) && !scan.on_btrfs {
         note!("{shown} is not on btrfs; skipping");
@@ -331,11 +320,11 @@ fn check_scan_result(config: &Config, path: &Path, scan: &ScanReport) -> Result<
         ScanStatus::Ok => {}
     }
     ensure!(
-        scan.boundary != Boundary::TargetRoot,
+        scan.boundary != Boundary::TargetRoot && !host.is_mount_point(path),
         "{shown} is a mount point or btrfs subvolume root; refusing to migrate"
     );
     ensure!(
-        scan.boundary != Boundary::Nested,
+        scan.boundary != Boundary::Nested && !host.has_mount_below(path),
         "{shown} contains a nested mount point or btrfs subvolume; refusing to migrate"
     );
     ensure!(
@@ -515,7 +504,15 @@ impl LiveMigration<'_> {
         step!("migrating {shown_live} to nodatacow");
         let stats = self.copy_stage(item, live, &stage, &shown_live)?;
         self.recheck_writers(live, &stage)?;
-        let swap = self.swap_stage(item, live, &stage, &old_slot, run_id, &shown_live)?;
+        let swap = self.swap_stage(
+            item,
+            live,
+            &stage,
+            &old_slot,
+            run_id,
+            &stats.fingerprint,
+            &shown_live,
+        )?;
         done!(
             "migrated {shown_live} ({} file(s), {})",
             stats.files,
@@ -555,15 +552,16 @@ impl LiveMigration<'_> {
 
     fn recheck_writers(&self, live: &Path, stage: &Path) -> Result<()> {
         let live_targets = [live.to_path_buf()];
-        let active = match Containers::read(self.config)
-            .and_then(|all| all.for_nocow(&live_targets, self.canon_data))
-        {
-            Ok(active) => active,
-            Err(err) => {
-                cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
-                return Err(mask_error(self.config, err));
-            }
-        };
+        let active =
+            match Containers::read_cancellable(self.config, self.interrupt, recheck_timeout())
+                .and_then(|all| all.for_nocow(&live_targets, self.canon_data))
+            {
+                Ok(active) => active,
+                Err(err) => {
+                    cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
+                    return Err(mask_error(self.config, err));
+                }
+            };
         if !active.is_empty() {
             cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
             let names: Vec<&str> = active.iter().map(|c| c.name.as_str()).collect();
@@ -576,6 +574,7 @@ impl LiveMigration<'_> {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn swap_stage(
         &self,
         item: &PlannedTarget,
@@ -583,6 +582,7 @@ impl LiveMigration<'_> {
         stage: &Path,
         old_slot: &Path,
         run_id: &str,
+        fingerprint: &str,
         shown_live: &str,
     ) -> Result<SwapResult> {
         match self.helper.nocow_swap(
@@ -592,10 +592,11 @@ impl LiveMigration<'_> {
             stage,
             old_slot,
             run_id,
+            fingerprint,
         ) {
             Ok(swap) => Ok(swap),
             Err(swap_err) => {
-                if !swap_err.started {
+                if swap_err.may_clean_stage {
                     cleanup_pre_swap_stage(self.config, self.helper, self.canon_data, stage);
                 }
                 Err(mask_error(self.config, swap_err.error))
@@ -651,6 +652,16 @@ fn mask_error(config: &Config, err: anyhow::Error) -> anyhow::Error {
         return err;
     }
     anyhow::anyhow!("{}", config.mask_stored_values(&format!("{err:#}")))
+}
+
+fn recheck_timeout() -> Duration {
+    #[cfg(debug_assertions)]
+    if let Ok(ms) = std::env::var("HOLO_TEST_NOCOW_RECHECK_TIMEOUT_MS")
+        && let Ok(parsed) = ms.parse::<u64>()
+    {
+        return Duration::from_millis(parsed);
+    }
+    Duration::from_secs(30)
 }
 
 fn unique_run_id(canon_data: &Path, service_name: &str) -> Result<(String, PathBuf)> {
@@ -791,6 +802,7 @@ mod tests {
             stats: CopyStats {
                 files: 1,
                 unique_bytes: 4,
+                fingerprint: String::new(),
             },
         }];
         let retained = collect_old_paths(&old_root, &succeeded);
