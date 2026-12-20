@@ -1579,7 +1579,10 @@ fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
         .tempdir_in(&btrfs_root)
         .unwrap();
     let data = btrfs_work.path().join("appdata");
-    let backups = fx.path("backups");
+    // Keep backups outside `fx.tmp`, which holds `config.toml`, because
+    // `holo backup create` refuses a backup directory inside the config dir.
+    let backups_tmp = TempDir::new().unwrap();
+    let backups = backups_tmp.path().join("backups");
     fs::create_dir_all(&data).unwrap();
     fx.holo("config.toml")
         .args(["config", "set", "data_dir", data.to_str().unwrap()])
