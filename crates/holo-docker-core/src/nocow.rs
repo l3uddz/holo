@@ -5,6 +5,7 @@
 //! `holo-templates` (uninterpolated template validation), `holo-backup`
 //! (migration and restore), and `holo-system` (`doctor` and `btrfs nocow`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -244,10 +245,10 @@ pub fn resolve_compose(compose_json: &Value, data_dir: &Path) -> Result<Resoluti
     let Some(services) = compose_json.get("services").and_then(Value::as_object) else {
         return Ok(Resolution::default());
     };
-    let canon_data = existing_prefix_or_dangling(data_dir)?;
     let mut names: Vec<&str> = services.keys().map(String::as_str).collect();
     names.sort_unstable();
 
+    let mut canon_data: Option<PathBuf> = None;
     let mut targets = Vec::new();
     let mut skipped = Vec::new();
     for name in names {
@@ -259,20 +260,62 @@ pub fn resolve_compose(compose_json: &Value, data_dir: &Path) -> Result<Resoluti
         if entries.is_empty() {
             continue;
         }
+        let canon = match &canon_data {
+            Some(path) => path.as_path(),
+            None => canon_data.insert(existing_prefix_or_dangling(data_dir)?),
+        };
         let mounts = mounts_from_resolved(service);
-        resolve_entries(
-            name,
-            &entries,
-            &mounts,
-            &canon_data,
-            &mut targets,
-            &mut skipped,
-        );
+        resolve_entries(name, &entries, &mounts, canon, &mut targets, &mut skipped);
     }
     Ok(Resolution {
         targets: prune_targets(targets),
         skipped,
     })
+}
+
+/// Maps a Compose service name to its owning service folder in `folders` by
+/// exact match or longest `<folder>-*` prefix.
+#[must_use]
+pub fn owning_folder_by_name<'a>(
+    compose_service: &str,
+    folders: &'a BTreeSet<String>,
+) -> Option<&'a str> {
+    if let Some(exact) = folders.get(compose_service) {
+        return Some(exact.as_str());
+    }
+    folders
+        .iter()
+        .filter(|folder| {
+            compose_service
+                .strip_prefix(folder.as_str())
+                .is_some_and(|rest| rest.starts_with('-'))
+        })
+        .max_by_key(|folder| folder.len())
+        .map(String::as_str)
+}
+
+/// Resolves the owning service folder of `target`, checking
+/// [`owning_folder_by_name`] first and falling back to the top directory name
+/// beneath `canon_data` when no folder claims the Compose service name.
+#[must_use]
+pub fn target_service_folder<'a>(
+    target: &Target,
+    canon_data: &Path,
+    folders: &'a BTreeSet<String>,
+) -> Option<&'a str> {
+    if let Some(owner) = owning_folder_by_name(&target.service, folders) {
+        return Some(owner);
+    }
+    let first = target
+        .host_path
+        .strip_prefix(canon_data)
+        .ok()?
+        .components()
+        .next()?;
+    let Component::Normal(name) = first else {
+        return None;
+    };
+    folders.get(name.to_str()?).map(String::as_str)
 }
 
 /// Resolves `holo.btrfs.nocow` for a single service or container given its
@@ -1029,5 +1072,41 @@ mod tests {
         assert_eq!(res.targets[0].host_path, src.join("db$$dir"));
         assert_eq!(res.skipped.len(), 1);
         assert_eq!(res.skipped[0].reason, SkipReason::Shadowed("tmpfs"));
+    }
+
+    #[test]
+    fn resolves_owning_service_folder_by_prefix_and_data_dir_fallback() {
+        let folders = BTreeSet::from([
+            "app".to_owned(),
+            "app-worker".to_owned(),
+            "nextcloud".to_owned(),
+        ]);
+        assert_eq!(owning_folder_by_name("app", &folders), Some("app"));
+        assert_eq!(owning_folder_by_name("app-db", &folders), Some("app"));
+        assert_eq!(
+            owning_folder_by_name("app-worker-sidecar", &folders),
+            Some("app-worker")
+        );
+        assert_eq!(owning_folder_by_name("postgres", &folders), None);
+
+        let data = Path::new("/opt");
+        let custom = Target {
+            service: "postgres".to_owned(),
+            container_path: PathBuf::from("/var/lib/postgresql/data"),
+            bind_source: PathBuf::from("/opt/nextcloud/pgdata"),
+            host_path: PathBuf::from("/opt/nextcloud/pgdata"),
+        };
+        assert_eq!(
+            target_service_folder(&custom, data, &folders),
+            Some("nextcloud")
+        );
+
+        let orphan = Target {
+            service: "postgres".to_owned(),
+            container_path: PathBuf::from("/var/lib/postgresql/data"),
+            bind_source: PathBuf::from("/opt/shared/pgdata"),
+            host_path: PathBuf::from("/opt/shared/pgdata"),
+        };
+        assert_eq!(target_service_folder(&orphan, data, &folders), None);
     }
 }

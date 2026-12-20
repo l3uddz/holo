@@ -9,7 +9,6 @@ mod migrate;
 mod scan;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -184,7 +183,8 @@ fn resolve_service_targets(
         .into_iter()
         .map(|svc| svc.name().to_owned())
         .collect();
-    let filtered = filter_compose_for_service(&resolved, found.service.name(), &all_dirs);
+    let filtered =
+        filter_compose_for_service(&resolved, found.service.name(), &all_dirs, canon_data);
     let res = nocow::resolve_compose(&filtered, canon_data)?;
     for skipped in &res.skipped {
         warn!(
@@ -199,7 +199,9 @@ fn filter_compose_for_service(
     resolved: &Value,
     target_dir: &str,
     all_dirs: &BTreeSet<String>,
+    canon_data: &Path,
 ) -> Value {
+    let target_root = canon_data.join(target_dir);
     let mut kept = Map::new();
     for (name, svc) in resolved
         .get("services")
@@ -207,7 +209,11 @@ fn filter_compose_for_service(
         .into_iter()
         .flatten()
     {
-        if belongs_to_service(name, target_dir, all_dirs) {
+        let belongs = match nocow::owning_folder_by_name(name, all_dirs) {
+            Some(owner) => owner == target_dir,
+            None => binds_under_service_data(svc, &target_root),
+        };
+        if belongs {
             kept.insert(name.clone(), svc.clone());
         }
     }
@@ -217,31 +223,17 @@ fn filter_compose_for_service(
     )]))
 }
 
-/// Whether Compose service `compose_name` belongs to service directory
-/// `target_dir`: exact match, or `<target_dir>-*` helper not claimed by a more
-/// specific service directory in `all_dirs`.
-pub(crate) fn belongs_to_service(
-    compose_name: &str,
-    target_dir: &str,
-    all_dirs: &BTreeSet<String>,
-) -> bool {
-    if compose_name == target_dir {
-        return true;
-    }
-    let Some(_) = compose_name
-        .strip_prefix(target_dir)
-        .filter(|rest| rest.starts_with('-'))
-    else {
-        return false;
-    };
-    !all_dirs.iter().any(|other| {
-        other != target_dir
-            && (other == compose_name
-                || (other.len() > target_dir.len()
-                    && compose_name
-                        .strip_prefix(other.as_str())
-                        .is_some_and(|rest| rest.starts_with('-'))))
-    })
+fn binds_under_service_data(service: &Value, target_root: &Path) -> bool {
+    nocow::mounts_from_resolved(service)
+        .into_iter()
+        .any(|mount| match mount.kind {
+            nocow::MountKind::Bind {
+                source,
+                read_only: false,
+            } => existing_prefix_or_dangling(&source)
+                .is_ok_and(|canon| canon.starts_with(target_root)),
+            _ => false,
+        })
 }
 
 fn check_overlaps(
@@ -298,6 +290,10 @@ fn scan_and_filter(
 /// Validates a target's scan report and returns `Ok(true)` if the target needs
 /// migration or `Ok(false)` if it should be skipped cleanly.
 fn check_scan_result(path: &Path, scan: &ScanReport) -> Result<bool> {
+    if matches!(scan.status, ScanStatus::Ok | ScanStatus::Missing) && !scan.on_btrfs {
+        note!("{} is not on btrfs; skipping", path.display());
+        return Ok(false);
+    }
     match scan.status {
         ScanStatus::Missing => {
             bail!(
@@ -312,10 +308,6 @@ fn check_scan_result(path: &Path, scan: &ScanReport) -> Result<bool> {
         ScanStatus::NotDir => bail!("{} is not a directory", path.display()),
         ScanStatus::Unreadable => bail!("cannot inspect {}", path.display()),
         ScanStatus::Ok => {}
-    }
-    if !scan.on_btrfs {
-        note!("{} is not on btrfs; skipping", path.display());
-        return Ok(false);
     }
     ensure!(
         scan.boundary != Boundary::TargetRoot,
@@ -344,6 +336,13 @@ fn check_scan_result(path: &Path, scan: &ScanReport) -> Result<bool> {
         note!("{} is already nodatacow; skipping", path.display());
         return Ok(false);
     }
+    ensure!(
+        scan.special_files == 0,
+        "{} contains {} unsupported special file(s) (socket, FIFO, or device); \
+         remove or stop them before migrating",
+        path.display(),
+        scan.special_files
+    );
     Ok(true)
 }
 
@@ -457,6 +456,9 @@ impl LiveMigration<'_> {
                 Err(err) => return (succeeded, Some((item.target.host_path.clone(), err))),
             }
         }
+        if let Err(err) = self.interrupt.check() {
+            return (succeeded, Some((old_root.to_path_buf(), err)));
+        }
         (succeeded, None)
     }
 
@@ -548,9 +550,10 @@ impl LiveMigration<'_> {
 }
 
 fn cleanup_pre_swap_stage(helper: &Helper<'_>, canon_data: &Path, stage: &Path) {
-    if fs::symlink_metadata(stage).is_ok()
-        && let Err(cleanup) = helper.remove_cleanup(canon_data, stage)
-    {
+    // Always invoke the privileged helper (do not gate on unprivileged `lstat`,
+    // which returns EACCES when the target sits inside a foreign-owned 0700
+    // parent directory). `extract::remove` is a no-op if `stage` does not exist.
+    if let Err(cleanup) = helper.remove_cleanup(canon_data, stage) {
         warn!(
             "staging copy stays in {}; remove it ({cleanup:#})",
             stage.display()
@@ -560,8 +563,7 @@ fn cleanup_pre_swap_stage(helper: &Helper<'_>, canon_data: &Path, stage: &Path) 
 
 fn collect_old_paths(old_root: &Path, succeeded: &[Migrated]) -> Vec<RetainedCopy> {
     let mut paths = Vec::new();
-    let has_shared = succeeded.iter().any(|m| !m.swap.exdev_fallback);
-    if has_shared && old_root.is_dir() {
+    if old_root.is_dir() {
         paths.push(RetainedCopy {
             path: old_root.to_path_buf(),
             inside_app: false,
@@ -616,15 +618,59 @@ fn report_partial_outcome(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use std::fs;
 
     #[test]
-    fn belongs_to_service_includes_helpers_but_excludes_sibling_service_dirs() {
+    fn filter_compose_matches_helpers_and_unclaimed_services_under_service_data() {
         let all = BTreeSet::from(["app".to_owned(), "app-worker".to_owned(), "plex".to_owned()]);
-        assert!(belongs_to_service("app", "app", &all));
-        assert!(belongs_to_service("app-db", "app", &all));
-        assert!(!belongs_to_service("app-worker", "app", &all));
-        assert!(!belongs_to_service("app-worker-sidecar", "app", &all));
-        assert!(belongs_to_service("app-worker-sidecar", "app-worker", &all));
-        assert!(!belongs_to_service("plex", "app", &all));
+        let data = Path::new("/opt");
+        let resolved = json!({
+            "services": {
+                "app": {},
+                "app-db": {},
+                "app-worker": {},
+                "app-worker-sidecar": {},
+                "postgres": {
+                    "volumes": [{"type": "bind", "source": "/opt/app/pg", "target": "/pg"}]
+                },
+                "other-db": {
+                    "volumes": [{"type": "bind", "source": "/opt/other/pg", "target": "/pg"}]
+                }
+            }
+        });
+        let kept = filter_compose_for_service(&resolved, "app", &all, data);
+        let names: BTreeSet<&str> = kept["services"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        assert_eq!(names, BTreeSet::from(["app", "app-db", "postgres"]));
+    }
+
+    #[test]
+    fn collect_old_paths_includes_old_root_whenever_present_and_exdev_wrappers() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let old_root = tmp.path().join(".plex.nocow-old-1");
+        fs::create_dir(&old_root).unwrap();
+        let wrapper = tmp.path().join(".db.nocow-old-1");
+        let succeeded = vec![Migrated {
+            host_path: tmp.path().join("db"),
+            swap: SwapResult {
+                old_path: wrapper.clone(),
+                exdev_fallback: true,
+            },
+            stats: CopyStats {
+                files: 1,
+                unique_bytes: 4,
+            },
+        }];
+        let retained = collect_old_paths(&old_root, &succeeded);
+        assert_eq!(retained.len(), 2);
+        assert_eq!(retained[0].path, old_root);
+        assert!(!retained[0].inside_app);
+        assert_eq!(retained[1].path, wrapper);
+        assert!(retained[1].inside_app);
     }
 }

@@ -1497,7 +1497,8 @@ fn verify_migrate_compressed_tree_on_btrfs(fx: &Fixture, stack: &str, data: &Pat
         "btrfs.compression should set FS_COMPR_FL on {}",
         db_dir.display()
     );
-    fs::write(&db_file, vec![b'x'; 64 * 1024]).unwrap();
+    let payload = vec![b'x'; 64 * 1024];
+    fs::write(&db_file, &payload).unwrap();
     assert_real_nocow(&db_file, false);
 
     let out = static_holo(fx, "config.toml")
@@ -1511,7 +1512,7 @@ fn verify_migrate_compressed_tree_on_btrfs(fx: &Fixture, stack: &str, data: &Pat
     );
     assert_real_nocow(&db_dir, true);
     assert_real_nocow(&db_file, true);
-    assert_eq!(fs::read(&db_file).unwrap().len(), 64 * 1024);
+    assert_eq!(fs::read(&db_file).unwrap(), payload);
 }
 
 fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups: &Path) {
@@ -1566,11 +1567,13 @@ fn verify_restore_compressed_archive_on_btrfs(fx: &Fixture, data: &Path, backups
 #[test]
 #[ignore = "needs a real Docker daemon and HOLO_TEST_REAL_BTRFS_DIR; run `mise run test:docker`"]
 fn real_btrfs_nocow_deploy_migrate_and_restore_contract() {
-    let Ok(btrfs_root) = std::env::var("HOLO_TEST_REAL_BTRFS_DIR") else {
-        eprintln!("skipping real btrfs test: HOLO_TEST_REAL_BTRFS_DIR is not set");
-        return;
-    };
     let fx = Fixture::new();
+    let btrfs_root = std::env::var("HOLO_TEST_REAL_BTRFS_DIR").unwrap_or_default();
+    assert!(
+        !btrfs_root.is_empty(),
+        "HOLO_TEST_REAL_BTRFS_DIR must be set to a mounted btrfs directory when \
+         running real_btrfs_nocow_deploy_migrate_and_restore_contract"
+    );
     let btrfs_work = tempfile::Builder::new()
         .prefix(&format!("{}-", fx.prefix))
         .tempdir_in(&btrfs_root)

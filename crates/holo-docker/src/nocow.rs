@@ -1,19 +1,21 @@
 //! Host-side `holo.btrfs.nocow` validation (`config` and `up`) and btrfs
 //! directory preparation (`up`).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::os::fd::AsFd as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::Result;
 use holo_config::Config;
 use holo_docker_core::nocow::{self, Resolution, Target};
+use holo_docker_core::stack::Stack;
 use holo_log::{detail, done, step};
 use holo_sys::btrfs::{
     Ancestor, CowScan, DEFAULT_SCAN_CAP, DIR_MODE, FlagReport, create_dirs_under,
     deepest_existing_ancestor, is_btrfs_fd, is_btrfs_path, scan_cow_tree, set_nocow_tree,
 };
-use holo_sys::fs::parent_dir;
+use holo_sys::fs::{existing_prefix_or_dangling, parent_dir};
 use serde_json::Value;
 use tracing::warn;
 
@@ -38,17 +40,43 @@ struct PrepareStats {
     already_set: usize,
 }
 
+struct PrepareContext<'a> {
+    stack_name: &'a str,
+    canon_data: PathBuf,
+    folders: BTreeSet<String>,
+}
+
+impl PrepareContext<'_> {
+    fn hint_addr(&self, target: &Target) -> String {
+        nocow::target_service_folder(target, &self.canon_data, &self.folders).map_or_else(
+            || "<service>".to_owned(),
+            |folder| format!("{}/{folder}", self.stack_name),
+        )
+    }
+}
+
 /// Ensures resolved `holo.btrfs.nocow` targets on btrfs exist with `+C` set
 /// and warns (without failing `up`) about existing non-`+C` files, unreadable
 /// folders, capped scans, or per-target filesystem errors. Non-btrfs targets
 /// are skipped silently.
-pub(crate) fn prepare(stack_name: &str, targets: &[Target]) {
+pub(crate) fn prepare(stack_name: &str, stack: &Stack, data_dir: &Path, targets: &[Target]) {
     if targets.is_empty() {
         return;
     }
+    let ctx = PrepareContext {
+        stack_name,
+        canon_data: existing_prefix_or_dangling(data_dir)
+            .unwrap_or_else(|_| data_dir.to_path_buf()),
+        folders: stack
+            .services()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|svc| svc.name().to_owned())
+            .collect(),
+    };
     let mut stats = PrepareStats::default();
     for target in targets {
-        prepare_one(stack_name, target, &mut stats);
+        prepare_one(&ctx, target, &mut stats);
     }
     if stats.btrfs_targets > 0 {
         done!(
@@ -60,7 +88,7 @@ pub(crate) fn prepare(stack_name: &str, targets: &[Target]) {
     }
 }
 
-fn prepare_one(stack_name: &str, target: &Target, stats: &mut PrepareStats) {
+fn prepare_one(ctx: &PrepareContext<'_>, target: &Target, stats: &mut PrepareStats) {
     let ancestor = match deepest_existing_ancestor(&target.bind_source, &target.host_path) {
         Ok(ancestor) => ancestor,
         Err(err) => {
@@ -82,7 +110,7 @@ fn prepare_one(stack_name: &str, target: &Target, stats: &mut PrepareStats) {
                 Ok(dir_fd) => {
                     stats.created += 1;
                     detail!("created {}", target.host_path.display());
-                    flag_and_scan(stack_name, target, dir_fd.as_fd(), stats);
+                    flag_and_scan(ctx, target, dir_fd.as_fd(), stats);
                 }
                 Err(err) => warn!(
                     "service `{}`: could not create btrfs nodatacow directory {}: {err}",
@@ -96,7 +124,7 @@ fn prepare_one(stack_name: &str, target: &Target, stats: &mut PrepareStats) {
                 return;
             }
             announce_step(stats);
-            flag_and_scan(stack_name, target, dir_fd.as_fd(), stats);
+            flag_and_scan(ctx, target, dir_fd.as_fd(), stats);
         }
         Ancestor::Symlink(path) => warn_if_btrfs_parent(
             &path,
@@ -116,7 +144,7 @@ fn prepare_one(stack_name: &str, target: &Target, stats: &mut PrepareStats) {
                 path.display()
             ),
         ),
-        Ancestor::Unreadable { path, err } => warn_unreadable(stack_name, target, &path, &err),
+        Ancestor::Unreadable { path, err } => warn_unreadable(ctx, target, &path, &err),
     }
 }
 
@@ -147,21 +175,21 @@ fn warn_if_btrfs_parent(path: &Path, message: &str) {
     }
 }
 
-fn warn_unreadable(stack_name: &str, target: &Target, path: &Path, err: &io::Error) {
+fn warn_unreadable(ctx: &PrepareContext<'_>, target: &Target, path: &Path, err: &io::Error) {
     if is_btrfs_path(parent_dir(path)).is_ok_and(|on_btrfs| !on_btrfs) {
         return;
     }
+    let addr = ctx.hint_addr(target);
     warn!(
         "service `{}`: {} could not be checked for btrfs nodatacow due to permissions ({err}); \
-         run `holo system btrfs nocow {stack_name}/{} --dry-run` to inspect it",
+         run `holo system btrfs nocow {addr} --dry-run` to inspect it",
         target.service,
-        target.host_path.display(),
-        target.service
+        target.host_path.display()
     );
 }
 
 fn flag_and_scan(
-    stack_name: &str,
+    ctx: &PrepareContext<'_>,
     target: &Target,
     dir_fd: std::os::fd::BorrowedFd<'_>,
     stats: &mut PrepareStats,
@@ -169,12 +197,12 @@ fn flag_and_scan(
     let flag_report = match set_nocow_tree(dir_fd) {
         Ok(report) => report,
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            let addr = ctx.hint_addr(target);
             warn!(
                 "service `{}`: {} could not be checked or updated for btrfs nodatacow due to permissions; \
-                 run `holo system btrfs nocow {stack_name}/{} --dry-run` to inspect it",
+                 run `holo system btrfs nocow {addr} --dry-run` to inspect it",
                 target.service,
-                target.host_path.display(),
-                target.service
+                target.host_path.display()
             );
             return;
         }
@@ -191,7 +219,7 @@ fn flag_and_scan(
     stats.already_set += flag_report.already_set;
 
     match scan_cow_tree(dir_fd, Some(DEFAULT_SCAN_CAP)) {
-        Ok(scan) => warn_scan_findings(stack_name, target, flag_report, &scan),
+        Ok(scan) => warn_scan_findings(ctx, target, flag_report, &scan),
         Err(err) => warn!(
             "service `{}`: could not scan {} for existing Copy-on-Write files: {err}",
             target.service,
@@ -200,8 +228,13 @@ fn flag_and_scan(
     }
 }
 
-fn warn_scan_findings(stack_name: &str, target: &Target, flag_report: FlagReport, scan: &CowScan) {
-    let addr = format!("{stack_name}/{}", target.service);
+fn warn_scan_findings(
+    ctx: &PrepareContext<'_>,
+    target: &Target,
+    flag_report: FlagReport,
+    scan: &CowScan,
+) {
+    let addr = ctx.hint_addr(target);
     if scan.cow_files > 0 {
         warn!(
             "service `{}`: {} has {} existing file(s) ({}) without btrfs nodatacow (+C); \

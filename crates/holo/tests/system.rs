@@ -601,11 +601,19 @@ case "$1" in
         exit 1
     fi
     ;;
-  kill) : ;;
+  kill)
+    if [ -f "$FAKE_ROOT/$2.pid" ]; then
+        kill -KILL "$(cat "$FAKE_ROOT/$2.pid")" 2>/dev/null || :
+    fi
+    ;;
   image) test -f "$FAKE_ROOT/image" ;;
   import) cat >/dev/null; touch "$FAKE_ROOT/image" ;;
   run)
-    while [ "$1" != --entrypoint ]; do shift; done
+    name=
+    while [ "$1" != --entrypoint ]; do
+        if [ "$1" = --name ]; then name=$2; fi
+        shift
+    done
     exe=$2
     shift 3
     if [ "$2" = nocow-copy ] && [ -n "$FAKE_FAIL_COPY_SUFFIX" ]; then
@@ -617,6 +625,17 @@ case "$1" in
                 exit 1
                 ;;
         esac
+    fi
+    if [ "$2" = nocow-copy ] && [ "$FAKE_HANG_COPY" = 1 ]; then
+        mkdir -p "$5"
+        printf 'partial' > "$5/partial"
+        printf '%s\n' "$$" > "$FAKE_ROOT/$name.pid"
+        touch "$FAKE_ROOT/copy-ready"
+        exec sleep 60
+    fi
+    if [ "$2" = nocow-swap ] && [ "$FAKE_FAIL_SWAP" = 1 ]; then
+        echo "simulated swap failure" >&2
+        exit 1
     fi
     exec "$exe" "$@"
     ;;
@@ -763,7 +782,7 @@ fn system_btrfs_nocow_skips_non_btrfs_and_already_nocow_without_stopping() {
         "bridge", null, false, false
     ]]));
 
-    // Non-btrfs target skips cleanly without stopping any container.
+    // Non-btrfs target (existing and missing) skips cleanly without stopping any container.
     fs::write(
         &fx.btrfs_state,
         format!("nonbtrfs {}\n", fx.path("data").display()),
@@ -774,6 +793,15 @@ fn system_btrfs_nocow_skips_non_btrfs_and_already_nocow_without_stopping() {
         .success()
         .stderr(predicate::str::contains("not on btrfs; skipping"));
     assert!(!fx.docker_log().contains("stop aa11"));
+
+    fs::remove_dir_all(&db_dir).unwrap();
+    fx.nocow(&["media/plex"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("not on btrfs; skipping"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(&db_file, "sqlite").unwrap();
 
     // Already +C directory and file skips cleanly without stopping any container.
     fs::write(
@@ -812,10 +840,31 @@ fn system_btrfs_nocow_dry_run_previews_and_refuses_low_space_and_leftovers() {
         .assert()
         .success()
         .stderr(predicate::str::contains("dry run for media/plex"))
+        .stderr(predicate::str::contains(format!(
+            "migrate {}: 1 non-+C file(s), 10 B uncompressed total",
+            db_a.display()
+        )))
+        .stderr(predicate::str::contains(format!(
+            "migrate {}: 1 non-+C file(s), 10 B uncompressed total",
+            db_b.display()
+        )))
+        .stderr(predicate::str::contains("1.0 MiB available, 20 B required"))
         .stderr(predicate::str::contains(
             "would stop and restart container plex",
         ));
     assert!(!fx.docker_log().contains("stop aa11"));
+
+    // Special file (Unix socket) is refused in --dry-run and live mode before stopping.
+    let sock = db_a.join("pg.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    fx.nocow(&["media/plex", "--dry-run"])
+        .env("HOLO_TEST_FREE_SPACE", "1048576")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("unsupported special file"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+    drop(listener);
+    fs::remove_file(&sock).unwrap();
 
     // Summed across two targets: 20 bytes needed, only 15 free -> refuses.
     fx.nocow(&["media/plex"])
@@ -966,6 +1015,134 @@ fn system_btrfs_nocow_cleans_stage_on_copy_failure_and_retains_old_on_partial_fa
     );
     assert!(fx.docker_log().contains("start aa11"));
     assert_eq!(entries_containing(&fx.path("data"), ".nocow-old-").len(), 1);
+}
+
+#[test]
+fn system_btrfs_nocow_keeps_old_copies_when_container_restart_fails() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "original-db").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    fx.nocow(&["media/plex"])
+        .env("FAKE_START_FAIL", "aa11")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("old Copy-on-Write copy retained"));
+
+    assert!(fx.has_nocow(&db_dir.join("library.db")));
+    let old_dirs = entries_containing(&fx.path("data"), ".plex.nocow-old-");
+    assert_eq!(old_dirs.len(), 1);
+    assert_eq!(
+        fs::read_to_string(old_dirs[0].join("0-Databases/library.db")).unwrap(),
+        "original-db"
+    );
+}
+
+#[test]
+fn system_btrfs_nocow_preserves_staging_on_swap_failure_and_blocks_retry() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "live-db").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    fx.nocow(&["media/plex"])
+        .env("FAKE_FAIL_SWAP", "1")
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("simulated swap failure"));
+
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".Databases.nocow-stage-").len(),
+        1,
+        "staging must never be auto-deleted after swap phase begins"
+    );
+    assert_eq!(
+        fs::read_to_string(db_dir.join("library.db")).unwrap(),
+        "live-db"
+    );
+    assert!(fx.docker_log().contains("start aa11"));
+
+    // Subsequent run must refuse without stopping containers.
+    fs::write(fx.path("docker.log"), "").unwrap();
+    fx.nocow(&["media/plex"])
+        .assert()
+        .code(1)
+        .stderr(predicate::str::contains("leftover staging folder"));
+    assert!(!fx.docker_log().contains("stop aa11"));
+}
+
+fn wait_for_file(path: &Path) {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !path.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {}",
+            path.display()
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn system_btrfs_nocow_sigint_during_copy_cleans_stage_and_restarts_containers() {
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "live-db").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    let mut child = fx
+        .nocow(&["media/plex"])
+        .env("FAKE_HANG_COPY", "1")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+
+    wait_for_file(&fx.path("copy-ready"));
+    assert!(
+        std::process::Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait().unwrap().code(), Some(130));
+    assert_eq!(
+        entries_containing(&fx.path("data/plex/config"), ".nocow-stage-").len(),
+        0
+    );
+    assert_eq!(
+        fs::read_to_string(db_dir.join("library.db")).unwrap(),
+        "live-db"
+    );
+    let log = fx.docker_log();
+    assert!(
+        log.contains("remove ") && log.contains("start aa11"),
+        "{log}"
+    );
+    assert!(!fx.path("config/backup-stopped").exists());
 }
 
 #[test]

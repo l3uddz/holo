@@ -193,6 +193,12 @@ fn check_pre_copy_invariants(
         live.display(),
         scan.immutable_or_append
     );
+    ensure!(
+        scan.special_files == 0,
+        "{} contains {} unsupported special file(s) (socket, FIFO, or device)",
+        live.display(),
+        scan.special_files
+    );
     Ok(())
 }
 
@@ -580,6 +586,9 @@ fn move_old_copy(
             )?;
             sync_dir(parent_dir(live))?;
             sync_dir(&wrapper)?;
+            // Clean up `old_root` if it is still empty (e.g. when every target
+            // hit EXDEV); ignore ENOTEMPTY when an earlier target used it.
+            let _ = fs::remove_dir(old_root);
             Ok(SwapResult {
                 old_path: wrapper,
                 exdev_fallback: true,

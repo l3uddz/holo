@@ -435,6 +435,9 @@ pub struct CowScan {
     /// Directories or regular files carrying `FS_IMMUTABLE_FL` or
     /// `FS_APPEND_FL`.
     pub immutable_or_append: usize,
+    /// Non-regular, non-directory, non-symlink entries (sockets, FIFOs,
+    /// device nodes) that migration cannot copy.
+    pub special_files: usize,
     /// Whether `cap` was reached before finishing the tree.
     pub capped: bool,
     /// Total directory and file entries checked.
@@ -540,7 +543,11 @@ impl ScanState {
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => self.visit_subdir(dir, name),
             FileType::RegularFile => self.visit_file(dir, name),
-            _ => Ok(()),
+            FileType::Symlink => Ok(()),
+            _ => {
+                self.scan.special_files += 1;
+                Ok(())
+            }
         }
     }
 
@@ -835,11 +842,29 @@ mod tests {
                     total_bytes: 16,
                     unreadable: 0,
                     immutable_or_append: 1,
+                    special_files: 0,
                     capped: false,
                     entries_checked: 6,
                 }
             );
             assert!(!full.is_clean());
+        });
+    }
+
+    #[test]
+    fn scan_cow_tree_counts_special_files() {
+        let tmp = TempDir::new().unwrap();
+        let state = tmp.path().join("state");
+        let db = tmp.path().join("db");
+        fs::create_dir(&db).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(db.join("pg.sock")).unwrap();
+        fake::mark_test_flag(&state, "nocow", &db);
+
+        fake::with_state(&state, || {
+            let fd = File::open(&db).unwrap();
+            let scan = scan_cow_tree(fd.as_fd(), None).unwrap();
+            assert_eq!(scan.special_files, 1);
+            assert!(scan.is_clean());
         });
     }
 

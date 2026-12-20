@@ -50,6 +50,7 @@ pub(crate) struct ScanReport {
     pub total_files: usize,
     pub total_bytes: u64,
     pub immutable_or_append: usize,
+    pub special_files: usize,
     pub unreadable: usize,
     pub free_bytes: Option<u64>,
 }
@@ -68,6 +69,7 @@ impl ScanReport {
             total_files: 0,
             total_bytes: 0,
             immutable_or_append: 0,
+            special_files: 0,
             unreadable: 0,
             free_bytes: None,
         }
@@ -85,7 +87,11 @@ impl ScanReport {
 pub(crate) fn scan_target(bind_source: &Path, target: &Path) -> Result<ScanReport> {
     let fd = match deepest_existing_ancestor(bind_source, target)? {
         Ancestor::Exists(fd) => fd,
-        Ancestor::Missing { .. } => return Ok(ScanReport::from_status(ScanStatus::Missing)),
+        Ancestor::Missing { fd, path, .. } => {
+            let mut report = ScanReport::from_status(ScanStatus::Missing);
+            report.on_btrfs = is_btrfs_fd(fd.as_fd(), &path)?;
+            return Ok(report);
+        }
         Ancestor::Symlink(_) => return Ok(ScanReport::from_status(ScanStatus::Symlink)),
         Ancestor::NotDir(_) => return Ok(ScanReport::from_status(ScanStatus::NotDir)),
         Ancestor::Unreadable { .. } => return Ok(ScanReport::from_status(ScanStatus::Unreadable)),
@@ -116,6 +122,7 @@ fn scan_open_target(fd: BorrowedFd<'_>, target: &Path) -> Result<ScanReport> {
         total_files: cow.total_files,
         total_bytes: cow.total_bytes,
         immutable_or_append: cow.immutable_or_append,
+        special_files: cow.special_files,
         unreadable: cow.unreadable,
         free_bytes,
     })

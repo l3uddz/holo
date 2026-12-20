@@ -171,7 +171,12 @@ impl Deployment<'_> {
         self.warn_outdated_caddy();
         self.check_conventions(&config, raw.as_ref());
         self.bind_mounts(&config)?;
-        nocow::prepare(self.name, &nocow_plan.targets);
+        nocow::prepare(
+            self.name,
+            self.stack,
+            &self.config.data_dir(),
+            &nocow_plan.targets,
+        );
         Ok(Prepared {
             wired,
             inspected: Some((config, plan)),

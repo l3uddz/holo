@@ -325,6 +325,9 @@ impl<'a> Helper<'a> {
             .stderr(Stdio::piped());
         let (child, ticket) = self.spawn(&name, &mut command)?;
         let output = ticket.wait_with_output(child)?;
+        if output.status.success() {
+            return parse_helper_json(&output, "swap btrfs nodatacow target");
+        }
         self.interrupt.check()?;
         parse_helper_json(&output, "swap btrfs nodatacow target")
     }

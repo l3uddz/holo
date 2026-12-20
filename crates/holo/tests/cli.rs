@@ -9206,3 +9206,45 @@ fn docker_up_warns_about_cow_files_symlink_and_unreadable_without_failing() {
             "holo system btrfs nocow stack/plex --dry-run",
         ));
 }
+
+#[test]
+fn docker_up_nocow_hints_use_owning_service_folder_for_helper_services() {
+    let fx = Fixture::new().with_bin("ingress");
+    fx.write("stack/nextcloud/compose.yml", "services: {}\n");
+    let data = fx.path("data");
+    let pg = data.join("nextcloud/pgdata");
+    fs::create_dir_all(&pg).unwrap();
+    fs::write(pg.join("PG_VERSION"), "16\n").unwrap();
+
+    let state = fx.path("btrfs-state");
+    fs::write(&state, format!("root {}\n", data.display())).unwrap();
+    fx.write(
+        "resolved.json",
+        &serde_json::json!({
+            "name": "stack",
+            "services": {
+                "nextcloud": {
+                    "volumes": [{"type": "bind", "source": data.join("nextcloud/app"), "target": "/app"}],
+                    "networks": {"default": null}
+                },
+                "nextcloud-db": {
+                    "labels": {"holo.btrfs.nocow": "/var/lib/postgresql/data"},
+                    "volumes": [{"type": "bind", "source": pg, "target": "/var/lib/postgresql/data"}],
+                    "networks": {"default": null}
+                }
+            }
+        })
+        .to_string(),
+    );
+
+    fx.holo()
+        .env("HOLO_DATA_DIR", &data)
+        .env("HOLO_TEST_BTRFS_NOCOW", &state)
+        .args(["docker", "up", "stack"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "holo system btrfs nocow stack/nextcloud`",
+        ))
+        .stderr(predicate::str::contains("stack/nextcloud-db").not());
+}
