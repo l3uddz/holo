@@ -3116,7 +3116,8 @@ fn configure_built_in_caddy_respects_hand_edits_damaged_answers_and_newer_versio
     );
 
     // A file written by a newer holo version is refused.
-    let newer = original.replacen("version=8", "version=99", 1);
+    let newer = original.replacen("version=9", "version=99", 1);
+    assert_ne!(newer, original);
     fs::write(&path, &newer).unwrap();
     let stderr = fx.fails(&["docker", "configure", "infra/caddy", "--force"]);
     assert_has(&stderr, &["version 99", "newer"]);

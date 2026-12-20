@@ -50,14 +50,21 @@ services:
     container_name: "[[ name ]]"
     restart: "unless-stopped"
     # Runs as the user from `holo config set uid <uid>` and `gid <gid>`,
-    # without root and without capabilities. The sysctl lets that user bind
-    # ports 80 and 443 inside the container's own network namespace.
+    # without root and without capabilities. `ip_unprivileged_port_start`
+    # lets that user bind ports 80 and 443 inside the container's network
+    # namespace.
     user: "${HOLO_UID:?run holo config set uid <uid>}:${HOLO_GID:?run holo config set gid <gid>}"
     read_only: true
     cap_drop: ["ALL"]
     security_opt: ["no-new-privileges:true"]
     sysctls:
       net.ipv4.ip_unprivileged_port_start: "0"
+      # Per-namespace TCP defaults: Linux does not inherit these from host
+      # sysctls and resets them on every container start. Override individual
+      # keys in compose.local.yml if needed.
+      net.ipv4.tcp_slow_start_after_idle: "0"
+      net.ipv4.tcp_mtu_probing: "1"
+      net.ipv4.tcp_notsent_lowat: "131072"
     # No healthcheck: the image holds only caddy, and the admin API is off,
     # so nothing here can ask Caddy whether it serves. Docker still
     # restarts it when it exits.

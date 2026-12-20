@@ -355,6 +355,9 @@ mod tests {
         assert_eq!(v9.lines().nth(2), Some(r#"# holo-answers: {"http3":true}"#));
         assert!(v9.contains("protocol: \"udp\""));
         assert!(!v9.contains("holo.caddy.servers.protocols"));
+        assert!(v9.contains("net.ipv4.tcp_slow_start_after_idle: \"0\""));
+        assert!(v9.contains("net.ipv4.tcp_mtu_probing: \"1\""));
+        assert!(v9.contains("net.ipv4.tcp_notsent_lowat: \"131072\""));
     }
 
     #[test]
