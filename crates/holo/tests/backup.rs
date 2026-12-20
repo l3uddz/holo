@@ -322,9 +322,11 @@ print(json.dumps(entries))
                 exit 1
                 ;;
             all|"${target##*/}")
-                # From here on, the copy fails by itself, also when holo stops it.
-                trap '' TERM
-                touch "$FAKE_ROOT/rclone-copy-ended"
+                # This process exists until holo has read its exit status.
+                (
+                    while kill -0 "$$"; do sleep 0.01; done
+                    touch "$FAKE_ROOT/rclone-copy-ended"
+                ) > /dev/null 2>&1 &
                 echo '{"level":"error","msg":"fake copy failed"}' >&2
                 echo '{"level":"error","msg":"failed to set directory modtime"}' >&2
                 echo '{"level":"notice","msg":"copy retries finished"}' >&2
@@ -3118,7 +3120,7 @@ fn a_failed_copy_does_not_hide_a_damaged_run() {
         .stderr(predicate::str::contains(
             "local archive holo.tar.zst failed its check",
         ));
-    // One copy ran, and it reached its failure before the check started.
+    // One copy ran, and holo saw it fail before the check started.
     assert!(fx.path("rclone-copy-ended").is_file());
     let log = fx.rclone_log();
     let copies: Vec<_> = log
