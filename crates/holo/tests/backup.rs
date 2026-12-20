@@ -2699,13 +2699,20 @@ fn failed_uploads_count_all_pending_runs_in_the_window() {
 
 #[test]
 fn mismatching_remote_archives_never_get_a_manifest() {
-    for (mode, error) in [
-        ("size", "remote file holo.tar.zst"),
-        ("hash", "remote file holo.tar.zst: md5 differ"),
+    for (mode, unchecked, error) in [
+        ("size", "0", "remote file holo.tar.zst"),
+        ("hash", "0", "remote file holo.tar.zst: md5 differ"),
+        // Without an MD5 in the listing, rclone compares the contents.
+        (
+            "hash",
+            "1",
+            "rclone check failed (exit status: 1): holo.tar.zst: md5 differ",
+        ),
     ] {
         let fx = Fixture::with_rclone();
         fx.remote_create()
             .env("FAKE_RCLONE_DAMAGE", mode)
+            .env("FAKE_RCLONE_UNCHECKED", unchecked)
             .assert()
             .code(1)
             .stderr(predicate::str::contains(error));
