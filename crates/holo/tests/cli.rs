@@ -5276,18 +5276,30 @@ fn docker_new_creates_a_caddy_service_and_logs_its_next_steps() {
         .stderr(predicate::str::contains("holo docker up"))
         .stderr(predicate::str::contains("holo.ingress: direct"));
     let compose = fx.read("home/holo/infra/caddy/compose.yml");
-    assert!(compose.starts_with("# holo-template: template=caddy version=8 service=caddy "));
+    assert!(compose.starts_with("# holo-template: template=caddy version=9 service=caddy "));
     assert_eq!(
         compose.lines().nth(2),
         Some(r#"# holo-answers: {"http3":false}"#)
     );
     assert!(!compose.contains("protocol: \"udp\""));
     assert!(compose.contains("holo.caddy.servers.protocols: \"h1 h2\""));
+    assert_caddy_sysctls(&compose);
     fx.holo()
         .args(["docker", "ls", "infra"])
         .assert()
         .success()
         .stdout(predicate::str::contains("enabled   caddy"));
+}
+
+fn assert_caddy_sysctls(compose: &str) {
+    for line in [
+        "net.ipv4.ip_unprivileged_port_start: \"0\"",
+        "net.ipv4.tcp_slow_start_after_idle: \"0\"",
+        "net.ipv4.tcp_mtu_probing: \"1\"",
+        "net.ipv4.tcp_notsent_lowat: \"131072\"",
+    ] {
+        assert!(compose.contains(line), "missing {line} in:\n{compose}");
+    }
 }
 
 #[test]
@@ -5309,12 +5321,14 @@ fn docker_new_caddy_with_http3_true_publishes_udp_and_logs_tuning() {
         .stderr(predicate::str::contains("net.core.rmem_max"))
         .stderr(predicate::str::contains("net.core.wmem_max"));
     let compose = fx.read("home/holo/infra/caddy/compose.yml");
+    assert!(compose.starts_with("# holo-template: template=caddy version=9 service=caddy "));
     assert_eq!(
         compose.lines().nth(2),
         Some(r#"# holo-answers: {"http3":true}"#)
     );
     assert!(compose.contains("protocol: \"udp\""));
     assert!(!compose.contains("holo.caddy.servers.protocols"));
+    assert_caddy_sysctls(&compose);
     assert!(compose.contains("net.core.rmem_max"));
     assert!(compose.contains("net.core.wmem_max"));
 }

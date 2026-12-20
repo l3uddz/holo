@@ -499,11 +499,11 @@ holo SHALL accept multi-member gzip release archives (concatenated gzip streams)
 
 When `holo update` rewrites a built-in managed template that defines questions (`caddy`), it SHALL migrate versions older than the first version with answers using the template's defaults (`http3 = false`), preserve stored `# holo-answers:` across updates from answer-bearing versions, and fail with a `holo docker configure --force` hint without changing the file when an answer-bearing version has damaged answers.
 
-#### Scenario: Migrate Caddy v7 file without answers to v8
+#### Scenario: Migrate Caddy v7 file without answers
 
 - **GIVEN** a stack registered as `infra` whose `caddy/compose.yml` is an unedited managed Caddy file at version 7 (with no `# holo-answers:` line)
 - **WHEN** the user runs `holo update`
-- **THEN** holo rewrites `caddy/compose.yml` at version 8 with `# holo-answers: {"http3":false}`, omits `443/udp`, sets `holo.caddy.servers.protocols: "h1 h2"`, says to run `holo docker up infra`, and exits with 0
+- **THEN** holo rewrites `caddy/compose.yml` at the current version with `# holo-answers: {"http3":false}`, omits `443/udp`, sets `holo.caddy.servers.protocols: "h1 h2"`, sets the per-namespace TCP sysctls, says to run `holo docker up infra`, and exits with 0
 
 #### Scenario: Preserve stored built-in template answers across future updates
 

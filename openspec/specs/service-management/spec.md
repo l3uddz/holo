@@ -438,7 +438,7 @@ A file from a built-in template SHALL begin with the line `# holo-template: temp
 
 - **GIVEN** one stack is registered
 - **WHEN** a script runs `holo docker new caddy --template caddy` without a terminal
-- **THEN** the first line of `caddy/compose.yml` is `# holo-template: template=caddy version=8 service=caddy sha256=<hex>`
+- **THEN** the first line of `caddy/compose.yml` is `# holo-template: template=caddy version=9 service=caddy sha256=<hex>`
 - **AND** the third line is `# holo-answers: {"http3":false}`, and `<hex>` matches every byte after the first LF
 
 #### Scenario: No header for an image
@@ -906,6 +906,16 @@ The `<name>` service SHALL run as `${HOLO_UID}:${HOLO_GID}` with a read-only roo
 - **GIVEN** `data_dir` is `/srv/data`
 - **WHEN** the user runs `holo docker up` for a stack with `caddy`
 - **THEN** holo creates `/srv/data/caddy` if it is missing, and Caddy keeps its certificates under `/srv/data/caddy/caddy` and its saved configuration under `/srv/data/caddy/config`
+
+### Requirement: Caddy container TCP sysctls
+
+The `<name>` service SHALL also set the per-namespace TCP sysctls `net.ipv4.tcp_slow_start_after_idle` to `0`, `net.ipv4.tcp_mtu_probing` to `1`, and `net.ipv4.tcp_notsent_lowat` to `131072` under `sysctls`, whether `http3` is `false` or `true`.
+
+#### Scenario: Container sysctls
+
+- **GIVEN** one stack is registered
+- **WHEN** the user runs `holo docker new caddy --template caddy` (with `http3` off or `--set http3=true`)
+- **THEN** the `caddy` service in `caddy/compose.yml` sets `net.ipv4.ip_unprivileged_port_start: "0"`, `net.ipv4.tcp_slow_start_after_idle: "0"`, `net.ipv4.tcp_mtu_probing: "1"`, and `net.ipv4.tcp_notsent_lowat: "131072"` under `sysctls`
 
 ### Requirement: Caddy service wiring
 

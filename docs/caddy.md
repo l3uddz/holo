@@ -14,14 +14,16 @@ see [Direct routes](routes.md#direct-routes-direct).
 the service in the [infra stack](stacks.md#the-infra-stack).
 
 - Caddy (caddy-docker-proxy 2.13.1). It runs as `uid`:`gid`, with a
-  read-only filesystem and no capabilities. It publishes TCP 80 and TCP 443,
-  and keeps HTTP/3 off by default (`holo.caddy.servers.protocols: "h1 h2"`) so
-  direct streams use HTTP/2 over kernel TCP congestion control (such as BBR).
-  Enabling the `http3` option publishes UDP 443 and turns HTTP/3 on. It keeps
-  its certificates, its ACME account (the account that gets its certificates),
-  and its saved configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of
-  `data_dir` covers it. Its admin API is off, unless a `holo.caddy` label
-  turns it on.
+  read-only filesystem and no capabilities. It sets four kernel network
+  settings (`sysctls`) for unprivileged ports and TCP defaults. See
+  [Container TCP defaults](#container-tcp-defaults). It publishes TCP 80 and
+  TCP 443, and keeps HTTP/3 off by default
+  (`holo.caddy.servers.protocols: "h1 h2"`) so direct streams use HTTP/2 over
+  kernel TCP congestion control (such as BBR). Enabling the `http3` option
+  publishes UDP 443 and turns HTTP/3 on. It keeps its certificates, its ACME
+  account (the account that gets its certificates), and its saved
+  configuration in `${HOLO_DATA_DIR}/<name>`, so a backup of `data_dir`
+  covers it. Its admin API is off, unless a `holo.caddy` label turns it on.
 - A Docker socket proxy, on a network of its own. Only Caddy can connect to
   it. It allows only ping, info, events, the container list, and the network
   list.
@@ -96,9 +98,58 @@ holo docker configure caddy --set http3=true
 holo docker up infra
 ```
 
-If you turn HTTP/3 on, allow UDP 443 to the host and raise the host UDP
+If you turn HTTP/3 on, allow UDP 443 to the host and raise the host socket
 buffer limits (`net.core.rmem_max` and `net.core.wmem_max`) as
-[UDP buffers for QUIC](host-setup.md#udp-buffers-for-quic) describes.
+[Network buffers for TCP and QUIC](host-setup.md#network-buffers-for-tcp-and-quic)
+describes.
+
+## Container TCP defaults
+
+Docker gives each container its own network namespace (a separate copy of
+the kernel network settings). A new container inherits
+`net.ipv4.tcp_congestion_control`, `net.ipv4.tcp_rmem`, and
+`net.ipv4.tcp_wmem` from the host, and uses the host's `net.core.rmem_max`
+and `net.core.wmem_max` limits. Linux resets other per-namespace TCP
+settings to kernel defaults each time Docker starts the container.
+
+To keep direct routes tuned across container restarts, the Caddy template
+sets four `sysctls` directly on the Caddy container:
+
+- `net.ipv4.ip_unprivileged_port_start: "0"`: lets the non-root Caddy user
+  bind ports 80 and 443 inside the container.
+- `net.ipv4.tcp_slow_start_after_idle: "0"`: keeps the TCP congestion window
+  open after idle gaps on long-lived HTTP/1.1 keep-alive and HTTP/2
+  connections instead of dropping back to slow start.
+- `net.ipv4.tcp_mtu_probing: "1"`: probes path MTU (the largest packet size
+  a network path carries without fragmentation) only when it detects a black
+  hole. It does nothing on clean paths and prevents stalls over PPPoE, VPN,
+  CGNAT, mobile, or satellite links.
+- `net.ipv4.tcp_notsent_lowat: "131072"`: caps unsent bytes queued in
+  Caddy's kernel TCP send buffer at 128 KiB. HTTP/2 control and API frames
+  then stay responsive instead of waiting behind megabytes of queued video
+  or file data. 128 KiB still leaves enough buffer for BBR on high-bitrate
+  streams.
+
+These settings require Linux 4.15 or later and work in rootful and rootless
+Docker because Caddy uses private bridge networks, never
+`network_mode: host`.
+
+To change a value or restore a kernel default (`1` for
+`tcp_slow_start_after_idle`, `0` for `tcp_mtu_probing`, or `4294967295` for
+`tcp_notsent_lowat`), override individual keys in `compose.local.yml` with
+`holo docker override caddy`:
+
+```yaml
+services:
+  caddy:
+    sysctls:
+      net.ipv4.tcp_notsent_lowat: "4294967295"
+```
+
+Then run `holo docker up infra` to apply the change. For the host-side BBR
+and buffer settings that Caddy inherits, see
+[Network buffers for TCP and QUIC](host-setup.md#network-buffers-for-tcp-and-quic)
+and [Use BBR congestion control](host-setup.md#use-bbr-congestion-control).
 
 ## DNS records
 

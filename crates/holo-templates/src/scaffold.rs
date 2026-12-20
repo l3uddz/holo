@@ -84,7 +84,7 @@ impl Template {
     pub const fn version(self) -> u32 {
         match self {
             Self::Dockflare => 10,
-            Self::Caddy => 8,
+            Self::Caddy => 9,
             Self::Autoheal => 5,
         }
     }
@@ -736,6 +736,16 @@ mod tests {
                 .collect();
             assert_eq!(missing, Vec::<&str>::new(), "{name}");
             assert!(!text.contains(NAME), "{name}");
+            assert_eq!(
+                entries(service_block(&text, name), "sysctls"),
+                [
+                    "net.ipv4.ip_unprivileged_port_start: \"0\"",
+                    "net.ipv4.tcp_slow_start_after_idle: \"0\"",
+                    "net.ipv4.tcp_mtu_probing: \"1\"",
+                    "net.ipv4.tcp_notsent_lowat: \"131072\"",
+                ],
+                "{name}"
+            );
             assert!(!text.contains("protocol: \"udp\""), "{name}");
             assert_eq!(
                 text.lines().nth(2),
@@ -764,6 +774,15 @@ mod tests {
         );
         assert!(text.contains("protocol: \"udp\"\n"));
         assert!(!text.contains("holo.caddy.servers.protocols"));
+        assert_eq!(
+            entries(service_block(&text, "caddy"), "sysctls"),
+            [
+                "net.ipv4.ip_unprivileged_port_start: \"0\"",
+                "net.ipv4.tcp_slow_start_after_idle: \"0\"",
+                "net.ipv4.tcp_mtu_probing: \"1\"",
+                "net.ipv4.tcp_notsent_lowat: \"131072\"",
+            ]
+        );
         assert!(text.contains("net.core.rmem_max"));
         assert!(text.contains("net.core.wmem_max"));
     }
@@ -943,8 +962,8 @@ mod tests {
                 managed::sha256(caddy_input.as_bytes()).as_str()
             ),
             (
-                8,
-                "8748c47d84d4846830bf34139a49a14a616521bfdfd9ec762be79656565d8a2a"
+                9,
+                "d162a2a2113b7e37df5ef91cf0ca1350fe16e021b45de31b0f9c9734a78740c4"
             ),
             "caddy.yml or its questions changed: raise Template::Caddy's version and update this hash"
         );
