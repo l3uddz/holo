@@ -70,6 +70,11 @@ struct RetainedCopy {
     inside_app: bool,
 }
 
+struct FailedStep {
+    target: Option<PathBuf>,
+    error: anyhow::Error,
+}
+
 struct LiveMigration<'a> {
     config: &'a Config,
     found: &'a Found,
@@ -445,19 +450,39 @@ impl LiveMigration<'_> {
         planned: &[PlannedTarget],
         old_root: &Path,
         time: &str,
-    ) -> (Vec<Migrated>, Option<(PathBuf, anyhow::Error)>) {
+    ) -> (Vec<Migrated>, Option<FailedStep>) {
         let mut succeeded = Vec::new();
         for (idx, item) in planned.iter().enumerate() {
-            if let Err(err) = self.interrupt.check() {
-                return (succeeded, Some((item.target.host_path.clone(), err)));
+            if let Err(error) = self.interrupt.check() {
+                return (
+                    succeeded,
+                    Some(FailedStep {
+                        target: None,
+                        error,
+                    }),
+                );
             }
             match self.migrate_one(item, idx, old_root, time) {
                 Ok(migrated) => succeeded.push(migrated),
-                Err(err) => return (succeeded, Some((item.target.host_path.clone(), err))),
+                Err(error) => {
+                    return (
+                        succeeded,
+                        Some(FailedStep {
+                            target: Some(item.target.host_path.clone()),
+                            error,
+                        }),
+                    );
+                }
             }
         }
-        if let Err(err) = self.interrupt.check() {
-            return (succeeded, Some((old_root.to_path_buf(), err)));
+        if let Err(error) = self.interrupt.check() {
+            return (
+                succeeded,
+                Some(FailedStep {
+                    target: None,
+                    error,
+                }),
+            );
         }
         (succeeded, None)
     }
@@ -519,7 +544,7 @@ impl LiveMigration<'_> {
         &self,
         old_root: &Path,
         succeeded: &[Migrated],
-        failed: Option<(PathBuf, anyhow::Error)>,
+        failed: Option<FailedStep>,
         start_result: Result<()>,
     ) -> Result<ExitCode> {
         let retained = collect_old_paths(old_root, succeeded);
@@ -536,11 +561,15 @@ impl LiveMigration<'_> {
         }
         report_partial_outcome(succeeded, failed.as_ref(), &retained);
         match (failed, start_result) {
-            (Some((_, err)), Ok(())) => Err(err),
+            (Some(step), Ok(())) => Err(step.error),
             (None, Err(start_err)) => Err(start_err),
-            (Some((path, err)), Err(start_err)) => {
-                if !err.is::<Cancelled>() {
-                    warn!("migration of {} failed: {err:#}", path.display());
+            (Some(step), Err(start_err)) => {
+                if !step.error.is::<Cancelled>() {
+                    if let Some(path) = step.target {
+                        warn!("migration of {} failed: {:#}", path.display(), step.error);
+                    } else {
+                        warn!("migration failed: {:#}", step.error);
+                    }
                 }
                 Err(start_err)
             }
@@ -596,7 +625,7 @@ fn report_retained(retained: &[RetainedCopy]) {
 
 fn report_partial_outcome(
     succeeded: &[Migrated],
-    failed: Option<&(PathBuf, anyhow::Error)>,
+    failed: Option<&FailedStep>,
     retained: &[RetainedCopy],
 ) {
     for item in succeeded {
@@ -607,7 +636,7 @@ fn report_partial_outcome(
             size(item.stats.unique_bytes)
         );
     }
-    if let Some((path, _)) = failed {
+    if let Some(path) = failed.and_then(|step| step.target.as_ref()) {
         warn!("failed target: {}", path.display());
     }
     for copy in retained {
@@ -623,8 +652,9 @@ mod tests {
 
     #[test]
     fn filter_compose_matches_helpers_and_unclaimed_services_under_service_data() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path().canonicalize().unwrap();
         let all = BTreeSet::from(["app".to_owned(), "app-worker".to_owned(), "plex".to_owned()]);
-        let data = Path::new("/opt");
         let resolved = json!({
             "services": {
                 "app": {},
@@ -632,14 +662,14 @@ mod tests {
                 "app-worker": {},
                 "app-worker-sidecar": {},
                 "postgres": {
-                    "volumes": [{"type": "bind", "source": "/opt/app/pg", "target": "/pg"}]
+                    "volumes": [{"type": "bind", "source": data.join("app/pg"), "target": "/pg"}]
                 },
                 "other-db": {
-                    "volumes": [{"type": "bind", "source": "/opt/other/pg", "target": "/pg"}]
+                    "volumes": [{"type": "bind", "source": data.join("other/pg"), "target": "/pg"}]
                 }
             }
         });
-        let kept = filter_compose_for_service(&resolved, "app", &all, data);
+        let kept = filter_compose_for_service(&resolved, "app", &all, &data);
         let names: BTreeSet<&str> = kept["services"]
             .as_object()
             .unwrap()

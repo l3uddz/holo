@@ -637,6 +637,13 @@ case "$1" in
         echo "simulated swap failure" >&2
         exit 1
     fi
+    if [ "$2" = nocow-swap ] && [ "$FAKE_INT_AFTER_SWAP" = 1 ]; then
+        "$exe" "$@"
+        rc=$?
+        kill -INT "$PPID"
+        sleep 0.05
+        exit "$rc"
+    fi
     exec "$exe" "$@"
     ;;
   *) exit 2 ;;
@@ -1143,6 +1150,38 @@ fn system_btrfs_nocow_sigint_during_copy_cleans_stage_and_restarts_containers() 
         "{log}"
     );
     assert!(!fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn system_btrfs_nocow_sigint_after_swap_keeps_old_copy_without_misreporting_failed_target() {
+    use assert_cmd::assert::OutputAssertExt as _;
+
+    let fx = NocowFixture::new();
+    let db_dir = fx.path("data/plex/config/Databases");
+    fs::create_dir_all(&db_dir).unwrap();
+    fs::write(db_dir.join("library.db"), "original-db").unwrap();
+    fx.set_resolved("/config/Databases");
+    fx.set_running(&serde_json::json!([[
+        "aa11", "/plex", [{"Type": "bind", "Source": fx.path("data/plex/config"), "RW": true}],
+        "bridge", null, false, false
+    ]]));
+
+    fx.nocow(&["media/plex"])
+        .env("FAKE_INT_AFTER_SWAP", "1")
+        .assert()
+        .code(130)
+        .stderr(predicate::str::contains("already swapped and kept live"))
+        .stderr(predicate::str::contains("old Copy-on-Write copy retained"))
+        .stderr(predicate::str::contains("failed target").not());
+
+    assert!(fx.has_nocow(&db_dir.join("library.db")));
+    let old_dirs = entries_containing(&fx.path("data"), ".plex.nocow-old-");
+    assert_eq!(old_dirs.len(), 1);
+    assert_eq!(
+        fs::read_to_string(old_dirs[0].join("0-Databases/library.db")).unwrap(),
+        "original-db"
+    );
+    assert!(fx.docker_log().contains("start aa11"));
 }
 
 #[test]
