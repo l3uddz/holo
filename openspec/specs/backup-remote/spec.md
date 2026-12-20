@@ -401,7 +401,7 @@ holo SHALL download into a new folder `<run>.partial` with mode 0700 and set eac
 
 ### Requirement: Interrupted remote commands
 
-On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the parent), holo SHALL send the signal to rclone's process group, wait for it, stop the check before an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`. A second signal SHALL send SIGKILL to rclone's process group and exit at once.
+On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the parent), holo SHALL send the signal to rclone's process group, wait for it, stop the archive check of an upload between archives and between reads, start no later upload or deletion, and exit with 130, in `holo backup create`, `upload` and `download`. A second signal SHALL send SIGKILL to rclone's process group and exit at once.
 
 #### Scenario: Signal during a download
 
@@ -426,14 +426,14 @@ On a caught SIGINT, SIGTERM or SIGHUP (preserving signals already ignored by the
 - **WHEN** a signal stops the upload or retention
 - **THEN** holo warns `! upload interrupted; run holo backup upload to finish it` and exits with 130
 
-#### Scenario: Signal during the check before an upload
+#### Scenario: Signal during the archive check of an upload
 
-- **WHEN** the user presses Ctrl-C while holo checks the archives of a run before its upload
-- **THEN** holo stops reading the archives, uploads nothing of that run, keeps every local run, and exits with 130
+- **WHEN** the user presses Ctrl-C while holo checks the archives of a run and rclone copies them
+- **THEN** rclone gets only that signal, holo stops reading the archives, copies no `manifest.toml`, removes nothing from the remote, keeps every local run, and exits with 130
 
 ### Requirement: rclone credentials
 
-holo SHALL pass rclone only run folders and remote paths. It SHALL never run `rclone config` or print rclone's configuration, and SHALL leave credentials in rclone's own configuration.
+holo SHALL pass rclone only run folders and remote paths. The only `rclone config` command it runs SHALL be `rclone config redacted`, which hides secrets. holo SHALL never print or log rclone's configuration, and SHALL leave credentials there.
 
 #### Scenario: Credentials stay in rclone
 

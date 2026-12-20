@@ -192,6 +192,16 @@ block_if_requested() {
         touch "$FAKE_ROOT/rclone-ready"
         while :; do sleep 0.05; done
     fi
+    if [ "${FAKE_RCLONE_SLOW_EXIT-}" = "$operation" ]; then
+        # Like rclone, take a moment to end after the first signal.
+        set +e
+        trap 'echo INT >> "$FAKE_ROOT/rclone-signals"' INT
+        trap 'echo TERM >> "$FAKE_ROOT/rclone-signals"' TERM
+        touch "$FAKE_ROOT/rclone-ready"
+        while [ ! -e "$FAKE_ROOT/rclone-signals" ]; do sleep 0.05; done
+        for _ in 1 2 3 4 5 6; do sleep 0.05; done
+        exit 130
+    fi
     if [ "${FAKE_RCLONE_BLOCK-}" = "$operation" ]; then
         trap 'touch "$FAKE_ROOT/rclone-terminated"; exit 143' TERM
         sleep 60 &
@@ -341,6 +351,7 @@ print(json.dumps(entries))
         ;;
     config)
         [ "$*" = redacted ]
+        [ "${FAKE_RCLONE_CONFIG-}" != unreadable ]
         printf '%s\n' "${FAKE_RCLONE_CONFIG-; empty config}"
         ;;
     backend)
@@ -3116,6 +3127,7 @@ fn uploads_use_large_drive_chunks_unless_the_user_chose_a_size() {
         ("[copy]\ntype = drive\n", None, "128M"),
         (own, None, "unset"),
         ("[copy]\ntype = drive\n", Some("64M"), "64M"),
+        ("unreadable", None, "unset"),
     ] {
         let fx = Fixture::with_rclone();
         fx.seed_run(FIRST_RUN);
@@ -7380,6 +7392,36 @@ fn second_signal_escalates_stuck_cleanup_and_keeps_journal_with_hint() {
     assert!(stderr.contains("holo backup create"), "{stderr}");
     assert!(stderr.contains("holo restore"), "{stderr}");
     assert!(fx.path("config/backup-stopped").exists());
+}
+
+#[test]
+fn a_signal_during_the_archive_check_reaches_rclone_once() {
+    let fx = Fixture::with_rclone();
+    let local = fx.seed_run(FIRST_RUN);
+    let child = fx
+        .remote()
+        .args(["backup", "upload"])
+        .env("FAKE_RCLONE_SLOW_EXIT", "copy")
+        // The check is still running when the signal arrives.
+        .env("HOLO_TEST_CHECK_AFTER", fx.path("never"))
+        .spawn()
+        .unwrap();
+    wait_for(&fx.path("rclone-ready"));
+    assert!(
+        Command::new("kill")
+            .args(["-INT", &child.id().to_string()])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(child.wait_with_output().unwrap().status.code(), Some(130));
+    assert_eq!(
+        fs::read_to_string(fx.path("rclone-signals")).unwrap(),
+        "INT\n"
+    );
+    let log = fx.rclone_log();
+    assert!(!log.contains("copyto ") && !log.contains("purge "), "{log}");
+    assert!(local.join("manifest.toml").is_file());
 }
 
 #[test]

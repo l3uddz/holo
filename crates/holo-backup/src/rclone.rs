@@ -126,7 +126,7 @@ fn sets_drive_chunk_size(config: &str) -> bool {
                 (name.trim() == key).then_some(value.trim())
             })
         };
-        value("type") == Some("drive") && value("chunk_size").is_some()
+        value("type") == Some("drive") && value("chunk_size").is_some_and(|size| !size.is_empty())
     })
 }
 
@@ -468,6 +468,8 @@ mod tests {
             (String::new(), false),
             (format!("{drive}{s3}"), false),
             (format!("{s3}\n{drive}"), false),
+            // rclone ignores an empty value.
+            ("[c]\ntype = drive\nchunk_size = \n".to_owned(), false),
             (format!("{s3}\n[c]\nchunk_size = 32M\ntype = drive\n"), true),
             (format!("[c]\ntype = drive\nchunk_size = 32M\n\n{s3}"), true),
         ] {

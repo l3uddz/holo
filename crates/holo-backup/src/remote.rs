@@ -297,7 +297,8 @@ impl<'a> Remote<'a> {
                 #[cfg(debug_assertions)]
                 wait_for_test_copy(interrupt);
                 let md5s = check();
-                if md5s.is_err() {
+                // After a signal from the user, rclone already has that signal.
+                if md5s.is_err() && !interrupt.cancelled() {
                     interrupt.stop_rclone(&stop);
                 }
                 md5s
